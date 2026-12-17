@@ -7,7 +7,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { isValidElement, memo, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, isValidElement, memo, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -735,6 +735,334 @@ function CodeBlock({
   );
 }
 
+interface MarkdownRenderContextValue {
+  theme: string;
+  coordinator: boolean;
+  linkIssueReferences: boolean;
+  externalReferenceLookup: MarkdownExternalReferenceMap | null;
+  resolveImageSrc?: (src: string) => string | null;
+  resolveLinkHref?: (href: string) => string | null;
+  onImageClick?: (src: string, image: HTMLImageElement) => void;
+  mediaMode: "render" | "reference" | "omit";
+  replayContent: "customer" | "work";
+  knownPrefixes?: string[];
+  knownPrefixSet?: Set<string>;
+}
+
+const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = {
+  theme: "light",
+  coordinator: false,
+  linkIssueReferences: true,
+  externalReferenceLookup: null,
+  mediaMode: "render",
+  replayContent: "customer",
+};
+
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue>(DEFAULT_MARKDOWN_RENDER_CONTEXT);
+
+const MarkdownParagraph: NonNullable<Components["p"]> = ({
+  node: _node,
+  style: paragraphStyle,
+  children: paragraphChildren,
+  ...paragraphProps
+}) => (
+  <p {...paragraphProps} style={mergeWrapStyle(paragraphStyle as React.CSSProperties | undefined)}>
+    {paragraphChildren}
+  </p>
+);
+
+const MarkdownListItem: NonNullable<Components["li"]> = ({
+  node: _node,
+  style: listItemStyle,
+  children: listItemChildren,
+  ...listItemProps
+}) => (
+  <li {...listItemProps} style={mergeWrapStyle(listItemStyle as React.CSSProperties | undefined)}>
+    {listItemChildren}
+  </li>
+);
+
+const MarkdownBlockquote: NonNullable<Components["blockquote"]> = ({
+  node: _node,
+  style: blockquoteStyle,
+  children: blockquoteChildren,
+  ...blockquoteProps
+}) => (
+  <blockquote {...blockquoteProps} style={mergeWrapStyle(blockquoteStyle as React.CSSProperties | undefined)}>
+    {blockquoteChildren}
+  </blockquote>
+);
+
+const MarkdownTable: NonNullable<Components["table"]> = ({
+  node: _node,
+  style: tableStyle,
+  children: tableChildren,
+  ...tableProps
+}) => (
+  <div
+    className="paperclip-markdown-table-scroll max-w-full overflow-x-auto"
+    role="region"
+    aria-label="Scrollable table"
+    tabIndex={0}
+  >
+    <table {...tableProps} style={tableStyle as React.CSSProperties | undefined}>
+      {tableChildren}
+    </table>
+  </div>
+);
+
+const MarkdownTd: NonNullable<Components["td"]> = ({
+  node: _node,
+  style: tableCellStyle,
+  children: tableCellChildren,
+  ...tableCellProps
+}) => (
+  <td {...tableCellProps} style={mergeTableCellStyle(tableCellStyle as React.CSSProperties | undefined)}>
+    {tableCellChildren}
+  </td>
+);
+
+const MarkdownTh: NonNullable<Components["th"]> = ({
+  node: _node,
+  style: tableHeaderStyle,
+  children: tableHeaderChildren,
+  ...tableHeaderProps
+}) => (
+  <th {...tableHeaderProps} style={mergeTableCellStyle(tableHeaderStyle as React.CSSProperties | undefined)}>
+    {tableHeaderChildren}
+  </th>
+);
+
+const MarkdownPre: NonNullable<Components["pre"]> = ({ node: _node, children: preChildren, ...preProps }) => {
+  const { mediaMode, theme, replayContent } = useContext(MarkdownRenderContext);
+  const mermaidSource = extractMermaidSource(preChildren);
+  if (mermaidSource && mediaMode === "render") {
+    return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} replayContent={replayContent} />;
+  }
+  const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
+  if (schemaBlock) {
+    return <SchemaBlockCard block={schemaBlock.block} rawJson={schemaBlock.rawJson} />;
+  }
+  return <CodeBlock preProps={preProps}>{preChildren}</CodeBlock>;
+};
+
+const MarkdownCode: NonNullable<Components["code"]> = ({
+  node: _node,
+  style: codeStyle,
+  children: codeChildren,
+  ...codeProps
+}) => (
+  <code {...codeProps} style={mergeWrapStyle(codeStyle as React.CSSProperties | undefined)}>
+    {codeChildren}
+  </code>
+);
+
+const MarkdownAnchor: NonNullable<Components["a"]> = ({
+  node: _node,
+  href: rawHref,
+  style: linkStyle,
+  children: linkChildren,
+  ...anchorProps
+}) => {
+  const {
+    coordinator,
+    linkIssueReferences,
+    externalReferenceLookup,
+    resolveLinkHref,
+    knownPrefixes,
+    knownPrefixSet,
+  } = useContext(MarkdownRenderContext);
+  const href = companyPathFromProtocolRelativeHref(rawHref, knownPrefixes);
+  const workspaceFileRef = parseWorkspaceFileHref(href);
+  if (workspaceFileRef) {
+    return (
+      <WorkspaceFileLink
+        workspaceFileRef={workspaceFileRef}
+        label={linkChildren}
+        className={typeof anchorProps.className === "string" ? anchorProps.className : undefined}
+      />
+    );
+  }
+
+  const dataProps = anchorProps as Record<string, unknown>;
+  const isWikiLink = dataProps["data-paperclip-wiki-link"] === "true";
+  if (isWikiLink && href && !/^[a-z][a-z\d+.-]*:/i.test(href) && !href.startsWith("//")) {
+    return (
+      <Link
+        to={href}
+        {...anchorProps}
+        rel="noreferrer"
+        style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}
+      >
+        {linkChildren}
+      </Link>
+    );
+  }
+
+  const issueRef = linkIssueReferences ? parseIssueReferenceFromHref(href, knownPrefixSet) : null;
+  const documentHash = href?.includes("#") ? href.slice(href.indexOf("#")) : null;
+  const documentLink = Boolean(coordinator && documentHash && parseDocumentAnnotationHash(documentHash));
+  if (documentLink && href?.startsWith("#")) {
+    return (
+      <SidebarDocumentLink href={href} variant="inline">
+        <span className="underline underline-offset-4">{linkChildren}</span>
+      </SidebarDocumentLink>
+    );
+  }
+  if (issueRef) {
+    return (
+      <MarkdownIssueLink issuePathId={issueRef.issuePathId} href={issueRef.href} documentLink={documentLink}>
+        {linkChildren}
+      </MarkdownIssueLink>
+    );
+  }
+
+  const recordRef = parseRecordLinkHref(href);
+  if (recordRef) {
+    return (
+      <MarkdownRecordLink
+        parsed={recordRef}
+        title={anchorProps.title}
+        style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}
+      >
+        {linkChildren}
+      </MarkdownRecordLink>
+    );
+  }
+
+  const parsed = href ? parseMentionChipHref(href) : null;
+  if (parsed) {
+    if (parsed.kind === "agent") {
+      return (
+        <MarkdownAgentMention agentId={parsed.agentId} style={linkStyle as React.CSSProperties | undefined}>
+          {linkChildren}
+        </MarkdownAgentMention>
+      );
+    }
+    const targetHref = parsed.kind === "project"
+      ? `/projects/${parsed.projectId}`
+      : parsed.kind === "issue"
+        ? `/issues/${parsed.identifier}`
+        : parsed.kind === "skill"
+          ? `/skills/${parsed.skillId}`
+          : parsed.kind === "routine"
+            ? `/routines/${parsed.routineId}`
+            : "/company/settings/access";
+    return (
+      <a
+        href={targetHref}
+        className={cn(
+          "paperclip-mention-chip",
+          `paperclip-mention-chip--${parsed.kind}`,
+          parsed.kind === "project" && "paperclip-project-mention-chip",
+        )}
+        data-mention-kind={parsed.kind}
+        style={{ ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) }}
+      >
+        {linkChildren}
+      </a>
+    );
+  }
+  const externalReference = href && externalReferenceLookup
+    ? externalReferenceLookup[normalizeExternalObjectHref(href) ?? ""] ?? null
+    : null;
+  if (externalReference && href) {
+    return (
+      <MarkdownExternalLink href={href} reference={externalReference}>
+        {linkChildren}
+      </MarkdownExternalLink>
+    );
+  }
+
+  const resolvedHref = href && resolveLinkHref ? resolveLinkHref(href) : href;
+  if (resolveLinkHref && resolvedHref !== href) {
+    return resolvedHref ? (
+      <Link to={resolvedHref} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
+        {linkChildren}
+      </Link>
+    ) : <>{linkChildren}</>;
+  }
+  return (
+    <MarkdownUrlLink href={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
+      {linkChildren}
+    </MarkdownUrlLink>
+  );
+};
+
+const MarkdownOmitImg: NonNullable<Components["img"]> = () => null;
+
+const MarkdownReferenceImg: NonNullable<Components["img"]> = ({ src, alt, title }) => (
+  <span data-markdown-image-reference title={title}>
+    Image: {alt || "Untitled image"}{src ? ` (${src})` : ""}
+  </span>
+);
+
+const MarkdownCustomImg: NonNullable<Components["img"]> = ({
+  node: _node,
+  src,
+  alt,
+  loading,
+  decoding,
+  ...imgProps
+}) => {
+  const { resolveImageSrc, onImageClick } = useContext(MarkdownRenderContext);
+  const resolved = resolveImageSrc && src ? resolveImageSrc(src) : null;
+  const finalSrc = resolved ?? src;
+  const clickSrc = onImageClick ? safeNavigableUrl(finalSrc) : null;
+  return (
+    <img
+      {...imgProps}
+      src={finalSrc}
+      alt={alt ?? ""}
+      loading={loading ?? "lazy"}
+      decoding={decoding ?? "async"}
+      data-markdown-image="true"
+      role={clickSrc ? "button" : undefined}
+      tabIndex={clickSrc ? 0 : undefined}
+      aria-label={clickSrc ? `Open image: ${alt || "Untitled image"}` : undefined}
+      onClick={onImageClick && clickSrc ? (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onImageClick(clickSrc, e.currentTarget);
+      } : undefined}
+      onKeyDown={onImageClick && clickSrc ? (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        e.stopPropagation();
+        onImageClick(clickSrc, e.currentTarget);
+      } : undefined}
+      className={cn(imgProps.className, clickSrc && "cursor-pointer")}
+    />
+  );
+};
+
+const BASE_MARKDOWN_COMPONENTS: Components = {
+  p: MarkdownParagraph,
+  li: MarkdownListItem,
+  blockquote: MarkdownBlockquote,
+  table: MarkdownTable,
+  td: MarkdownTd,
+  th: MarkdownTh,
+  pre: MarkdownPre,
+  code: MarkdownCode,
+  a: MarkdownAnchor,
+};
+
+const MARKDOWN_COMPONENTS_OMIT_IMG: Components = {
+  ...BASE_MARKDOWN_COMPONENTS,
+  img: MarkdownOmitImg,
+};
+
+const MARKDOWN_COMPONENTS_REFERENCE_IMG: Components = {
+  ...BASE_MARKDOWN_COMPONENTS,
+  img: MarkdownReferenceImg,
+};
+
+const MARKDOWN_COMPONENTS_CUSTOM_IMG: Components = {
+  ...BASE_MARKDOWN_COMPONENTS,
+  img: MarkdownCustomImg,
+};
+
 function MarkdownBodyImpl({
   children,
   className,
@@ -766,11 +1094,12 @@ function MarkdownBodyImpl({
   // knownPrefixes undefined, which keeps issue auto-linking permissive.
   const company = useOptionalCompany();
   const companies = company?.companies;
-  // Stable identity so it can feed the memoized remark plugins without
-  // re-creating them (and forcing a full markdown re-parse) every render.
+  const knownPrefixesKey = companies?.length
+    ? companies.map((c) => c.issuePrefix).join("\0")
+    : "";
   const knownPrefixes = useMemo(
-    () => (companies?.length ? companies.map((c) => c.issuePrefix) : undefined),
-    [companies],
+    () => (knownPrefixesKey ? knownPrefixesKey.split("\0") : undefined),
+    [knownPrefixesKey],
   );
   const knownPrefixSet = useMemo(
     () => (knownPrefixes ? new Set(knownPrefixes.map((prefix) => prefix.toUpperCase())) : undefined),
@@ -785,12 +1114,6 @@ function MarkdownBodyImpl({
     }
     return lookup;
   }, [externalReferences]);
-  // react-markdown treats the values of `components` as component *types* and
-  // the `remarkPlugins` array by identity. Rebuilding either on every render
-  // forces react-markdown to unmount/remount the rendered tree, which discards
-  // scroll position and text selection and causes visible flashing when a
-  // parent re-renders frequently (see PAP-10767). Memoize both so re-renders
-  // that don't change the inputs are cheap and non-destructive.
   const remarkPlugins = useMemo<NonNullable<Options["remarkPlugins"]>>(() => {
     const plugins: NonNullable<Options["remarkPlugins"]> = [
       remarkGfm,
@@ -811,219 +1134,42 @@ function MarkdownBodyImpl({
     }
     return plugins;
   }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks]);
-  const components = useMemo<Components>(() => {
-    const map: Components = {
-    p: ({ node: _node, style: paragraphStyle, children: paragraphChildren, ...paragraphProps }) => (
-      <p {...paragraphProps} style={mergeWrapStyle(paragraphStyle as React.CSSProperties | undefined)}>
-        {paragraphChildren}
-      </p>
-    ),
-    li: ({ node: _node, style: listItemStyle, children: listItemChildren, ...listItemProps }) => (
-      <li {...listItemProps} style={mergeWrapStyle(listItemStyle as React.CSSProperties | undefined)}>
-        {listItemChildren}
-      </li>
-    ),
-    blockquote: ({ node: _node, style: blockquoteStyle, children: blockquoteChildren, ...blockquoteProps }) => (
-      <blockquote {...blockquoteProps} style={mergeWrapStyle(blockquoteStyle as React.CSSProperties | undefined)}>
-        {blockquoteChildren}
-      </blockquote>
-    ),
-    table: ({ node: _node, style: tableStyle, children: tableChildren, ...tableProps }) => (
-      <div
-        className="paperclip-markdown-table-scroll max-w-full overflow-x-auto"
-        role="region"
-        aria-label="Scrollable table"
-        tabIndex={0}
-      >
-        <table {...tableProps} style={tableStyle as React.CSSProperties | undefined}>
-          {tableChildren}
-        </table>
-      </div>
-    ),
-    td: ({ node: _node, style: tableCellStyle, children: tableCellChildren, ...tableCellProps }) => (
-      <td {...tableCellProps} style={mergeTableCellStyle(tableCellStyle as React.CSSProperties | undefined)}>
-        {tableCellChildren}
-      </td>
-    ),
-    th: ({ node: _node, style: tableHeaderStyle, children: tableHeaderChildren, ...tableHeaderProps }) => (
-      <th {...tableHeaderProps} style={mergeTableCellStyle(tableHeaderStyle as React.CSSProperties | undefined)}>
-        {tableHeaderChildren}
-      </th>
-    ),
-    pre: ({ node: _node, children: preChildren, ...preProps }) => {
-      const mermaidSource = extractMermaidSource(preChildren);
-      if (mermaidSource && mediaMode === "render") {
-        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} replayContent={replayContent} />;
-      }
-      const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
-      if (schemaBlock) {
-        return <SchemaBlockCard block={schemaBlock.block} rawJson={schemaBlock.rawJson} />;
-      }
-      return <CodeBlock preProps={preProps}>{preChildren}</CodeBlock>;
-    },
-    code: ({ node: _node, style: codeStyle, children: codeChildren, ...codeProps }) => (
-      <code {...codeProps} style={mergeWrapStyle(codeStyle as React.CSSProperties | undefined)}>
-        {codeChildren}
-      </code>
-    ),
-    a: ({ node: _node, href: rawHref, style: linkStyle, children: linkChildren, ...anchorProps }) => {
-      const href = companyPathFromProtocolRelativeHref(rawHref, knownPrefixes);
-      const workspaceFileRef = parseWorkspaceFileHref(href);
-      if (workspaceFileRef) {
-        return (
-          <WorkspaceFileLink
-            workspaceFileRef={workspaceFileRef}
-            label={linkChildren}
-            className={typeof anchorProps.className === "string" ? anchorProps.className : undefined}
-          />
-        );
-      }
-
-      const dataProps = anchorProps as Record<string, unknown>;
-      const isWikiLink = dataProps["data-paperclip-wiki-link"] === "true";
-      if (isWikiLink && href && !/^[a-z][a-z\d+.-]*:/i.test(href) && !href.startsWith("//")) {
-        return (
-          <Link
-            to={href}
-            {...anchorProps}
-            rel="noreferrer"
-            style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}
-          >
-            {linkChildren}
-          </Link>
-        );
-      }
-
-      const issueRef = linkIssueReferences ? parseIssueReferenceFromHref(href, knownPrefixSet) : null;
-      const documentHash = href?.includes("#") ? href.slice(href.indexOf("#")) : null;
-      const documentLink = Boolean(coordinator && documentHash && parseDocumentAnnotationHash(documentHash));
-      if (documentLink && href?.startsWith("#")) {
-        return <SidebarDocumentLink href={href} variant="inline">
-          <span className="underline underline-offset-4">{linkChildren}</span>
-        </SidebarDocumentLink>;
-      }
-      if (issueRef) {
-        return (
-          <MarkdownIssueLink issuePathId={issueRef.issuePathId} href={issueRef.href} documentLink={documentLink}>
-            {linkChildren}
-          </MarkdownIssueLink>
-        );
-      }
-
-      const recordRef = parseRecordLinkHref(href);
-      if (recordRef) {
-        return (
-          <MarkdownRecordLink
-            parsed={recordRef}
-            title={anchorProps.title}
-            style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}
-          >
-            {linkChildren}
-          </MarkdownRecordLink>
-        );
-      }
-
-      const parsed = href ? parseMentionChipHref(href) : null;
-      if (parsed) {
-        if (parsed.kind === "agent") {
-          return (
-            <MarkdownAgentMention agentId={parsed.agentId} style={linkStyle as React.CSSProperties | undefined}>
-              {linkChildren}
-            </MarkdownAgentMention>
-          );
-        }
-        const targetHref = parsed.kind === "project"
-          ? `/projects/${parsed.projectId}`
-          : parsed.kind === "issue"
-            ? `/issues/${parsed.identifier}`
-            : parsed.kind === "skill"
-              ? `/skills/${parsed.skillId}`
-              : parsed.kind === "routine"
-                ? `/routines/${parsed.routineId}`
-                : "/company/settings/access";
-        return (
-          <a
-            href={targetHref}
-            className={cn(
-              "paperclip-mention-chip",
-              `paperclip-mention-chip--${parsed.kind}`,
-              parsed.kind === "project" && "paperclip-project-mention-chip",
-            )}
-            data-mention-kind={parsed.kind}
-            style={{ ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) }}
-          >
-            {linkChildren}
-          </a>
-        );
-      }
-      const externalReference = href && externalReferenceLookup
-        ? externalReferenceLookup[normalizeExternalObjectHref(href) ?? ""] ?? null
-        : null;
-      if (externalReference && href) {
-        return (
-          <MarkdownExternalLink href={href} reference={externalReference}>
-            {linkChildren}
-          </MarkdownExternalLink>
-        );
-      }
-
-      const resolvedHref = href && resolveLinkHref ? resolveLinkHref(href) : href;
-      if (resolveLinkHref && resolvedHref !== href) {
-        return resolvedHref ? (
-          <Link to={resolvedHref} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
-            {linkChildren}
-          </Link>
-        ) : <>{linkChildren}</>;
-      }
-      return (
-        <MarkdownUrlLink href={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
-          {linkChildren}
-        </MarkdownUrlLink>
-      );
-    },
-    };
-    if (mediaMode === "omit") {
-      map.img = () => null;
-    } else if (mediaMode === "reference") {
-      map.img = ({ src, alt, title }) => (
-        <span data-markdown-image-reference title={title}>
-          Image: {alt || "Untitled image"}{src ? ` (${src})` : ""}
-        </span>
-      );
-    } else if (resolveImageSrc || onImageClick) {
-      map.img = ({ node: _node, src, alt, loading, decoding, ...imgProps }) => {
-        const resolved = resolveImageSrc && src ? resolveImageSrc(src) : null;
-        const finalSrc = resolved ?? src;
-        const clickSrc = onImageClick ? safeNavigableUrl(finalSrc) : null;
-        return (
-          <img
-            {...imgProps}
-            src={finalSrc}
-            alt={alt ?? ""}
-            loading={loading ?? "lazy"}
-            decoding={decoding ?? "async"}
-            data-markdown-image="true"
-            role={clickSrc ? "button" : undefined}
-            tabIndex={clickSrc ? 0 : undefined}
-            aria-label={clickSrc ? `Open image: ${alt || "Untitled image"}` : undefined}
-            onClick={onImageClick && clickSrc ? (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onImageClick(clickSrc, e.currentTarget);
-            } : undefined}
-            onKeyDown={onImageClick && clickSrc ? (e) => {
-              if (e.key !== "Enter" && e.key !== " ") return;
-              e.preventDefault();
-              e.stopPropagation();
-              onImageClick(clickSrc, e.currentTarget);
-            } : undefined}
-            className={cn(imgProps.className, clickSrc && "cursor-pointer")}
-          />
-        );
-      };
-    }
-    return map;
-  }, [theme, coordinator, linkIssueReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, replayContent, knownPrefixes, knownPrefixSet]);
+  const renderContext = useMemo<MarkdownRenderContextValue>(
+    () => ({
+      theme,
+      coordinator,
+      linkIssueReferences,
+      externalReferenceLookup,
+      resolveImageSrc,
+      resolveLinkHref,
+      onImageClick,
+      mediaMode,
+      replayContent,
+      knownPrefixes,
+      knownPrefixSet,
+    }),
+    [
+      theme,
+      coordinator,
+      linkIssueReferences,
+      externalReferenceLookup,
+      resolveImageSrc,
+      resolveLinkHref,
+      onImageClick,
+      mediaMode,
+      replayContent,
+      knownPrefixes,
+      knownPrefixSet,
+    ],
+  );
+  const components =
+    mediaMode === "omit"
+      ? MARKDOWN_COMPONENTS_OMIT_IMG
+      : mediaMode === "reference"
+        ? MARKDOWN_COMPONENTS_REFERENCE_IMG
+        : resolveImageSrc || onImageClick
+          ? MARKDOWN_COMPONENTS_CUSTOM_IMG
+          : BASE_MARKDOWN_COMPONENTS;
 
   return (
     <div
@@ -1037,14 +1183,16 @@ function MarkdownBodyImpl({
       )}
       style={mergeWrapStyle(style)}
     >
-      <Markdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={streamWords ? [rehypeStreamingWords] : undefined}
-        components={components}
-        urlTransform={documentIssueId ? scopedUrlTransform : safeMarkdownUrlTransform}
-      >
-        {children}
-      </Markdown>
+      <MarkdownRenderContext.Provider value={renderContext}>
+        <Markdown
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={streamWords ? [rehypeStreamingWords] : undefined}
+          components={components}
+          urlTransform={documentIssueId ? scopedUrlTransform : safeMarkdownUrlTransform}
+        >
+          {children}
+        </Markdown>
+      </MarkdownRenderContext.Provider>
     </div>
   );
 }
