@@ -8050,8 +8050,7 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
       expect(await db.select().from(workspaceRuntimeServices)).toHaveLength(1);
 
       await resetRuntimeServicesForTests();
-      process.env.PAPERCLIP_HOME = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-home-"));
-    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+      const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
       try {
         expect(await restartDesiredRuntimeServicesOnStartup(db)).toMatchObject({ restarted: 0 });
         expect(await startRuntimeServicesForWorkspaceControl({
