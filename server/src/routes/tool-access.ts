@@ -660,20 +660,18 @@ export function toolAccessRoutes(
     const browserOrigin = oauthBrowserOrigin(req);
     if (typeof rawReturnTo !== "string") return browserOrigin ?? undefined;
     const trimmed = rawReturnTo.trim();
-    if (!trimmed || trimmed.length > 2_048) return browserOrigin ?? undefined;
-    if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.includes("\\")) {
-      if (!browserOrigin) return undefined;
-      try {
-        return new URL(trimmed, browserOrigin).toString();
-      } catch {
-        return browserOrigin;
-      }
+    if (!trimmed || trimmed.length > 2_048 || !browserOrigin) return browserOrigin ?? undefined;
+    if (
+      trimmed.startsWith("//")
+      || trimmed.includes("\\")
+      || (!trimmed.startsWith("/") && !/^https?:\/\//i.test(trimmed))
+    ) {
+      return browserOrigin;
     }
     try {
-      const parsed = new URL(trimmed);
+      const parsed = new URL(trimmed, browserOrigin);
       if (
-        browserOrigin !== null
-        && parsed.origin === browserOrigin
+        parsed.origin === browserOrigin
         && !parsed.username
         && !parsed.password
       ) {
@@ -682,7 +680,7 @@ export function toolAccessRoutes(
     } catch {
       // Ignore malformed or untrusted external returnTo values.
     }
-    return browserOrigin ?? undefined;
+    return browserOrigin;
   }
 
   async function oauthAppPath(

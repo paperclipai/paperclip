@@ -170,10 +170,13 @@ export function normalizeUploadAttachmentContentType(input: {
   contentType: string | null | undefined;
   originalFilename?: string | null;
   isAllowedContentType?: (contentType: string) => boolean;
+  inferCommonExtensions?: boolean;
 }): string {
   const normalized = normalizeContentType(input.contentType);
   if (!GENERIC_ATTACHMENT_CONTENT_TYPES.includes(normalized)) return normalized;
-  const inferred = inferAttachmentContentTypeFromFilename(input.originalFilename);
+  const inferred = input.inferCommonExtensions
+    ? inferAttachmentContentTypeFromFilename(input.originalFilename)
+    : inferOfficeAttachmentContentTypeFromFilename(input.originalFilename);
   if (!inferred) return normalized;
   if (input.isAllowedContentType && !input.isAllowedContentType(inferred)) return normalized;
   return inferred;

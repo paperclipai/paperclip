@@ -22845,6 +22845,7 @@ export function issueRoutes(
       const contentType = normalizeUploadAttachmentContentType({
         contentType: file.mimetype,
         originalFilename: file.originalname,
+        inferCommonExtensions: true,
         isAllowedContentType: (candidate) =>
           candidate === SVG_CONTENT_TYPE || isAllowedContentType(candidate),
       });

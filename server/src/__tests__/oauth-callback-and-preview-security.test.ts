@@ -320,6 +320,46 @@ describe("OAuth callback HTML CSP, rate limiting, returnTo sanitization, and /p/
       }),
     );
 
+    mockToolAccessSvc.startOAuth.mockClear();
+    await request(boardApp)
+      .post(`/api/companies/${companyId}/tools/connections/${connectionId}/start-authorization`)
+      .set("Host", "acme.paperclip.app")
+      .set("X-Forwarded-Host", "acme.paperclip.app")
+      .set("Origin", "https://acme.paperclip.app")
+      .send({
+        subjectUserId: "user-1",
+        returnTo: "/\t/evil.example/steal-postmessage",
+      })
+      .expect(200);
+
+    expect(mockToolAccessSvc.startOAuth).toHaveBeenCalledWith(
+      companyId,
+      connectionId,
+      expect.objectContaining({
+        returnTo: "https://acme.paperclip.app",
+      }),
+    );
+
+    mockToolAccessSvc.startOAuth.mockClear();
+    await request(boardApp)
+      .post(`/api/companies/${companyId}/tools/connections/${connectionId}/start-authorization`)
+      .set("Host", "acme.paperclip.app")
+      .set("X-Forwarded-Host", "acme.paperclip.app")
+      .set("Origin", "https://acme.paperclip.app")
+      .send({
+        subjectUserId: "user-1",
+        returnTo: "/apps/conn-1/permissions",
+      })
+      .expect(200);
+
+    expect(mockToolAccessSvc.startOAuth).toHaveBeenCalledWith(
+      companyId,
+      connectionId,
+      expect.objectContaining({
+        returnTo: "https://acme.paperclip.app/apps/conn-1/permissions",
+      }),
+    );
+
     const agentApp = express();
     agentApp.use(express.json());
     agentApp.use((req, _res, next) => {

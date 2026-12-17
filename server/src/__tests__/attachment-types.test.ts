@@ -226,17 +226,25 @@ describe("normalizeUploadAttachmentContentType", () => {
     ).toBe("application/octet-stream");
   });
 
-  it("infers common text, image, document, and SVG types from filenames for generic binary uploads", () => {
+  it("keeps non-Office generic binary downloads generic unless inferCommonExtensions is enabled", () => {
     expect(
       normalizeUploadAttachmentContentType({
         contentType: "application/octet-stream",
         originalFilename: "sample.txt",
+      }),
+    ).toBe("application/octet-stream");
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "sample.txt",
+        inferCommonExtensions: true,
       }),
     ).toBe("text/plain");
     expect(
       normalizeUploadAttachmentContentType({
         contentType: "application/octet-stream",
         originalFilename: "diagram.svg",
+        inferCommonExtensions: true,
       }),
     ).toBe("image/svg+xml");
   });
