@@ -12,6 +12,7 @@ import {
 } from "./server-git.js";
 
 export const REPLACED_REPOSITORY_DAYS = 30;
+const MIN_ENTRY_BYTES = 4096;
 export const REPLACEMENT_LIMITS = { copiedBytes: 2 * 1024 ** 3, files: 2_000_000, keptBytes: 20 * 1024 ** 3, kept: 1_000, timeMs: 10 * 60_000 };
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_HISTORY_BYTES = 32 * 1024 * 1024;
@@ -286,7 +287,7 @@ async function sizeOf(root: string, signal: AbortSignal): Promise<number> {
     signal.throwIfAborted();
     if ((files += 1) > REPLACEMENT_LIMITS.files) throw new CannotReplaceError("it has too many files");
     if (entry.isDirectory()) folders.push(path.join(folder, entry.name));
-    else if (entry.isFile()) bytes += (await fs.lstat(path.join(folder, entry.name))).size;
+    bytes += Math.max(entry.isFile() ? (await fs.lstat(path.join(folder, entry.name))).size : 0, MIN_ENTRY_BYTES);
   }
   return bytes;
 }

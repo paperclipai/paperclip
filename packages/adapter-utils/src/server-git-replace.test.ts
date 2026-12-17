@@ -407,6 +407,26 @@ describe("a repository that Git cannot use", () => {
     expect(await fs.readdir(replaced())).toHaveLength(1);
   });
 
+  it("stays unchanged when many empty files fill the room for old repositories, because each entry counts as 4 KB or more", async () => {
+    const usual = REPLACEMENT_LIMITS.keptBytes;
+    REPLACEMENT_LIMITS.keptBytes = 3_500_000;
+    const replace = async () => {
+      await fs.mkdir(path.join(project, ".git/made"), { recursive: true });
+      await Promise.all(Array.from({ length: 300 }, (_, index) => fs.writeFile(path.join(project, `.git/made/${index}`), "")));
+      await useNewFormat();
+      await prepare(project, noClone);
+    };
+    try {
+      await replace();
+      await replace();
+      await expect(replace()).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+    } finally {
+      REPLACEMENT_LIMITS.keptBytes = usual;
+    }
+    expect(messages.join("")).toContain("too many old repositories");
+    expect(await fs.readdir(replaced())).toHaveLength(2);
+  });
+
   it.each(["a clone that takes too long", "a save that takes too long", "a Git program that cannot start"])("can be tried again after %s, and nothing changes", async (what) => {
     const usual = REPLACEMENT_LIMITS.timeMs;
     await removeObject(await commit(project, "b.txt"));
