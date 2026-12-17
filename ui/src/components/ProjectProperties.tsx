@@ -241,8 +241,10 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   });
   const { data: availableSecrets = [] } = useQuery({
     queryKey: selectedCompanyId ? queryKeys.secrets.list(selectedCompanyId) : ["secrets", "none"],
-    queryFn: () => secretsApi.list(selectedCompanyId!),
+    queryFn: ({ signal }) => secretsApi.list(selectedCompanyId!, { signal }),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: userSecretDefinitions = [] } = useQuery({
     queryKey: selectedCompanyId
@@ -250,6 +252,8 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
       : ["user-secret-definitions", "none"],
     queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const createSecret = useMutation({
     mutationFn: (input: { name: string; value: string }) => {
@@ -274,6 +278,8 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
     queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
     queryFn: () => accessApi.listMembers(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId) && Boolean(onUpdate || onFieldUpdate),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const providerConfiguration = project.workspaceProvider;
   const projectStoragePluginId = project.executionWorkspacePolicy?.storageProviderPluginId ?? null;
@@ -282,8 +288,10 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
     && !providerConfiguration?.providers.some(provider => provider.id === projectStoragePluginId));
   const projectEnvironments = useQuery({
     queryKey: queryKeys.projects.environments(project.companyId),
-    queryFn: () => projectsApi.environmentOptions(project.companyId),
+    queryFn: ({ signal }) => projectsApi.environmentOptions(project.companyId, { signal }),
     enabled: Boolean(project.companyId) && showStorageAvailability && !storagePluginUnavailable,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const projectEnvironmentView = useQueryView(projectEnvironments);
 
