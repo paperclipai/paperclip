@@ -820,6 +820,8 @@ export function Secrets() {
       : ["secrets", "__disabled__"],
     queryFn: () => secretsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const userDefinitionsQuery = useQuery({
@@ -828,6 +830,8 @@ export function Secrets() {
       : ["user-secret-definitions", "__disabled__"],
     queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const myUserSecretsQuery = useQuery({
@@ -836,6 +840,8 @@ export function Secrets() {
       : ["my-user-secrets", "__disabled__"],
     queryFn: () => secretsApi.listMyUserSecrets(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const providersQuery = useQuery({
@@ -845,6 +851,7 @@ export function Secrets() {
     queryFn: () => secretsApi.providers(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
     staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const providerHealthQuery = useQuery({
@@ -853,6 +860,8 @@ export function Secrets() {
       : ["secret-provider-health", "__disabled__"],
     queryFn: () => secretsApi.providerHealth(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     refetchInterval: 60_000,
   });
 
@@ -862,6 +871,8 @@ export function Secrets() {
       : ["secret-provider-configs", "__disabled__"],
     queryFn: () => secretsApi.providerConfigs(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const proposalsQuery = useQuery({
@@ -870,6 +881,8 @@ export function Secrets() {
       : ["secret-proposals", "__disabled__"],
     queryFn: () => secretsApi.listProposals(selectedCompanyId!, "pending"),
     enabled: Boolean(selectedCompanyId) && !hideProposalsTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   // One agents read answers "who uses this?" for every row and for the
@@ -879,6 +892,7 @@ export function Secrets() {
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const agentUsage = useMemo(() => buildSecretAgentUsage(agentsQuery.data ?? EMPTY_AGENTS), [agentsQuery.data]);
 
@@ -4603,6 +4617,7 @@ function AgentAccessSection({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const agentsView = useQueryView(agentsQuery);
   const agents = useMemo(

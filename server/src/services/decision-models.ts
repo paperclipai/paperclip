@@ -63,8 +63,12 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
   }
   async function choices(companyId: string, userId: string): Promise<DecisionConnectionChoice[]> {
     const connections = aiConnectionService(db);
-    if (!(await connections.membership(companyId, userId))) throw forbidden();
-    return (await connections.list(companyId, userId)).flatMap(row => {
+    const [membership, rows] = await Promise.all([
+      connections.membership(companyId, userId),
+      connections.list(companyId, userId),
+    ]);
+    if (!membership) throw forbidden();
+    return rows.flatMap(row => {
       const provider = decisionProviderForConnection(row);
       return provider && row.ownership === "shared" ? [{ ...row, decisionModel: DECISION_MODELS[provider].id }] : [];
     });
