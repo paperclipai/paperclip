@@ -390,4 +390,31 @@ describe("mondayClient", () => {
       details: { code: "monday_output_limit" },
     });
   });
+
+  it("treats empty or missing-id mutation results as monday_outcome_unknown", async () => {
+    const cases: Array<{
+      tool: string;
+      params: Record<string, unknown>;
+      field: string;
+      payload: unknown;
+    }> = [
+      { tool: "monday_create_item", params: { boardId: "12345", itemName: "Deal" }, field: "create_item", payload: {} },
+      { tool: "monday_create_item", params: { boardId: "12345", itemName: "Deal" }, field: "create_item", payload: { id: "   ", name: "Deal" } },
+      { tool: "monday_update_item_columns", params: { boardId: "12345", itemId: "9999", columnValues: { status: { label: "Won" } } }, field: "change_multiple_column_values", payload: {} },
+      { tool: "monday_update_item_columns", params: { boardId: "12345", itemId: "9999", columnValues: { status: { label: "Won" } } }, field: "change_multiple_column_values", payload: { name: "Deal" } },
+      { tool: "monday_create_update", params: { itemId: "9999", body: "Note" }, field: "create_update", payload: {} },
+      { tool: "monday_create_update", params: { itemId: "9999", body: "Note" }, field: "create_update", payload: { body: "Note" } },
+      { tool: "monday_archive_item", params: { itemId: "9999" }, field: "archive_item", payload: {} },
+      { tool: "monday_archive_item", params: { itemId: "9999" }, field: "archive_item", payload: { state: "archived" } },
+    ];
+
+    for (const testCase of cases) {
+      const request: MondayRequest = async () => jsonResponse({ data: { [testCase.field]: testCase.payload } });
+      const client = mondayClient({ Authorization: SECRET_TOKEN }, request);
+      await expect(client.invoke(testCase.tool, testCase.params)).rejects.toMatchObject({
+        status: 502,
+        details: { code: "monday_outcome_unknown" },
+      });
+    }
+  });
 });

@@ -330,6 +330,13 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function hasNonEmptyId(value: Record<string, unknown> | null): value is Record<string, unknown> {
+  if (!value) return false;
+  if (typeof value.id === "string") return value.id.trim().length > 0;
+  if (typeof value.id === "number") return Number.isFinite(value.id);
+  return false;
+}
+
 function extractMondayToken(headers: Record<string, string>): string {
   const raw = Object.entries(headers).find(([key]) => key.toLowerCase() === "authorization")?.[1];
   if (!raw || /[\r\n]/.test(raw)) {
@@ -714,11 +721,11 @@ export function mondayClient(
             : {}),
         });
         const item = asRecord(data.create_item);
-        if (!item) {
+        if (!hasNonEmptyId(item)) {
           throw failure(
             502,
             "monday_outcome_unknown",
-            "monday.com create_item response omitted item details. Inspect monday_list_board_items before retrying.",
+            "monday.com create_item response omitted item ID. Inspect monday_list_board_items before retrying.",
           );
         }
         return { item };
@@ -734,11 +741,11 @@ export function mondayClient(
             : {}),
         });
         const item = asRecord(data.change_multiple_column_values);
-        if (!item) {
+        if (!hasNonEmptyId(item)) {
           throw failure(
             502,
             "monday_outcome_unknown",
-            "monday.com update_item_columns response omitted item details. Inspect monday_get_item before retrying.",
+            "monday.com update_item_columns response omitted item ID. Inspect monday_get_item before retrying.",
           );
         }
         return { item };
@@ -751,11 +758,11 @@ export function mondayClient(
           ...(args.parentId ? { parentId: args.parentId } : {}),
         });
         const update = asRecord(data.create_update);
-        if (!update) {
+        if (!hasNonEmptyId(update)) {
           throw failure(
             502,
             "monday_outcome_unknown",
-            "monday.com create_update response omitted update details. Inspect monday_list_item_updates before retrying.",
+            "monday.com create_update response omitted update ID. Inspect monday_list_item_updates before retrying.",
           );
         }
         return { update };
@@ -766,11 +773,11 @@ export function mondayClient(
           itemId: args.itemId as string,
         });
         const item = asRecord(data.archive_item);
-        if (!item) {
+        if (!hasNonEmptyId(item)) {
           throw failure(
             502,
             "monday_outcome_unknown",
-            "monday.com archive_item response omitted item details. Inspect monday_get_item before retrying.",
+            "monday.com archive_item response omitted item ID. Inspect monday_get_item before retrying.",
           );
         }
         return { item };
