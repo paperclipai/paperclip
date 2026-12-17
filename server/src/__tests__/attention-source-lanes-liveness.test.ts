@@ -138,6 +138,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       strandedRecoveryIssues: [],
       undeliveredToolDeliveries: [],
       runLinkedToolWakes: [],
+      deliveredToolContinuationCandidates: [],
       activeChatEndpoints: [],
     });
   });
@@ -520,6 +521,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       strandedRecoveryIssues: [strandedRow],
       undeliveredToolDeliveries: [deliveryRow],
       runLinkedToolWakes: [runLinkedWakeRow],
+      deliveredToolContinuationCandidates: [deliveryRow],
       activeChatEndpoints: [],
     });
 
@@ -567,6 +569,53 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(callOptions?.preloaded?.strandedRecoveryIssues).toEqual([strandedRow]);
     expect(callOptions?.preloaded?.undeliveredToolDeliveries).toEqual([deliveryRow]);
     expect(callOptions?.preloaded?.runLinkedToolWakes).toEqual([runLinkedWakeRow]);
+    expect(callOptions?.preloaded?.deliveredToolContinuationCandidates).toEqual([deliveryRow]);
     expect(callOptions?.preloaded?.skipUserNames).toBe(true);
+  });
+
+  it("sets loadReviewFacts false for blocked-only reads when reviews resolve empty before blocked roots", async () => {
+    const blockedGate = deferred<Array<Record<string, unknown>>>();
+    mocks.loadBlockedAttentionRootsFast.mockReturnValue(blockedGate.promise);
+
+    const runPromise = loadAttentionSourceLanes({
+      readDb: createFakeReadDb(),
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    blockedGate.resolve([
+      {
+        id: "issue-blocked-only-1",
+        companyId: "company-1",
+        identifier: "DEMO-10",
+        title: "Blocked task",
+        status: "blocked",
+        priority: "medium",
+        parentId: null,
+        reviewPolicy: null,
+        assigneeAgentId: null,
+        assigneeUserId: null,
+        createdByAgentId: null,
+        createdAt: new Date("2026-12-01T00:00:00Z"),
+        updatedAt: new Date("2026-12-01T00:00:00Z"),
+      },
+    ]);
+    await runPromise;
+
+    expect(mocks.loadSharedAttentionLivenessFacts).toHaveBeenCalledWith(
+      expect.anything(),
+      "company-1",
+      { loadActiveChatEndpoints: true, loadReviewFacts: false },
+    );
   });
 });

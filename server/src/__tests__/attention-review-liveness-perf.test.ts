@@ -461,12 +461,152 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
           strandedRecoveryIssues: shared.strandedRecoveryIssues,
           undeliveredToolDeliveries: shared.undeliveredToolDeliveries,
           runLinkedToolWakes: shared.runLinkedToolWakes,
+          deliveredToolContinuationCandidates: shared.deliveredToolContinuationCandidates,
           skipUserNames: true,
         },
       }),
     );
     expect(viaMap.queries).toHaveLength(0);
     expect(viaMap.result.get(reviewIssueId)?.state).toBe("covered");
+  });
+
+  it("keeps 0 DB queries for delivered tool-action continuations on an unbound live run and skips review joins when loadReviewFacts is false", async () => {
+    const { companyId, workerId } = await seedCompany("DTC");
+    const reviewIssueId = await insertIssue({
+      companyId,
+      identifier: "DTC-1",
+      title: "Review with delivered continuation on unbound live run",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+    const unboundRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: unboundRunId,
+      companyId,
+      agentId: workerId,
+      scopeKind: "company",
+      issueId: null,
+      nativeIssueId: null,
+      status: "running",
+      contextSnapshot: {},
+    });
+    const [interaction] = await db
+      .insert(issueThreadInteractions)
+      .values({
+        companyId,
+        issueId: reviewIssueId,
+        kind: "request_confirmation",
+        status: "resolved",
+        title: "Tool review",
+        payload: { version: 1, prompt: "Approve?" },
+      })
+      .returning();
+    const [invocation] = await db
+      .insert(toolInvocations)
+      .values({
+        companyId,
+        agentId: workerId,
+        issueId: reviewIssueId,
+        toolName: "deploy_service",
+        approvalState: "approved",
+        status: "pending",
+      })
+      .returning();
+    const actionRequestId = randomUUID();
+    await db.insert(toolActionRequests).values({
+      id: actionRequestId,
+      companyId,
+      invocationId: invocation!.id,
+      issueId: reviewIssueId,
+      requestedByAgentId: workerId,
+      status: "executing",
+      canonicalArgumentsHash: `hash-${reviewIssueId}`,
+      canonicalArgumentsSummary: { type: "object" } as never,
+    });
+    await db.insert(toolActionDeliveries).values({
+      actionRequestId,
+      companyId,
+      issueId: reviewIssueId,
+      interactionId: interaction!.id,
+      deliveredAt: new Date("2026-07-09T12:00:00.000Z"),
+    });
+    await db.insert(agentWakeupRequests).values({
+      id: randomUUID(),
+      companyId,
+      agentId: workerId,
+      source: "automation",
+      status: "completed",
+      idempotencyKey: `tool-action-response:${actionRequestId}`,
+      runId: unboundRunId,
+      payload: {},
+    });
+
+    const blockedOnly = await captureExecutedSql(() =>
+      loadSharedAttentionLivenessFacts(db, companyId, {
+        loadActiveChatEndpoints: false,
+        loadReviewFacts: false,
+      }),
+    );
+    expect(blockedOnly.result.strandedRecoveryIssues).toBeUndefined();
+    expect(blockedOnly.result.undeliveredToolDeliveries).toBeUndefined();
+    expect(blockedOnly.result.runLinkedToolWakes).toBeUndefined();
+    expect(blockedOnly.result.deliveredToolContinuationCandidates).toBeUndefined();
+    expect(blockedOnly.queries[0] ?? "").not.toContain("tool_action_deliveries");
+    expect(blockedOnly.queries[0] ?? "").not.toContain("stranded_issue_recovery");
+
+    const shared = await loadSharedAttentionLivenessFacts(db, companyId, {
+      loadActiveChatEndpoints: false,
+      loadReviewFacts: true,
+    });
+    expect(shared.runLinkedToolWakes?.map((w) => w.runId)).toContain(unboundRunId);
+    expect(shared.deliveredToolContinuationCandidates?.map((d) => d.id)).toContain(actionRequestId);
+
+    const now = new Date();
+    const reviewRow = {
+      id: reviewIssueId,
+      companyId,
+      identifier: "DTC-1",
+      title: "Review with delivered continuation on unbound live run",
+      status: "in_review",
+      assigneeAgentId: workerId,
+      assigneeUserId: null,
+      createdByAgentId: null,
+      conversationAgentId: null,
+      conversationUserId: null,
+      conversationState: null,
+      executionPolicy: null,
+      executionState: null,
+      monitorNextCheckAt: null,
+      monitorAttemptCount: 0,
+      lastStatusDecisionId: null,
+      updatedAt: now,
+      externalConversationState: null,
+    };
+    const expected = await listIssueReviewAttentionMap(db, companyId, [reviewRow]);
+    const actual = await captureExecutedSql(() =>
+      listIssueReviewAttentionMap(db, companyId, [reviewRow], {
+        preloaded: {
+          reviewIssues: [reviewRow],
+          agents: [{ id: workerId, companyId, name: "Worker", role: "engineer", status: "idle", reportsTo: null }],
+          activeRecoveryActions: [],
+          pendingOrRevisionApprovals: [],
+          pendingInteractions: [],
+          activeRuns: shared.activeRuns,
+          activeWakes: shared.activeWakes,
+          livenessEscalationIssues: shared.livenessEscalationIssues,
+          strandedRecoveryIssues: shared.strandedRecoveryIssues,
+          undeliveredToolDeliveries: shared.undeliveredToolDeliveries,
+          runLinkedToolWakes: shared.runLinkedToolWakes,
+          deliveredToolContinuationCandidates: shared.deliveredToolContinuationCandidates,
+          skipUserNames: true,
+        },
+      }),
+    );
+    expect(actual.queries).toHaveLength(0);
+    expect(actual.result.get(reviewIssueId)?.state).toBe("covered");
+    expect(actual.result.get(reviewIssueId)?.paths.map((p) => ({ kind: p.kind, ref: p.ref }))).toEqual(
+      expected.get(reviewIssueId)?.paths.map((p) => ({ kind: p.kind, ref: p.ref })),
+    );
   });
 
   it("produces identical stranded_issue_recovery and undeliveredToolDeliveries classification between preloaded and un-preloaded paths", async () => {
@@ -558,9 +698,9 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     const shared = await loadSharedAttentionLivenessFacts(db, companyId, {
       loadActiveChatEndpoints: false,
     });
-    expect(shared.strandedRecoveryIssues.map((r) => r.originId)).toContain(strandedCoveredId);
-    expect(shared.strandedRecoveryIssues.map((r) => r.originId)).not.toContain(doneRecoveryStalledId);
-    expect(shared.undeliveredToolDeliveries.map((d) => d.issueId)).toContain(undeliveredCoveredId);
+    expect(shared.strandedRecoveryIssues?.map((r) => r.originId)).toContain(strandedCoveredId);
+    expect(shared.strandedRecoveryIssues?.map((r) => r.originId)).not.toContain(doneRecoveryStalledId);
+    expect(shared.undeliveredToolDeliveries?.map((d) => d.issueId)).toContain(undeliveredCoveredId);
 
     const now = new Date();
     const makeRow = (id: string, identifier: string, title: string) => ({

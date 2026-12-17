@@ -113,6 +113,8 @@ export type ListReviewAttentionOptions = {
     undeliveredToolDeliveries?: readonly ToolDeliveryCandidateFact[];
     /** Complete live-run-linked tool-action continuation wakes for the company. */
     runLinkedToolWakes?: readonly RunLinkedToolWakeFact[];
+    /** Complete delivered `in_review` tool-action delivery candidates referenced by active/run-linked wakes. */
+    deliveredToolContinuationCandidates?: readonly ToolDeliveryCandidateFact[];
     /** Complete active chat endpoints for the company. */
     activeChatEndpoints?: readonly ActiveChatEndpointFact[];
     /** Skip `auth_users` display-name hydration when callers only read review `state`. */
@@ -195,6 +197,7 @@ async function resolveToolReviewContinuationPaths(
   companyActiveRuns: ActiveRunFact[],
   companyActiveWakes: ActiveWakeFact[],
   runLinkedToolWakes: RunLinkedToolWakeFact[],
+  preloadedDeliveredContinuationCandidates?: readonly ToolDeliveryCandidateFact[],
 ) {
   const listedExecutionIds = new Set<string>();
   for (const row of companyActiveRuns) {
@@ -231,16 +234,26 @@ async function resolveToolReviewContinuationPaths(
     extraContinuationRequestIds.push(requestId);
   }
 
-  const deliveredContinuationRows = extraContinuationRequestIds.length > 0
-    ? await queryToolActionDeliveryCandidates(
-        dbOrTx,
-        companyId,
-        and(
-          sql`${toolActionDeliveries.actionRequestId} = any(${sql.param(extraContinuationRequestIds)}::uuid[])`,
-          sql`${toolActionRequests.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
-        ),
-      )
-    : [];
+  const activeReviewIdSet = new Set(activeReviewIds);
+  const extraContinuationRequestIdSet = new Set(extraContinuationRequestIds);
+  const deliveredContinuationRows =
+    extraContinuationRequestIds.length === 0
+      ? []
+      : preloadedDeliveredContinuationCandidates !== undefined
+        ? preloadedDeliveredContinuationCandidates.filter(
+            (row) =>
+              row.companyId === companyId &&
+              extraContinuationRequestIdSet.has(row.id) &&
+              activeReviewIdSet.has(row.requestIssueId ?? row.issueId),
+          )
+        : await queryToolActionDeliveryCandidates(
+            dbOrTx,
+            companyId,
+            and(
+              sql`${toolActionDeliveries.actionRequestId} = any(${sql.param(extraContinuationRequestIds)}::uuid[])`,
+              sql`${toolActionRequests.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
+            ),
+          );
 
   return [...undeliveredRows, ...deliveredContinuationRows]
     .map((row) => {
@@ -615,6 +628,7 @@ export async function listIssueReviewAttentionMap(
               resolvedActiveRuns,
               resolvedActiveWakes,
               resolvedRunLinkedToolWakes,
+              preloaded?.deliveredToolContinuationCandidates,
             );
             setAttrs({ "attention.read.review_liveness.row_count": paths.length });
             return paths;

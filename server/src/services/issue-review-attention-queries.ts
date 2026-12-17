@@ -383,9 +383,11 @@ export async function loadSharedAttentionLivenessFacts(
   companyId: string,
   options: {
     loadActiveChatEndpoints: boolean;
+    loadReviewFacts?: boolean;
   },
 ) {
   const emptyJson = sql<unknown>`'[]'::json`;
+  const loadReviewFacts = options.loadReviewFacts !== false;
   const activeChatEndpointsExpr = options.loadActiveChatEndpoints
     ? sql`(
         select coalesce(json_agg(t), '[]'::json)
@@ -400,6 +402,124 @@ export async function loadSharedAttentionLivenessFacts(
       )`
     : emptyJson;
 
+  const recoveryOriginCondition = loadReviewFacts
+    ? sql`${issues.originKind} IN ('harness_liveness_escalation', 'stranded_issue_recovery')`
+    : sql`${issues.originKind} = 'harness_liveness_escalation'`;
+
+  const runLinkedToolWakesCte = loadReviewFacts
+    ? sql`,
+      _shared_run_linked_tool_wakes as materialized (
+        select
+          w."id",
+          w."runId",
+          w."idempotencyKey",
+          w."toolActionRequestId",
+          tool_action_requests.issue_id as "issueId"
+        from (
+          select
+            agent_wakeup_requests.id as "id",
+            agent_wakeup_requests.run_id as "runId",
+            agent_wakeup_requests.idempotency_key as "idempotencyKey",
+            ${toolActionRequestIdFromKeyExpr(sql`agent_wakeup_requests.idempotency_key`)} as "toolActionRequestId"
+          from _shared_live_runs r
+          inner join agent_wakeup_requests
+            on agent_wakeup_requests.company_id = ${companyId}
+            and agent_wakeup_requests.run_id = r."id"
+            and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
+            and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
+        ) w
+        inner join tool_action_requests
+          on tool_action_requests.id = w."toolActionRequestId"
+          and tool_action_requests.company_id = ${companyId}
+        where w."toolActionRequestId" is not null
+      )`
+    : sql``;
+
+  const undeliveredToolDeliveriesExpr = loadReviewFacts
+    ? sql`(
+        select coalesce(json_agg(t), '[]'::json)
+        from (
+          select
+            tool_action_deliveries.action_request_id as "id",
+            tool_action_deliveries.company_id as "companyId",
+            tool_action_deliveries.issue_id as "issueId",
+            tool_action_requests.issue_id as "requestIssueId",
+            tool_action_requests.requested_by_agent_id as "agentId",
+            tool_action_deliveries.created_at as "createdAt"
+          from tool_action_deliveries
+          inner join tool_action_requests
+            on tool_action_requests.id = tool_action_deliveries.action_request_id
+            and tool_action_requests.company_id = ${companyId}
+          inner join issue_thread_interactions
+            on issue_thread_interactions.id = tool_action_deliveries.interaction_id
+            and issue_thread_interactions.company_id = ${companyId}
+          inner join issues
+            on issues.id = tool_action_deliveries.issue_id
+            and issues.company_id = ${companyId}
+            and issues.status = 'in_review'
+            and issues.assignee_agent_id = tool_action_requests.requested_by_agent_id
+          inner join agents
+            on agents.id = tool_action_requests.requested_by_agent_id
+            and agents.company_id = ${companyId}
+          where tool_action_deliveries.company_id = ${companyId}
+            and tool_action_deliveries.delivered_at is null
+            and issue_thread_interactions.status <> 'pending'
+            and agents.status NOT IN ('paused', 'terminated', 'pending_approval')
+        ) t
+      )`
+    : emptyJson;
+
+  const runLinkedToolWakesExpr = loadReviewFacts
+    ? sql`(
+        select coalesce(json_agg(t), '[]'::json)
+        from (
+          select "id", "runId", "idempotencyKey", "issueId"
+          from _shared_run_linked_tool_wakes
+        ) t
+      )`
+    : emptyJson;
+
+  const deliveredToolContinuationCandidatesExpr = loadReviewFacts
+    ? sql`(
+        select coalesce(json_agg(t), '[]'::json)
+        from (
+          select
+            tool_action_deliveries.action_request_id as "id",
+            tool_action_deliveries.company_id as "companyId",
+            tool_action_deliveries.issue_id as "issueId",
+            tool_action_requests.issue_id as "requestIssueId",
+            tool_action_requests.requested_by_agent_id as "agentId",
+            tool_action_deliveries.created_at as "createdAt"
+          from tool_action_deliveries
+          inner join tool_action_requests
+            on tool_action_requests.id = tool_action_deliveries.action_request_id
+            and tool_action_requests.company_id = ${companyId}
+          inner join issue_thread_interactions
+            on issue_thread_interactions.id = tool_action_deliveries.interaction_id
+            and issue_thread_interactions.company_id = ${companyId}
+          inner join issues
+            on issues.id = tool_action_deliveries.issue_id
+            and issues.company_id = ${companyId}
+            and issues.status = 'in_review'
+            and issues.assignee_agent_id = tool_action_requests.requested_by_agent_id
+          inner join agents
+            on agents.id = tool_action_requests.requested_by_agent_id
+            and agents.company_id = ${companyId}
+          where tool_action_deliveries.company_id = ${companyId}
+            and tool_action_deliveries.delivered_at is not null
+            and tool_action_deliveries.action_request_id in (
+              select w."toolActionRequestId"
+              from _shared_run_linked_tool_wakes w
+              union
+              select ${toolActionRequestIdFromKeyExpr(sql`aw."idempotencyKey"`)}
+              from _shared_active_wakes aw
+              where aw."idempotencyKey" LIKE 'tool-action-response:%'
+                and ${toolActionRequestIdFromKeyExpr(sql`aw."idempotencyKey"`)} is not null
+            )
+        ) t
+      )`
+    : emptyJson;
+
   const [bundle] = await dbOrTx
     .select({
       activeRuns: sql<unknown>`_shared."activeRuns"`,
@@ -407,6 +527,7 @@ export async function loadSharedAttentionLivenessFacts(
       recoveryIssues: sql<unknown>`_shared."recoveryIssues"`,
       undeliveredToolDeliveries: sql<unknown>`_shared."undeliveredToolDeliveries"`,
       runLinkedToolWakes: sql<unknown>`_shared."runLinkedToolWakes"`,
+      deliveredToolContinuationCandidates: sql<unknown>`_shared."deliveredToolContinuationCandidates"`,
       activeChatEndpoints: sql<unknown>`_shared."activeChatEndpoints"`,
     })
     .from(sql`(
@@ -422,7 +543,29 @@ export async function loadSharedAttentionLivenessFacts(
         from ${heartbeatRuns}
         where ${heartbeatRuns.companyId} = ${companyId}
           and ${heartbeatRuns.status} IN ('queued', 'running')
-      )
+      ),
+      _shared_active_wakes as materialized (
+        select
+          ${agentWakeupRequests.id} as "id",
+          ${agentWakeupRequests.companyId} as "companyId",
+          coalesce(
+            ${agentWakeupRequests.payload} ->> 'issueId',
+            ${agentWakeupRequests.payload} ->> 'taskId',
+            ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+            ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+          ) as "issueId",
+          ${agentWakeupRequests.payload} ->> 'issueId' as "payloadIssueId",
+          ${agentWakeupRequests.payload} ->> 'recoveryActionId' as "recoveryActionId",
+          ${agentWakeupRequests.agentId} as "agentId",
+          ${agentWakeupRequests.status} as "status",
+          ${agentWakeupRequests.reason} as "reason",
+          ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+          ${agentWakeupRequests.runId} as "runId",
+          ${agentWakeupRequests.requestedAt} as "createdAt"
+        from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = ${companyId}
+          and ${activeWakeupRequestStatusCondition()}
+      )${runLinkedToolWakesCte}
       select
         (
           select coalesce(json_agg(t), '[]'::json)
@@ -430,28 +573,7 @@ export async function loadSharedAttentionLivenessFacts(
         ) as "activeRuns",
         (
           select coalesce(json_agg(t), '[]'::json)
-          from (
-            select
-              ${agentWakeupRequests.id} as "id",
-              ${agentWakeupRequests.companyId} as "companyId",
-              coalesce(
-                ${agentWakeupRequests.payload} ->> 'issueId',
-                ${agentWakeupRequests.payload} ->> 'taskId',
-                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-              ) as "issueId",
-              ${agentWakeupRequests.payload} ->> 'issueId' as "payloadIssueId",
-              ${agentWakeupRequests.payload} ->> 'recoveryActionId' as "recoveryActionId",
-              ${agentWakeupRequests.agentId} as "agentId",
-              ${agentWakeupRequests.status} as "status",
-              ${agentWakeupRequests.reason} as "reason",
-              ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
-              ${agentWakeupRequests.runId} as "runId",
-              ${agentWakeupRequests.requestedAt} as "createdAt"
-            from ${agentWakeupRequests}
-            where ${agentWakeupRequests.companyId} = ${companyId}
-              and ${activeWakeupRequestStatusCondition()}
-          ) t
+          from _shared_active_wakes t
         ) as "activeWakes",
         (
           select coalesce(json_agg(t), '[]'::json)
@@ -465,70 +587,15 @@ export async function loadSharedAttentionLivenessFacts(
               ${issues.createdAt} as "createdAt"
             from ${issues}
             where ${issues.companyId} = ${companyId}
-              and ${issues.originKind} IN ('harness_liveness_escalation', 'stranded_issue_recovery')
+              and ${recoveryOriginCondition}
               and ${issues.originId} is not null
               and ${visibleIssueCondition()}
               and ${issues.status} NOT IN ('done', 'cancelled')
           ) t
         ) as "recoveryIssues",
-        (
-          select coalesce(json_agg(t), '[]'::json)
-          from (
-            select
-              tool_action_deliveries.action_request_id as "id",
-              tool_action_deliveries.company_id as "companyId",
-              tool_action_deliveries.issue_id as "issueId",
-              tool_action_requests.issue_id as "requestIssueId",
-              tool_action_requests.requested_by_agent_id as "agentId",
-              tool_action_deliveries.created_at as "createdAt"
-            from tool_action_deliveries
-            inner join tool_action_requests
-              on tool_action_requests.id = tool_action_deliveries.action_request_id
-              and tool_action_requests.company_id = ${companyId}
-            inner join issue_thread_interactions
-              on issue_thread_interactions.id = tool_action_deliveries.interaction_id
-              and issue_thread_interactions.company_id = ${companyId}
-            inner join issues
-              on issues.id = tool_action_deliveries.issue_id
-              and issues.company_id = ${companyId}
-              and issues.status = 'in_review'
-              and issues.assignee_agent_id = tool_action_requests.requested_by_agent_id
-            inner join agents
-              on agents.id = tool_action_requests.requested_by_agent_id
-              and agents.company_id = ${companyId}
-            where tool_action_deliveries.company_id = ${companyId}
-              and tool_action_deliveries.delivered_at is null
-              and issue_thread_interactions.status <> 'pending'
-              and agents.status NOT IN ('paused', 'terminated', 'pending_approval')
-          ) t
-        ) as "undeliveredToolDeliveries",
-        (
-          select coalesce(json_agg(t), '[]'::json)
-          from (
-            select
-              w."id",
-              w."runId",
-              w."idempotencyKey",
-              tool_action_requests.issue_id as "issueId"
-            from (
-              select
-                agent_wakeup_requests.id as "id",
-                agent_wakeup_requests.run_id as "runId",
-                agent_wakeup_requests.idempotency_key as "idempotencyKey",
-                ${toolActionRequestIdFromKeyExpr(sql`agent_wakeup_requests.idempotency_key`)} as "toolActionRequestId"
-              from _shared_live_runs r
-              inner join agent_wakeup_requests
-                on agent_wakeup_requests.company_id = ${companyId}
-                and agent_wakeup_requests.run_id = r."id"
-                and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
-                and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
-            ) w
-            inner join tool_action_requests
-              on tool_action_requests.id = w."toolActionRequestId"
-              and tool_action_requests.company_id = ${companyId}
-            where w."toolActionRequestId" is not null
-          ) t
-        ) as "runLinkedToolWakes",
+        ${undeliveredToolDeliveriesExpr} as "undeliveredToolDeliveries",
+        ${runLinkedToolWakesExpr} as "runLinkedToolWakes",
+        ${deliveredToolContinuationCandidatesExpr} as "deliveredToolContinuationCandidates",
         ${activeChatEndpointsExpr} as "activeChatEndpoints"
     ) as _shared`);
 
@@ -556,14 +623,24 @@ export async function loadSharedAttentionLivenessFacts(
       createdAt: parseJsonDate(row.createdAt),
     })),
     livenessEscalationIssues,
-    strandedRecoveryIssues,
-    undeliveredToolDeliveries: parseJsonArray<RawWithDate<ToolDeliveryCandidateFact>>(
-      bundle?.undeliveredToolDeliveries,
-    ).map((row) => ({
-      ...row,
-      createdAt: parseJsonDate(row.createdAt),
-    })),
-    runLinkedToolWakes: parseJsonArray<RunLinkedToolWakeFact>(bundle?.runLinkedToolWakes),
+    strandedRecoveryIssues: loadReviewFacts ? strandedRecoveryIssues : undefined,
+    undeliveredToolDeliveries: loadReviewFacts
+      ? parseJsonArray<RawWithDate<ToolDeliveryCandidateFact>>(bundle?.undeliveredToolDeliveries).map((row) => ({
+          ...row,
+          createdAt: parseJsonDate(row.createdAt),
+        }))
+      : undefined,
+    runLinkedToolWakes: loadReviewFacts
+      ? parseJsonArray<RunLinkedToolWakeFact>(bundle?.runLinkedToolWakes)
+      : undefined,
+    deliveredToolContinuationCandidates: loadReviewFacts
+      ? parseJsonArray<RawWithDate<ToolDeliveryCandidateFact>>(bundle?.deliveredToolContinuationCandidates).map(
+          (row) => ({
+            ...row,
+            createdAt: parseJsonDate(row.createdAt),
+          }),
+        )
+      : undefined,
     activeChatEndpoints: options.loadActiveChatEndpoints
       ? parseJsonArray<ActiveChatEndpointFact>(bundle?.activeChatEndpoints)
       : undefined,
