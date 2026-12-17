@@ -242,17 +242,31 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     const agentId = req.query.agentId;
     if (agentId !== undefined && !z.string().uuid().safeParse(agentId).success)
       throw unprocessable("Invalid agent ID");
-    const accounts = await filterConnectionManagementRows(db, req, "connections:read", await service.list(
-      companyId, currentUserId, agentId as string | undefined,
-    ), account => ({ connectionId: account.id }));
     const viewer = (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)
       ?.some(m => m.companyId === companyId && m.membershipRole === "viewer");
     const management = connectionManagementService(db);
     const context = connectionRequestContext(req);
-    const personalDefaultCapability = req.actor.type === "board" ? !viewer && (await management.capability(req.actor, "connections:configure", {
-      type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
-      operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
-    }, { mutation: false, readContext: context })).allowed : undefined;
+    const rawAccountsPromise = service.list(
+      companyId, currentUserId, agentId as string | undefined,
+    );
+    const [accounts, selectablePools, personalDefaultCapability, listedPluginProviders, canManageConnections] = await Promise.all([
+      rawAccountsPromise.then(rawAccounts =>
+        filterConnectionManagementRows(db, req, "connections:read", rawAccounts, account => ({ connectionId: account.id })),
+      ),
+      rawAccountsPromise
+        .then(rawAccounts => pools.selectable(companyId, currentUserId, rawAccounts))
+        .then(rows => filterConnectionManagementRows(db, req, "connections:read", rows, pool => ({ connectionId: pool.id }))),
+      req.actor.type === "board"
+        ? viewer
+          ? Promise.resolve(false)
+          : management.capability(req.actor, "connections:configure", {
+              type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
+              operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
+            }, { mutation: false, readContext: context }).then(decision => decision.allowed)
+        : Promise.resolve(undefined),
+      pluginProviders.listProviders(),
+      canManageAiConnections(db, req, companyId),
+    ]);
     const connections = accounts.map(account => ({
       ...account,
       ...(personalDefaultCapability === undefined ? {} : {
@@ -261,9 +275,9 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     }));
     res.json({
       currentUserId,
-      pools: await filterConnectionManagementRows(db, req, "connections:read", await pools.selectable(companyId, currentUserId), pool => ({ connectionId: pool.id })),
-      pluginProviders: await pluginProviders.listProviders(),
-      canManageConnections: await canManageAiConnections(db, req, companyId),
+      pools: selectablePools,
+      pluginProviders: listedPluginProviders,
+      canManageConnections,
       connections,
     } satisfies AiConnectionList);
   });
