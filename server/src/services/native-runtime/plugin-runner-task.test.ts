@@ -30,6 +30,20 @@ vi.mock("ws", async importOriginal => {
 });
 const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
 vi.mock("../../realtime/runner-prp-outbound.js", () => ({ connectRunnerPrpIngress: ingress.connect }));
+const timerDelays = vi.hoisted(() => ({ capture: null as number[] | null }));
+vi.mock("node:timers/promises", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:timers/promises")>();
+  return {
+    ...actual,
+    setTimeout: (ms?: number, value?: unknown, options?: unknown) => {
+      if (timerDelays.capture && typeof ms === "number") {
+        timerDelays.capture.push(ms);
+        return Promise.resolve(value);
+      }
+      return actual.setTimeout(ms, value as never, options as never);
+    },
+  };
+});
 
 class FakeSocket extends EventEmitter {
   readyState: number = WebSocket.CONNECTING;
@@ -1715,48 +1729,51 @@ describe("verifyPluginRunnerTaskReattachment", () => {
   });
 
   it("polls startup status with fast exponential backoff when pollMs is omitted", async () => {
-    const statusTimes: number[] = [];
-    const task = vi.fn(async (operation: any): Promise<unknown> => {
-      if (operation.kind === "check_project_auth") {
-        return { kind: "project_auth", taskId: "task", allowed: true, provider: operation.provider, configurationId: operation.configurationId };
-      }
-      if (operation.kind === "prepare") {
-        return { kind: "prepared", taskId: "task", launch: { configurationId: "configuration", requirementsDigest: `sha256:${"a".repeat(64)}`, provider: { kind: "codex" } } };
-      }
-      if (operation.kind === "submit") return { kind: "accepted", taskId: "task" };
-      if (operation.kind === "status") {
-        statusTimes.push(Date.now());
-        // Return starting for 3 polls (backoff delays: 50ms, 100ms, 200ms = ~350ms total vs 1500ms flat),
-        // then running on the 4th poll.
-        const running = statusTimes.length >= 4;
-        return { kind: "status", taskId: "task", phase: running ? "running" : "starting", executionStopped: false, sessionStateAvailable: false };
-      }
-      if (operation.kind === "connection") {
-        return { kind: "connection", taskId: "task", endpoint: { kind: "authenticated_websocket", websocketUrl: "wss://fixture.example.test/connect", generation: "fixture", secretHeaders: [] } };
-      }
-      return { kind: "accepted", taskId: "task" };
-    });
-    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: vi.fn(async () => {}) });
+    const recordedDelays: number[] = [];
+    timerDelays.capture = recordedDelays;
+    try {
+      let statusCalls = 0;
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "check_project_auth") {
+          return { kind: "project_auth", taskId: "task", allowed: true, provider: operation.provider, configurationId: operation.configurationId };
+        }
+        if (operation.kind === "prepare") {
+          return { kind: "prepared", taskId: "task", launch: { configurationId: "configuration", requirementsDigest: `sha256:${"a".repeat(64)}`, provider: { kind: "codex" } } };
+        }
+        if (operation.kind === "submit") return { kind: "accepted", taskId: "task" };
+        if (operation.kind === "status") {
+          statusCalls += 1;
+          // Return starting for 6 polls to exercise the full [50, 100, 200, 350, 500] ramp and 500ms cap,
+          // then running on the 7th poll.
+          const running = statusCalls >= 7;
+          return { kind: "status", taskId: "task", phase: running ? "running" : "starting", executionStopped: false, sessionStateAvailable: false };
+        }
+        if (operation.kind === "connection") {
+          return { kind: "connection", taskId: "task", endpoint: { kind: "authenticated_websocket", websocketUrl: "wss://fixture.example.test/connect", generation: "fixture", secretHeaders: [] } };
+        }
+        return { kind: "accepted", taskId: "task" };
+      });
+      ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: vi.fn(async () => {}) });
 
-    const owner = createPluginRunnerTaskOwner({
-      taskId: "task",
-      task,
-      projectIds: [],
-      harness: "codex",
-      projectAuthCheckVersion: 1,
-    });
-    await prepare(owner);
-    const registration = await owner.registration({} as never, "run");
-    owner.launcher(launchSpec());
-    registration.activate();
-    await registration.ready();
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: [],
+        harness: "codex",
+        projectAuthCheckVersion: 1,
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      owner.launcher(launchSpec());
+      registration.activate();
+      await registration.ready();
 
-    expect(statusTimes).toHaveLength(4);
-    const totalPollMs = statusTimes[3]! - statusTimes[0]!;
-    // 50 + 100 + 200 = 350ms nominal; must be far below the old flat 3 * 500ms = 1500ms.
-    expect(totalPollMs).toBeGreaterThanOrEqual(300);
-    expect(totalPollMs).toBeLessThan(1100);
+      expect(statusCalls).toBe(7);
+      expect(recordedDelays).toEqual([50, 100, 200, 350, 500, 500]);
 
-    await registration.release("detach");
+      await registration.release("detach");
+    } finally {
+      timerDelays.capture = null;
+    }
   });
 });
