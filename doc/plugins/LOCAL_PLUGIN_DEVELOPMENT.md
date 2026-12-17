@@ -205,6 +205,7 @@ The package's own build scripts still own compilation. Paperclip does not compil
 Both go through the same install endpoint, but they mean different things:
 
 - **Local path plugins are trusted local code.** Paperclip executes worker code from disk under the same trust boundary as the rest of the running instance. This is meant for developing or operating a plugin against a checkout you control. There is no signature check, no sandboxing of worker code, and no provenance metadata beyond the path. Do not install local-path plugins you did not write.
+- **Install local path plugins at boot.** On a self-hosted instance, set `PAPERCLIP_LOCAL_PLUGIN_AUTOINSTALL` to absolute plugin folders separated by `:`. At each start, before plugins load, the server installs each folder that is not installed yet and marks it `ready`. It needs no user and no HTTP call. A plugin that is already present is left as it is, except that a new version in the folder updates the stored manifest and a plugin in `error` goes back to `ready`. An uninstalled plugin stays uninstalled. A bad folder logs an error and the server still starts.
 - **npm packages are the deployable artifact.** `paperclipai plugin install @acme/plugin-foo` (optionally `--version 1.2.3`) installs from your configured npm registry, version-pins, and produces an install record that other operators can reproduce. Ship plugins this way.
 
 When you are done iterating locally, publish the package and reinstall the npm-package form so the install reflects what you will ship.
