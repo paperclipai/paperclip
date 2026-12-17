@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
@@ -1796,8 +1797,8 @@ function ItemVerdictsCard({
                 "min-w-24 justify-center capitalize",
                 verdict === "approve" &&
                   (draft?.verdict === verdict
-                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-                    : "border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"),
+                    ? uiStyle("border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300", "border-success/30 bg-success-surface text-success hover:bg-success/15")
+                    : uiStyle("border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300", "border-success/30 text-success hover:bg-success/15")),
                 verdict === "reject" &&
                   (draft?.verdict === verdict
                     ? "border-destructive/60 bg-destructive/15 text-destructive hover:bg-destructive/20"

@@ -10,6 +10,9 @@ import { Identity } from "../Identity";
 import { HighlightedText, type HighlightedTextProps } from "./HighlightedText";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
+
+const SEARCH_PREVIEW_THUMBNAIL_PX = 256;
 
 type SnippetStyle = {
   Icon: ComponentType<SVGProps<SVGSVGElement>>;
@@ -149,7 +152,7 @@ function SearchResultRowImpl({
           {updated ? <span className="text-xs tabular-nums text-muted-foreground">{updated}</span> : null}
           {result.previewImageUrl ? (
             <img
-              src={result.previewImageUrl}
+              src={withArtifactThumbnailSize(result.previewImageUrl, SEARCH_PREVIEW_THUMBNAIL_PX) ?? result.previewImageUrl}
               alt=""
               loading="lazy"
               decoding="async"
@@ -222,7 +225,7 @@ function SearchResultRowImpl({
           ) : null}
           {previewImageUrl ? (
             <img
-              src={previewImageUrl}
+              src={withArtifactThumbnailSize(previewImageUrl, SEARCH_PREVIEW_THUMBNAIL_PX) ?? previewImageUrl}
               alt=""
               loading="lazy"
               decoding="async"

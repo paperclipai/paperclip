@@ -20,11 +20,19 @@ import {
   type MentionOption,
 } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
+import {
+  stripArtifactThumbnailSize,
+  withArtifactThumbnailSize,
+} from "@/components/artifacts/thumbnail-url";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { formatRecordByteSize } from "./record-utils";
 
 const RECORD_DOCUMENT_CONTENT_CLASS =
   "paperclip-edit-in-place-content min-h-(--sz-220px) text-sm leading-7";
+
+function resolveRecordMarkdownImageSrc(src: string): string {
+  return withArtifactThumbnailSize(src, 512) ?? src;
+}
 
 interface RecordDocumentSectionProps {
   recordId: string;
@@ -264,20 +272,24 @@ export function RecordDocumentSection({
   };
 
   const handleImageClick = (src: string) => {
-    const matched = attachmentByContentPath.get(src);
+    const normalizedSrc = stripArtifactThumbnailSize(src);
+    const matched =
+      attachmentByContentPath.get(src) ??
+      attachmentByContentPath.get(normalizedSrc);
     if (matched) {
       setPreviewAttachment(matched);
       return;
     }
+    const filenameSegment = normalizedSrc.split(/[?#]/, 1)[0]?.split("/").pop();
     setPreviewAttachment({
-      id: src,
-      assetId: src,
+      id: normalizedSrc,
+      assetId: normalizedSrc,
       columnId: null,
-      filename: src.split("/").pop() || "Image",
+      filename: filenameSegment || "Image",
       contentType: "image/png",
       byteSize: 0,
       mediaKind: "image",
-      contentPath: src,
+      contentPath: normalizedSrc,
       createdAt: "",
     });
   };
@@ -419,6 +431,7 @@ export function RecordDocumentSection({
             <MarkdownBody
               className="paperclip-edit-in-place-content text-sm leading-7"
               linkIssueReferences
+              resolveImageSrc={resolveRecordMarkdownImageSrc}
               onImageClick={handleImageClick}
             >
               {savedBody}
@@ -477,8 +490,10 @@ export function RecordDocumentSection({
                       className="block w-full bg-muted/20 p-2"
                     >
                       <img
-                        src={att.contentPath}
+                        src={withArtifactThumbnailSize(att.contentPath, 512) ?? att.contentPath}
                         alt={att.filename}
+                        loading="lazy"
+                        decoding="async"
                         className="mx-auto max-h-80 w-auto max-w-full rounded object-contain"
                       />
                     </button>

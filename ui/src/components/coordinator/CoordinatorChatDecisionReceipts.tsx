@@ -1,9 +1,10 @@
 import { useMemo } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import type { DecisionHistoryItem, DecisionHistoryPage } from "@paperclipai/shared";
 import { ArrowUpRight, Check, MessageSquare, RotateCcw, X } from "lucide-react";
 import { Link } from "@/lib/router";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,16 +13,19 @@ import {
 } from "./CoordinatorChatTaskHandoffs";
 
 export function useCoordinatorChatDecisionReceipts(issueId: string | null, conversationMode: boolean | undefined) {
+  const queryClient = useQueryClient();
+  const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
   const query = useInfiniteQuery({
-    queryKey: ["issues", "decision-receipts", issueId, userId],
-    enabled: enabled && !!issueId && !!userId && conversationMode === true,
+    queryKey: ["issues", "decision-receipts", canonicalIssueId, userId],
+    enabled: enabled && !!canonicalIssueId && !!userId && conversationMode === true,
     staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: "100" });
       if (pageParam) params.set("cursor", pageParam);
-      const path = `/issues/${issueId}/decision-receipts?${params}`;
+      const path = `/issues/${canonicalIssueId}/decision-receipts?${params}`;
       return getViewerScopedChatProjection<DecisionHistoryPage>(path, userId!, signal);
     },
     getNextPageParam: page => page.nextCursor,

@@ -281,7 +281,8 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "request_human_input",
     title: "Request structured human input",
-    description: "Create a typed, durable interaction on the active task.",
+    description:
+      "Create a typed, durable interaction on the active task. Always include Markdown links to any Paperclip Records (using their returned `href`), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed `![alt](url)` image previews when asking the human to compare or approve visual assets.",
     effect: "write",
     allowedModes: ALL_MODES,
     inputSchema: object(
@@ -297,7 +298,10 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
           ],
         },
         title: text("Interaction card title.", REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH),
-        prompt: text("Question or decision prompt.", REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH),
+        prompt: text(
+          "Question or decision prompt (supports Markdown links, issue refs, and inline image previews).",
+          REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
+        ),
         payload: openObject,
         resolverPolicy: { const: "human_only", description: 'Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind "questions" (omit resolverPolicy for questions).' },
         targetRevisionId: nullableText(

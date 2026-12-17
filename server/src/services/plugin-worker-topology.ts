@@ -48,6 +48,7 @@ export type PluginTopologyManifestInput = Pick<PaperclipPluginManifestV1, "id"> 
       | "apiRoutes"
       | "workspaceProvider"
       | "aiConnectionRouter"
+      | "aiProvider"
       | "ui"
     >
   >;

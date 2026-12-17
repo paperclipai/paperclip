@@ -2818,7 +2818,7 @@ function renderPaperclipWakePromptBody(
         "[issue description truncated; fetch the issue for the full brief]",
       );
     }
-  } else if (issueDescription !== null && resumeOmitsIssueDescription) {
+  } else if (issueDescription !== null && resumeOmitsIssueDescription && !externalChatReaderTurn) {
     lines.push(
       "- issue description: omitted from this resume delta; fetch the issue if you need the latest brief",
     );

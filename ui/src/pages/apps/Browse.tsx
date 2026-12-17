@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
@@ -108,7 +109,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity, findComposioCatalogApp, type AggregatorAppCatalogEntry } from "@paperclipai/shared/aggregator-app-catalog";
+import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity, findComposioCatalogApp, type AggregatorAppCatalogEntry, type AppCatalogAggregator } from "@paperclipai/shared/aggregator-app-catalog";
 import { AggregatorConnectDialog, aggregatorAppConnectHref } from "./AggregatorConnectDialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
@@ -171,11 +172,76 @@ function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry):
 
 export const CATALOG_PAGE_SIZE = 50;
 const BROWSE_QUERY_STALE_TIME_MS = 30_000;
-const AGGREGATOR_SYNC_INTERVAL_MS = 60_000;
+const AGGREGATOR_ACCOUNTS_POLL_MS = 60_000;
+const AGGREGATOR_WARM_SYNC_INTERVAL_MS = 5 * 60_000;
 const aggregatorSyncRetry = retryTransientOnly(0);
 
+const AGGREGATOR_PROVIDERS_BY_IDENTITY: Map<string, Set<AppCatalogAggregator>> = (() => {
+  const map = new Map<string, Set<AppCatalogAggregator>>();
+  for (const app of AGGREGATOR_APP_CATALOG) {
+    for (const alias of [app.name, app.slug, ...app.aliases]) {
+      const identity = aggregatorAppIdentity(alias);
+      let providers = map.get(identity);
+      if (!providers) {
+        providers = new Set();
+        map.set(identity, providers);
+      }
+      for (const route of app.routes) providers.add(route.provider);
+    }
+  }
+  return map;
+})();
+
+function isAggregatorGatewayRelevantToPlugin(
+  connection: ToolConnection,
+  pluginKey: string | undefined,
+  openRowSlug: string | undefined,
+  openEntryName: string | undefined,
+): boolean {
+  if (!pluginKey) return true;
+  const provider = appConnectionSourceSlug(connection);
+  if (isAppAggregator(openRowSlug ?? "")) {
+    return provider === openRowSlug;
+  }
+  if (pluginKey.startsWith("application:")) {
+    return connection.applicationId === pluginKey.slice("application:".length);
+  }
+  if (pluginKey.startsWith("network:")) {
+    return false;
+  }
+  // Custom Executor integrations are discovered dynamically from observed accounts,
+  // so an active Executor gateway can back any gallery or aggregator plugin page.
+  if (provider === "executor") {
+    return true;
+  }
+  if (!provider) return false;
+  if (pluginKey.startsWith("aggregator:")) {
+    const aggregatorSlug = pluginKey.slice("aggregator:".length);
+    // Discovered non-catalog toolkits (e.g. arcade:<connectionId>:<toolkit>) bind
+    // directly to a single gateway connection rather than a static catalog identity.
+    const connectionBound = aggregatorSlug.match(/^(composio|arcade|executor):([^:]+):/);
+    if (connectionBound) {
+      return connectionBound[1] === provider && connectionBound[2] === connection.id;
+    }
+  }
+  const lookupKeys = [
+    pluginKey.startsWith("aggregator:") ? pluginKey.slice("aggregator:".length) : openRowSlug,
+    openEntryName,
+  ].filter((value): value is string => Boolean(value));
+  return lookupKeys.some((value) =>
+    AGGREGATOR_PROVIDERS_BY_IDENTITY.get(aggregatorAppIdentity(value))?.has(provider as AppCatalogAggregator) === true,
+  );
+}
+
+function shouldAutoSyncAggregatorForPlugin(pluginKey: string | undefined): boolean {
+  if (!pluginKey) return true;
+  if (pluginKey.startsWith("aggregator:")) return true;
+  const gallerySlug = pluginKey.match(/^gallery:(.+)$/)?.[1];
+  return gallerySlug !== undefined && isAppAggregator(gallerySlug);
+}
+
 function aggregatorAccountsRefetchInterval(query: { state: { data?: AggregatorAppsResponse } }): number {
-  return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_SYNC_INTERVAL_MS;
+  return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_ACCOUNTS_POLL_MS;
 }
 
 function aggregatorLastCompletedAtMs(data: AggregatorAppsResponse | undefined): number | undefined {
@@ -187,7 +253,7 @@ function aggregatorLastCompletedAtMs(data: AggregatorAppsResponse | undefined): 
 function isAggregatorSyncFresh(completedAtMs: number | undefined, nowMs = Date.now()): boolean {
   if (completedAtMs === undefined) return false;
   const elapsed = nowMs - completedAtMs;
-  return elapsed >= 0 && elapsed < AGGREGATOR_SYNC_INTERVAL_MS;
+  return elapsed >= 0 && elapsed < AGGREGATOR_WARM_SYNC_INTERVAL_MS;
 }
 
 /** Hand-picked for the "New and noteworthy" shelf; the catalog has no added-on date to sort by. */
@@ -270,7 +336,7 @@ function chatConnectHref(
 
 function connectHrefFor(entry: AppGalleryDisplayEntry): string | null {
   const slug = appDefinitionSlug(entry);
-  if (entry.aiConnectionRouter) return appSourceConnectHref(slug);
+  if (entry.aiConnectionRouter || entry.aiProvider) return appSourceConnectHref(slug);
   const definition = getAppStoreDefinition(slug);
   return appSupportsToolCatalogSetup(definition)
     ? appSourceConnectHref(slug)
@@ -416,7 +482,10 @@ function connectorAction(
     if (row.entry && applicationId) {
       return {
         label: "Add account",
-        href: additionalConnectionHref(row.entry, applicationId),
+        href: row.entry.availability?.available === false ? null : additionalConnectionHref(row.entry, applicationId),
+        ...(row.entry.availability?.available === false && row.entry.availability.reason
+          ? { title: row.entry.availability.reason }
+          : {}),
       };
     }
     return {
@@ -568,12 +637,21 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const applicationsView = useQueryView(applicationsQuery);
   const connectionsView = useQueryView(connectionsQuery);
   const chatEndpointsView = useQueryView(chatEndpointsQuery);
+  const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
+  const openEntryName = useMemo(() => {
+    if (!openRowSlug) return undefined;
+    const galleryEntry = (galleryQuery.data?.apps ?? []).find((entry) => appDefinitionSlug(entry) === openRowSlug);
+    if (galleryEntry) return appDefinitionName(galleryEntry);
+    const definition = getConnectableAppDefinition(openRowSlug);
+    return definition ? appDefinitionName(definition) : undefined;
+  }, [galleryQuery.data, openRowSlug]);
   const aggregatorGateways = useMemo(() => (connectionsQuery.data?.connections ?? []).filter(connection =>
     isAppAggregator(appConnectionSourceSlug(connection)) && connection.transport === "mcp_remote" &&
     connection.status !== "archived" && !isRetiredComposioConnection(connection)), [connectionsQuery.data]);
   const aggregatorAccountQueryConfigs = useMemo(() => aggregatorGateways.map(connection => {
     const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
     const syncKey = [...accountsKey, "sync"] as const;
+    const relevant = isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName);
     return {
       queryKey: accountsKey,
       queryFn: async ({ signal }: { signal: AbortSignal }) => {
@@ -589,19 +667,21 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         }
         return data;
       },
-      enabled: identitySettled,
-      staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
-      refetchOnWindowFocus: true as const,
+      enabled: identitySettled && relevant,
+      staleTime: AGGREGATOR_ACCOUNTS_POLL_MS,
+      refetchOnWindowFocus: false as const,
       refetchInterval: aggregatorAccountsRefetchInterval,
     };
-  }), [aggregatorGateways, viewingUserId, identitySettled, queryClient]);
+  }), [aggregatorGateways, viewingUserId, identitySettled, pluginKey, openRowSlug, openEntryName, queryClient]);
   const aggregatorAccountsQueries = useQueries({ queries: aggregatorAccountQueryConfigs });
   const aggregatorSyncReadyMeta = useShallowStableItems(
-    aggregatorGateways.map((_, index) => {
+    aggregatorGateways.map((connection, index) => {
       const accountQuery = aggregatorAccountsQueries[index];
       const data = accountQuery?.data;
       const enabled =
-        identitySettled
+        shouldAutoSyncAggregatorForPlugin(pluginKey)
+        && isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
+        && identitySettled
         && accountQuery?.isSuccess === true
         && data?.discovery.availability === "available"
         && data.sync.status !== "syncing";
@@ -633,10 +713,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         ? () => queryClient.getQueryData<AggregatorAppsResponse>(accountsKey)
         : undefined,
       initialDataUpdatedAt: freshCompletedAtMs,
-      staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
-      refetchInterval: AGGREGATOR_SYNC_INTERVAL_MS,
+      staleTime: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
+      refetchInterval: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
       refetchOnWindowFocus: false as const,
-      // Every attempt starts an upstream account sync; the 60s poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
+      // Every attempt starts an upstream account sync; the 5-minute poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
       retry: aggregatorSyncRetry,
     };
   }), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
@@ -1022,7 +1102,6 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   ]);
 
   // A saved gallery link can outlive its row when a feature or setup method becomes unavailable.
-  const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
   const openRow = pluginKey
     ? rows.find((row) => row.key === pluginKey) ?? rows.find((row) => row.slug === openRowSlug)
     : null;
@@ -1878,7 +1957,7 @@ function ConnectionStatusIcon({ state }: { state: ConnectionState }) {
   if (state.kind === "connected") {
     return (
       <span
-        className="mt-0.5 text-emerald-600 dark:text-emerald-400"
+        className={uiStyle("mt-0.5 text-emerald-600 dark:text-emerald-400", "mt-0.5 text-success")}
         title={state.label}
       >
         <Check className="h-4 w-4" aria-hidden="true" />
@@ -1897,7 +1976,7 @@ function ConnectionStatusIcon({ state }: { state: ConnectionState }) {
   if (state.kind === "draft") {
     return (
       <span
-        className="mt-0.5 text-amber-600 dark:text-amber-400"
+        className={uiStyle("mt-0.5 text-amber-600 dark:text-amber-400", "mt-0.5 text-warning")}
         title={state.label}
       >
         <Clock3 className="h-4 w-4" aria-hidden="true" />

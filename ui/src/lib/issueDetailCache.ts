@@ -153,8 +153,14 @@ export function seedIssueDetailProjections(
     return state.data === null || now - state.dataUpdatedAt >= ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS;
   };
   const planKey = [...queryKeys.issues.documents(issue.id), "plan"];
-  if (issue.planDocument !== undefined && canSeedProjection(planKey)) {
-    queryClient.setQueryData(planKey, issue.planDocument, setOptions);
+  const seededPlan =
+    issue.planDocument !== undefined
+      ? issue.planDocument
+      : Array.isArray(issue.documentSummaries) && !issue.documentSummaries.some((doc) => doc.key === "plan")
+        ? null
+        : undefined;
+  if (seededPlan !== undefined && canSeedProjection(planKey)) {
+    queryClient.setQueryData(planKey, seededPlan, setOptions);
   }
   if (issue.workProducts !== undefined) {
     for (const ref of collectIssueRefs(issueRef, issue)) {

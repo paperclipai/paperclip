@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn, formatDateTime } from "@/lib/utils";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { formatRecordByteSize } from "./record-utils";
 
 export interface RecordMediaPreviewDialogProps {
@@ -291,7 +292,7 @@ export function RecordMediaPreviewDialog({
                   >
                     {item.mediaKind === "image" ? (
                       <img
-                        src={item.contentPath}
+                        src={withArtifactThumbnailSize(item.contentPath, 128) ?? item.contentPath}
                         alt=""
                         loading="lazy"
                         decoding="async"

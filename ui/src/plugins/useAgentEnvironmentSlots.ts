@@ -5,6 +5,11 @@ import { agentsApi } from "@/api/agents";
 import { environmentsApi } from "@/api/environments";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryViewKind } from "@/components/QueryView";
+import {
+  AGENT_DETAIL_STALE_TIME_MS,
+  agentDetailQueryKey,
+  fetchAgentDetailWithAliases,
+} from "@/lib/agent-detail-query";
 import { queryKeys } from "@/lib/queryKeys";
 import type { ResolvedPluginSlot } from "./slots";
 
@@ -41,14 +46,14 @@ export function useRosterOrDetailAgents(
   const rosterInFlight = roster.fetchStatus === "fetching";
   const detailQueries = useQueries({
     queries: agentIds.map((id) => {
-      const detailKey = [...queryKeys.agents.detail(id), companyId ?? null] as const;
+      const detailKey = agentDetailQueryKey(id, companyId);
       const detailState = enabled ? queryClient.getQueryState<Agent>(detailKey) : undefined;
       const hasUsableCachedDetail = Boolean(
         detailState && detailState.data !== undefined && !detailState.isInvalidated,
       );
       return {
         queryKey: detailKey,
-        queryFn: () => agentsApi.get(id, companyId!),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, id, companyId),
         enabled: Boolean(
           enabled
           && companyId
@@ -56,7 +61,8 @@ export function useRosterOrDetailAgents(
           && !rosterAgentsById.has(id)
           && (hasUsableCachedDetail || !rosterInFlight),
         ),
-        staleTime: 60_000,
+        staleTime: AGENT_DETAIL_STALE_TIME_MS,
+        refetchOnWindowFocus: false,
       };
     }),
   });
@@ -67,7 +73,7 @@ export function useRosterOrDetailAgents(
     for (let index = 0; index < agentIds.length; index += 1) {
       const id = agentIds[index]!;
       const detailQuery = detailQueries[index];
-      const detailKey = [...queryKeys.agents.detail(id), companyId] as const;
+      const detailKey = agentDetailQueryKey(id, companyId);
       const detailState = queryClient.getQueryState<Agent>(detailKey);
       const detailAgent =
         detailQuery && queryViewKind(detailQuery) !== "error" && detailQuery.data?.companyId === companyId

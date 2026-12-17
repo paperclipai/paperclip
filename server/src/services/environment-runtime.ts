@@ -3,6 +3,7 @@ import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
+import { warmHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
@@ -79,7 +80,8 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady, isSshTransportFailure } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure, readSshWorkspacePathRefusal } from "@paperclipai/adapter-utils/ssh";
+import { SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -508,6 +510,11 @@ export interface EnvironmentDriverAcquireInput {
    * configured default adapter.
    */
   adapterType: string | null;
+  /**
+   * The harness of a new Runner run. A plugin Runner-task driver may have to run
+   * it one turn at a time. Unset for a run that recovers its admitted lifecycle.
+   */
+  newRunHarness?: string;
   /** Resolve an immutable provider snapshot identity for an explicit platform probe. */
   resolveSnapshotIdentity?: boolean;
   /**
@@ -1304,6 +1311,10 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         // here means the host was unreachable or dropped the session before
         // any agent work. The closed errno lets lease acquisition retry it
         // like any other environment provider outage.
+        // A path that the SSH user cannot create or enter is the owner's
+        // configuration, and every retry repeats the same refusal.
+        const pathRefusal = readSshWorkspacePathRefusal(err);
+        if (pathRefusal !== null) throw new SshWorkspacePathUnavailableError(parsed.config.remoteWorkspacePath, pathRefusal, err);
         if (!isSshTransportFailure(err)) throw err;
         throw Object.assign(
           new Error(`SSH connection to the environment host failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err }),
@@ -3817,6 +3828,7 @@ function createPluginEnvironmentDriver(
         Boolean(input.issueId) &&
         Boolean(input.agentId) &&
         Boolean(input.heartbeatRunId);
+      const mayHoldRetainedTask = mayWarmResume || Boolean(input.newRunHarness && input.issueId && input.agentId);
       const { plugin, driver, rawActive, rawCandidates } = await measureRunPhase("environment.acquire.config", async () => {
         const [driverResult, activeResult, candidatesResult] = await Promise.allSettled([
           resolvePluginDriver(parsed.config),
@@ -3826,7 +3838,7 @@ function createPluginEnvironmentDriver(
                 eq(environmentLeases.heartbeatRunId, input.heartbeatRunId!), eq(environmentLeases.status, "active"),
               )).limit(2)
             : Promise.resolve([]),
-          mayWarmResume
+          mayHoldRetainedTask
             ? db.select().from(environmentLeases).where(and(
                 eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
                 eq(environmentLeases.status, "retained"), eq(environmentLeases.issueId, input.issueId!),
@@ -3851,14 +3863,15 @@ function createPluginEnvironmentDriver(
         driver.defaultAcquireTimeoutMs,
       );
       const timeoutOverride: [number?] = rpcTimeoutMs === undefined ? [] : [rpcTimeoutMs];
-      const warm = mayWarmResume &&
+      const perTurnHarness = Boolean(input.newRunHarness) && !warmHarnessesForTaskDriver(driver).includes(input.newRunHarness!);
+      const warm = mayWarmResume && !perTurnHarness &&
         driver.warmTaskVersion === 1 &&
         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
       const lifecyclePolicy = warm ? { mode: "warm", idleTimeoutMs: parsed.config.runnerIdleTimeoutMs ?? 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
       const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
       const checkActiveReplay = driver.sessionHandoffVersion === 1 && mayCheckActiveReplay;
       const active = checkActiveReplay ? rawActive : [];
-      const candidates = warm ? rawCandidates.filter((lease) => lease.metadata?.pluginId === plugin.id) : [];
+      const candidates = warm || perTurnHarness ? rawCandidates.filter((lease) => lease.metadata?.pluginId === plugin.id) : [];
       if (checkActiveReplay && active.length > 0) {
         const lease = active[0]!;
         if (active.length !== 1 || !lease.providerLeaseId || lease.releasedAt || lease.cleanupStatus ||
@@ -3869,8 +3882,14 @@ function createPluginEnvironmentDriver(
             lease.metadata?.runnerTaskFingerprint !== fingerprint) throw new Error("Active plugin task placement changed");
         return toEnvironmentLeaseSnapshot(lease);
       }
-      if (candidates.length > 1) throw new Error("Ambiguous retained plugin task ownership");
-      const previous = candidates[0];
+      if (perTurnHarness) {
+        // A task kept warm before its harness became per-turn here must stop first;
+        // the next run resumes its saved session or hands the conversation over.
+        for (const retained of candidates) {
+          await this.releaseRunLease({ environment: input.environment, lease: toEnvironmentLeaseSnapshot(retained), status: "released" });
+        }
+      } else if (candidates.length > 1) throw new Error("Ambiguous retained plugin task ownership");
+      const previous = perTurnHarness ? undefined : candidates[0];
       const previousSessionId = (previous?.metadata?.runnerTaskIdentity as { sessionId?: unknown } | undefined)?.sessionId;
       const previousAccountIdentity = previous?.metadata?.runnerTaskAccountIdentity;
       const freshPortableSession = driver.sessionHandoffVersion === 1 && input.runnerTaskResumeSessionId !== undefined &&
@@ -4375,6 +4394,8 @@ export function environmentRuntimeService(
       replacementWorkspaceCreation?: string;
       /** The agent's adapter type for this run (mixed-harness environments). */
       adapterType?: string | null;
+      /** See {@link EnvironmentDriverAcquireInput.newRunHarness}. */
+      newRunHarness?: string;
       resolveSnapshotIdentity?: boolean;
       /**
        * Force applying the active custom-image template even for ad-hoc (no
@@ -4423,6 +4444,7 @@ export function environmentRuntimeService(
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,
+        newRunHarness: input.newRunHarness,
         resolveSnapshotIdentity: input.resolveSnapshotIdentity,
         applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
         requestedExpiresAt: input.requestedExpiresAt ?? null,

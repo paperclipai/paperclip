@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { FileText, TriangleAlert } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
@@ -143,7 +144,7 @@ export function RecoveryCardBody({ item, leading, footerContext, onOpen }: Needs
   const href = item.subject.href;
   return <>
     <NeedsYouPanel>
-      <NeedsYouPanelRow icon={<TriangleAlert className="text-amber-600 dark:text-amber-300" />} title={title} />
+      <NeedsYouPanelRow icon={<TriangleAlert className={uiStyle("text-amber-600 dark:text-amber-300", "text-warning")} />} title={title} />
       {/* The ask above is the recovery's next action; this says where it is done. */}
       <NeedsYouPanelNote>Resolve, reassign or cancel it in the recovery control on the task.</NeedsYouPanelNote>
     </NeedsYouPanel>

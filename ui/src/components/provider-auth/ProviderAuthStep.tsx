@@ -141,6 +141,7 @@ export interface ProviderAuthStepProps {
   hideFooterOnInlineSubscription?: boolean;
   hideBackButton?: boolean;
   compactFooter?: boolean;
+  footerSecondaryAction?: ReactNode;
   disabled?: boolean;
   externalBusy?: boolean;
   externalProgressLabel?: string | null;
@@ -201,6 +202,7 @@ export function ProviderAuthStep({
   hideFooterOnInlineSubscription = false,
   hideBackButton = false,
   compactFooter = false,
+  footerSecondaryAction,
   disabled = false,
   externalBusy = false,
   externalProgressLabel = null,
@@ -1449,9 +1451,10 @@ export function ProviderAuthStep({
       {accessSettings && <div className="mt-6">{accessSettings}</div>}
       {advancedSlot && <div className="mt-3">{advancedSlot}</div>}
 
-      {showFooter && (
+      {showFooter ? (
         <FooterNav
           compact={compactFooter}
+          secondaryAction={footerSecondaryAction}
           onBack={
             hideBackButton || !onBack
               ? undefined
@@ -1466,7 +1469,7 @@ export function ProviderAuthStep({
           loading={false}
           onPrimary={primaryAction.onClick}
         />
-      )}
+      ) : footerSecondaryAction ? <div className="pt-4.5">{footerSecondaryAction}</div> : null}
     </div>
   );
 }

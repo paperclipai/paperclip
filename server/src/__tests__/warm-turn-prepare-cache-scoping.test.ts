@@ -504,6 +504,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
           repositorySelection: "all",
           installationIds: ["1"],
           installationOwnerLogins: ["octocat"],
+          repositories: [{ id: "10", fullName: "octocat/demo", installationId: "1" }],
           accessRevision: "rev-1",
           lastAccessRefreshAt: "2026-12-16T11:00:00Z",
           lastWebhookAt: "2026-12-16T11:00:00Z",
@@ -512,6 +513,14 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
           webhookHealth: { status: "ok", lastDeliveryAt: "2026-12-16T11:00:00Z" },
         } as never,
       },
+      externalCredential: {
+        provider: "vercel_connect",
+        subjectType: "project",
+        subjectId: "prj-1",
+        teamId: "team-1",
+        expiresAt: "2026-01-01T01:00:00.000Z",
+        lastVerifiedAt: "2026-01-01T00:00:00.000Z",
+      } as never,
     }).returning();
     await db.insert(connectionGrants).values({
       companyId: f.companyId,
@@ -593,7 +602,8 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
             repositorySelection: "all",
             installationIds: ["1"],
             installationOwnerLogins: ["octocat"],
-            accessRevision: "rev-1",
+            repositories: [{ id: "10", fullName: "octocat/demo", installationId: "1" }],
+            accessRevision: "rev-2-rotated",
             lastAccessRefreshAt: "2026-12-16T12:00:00Z",
             lastWebhookAt: "2026-12-16T12:00:00Z",
             bindingSync: { state: "ok", syncedAt: "2026-12-16T12:00:00Z" },
@@ -601,6 +611,14 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
             webhookHealth: { status: "degraded", lastDeliveryAt: "2026-12-16T12:00:00Z" },
           } as never,
         },
+        externalCredential: {
+          provider: "vercel_connect",
+          subjectType: "project",
+          subjectId: "prj-1",
+          teamId: "team-1",
+          expiresAt: "2026-01-01T02:00:00.000Z",
+          lastVerifiedAt: "2026-01-01T01:00:00.000Z",
+        } as never,
       })
       .where(eq(connectionGrants.id, orgGrant!.id));
     const [otherAgentGrant] = await db.insert(connectionGrants).values({
@@ -685,11 +703,15 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
             userId: "123",
             login: "octocat",
             installationCount: 1,
-            repositoryCount: 1,
+            repositoryCount: 2,
             repositorySelection: "all",
             installationIds: ["1"],
             installationOwnerLogins: ["octocat"],
-            accessRevision: "rev-1",
+            repositories: [
+              { id: "10", fullName: "octocat/demo", installationId: "1" },
+              { id: "11", fullName: "octocat/new-repo", installationId: "1" },
+            ],
+            accessRevision: "rev-2-rotated",
           } as never,
         },
       })
@@ -698,10 +720,26 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     expect(diffFingerprints(afterConnConfigChange, afterScopeSourceChange)).toEqual(["connectionGrantsRev"]);
 
     await db.update(connectionGrants)
+      .set({
+        updatedAt: new Date(Date.now() + 13_500),
+        externalCredential: {
+          provider: "vercel_connect",
+          subjectType: "project",
+          subjectId: "prj-1",
+          teamId: "team-2",
+          expiresAt: "2026-01-01T02:00:00.000Z",
+          lastVerifiedAt: "2026-01-01T01:00:00.000Z",
+        } as never,
+      })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    const afterVercelTeamChange = await readFp();
+    expect(diffFingerprints(afterScopeSourceChange, afterVercelTeamChange)).toEqual(["connectionGrantsRev"]);
+
+    await db.update(connectionGrants)
       .set({ status: "needs_reauthorization", updatedAt: new Date(Date.now() + 14_000) })
       .where(eq(connectionGrants.id, orgGrant!.id));
     const afterGrantStatusChange = await readFp();
-    expect(diffFingerprints(afterScopeSourceChange, afterGrantStatusChange)).toEqual(["connectionGrantsRev"]);
+    expect(diffFingerprints(afterVercelTeamChange, afterGrantStatusChange)).toEqual(["connectionGrantsRev"]);
 
     await db.insert(connectionGrants).values({
       companyId: f.companyId,

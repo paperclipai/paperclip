@@ -107,8 +107,18 @@ export type ListReviewAttentionOptions = {
     activeWakes?: readonly ActiveWakeFact[];
     /** Complete active visible `harness_liveness_escalation` issues for the company. */
     livenessEscalationIssues?: readonly RecoveryIssueFact[];
+    /** Complete active visible `stranded_issue_recovery` issues for the company. */
+    strandedRecoveryIssues?: readonly RecoveryIssueFact[];
+    /** Complete undelivered `in_review` tool-action deliveries for the company. */
+    undeliveredToolDeliveries?: readonly ToolDeliveryCandidateFact[];
+    /** Complete live-run-linked tool-action continuation wakes for the company. */
+    runLinkedToolWakes?: readonly RunLinkedToolWakeFact[];
+    /** Complete delivered `in_review` tool-action delivery candidates referenced by active/run-linked wakes. */
+    deliveredToolContinuationCandidates?: readonly ToolDeliveryCandidateFact[];
     /** Complete active chat endpoints for the company. */
     activeChatEndpoints?: readonly ActiveChatEndpointFact[];
+    /** Skip `auth_users` display-name hydration when callers only read review `state`. */
+    skipUserNames?: boolean;
   };
 };
 
@@ -187,6 +197,7 @@ async function resolveToolReviewContinuationPaths(
   companyActiveRuns: ActiveRunFact[],
   companyActiveWakes: ActiveWakeFact[],
   runLinkedToolWakes: RunLinkedToolWakeFact[],
+  preloadedDeliveredContinuationCandidates?: readonly ToolDeliveryCandidateFact[],
 ) {
   const listedExecutionIds = new Set<string>();
   for (const row of companyActiveRuns) {
@@ -223,16 +234,26 @@ async function resolveToolReviewContinuationPaths(
     extraContinuationRequestIds.push(requestId);
   }
 
-  const deliveredContinuationRows = extraContinuationRequestIds.length > 0
-    ? await queryToolActionDeliveryCandidates(
-        dbOrTx,
-        companyId,
-        and(
-          sql`${toolActionDeliveries.actionRequestId} = any(${sql.param(extraContinuationRequestIds)}::uuid[])`,
-          sql`${toolActionRequests.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
-        ),
-      )
-    : [];
+  const activeReviewIdSet = new Set(activeReviewIds);
+  const extraContinuationRequestIdSet = new Set(extraContinuationRequestIds);
+  const deliveredContinuationRows =
+    extraContinuationRequestIds.length === 0
+      ? []
+      : preloadedDeliveredContinuationCandidates !== undefined
+        ? preloadedDeliveredContinuationCandidates.filter(
+            (row) =>
+              row.companyId === companyId &&
+              extraContinuationRequestIdSet.has(row.id) &&
+              activeReviewIdSet.has(row.requestIssueId ?? row.issueId),
+          )
+        : await queryToolActionDeliveryCandidates(
+            dbOrTx,
+            companyId,
+            and(
+              sql`${toolActionDeliveries.actionRequestId} = any(${sql.param(extraContinuationRequestIds)}::uuid[])`,
+              sql`${toolActionRequests.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
+            ),
+          );
 
   return [...undeliveredRows, ...deliveredContinuationRows]
     .map((row) => {
@@ -428,13 +449,45 @@ export async function listIssueReviewAttentionMap(
       }
     }
 
-    const hasPreloadedEmptyActiveRuns =
-      preloaded?.activeRuns !== undefined &&
-      !preloaded.activeRuns.some(
-        (row) =>
-          row.companyId === companyId &&
-          (row.status === "queued" || row.status === "running"),
-      );
+    const preloadedActiveRunIds =
+      preloaded?.activeRuns !== undefined
+        ? preloaded.activeRuns
+            .filter(
+              (row) =>
+                row.companyId === companyId &&
+                (row.status === "queued" || row.status === "running"),
+            )
+            .map((row) => row.id)
+        : undefined;
+    const preloadedAgentAssignedReviewIds = !loadIssuesInBundle
+      ? reviewIssues
+          .filter((issue) => issue.assigneeAgentId !== null)
+          .map((issue) => issue.id)
+      : undefined;
+    const preloadedEligibleToolDeliveryAgentIds =
+      preloaded?.agents !== undefined
+        ? new Set(
+            preloaded.agents
+              .filter(
+                (agent) =>
+                  agent.companyId === companyId &&
+                  agent.status !== "paused" &&
+                  agent.status !== "terminated" &&
+                  agent.status !== "pending_approval",
+              )
+              .map((agent) => agent.id),
+          )
+        : null;
+    const preloadedUndeliveredToolDeliveryIssueIds = !loadIssuesInBundle
+      ? reviewIssues
+          .filter(
+            (issue) =>
+              issue.assigneeAgentId !== null &&
+              (!preloadedEligibleToolDeliveryAgentIds ||
+                preloadedEligibleToolDeliveryAgentIds.has(issue.assigneeAgentId)),
+          )
+          .map((issue) => issue.id)
+      : undefined;
 
     const bundlePromise = runSubPhase("consolidated_facts", async (setAttrs) => {
       const loaded = await loadConsolidatedReviewAttentionFacts(
@@ -448,10 +501,21 @@ export async function listIssueReviewAttentionMap(
           loadRecoveryActions: preloaded?.activeRecoveryActions === undefined,
           loadActiveRuns: preloaded?.activeRuns === undefined,
           loadActiveWakes: preloaded?.activeWakes === undefined,
-          loadRunLinkedToolWakes: !hasPreloadedEmptyActiveRuns,
+          loadRunLinkedToolWakes:
+            preloaded?.runLinkedToolWakes === undefined &&
+            (preloadedActiveRunIds === undefined || preloadedActiveRunIds.length > 0),
+          activeRunIds: preloadedActiveRunIds,
+          toolActionReviewIds: preloadedAgentAssignedReviewIds,
+          loadUndeliveredToolDeliveries: preloaded?.undeliveredToolDeliveries === undefined,
+          undeliveredToolDeliveryIssueIds: preloadedUndeliveredToolDeliveryIssueIds,
           loadInteractions: preloaded?.pendingInteractions === undefined,
+          loadStrandedRecoveryIssues: preloaded?.strandedRecoveryIssues === undefined,
           loadLivenessEscalations: preloaded?.livenessEscalationIssues === undefined,
-          knownUserIds: loadIssuesInBundle ? undefined : collectReviewUserIds(reviewIssues),
+          skipUserNames: Boolean(preloaded?.skipUserNames),
+          knownUserIds:
+            loadIssuesInBundle || preloaded?.skipUserNames
+              ? undefined
+              : collectReviewUserIds(reviewIssues),
         },
       );
       setAttrs({ "attention.read.review_liveness.active_review_count": targetReviewIds.length });
@@ -523,22 +587,53 @@ export async function listIssueReviewAttentionMap(
               : Promise.resolve([]);
           })();
 
+    const agentAssignedReviewIds = reviewIssues
+      .filter((issue) => issue.assigneeAgentId !== null)
+      .map((issue) => issue.id);
+    const agentAssignedReviewIdSet = new Set(agentAssignedReviewIds);
+    const resolvedUndeliveredToolDeliveries =
+      preloaded?.undeliveredToolDeliveries !== undefined
+        ? preloaded.undeliveredToolDeliveries.filter(
+            (row) =>
+              row.companyId === companyId &&
+              agentAssignedReviewIdSet.has(row.requestIssueId ?? row.issueId),
+          )
+        : bundle.undeliveredToolDeliveries;
+    const resolvedRunLinkedToolWakes =
+      preloaded?.runLinkedToolWakes !== undefined
+        ? preloaded.runLinkedToolWakes.filter(
+            (row) =>
+              row.issueId === undefined ||
+              (row.issueId !== null && agentAssignedReviewIdSet.has(row.issueId)),
+          )
+        : bundle.runLinkedToolWakes;
+    const hasToolContinuationCandidates =
+      agentAssignedReviewIds.length > 0 &&
+      (resolvedUndeliveredToolDeliveries.length > 0 ||
+        resolvedRunLinkedToolWakes.length > 0 ||
+        resolvedActiveWakes.some(
+          (wake) => parseToolActionContinuationRequestId(wake.idempotencyKey) !== null,
+        ));
+
     const [resolvedWaits, resolvedToolContinuations] = await Promise.all([
       lateExternalWaitsPromise,
-      runSubPhase("tool_continuations", async (setAttrs) => {
-        const paths = await resolveToolReviewContinuationPaths(
-          dbOrTx,
-          companyId,
-          activeReviewIds,
-          reviewIdSet,
-          bundle.undeliveredToolDeliveries,
-          resolvedActiveRuns,
-          resolvedActiveWakes,
-          bundle.runLinkedToolWakes,
-        );
-        setAttrs({ "attention.read.review_liveness.row_count": paths.length });
-        return paths;
-      }),
+      hasToolContinuationCandidates
+        ? runSubPhase("tool_continuations", async (setAttrs) => {
+            const paths = await resolveToolReviewContinuationPaths(
+              dbOrTx,
+              companyId,
+              agentAssignedReviewIds,
+              reviewIdSet,
+              resolvedUndeliveredToolDeliveries,
+              resolvedActiveRuns,
+              resolvedActiveWakes,
+              resolvedRunLinkedToolWakes,
+              preloaded?.deliveredToolContinuationCandidates,
+            );
+            setAttrs({ "attention.read.review_liveness.row_count": paths.length });
+            return paths;
+          })
+        : Promise.resolve([]),
     ]);
 
     externalResponseWaits = resolvedWaits;
@@ -573,19 +668,37 @@ export async function listIssueReviewAttentionMap(
               (row.status === "active" || row.status === "escalated"),
           )
         : bundle.recoveryActions;
+    const preloadedRecoveryIssues: RecoveryIssueFact[] = [];
+    if (preloaded?.strandedRecoveryIssues !== undefined) {
+      for (const row of preloaded.strandedRecoveryIssues) {
+        if (
+          row.companyId === companyId &&
+          row.originKind === RECOVERY_ORIGIN_KINDS.strandedIssueRecovery &&
+          row.originId !== null &&
+          reviewIdSet.has(row.originId) &&
+          row.status !== "done" &&
+          row.status !== "cancelled"
+        ) {
+          preloadedRecoveryIssues.push(row);
+        }
+      }
+    }
+    if (preloaded?.livenessEscalationIssues !== undefined) {
+      for (const row of preloaded.livenessEscalationIssues) {
+        if (
+          row.companyId === companyId &&
+          row.originKind === RECOVERY_ORIGIN_KINDS.issueGraphLivenessEscalation &&
+          row.originId !== null &&
+          row.status !== "done" &&
+          row.status !== "cancelled"
+        ) {
+          preloadedRecoveryIssues.push(row);
+        }
+      }
+    }
     recoveryIssueRows =
-      preloaded?.livenessEscalationIssues !== undefined
-        ? [
-            ...bundle.recoveryIssues,
-            ...preloaded.livenessEscalationIssues.filter(
-              (row) =>
-                row.companyId === companyId &&
-                row.originKind === RECOVERY_ORIGIN_KINDS.issueGraphLivenessEscalation &&
-                row.originId !== null &&
-                row.status !== "done" &&
-                row.status !== "cancelled",
-            ),
-          ]
+      preloadedRecoveryIssues.length > 0
+        ? [...bundle.recoveryIssues, ...preloadedRecoveryIssues]
         : bundle.recoveryIssues;
     userRows = bundle.users;
   }
