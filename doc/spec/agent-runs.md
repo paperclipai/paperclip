@@ -608,8 +608,9 @@ Rules:
 Primary transport: websocket channel per company.
 
 - Endpoint: `GET /api/companies/:companyId/events/ws`
-- Auth: board session or agent API key (company-bound)
-- Send an agent API key in the `Authorization: Bearer` header. The server refuses a `token` query parameter with `400`, because a URL can end up in logs.
+- Auth: board session, board API key, or agent API key (company-bound)
+- A board API key needs an active membership in the company, or instance admin rights when the key has no company restriction. A key restricted to another company, or a key with scopes or a locked profile, is refused. Delivery stops when the key is revoked or expires.
+- Send an API key in the `Authorization: Bearer` header. The server refuses a `token` query parameter with `400`, because a URL can end up in logs.
 
 ## 11.2 Event envelope
 
