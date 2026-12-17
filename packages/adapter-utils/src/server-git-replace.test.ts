@@ -273,6 +273,23 @@ describe("a repository that Git cannot use", () => {
     expect(messages.join("")).toContain("Some of its branches could not be read");
   });
 
+  it.each(["only its history", "packed-refs"])("keeps the local commit of its branch when the folder for its branches is missing and %s names it", async (place) => {
+    await git(project, "checkout", "-qb", "task");
+    const local = await commit(project, "b.txt");
+    if (place === "packed-refs") {
+      await git(project, "pack-refs", "--all");
+      await fs.appendFile(path.join(project, ".git/logs/refs/heads/task"), `${local} ${await git(project, "rev-parse", "main")} T <t@example.com> 1700000000 +0000\tmade up\n`);
+    }
+    await git(origin, "branch", "task");
+    await git(project, "fetch", "-q");
+    await fs.rm(path.join(project, ".git/refs/heads"), { recursive: true });
+    await useNewFormat();
+    await prepare(project, clone, { branchName: "task" });
+    expect(await server(project, "rev-parse", "HEAD", "task")).toBe(`${local}\n${local}`);
+    expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/task");
+    expect(await server(project, "status", "--porcelain")).toBe("");
+  });
+
   it("with 300,000 long names in its index and lost settings is replaced", async () => {
     const blob = await git(project, "rev-parse", "HEAD:a.txt");
     const index = execFile("git", ["-C", project, "-c", "index.version=4", "update-index", "--index-info"], { env: plainEnv });

@@ -164,15 +164,17 @@ async function everyHeadReads(next: string, work: Work): Promise<boolean> {
   return true;
 }
 
-async function restoreBranches(next: string, work: Work): Promise<void> {
+async function restoreBranches(old: string, next: string, work: Work): Promise<void> {
   const logs = path.join(next, "logs");
   if (!work.hasLostBranches || !await lstat(path.join(logs, "refs/heads"))) return;
+  const isAnyLost = work.leftOut.includes("packed-refs") || !await lstat(path.join(old, "refs/heads"));
+  const known = new Set((await ask(work, next, ["for-each-ref", "--format=%(refname)", "refs/heads"]) ?? "").split("\n"));
   const last = new Map<string, string>();
   for (const entry of await fs.readdir(path.join(logs, "refs/heads"), { recursive: true, withFileTypes: true })) {
     work.signal.throwIfAborted();
     const file = path.join(entry.parentPath, entry.name);
     const name = path.relative(logs, file).split(path.sep).join("/");
-    const isLost = work.leftOut.some((left) => `${name}/`.startsWith(`${left}/`)) || work.leftOut.includes("packed-refs") && !await lstat(path.join(next, name));
+    const isLost = work.leftOut.some((left) => `${name}/`.startsWith(`${left}/`)) || isAnyLost && !known.has(name);
     if (!entry.isFile() || !isLost) continue;
     const history = await readLimited(file, MAX_HISTORY_BYTES);
     const commit = /^[0-9a-f]+ ([0-9a-f]{40,64}) /.exec((history ?? "").trimEnd().split("\n").at(-1)!)?.[1];
@@ -224,7 +226,7 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
     if (place && !path.isAbsolute(place)) await fs.writeFile(path.join(worktree, "gitdir"), `${path.resolve(old, path.relative(next, worktree), place)}\n`);
   }
   await writeSettings(repository, old, next, work);
-  await restoreBranches(next, work);
+  await restoreBranches(old, next, work);
   const isWhole = await isComplete(next, work);
   work.hasLostHistory = !isWhole && !borrowsFromOutside && await isComplete(next, work, ["--no-reflogs"]);
   if ((isWhole || work.hasLostHistory) && (!work.hasLostBranches || await everyHeadReads(next, work))) return;
