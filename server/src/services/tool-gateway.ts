@@ -73,6 +73,7 @@ import {
   GITHUB_DURABLE_PUBLICATION_TOOLS,
   githubGuestBotConnectionForSession,
   githubBotToolsForSession,
+  isGitHubRepositoryContentRead,
 } from "./chat-github-tools.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
 import { runIdentityContexts } from "@paperclipai/db";
@@ -11807,6 +11808,7 @@ export function createToolGatewayService(
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
         preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
+        recordFallbackSecretExfiltration: isGitHubRepositoryContentRead(tool),
       });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
@@ -11856,6 +11858,9 @@ export function createToolGatewayService(
         metadata: {
           durationMs: Date.now() - startedAt,
           timeoutMs: executionTimeoutMs,
+          ...(resultValidation.recordedFindings.length > 0
+            ? { findings: resultValidation.recordedFindings }
+            : {}),
         },
         tool,
       });
@@ -14927,6 +14932,7 @@ export function createToolGatewayService(
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
           preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
+          recordFallbackSecretExfiltration: isGitHubRepositoryContentRead(tool),
         });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"
@@ -14990,6 +14996,9 @@ export function createToolGatewayService(
           resultSummary: resultValidation.summary,
           detectorMetadata: resultValidation.detectorMetadata,
           metadata: {
+            ...(resultValidation.recordedFindings.length > 0
+              ? { findings: resultValidation.recordedFindings }
+              : {}),
             ...(virtualToolName
               ? { virtualToolName, targetToolName: tool.name }
               : {}),

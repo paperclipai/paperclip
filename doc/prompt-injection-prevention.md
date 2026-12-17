@@ -35,6 +35,14 @@ result with regex without dispatching or charging a model request. This prevents
 instructions in secret-named fields of root strings or arrays from being
 hidden behind a safe verdict, while preserving existing return values.
 
+The GitHub review channel tools `read_pull_request` and `read_file` return
+repository text that the reviewer must inspect. When built-in detection decides
+one of these results and only `secret_exfiltration` matches, the result is
+delivered and the finding is recorded on the `call_completed` tool event. The
+gateway selects these tools from its own descriptor, never from provider
+content. An unsafe model verdict, the other three categories, and a match inside
+a preserved transfer credential still block the result.
+
 Each classification makes at most one provider request, with a 10-second deadline
 that cancels the request. Client disconnects and existing active-run cancellation
 signals also cancel classification; a stopped caller does not receive a regex
