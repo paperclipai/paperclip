@@ -9157,7 +9157,7 @@ export function issueRoutes(
       return namedByIssue;
     };
 
-    const limitBatch = createChatBootstrapConcurrencyLimiter(Math.max(concurrency, 9));
+    const limitBatch = createChatBootstrapConcurrencyLimiter(concurrency);
     const presencePromise = limitBatch(() =>
       issueRunPresence.presenceForIssues(companyId, readableIssues),
     );

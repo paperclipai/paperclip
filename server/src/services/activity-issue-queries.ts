@@ -254,7 +254,6 @@ function buildMatchedRunsUnionSql(input: {
             from ${activityLog} al
             where (select direct_count from direct_bounds) < ${limitLiteral}
               and (select count(*) from recent_activity_rows) >= ${activityScanLimitLiteral}
-              and (select count(*) from recent_activity_runs) < ${limitLiteral}
               and al.company_id = ${companyId}::uuid
               and al.entity_type = 'issue'
               and al.entity_id = ${issueIdTextExpr}

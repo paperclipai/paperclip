@@ -1047,6 +1047,35 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     const singleB = await svc.runsForIssue(f.companyId, taskB.issueId, f.userId, 2, undefined, { skipLivenessBackfill: true });
     expect(singleA.map((r) => r.runId)).toEqual([runNewest, runMid]);
     expect(singleB.map((r) => r.runId)).toEqual([newerAct, direct2]);
+
+    // Task C: three activity-only runs where two older runs (09:00 and 09:30) each log
+    // 50 rows at 11:00-11:01 (filling the 100-row fast window with 2 distinct runs),
+    // while a newer run (10:00) logged 1 row at 10:59. Exact ordering by hr.created_at
+    // must still return [runC, runB].
+    const taskC = await seedTask(f.companyId, { userId: f.userId });
+    await ctx.db.update(issues).set({ executionRunId: null }).where(eq(issues.id, taskC.issueId));
+    await ctx.db.update(heartbeatRuns).set({ issueId: null, createdAt: new Date("2026-11-09T08:00:00.000Z") }).where(eq(heartbeatRuns.id, taskC.runId));
+    const runC_A = randomUUID();
+    const runC_B = randomUUID();
+    const runC_C = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values([
+      { id: runC_A, companyId: f.companyId, agentId: taskC.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T09:00:00.000Z") },
+      { id: runC_B, companyId: f.companyId, agentId: taskC.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T09:30:00.000Z") },
+      { id: runC_C, companyId: f.companyId, agentId: taskC.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T10:00:00.000Z") },
+    ]);
+    await ctx.db.insert(activityLog).values([
+      { companyId: f.companyId, actorType: "agent", actorId: taskC.agentId, agentId: taskC.agentId, runId: runC_C, action: "issue.updated", entityType: "issue", entityId: taskC.issueId, createdAt: new Date("2026-11-09T10:59:00.000Z") },
+      ...Array.from({ length: 50 }, (_, idx) => ({
+        companyId: f.companyId, actorType: "agent", actorId: taskC.agentId, agentId: taskC.agentId, runId: runC_A,
+        action: "issue.updated", entityType: "issue", entityId: taskC.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 0, idx)),
+      })),
+      ...Array.from({ length: 50 }, (_, idx) => ({
+        companyId: f.companyId, actorType: "agent", actorId: taskC.agentId, agentId: taskC.agentId, runId: runC_B,
+        action: "issue.updated", entityType: "issue", entityId: taskC.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 1, idx)),
+      })),
+    ]);
+    const byIssueC = await svc.runsForIssues(f.companyId, [taskC.issueId], f.userId, 2, { skipLivenessBackfill: true });
+    expect(byIssueC.get(taskC.issueId)?.map((r) => r.runId)).toEqual([runC_C, runC_B]);
   });
 
   it("serves /pending-questions with narrow conversation lookup, fail-closed auth, and zero non-question attention lanes", async () => {
