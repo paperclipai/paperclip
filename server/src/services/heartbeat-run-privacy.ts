@@ -55,6 +55,35 @@ function canUseBoardSqlPushdownForActor(
   );
 }
 
+async function readableIssueIdsForCompany(
+  db: Db,
+  actor: AuthorizationActor,
+  companyId: string,
+  issueIds: readonly string[],
+): Promise<Set<string>> {
+  const allowedIds = new Set<string>();
+  if (issueIds.length === 0) return allowedIds;
+  const readCondition = await retryIdempotentDatabaseOperation(() => issueReadSqlCondition(db, actor));
+  if (issueIds.length === 1) {
+    const [singleIssueId] = issueIds;
+    const readable = await retryIdempotentDatabaseOperation(() => db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.id, singleIssueId!), eq(issues.companyId, companyId), readCondition)));
+    for (const { id } of readable) allowedIds.add(id);
+    return allowedIds;
+  }
+  for (let offset = 0; offset < issueIds.length; offset += 500) {
+    const chunk = issueIds.slice(offset, offset + 500);
+    const readable = await retryIdempotentDatabaseOperation(() => db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), sql`${issues.id} = ANY(${sql.param(chunk)}::uuid[])`, readCondition)));
+    for (const { id } of readable) allowedIds.add(id);
+  }
+  return allowedIds;
+}
+
 export async function canActorReadHeartbeatRun(
   db: Db,
   access: {
@@ -86,12 +115,8 @@ export async function canActorReadHeartbeatRun(
     canUseBoardSqlPushdownForActor(actor, verifiedCompanyId)
     && run.companyId === verifiedCompanyId
   ) {
-    const readCondition = await retryIdempotentDatabaseOperation(() => issueReadSqlCondition(db, actor));
-    return retryIdempotentDatabaseOperation(() => db
-      .select({ id: issues.id })
-      .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId), readCondition))
-      .then((rows) => rows.length > 0));
+    const allowedIds = await readableIssueIdsForCompany(db, actor, verifiedCompanyId, [issueId]);
+    return allowedIds.has(issueId);
   }
 
   // Callers pass the pooled Db, not a transaction. The existence check and
@@ -139,24 +164,14 @@ export async function getHeartbeatRunReadDecisions(
       ids.add(run.issueId);
     }
     const verifiedCompanyId = options?.verifiedCompanyScopeReadId;
-    const canUseBoardSqlPushdown = Boolean(
+    const verifiedCompanyIssueIds = verifiedCompanyId ? issuesByCompany.get(verifiedCompanyId) : undefined;
+    if (
       canUseBoardSqlPushdownForActor(actor, verifiedCompanyId)
       && bindings.every((run) => run.companyId === verifiedCompanyId)
       && issuesByCompany.size === 1
-      && issuesByCompany.has(verifiedCompanyId),
-    );
-    if (canUseBoardSqlPushdown) {
-      const readCondition = await retryIdempotentDatabaseOperation(() => issueReadSqlCondition(db, actor));
-      const ids = [...issuesByCompany.get(verifiedCompanyId!)!];
-      const allowedIds = new Set<string>();
-      for (let offset = 0; offset < ids.length; offset += 500) {
-        const chunk = ids.slice(offset, offset + 500);
-        const readable = await retryIdempotentDatabaseOperation(() => db
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.companyId, verifiedCompanyId!), sql`${issues.id} = ANY(${sql.param(chunk)}::uuid[])`, readCondition)));
-        for (const { id } of readable) allowedIds.add(id);
-      }
+      && verifiedCompanyIssueIds
+    ) {
+      const allowedIds = await readableIssueIdsForCompany(db, actor, verifiedCompanyId, [...verifiedCompanyIssueIds]);
       return bindings.map(run => run.scopeKind === "company" || Boolean(run.issueId && allowedIds.has(run.issueId)));
     }
     const usePrepared = supportsPreparedStatements(db);
