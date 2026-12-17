@@ -1,7 +1,8 @@
-import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { chatCompletionDeliveries, chatTaskHandoffs, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { attentionService } from "./attention.js";
 import { PENDING_INTERACTION_STATUSES } from "./attention-source-lanes.js";
@@ -145,7 +146,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {
         ...options,
         readable,
-        extraIssueCondition: inArray(issues.id, pendingQuestionIssueIds),
+        extraIssueCondition: inUuidArray(issues.id, pendingQuestionIssueIds),
       });
       const taskIds = new Set([...handoffIds, ...directIds].filter((id) => id !== conversationId));
       if (taskIds.size === 0) return [];

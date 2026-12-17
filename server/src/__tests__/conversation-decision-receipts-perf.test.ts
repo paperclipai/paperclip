@@ -58,24 +58,29 @@ function makeConversationRow() {
 function makeMockDb(results: unknown[][]) {
   let callIndex = 0;
   const queriedTables: string[] = [];
+  const executedTables: string[] = [];
   const nextResult = () => results[callIndex++] ?? [];
   const makeChain = () => {
     const chain: Record<string, unknown> = {};
+    let tableName = "<unknown>";
     const pass = () => chain;
     chain.from = (table: Parameters<typeof getTableName>[0]) => {
       try {
-        queriedTables.push(getTableName(table));
+        tableName = getTableName(table);
       } catch {
-        queriedTables.push(String(table));
+        tableName = String(table);
       }
+      queriedTables.push(tableName);
       return chain;
     };
     chain.innerJoin = pass;
     chain.where = pass;
     chain.orderBy = pass;
     chain.limit = pass;
-    chain.then = (resolve: (value: unknown) => unknown, reject?: (err: unknown) => unknown) =>
-      Promise.resolve(nextResult()).then(resolve, reject);
+    chain.then = (resolve: (value: unknown) => unknown, reject?: (err: unknown) => unknown) => {
+      executedTables.push(tableName);
+      return Promise.resolve(nextResult()).then(resolve, reject);
+    };
     return chain;
   };
   return {
@@ -83,6 +88,7 @@ function makeMockDb(results: unknown[][]) {
       select: vi.fn(() => makeChain()),
     } as unknown as Db,
     queriedTables,
+    executedTables,
   };
 }
 
@@ -221,6 +227,32 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     );
   });
 
+  it("handles a large unrelated company-wide pending question backlog via uuid[] parameter without calling taskQuestions", async () => {
+    const unrelatedBacklog = Array.from({ length: 5_000 }, (_, i) => ({
+      issueId: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+    }));
+    const { db, executedTables } = makeMockDb([
+      unrelatedBacklog, // pending issue_thread_interactions from other chats/tasks
+      [], // handoffTasks (none match this conversation)
+      [], // directTasks (none match this conversation)
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    const items = await service.listPendingQuestions(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: makeConversationRow(),
+    });
+
+    expect(items).toEqual([]);
+    expect(executedTables).toEqual([
+      "issue_thread_interactions",
+      "chat_task_handoffs",
+      "issues",
+    ]);
+    expect(taskQuestionsMock).not.toHaveBeenCalled();
+  });
+
   it("overlaps boundary comment lookup with issueReadSqlCondition in list() when conversation is preauthorized", async () => {
     const boundaryCommentId = "77777777-7777-4777-8777-777777777777";
     let resolveReadable!: (value: unknown) => void;
@@ -230,7 +262,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
       }),
     );
 
-    const { db, queriedTables } = makeMockDb([
+    const { db, executedTables } = makeMockDb([
       [{ createdAt: new Date("2026-10-06T12:10:00Z") }], // boundary comment lookup
       [], // handoffTasks
       [], // directTasks
@@ -247,13 +279,15 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
       },
     });
 
-    // Boundary lookup must have started before issueReadSqlCondition resolves.
-    expect(queriedTables).toEqual(["issue_comments"]);
+    // Let queued microtasks run while issueReadSqlCondition remains blocked and
+    // verify the boundary query actually executed (via .then), not just built.
+    await Promise.resolve();
+    expect(executedTables).toEqual(["issue_comments"]);
 
     resolveReadable(sql`true`);
     const page = await listPromise;
     expect(page).toEqual({ items: [], nextCursor: null });
-    expect(queriedTables).toEqual(["issue_comments", "chat_task_handoffs", "issues"]);
+    expect(executedTables).toEqual(["issue_comments", "chat_task_handoffs", "issues"]);
   });
 
   it("evaluates issueReadSqlCondition once across source() and handoffs query for listCreatedTasks() including non-empty rows", async () => {
