@@ -63,9 +63,10 @@ function registerAgentSlugAlias(
     if (!invalidatedRef) return;
     const known = agentSlugAliases.get(queryClient)?.get(invalidatedRef);
     if (!known || known.slugs.size === 0) return;
+    const slugsToRefresh = [...known.slugs];
     propagating = true;
     try {
-      for (const slug of known.slugs) {
+      for (const slug of slugsToRefresh) {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.agents.detail(slug),
           refetchType: "none",
@@ -74,6 +75,26 @@ function registerAgentSlugAlias(
     } finally {
       propagating = false;
     }
+    // Defer active slug refetch to a microtask so paired UUID+slug invalidations
+    // (which start the slug fetch synchronously) are not duplicated, while
+    // UUID-only live-event invalidations still refresh active slug-keyed views.
+    queueMicrotask(() => {
+      for (const slug of slugsToRefresh) {
+        const matching = queryClient.getQueryCache().findAll({
+          queryKey: queryKeys.agents.detail(slug),
+          type: "active",
+        });
+        const needsRefresh = matching.some(
+          (query) => query.state.isInvalidated && query.state.fetchStatus !== "fetching",
+        );
+        if (needsRefresh) {
+          void queryClient.refetchQueries({
+            queryKey: queryKeys.agents.detail(slug),
+            type: "active",
+          });
+        }
+      }
+    });
   });
 }
 

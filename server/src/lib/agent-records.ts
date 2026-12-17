@@ -335,103 +335,6 @@ export function deduplicateAgentName(
   return `${candidateName} ${Date.now()}`;
 }
 
-type AgentByIdCteRow = {
-  id: string;
-  company_id: string;
-  name: string;
-  role: string;
-  title: string | null;
-  icon: string | null;
-  appearance: typeof agents.$inferSelect.appearance | string | null;
-  status: string;
-  lifecycle_state: typeof agents.$inferSelect.lifecycleState;
-  lifecycle_required_plugin_ids: typeof agents.$inferSelect.lifecycleRequiredPluginIds | string | null;
-  lifecycle_holds: typeof agents.$inferSelect.lifecycleHolds | string;
-  lifecycle_version: number;
-  lifecycle_error: string | null;
-  lifecycle_operation: typeof agents.$inferSelect.lifecycleOperation | string | null;
-  harness_verified_digest: string | null;
-  harness_verified_at: Date | string | null;
-  reports_to: string | null;
-  capabilities: string | null;
-  adapter_type: string;
-  adapter_config: typeof agents.$inferSelect.adapterConfig | string;
-  runtime_config: typeof agents.$inferSelect.runtimeConfig | string;
-  default_environment_id: string | null;
-  budget_monthly_cents: number;
-  spend_month_utc: string | null;
-  spent_monthly_cents: number | string;
-  pause_reason: string | null;
-  paused_at: Date | string | null;
-  error_reason: string | null;
-  permissions: typeof agents.$inferSelect.permissions | string;
-  last_heartbeat_at: Date | string | null;
-  metadata: typeof agents.$inferSelect.metadata | string | null;
-  created_by_user_id: string | null;
-  created_at: Date | string;
-  updated_at: Date | string;
-  reporting_chain: AgentReportingChainRow[] | string | null;
-  computed_spent_monthly_cents: number | string | null;
-};
-
-function parseJsonb<T>(value: T | string): T {
-  return typeof value === "string" ? (JSON.parse(value) as T) : value;
-}
-
-function toDate(value: Date | string): Date {
-  return value instanceof Date ? value : new Date(value);
-}
-
-function toNullableDate(value: Date | string | null | undefined): Date | null {
-  if (value == null) return null;
-  return toDate(value);
-}
-
-function mapAgentByIdCteRow(raw: AgentByIdCteRow): {
-  row: typeof agents.$inferSelect;
-  chainRows: AgentReportingChainRow[];
-} {
-  const row: typeof agents.$inferSelect = {
-    id: raw.id,
-    companyId: raw.company_id,
-    name: raw.name,
-    role: raw.role,
-    title: raw.title,
-    icon: raw.icon,
-    appearance: raw.appearance == null ? null : parseJsonb(raw.appearance),
-    status: raw.status,
-    lifecycleState: raw.lifecycle_state,
-    lifecycleRequiredPluginIds:
-      raw.lifecycle_required_plugin_ids == null ? null : parseJsonb(raw.lifecycle_required_plugin_ids),
-    lifecycleHolds: raw.lifecycle_holds == null ? [] : parseJsonb(raw.lifecycle_holds),
-    lifecycleVersion: Number(raw.lifecycle_version),
-    lifecycleError: raw.lifecycle_error,
-    lifecycleOperation: raw.lifecycle_operation == null ? null : parseJsonb(raw.lifecycle_operation),
-    harnessVerifiedDigest: raw.harness_verified_digest,
-    harnessVerifiedAt: toNullableDate(raw.harness_verified_at),
-    reportsTo: raw.reports_to,
-    capabilities: raw.capabilities,
-    adapterType: raw.adapter_type,
-    adapterConfig: raw.adapter_config == null ? {} : parseJsonb(raw.adapter_config),
-    runtimeConfig: raw.runtime_config == null ? {} : parseJsonb(raw.runtime_config),
-    defaultEnvironmentId: raw.default_environment_id,
-    budgetMonthlyCents: Number(raw.budget_monthly_cents),
-    spendMonthUtc: raw.spend_month_utc,
-    spentMonthlyCents: Number(raw.computed_spent_monthly_cents ?? 0),
-    pauseReason: raw.pause_reason,
-    pausedAt: toNullableDate(raw.paused_at),
-    errorReason: raw.error_reason,
-    permissions: raw.permissions == null ? {} : parseJsonb(raw.permissions),
-    lastHeartbeatAt: toNullableDate(raw.last_heartbeat_at),
-    metadata: raw.metadata == null ? null : parseJsonb(raw.metadata),
-    createdByUserId: raw.created_by_user_id,
-    createdAt: toDate(raw.created_at),
-    updatedAt: toDate(raw.updated_at),
-  };
-  const chainRows = raw.reporting_chain == null ? [] : parseJsonb(raw.reporting_chain);
-  return { row, chainRows };
-}
-
 export function agentRecordQueries(db: Db) {
   function currentUtcMonthWindow(now = new Date()) {
     const year = now.getUTCFullYear();
@@ -546,80 +449,81 @@ export function agentRecordQueries(db: Db) {
 
   async function getById(id: string) {
     const { start, end } = currentUtcMonthWindow();
-    const rows = await db.execute<AgentByIdCteRow>(sql`
-      with recursive
-        target as (
-          select *
-          from agents
-          where id = ${id}::uuid
-          limit 1
-        ),
-        chain(id, company_id, name, reports_to, status, depth, path) as (
-          select
-            m.id,
-            m.company_id,
-            m.name,
-            m.reports_to,
-            m.status,
-            1,
-            array[m.id]
-          from target t
-          inner join agents m
-            on m.company_id = t.company_id
-           and m.id = t.reports_to
-          where t.reports_to is not null
-          union all
-          select
-            m.id,
-            m.company_id,
-            m.name,
-            m.reports_to,
-            m.status,
-            c.depth + 1,
-            c.path || m.id
-          from chain c
-          inner join agents m
-            on m.company_id = c.company_id
-           and m.id = c.reports_to
-          where not (m.id = any(c.path))
-        ),
-        chain_agg as (
+    const startIso = start.toISOString();
+    const endIso = end.toISOString();
+    const result = await db
+      .select({
+        agent: agents,
+        reportingChain: sql<AgentReportingChainRow[] | string>`(
+          with recursive chain(id, company_id, name, reports_to, status, depth, path) as (
+            select
+              m.id,
+              m.company_id,
+              m.name,
+              m.reports_to,
+              m.status,
+              1,
+              array[m.id]
+            from (values (1)) as _seed
+            inner join agents m
+              on m.company_id = "agents"."company_id"
+             and m.id = "agents"."reports_to"
+            union all
+            select
+              m.id,
+              m.company_id,
+              m.name,
+              m.reports_to,
+              m.status,
+              c.depth + 1,
+              c.path || m.id
+            from chain c
+            inner join agents m
+              on m.company_id = c.company_id
+             and m.id = c.reports_to
+             and not (m.id = any(c.path))
+          )
           select coalesce(
             jsonb_agg(
               jsonb_build_object(
-                'id', c.id::text,
-                'companyId', c.company_id::text,
-                'name', c.name,
-                'reportsTo', c.reports_to::text,
-                'status', c.status
+                'id', chain.id::text,
+                'companyId', chain.company_id::text,
+                'name', chain.name,
+                'reportsTo', chain.reports_to::text,
+                'status', chain.status
               )
-              order by c.depth
+              order by chain.depth
             ),
             '[]'::jsonb
-          ) as reporting_chain
-          from chain c
-        ),
-        spend as (
-          select coalesce(sum(ce.cost_cents), 0)::double precision as computed_spent_monthly_cents
-          from target t
+          )
+          from chain
+        )`.as("reporting_chain"),
+        spentMonthlyCents: sql<number>`(
+          select coalesce(sum(ce.cost_cents), 0)::double precision
+          from (values (1)) as _spend
           left join cost_events ce
-            on ce.company_id = t.company_id
-           and ce.agent_id = t.id
-           and ce.occurred_at >= ${start.toISOString()}::timestamptz
-           and ce.occurred_at < ${end.toISOString()}::timestamptz
-        )
-      select
-        t.*,
-        coalesce(ca.reporting_chain, '[]'::jsonb) as reporting_chain,
-        coalesce(s.computed_spent_monthly_cents, 0)::double precision as computed_spent_monthly_cents
-      from target t
-      cross join chain_agg ca
-      cross join spend s
-    `);
-    const raw = rows[0];
-    if (!raw) return null;
-    const { row, chainRows } = mapAgentByIdCteRow(raw);
-    return normalizeAgentRow(row, chainRows);
+            on ce.company_id = "agents"."company_id"
+           and ce.agent_id = "agents"."id"
+           and ce.occurred_at >= ${startIso}::timestamptz
+           and ce.occurred_at < ${endIso}::timestamptz
+        )`.as("spent_monthly_cents"),
+      })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!result) return null;
+    const chainRows =
+      typeof result.reportingChain === "string"
+        ? (JSON.parse(result.reportingChain) as AgentReportingChainRow[])
+        : (result.reportingChain ?? []);
+    return normalizeAgentRow(
+      {
+        ...result.agent,
+        spentMonthlyCents: Number(result.spentMonthlyCents ?? 0),
+      },
+      chainRows,
+    );
   }
 
   async function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {

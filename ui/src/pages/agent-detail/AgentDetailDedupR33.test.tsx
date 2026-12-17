@@ -296,4 +296,57 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
     expect(agentLifecycleRefetchInterval("terminating")).toBe(2_000);
     expect(agentLifecycleRefetchInterval("cleaning_up")).toBe(2_000);
   });
+
+  it("refreshes slug-keyed AgentDetailPage plugin views when a live event invalidates only the UUID detail key", async () => {
+    const initial = makeAgent({ name: "Codie", urlKey: "codie" });
+    const renamed = makeAgent({ name: "Codie Renamed", urlKey: "codie" });
+    mockAgentsApi.get
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(renamed);
+    mockEnvironmentsApi.list.mockResolvedValue([
+      {
+        id: "env-1",
+        driver: "plugin",
+        config: {},
+        pluginDriver: { pluginKey: "example.env", driverKey: "tasks" },
+      },
+    ]);
+    mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Populate roster so useAgentEnvironmentSlots disables its UUID detail query
+    queryClient.setQueryData(["agents", COMPANY_ID], [initial]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={["/ACME/agents/codie/plugin:example.env:console"]}>
+          <QueryClientProvider client={queryClient}>
+            <Routes>
+              <Route path="/:companyPrefix/agents/:agentId/:tab" element={<AgentDetailPage />} />
+            </Routes>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Codie");
+
+    // Live event invalidates only the UUID detail key -> active slug query must refresh
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["agents", "detail", AGENT_ID] });
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Codie Renamed");
+  });
 });
