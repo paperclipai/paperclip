@@ -10,7 +10,8 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { agents, folders, companySkillSources, companySkillSourceEntries, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, resourceLifecycleEvents, createDb } from '@paperclipai/db';
+import { activityLog, agents, folders, companySkillSources, companySkillSourceEntries, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, heartbeatRuns, resourceLifecycleEvents, createDb, type Db } from '@paperclipai/db';
+import { persistActivity, type ActivityPublication } from '../services/activity-log.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from './helpers/embedded-postgres.js';
 import { unprocessable } from '../errors.js';
@@ -60,6 +61,108 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
       expect(result.source.lastScanCommit).toBe(sha);
       expect(await db.select().from(companySkillRepositorySnapshots).where(eq(companySkillRepositorySnapshots.companyId, id))).toEqual([]);
     }
+  });
+
+  // PAPERCLIP-BACKEND-BE: an agent refreshed a source during its run. The
+  // refresh's final activity insert share-locks the agent's run row, and a
+  // run-side writer held that row and then needed a skill row the refresh had
+  // already updated. PostgreSQL aborted the refresh with 40P01.
+  it('publishes a refresh again when its audit loses a deadlock to a run-side writer', async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: 'Refresh deadlock', issuePrefix: `R${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: 'Refresher', adapterType: 'process', status: 'running', permissions: {} });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: 'running',
+      invocationSource: 'assignment', triggerDetail: 'system', contextSnapshot: {} });
+    const service = skillSourceService(db);
+    const created = await service.create(companyId, { repositoryUrl: 'https://github.com/acme/skills', trackingRef: 'main', commitSha: sha, selectedPaths: ['a/SKILL.md'] },
+      { ...context, read: () => githubFixture({ 'a/SKILL.md': md('a') }, {}, sha) });
+    const skillId = created.source.entries[0]!.skillId!;
+
+    const publications: ActivityPublication[] = [];
+    let audits = 0;
+    let rival: Promise<unknown> | undefined;
+    let releaseRival = () => {};
+    const refreshContext: SkillSourceContext = { ...context, actor: { type: 'agent', agentId },
+      read: () => githubFixture({ 'a/SKILL.md': `${md('a')}Changed.` }, {}, 'b'.repeat(40)),
+      audit: async (tx, sourceId, action, details) => {
+        if (++audits === 1) {
+          // The rival holds the run row and, once the audit waits for it, asks
+          // for the skill row this refresh updated. Its longer deadlock_timeout
+          // makes the refresh the deterministic victim, as in the Sentry event.
+          let runLocked!: () => void, auditBlocked!: () => void;
+          const locked = new Promise<void>(resolve => { runLocked = resolve; });
+          const blocked = new Promise<void>(resolve => { auditBlocked = resolve; });
+          releaseRival = auditBlocked;
+          rival = db.transaction(async other => {
+            await other.execute(sql`set local deadlock_timeout = '30s'`);
+            await other.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for('update');
+            runLocked();
+            await blocked;
+            await other.select({ id: companySkills.id }).from(companySkills).where(eq(companySkills.id, skillId)).for('update');
+          });
+          await locked;
+          void vi.waitFor(async () => {
+            const [waiting] = await db.execute<{ count: number }>(sql`
+              select count(*)::int as count from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock'
+                and query ilike 'insert into "activity_log"%'`);
+            expect(waiting?.count).toBe(1);
+          }, { timeout: 10_000, interval: 25 }).catch(() => {}).finally(auditBlocked);
+        }
+        const { publication } = await persistActivity(tx as unknown as Db, { companyId, actorType: 'agent', actorId: agentId, agentId, runId,
+          action, entityType: 'company_skill_source', entityId: sourceId, details });
+        publications.push(publication);
+      },
+      checkpointActivity: () => { const mark = publications.length; return () => { publications.splice(mark); }; },
+    };
+
+    let refreshed: Awaited<ReturnType<typeof service.refresh>>;
+    try {
+      refreshed = await service.refresh(companyId, created.source.id, refreshContext);
+    } finally {
+      releaseRival();
+      await Promise.allSettled([rival]);
+    }
+    await rival;
+
+    expect(audits).toBe(2);
+    expect(refreshed.updated.map(skill => skill.id)).toEqual([skillId]);
+    expect(refreshed.source.lastScanCommit).toBe('b'.repeat(40));
+    const rows = await db.select({ id: activityLog.id, runId: activityLog.runId }).from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, 'company.skill_source_refreshed')));
+    expect(rows).toEqual([{ id: expect.any(String), runId }]);
+    expect(publications).toHaveLength(1);
+  }, 30_000);
+
+  it('drops activity that a source transaction queued before it lost a deadlock', async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: 'Discarded activity', issuePrefix: `Q${companyId.slice(0, 6)}` });
+    const service = skillSourceService(db);
+    const created = await service.create(companyId, { repositoryUrl: 'https://github.com/acme/skills', trackingRef: 'main', commitSha: sha, selectedPaths: ['a/SKILL.md'] },
+      { ...context, read: () => githubFixture({ 'a/SKILL.md': md('a') }, {}, sha) });
+
+    const publications: ActivityPublication[] = [];
+    let audits = 0;
+    const refreshContext: SkillSourceContext = { ...context,
+      read: () => githubFixture({ 'a/SKILL.md': `${md('a')}Changed.` }, {}, 'c'.repeat(40)),
+      audit: async (tx, sourceId, action, details) => {
+        const { publication } = await persistActivity(tx as unknown as Db, { companyId, actorType: 'user', actorId: 'board',
+          action, entityType: 'company_skill_source', entityId: sourceId, details });
+        publications.push(publication);
+        // The first attempt queues its activity and then loses a later lock wait.
+        if (++audits === 1) throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+      },
+      checkpointActivity: () => { const mark = publications.length; return () => { publications.splice(mark); }; },
+    };
+
+    const refreshed = await service.refresh(companyId, created.source.id, refreshContext);
+
+    expect(audits).toBe(2);
+    expect(refreshed.updated).toHaveLength(1);
+    const rows = await db.select({ id: activityLog.id }).from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, 'company.skill_source_refreshed')));
+    expect(rows).toHaveLength(1);
+    expect(publications).toHaveLength(1);
   });
 
   it('publishes two assigned skills while a concurrent version save holds the second skill', async () => {

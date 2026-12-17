@@ -1,0 +1,521 @@
+// @vitest-environment jsdom
+import { act, useState, type ReactElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  ActivityEvent,
+  CompanyRecordDetail,
+  RecordDatabaseDetail,
+} from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
+import { recordsApi } from "@/api/records";
+import { queryKeys } from "@/lib/queryKeys";
+import type { TaskChatRecordActivityItem } from "@/components/task-chat/record-activity-items";
+import { useRecordActivityItems } from "./useRecordActivityItems";
+
+vi.mock("@/api/records", () => ({
+  recordsApi: {
+    getRecord: vi.fn(),
+    getDatabase: vi.fn(),
+  },
+}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const COMPANY_ID = "company-1";
+const DB_ID = "db-deliverables";
+
+const DATABASE: RecordDatabaseDetail = {
+  id: DB_ID,
+  companyId: COMPANY_ID,
+  path: "marketing/deliverables",
+  name: "Deliverables",
+  singularName: "Deliverable",
+  description: null,
+  instructions: null,
+  icon: null,
+  accessMode: "company_open",
+  naturalKeyColumnIds: [],
+  useTitleInNaturalKey: false,
+  schemaVersion: 1,
+  createdByUserId: null,
+  createdByAgentId: null,
+  archivedAt: null,
+  createdAt: "2026-12-16T00:00:00.000Z",
+  updatedAt: "2026-12-16T00:00:00.000Z",
+  columns: [],
+  views: [],
+  defaultViewId: null,
+  derivedJsonSchema: {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    $id: "paperclip://records/marketing/deliverables",
+    title: "Deliverables",
+    type: "object",
+    properties: {},
+    required: [],
+    additionalProperties: false,
+  },
+  recordCount: 1,
+};
+
+function makeRecord(id: string, title: string): CompanyRecordDetail {
+  return {
+    id,
+    companyId: COMPANY_ID,
+    databaseId: DB_ID,
+    databasePath: DATABASE.path,
+    recordKey: id,
+    naturalKeyHash: null,
+    title,
+    properties: {},
+    rawValues: {},
+    attachments: [],
+    externalRef: null,
+    generation: 1,
+    position: 0,
+    documentId: null,
+    body: `Sensitive body for ${title}`,
+    document: null,
+    linkedIssues: [],
+    archivedAt: null,
+    createdByUserId: null,
+    createdByAgentId: null,
+    updatedByUserId: null,
+    updatedByAgentId: null,
+    createdAt: "2026-12-16T01:00:00.000Z",
+    updatedAt: "2026-12-16T01:00:00.000Z",
+  };
+}
+
+function makeEvent(id: string, recordId: string, msOffset = 0): ActivityEvent {
+  return {
+    id,
+    companyId: COMPANY_ID,
+    actorType: "agent",
+    actorId: "agent-1",
+    action: "record.created",
+    entityType: "record",
+    entityId: recordId,
+    agentId: "agent-1",
+    runId: "run-1",
+    details: {
+      sourceIssueId: "issue-1",
+      databaseId: DB_ID,
+      databasePath: DATABASE.path,
+    },
+    createdAt: new Date(Date.parse("2026-12-16T01:00:00.000Z") + msOffset),
+  };
+}
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+function mount(element: ReactElement) {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(element);
+  });
+}
+
+async function flushMicrotasks(ticks = 6) {
+  for (let i = 0; i < ticks; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+afterEach(() => {
+  vi.clearAllMocks();
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  if (container) {
+    container.remove();
+    container = null;
+  }
+});
+
+describe("useRecordActivityItems", () => {
+  it.each([403, 404] as const)(
+    "gives redaction precedence over previously loaded cached details when a refetch returns HTTP %i",
+    async (status) => {
+      const recordId = `rec-${status}`;
+      const loadedRecord = makeRecord(recordId, `Secret Plan ${status}`);
+      const events = [makeEvent(`evt-${status}`, recordId)];
+
+      vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+      vi.mocked(recordsApi.getRecord)
+        .mockResolvedValueOnce(loadedRecord)
+        .mockRejectedValueOnce(new ApiError("Denied", status, null));
+
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          queries: {
+            retry: false,
+          },
+        },
+      });
+
+      let latestItems: TaskChatRecordActivityItem[] = [];
+      function Harness() {
+        latestItems = useRecordActivityItems(events, COMPANY_ID);
+        return null;
+      }
+
+      mount(
+        <QueryClientProvider client={queryClient}>
+          <Harness />
+        </QueryClientProvider>,
+      );
+
+      await flushMicrotasks();
+
+      // Initial load hydrates and shows the record details.
+      expect(latestItems).toHaveLength(1);
+      expect(latestItems[0]?.presentation.variant).toBe("single");
+      if (latestItems[0]?.presentation.variant === "single") {
+        expect(latestItems[0].presentation.record.title).toBe(`Secret Plan ${status}`);
+      }
+
+      // Trigger background refetch that fails with 403/404 while cached data still exists.
+      await act(async () => {
+        await queryClient.invalidateQueries({
+          queryKey: queryKeys.records.detail(COMPANY_ID, recordId),
+        });
+      });
+      await flushMicrotasks();
+
+      // Cached data is still present in TanStack Query, yet redaction must hide it immediately.
+      expect(queryClient.getQueryData(queryKeys.records.detail(COMPANY_ID, recordId))).toBeDefined();
+      expect(latestItems).toHaveLength(1);
+      expect(latestItems[0]?.presentation.variant).toBe("redacted");
+      expect(JSON.stringify(latestItems)).not.toContain(`Secret Plan ${status}`);
+      expect(JSON.stringify(latestItems)).not.toContain("Sensitive body");
+    },
+  );
+
+  it("caps record fetches at 40 unique IDs, preserves full unique receipt totals, and omits denied records", async () => {
+    // 50 receipts touching 45 unique records (5 records have duplicate receipts).
+    const events: ActivityEvent[] = [];
+    for (let i = 1; i <= 45; i += 1) {
+      events.push(makeEvent(`evt-${i}`, `rec-${i}`, i * 100));
+    }
+    for (let i = 1; i <= 5; i += 1) {
+      events.push(makeEvent(`evt-dup-${i}`, `rec-${i}`, (45 + i) * 100));
+    }
+
+    // Two of the fetched latest records are denied (403 and 404).
+    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+    vi.mocked(recordsApi.getRecord).mockImplementation(async (_companyId, recordId) => {
+      if (recordId === "rec-45") {
+        throw new ApiError("Forbidden", 403, null);
+      }
+      if (recordId === "rec-44") {
+        throw new ApiError("Not Found", 404, null);
+      }
+      return makeRecord(recordId, `Deliverable ${recordId}`);
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+        },
+      },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems(events, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+
+    await flushMicrotasks(10);
+
+    // Fetch cap enforced at 40 unique record IDs.
+    expect(vi.mocked(recordsApi.getRecord)).toHaveBeenCalledTimes(40);
+
+    // Table shows only viewer-accessible hydrated records (38), while totalCount
+    // counts all unique non-redacted record IDs across all receipts (45 - 2 denied = 43).
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("table");
+    if (latestItems[0]?.presentation.variant === "table") {
+      expect(latestItems[0].presentation.totalCount).toBe(43);
+      expect(latestItems[0].presentation.rows).toHaveLength(38);
+      const renderedIds = latestItems[0].presentation.rows.map((r) => r.id);
+      expect(renderedIds).not.toContain("rec-45");
+      expect(renderedIds).not.toContain("rec-44");
+    }
+  });
+
+  it("preserves full receipt totals for >40-record archive-only batches and multi-database batches with unhydrated groups", async () => {
+    const dbB: RecordDatabaseDetail = {
+      ...DATABASE,
+      id: "db-2",
+      path: "marketing/assets",
+      name: "Assets",
+      singularName: "Asset",
+    };
+
+    // 1) 45 archived records in one burst -> cleanup card with totalCount 45, 40 hydrated.
+    const archiveEvents: ActivityEvent[] = [];
+    for (let i = 1; i <= 45; i += 1) {
+      archiveEvents.push({
+        ...makeEvent(`evt-arch-${i}`, `arch-${i}`, i * 100),
+        action: "record.updated",
+        details: {
+          sourceIssueId: "issue-1",
+          databaseId: DATABASE.id,
+          databasePath: DATABASE.path,
+          archived: true,
+        },
+      });
+    }
+
+    vi.mocked(recordsApi.getDatabase).mockImplementation(async (_companyId, dbId) =>
+      dbId === dbB.id ? dbB : DATABASE,
+    );
+    vi.mocked(recordsApi.getRecord).mockImplementation(async (_companyId, recordId) => ({
+      ...makeRecord(recordId, `Record ${recordId}`),
+      databaseId: recordId.startsWith("dbb-") ? dbB.id : DATABASE.id,
+      databasePath: recordId.startsWith("dbb-") ? dbB.path : DATABASE.path,
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestArchiveItems: TaskChatRecordActivityItem[] = [];
+    function ArchiveHarness() {
+      latestArchiveItems = useRecordActivityItems(archiveEvents, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <ArchiveHarness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(latestArchiveItems).toHaveLength(1);
+    expect(latestArchiveItems[0]?.presentation.variant).toBe("cleanup");
+    if (latestArchiveItems[0]?.presentation.variant === "cleanup") {
+      expect(latestArchiveItems[0].presentation.totalCount).toBe(45);
+      expect(latestArchiveItems[0].presentation.items).toHaveLength(40);
+    }
+
+    // 2) 45 records across 2 databases where DB B's 5 older records fall outside the 40-record fetch cap.
+    const bulkEvents: ActivityEvent[] = [];
+    for (let i = 1; i <= 5; i += 1) {
+      bulkEvents.push({
+        ...makeEvent(`evt-dbb-${i}`, `dbb-${i}`, i * 100),
+        details: {
+          sourceIssueId: "issue-1",
+          databaseId: dbB.id,
+          databasePath: dbB.path,
+        },
+      });
+    }
+    for (let i = 1; i <= 40; i += 1) {
+      bulkEvents.push(makeEvent(`evt-dba-${i}`, `dba-${i}`, (5 + i) * 100));
+    }
+
+    let latestBulkItems: TaskChatRecordActivityItem[] = [];
+    function BulkHarness() {
+      latestBulkItems = useRecordActivityItems(bulkEvents, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <BulkHarness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(latestBulkItems).toHaveLength(1);
+    expect(latestBulkItems[0]?.presentation.variant).toBe("bulk");
+    if (latestBulkItems[0]?.presentation.variant === "bulk") {
+      expect(latestBulkItems[0].presentation.headline).toBe(
+        "Created 45 records across 2 databases",
+      );
+      expect(latestBulkItems[0].presentation.groups).toHaveLength(2);
+      const groupA = latestBulkItems[0].presentation.groups.find((g) => g.id === DATABASE.id);
+      const groupB = latestBulkItems[0].presentation.groups.find((g) => g.id === dbB.id);
+      expect(groupA?.totalCount).toBe(40);
+      expect(groupA?.rows).toHaveLength(40);
+      expect(groupB?.totalCount).toBe(5);
+      expect(groupB?.rows).toHaveLength(0);
+    }
+  });
+
+  it("keeps returned record activity items referentially stable across unrelated parent re-renders", async () => {
+    const events: ActivityEvent[] = [makeEvent("evt-stable-1", "rec-stable-1", 100)];
+    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+    vi.mocked(recordsApi.getRecord).mockResolvedValue(
+      makeRecord("rec-stable-1", "Stable Record"),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const snapshots: TaskChatRecordActivityItem[][] = [];
+    let bumpParent: (() => void) | null = null;
+    function Harness() {
+      const [, setTick] = useState(0);
+      bumpParent = () => setTick((t) => t + 1);
+      const items = useRecordActivityItems(events, COMPANY_ID);
+      snapshots.push(items);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    const beforeRerender = snapshots[snapshots.length - 1]!;
+    expect(beforeRerender).toHaveLength(1);
+
+    await act(async () => {
+      bumpParent?.();
+    });
+    const afterRerender = snapshots[snapshots.length - 1]!;
+    expect(afterRerender).toBe(beforeRerender);
+  });
+
+  it("redacts cached record details when an older receipt omits databaseId and the record's database returns 403", async () => {
+    const legacyEvent: ActivityEvent = {
+      ...makeEvent("evt-legacy-db-deny", "rec-legacy-deny", 100),
+      details: { sourceIssueId: "issue-1" },
+    };
+    const restrictedRecord = makeRecord("rec-legacy-deny", "Secret Cached Title");
+    restrictedRecord.databaseId = "db-restricted-legacy";
+
+    vi.mocked(recordsApi.getRecord).mockResolvedValue(restrictedRecord);
+    vi.mocked(recordsApi.getDatabase).mockRejectedValue(
+      new ApiError("Forbidden", 403, { error: "Forbidden" }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Pre-populate cached record detail before database denial arrives.
+    queryClient.setQueryData(
+      queryKeys.records.detail(COMPANY_ID, restrictedRecord.id),
+      restrictedRecord,
+    );
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([legacyEvent], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("redacted");
+    expect(JSON.stringify(latestItems)).not.toContain("Secret Cached Title");
+  });
+
+  it("emits an inline error card when a record fetch fails with a non-403/404 server error", async () => {
+    const event = makeEvent("evt-server-err", "rec-server-err", 100);
+    vi.mocked(recordsApi.getRecord).mockRejectedValue(
+      new ApiError("Service Unavailable", 503, { error: "Service Unavailable" }),
+    );
+    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([event], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+    if (latestItems[0]?.presentation.variant === "error") {
+      expect(latestItems[0].presentation.recordIds).toEqual(["rec-server-err"]);
+      expect(latestItems[0].presentation.notice.kind).toBe("error");
+      expect(latestItems[0].presentation.notice.message).toBe("Couldn’t load record");
+    }
+  });
+
+  it("keeps earlier run bursts visible as receipt summaries when later runs exceed the 40-record fetch cap", async () => {
+    const earlierEvent: ActivityEvent = {
+      ...makeEvent("evt-early-1", "rec-early-1", 0),
+      runId: "run-early",
+    };
+    const laterEvents: ActivityEvent[] = Array.from({ length: 40 }, (_, idx) => ({
+      ...makeEvent(`evt-late-${idx + 1}`, `rec-late-${idx + 1}`, 120_000 + idx * 100),
+      runId: "run-late",
+    }));
+
+    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+    vi.mocked(recordsApi.getRecord).mockImplementation(async (_companyId, recordId) =>
+      makeRecord(recordId, `Record ${recordId}`),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([earlierEvent, ...laterEvents], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    // Fetch cap is still enforced at 40 unique records (the latest run).
+    expect(vi.mocked(recordsApi.getRecord)).toHaveBeenCalledTimes(40);
+    // Both the earlier capped burst and the later hydrated burst remain visible.
+    expect(latestItems).toHaveLength(2);
+    expect(latestItems[0]?.presentation.variant).toBe("bulk");
+    if (latestItems[0]?.presentation.variant === "bulk") {
+      expect(latestItems[0].presentation.groups).toHaveLength(1);
+      expect(latestItems[0].presentation.groups[0]?.totalCount).toBe(1);
+      expect(latestItems[0].presentation.groups[0]?.rows).toHaveLength(0);
+    }
+    expect(latestItems[1]?.presentation.variant).toBe("table");
+  });
+});

@@ -32,6 +32,7 @@ import { environmentService } from "./environments.js";
 import { secretService } from "./secrets.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-failure.js";
 import { museRunnerBroker } from "./muse-runner-broker.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
@@ -73,6 +74,7 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
     const has = (suffix: string) => result.checks.some(check => check.code.endsWith(suffix));
     const code = result.checks.some(check => check.code === PLUGIN_RUNNER_AI_CONNECTION_REQUIRED) ? PLUGIN_RUNNER_AI_CONNECTION_REQUIRED
       : result.checks.some(check => check.code === RUNNER_REVISION_MISMATCH_CODE) ? RUNNER_REVISION_MISMATCH_CODE
+      : result.checks.some(check => check.code === RUNNER_PROBE_INTERRUPTED_CODE) ? RUNNER_PROBE_INTERRUPTED_CODE
       : result.checks.some(check => check.level === "error" && check.retryable === true) ? "test_environment_unavailable"
       : authenticationFailed ? "harness_auth_failed"
       : has("_hello_probe_model_unavailable") || has("_model_invalid") ? "harness_model_unavailable"
@@ -234,7 +236,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       const input = { companyId: agent.companyId, adapterType: agent.adapterType,
         config: await permittedWorkingFolderConfig(config, { companyId: agent.companyId, agentId: agent.id }),
         executionTarget: target.executionTarget, environmentName: target.environmentName };
-      const result = binding ? await withManagedAiProbe(db, { ...input, agentId: agent.id, responsibleUserId, binding },
+      const result = binding ? await withManagedAiProbe(db, { ...input, agentId: agent.id, responsibleUserId, binding, pluginWorkerManager: manager },
         managed => {
           // The account this probe actually uses; the recorded digest must describe it.
           probed.account = { connectionId: managed.attribution.connectionId, grantId: managed.attribution.grantId };

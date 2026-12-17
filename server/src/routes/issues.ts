@@ -46,6 +46,7 @@ import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
@@ -88,6 +89,10 @@ import {
   type ObservedSubphaseRunner,
 } from "../services/issue-list-timing.js";
 import { createInboxMineTiming, type InboxMinePhaseDurations } from "../services/inbox-mine-timing.js";
+import {
+  parseAttachmentThumbnailSizeQuery,
+  tryServeAttachmentThumbnail,
+} from "../services/attachment-thumbnail.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
@@ -9099,7 +9104,14 @@ export function issueRoutes(
         for (const row of rows) flatRows.push(row);
       }
       const namedFlat = flatRows.length > 0
-        ? await activitySvc.withActorNames(await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows))
+        ? await activitySvc.withActorNames(
+            await redactUnauthorizedRecordActivityRows(
+              db,
+              req.actor,
+              companyId,
+              await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
+            ),
+          )
         : [];
       const namedByIssue = new Map<string, typeof namedFlat>();
       let offset = 0;
@@ -9217,6 +9229,7 @@ export function issueRoutes(
         ? Promise.resolve(preloaded.recentActivity)
         : activitySvc.forIssue(issue.id, 50, issue.companyId)
             .then(rows => withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows))
+            .then(rows => redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, rows))
             .then(rows => activitySvc.withActorNames(rows)),
       (preloaded?.recentRuns !== undefined
         ? Promise.resolve(preloaded.recentRuns)
@@ -22802,6 +22815,30 @@ export function issueRoutes(
     }
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
 
+    const parsedThumbnailSize = parseAttachmentThumbnailSizeQuery(req.query.size);
+    if (!parsedThumbnailSize.ok) {
+      res.status(400).json({ error: "Invalid size query parameter" });
+      return;
+    }
+
+    const forceDownload = parseBooleanQuery(req.query.download);
+    const thumbnailOutcome = await tryServeAttachmentThumbnail({
+      req,
+      res,
+      next,
+      storage,
+      attachment,
+      requestedSize: parsedThumbnailSize.size,
+      forceDownload,
+      resolveResponseContentType: (objectContentType) =>
+        resolveAttachmentResponseContentType({
+          storedContentType: attachment.contentType,
+          objectContentType,
+          originalFilename: attachment.originalFilename,
+        }),
+    });
+    if (thumbnailOutcome === "handled") return;
+
     const contentLength = attachment.byteSize;
     const range = parseAttachmentRangeHeader(
       typeof req.headers.range === "string" ? req.headers.range : undefined,
@@ -22848,7 +22885,7 @@ export function issueRoutes(
         "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
       );
     }
-    const disposition = parseBooleanQuery(req.query.download)
+    const disposition = forceDownload
       ? "attachment"
       : isInlineAttachmentContentType(responseContentType)
         ? "inline"

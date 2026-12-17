@@ -95,6 +95,7 @@ import {
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { toolAccessService } from "../tool-access.js";
+import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
@@ -1478,8 +1479,7 @@ export async function createManagedMcpRunConfig(input: {
           select 1 from ${toolProfiles}
           where ${toolProfiles.id} = ${toolMcpGateways.profileId}
             and ${toolProfiles.companyId} = ${toolMcpGateways.companyId}
-            and (${toolProfiles.profileKey} like 'native:%'
-              or ${toolProfiles.metadata}->>'source' = 'paperclip_runner')
+            and ${isNativeRuntimeAssignmentProfile}
         )`,
       ),
     )

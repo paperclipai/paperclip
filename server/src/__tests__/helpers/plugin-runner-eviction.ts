@@ -24,6 +24,7 @@ import { environmentService } from "../../services/environments.js";
 import { resolveEnvironmentExecutionTarget } from "../../services/environment-execution-target.js";
 import { executeEnvironmentTask, isSettledReadyRunnerState } from "../../services/environment-task-runtime.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
+import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../../services/native-runtime/native-session-resume.js";
 import { reconcileNativeFinalizations } from "../../services/native-runtime/native-finalization-reconciler.js";
 import { buildNativeCompletionContract } from "../../services/native-runtime/completion-contracts.js";
 import { nativeRuntimeContextFixture } from "../../services/native-runtime/runtime-context.test-fixture.js";
@@ -48,12 +49,18 @@ const evictionModes = [
 
 // The only replaced service is the external environment-task/Launcher edge.
 // Runtime, backend, owner, PRP ingress, checkpoint persistence and native Runner are real.
-export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", exit: "retired" | "abrupt"): void {
-  const cases = [
+// `lifecycles` names the modes of the two runs: a task kept warm before its
+// environment stopped keeping the harness warm continues one turn at a time.
+export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", exit: "retired" | "abrupt",
+  lifecycles: readonly ["warm" | "per_turn", "warm" | "per_turn"] = ["warm", "warm"],
+  switchedModes: readonly ("cached" | "detached" | "missing state")[] = []): void {
+  const [firstLifecycle, nextLifecycle] = lifecycles;
+  const switched = nextLifecycle === "per_turn";
+  const cases = switched ? switchedModes.map(mode => [harness, mode, exit] as const) : [
     ...evictionModes.map(mode => [harness, mode, exit] as const),
     ...(exit === "retired" ? [[harness, "relaunch after inspection", "retired"] as const] : []),
   ];
-  describeEmbeddedPostgres(`plugin Runner eviction through the Core execution entry (${harness}, ${exit})`, () => {
+  describeEmbeddedPostgres(`plugin Runner eviction through the Core execution entry (${harness}, ${exit}${switched ? `, ${firstLifecycle} to ${nextLifecycle}` : ""})`, () => {
     let currentCase: { teardown?: () => Promise<void> } | undefined;
     afterEach(async () => {
       const finished = currentCase;
@@ -116,7 +123,8 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       task: { identifier: "RELEASE-ENTRY", title: issue!.title, description: null, prompt: "Complete the controlled task.", workMode: "standard" },
       workspace: { cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
       session: { normalizedSessionId: native.normalizedSessionId, driverKind: harness === "codex" ? "codex_app_server" : "acpx_runtime", protocolVersion: 1,
-        lifecyclePolicy: { mode: "warm", idleTimeoutMs: detached ? detachedIdleTimeoutMs : 60_000 } },
+        lifecyclePolicy: firstLifecycle === "per_turn" ? { mode: "per_turn", idleTimeoutMs: null }
+          : { mode: "warm", idleTimeoutMs: detached ? detachedIdleTimeoutMs : 60_000 } },
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) }, interactionResponses: [], credentialBindings: [] });
     const resultFile = join(root, "result.json"), calls = join(root, "provider-calls");
@@ -165,6 +173,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     const releases: DurableRecoveryIdentity[] = [], claims: DurableRecoveryIdentity[] = [];
     let handle: RunnerProcessHandle | undefined, submissions = 0, cleaning = false, sourceReadRequests = 0, sourceReadResponses = 0;
     let pendingFollowup: Promise<unknown> | undefined;
+    let inheritedProfile: Record<string, unknown> = {};
     const runLogs: string[] = [];
     thisCase.teardown = async () => {
       cleaning = true;
@@ -180,10 +189,14 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     const state = async (taskId: string = taskA) => JSON.parse(await readFile(join(runnerRoot(taskId), "runner-state.json"), "utf8"));
     const hostRestorable = (live: Record<string, unknown>) => live.lifecycle === "suspended" || isSettledReadyRunnerState(live);
     const sameSource = (a: DurableRecoveryIdentity, b: DurableRecoveryIdentity) => Object.entries(a).every(([key, value]) => b[key as keyof DurableRecoveryIdentity] === value);
+    const describeRequests = new Map<string, number>();
     const task = async (raw: unknown, authorityRunId: string, taskId: string): Promise<unknown> => {
       const host = hosts.get(taskId)!;
       const operation = environmentTaskOperationSchema.parse(raw);
+      // A sandbox host admits a new task when it is described, and refuses every earlier operation.
+      if (operation.kind !== "describe" && !describeRequests.has(taskId) && !cleaning) throw new Error("Fixture task has not been admitted");
       if (operation.kind === "describe") {
+        describeRequests.set(taskId, (describeRequests.get(taskId) ?? 0) + 1);
         if (unavailableResume && authorityRunId !== runId && !inspectedLive) {
           expect(handles.get(taskA)?.isExitConfirmed?.()).toBe(false);
           inspectedLive = true;
@@ -302,7 +315,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       return executeEnvironmentTask(db, workers, { companyId, leaseId, operation, ...options });
     };
     const execute = async (current: typeof execution, leaseId: string) => {
-      await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: current }, runnerInstanceId: native.runnerInstanceId, completionContractId: contract!.id, completionContractSha256: contract!.canonicalSha256, nativeSessionId: current.session.normalizedSessionId })
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: current, ...inheritedProfile }, runnerInstanceId: native.runnerInstanceId, completionContractId: contract!.id, completionContractSha256: contract!.canonicalSha256, nativeSessionId: current.session.normalizedSessionId })
         .where(eq(heartbeatRuns.id, current.binding.runId));
       const target = reusesLease ? await resolveEnvironmentExecutionTarget({ db, companyId, adapterType: "paperclip_runner",
         environment: { id: environmentId, driver: "plugin", config: { pluginKey: pluginId, driverKey: "tasks" } }, leaseId,
@@ -320,16 +333,23 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     };
     try {
       const a = await execute(execution, leaseA); expect(a).toMatchObject({ exitCode: 0, timedOut: false });
-      await waitForCondition("automatic release A", () => releases.length === 1);
+      if (firstLifecycle === "warm") await waitForCondition("automatic release A", () => releases.length === 1);
       expect((await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId)))[0]).toMatchObject({ schemaStatus: "accepted", resultJson: { result: { reportedWorkDisposition: "done" } } });
-      expect(await proof()).toBeUndefined();
-      const providerSessionId = (await supervisor()).snapshot.providerSessionId;
+      const savedProviderSessionId = async (id: string) => {
+        if (nextLifecycle === "warm") return (await supervisor()).snapshot.providerSessionId;
+        const [saved] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+        return (saved?.profile as { sessionCheckpoint?: { providerSessionId?: string } } | null)?.sessionCheckpoint?.providerSessionId;
+      };
+      if (firstLifecycle === "warm") expect(await proof()).toBeUndefined();
+      const providerSessionId = await savedProviderSessionId(runId);
       expect(providerSessionId).toEqual(expect.any(String));
-      if (detached) await new Promise(done => setTimeout(done, detachedIdleTimeoutMs + 200));
+      if (detached && firstLifecycle === "warm") await new Promise(done => setTimeout(done, detachedIdleTimeoutMs + 200));
       expect(readNativeSessionIdleWork()).toBe("none");
       await reconcileNativeFinalizations(db, [runId]);
       const evict = async () => {
-        if (exit === "retired") {
+        if (firstLifecycle === "per_turn") {
+          await handles.get(taskA)!.completion;
+        } else if (exit === "retired") {
           const retired = await hosts.get(taskA)!.request({ op: "retire", id: "host-eviction", parkId: parkId(releases[0]!) });
           expect(retired.status).toBe("retired");
           await handles.get(taskA)!.completion;
@@ -377,11 +397,21 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
           expect(handles.get(taskA)!.isExitConfirmed?.()).toBe(false);
           await evict(); // B already holds A when the host evicts it, before normal describe/claim.
         }
-        const next = { ...execution, binding: { ...execution.binding, runId: runB } };
+        const next = parseNativeExecutionInput({ ...execution, binding: { ...execution.binding, runId: runB },
+          ...(switched ? { session: { ...execution.session, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } } : {}) });
         const releasePreparation = mode === "prepared copy" ? await claimWarmNativeInstructionCopy({ priorExecution: execution,
           companyId, agentId, executionWorkspaceId: workspaceId, workspace: execution.workspace, environmentId, runId: runB,
           preparationKey: "unchanged-fixture-instructions", adopt: async () => instructionCopy(runB) }) : null;
         if (mode === "prepared copy") expect(releasePreparation).toBeTypeOf("function");
+        if (switched && !freshSession) {
+          // Task admission hands a one-turn run the finished run's saved conversation.
+          const saved = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+          const previousRun = { ...saved, runnerProfileJson: { ...saved.runnerProfileJson as Record<string, unknown>,
+            nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", next.provider.kind) } };
+          const inherited = rebindNativeSessionCheckpoint({ previousRun, currentExecution: next, executionTargetKind: "remote" });
+          expect(inherited).not.toBeNull();
+          inheritedProfile = { sessionCheckpoint: inherited };
+        }
         pendingFollowup = execute(next, leaseB);
         if (mode === "bare unavailable") {
           await expect(pendingFollowup).rejects.toThrow("native_runner_reuse_unavailable");
@@ -411,17 +441,22 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       };
       const runB = await admitNext();
       if (denied || mode === "bare unavailable") return;
-      await waitForCondition("automatic release B", () => releases.length === 2);
-      expect(await proof()).toBeUndefined();
+      if (switched) {
+        expect(releases).toHaveLength(firstLifecycle === "warm" ? 1 : 0);
+        // The start reuses the description that admitted the task.
+        expect(describeRequests.get(taskB)).toBe(1);
+        await handles.get(taskB)!.completion;
+      } else await waitForCondition("automatic release B", () => releases.length === 2);
+      if (!switched) expect(await proof()).toBeUndefined();
       if (freshSession) {
         expect({ sourceReadRequests, sourceReadResponses }).toEqual({ sourceReadRequests: 1, sourceReadResponses: 0 });
         expect(runLogs.join("")).toContain("finished without a saved runner checkpoint");
-        expect(runLogs.join("")).toContain("provider session continuity break");
-      } else expect((await supervisor()).snapshot.providerSessionId).toBe(providerSessionId);
+        if (!switched) expect(runLogs.join("")).toContain("provider session continuity break");
+      } else expect(await savedProviderSessionId(runB)).toBe(providerSessionId);
       const methods = (await readFile(calls, "utf8")).trim().split(/\r?\n/);
       expect(submissions).toBe(2);
       if (mode === "after inspection" || relaunch) expect({ resumeAttempts, acquisitions }).toEqual({ resumeAttempts: 1, acquisitions: 1 });
-      expect(releases[1]!.runId).toBe(runB);
+      if (!switched) expect(releases[1]!.runId).toBe(runB);
       expect(claims).toEqual([]);
       if (harness === "codex") {
         expect(methods.filter(method => method === "process-start")).toHaveLength(2);

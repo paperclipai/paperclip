@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
 import { ApiUnavailableError } from "@/api/response";
 import { createConnectivityStore, type ConnectivityStore, type ProbeResult } from "./connectivity";
+import { queryKeys } from "./queryKeys";
 import {
   bindConnectivity,
   createAppQueryClient,
@@ -174,18 +175,44 @@ describe("createAppQueryClient", () => {
     unsubscribe();
   });
 
-  it("refreshes active queries once on recovery", async () => {
+  it("refreshes active reconciled queries once on recovery while skipping live-event-free queries", async () => {
     const queryFn = vi.fn(async () => "ok");
+    const settingsFn = vi.fn(async () => ({ enableExperimental: false }));
+    const prefsFn = vi.fn(async () => ({ theme: "dark" }));
     const observer = new QueryObserver(client, { queryKey: ["list"], queryFn, staleTime: Infinity });
-    const unsubscribe = observer.subscribe(() => {});
+    const settingsObserver = new QueryObserver(client, {
+      queryKey: queryKeys.instance.experimentalSettings,
+      queryFn: settingsFn,
+      staleTime: Infinity,
+    });
+    const prefsObserver = new QueryObserver(client, {
+      queryKey: queryKeys.workspacePreferences.mine("user-1"),
+      queryFn: prefsFn,
+      staleTime: Infinity,
+    });
+    const unsub1 = observer.subscribe(() => {});
+    const unsub2 = settingsObserver.subscribe(() => {});
+    const unsub3 = prefsObserver.subscribe(() => {});
     await vi.advanceTimersByTimeAsync(0);
     expect(queryFn).toHaveBeenCalledTimes(1);
+    expect(settingsFn).toHaveBeenCalledTimes(1);
+    expect(prefsFn).toHaveBeenCalledTimes(1);
+
+    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
     store.reportError(gatewayDown());
     await vi.advanceTimersByTimeAsync(0);
     probe.mockResolvedValue({ reachable: true });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(queryFn).toHaveBeenCalledTimes(2);
-    unsubscribe();
+    expect(settingsFn).toHaveBeenCalledTimes(1);
+    expect(prefsFn).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "active", predicate: expect.any(Function) }),
+      { cancelRefetch: false },
+    );
+    unsub1();
+    unsub2();
+    unsub3();
   });
 
   it("does not treat setQueryData as proof the server is back", async () => {

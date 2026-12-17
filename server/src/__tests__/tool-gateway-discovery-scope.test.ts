@@ -762,7 +762,7 @@ async function createMcpConnectionWithTools(
       expectedAssignmentDigest: digest,
     });
     const coldMs = performance.now() - coldStart;
-    expect(first.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(first.cacheMeta).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
     const firstDefs = first.definitions();
     expect(firstDefs.length).toBeGreaterThan(0);
     first.close();
@@ -864,7 +864,7 @@ async function createMcpConnectionWithTools(
       issueId: randomUUID(),
       expectedAssignmentDigest: digest,
     });
-    expect(otherIssue.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(otherIssue.cacheMeta).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
     otherIssue.close();
 
     // Fail-closed: changing healthStatus (e.g. ok -> missing_secret or back) MUST invalidate
@@ -882,7 +882,11 @@ async function createMcpConnectionWithTools(
       issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
-    expect(afterHealthDrop.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(afterHealthDrop.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
     afterHealthDrop.close();
     await db
       .update(toolConnections)
@@ -897,7 +901,11 @@ async function createMcpConnectionWithTools(
       issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
-    expect(afterHealthRecover.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(afterHealthRecover.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
     afterHealthRecover.close();
 
     // Fail-closed: setting revokedAt != null inside the guard MUST still invalidate.
@@ -916,7 +924,11 @@ async function createMcpConnectionWithTools(
       issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
-    expect(afterGuardedRevokedAt.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(afterGuardedRevokedAt.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:connection_grants",
+    });
     afterGuardedRevokedAt.close();
 
     // Fail-closed: a grant transitioning to needs_reauthorization MUST invalidate the
@@ -936,7 +948,11 @@ async function createMcpConnectionWithTools(
       issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
-    expect(afterReauthRequired.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(afterReauthRequired.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:connection_grants",
+    });
     afterReauthRequired.close();
 
     console.log(`[assigned-mcp-digest-cache-bench] cold=${coldMs.toFixed(1)}ms -> warm=${warmMs.toFixed(1)}ms`);

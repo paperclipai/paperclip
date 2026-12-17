@@ -481,11 +481,23 @@ export function activityService(db: Db) {
     if (runIds.length === 0) {
       return new Map([...runsByIssue.keys()].map((id) => [id, [] as Array<ReturnType<typeof formatRun>>]));
     }
-    const exhaustionRowsQuery = db.select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
-      .from(heartbeatRunEvents)
-      .where(and(eq(heartbeatRunEvents.companyId, companyId), inUuidArray(heartbeatRunEvents.runId, runIds),
-        eq(heartbeatRunEvents.eventType, "lifecycle"), sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`))
-      .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id));
+    const exhaustionCandidateRunIds = [...new Set(
+      allRuns
+        .filter((run) =>
+          run.status === "failed"
+          || run.status === "timed_out"
+          || run.status === "interrupted"
+          || run.status === "cancelled",
+        )
+        .map((run) => run.runId),
+    )];
+    const exhaustionRowsQuery = exhaustionCandidateRunIds.length
+      ? db.select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
+          .from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.companyId, companyId), inUuidArray(heartbeatRunEvents.runId, exhaustionCandidateRunIds),
+            eq(heartbeatRunEvents.eventType, "lifecycle"), sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`))
+          .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
+      : Promise.resolve([]);
 
     const leaseRowsQuery = db.select({
       lease: environmentLeases,
@@ -512,9 +524,20 @@ export function activityService(db: Db) {
     const retryWakeIds = [...new Set(allRuns.flatMap((run) => { const id = retryWakeId(run); return id ? [id] : []; }))];
     const retryWakesQuery = retryWakeIds.length
       ? db.select({
-          id: agentWakeupRequests.id, reason: agentWakeupRequests.reason,
-          requestedByActorType: agentWakeupRequests.requestedByActorType, requestedByActorId: agentWakeupRequests.requestedByActorId,
+          id: agentWakeupRequests.id,
+          reason: agentWakeupRequests.reason,
+          requestedByActorType: agentWakeupRequests.requestedByActorType,
+          requestedByActorId: agentWakeupRequests.requestedByActorId,
+          requestedByUserName: authUsers.name,
         }).from(agentWakeupRequests)
+          .leftJoin(
+            authUsers,
+            and(
+              eq(agentWakeupRequests.requestedByActorType, "user"),
+              sql`${agentWakeupRequests.requestedByActorId} <> 'local-board'`,
+              eq(authUsers.id, agentWakeupRequests.requestedByActorId),
+            ),
+          )
           .where(and(eq(agentWakeupRequests.companyId, companyId), inUuidArray(agentWakeupRequests.id, retryWakeIds)))
       : Promise.resolve([]);
 
@@ -534,17 +557,13 @@ export function activityService(db: Db) {
     ]);
     const savedPlanByIssueId = new Map(savedPlans.map((plan) => [plan.issueId, plan]));
     const retryWakeById = new Map(retryWakes.map((wake) => [wake.id, wake]));
-    const retryPersonIds = [...new Set(retryWakes.flatMap((wake) =>
-      wake.requestedByActorType === "user" && wake.requestedByActorId && wake.requestedByActorId !== "local-board" ? [wake.requestedByActorId] : []))];
-    const retryPersonNames = new Map((retryPersonIds.length
-      ? await db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(sql`${authUsers.id} = any(${sql.param(retryPersonIds)}::text[])`)
-      : []).filter((row) => row.name?.trim()).map((row) => [row.id, row.name!.trim()]));
     const retriedBy = (run: ProjectedRunRow) => {
       const wakeId = retryWakeId(run);
       const wake = wakeId ? retryWakeById.get(wakeId) ?? null : null;
       const actorId = wake?.requestedByActorId ?? null;
       const personName = wake?.requestedByActorType === "user" && actorId
-        ? retryPersonNames.get(actorId) ?? activityActorFallbackName("user", actorId) : null;
+        ? (wake.requestedByUserName?.trim() || activityActorFallbackName("user", actorId))
+        : null;
       return describeRunRetry(run, wake, personName);
     };
     const retryExhaustedReasonByRunId = new Map<string, string>();
@@ -719,13 +738,33 @@ export function activityService(db: Db) {
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
           ),
         );
+      const recordBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "record"),
+            inArray(activityLog.action, [
+              "record.created",
+              "record.upserted",
+              "record.updated",
+              "record.document_updated",
+              "record.attachment_uploaded",
+              "record.relations_linked",
+              "record.relations_unlinked",
+            ]),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
       const combined = limit === undefined
-        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase)
+        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase, recordBranchBase)
           .orderBy(...orderCols)
         : unionAll(
             issueBranchBase.orderBy(...orderCols).limit(limit),
             projectBranchBase.orderBy(...orderCols).limit(limit),
             skillBranchBase.orderBy(...orderCols).limit(limit),
+            recordBranchBase.orderBy(...orderCols).limit(limit),
           )
           .orderBy(...orderCols)
           .limit(limit);

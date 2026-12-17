@@ -388,4 +388,45 @@ describe("buildProjectWorkspaceSummaries", () => {
       runningServiceCount: 0,
     });
   });
+
+  it("groups and sorts large same-workspace issue lists once in O(N log N) instead of re-sorting per issue", () => {
+    const COUNT = 1500;
+    let updatedAtReads = 0;
+    const baseMs = Date.parse("2026-03-01T00:00:00Z");
+    const issues = Array.from({ length: COUNT }, (_, index) => {
+      // Interleave timestamps so sorting must perform real comparisons.
+      const offsetMinutes = (index * 37) % COUNT;
+      const issue = createIssue({
+        id: `issue-bulk-${index}`,
+        executionWorkspaceId: "exec-bulk",
+        updatedAt: new Date(baseMs + offsetMinutes * 60_000),
+      });
+      return new Proxy(issue, {
+        get(target, prop, receiver) {
+          if (prop === "updatedAt") updatedAtReads += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const summaries = buildProjectWorkspaceSummaries({
+      project,
+      issues,
+      executionWorkspaces: [
+        createExecutionWorkspace({
+          id: "exec-bulk",
+          name: "bulk-worktree",
+          lastUsedAt: new Date("2026-03-01T00:00:00Z"),
+        }),
+      ],
+    });
+
+    const bulk = summaries.find((summary) => summary.key === "execution:exec-bulk");
+    expect(bulk?.linkedIssueCount).toBe(COUNT);
+    expect(bulk?.issues).toHaveLength(COUNT);
+    expect(bulk?.issues[0]?.updatedAt.getTime()).toBe(baseMs + (COUNT - 1) * 60_000);
+    expect(bulk?.issues[COUNT - 1]?.updatedAt.getTime()).toBe(baseMs);
+    // Single-pass sort reads updatedAt O(N log N) times (~35k), vs >1M for O(N^2 log N).
+    expect(updatedAtReads).toBeLessThan(COUNT * 40);
+  });
 });

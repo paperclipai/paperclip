@@ -295,7 +295,7 @@ export function RecordViewSettingsPopover({
                 <span>Filter</span>
               </span>
               <span className="inline-flex items-center gap-1 text-muted-foreground">
-                {filterCount > 0 ? <span className="font-mono">{filterCount}</span> : null}
+                {filterCount > 0 ? <span className="count-badge font-mono">{filterCount}</span> : null}
                 <ChevronRight className="size-3.5" />
               </span>
             </button>

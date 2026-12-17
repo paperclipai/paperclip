@@ -1014,6 +1014,8 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0549_mature_corsair.sql",
   "0550_lovely_morgan_stark.sql",
   "0551_regular_puck.sql",
+  "0552_opposite_sabretooth.sql",
+  "0554_conscious_zaran.sql",
 ]);
 
 async function applyPendingMigrationsManually(
