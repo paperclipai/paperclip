@@ -780,7 +780,6 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
     );
     expect(idempotentRetry.newlyResolvedItemIds).toEqual([]);
 
-    // If the source run's connection is later deleted too, payload and result IDs hash together in lockstep.
     const { deletion: sourceDeletion } = await service.request(seed.other, { actorType: "user", actorId: "board-user" });
     await service.process(sourceDeletion.id, new AbortController().signal);
 
@@ -838,7 +837,6 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
       } as never,
     }).returning();
 
-    // Pass 1: clean connection A (which authored item-1's verdict).
     const { deletion: pass1 } = await service.request(seed.connection, { actorType: "user", actorId: "board-user" });
     await service.process(pass1.id, new AbortController().signal);
 
@@ -846,7 +844,6 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
     expect(JSON.stringify(afterPass1!.result)).not.toContain(itemSecret);
     expect(JSON.stringify(afterPass1!.result)).toContain(withdrawSecret);
 
-    // Pass 2: clean connection B (which withdrew the card with a top-level reason).
     const { deletion: pass2 } = await service.request(seed.other, { actorType: "user", actorId: "board-user" });
     await service.process(pass2.id, new AbortController().signal);
 

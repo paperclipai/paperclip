@@ -323,6 +323,7 @@ describe("boardMutationGuard", () => {
     const fs = await import("node:fs");
     const os = await import("node:os");
     const path = await import("node:path");
+    const reloadConfig = (guardModule as Record<string, unknown>).reloadStartupOriginConfigFile as () => unknown;
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-guard-cfg-"));
     try {
       const cfgPath = path.join(tempDir, "config.json");
@@ -347,24 +348,82 @@ describe("boardMutationGuard", () => {
       );
       vi.unstubAllEnvs();
       vi.stubEnv("PAPERCLIP_CONFIG", cfgPath);
-      vi.stubEnv("PAPERCLIP_ALLOWED_HOSTNAMES", "   ");
-      expect(
-        checkWsOrigin!({
-          headers: { host: "internal:80", origin: "https://from-config.paperclip.example" },
-        }),
-      ).toBe("https://from-config.paperclip.example");
-      expect(
-        checkWsOrigin!({
-          headers: { host: "internal:80", origin: "https://public-from-config.paperclip.example:8443" },
-        }),
-      ).toBe("https://public-from-config.paperclip.example:8443");
-      expect(
-        checkWsOrigin!({
-          headers: { host: "internal:80", origin: "https://public-from-config.paperclip.example" },
-        }),
-      ).toBeNull();
+      vi.stubEnv("PAPERCLIP_ALLOWED_HOSTNAMES", "");
+      reloadConfig();
+
+      const cfgApp = express();
+      cfgApp.use(express.json());
+      cfgApp.use((req, _res, next) => {
+        req.actor = { type: "board", userId: "user-1", source: "session" };
+        next();
+      });
+      cfgApp.use(boardMutationGuard());
+      cfgApp.post("/mutate", (_req, res) => res.status(200).json({ ok: true }));
+
+      const readFileSpy = vi.spyOn(fs.default ?? fs, "readFileSync").mockImplementation(() => {
+        throw new Error("EIO: config volume unavailable during request");
+      });
+      const statSpy = vi.spyOn(fs.default ?? fs, "statSync").mockImplementation(() => {
+        throw new Error("EIO: config volume unavailable during request");
+      });
+      const existsSpy = vi.spyOn(fs.default ?? fs, "existsSync").mockImplementation(() => {
+        throw new Error("EIO: config volume unavailable during request");
+      });
+      try {
+        expect(
+          checkWsOrigin!({
+            headers: { host: "internal:80", origin: "https://from-config.paperclip.example" },
+          }),
+        ).toBe("https://from-config.paperclip.example");
+        expect(
+          checkWsOrigin!({
+            headers: { host: "internal:80", origin: "https://public-from-config.paperclip.example:8443" },
+          }),
+        ).toBe("https://public-from-config.paperclip.example:8443");
+        expect(
+          checkWsOrigin!({
+            headers: { host: "internal:80", origin: "https://public-from-config.paperclip.example" },
+          }),
+        ).toBeNull();
+
+        const noFsMutationRes = await request(cfgApp)
+          .post("/mutate")
+          .set("Host", "internal:80")
+          .set("Origin", "https://from-config.paperclip.example")
+          .send({ ok: true });
+        expect(noFsMutationRes.status).toBe(200);
+        expect(readFileSpy).not.toHaveBeenCalled();
+        expect(statSpy).not.toHaveBeenCalled();
+        expect(existsSpy).not.toHaveBeenCalled();
+
+        vi.stubEnv("PAPERCLIP_AUTH_BASE_URL_MODE", "auto");
+        expect(
+          checkWsOrigin!({
+            headers: { host: "192.168.1.20:3100", origin: "http://192.168.1.20:3100" },
+          }),
+        ).toBe("http://192.168.1.20:3100");
+        const autoHttpRes = await request(cfgApp)
+          .post("/mutate")
+          .set("Host", "192.168.1.20:3100")
+          .set("Origin", "http://192.168.1.20:3100")
+          .send({ ok: true });
+        expect(autoHttpRes.status).toBe(200);
+
+        vi.stubEnv("PAPERCLIP_ALLOWED_HOSTNAMES", "   ");
+        expect(
+          checkWsOrigin!({
+            headers: { host: "internal:80", origin: "https://from-config.paperclip.example" },
+          }),
+        ).toBeNull();
+      } finally {
+        readFileSpy.mockRestore();
+        statSpy.mockRestore();
+        existsSpy.mockRestore();
+      }
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+      reloadConfig();
     }
 
     vi.unstubAllEnvs();

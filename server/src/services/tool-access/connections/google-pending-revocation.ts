@@ -46,9 +46,7 @@ function hasGoogleOAuthEndpoint(oauth: Record<string, unknown>): boolean {
     if (typeof raw !== "string" || !raw.trim()) continue;
     try {
       if (GOOGLE_OAUTH_HOSTS.has(new URL(raw).hostname.toLowerCase())) return true;
-    } catch {
-      // Ignore malformed endpoint values.
-    }
+    } catch {}
   }
   return false;
 }
@@ -83,9 +81,7 @@ export async function resolveGoogleConnectionRevocationTarget(
       if (await isGoogleWorkspaceConnection(db, connection)) {
         return { mode: "direct", profile: DIRECT_GOOGLE_REVOCATION_PROFILE };
       }
-    } catch {
-      // Lightweight unit-test DB stubs may not implement application joins.
-    }
+    } catch {}
   }
   return null;
 }
@@ -127,9 +123,7 @@ function isGoogleInvalidTokenBody(bodyText: string): boolean {
     if (typeof parsed?.error === "string") {
       return parsed.error.toLowerCase() === "invalid_token";
     }
-  } catch {
-    // Fall back to form-encoded or plain-text response inspection.
-  }
+  } catch {}
   return /\binvalid_token\b/i.test(trimmed);
 }
 

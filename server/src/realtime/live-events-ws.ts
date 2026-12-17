@@ -5,6 +5,7 @@ import { localAgentProcessBoundary } from "../middleware/local-agent-process-bou
 import { localOperatorCredential } from "../middleware/local-operator-credential.js";
 import { agentApiKeyAuthenticationQuery } from "../middleware/auth.js";
 import {
+  reloadStartupOriginConfigFile,
   trustedWebSocketUpgradeOrigin,
   type TrustProxyPolicy,
 } from "../middleware/board-mutation-guard.js";
@@ -414,6 +415,7 @@ export function setupLiveEventsWebSocketServer(
   },
 ) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  reloadStartupOriginConfigFile();
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
   const cleanupByClient = new Map<WsSocket, () => void>();

@@ -58,9 +58,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const UUID_RE = new RegExp(`^${UUID_PATTERN}$`, "i");
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-// Diff-gated `change-consent-gate` targets (`agent:*`, `skill*`, `reflection-coach:*`)
-// are intentionally excluded: scrubbing `detailsMarkdown` invalidates unconsumed diff
-// proposals, and `skill-slug:` / `skill-import:` keys can embed agent-chosen text.
 const SERVER_OWNED_CUSTOM_TARGET_KEY_PATTERNS = [
   /^native_completion_review$/,
   new RegExp(`^responsibility(?:-area)?-delete:${UUID_PATTERN}$`, "i"),
