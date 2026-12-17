@@ -286,7 +286,6 @@ describe("Artifacts infinite query stability", () => {
     expect(imagesPath).toBe("/companies/company-1/artifacts?kind=image&limit=30");
     expect(imagesOptions?.signal?.aborted).toBe(false);
 
-    // Background live invalidation with cancelRefetch: false must not abort the in-flight filter fetch.
     void client.invalidateQueries({ queryKey: ["artifacts", "company-1"] }, { cancelRefetch: false });
     await flushReact();
     expect(imagesOptions?.signal?.aborted).toBe(false);

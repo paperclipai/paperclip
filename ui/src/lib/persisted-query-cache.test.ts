@@ -56,7 +56,7 @@ describe("persisted read cache", () => {
     expect(restored.client.getQueryState(key)).toMatchObject({ dataUpdatedAt: updatedAt, isInvalidated: false });
   });
 
-  it("keeps fresh live-event-free reads valid on warm restore while invalidating stale and live-domain reads", async () => {
+  it("keeps fresh live-event-free reads valid on warm restore while invalidating stale, explicitly invalidated, and live-domain reads", async () => {
     vi.useFakeTimers();
     let now = Date.now();
     const first = setup(undefined, () => now);
@@ -71,18 +71,18 @@ describe("persisted read cache", () => {
     for (const [key, value] of liveEventFreeEntries) {
       first.client.setQueryData(key, value, { updatedAt: now });
     }
+    await first.client.invalidateQueries({ queryKey: queryKeys.instance.generalSettings, refetchType: "none" });
     first.handle.flush();
 
-    // Warm reload 30s later (< LIVE_EVENT_FREE_STALE_TIME_MS): live-event-free reads stay valid (isInvalidated: false).
     now += 30_000;
     const warmClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     applyLiveEventFreeQueryDefaults(warmClient);
     setup(first.storage, () => now, warmClient);
 
     for (const [key] of liveEventFreeEntries) {
-      expect(warmClient.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(false);
+      const expectedInvalidated = key === queryKeys.instance.generalSettings;
+      expect(warmClient.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(expectedInvalidated);
     }
-    // Live-domain reads remain invalidated on warm restore so they revalidate.
     expect(warmClient.getQueryState(queryKeys.auth.session)?.isInvalidated).toBe(true);
     expect(warmClient.getQueryState(queryKeys.companies.list("alice"))?.isInvalidated).toBe(true);
     expect(warmClient.getQueryState([...queryKeys.issues.detail("task-one"), "core"])?.isInvalidated).toBe(true);
@@ -100,7 +100,6 @@ describe("persisted read cache", () => {
       unsubscribe();
     }
 
-    // Stale reload (>= LIVE_EVENT_FREE_STALE_TIME_MS): live-event-free reads are invalidated so they refresh.
     now += LIVE_EVENT_FREE_STALE_TIME_MS;
     const staleClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     applyLiveEventFreeQueryDefaults(staleClient);

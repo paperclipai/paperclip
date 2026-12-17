@@ -399,23 +399,18 @@ describe("useInboxMineIssues deduplication and persisted-cache revalidation", ()
       () => new Promise((resolve) => { resolveFetch = resolve; }) as never,
     );
 
-    // Start prefetch before hook mounts (like App.tsx warm-reload effect).
     const prefetched = prefetchInboxMineIssues(client, "company-1", "user-1");
     await Promise.resolve();
     expect(spy).toHaveBeenCalledTimes(1);
 
-    // Mount while prefetch is still in flight and snapshot is not yet in cache.
     const firstMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
     expect(spy).toHaveBeenCalledTimes(1);
 
-    // Resolve the single in-flight request.
     resolveFetch(snapshot);
     await prefetched;
     await vi.waitFor(() => expect(firstMount.latest().issues).toHaveLength(1));
     expect(spy).toHaveBeenCalledTimes(1);
 
-    // Unmount and remount while mine-context is missing from React state on first mount
-    // (or even if mine-context was cleared after the in-session fetch): stays at 1x.
     firstMount.unmount();
     client.removeQueries({ queryKey: inboxMineContextKey("company-1", "user-1"), exact: true });
     const secondMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
@@ -423,7 +418,6 @@ describe("useInboxMineIssues deduplication and persisted-cache revalidation", ()
       await Promise.resolve();
       expect(spy).toHaveBeenCalledTimes(1);
 
-      // Initial healthy WS open shortly after fetch must not reconcile a fresh /inbox/mine query.
       const mineKey = queryKeys.issues.listMineByMeIndex("company-1", "user-1");
       const query = client.getQueryCache().find({ queryKey: mineKey, exact: true })!;
       expect(
@@ -433,7 +427,6 @@ describe("useInboxMineIssues deduplication and persisted-cache revalidation", ()
         }),
       ).toBe(false);
 
-      // Explicit live invalidation still refetches immediately.
       spy.mockResolvedValueOnce(snapshot as never);
       await client.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe("company-1") });
       expect(spy).toHaveBeenCalledTimes(2);
@@ -495,7 +488,6 @@ describe("useInboxMineIssues deduplication and persisted-cache revalidation", ()
       await vi.waitFor(() => expect(probe.latest().issues[0]?.id).toBe("issue-fresh"));
       expect(spy).toHaveBeenCalledTimes(1);
 
-      // Remount after revalidation within staleTime does not issue a second request.
       probe.unmount();
       const secondProbe = mountInboxMine(restoredClient, { companyId: "company-1", userId: "user-1", enabled: true });
       try {
