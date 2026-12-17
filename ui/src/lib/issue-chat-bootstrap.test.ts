@@ -11,6 +11,7 @@ import {
   loadIssueChatBootstraps,
   readFromIssueChatBootstrap,
   resetIssueChatBootstrapsForTest,
+  resolveCanonicalIssueId,
   startIssueChatBootstrap,
   type ChatBootstrapItem,
 } from "./issue-chat-bootstrap";
@@ -763,5 +764,29 @@ describe("readFromIssueChatBootstrap in-flight fallback coalescing", () => {
     });
     await expect(liveRunsPromise).resolves.toEqual([{ id: "boot-run-450" }]);
     expect(fallbackRead).not.toHaveBeenCalled();
+  });
+
+  it("evicts indexed aliases when their last owning query is removed even while unrelated queries remain cached", () => {
+    const uuid = idFor(901);
+    const identifier = "EVICT-901";
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
+    client.setQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-evict"), {
+      id: uuid,
+      identifier,
+      companyId: "company-1",
+    });
+    client.setQueryData(queryKeys.agentChats.list("company-1", "user-1"), [
+      { id: uuid, identifier, companyId: "company-1" },
+    ]);
+
+    expect(resolveCanonicalIssueId(client, identifier)).toBe(uuid);
+
+    // Removing one owner keeps the alias alive while the other owner remains.
+    client.removeQueries({ queryKey: queryKeys.agentChats.detail("company-1", "user-1", "agent-evict"), exact: true });
+    expect(resolveCanonicalIssueId(client, identifier)).toBe(uuid);
+
+    // Removing the last owner evicts the alias even though auth.session is still in cache.
+    client.removeQueries({ queryKey: queryKeys.agentChats.list("company-1", "user-1"), exact: true });
+    expect(resolveCanonicalIssueId(client, identifier)).toBe(identifier);
   });
 });
