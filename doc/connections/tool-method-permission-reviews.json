@@ -7033,28 +7033,6 @@
     },
     {
       "app": "dreamdata",
-      "method": "mcp-own-oauth",
-      "auth": "oauth",
-      "policy": "explicit",
-      "requestedScopes": [
-        "read",
-        "reports:write",
-        "audiences:write",
-        "dashboards:write"
-      ],
-      "capability": "write",
-      "supportedActions": "List accessible Dreamdata accounts, check account currency, list and run saved Analytics Hub reports and metric drilldowns, query and inspect audiences and company journeys, build and run ad-hoc reports, and create new saved audiences, reports, and dashboards using a Dreamdata-allowlisted customer OAuth client ID (and optional client secret). Undocumented administrative scopes (configuration:write, configuration:delete, activation:write) are intentionally omitted.",
-      "evidence": [
-        "https://developer.dreamdata.io/mcp/mcp-server/",
-        "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
-        "https://authenticate.dreamdata.io/.well-known/oauth-authorization-server/oauth/2.1"
-      ],
-      "reviewedAt": "2026-12-10",
-      "liveProof": "not-run",
-      "evidenceLimit": "Acts as the automatic fallback method when Paperclip Cloud's dreamdata.mcp profile is not advertised, for deployments that have a Dreamdata-allowlisted OAuth client ID directly from mcp-feedback@dreamdata.io. Public MCP and OAuth 2.1 metadata verified live on 2026-12-10; account-bound live OAuth proof pending allowlist approval."
-    },
-    {
-      "app": "dreamdata",
       "method": "mcp-oauth",
       "auth": "oauth",
       "policy": "explicit",
@@ -7065,7 +7043,7 @@
         "dashboards:write"
       ],
       "capability": "write",
-      "supportedActions": "List accessible Dreamdata accounts, check account currency, list and run saved Analytics Hub reports and metric drilldowns, query and inspect audiences and company journeys, build and run ad-hoc reports, and create new saved audiences, reports, and dashboards using RFC 7591 dynamic client registration on Dreamdata-allowlisted self-hosted callbacks. Undocumented administrative scopes (configuration:write, configuration:delete, activation:write) are intentionally omitted.",
+      "supportedActions": "List accessible Dreamdata accounts, check account currency, list and run saved Analytics Hub reports and metric drilldowns, query and inspect audiences and company journeys, build and run ad-hoc reports, and create new saved audiences, reports, and dashboards using RFC 7591 dynamic client registration or a Dreamdata-allowlisted customer OAuth client ID (and optional client secret) under Advanced. Undocumented administrative scopes (configuration:write, configuration:delete, activation:write) are intentionally omitted.",
       "evidence": [
         "https://developer.dreamdata.io/mcp/mcp-server/",
         "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
@@ -7073,7 +7051,7 @@
       ],
       "reviewedAt": "2026-12-10",
       "liveProof": "not-run",
-      "evidenceLimit": "Dreamdata's OAuth server uses a closed client/redirect-URI allowlist and does not support CIMD (client_id_metadata_document_supported: false). Available as an advanced method for self-hosted deployments whose callback URL has been allowlisted by mcp-feedback@dreamdata.io. Public metadata verified live on 2026-12-10; live DCR OAuth proof pending allowlist approval."
+      "evidenceLimit": "Acts as the automatic fallback method when Paperclip Cloud's dreamdata.mcp profile is not advertised, supporting RFC 7591 dynamic client registration on Dreamdata-allowlisted self-hosted callbacks and customer-supplied OAuth client credentials under Advanced (from mcp-feedback@dreamdata.io). Dreamdata's OAuth server uses a closed client/redirect-URI allowlist and does not support CIMD (client_id_metadata_document_supported: false). Public MCP and OAuth 2.1 metadata verified live on 2026-12-10; account-bound live OAuth proof pending allowlist approval."
     }
   ]
 }

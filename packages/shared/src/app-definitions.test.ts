@@ -2019,7 +2019,6 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
 
     expect(dreamdata!.methods.map((method) => method.key)).toEqual([
       "managed",
-      "mcp-own-oauth",
       "mcp-oauth",
     ]);
     expect(getRecommendedConnectionMethod(dreamdata!.methods)?.key).toBe("managed");
@@ -2027,7 +2026,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       getRecommendedConnectionMethod(
         dreamdata!.methods.filter((method) => method.key !== "managed"),
       )?.key,
-    ).toBe("mcp-own-oauth");
+    ).toBe("mcp-oauth");
 
     const managed = dreamdata!.methods.find((method) => method.key === "managed");
     expect(managed).toMatchObject({
@@ -2050,29 +2049,16 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       askFirstRiskLevels: [],
     });
 
-    const ownOAuth = dreamdata!.methods.find((method) => method.key === "mcp-own-oauth");
-    expect(ownOAuth).toMatchObject({
+    const localOAuth = dreamdata!.methods.find((method) => method.key === "mcp-oauth");
+    expect(localOAuth).toMatchObject({
       transport: "mcp_remote",
       auth: "oauth",
-      ownershipModes: ["customer"],
-      defaults: {
-        serverUrl: "https://mcp.dreamdata.io/mcp",
-        discoveryUrl: "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
-        tokenEndpoint: "https://authenticate.dreamdata.io/oauth/2.1/token",
-        scopesHint: ["read", "reports:write", "audiences:write", "dashboards:write"],
-      },
-      riskTier: "S3",
-    });
-
-    const localDcr = dreamdata!.methods.find((method) => method.key === "mcp-oauth");
-    expect(localDcr).toMatchObject({
-      transport: "mcp_remote",
-      auth: "oauth",
-      ownershipModes: ["dcr"],
+      ownershipModes: ["dcr", "customer"],
       oauthClientRegistration: "dcr",
       defaults: {
         serverUrl: "https://mcp.dreamdata.io/mcp",
         discoveryUrl: "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
+        tokenEndpoint: "https://authenticate.dreamdata.io/oauth/2.1/token",
         scopesHint: ["read", "reports:write", "audiences:write", "dashboards:write"],
       },
       riskTier: "S3",
@@ -2089,12 +2075,13 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     expect(connectionMethodUsesManagedConnector(asana.methods.find((m) => m.key === "mcp-own-oauth"))).toBe(false);
     expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-api-key"))).toBe(false);
     expect(connectionMethodUsesManagedConnector(dreamdata.methods.find((m) => m.key === "managed"))).toBe(true);
-    expect(connectionMethodUsesManagedConnector(dreamdata.methods.find((m) => m.key === "mcp-own-oauth"))).toBe(false);
     expect(connectionMethodUsesManagedConnector(dreamdata.methods.find((m) => m.key === "mcp-oauth"))).toBe(false);
 
     expect(getManagedConnectorFallbackMethod(asana)?.key).toBe("mcp-own-oauth");
     expect(getManagedConnectorFallbackMethod(buffer)?.key).toBe("mcp-api-key");
-    expect(getManagedConnectorFallbackMethod(dreamdata)?.key).toBe("mcp-own-oauth");
+    // Dreamdata's combined mcp-oauth method supports automatic DCR + customer credentials under Advanced,
+    // so when managed dreamdata.mcp is withheld it falls back directly to mcp-oauth rather than a manual-only fallback card.
+    expect(getManagedConnectorFallbackMethod(dreamdata)).toBeNull();
     expect(getManagedConnectorFallbackMethod(github)?.key).toBe("mcp-key");
 
     expect(

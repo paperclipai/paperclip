@@ -377,7 +377,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Tell agents to use Dreamdata");
   });
 
-  it("offers Use your own OAuth app when managed dreamdata.mcp is unavailable and can switch to local DCR OAuth", async () => {
+  it("falls back directly to combined local OAuth when managed dreamdata.mcp is unavailable", async () => {
     vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
       enableDreamdataConnector: true,
     } as never);
@@ -400,27 +400,15 @@ describe("AppsConnect Antigravity routing and branding", () => {
     mocks.searchParams = new URLSearchParams({ source: "dreamdata" });
     renderAppsConnect();
 
-    let ownAppButton: HTMLButtonElement | undefined;
     await vi.waitFor(() => {
-      expect(host.textContent).toContain("Dreamdata sign-in is unavailable");
-      ownAppButton = Array.from(host.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "Use your own Dreamdata OAuth app",
-      );
-      expect(ownAppButton).toBeDefined();
+      expect(host.textContent).toContain("Connect Dreamdata");
+      expect(host.textContent).toContain("Continue to Dreamdata");
     });
-
-    flushSync(() => {
-      ownAppButton!.click();
-    });
-
-    await vi.waitFor(() => {
-      expect(host.textContent).not.toContain("Dreamdata sign-in is unavailable");
-      expect(host.textContent).toContain("Client ID");
-    });
+    expect(host.textContent).not.toContain("Dreamdata sign-in is unavailable");
     expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
   });
 
-  it("reaches Dreamdata local DCR OAuth directly via ?method=mcp-oauth when managed dreamdata.mcp is withheld", async () => {
+  it("reaches Dreamdata local OAuth directly via ?method=mcp-oauth when managed dreamdata.mcp is withheld", async () => {
     vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
       enableDreamdataConnector: true,
     } as never);
@@ -445,7 +433,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Connect Dreamdata");
-      expect(host.textContent).toContain("Continue to sign in");
+      expect(host.textContent).toContain("Continue to Dreamdata");
     });
     expect(host.textContent).not.toContain("Dreamdata sign-in is unavailable");
     expect(host.textContent).not.toContain("Connect with Paperclip");

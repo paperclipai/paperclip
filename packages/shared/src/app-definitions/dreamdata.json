@@ -101,14 +101,16 @@
       }
     },
     {
-      "key": "mcp-own-oauth",
-      "label": "Use your own OAuth app",
+      "key": "mcp-oauth",
+      "label": "Sign in with Dreamdata (local OAuth)",
       "transport": "mcp_remote",
       "auth": "oauth",
       "ownershipModes": [
+        "dcr",
         "customer"
       ],
-      "whenToUse": "Use an OAuth client allowlisted directly with Dreamdata (contact mcp-feedback@dreamdata.io), then enter its client ID and optional client secret.",
+      "oauthClientRegistration": "dcr",
+      "whenToUse": "Use browser sign-in via Dreamdata dynamic client registration on allowlisted self-hosted deployments, or expand Advanced to enter a Dreamdata-allowlisted OAuth client ID and optional client secret.",
       "defaults": {
         "serverUrl": "https://mcp.dreamdata.io/mcp",
         "discoveryUrl": "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
@@ -120,45 +122,9 @@
           "dashboards:write"
         ]
       },
-      "guidanceMd": "Contact mcp-feedback@dreamdata.io to allowlist your Paperclip callback URL and obtain an OAuth client ID (and client secret if confidential), then enter those credentials below and sign in.",
+      "guidanceMd": "Sign in to Dreamdata using RFC 7591 dynamic client registration, or expand Advanced to provide an OAuth client ID (and client secret if confidential) allowlisted via mcp-feedback@dreamdata.io.",
       "warnings": [
-        "Dreamdata enforces an OAuth client allowlist and rejects unregistered clients or redirect URIs until mcp-feedback@dreamdata.io lists them.",
-        "Your Dreamdata account owner must have the Dreamdata MCP server enabled for your user; otherwise Dreamdata rejects MCP calls.",
-        "save_audience, report_builder_save_report, and create_dashboard create new items in Dreamdata (no destructive delete tools are exposed). Discovered read and write actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined on refresh until reviewed."
-      ],
-      "consoleLinks": {
-        "docs": "https://developer.dreamdata.io/mcp/mcp-server/#registering-a-different-client"
-      },
-      "riskTier": "S3",
-      "capabilityProfile": {
-        "key": "write",
-        "label": "Read analytics and save reports",
-        "description": "Run saved reports, query audiences, inspect company journeys, and create new saved reports, audiences, and dashboards."
-      }
-    },
-    {
-      "key": "mcp-oauth",
-      "label": "Sign in with Dreamdata (local OAuth)",
-      "transport": "mcp_remote",
-      "auth": "oauth",
-      "ownershipModes": [
-        "dcr"
-      ],
-      "oauthClientRegistration": "dcr",
-      "whenToUse": "Use browser sign-in via Dreamdata dynamic client registration on deployments whose callback URL has been allowlisted by mcp-feedback@dreamdata.io.",
-      "defaults": {
-        "serverUrl": "https://mcp.dreamdata.io/mcp",
-        "discoveryUrl": "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
-        "scopesHint": [
-          "read",
-          "reports:write",
-          "audiences:write",
-          "dashboards:write"
-        ]
-      },
-      "guidanceMd": "Sign in to Dreamdata using RFC 7591 dynamic client registration. Dreamdata's OAuth server uses a closed client allowlist; use Paperclip's managed Dreamdata sign-in on hosted deployments unless your own callback URL is allowlisted.",
-      "warnings": [
-        "Dreamdata's OAuth server (https://authenticate.dreamdata.io/oauth/2.1) rejects unallowlisted clients and redirect URIs; on hosted deployments use managed Dreamdata sign-in instead.",
+        "Dreamdata's OAuth server (https://authenticate.dreamdata.io/oauth/2.1) enforces an OAuth client and redirect-URI allowlist; contact mcp-feedback@dreamdata.io to allowlist your callback URL or obtain client credentials.",
         "Your Dreamdata account owner must have the Dreamdata MCP server enabled for your user; otherwise Dreamdata rejects MCP calls.",
         "save_audience, report_builder_save_report, and create_dashboard create new items in Dreamdata (no destructive delete tools are exposed). Discovered read and write actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined on refresh until reviewed."
       ],

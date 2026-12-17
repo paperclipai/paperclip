@@ -5,11 +5,11 @@ Updated: 2026-12-10. Status: gated behind the experimental instance setting
 allowlist approval (`mcp-feedback@dreamdata.io`) and staging live proof are
 pending. When enabled, `managed` (`dreamdata.mcp`, via Paperclip Cloud's
 managed OAuth broker) is the preferred method whenever the Cloud broker
-advertises `dreamdata.mcp`; `mcp-own-oauth` is the automatic fallback when
-`dreamdata.mcp` is unavailable (for deployments with a Dreamdata-allowlisted
-OAuth client ID); `mcp-oauth` (DCR + PKCE `S256`) remains available as an
-advanced method for self-hosted deployments whose callback URL has been
-allowlisted directly by Dreamdata. All three methods currently have
+advertises `dreamdata.mcp`; `mcp-oauth` is the automatic fallback when
+`dreamdata.mcp` is unavailable, combining RFC 7591 dynamic client registration
+(DCR + PKCE `S256`) for allowlisted self-hosted deployments with
+customer-supplied OAuth client credentials under **Advanced** (for deployments
+with a Dreamdata-allowlisted OAuth client ID). Both methods currently have
 `liveProof: "not-run"` in `doc/connections/tool-method-permission-reviews.json`
 pending Dreamdata OAuth allowlist approval (`mcp-feedback@dreamdata.io`) and
 staging live verification.
@@ -21,7 +21,7 @@ It is a resource connection, not Paperclip sign-in. No plugin, database
 migration, or provider-specific server adapter is required.
 
 Paperclip connects to Dreamdata's hosted MCP server at
-`https://mcp.dreamdata.io/mcp` (POST-only Streamable HTTP) with three methods:
+`https://mcp.dreamdata.io/mcp` (POST-only Streamable HTTP) with two methods:
 
 - `managed` (default when Paperclip Cloud advertises `dreamdata.mcp`): 1-click
   browser sign-in through Paperclip Cloud's managed OAuth broker
@@ -30,13 +30,13 @@ Paperclip connects to Dreamdata's hosted MCP server at
   `https://my-staging.paperclip.app/v1/connector/oauth/dreamdata/callback`),
   OAuth 2.1 + PKCE `S256`, RFC 8707 `resource=https://mcp.dreamdata.io/mcp`,
   RFC 9207 `iss` validation, and refresh tokens.
-- `mcp-own-oauth` (automatic fallback when `dreamdata.mcp` is not advertised):
-  operator-supplied OAuth client ID (and optional client secret) allowlisted
-  directly with Dreamdata via `mcp-feedback@dreamdata.io`.
-- `mcp-oauth` (advanced): browser sign-in through Dreamdata's RFC 7591 dynamic
+- `mcp-oauth` (automatic fallback when `dreamdata.mcp` is not advertised):
+  instance-local browser sign-in supporting both Dreamdata's RFC 7591 dynamic
   client registration endpoint
   (`https://authenticate.dreamdata.io/oauth/2.1/register`) with PKCE `S256` on
-  deployments whose callback URL has been allowlisted by Dreamdata.
+  allowlisted self-hosted deployments and operator-supplied OAuth client ID
+  (and optional client secret) under **Advanced** (allowlisted directly via
+  `mcp-feedback@dreamdata.io`).
 
 Dreamdata's public REST API (`api.dreamdata.cloud/v1/batch`) is event-ingestion
 only and does not expose Analytics Hub reporting, audiences, or company
@@ -59,7 +59,7 @@ the governed gateway.
   plaintext tokens in Cloud. Availability is advertised only after the Cloud
   broker has its Dreamdata OAuth client credentials and `dreamdata.mcp` profile
   enabled. Paperclip ID does not participate.
-- For **`mcp-own-oauth`** and **`mcp-oauth` (DCR)**, neither Paperclip ID nor
+- For **`mcp-oauth` (DCR or customer OAuth app under Advanced)**, neither Paperclip ID nor
   the Paperclip Cloud broker participates; credentials and OAuth state stay
   instance-local.
 
@@ -128,7 +128,7 @@ as untrusted data.
 3. **Deploy `dreamdata.mcp` in `paperclip-cloud`** before enabling the profile
    in staging and production; until `paperclip-cloud` advertises
    `dreamdata.mcp`, `appWithPaperclipCloudConnectorAvailability` keeps `managed`
-   withheld and falls back cleanly to `mcp-own-oauth`.
+   withheld and falls back cleanly to `mcp-oauth`.
 4. **Run live proof** against a Dreamdata workspace (preflight, OAuth consent,
    catalog discovery of all 27 tools, safe reads via `list_my_accounts` /
    `get_account_currency` / `list_saved_reports`, refresh, revocation, and

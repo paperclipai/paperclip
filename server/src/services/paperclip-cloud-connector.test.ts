@@ -571,13 +571,13 @@ describe("Paperclip Cloud connector", () => {
     else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
   });
 
-  it("offers Dreamdata managed sign-in only when dreamdata.mcp is advertised and falls back to own OAuth app otherwise", () => {
+  it("offers Dreamdata managed sign-in only when dreamdata.mcp is advertised and falls back to local OAuth otherwise", () => {
     const dreamdata = APP_DEFINITIONS.find((app) => app.slug === "dreamdata")!;
     const advertised = appWithPaperclipCloudConnectorAvailability(dreamdata, ["dreamdata.mcp"], true);
-    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-own-oauth", "mcp-oauth"]);
+    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-oauth"]);
     expect(advertised.ownershipAvailability?.platform_shared).toBe(true);
     const unavailable = appWithPaperclipCloudConnectorAvailability(dreamdata, [], true);
-    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-own-oauth", "mcp-oauth"]);
+    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
     expect(unavailable.ownershipAvailability?.platform_shared).toBe(false);
   });
 

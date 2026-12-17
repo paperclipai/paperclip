@@ -132,7 +132,7 @@ describe("instance OAuth clients", () => {
 
   it.each([
     ["asana", "mcp-own-oauth", "https://app.asana.com/-/oauth_token"],
-    ["dreamdata", "mcp-own-oauth", "https://authenticate.dreamdata.io/oauth/2.1/token"],
+    ["dreamdata", "mcp-oauth", "https://authenticate.dreamdata.io/oauth/2.1/token"],
     ["linkedin", "oauth-own-app", "https://www.linkedin.com/oauth/v2/accessToken"],
     ["railway", "mcp-oauth", "https://backboard.railway.com/oauth/token"],
   ])("allows the token endpoint that the %s definition pins", (slug, methodKey, tokenUrl) => {
