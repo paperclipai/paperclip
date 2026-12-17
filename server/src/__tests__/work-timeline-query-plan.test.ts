@@ -18,6 +18,7 @@ import {
   issuePlanDecompositions,
   issueThreadInteractions,
   issues,
+  projects,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -49,6 +50,7 @@ describeEmbeddedPostgres("work timeline OR-split index scans and single heartbea
     await db.delete(issuePlanDecompositions);
     await db.delete(issueThreadInteractions);
     await db.delete(issues);
+    await db.delete(projects);
     await db.delete(documentRevisions);
     await db.delete(documents);
     await db.delete(agentWakeupRequests);
@@ -328,8 +330,21 @@ describeEmbeddedPostgres("work timeline OR-split index scans and single heartbea
     expect(candidateQuery).toBeDefined();
     expect(candidateQuery!.query).not.toMatch(/created_at[^)]*\bor\b[^)]*(updated_at|resolved_at|decided_at)/i);
 
-    const heartbeatRunQueries = queries.filter((entry) => entry.query.includes('"heartbeat_runs"'));
-    expect(heartbeatRunQueries).toHaveLength(1);
+    const heartbeatRunWindowScans = queries.filter(
+      (entry) => entry.query.includes('"heartbeat_runs"') && /union all/i.test(entry.query),
+    );
+    expect(heartbeatRunWindowScans).toHaveLength(1);
+    expect(heartbeatRunWindowScans[0]!.query).not.toContain("usage_json");
+    expect(heartbeatRunWindowScans[0]!.query).toMatch(/\blimit\s+5000\b/i);
+
+    const heartbeatRunPkQueries = queries.filter(
+      (entry) =>
+        entry.query.includes('"heartbeat_runs"')
+        && !/union all/i.test(entry.query)
+        && /"heartbeat_runs"\."id"\s*=\s*any\(/i.test(entry.query),
+    );
+    expect(heartbeatRunPkQueries).toHaveLength(1);
+    expect(heartbeatRunPkQueries[0]!.query).toContain("usage_json");
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
@@ -351,5 +366,142 @@ describeEmbeddedPostgres("work timeline OR-split index scans and single heartbea
     expect(issueScans.map((scan) => scan["Index Name"])).toEqual(
       expect.arrayContaining(["issues_company_created_idx"]),
     );
+  });
+
+  it("loads usage_json only for selected project runs via PK batch query", async () => {
+    const companyId = randomUUID();
+    const userId = "user-project-owner";
+    const agentId = randomUUID();
+    const projectAId = randomUUID();
+    const projectBId = randomUUID();
+    const issueAId = randomUUID();
+    const issueBId = randomUUID();
+    const runAId = randomUUID();
+    const runBId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Project Scope Co",
+      issuePrefix: uniqueIssuePrefix("PSC"),
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Project Owner",
+      email: "project-owner@example.com",
+      emailVerified: true,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "operator",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Scoped Coder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(projects).values([
+      { id: projectAId, companyId, name: "Project A", status: "in_progress" },
+      { id: projectBId, companyId, name: "Project B", status: "in_progress" },
+    ]);
+    await db.insert(issues).values([
+      {
+        id: issueAId,
+        companyId,
+        projectId: projectAId,
+        title: "Project A task",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-03-04T09:00:00Z"),
+        updatedAt: new Date("2026-03-04T09:00:00Z"),
+      },
+      {
+        id: issueBId,
+        companyId,
+        projectId: projectBId,
+        title: "Project B task",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-03-04T09:05:00Z"),
+        updatedAt: new Date("2026-03-04T09:05:00Z"),
+      },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      {
+        id: runAId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: issueAId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T10:00:00Z"),
+        finishedAt: new Date("2026-03-04T10:10:00Z"),
+        createdAt: new Date("2026-03-04T10:00:00Z"),
+        updatedAt: new Date("2026-03-04T10:10:00Z"),
+        usageJson: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 25 },
+        contextSnapshot: {},
+      },
+      {
+        id: runBId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: issueBId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T10:15:00Z"),
+        finishedAt: new Date("2026-03-04T10:25:00Z"),
+        createdAt: new Date("2026-03-04T10:15:00Z"),
+        updatedAt: new Date("2026-03-04T10:25:00Z"),
+        usageJson: { inputTokens: 9999, cachedInputTokens: 0, outputTokens: 9999 },
+        contextSnapshot: {},
+      },
+    ]);
+
+    const queries: Array<{ query: string; parameters: unknown[] }> = [];
+    const previousDebug = db.$client.options.debug;
+    db.$client.options.debug = (_connection, query, parameters) => queries.push({ query, parameters });
+    let result;
+    try {
+      result = await workTimelineService(db).getTimeline({
+        companyId,
+        projectId: projectAId,
+        from: new Date("2026-03-04T00:00:00Z"),
+        to: new Date("2026-03-05T00:00:00Z"),
+      });
+    } finally {
+      db.$client.options.debug = previousDebug;
+    }
+
+    expect(result.spans.map((span) => span.runId)).toEqual([runAId]);
+    expect(result.spans[0]?.usage).toEqual({
+      inputTokens: 100,
+      cachedInputTokens: 0,
+      outputTokens: 25,
+      totalTokens: 125,
+    });
+
+    const usageQueries = queries.filter((entry) => entry.query.includes("usage_json"));
+    expect(usageQueries).toHaveLength(1);
+    expect(usageQueries[0]!.query).toMatch(/"heartbeat_runs"\."id"\s*=\s*any\(/i);
+    const serializedParams = JSON.stringify(usageQueries[0]!.parameters);
+    expect(serializedParams).toContain(runAId);
+    expect(serializedParams).not.toContain(runBId);
   });
 });

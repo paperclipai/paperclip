@@ -161,6 +161,14 @@ export function overlappingRunArmConditions(companyId: string, from: Date, to: D
   ];
 }
 
+export type OverlappingRunSummary = {
+  runId: string;
+  issueId: string | null;
+  startedAt: Date | null;
+  finishedAt: Date | null;
+  createdAt: Date;
+};
+
 export type OverlappingRunRow = {
   runId: string;
   agentId: string;
@@ -175,7 +183,7 @@ export type OverlappingRunRow = {
   usageJson: unknown;
 };
 
-export function isStraddlingRun(run: OverlappingRunRow, from: Date, to: Date) {
+export function isStraddlingRun(run: Pick<OverlappingRunSummary, "startedAt" | "finishedAt" | "createdAt">, from: Date, to: Date) {
   return (
     run.finishedAt === null
     || run.createdAt < from
@@ -184,7 +192,7 @@ export function isStraddlingRun(run: OverlappingRunRow, from: Date, to: Date) {
   );
 }
 
-export function extractRunCandidateIssueIds(runs: OverlappingRunRow[], maxSourceRows: number) {
+export function extractRunCandidateIssueIds(runs: OverlappingRunSummary[], maxSourceRows: number) {
   const latestByIssueId = new Map<string, number>();
   for (const run of runs) {
     if (!run.issueId) continue;
@@ -203,10 +211,36 @@ export function extractRunCandidateIssueIds(runs: OverlappingRunRow[], maxSource
     .map(([issueId]) => issueId);
 }
 
-export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: Date, issueIds?: string[]) {
+export function loadOverlappingRunSummaries(db: Db, companyId: string, from: Date, to: Date, maxSourceRows: number) {
   const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
   const runIssueId = runIssueIdExpr();
-  const issueFilter = issueIds ? runMatchesIssueIdsCondition(issueIds) : undefined;
+  const maxSourceRowsLimit = sqlPositiveIntLiteral(maxSourceRows) as unknown as number;
+
+  const selectSummaryArm = (armCondition: SQL, orderCol: typeof heartbeatRuns.finishedAt | typeof heartbeatRuns.createdAt) =>
+    db
+      .select({
+        runId: heartbeatRuns.id,
+        issueId: runIssueId,
+        startedAt: heartbeatRuns.startedAt,
+        finishedAt: heartbeatRuns.finishedAt,
+        createdAt: heartbeatRuns.createdAt,
+      })
+      .from(heartbeatRuns)
+      .where(armCondition)
+      .orderBy(desc(orderCol))
+      .limit(maxSourceRowsLimit);
+
+  return unionAll(
+    selectSummaryArm(finishedRunArm, heartbeatRuns.finishedAt),
+    selectSummaryArm(liveRunArm, heartbeatRuns.createdAt),
+    selectSummaryArm(otherUnfinishedRunArm, heartbeatRuns.createdAt),
+  );
+}
+
+export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: Date, issueIds: string[]) {
+  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const runIssueId = runIssueIdExpr();
+  const issueFilter = runMatchesIssueIdsCondition(issueIds);
   const selectRunArm = (armCondition: SQL) =>
     db
       .select({
@@ -223,7 +257,7 @@ export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: D
         usageJson: heartbeatRuns.usageJson,
       })
       .from(heartbeatRuns)
-      .where(issueFilter ? and(armCondition, issueFilter) : armCondition);
+      .where(and(armCondition, issueFilter));
 
   return unionAll(
     selectRunArm(finishedRunArm),

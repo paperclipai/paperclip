@@ -482,11 +482,15 @@ describe("Timeline progressive loading and abort handling", () => {
       },
     );
 
-    await render(
-      <StrictMode>
-        <Timeline />
-      </StrictMode>,
-    );
+    await act(async () => {
+      root.render(
+        <StrictMode>
+          <QueryClientProvider client={client}>
+            <Timeline />
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+    });
 
     await vi.waitFor(() => {
       expect(timelineApi.get).toHaveBeenCalledTimes(1);

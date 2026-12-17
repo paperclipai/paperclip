@@ -327,6 +327,40 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
     return scopedProjectId ? { ...window, projectId: scopedProjectId } : window;
   }, [dateRange, scopedProjectId]);
 
+  const timelineRequestKey = `${selectedCompanyId ?? ""}\0${dateRange.fromDate}\0${dateRange.toDate}\0${scopedProjectId ?? ""}`;
+  const requestControllerRef = useRef<{ key: string; controller: AbortController } | null>(null);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const key = timelineRequestKey;
+    return () => {
+      mountedRef.current = false;
+      const entry = requestControllerRef.current;
+      queueMicrotask(() => {
+        if (!mountedRef.current || requestControllerRef.current?.key !== key) {
+          entry?.controller.abort();
+          if (requestControllerRef.current === entry) {
+            requestControllerRef.current = null;
+          }
+        }
+      });
+    };
+  }, [timelineRequestKey]);
+
+  const getRequestSignal = () => {
+    const existing = requestControllerRef.current;
+    if (existing && existing.key === timelineRequestKey && !existing.controller.signal.aborted) {
+      return existing.controller.signal;
+    }
+    if (existing && existing.key !== timelineRequestKey) {
+      existing.controller.abort();
+    }
+    const controller = new AbortController();
+    requestControllerRef.current = { key: timelineRequestKey, controller };
+    return controller.signal;
+  };
+
   const {
     data: timelinePages,
     isLoading,
@@ -343,7 +377,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
       scopedProjectId ?? null,
     ],
     initialPageParam: { offset: 0 } as TimelinePageParam,
-    queryFn: ({ pageParam, signal }) =>
+    queryFn: ({ pageParam }) =>
       workTimelineApi.get(
         selectedCompanyId!,
         {
@@ -353,7 +387,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
           limit: TIMELINE_INITIAL_PAGE_LIMIT,
           offset: pageParam.offset,
         },
-        { signal },
+        { signal: getRequestSignal() },
       ),
     getNextPageParam: (lastPage, allPages) => {
       if (!lastPage.pagination.hasMore) return undefined;
