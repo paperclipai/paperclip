@@ -26,15 +26,14 @@ export function useConnectionModelsState(
   const routing = connection?.routing;
   const openRouter = routing?.kind === "openrouter" || (!routing && binding?.provider === "openrouter");
   const discover = openRouter && !routing?.models.length;
-  const forceRefreshRef = useRef(false);
+  const pendingManualRefreshCountRef = useRef(0);
   // Reuse the existing public catalog and its query cache. It returns OpenCode IDs;
   // strip only that transport prefix for other harnesses (openrouter/auto is
   // itself a valid upstream model ID).
   const catalog = useQuery({
     queryKey: queryKeys.agents.adapterModels(companyId ?? "none", "opencode_local", null, "openrouter"),
     queryFn: () => {
-      const refresh = forceRefreshRef.current;
-      forceRefreshRef.current = false;
+      const refresh = pendingManualRefreshCountRef.current > 0;
       return agentsApi.adapterModels(companyId!, "opencode_local", {
         provider: "openrouter",
         ...(refresh ? { refresh: true } : {}),
@@ -62,11 +61,11 @@ export function useConnectionModelsState(
         refreshModels: discover
           ? async () => {
               if (!companyId) return;
-              forceRefreshRef.current = true;
+              pendingManualRefreshCountRef.current += 1;
               try {
                 await catalog.refetch();
               } finally {
-                forceRefreshRef.current = false;
+                pendingManualRefreshCountRef.current = Math.max(0, pendingManualRefreshCountRef.current - 1);
               }
             }
           : undefined,

@@ -101,4 +101,67 @@ describe("useConnectionModels OpenRouter refresh", () => {
       expect(latest?.models).toEqual([{ id: "org/model-v2", label: "Model V2" }]);
     });
   });
+
+  it("keeps refresh: true across retries when a manual refresh fails transiently", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: 2, retryDelay: 0 } },
+    });
+    mocks.adapterModels
+      .mockReset()
+      .mockResolvedValueOnce([{ id: "openrouter/org/model-v1", label: "Model V1" }])
+      .mockRejectedValueOnce(new Error("temporary 503"))
+      .mockResolvedValueOnce([{ id: "openrouter/org/model-v2", label: "Model V2" }])
+      .mockResolvedValueOnce([{ id: "openrouter/org/model-v3", label: "Model V3" }]);
+
+    const binding: AiConnectionBinding = {
+      mode: "shared",
+      method: "api_key",
+      provider: "openrouter",
+      connectionId: "conn-1",
+      grantId: "grant-1",
+    };
+    let latest: ReturnType<typeof useConnectionModels> | undefined;
+
+    function Probe() {
+      latest = useConnectionModels("company-1", binding, "codex_local");
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(latest?.models).toEqual([{ id: "org/model-v1", label: "Model V1" }]);
+    });
+
+    await act(async () => {
+      await latest?.refreshModels?.();
+    });
+
+    expect(mocks.adapterModels).toHaveBeenCalledTimes(3);
+    expect(mocks.adapterModels).toHaveBeenNthCalledWith(2, "company-1", "opencode_local", {
+      provider: "openrouter",
+      refresh: true,
+    });
+    expect(mocks.adapterModels).toHaveBeenNthCalledWith(3, "company-1", "opencode_local", {
+      provider: "openrouter",
+      refresh: true,
+    });
+    await vi.waitFor(() => {
+      expect(latest?.models).toEqual([{ id: "org/model-v2", label: "Model V2" }]);
+    });
+
+    // After manual refresh settles, ordinary query invalidation should not force refresh.
+    await act(async () => {
+      await client.invalidateQueries();
+    });
+    expect(mocks.adapterModels).toHaveBeenNthCalledWith(4, "company-1", "opencode_local", {
+      provider: "openrouter",
+    });
+  });
 });
