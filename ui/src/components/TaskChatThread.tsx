@@ -3327,8 +3327,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           onShowNext: showNextPendingInput,
           inlineSkip: isQuestion || (
             selectedPendingInput.kind === "durable" &&
-            (selectedPendingInput.interaction.kind === "request_item_verdicts" ||
-              selectedPendingInput.interaction.kind === "request_decision_view")
+            selectedPendingInput.interaction.kind === "request_item_verdicts"
           ),
           hideSkip:
             selectedPendingInput.kind === "durable"

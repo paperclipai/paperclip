@@ -10,6 +10,7 @@ import {
   createApprovalSchema,
   createIssueInputSchema,
   issueThreadInteractionContinuationPolicySchema,
+  ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES,
   requestCheckboxConfirmationPayloadSchema,
   requestDecisionViewPayloadSchema,
   requestConfirmationPayloadSchema,
@@ -198,6 +199,7 @@ const createRequestDecisionViewToolSchema = z.object({
   sourceRunId: z.string().guid().nullable().optional(),
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
+  resolverPolicy: z.enum(ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES).optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
   payload: requestDecisionViewPayloadSchema,
 });

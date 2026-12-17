@@ -447,6 +447,7 @@ describe("paperclip MCP tools", () => {
     await decisionTool!.execute({
       issueId: "PAP-123",
       title: "Review copy",
+      resolverPolicy: "human_only",
       payload: {
         version: 1,
         prompt: "Review Wave 1 copy",
@@ -460,6 +461,7 @@ describe("paperclip MCP tools", () => {
     expect(JSON.parse(String(init.body))).toMatchObject({
       kind: "request_decision_view",
       title: "Review copy",
+      resolverPolicy: "human_only",
     });
   });
 });

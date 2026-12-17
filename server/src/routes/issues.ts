@@ -20705,7 +20705,7 @@ export function issueRoutes(
           interaction,
           actor,
           source: "issue.interaction.decision",
-          idempotencyKey: `request_decision_view:${issue.id}:${interaction.id}:submitted`,
+          idempotencyKey: `interaction:${interaction.id}:${interaction.status}`,
         });
       }
 
