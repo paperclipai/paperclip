@@ -22,6 +22,7 @@ import {
   freezeRawAssignedSchemaSync,
 } from "./assigned-mcp-schema-cache.js";
 import { installDrizzleTableSettlementHooks } from "../cache-invalidation-bus.js";
+import { isIgnoringAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
@@ -38,8 +39,10 @@ import {
   assignedCatalogCacheStats,
   assignedRetainedCatalogCacheStats,
   collectedSessions,
+  countDigestCatalogEntriesForCompany,
   currentAssignedCatalogGeneration,
   evictDigestCatalogKey,
+  getAssignedCatalogLastInvalidation,
   invalidateAssignedMcpToolsCache,
   lookupDigestCatalogCandidate,
   recordDigestCatalogIndex,
@@ -105,6 +108,35 @@ const ASSIGNED_MCP_TOOL_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
   toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
 ]);
 const TIMESTAMP_ONLY_UPDATE_COLUMNS = new Set(["lastUsedAt", "updatedAt"]);
+// Connection health telemetry writes (when healthStatus itself does not change)
+// never alter tool definitions, grant authorization status, or policies.
+// `healthStatus` is intentionally excluded here because `connectedMcpConnectionFilter`
+// excludes unhealthy shared connections; transitions into/out of `"ok"` must invalidate.
+const TOOL_CONNECTION_HEALTH_ONLY_COLUMNS = new Set([
+  "healthMessage",
+  "healthCheckedAt",
+  "lastHealthAt",
+  "lastError",
+  "lastUsedAt",
+  "updatedAt",
+]);
+// Background OAuth refresh leases and active-grant token rotations only touch
+// credential/metadata columns while leaving tool assignments and policies intact.
+const TOOL_CONNECTION_BACKGROUND_REFRESH_COLUMNS = new Set([
+  "config",
+  "transportConfig",
+  "credentialRefs",
+  "credentialSecretRefs",
+  "updatedAt",
+]);
+const CONNECTION_GRANT_BACKGROUND_REFRESH_COLUMNS = new Set([
+  "providerTenant",
+  "credentialSecretRefs",
+  "externalCredential",
+  "status",
+  "revokedAt",
+  "updatedAt",
+]);
 // Heartbeat-run cleanup revokes the finished run's ephemeral token in `finally`.
 // Scoped via AsyncLocalStorage so only `revokeHeartbeatRunGatewayTokens` skips
 // catalog invalidation (and cross-peer broadcasts), while admin/explicit token
@@ -118,12 +150,44 @@ export function withIgnoredHeartbeatRunTokenRevocationInvalidation<T>(fn: () => 
 }
 
 function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
-  if (input.method === "insert" && input.table === toolMcpGatewayTokens) return true;
+  if (input.method === "insert" && (input.table === toolMcpGatewayTokens || input.table === toolMcpGateways)) return true;
+  if (
+    input.method === "insert" &&
+    input.table === toolProfileBindings &&
+    isIgnoringAssignedMcpBackgroundRefreshInvalidation() &&
+    input.payload &&
+    typeof input.payload === "object" &&
+    !Array.isArray(input.payload) &&
+    (input.payload as Record<string, unknown>).targetType === "gateway"
+  ) {
+    return true;
+  }
+  if (input.method === "delete" && input.table === toolMcpGatewayTokens && isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+    return true;
+  }
   if (input.method !== "update" || !input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) return false;
-  const keys = Object.keys(input.payload as Record<string, unknown>);
+  const payload = input.payload as Record<string, unknown>;
+  const keys = Object.keys(payload);
   if (keys.length === 0) return false;
   if (input.table === toolMcpGatewayTokens && ignoreHeartbeatRunTokenRevocation.getStore() === true) {
     return keys.every((key) => HEARTBEAT_RUN_TOKEN_REVOCATION_COLUMNS.has(key));
+  }
+  if (input.table === toolConnections) {
+    if (keys.every((key) => TOOL_CONNECTION_HEALTH_ONLY_COLUMNS.has(key))) {
+      return true;
+    }
+    if (isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+      return keys.every((key) => TOOL_CONNECTION_BACKGROUND_REFRESH_COLUMNS.has(key));
+    }
+  }
+  if (input.table === connectionGrants && isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+    if (!keys.every((key) => CONNECTION_GRANT_BACKGROUND_REFRESH_COLUMNS.has(key))) {
+      return false;
+    }
+    // Fail closed if status is set to anything other than "active" or revokedAt is non-null.
+    if (Object.hasOwn(payload, "status") && payload.status !== "active") return false;
+    if (Object.hasOwn(payload, "revokedAt") && payload.revokedAt !== null) return false;
+    return true;
   }
   return keys.every((key) => TIMESTAMP_ONLY_UPDATE_COLUMNS.has(key));
 }
@@ -134,7 +198,11 @@ export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService):
     watchedTables: ASSIGNED_MCP_TOOL_MUTATION_TABLES,
     hookedDbs: hookedAssignedMcpDbs,
     shouldIgnoreMutation: shouldIgnoreAssignedMcpMutation,
-    onSettled: (hint) => invalidateAssignedMcpToolsCache(hint.companyId ? { companyId: hint.companyId } : undefined),
+    onSettled: (hint) =>
+      invalidateAssignedMcpToolsCache({
+        ...(hint.companyId ? { companyId: hint.companyId } : {}),
+        ...(hint.reason ? { reason: hint.reason } : {}),
+      }),
   });
 }
 
@@ -382,6 +450,10 @@ async function loadAssignedCatalog(input: {
     startGeneration,
   });
   let missReason = candidate.hit ? "catalog_evicted_after_validate" : candidate.missReason;
+  const digestEntriesAtLookup =
+    !candidate.hit && candidate.missReason === "no_digest_entry"
+      ? countDigestCatalogEntriesForCompany(input.companyId)
+      : undefined;
   if (candidate.hit) {
     const valid = await input.gateway.validateNamedGatewayToken({
       gatewayPublicId: input.gatewayPublicId,
@@ -401,7 +473,7 @@ async function loadAssignedCatalog(input: {
         startGeneration,
       });
       if (acquired) {
-        return { ...acquired, cacheMeta: { cacheHit: true as const } };
+        return { ...acquired, generation: startGeneration, cacheMeta: { cacheHit: true as const } };
       }
       missReason = currentAssignedCatalogGeneration(input.companyId!) !== startGeneration
         ? "generation_fenced"
@@ -489,13 +561,36 @@ async function loadAssignedCatalog(input: {
       generation: startGeneration,
     });
   }
-  return { ...resolved, reviewPublicationTools, cacheMeta: { cacheHit: false as const, missReason } };
+  const lastInvalidation = getAssignedCatalogLastInvalidation(input.companyId);
+  return {
+    ...resolved,
+    generation: startGeneration,
+    reviewPublicationTools,
+    cacheMeta: {
+      cacheHit: false as const,
+      missReason,
+      ...(lastInvalidation
+        ? {
+            lastInvalidatedBy: `${lastInvalidation.source}:${lastInvalidation.reason}`,
+            lastInvalidatedAgoMs: Math.max(0, Date.now() - lastInvalidation.atMs),
+          }
+        : {}),
+      ...(digestEntriesAtLookup !== undefined ? { digestEntriesForCompany: digestEntriesAtLookup } : {}),
+    },
+  };
 }
 
 export interface AssignedMcpTools {
-  readonly cacheMeta?: { readonly cacheHit: boolean; readonly missReason?: string };
+  readonly cacheMeta?: {
+    readonly cacheHit: boolean;
+    readonly missReason?: string;
+    readonly lastInvalidatedBy?: string;
+    readonly lastInvalidatedAgoMs?: number;
+    readonly digestEntriesForCompany?: number;
+  };
   definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[];
   has(name: string): boolean;
+  isReadOnlyTool?(call: { tool: string; arguments: unknown }): boolean;
   execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown>;
   rebindForRun?(next: {
     gatewayPublicId: string;
@@ -519,7 +614,7 @@ export async function createAssignedMcpTools(input: {
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
 }) {
-  const { catalog, key: catalogKey, release, drop, reviewPublicationTools, cacheMeta } = await loadAssignedCatalog(input);
+  const { catalog, key: catalogKey, release, drop, generation: catalogGeneration, reviewPublicationTools, cacheMeta } = await loadAssignedCatalog(input);
   const { tools, unavailable, unchecked } = catalog;
   if (
     (unavailable.length > 0 || unchecked.length > 0) &&
@@ -645,6 +740,20 @@ export async function createAssignedMcpTools(input: {
       has(name: string): boolean {
         return tools.has(name) || name === SEARCH_TOOL || name === CALL_TOOL;
       },
+      isReadOnlyTool(call: { tool: string; arguments: unknown }): boolean {
+        if (call.tool === SEARCH_TOOL) return true;
+        if (call.tool === CALL_TOOL) {
+          if (!call.arguments || typeof call.arguments !== "object" || Array.isArray(call.arguments)) {
+            return false;
+          }
+          const rawName = (call.arguments as Record<string, unknown>).name;
+          if (typeof rawName !== "string" || !rawName.trim()) return false;
+          const resolved = resolveAssignedName(rawName, "name");
+          if (!resolved) return false;
+          return tools.get(resolved)?.tool.risk === "read";
+        }
+        return tools.get(call.tool)?.tool.risk === "read";
+      },
       async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
         if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
         let name = call.tool;
@@ -711,12 +820,18 @@ export async function createAssignedMcpTools(input: {
       }): Promise<AssignedMcpTools | null> {
         if (typeof input.gateway.validateNamedGatewayToken !== "function") return null;
         if (!next.expectedAssignmentDigest?.trim()) return null;
+        if (input.companyId && currentAssignedCatalogGeneration(input.companyId) !== catalogGeneration) {
+          return null;
+        }
         const valid = await input.gateway.validateNamedGatewayToken({
           gatewayPublicId: next.gatewayPublicId,
           bearerToken: next.bearerToken,
           expectedAssignmentDigest: next.expectedAssignmentDigest,
         });
         if (!valid) return null;
+        if (input.companyId && currentAssignedCatalogGeneration(input.companyId) !== catalogGeneration) {
+          return null;
+        }
         return buildBoundAssignedTools({
           gatewayPublicId: next.gatewayPublicId,
           bearerToken: next.bearerToken,

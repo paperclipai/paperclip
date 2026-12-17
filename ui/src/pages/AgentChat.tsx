@@ -17,6 +17,9 @@ import { afterVisibleConversationPaint, OnboardingWelcomeContext, rememberOnboar
 import { captureOnboardingStepFailed } from "@/lib/analytics/onboarding-analytics";
 import { Button } from "@/components/ui/button";
 
+const AGENT_CHAT_STALE_TIME_MS = 30_000;
+const AGENT_CHAT_BY_REF_GC_TIME_MS = 60_000;
+
 export function AgentChat() {
   const { agentRef = "" } = useParams<{ agentRef: string }>();
   const { selectedCompanyId } = useCompany();
@@ -25,8 +28,10 @@ export function AgentChat() {
   const client = useQueryClient();
   const agents = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    queryFn: ({ signal }) => agentsApi.list(selectedCompanyId!, { signal }),
     enabled: !!selectedCompanyId,
+    staleTime: AGENT_CHAT_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const session = useQuery({
     queryKey: queryKeys.auth.session,
@@ -40,9 +45,10 @@ export function AgentChat() {
   );
   const historyAgent = useQuery({
     queryKey: queryKeys.agents.detail(agentRef),
-    queryFn: () => agentsApi.get(agentRef, selectedCompanyId!),
+    queryFn: ({ signal }) => agentsApi.get(agentRef, selectedCompanyId!, { signal }),
     enabled: enabled && !!selectedCompanyId && (agentsView.kind === "ready" || agentsView.kind === "stale")
       && !rosterAgent && isUuidLike(agentRef),
+    refetchOnWindowFocus: false,
   });
   const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined);
   // Start resolving the chat by route ref immediately in parallel with the
@@ -63,8 +69,8 @@ export function AgentChat() {
     const promise = client.fetchQuery({
       queryKey: byRefKey,
       queryFn: () => agentChatsApi.get(selectedCompanyId, agentRef),
-      staleTime: 0,
-      gcTime: 0,
+      staleTime: AGENT_CHAT_STALE_TIME_MS,
+      gcTime: AGENT_CHAT_BY_REF_GC_TIME_MS,
     });
     inFlightByRef.current = { companyId: selectedCompanyId, agentRef, promise };
     void promise
@@ -83,8 +89,10 @@ export function AgentChat() {
             prefetched.conversationUserId ?? null,
             prefetched.conversationAgentId,
           );
-          if (client.getQueryState(detailKey)?.data === undefined) {
+          const existingDetail = client.getQueryState(detailKey);
+          if (!existingDetail || (existingDetail.data === undefined && !existingDetail.isInvalidated)) {
             client.setQueryData<Issue | null>(detailKey, prefetched);
+            client.removeQueries({ queryKey: byRefKey, exact: true });
           }
         }
       })
@@ -101,10 +109,15 @@ export function AgentChat() {
   const chatKey = queryKeys.agentChats.detail(selectedCompanyId, userId, agent?.id);
   const chat = useQuery({
     queryKey: chatKey,
-    staleTime: 30_000,
+    staleTime: AGENT_CHAT_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     queryFn: async () => {
+      const existingDetail = client.getQueryState(chatKey);
+      const canReuseSpeculativeByRef =
+        !existingDetail?.isInvalidated && existingDetail?.data === undefined;
       const pending = inFlightByRef.current;
       if (
+        canReuseSpeculativeByRef &&
         pending &&
         pending.companyId === selectedCompanyId &&
         (agent!.id === pending.agentRef || agentRouteRef(agent!) === pending.agentRef)
@@ -117,10 +130,44 @@ export function AgentChat() {
               resolved.conversationAgentId === agent!.id &&
               (resolved.conversationUserId ?? null) === userId)
           ) {
+            client.removeQueries({
+              queryKey: queryKeys.agentChats.byRef(selectedCompanyId, pending.agentRef),
+              exact: true,
+            });
             return resolved;
           }
         } catch {
           // Fall through to canonical detail read on error.
+        }
+      }
+      if (
+        selectedCompanyId &&
+        agentRef &&
+        (agent!.id === agentRef || agentRouteRef(agent!) === agentRef)
+      ) {
+        const byRefKey = queryKeys.agentChats.byRef(selectedCompanyId, agentRef);
+        const byRefState = client.getQueryState<Issue | null>(byRefKey);
+        if (byRefState) {
+          client.removeQueries({ queryKey: byRefKey, exact: true });
+        }
+        if (
+          canReuseSpeculativeByRef &&
+          byRefState &&
+          byRefState.status === "success" &&
+          !byRefState.isInvalidated &&
+          byRefState.dataUpdatedAt > 0 &&
+          Date.now() - byRefState.dataUpdatedAt < AGENT_CHAT_STALE_TIME_MS
+        ) {
+          const cached = byRefState.data;
+          if (
+            cached === null ||
+            (cached !== undefined &&
+              cached.companyId === selectedCompanyId &&
+              cached.conversationAgentId === agent!.id &&
+              (cached.conversationUserId ?? null) === userId)
+          ) {
+            return cached;
+          }
         }
       }
       return agentChatsApi.get(selectedCompanyId!, agent!.id);
@@ -137,18 +184,24 @@ export function AgentChat() {
     enabled: enabled && !!agent && session.isFetched,
   });
   // As soon as the conversation issue id is known, start the single
-  // chat-bootstrap request so TaskDetailSurface's first-frame reads share it
-  // instead of fanning out individually.
-  if (
+  // chat-bootstrap request once per conversation so TaskDetailSurface's
+  // first-frame reads share it without re-triggering on subsequent renders.
+  const bootstrappedChatKeyRef = useRef<string | null>(null);
+  const bootstrapKey =
     enabled &&
     selectedCompanyId &&
     chat.data?.id &&
     chat.data.companyId === selectedCompanyId
-  ) {
-    startIssueChatBootstrap(client, selectedCompanyId, chat.data.id, [
-      chat.data.id,
-      chat.data.identifier,
-    ]);
+      ? `${selectedCompanyId}:${chat.data.id}`
+      : null;
+  if (bootstrapKey !== bootstrappedChatKeyRef.current) {
+    bootstrappedChatKeyRef.current = bootstrapKey;
+    if (bootstrapKey && selectedCompanyId && chat.data?.id) {
+      startIssueChatBootstrap(client, selectedCompanyId, chat.data.id, [
+        chat.data.id,
+        chat.data.identifier,
+      ]);
+    }
   }
   const sessionView = useQueryView(session);
   const historyView = useQueryView(historyAgent);

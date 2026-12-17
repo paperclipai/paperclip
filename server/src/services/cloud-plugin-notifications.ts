@@ -4,10 +4,10 @@ import { pluginAvailabilityNotifications, type Db } from "@paperclipai/db";
 import { getCloudStackContext } from "./cloud-instance.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-import { deliverAvailablePluginNotifications } from "./plugin-availability-notifications.js";
+import { deliverAvailablePluginNotifications, type PluginAvailabilityOptions } from "./plugin-availability-notifications.js";
 
 export function registerCloudPluginNotifications(db: Db, coordinator: Parameters<typeof registerDeadlineWork>[0],
-  canRun: () => boolean, env = process.env, request = fetch) {
+  canRun: () => boolean, env = process.env, request = fetch, options?: PluginAvailabilityOptions) {
   const context = getCloudStackContext(env);
   const secret = env.PAPERCLIP_AUTH_SECRET || env.BETTER_AUTH_SECRET;
   if (!context?.primaryHost || !context.cloudOrigin || !secret) return;
@@ -34,7 +34,7 @@ export function registerCloudPluginNotifications(db: Db, coordinator: Parameters
               body: payload,
             });
             if (response.status !== 202) throw new Error(`Cloud notification returned ${response.status}`);
-          });
+          }, options);
         } catch { failed = true; }
       }
       if (failed) throw new Error("Cloud plugin availability delivery failed");

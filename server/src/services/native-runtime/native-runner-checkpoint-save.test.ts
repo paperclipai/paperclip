@@ -5,6 +5,7 @@ import { agents, checkpointDb, closeCheckpointDb, companies, completionContracts
   subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
+import { nativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 
@@ -196,12 +197,16 @@ const support = await getEmbeddedPostgresTestSupport();
 
     // First settled write discovers the cleared lease and falls back cleanly.
     await f.write(f.checkpoint(new Map([["cmd:snap1", "{\"type\":\"session.snapshot\"}"]]), false));
-    // Subsequent settled writes skip the wasted routine pre-flight and join issues + successor in one post-lock query.
+    // Subsequent settled writes (including header changes!) skip routine pre-flights and run
+    // only BEGIN + lockNativeRunnerCheckpointOwner + 1 post-lock check+INSERT + COMMIT.
     const statements = await sentStatements(() =>
-      f.write(f.checkpoint(new Map([["cmd:snap1b", "{\"type\":\"session.snapshot\"}"]]), false)),
+      f.write(f.checkpoint(new Map([["header", "{\"v\":2}"], ["cmd:snap1b", "{\"type\":\"session.snapshot\"}"]]), false)),
     );
-    expect(statements.some(stmt => stmt.includes("with locked_owner as"))).toBe(false);
-    expect(statements.filter(stmt => stmt.includes('from "issues"') && stmt.includes('left join "native_run_finalizations"'))).toHaveLength(1);
+    expect(statements).toHaveLength(4);
+    expect(statements[0]).toMatch(/^begin/i);
+    expect(statements[1]).toMatch(/pg_current_xact_id\(\)/);
+    expect(statements[2]).toMatch(/^with admitted as .* insert into "native_runner_checkpoints"/);
+    expect(statements[3]).toMatch(/^commit/i);
     expect(await parts(f.runId)).toEqual(["cmd:snap1", "cmd:snap1b", "cursor", "header"]);
 
     // Fail-closed: new work command on a settled run must be refused.
@@ -210,17 +215,52 @@ const support = await getEmbeddedPostgresTestSupport();
     ).rejects.toThrow("native_runner_checkpoint_owner_lost");
     expect(await parts(f.runId)).toEqual(["cmd:snap1", "cmd:snap1b", "cursor", "header"]);
 
-    // Fail-closed: portableTaskSuccessor on environment_leases revokes the settled writer.
+    // Fail-closed MVCC race: a concurrent ownershipClaim that commits portableTaskSuccessor while
+    // this settled write waits on the FOR UPDATE lock must be observed in the fresh post-lock snapshot.
     const [env] = await db.insert(environments).values({ name: `env-${randomUUID()}`, driver: "sandbox" }).returning();
-    const [lease] = await db.insert(environmentLeases).values({
-      companyId: f.companyId, environmentId: env!.id, heartbeatRunId: f.runId, provider: "test",
-      providerLeaseId: `lease-${randomUUID()}`, leasePolicy: "reuse_by_environment",
-      metadata: { portableTaskSuccessor: { targetLeaseId: randomUUID(), sourceLeaseId: "src" } },
-    }).returning();
+    let releaseLock!: () => void, acquiredLock!: () => void;
+    const lockReleased = new Promise<void>(resolve => { releaseLock = resolve; });
+    const lockAcquired = new Promise<void>(resolve => { acquiredLock = resolve; });
+    let claimLeaseId = "";
+    const claimTx = otherDb.transaction(async tx => {
+      await tx.execute(sql`select run_id from native_run_finalizations where run_id = ${f.runId} for update`);
+      const [inserted] = await tx.insert(environmentLeases).values({
+        companyId: f.companyId, environmentId: env!.id, heartbeatRunId: f.runId, provider: "test",
+        providerLeaseId: `lease-${randomUUID()}`, leasePolicy: "reuse_by_environment",
+        metadata: { portableTaskSuccessor: { targetLeaseId: randomUUID(), sourceLeaseId: "src" } },
+      }).returning();
+      claimLeaseId = inserted!.id;
+      acquiredLock();
+      await lockReleased;
+    });
+    void claimTx.catch(() => undefined);
+    await lockAcquired;
+    const racedSave = f.write(f.checkpoint(new Map([["cmd:snap2", "{}"]]), false))
+      .then(() => "saved", (error: Error) => error.message);
+    try {
+      await vi.waitFor(async () => {
+        const [waiting] = await otherDb.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock' and query like '%checkpoint_owner%'`);
+        expect(waiting?.count).toBe(1);
+      }, { timeout: 10_000, interval: 20 });
+    } finally {
+      releaseLock();
+      await claimTx;
+    }
+    expect(await racedSave).toBe("native_runner_checkpoint_owner_lost");
+    expect(await parts(f.runId)).toEqual(["cmd:snap1", "cmd:snap1b", "cursor", "header"]);
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, claimLeaseId));
+
+    // Fail-closed: retired header rolls back the post-lock fast save atomically.
+    const retirement = nativeCheckpointRetirement({
+      companyId: f.companyId, agentId: f.agentId, sessionId: "session-1", runIds: [f.runId],
+    });
+    await db.update(nativeRunnerCheckpoints).set({ material: retirement })
+      .where(sql`${nativeRunnerCheckpoints.runId} = ${f.runId} and ${nativeRunnerCheckpoints.part} = 'header'`);
     await expect(
-      f.write(f.checkpoint(new Map([["cmd:snap2", "{}"]]), false)),
-    ).rejects.toThrow("native_runner_checkpoint_owner_lost");
-    await db.delete(environmentLeases).where(eq(environmentLeases.id, lease!.id));
+      f.write(f.checkpoint(new Map([["header", "{\"v\":3}"], ["cmd:snap-retired", "{}"]]), false)),
+    ).rejects.toThrow("native_runner_checkpoint_retired");
+    expect(await parts(f.runId)).toEqual(["cmd:snap1", "cmd:snap1b", "cursor", "header"]);
 
     // Fail-closed: foreign-boot successor revokes the settled writer.
     await db.update(nativeRunFinalizations).set({ controllerBootId: randomUUID() })
@@ -228,5 +268,71 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(
       f.write(f.checkpoint(new Map([["cmd:snap3", "{}"]]), false)),
     ).rejects.toThrow("native_runner_checkpoint_owner_lost");
+  });
+
+  it("saves a fresh active-owner reset with predecessor in 4 statements and fails closed on missing predecessor or retired header", async () => {
+    const f = await fixture(new Date(Date.now() + 3_600_000));
+    const predecessorRunId = randomUUID();
+    const sessionId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: predecessorRunId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "succeeded",
+      runtimeMode: "native",
+      nativeIssueId: f.issueId,
+      nativeSessionId: sessionId,
+      issueId: f.issueId,
+    });
+    const withPredecessor = (changed: Map<string, string>, pred: { runId: string; normalizedSessionId: string }) => ({
+      ...f.checkpoint(changed, true),
+      predecessor: pred,
+    });
+
+    const wakes = recoveryWakes();
+    const wakesBefore = wakes.events.length;
+    let statements: string[];
+    try {
+      statements = await sentStatements(() =>
+        f.write(withPredecessor(
+          new Map([["header", "{\"v\":1}"], ["cursor", "{\"ackedSourceSeq\":0}"]]),
+          { runId: predecessorRunId, normalizedSessionId: sessionId },
+        )),
+      );
+    } finally { wakes.unsubscribe(); }
+    expect(statements).toHaveLength(4);
+    expect(statements[0]).toMatch(/^begin/i);
+    expect(statements[1]).toMatch(/pg_current_xact_id\(\)/);
+    expect(statements[2]).toMatch(/^insert into "native_runner_checkpoints"/i);
+    expect(statements[3]).toMatch(/^commit/i);
+    expect(wakes.events.slice(wakesBefore)).toEqual(["intent", "settled"]);
+    expect(await parts(f.runId)).toEqual(["cursor", "header"]);
+
+    const missingPredFixture = await fixture(new Date(Date.now() + 3_600_000));
+    await expect(
+      missingPredFixture.write({
+        ...missingPredFixture.checkpoint(new Map([["header", "{}"]]), true),
+        predecessor: { runId: randomUUID(), normalizedSessionId: sessionId },
+      }),
+    ).rejects.toThrow("native_runner_checkpoint_binding_mismatch");
+    expect(await parts(missingPredFixture.runId)).toEqual([]);
+
+    const retiredFixture = await fixture(new Date(Date.now() + 3_600_000));
+    const retirement = nativeCheckpointRetirement({
+      companyId: retiredFixture.companyId,
+      agentId: retiredFixture.agentId,
+      sessionId,
+      runIds: [retiredFixture.runId],
+    });
+    await db.insert(nativeRunnerCheckpoints).values({
+      companyId: retiredFixture.companyId,
+      issueId: retiredFixture.issueId,
+      runId: retiredFixture.runId,
+      part: "header",
+      material: retirement,
+    });
+    await expect(
+      retiredFixture.write(retiredFixture.checkpoint(new Map([["header", "{\"v\":2}"]]), true)),
+    ).rejects.toThrow("native_runner_checkpoint_retired");
   });
 });

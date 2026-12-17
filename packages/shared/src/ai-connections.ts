@@ -235,6 +235,7 @@ export interface AiConnectionAccountIdentity {
 export interface AiConnectionList {
   currentUserId: string;
   pools?: import("./ai-connection-router.js").AiConnectionPool[];
+  pluginProviders?: import("./ai-provider-plugin.js").AiProviderPluginSummary[];
   canManageConnections: boolean;
   connections: AiManagedConnectionSummary[];
 }
@@ -264,9 +265,9 @@ export const createAiConnectionSchema = z
       ctx.addIssue({ code: "custom", message: "Unsupported sign-in method" });
     if (v.routing && (v.method !== "api_key" || (v.routing.kind === "openrouter" && v.provider !== "openrouter") || (v.routing.kind === "bedrock" && v.provider !== "anthropic")))
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
-    if (v.routing && ["gateway", "local"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
+    if (v.routing && ["gateway", "local", "plugin"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
-    if (v.routing?.auth === "none") {
+    if (v.routing?.auth === "none" || v.routing?.kind === "plugin") {
       if (v.apiKey || v.loginSessionId) ctx.addIssue({ code: "custom", message: "Provide only the selected authentication method." });
       return;
     }

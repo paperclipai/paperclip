@@ -134,6 +134,17 @@ export async function permittedHostFolder(
   return null;
 }
 
+export async function isHostedTaskFolder(
+  folder: string | null,
+  task: { companyId: string; issueId: string },
+): Promise<boolean> {
+  if (!folder || !(await hostCommandsRestricted())) return false;
+  for (const kind of ["isolated-workspaces", "isolated-workspace-attempts"]) {
+    if (await canonicalRelativeWithin(folder, path.join(resolvePaperclipInstanceRoot(), kind, task.companyId, task.issueId)) !== null) return true;
+  }
+  return false;
+}
+
 export async function permittedWorkingFolderConfig(
   config: Record<string, unknown>,
   owner: { companyId: string; agentId?: string | null },
@@ -149,7 +160,11 @@ export async function permittedWorkingFolderConfig(
 
 const NETWORK_REPOSITORY_URL = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
 
+export async function repositorySourceAllowed(repoUrl: string): Promise<boolean> {
+  return NETWORK_REPOSITORY_URL.test(repoUrl) || !(await hostCommandsRestricted());
+}
+
 export async function assertRepositorySourceAllowed(repoUrl: string): Promise<void> {
-  if (NETWORK_REPOSITORY_URL.test(repoUrl) || !(await hostCommandsRestricted())) return;
+  if (await repositorySourceAllowed(repoUrl)) return;
   throw new Error("This instance prepares repositories only from a network URL");
 }

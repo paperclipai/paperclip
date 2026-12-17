@@ -35,6 +35,10 @@ capture enabled, Paperclip tool spans include `braintrust.input` diagnostics
 argument JSON type and types for a fixed list of envelope fields. These are
 shape diagnostics, not a copy of the arguments. Arbitrary field names, argument
 values, nested payloads and full model request bodies are not captured.
+The exporter can retain a confirmed review receipt at the tool limit using the
+original dispatch timestamps. If the start time is unavailable, the turn carries
+`paperclip.tool.untimed_receipt` and, with tool content enabled,
+`paperclip.tool.untimed_receipt.output`. This receipt has no tool duration.
 Authenticated schema rejections also produce failed tool spans without invoking
 the controller handler. Conflicting request IDs produce separate failed items,
 so a rejection cannot overwrite a previous dispatch outcome.

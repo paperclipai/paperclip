@@ -425,6 +425,8 @@ describe("GitHub task message guidance", () => {
     expect(prompt).toContain("If CI evidence is unavailable, say so");
     expect(prompt).toContain("incomplete assessment, queued or uncertain publication, or a changed head");
     expect(prompt).toContain("Reuse a confirmed assessment of the same head");
+    expect(prompt).toContain("completionClaim.remainingWork");
+    expect(prompt).toContain("retry only paperclip_finish");
     expect(prompt).toContain("finite GitHub discussion reply");
     expect(prompt).toContain("no remaining assigned work");
     expect(prompt).toContain("do not start an assessment or change the rating");

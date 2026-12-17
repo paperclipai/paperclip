@@ -117,6 +117,16 @@ describe("native runtime context files", () => {
     );
   });
 
+  it("allows on-demand skill discovery via search_skills and load_skill when runtimeContext is present", () => {
+    const withRuntime = nativeTaskConstraints(runtimeInput("/bundle", "AGENTS.md")).join("\n");
+    expect(withRuntime).not.toContain("Use only the assigned skills and provider-native tools.");
+    expect(withRuntime).toContain("search_skills");
+    expect(withRuntime).toContain("load_skill");
+
+    const withoutRuntime = nativeTaskConstraints({} as unknown as NativeExecutionInput).join("\n");
+    expect(withoutRuntime).toContain("Do not discover or invoke skills.");
+  });
+
   it("distinguishes durable Paperclip documents from requested file deliverables", () => {
     const constraints = nativeTaskConstraints(runtimeInput("/bundle", "AGENTS.md")).join("\n");
     expect(constraints).toContain("Paperclip documents directly with write_document");

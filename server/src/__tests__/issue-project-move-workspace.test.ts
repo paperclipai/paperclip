@@ -452,13 +452,12 @@ describe("project move workspace reconciliation", () => {
     },
   );
 
-  it("binds the configured project default instead of another primary source", async () => {
+  it("binds the project's primary source instead of another source", async () => {
     const f = await createPluginWorkspaceFixture(db);
+    await db.update(projectWorkspaces).set({ isPrimary: false }).where(eq(projectWorkspaces.projectId, f.input.projectId));
     const [preferred] = await db.insert(projectWorkspaces).values({ companyId: f.companyId,
       projectId: f.input.projectId, name: "Preferred source", sourceType: "git_repo",
-      repoUrl: "https://github.com/example/preferred.git" }).returning();
-    await db.update(projects).set({ executionWorkspacePolicy: { enabled: true,
-      storageProviderPluginId: f.pluginId, defaultProjectWorkspaceId: preferred.id } }).where(eq(projects.id, f.input.projectId));
+      repoUrl: "https://github.com/example/preferred.git", isPrimary: true }).returning();
     await db.update(issues).set({ projectWorkspaceId: null }).where(eq(issues.id, f.issueId));
     expect(await executionWorkspaceService(db).reconcileStaleProjectWorkspaceAtAdmission({
       companyId: f.companyId, issueId: f.issueId, runId: f.runId,

@@ -298,7 +298,7 @@ describe("task navigation prefetch", () => {
       seenBefore(client, issue.identifier!);
       try {
         await prefetchIssueDetailForNavigation(client, issue.identifier!, { issue, history: true });
-        expect(heartbeatsApi.activeRunForIssue).toHaveBeenCalledWith(issue.identifier);
+        expect(heartbeatsApi.activeRunForIssue).toHaveBeenCalledWith(issue.identifier, { signal: expect.any(AbortSignal) });
         expect(client.getQueryData(queryKeys.issues.activeRun(issue.identifier!))).toBeNull();
       } finally { client.clear(); }
     });
@@ -336,7 +336,7 @@ describe("task navigation prefetch", () => {
       vi.mocked(activityApi.runsByIdsForIssue).mockResolvedValue([run("run-2", "failed"), run("run-0", "succeeded")] as never);
       try {
         await prefetchIssueDetailForNavigation(client, ref, { issue, history: true });
-        expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith(ref, ["run-0", "run-2", "run-1"]);
+        expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith(ref, ["run-0", "run-2", "run-1"], { signal: expect.any(AbortSignal) });
         expect(activityApi.runsForIssue).not.toHaveBeenCalled();
       } finally { client.clear(); }
     });
