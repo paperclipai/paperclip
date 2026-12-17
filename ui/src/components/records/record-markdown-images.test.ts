@@ -3,6 +3,7 @@ import type { CompanyRecord, RecordHydratedAttachment } from "@paperclipai/share
 import {
   buildRecordMarkdownImageIndex,
   extractRelatedRecordImageCandidates,
+  extractResolvedMarkdownImageAssetIds,
   isRelativeMarkdownImagePath,
   isTrustedRecordImageAttachment,
   resolveRelativeRecordImage,
@@ -27,6 +28,7 @@ function makeRecord(
   id: string,
   title: string,
   attachmentsByColumnId: Record<string, RecordHydratedAttachment[]>,
+  attachments?: RecordHydratedAttachment[],
 ): CompanyRecord {
   return {
     id,
@@ -39,6 +41,7 @@ function makeRecord(
     properties: {},
     rawValues: {},
     attachmentsByColumnId,
+    ...(attachments !== undefined ? { attachments } : {}),
     externalRef: null,
     generation: 1,
     position: 0,
@@ -249,6 +252,26 @@ describe("resolveRelativeRecordImage", () => {
     ).toBeNull();
   });
 
+  it("prefers a Tier 1 direct variant over a Tier 2 exact basename match", () => {
+    const directLightVariant = makeAttachment({
+      assetId: "direct-light",
+      filename: "hero-light.png",
+    });
+    const relatedExact = makeAttachment({
+      assetId: "related-exact",
+      filename: "hero.png",
+    });
+
+    const index = buildRecordMarkdownImageIndex(
+      [directLightVariant],
+      [{ attachment: relatedExact, tier: 2, contextText: "Linked Assets" }],
+    );
+
+    expect(
+      resolveRelativeRecordImage("./light/hero.png", index)?.assetId,
+    ).toBe("direct-light");
+  });
+
   it("returns null for non-relative URLs and unresolved traversal paths", () => {
     const att = makeAttachment({
       assetId: "a1",
@@ -263,8 +286,9 @@ describe("resolveRelativeRecordImage", () => {
 });
 
 describe("extractRelatedRecordImageCandidates", () => {
-  it("extracts only trusted image attachments and deduplicates by assetId", () => {
-    const img = makeAttachment({ assetId: "img-1", filename: "shot.png" });
+  it("extracts trusted image attachments from both page-level attachments and file columns, deduplicating by assetId", () => {
+    const img = makeAttachment({ assetId: "img-1", filename: "shot.png", columnId: "col1" });
+    const pageImg = makeAttachment({ assetId: "page-img-1", filename: "notes-hero.png", columnId: null });
     const video = makeAttachment({
       assetId: "vid-1",
       filename: "clip.mp4",
@@ -278,15 +302,36 @@ describe("extractRelatedRecordImageCandidates", () => {
     });
 
     const candidates = extractRelatedRecordImageCandidates([
-      makeRecord("rec-1", "Wave 2 Screenshots", { col1: [img, video, untrusted] }),
+      makeRecord("rec-1", "Wave 2 Screenshots", { col1: [img, video, untrusted] }, [pageImg, img]),
       makeRecord("rec-2", "Duplicate Asset Link", { col1: [img] }),
     ]);
 
-    expect(candidates).toHaveLength(1);
-    expect(candidates[0]).toEqual({
-      attachment: img,
-      tier: 2,
-      contextText: "Wave 2 Screenshots",
-    });
+    expect(candidates).toHaveLength(2);
+    expect(candidates).toEqual([
+      {
+        attachment: pageImg,
+        tier: 2,
+        contextText: "Wave 2 Screenshots",
+      },
+      {
+        attachment: img,
+        tier: 2,
+        contextText: "Wave 2 Screenshots",
+      },
+    ]);
+  });
+});
+
+describe("extractResolvedMarkdownImageAssetIds", () => {
+  it("returns resolved assetIds for relative markdown image references", () => {
+    const pageHero = makeAttachment({ assetId: "page-hero-1", filename: "hero.png", columnId: null });
+    const index = buildRecordMarkdownImageIndex([pageHero]);
+
+    const ids = extractResolvedMarkdownImageAssetIds(
+      'Intro\n\n![Hero](./screenshots/light/hero.png "Hero")\n\n![Missing](./missing.png)',
+      index,
+    );
+
+    expect(Array.from(ids)).toEqual(["page-hero-1"]);
   });
 });

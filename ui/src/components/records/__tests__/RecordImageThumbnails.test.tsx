@@ -416,6 +416,35 @@ describe("Records image thumbnail sizing", () => {
     expect(mainLightboxImg?.getAttribute("src")).toBe("/api/assets/rel-asset-1/content");
   });
 
+  it("does not duplicate a page-level image attachment in the attachment gallery when already resolved via a relative markdown path", async () => {
+    const pageHero: RecordHydratedAttachment = {
+      ...LOCAL_IMG_1,
+      id: "att-page-hero",
+      assetId: "page-hero-1",
+      columnId: null,
+      filename: "hero-banner.png",
+      contentPath: "/api/assets/page-hero-1/content",
+    };
+
+    await act(async () => {
+      root!.render(
+        <RecordDocumentSection
+          companyId="company-1"
+          recordId="rec-1"
+          body="![Direct hero](./screenshots/light/hero-banner.png)"
+          document={null}
+          attachments={[pageHero]}
+          readOnly
+          onSaveBody={vi.fn()}
+        />,
+      );
+    });
+
+    const mdImg = container.querySelector<HTMLImageElement>('img[data-markdown-image="true"]');
+    expect(mdImg?.getAttribute("src")).toBe("/api/assets/page-hero-1/content?size=512");
+    expect(container.querySelector('[aria-label="Attached media and files"]')).toBeNull();
+  });
+
   it("uses ?size=128 for RecordMediaPreviewDialog filmstrip thumbnails while keeping main stage and links full-res", async () => {
     await act(async () => {
       root!.render(

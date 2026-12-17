@@ -308,25 +308,24 @@ export function RecordDetailContent({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);
   const [diffRequest, setDiffRequest] = useState<RecordDocumentDiffRequest | null>(null);
-  const [relatedImageCandidatesByColumn, setRelatedImageCandidatesByColumn] = useState<
-    Record<string, readonly RecordMarkdownImageCandidate[]>
-  >({});
+  const [relatedImageState, setRelatedImageState] = useState<{
+    recordId: string;
+    byColumn: Record<string, readonly RecordMarkdownImageCandidate[]>;
+  }>(() => ({ recordId: record.id, byColumn: {} }));
 
   useEffect(() => {
     setTitleDraft(record.title);
     setEditingTitle(false);
   }, [record.id, record.title]);
 
-  useEffect(() => {
-    setRelatedImageCandidatesByColumn({});
-  }, [record.id]);
-
   const handleRelatedImageCandidatesChange = useCallback(
     (columnId: string, candidates: readonly RecordMarkdownImageCandidate[]) => {
-      setRelatedImageCandidatesByColumn((prev) => {
-        const existing = prev[columnId];
-        if (existing === candidates) return prev;
+      setRelatedImageState((prev) => {
+        const baseByColumn = prev.recordId === record.id ? prev.byColumn : {};
+        const existing = baseByColumn[columnId];
+        if (prev.recordId === record.id && existing === candidates) return prev;
         if (
+          prev.recordId === record.id &&
           existing &&
           existing.length === candidates.length &&
           existing.every(
@@ -337,15 +336,21 @@ export function RecordDetailContent({
         ) {
           return prev;
         }
-        return { ...prev, [columnId]: candidates };
+        return {
+          recordId: record.id,
+          byColumn: { ...baseByColumn, [columnId]: candidates },
+        };
       });
     },
-    [],
+    [record.id],
   );
 
   const relatedImageCandidates = useMemo(
-    () => Object.values(relatedImageCandidatesByColumn).flat(),
-    [relatedImageCandidatesByColumn],
+    () =>
+      relatedImageState.recordId === record.id
+        ? Object.values(relatedImageState.byColumn).flat()
+        : [],
+    [record.id, relatedImageState],
   );
 
   const activeColumns = useMemo(

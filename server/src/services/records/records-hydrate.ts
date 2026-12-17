@@ -28,6 +28,7 @@ import {
   type RecordChangeIssueUpdateRef,
   type RecordDocumentSummary,
   type RecordExternalRef,
+  type RecordHydratedAttachment,
   type RecordHydratedRelationItem,
   type RecordIssueLinkRelationship,
   type RecordLinkedIssueSummary,
@@ -325,6 +326,7 @@ function projectHydratedCompanyRecord(params: {
       ? T
       : never
   >;
+  attachments?: RecordHydratedAttachment[];
   docMeta?: { hasBody: boolean; body: string | null };
   includeBody: boolean;
   linkedIssueCount: number;
@@ -335,6 +337,7 @@ function projectHydratedCompanyRecord(params: {
     activeColumns,
     relationsByColumnId,
     attachmentsByColumnId,
+    attachments,
     docMeta,
     includeBody,
     linkedIssueCount,
@@ -357,6 +360,7 @@ function projectHydratedCompanyRecord(params: {
     rawValues,
     relationsByColumnId,
     attachmentsByColumnId,
+    ...(attachments !== undefined ? { attachments } : {}),
     recordKey: row.recordKey ?? null,
     naturalKeyHash: row.naturalKeyHash ?? null,
     documentId: row.documentId ?? null,
@@ -462,6 +466,7 @@ export async function hydrateCompanyRecordsInTx(params: {
       activeColumns,
       relationsByColumnId: relationsByRecordId.get(row.id) ?? {},
       attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(row.id) ?? {},
+      attachments: attachmentsResult.allAttachmentsByRecordId.get(row.id) ?? [],
       docMeta: row.documentId ? docById.get(row.documentId) : undefined,
       includeBody,
       linkedIssueCount: issueCounts.get(row.id) ?? 0,

@@ -115,27 +115,36 @@ export function isTrustedRecordImageAttachment(
 
 /**
  * Extracts Tier 2 image candidates from already-loaded, viewer-authorized
- * 1-hop related records.
+ * 1-hop related records, including both page-level (`attachments`) and
+ * file-column (`attachmentsByColumnId`) image attachments.
  */
 export function extractRelatedRecordImageCandidates(
   records: readonly CompanyRecord[],
 ): RecordMarkdownImageCandidate[] {
   const candidates: RecordMarkdownImageCandidate[] = [];
   const seenAssetIds = new Set<string>();
+  const addAttachment = (att: RecordHydratedAttachment, contextText: string) => {
+    if (!isTrustedRecordImageAttachment(att)) return;
+    if (seenAssetIds.has(att.assetId)) return;
+    seenAssetIds.add(att.assetId);
+    candidates.push({
+      attachment: att,
+      tier: 2,
+      contextText,
+    });
+  };
   for (const rec of records) {
+    if (Array.isArray(rec.attachments)) {
+      for (const att of rec.attachments) {
+        addAttachment(att, rec.title);
+      }
+    }
     const byCol = rec.attachmentsByColumnId;
     if (!byCol) continue;
     for (const colAttachments of Object.values(byCol)) {
       if (!Array.isArray(colAttachments)) continue;
       for (const att of colAttachments) {
-        if (!isTrustedRecordImageAttachment(att)) continue;
-        if (seenAssetIds.has(att.assetId)) continue;
-        seenAssetIds.add(att.assetId);
-        candidates.push({
-          attachment: att,
-          tier: 2,
-          contextText: rec.title,
-        });
+        addAttachment(att, rec.title);
       }
     }
   }
@@ -313,7 +322,11 @@ export function resolveRelativeRecordImage(
     parsed.dirTokens.includes("light") || parsed.dirTokens.includes("dark");
   const preferredTheme = !pathSpecifiesTheme ? options?.theme : undefined;
 
+  const seenMatchKeys = new Set<string>();
   const scoreCandidate = (candidate: IndexedImageCandidate, exact: boolean) => {
+    const key = `${candidate.tier}:${candidate.attachment.assetId}`;
+    if (seenMatchKeys.has(key)) return;
+    seenMatchKeys.add(key);
     let dirScore = 0;
     for (const token of parsed.dirTokens) {
       if (candidate.tokens.has(token)) dirScore += 1;
@@ -328,9 +341,12 @@ export function resolveRelativeRecordImage(
     for (const candidate of exactList) {
       scoreCandidate(candidate, true);
     }
-  } else if (parsed.extLower && parsed.dirTokens.length > 0) {
-    // Conservative variant fallback: e.g. `./screenshots/light/heroes/slack-hero.png`
-    // matching `slack-hero-light.png` uploaded into a flat asset record.
+  }
+
+  // Always check conservative directory-token variant stems alongside exact
+  // matches so a Tier 1 direct variant (e.g. `hero-light.png`) still beats a
+  // Tier 2 exact basename (`hero.png`) per `compareMatches`.
+  if (parsed.extLower && parsed.dirTokens.length > 0) {
     const sameExt = index.byExtension.get(parsed.extLower);
     if (sameExt) {
       for (const candidate of sameExt) {
@@ -344,4 +360,29 @@ export function resolveRelativeRecordImage(
   if (matches.length === 0) return null;
   matches.sort(compareMatches);
   return matches[0]!.candidate.attachment;
+}
+
+const MARKDOWN_IMAGE_TARGET_RE = /!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\s*\)/g;
+
+/**
+ * Returns the set of attachment `assetId`s that are resolved inline by
+ * relative markdown image syntax in `markdown`, so page-level attachments
+ * rendered inline in prose are not duplicated in the attachment gallery below.
+ */
+export function extractResolvedMarkdownImageAssetIds(
+  markdown: string,
+  index: RecordMarkdownImageIndex,
+  options?: { theme?: "light" | "dark" },
+): Set<string> {
+  const resolvedIds = new Set<string>();
+  if (!markdown) return resolvedIds;
+  for (const match of markdown.matchAll(MARKDOWN_IMAGE_TARGET_RE)) {
+    const rawTarget = (match[1] ?? match[2] ?? "").trim();
+    if (!rawTarget || !isRelativeMarkdownImagePath(rawTarget)) continue;
+    const matched = resolveRelativeRecordImage(rawTarget, index, options);
+    if (matched) {
+      resolvedIds.add(matched.assetId);
+    }
+  }
+  return resolvedIds;
 }

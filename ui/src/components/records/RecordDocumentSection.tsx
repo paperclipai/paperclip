@@ -45,6 +45,7 @@ import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { formatRecordByteSize } from "./record-utils";
 import {
   buildRecordMarkdownImageIndex,
+  extractResolvedMarkdownImageAssetIds,
   isRelativeMarkdownImagePath,
   resolveRelativeRecordImage,
   type RecordMarkdownImageCandidate,
@@ -74,10 +75,10 @@ function RecordUnresolvedImagePlaceholder({
         {alt.trim() ? (
           <span className="block font-medium text-foreground/85">{alt}</span>
         ) : null}
-        <span className="block truncate font-mono text-[11px] text-muted-foreground">
+        <span className="block truncate font-mono text-xs text-muted-foreground">
           {src}
         </span>
-        <span className="block text-[11px] text-muted-foreground/80">
+        <span className="block text-xs text-muted-foreground/80">
           Relative image path — attach a matching image or link an asset record to preview.
         </span>
       </span>
@@ -597,16 +598,29 @@ export function RecordDocumentSection({
     return items;
   }, [attachments, savedBody]);
 
+  const resolvedInlineAssetIds = useMemo(
+    () =>
+      extractResolvedMarkdownImageAssetIds(savedBody, markdownImageIndex, {
+        theme: theme === "dark" ? "dark" : "light",
+      }),
+    [markdownImageIndex, savedBody, theme],
+  );
+
   /**
    * Inline note media embeds to render below/with the Markdown prose:
-   * excludes images already rendered inline via `![...](path)` in `savedBody`.
+   * excludes images already rendered inline via `![...](path)` in `savedBody`
+   * (whether referenced by canonical contentPath or resolved relative path).
    */
   const inlineMediaAttachments = useMemo(
     () =>
       notesGalleryAttachments.filter(
-        (att) => !(att.mediaKind === "image" && savedBody.includes(att.contentPath)),
+        (att) =>
+          !(
+            att.mediaKind === "image" &&
+            (savedBody.includes(att.contentPath) || resolvedInlineAssetIds.has(att.assetId))
+          ),
       ),
-    [notesGalleryAttachments, savedBody],
+    [notesGalleryAttachments, resolvedInlineAssetIds, savedBody],
   );
 
   const handleCancel = () => {
