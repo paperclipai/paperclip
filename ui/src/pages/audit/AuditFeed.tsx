@@ -1,9 +1,9 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, ScrollText, ShieldAlert } from "lucide-react";
-import type { Agent, AiSignInRemoval, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
+import type { Agent, AiSignInRemoval, BoardBootstrapSession, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -23,7 +23,8 @@ import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } 
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
-import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
+import { accessApi, evaluateBoardAccessPermission, type CurrentBoardAccess } from "@/api/access";
+import { boardAccessQueryOptions } from "@/api/board-access-query";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -332,15 +333,40 @@ export function AuditFeed({
   const [exporting, setExporting] = useState(false);
   const [downgradeRecoveryAttempted, setDowngradeRecoveryAttempted] = useState(false);
 
+  const queryClient = useQueryClient();
+  const sessionState = queryClient.getQueryState<BoardBootstrapSession | null>(queryKeys.auth.session);
+  const session = sessionState?.data ?? undefined;
+  const sessionUserId = session?.user.id ?? null;
+  const sharedBoardAccess = sessionUserId
+    ? boardAccessQueryOptions(
+        sessionUserId,
+        session?.boardBootstrap,
+        sessionState?.dataUpdatedAt ?? 0,
+        () => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
+        },
+      )
+    : null;
+
   const boardAccess = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
+    queryKey: sharedBoardAccess ? sharedBoardAccess.queryKey : queryKeys.access.currentBoardAccess,
+    queryFn: sharedBoardAccess ? sharedBoardAccess.queryFn : () => accessApi.getCurrentBoardAccess(),
+    initialData: sharedBoardAccess?.initialData,
+    initialDataUpdatedAt: sharedBoardAccess?.initialDataUpdatedAt,
     enabled: Boolean(companyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+  const boardAccessForPermission: CurrentBoardAccess | undefined = boardAccess.data
+    ? {
+        user: null,
+        keyId: null,
+        source: "session",
+        ...boardAccess.data,
+      }
+    : undefined;
   const lacksAgentAuditPermission =
-    evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
+    evaluateBoardAccessPermission(boardAccessForPermission, companyId, "audit:view_agent_actions") === "denied";
   const lockedScopePresent = Boolean(lockedAgentId || lockedRunId || lockedEntity);
   const skipLockedDirectoryReads = Boolean(
     lockedScopePresent && (boardAccess.isLoading || lacksAgentAuditPermission),
