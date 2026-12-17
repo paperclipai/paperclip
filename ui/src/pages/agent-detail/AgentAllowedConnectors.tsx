@@ -13,17 +13,21 @@ const SHOWN_LOGOS = 3;
 export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string; companyId: string }) {
   const effective = useQuery({
     queryKey: [...queryKeys.tools.effectiveProfilesForAgent(companyId, agentId), "connections"],
-    queryFn: () => toolsApi.getEffectiveProfileConnectionsForAgent(companyId, agentId),
+    queryFn: ({ signal }) => toolsApi.getEffectiveProfileConnectionsForAgent(companyId, agentId, { signal }),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
   const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
+    queryKey: [...queryKeys.tools.connections(companyId), "permissions"],
+    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { view: "permissions", signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const applications = useQuery({
     queryKey: queryKeys.tools.applications(companyId),
-    queryFn: () => toolsApi.listApplications(companyId),
+    queryFn: ({ signal }) => toolsApi.listApplications(companyId, { signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const apps = useMemo(() => {

@@ -1,8 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AttentionItem } from "@paperclipai/shared";
 import { ArrowUpRight } from "lucide-react";
 import { Link } from "@/lib/router";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,14 +15,17 @@ const EMPTY_QUESTIONS: AttentionItem[] = [];
 
 /** A read projection of the task's question, never a second conversation form. */
 export function useCoordinatorChatPendingQuestions(issueId: string | null, conversationMode: boolean | undefined) {
+  const queryClient = useQueryClient();
+  const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
-  const active = enabled && !!issueId && !!userId && conversationMode === true;
+  const active = enabled && !!canonicalIssueId && !!userId && conversationMode === true;
   const query = useQuery({
-    queryKey: ["issues", "pending-questions", issueId, userId],
+    queryKey: ["issues", "pending-questions", canonicalIssueId, userId],
     enabled: active,
     staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     queryFn: ({ signal }) => {
-      const path = `/issues/${issueId}/pending-questions`;
+      const path = `/issues/${canonicalIssueId}/pending-questions`;
       return getViewerScopedChatProjection<AttentionItem[]>(path, userId!, signal);
     },
     });

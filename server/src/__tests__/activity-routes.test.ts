@@ -399,7 +399,14 @@ describe("activity routes", () => {
     const app = await createApp();
     const response = await requestApp(app, base => request(base).get(`/api/issues/PAP-1/runs?runIds=${runId}`));
     expect(response.status).toBe(200);
-    expect(mockActivityService.runsForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1", "user-1", undefined, [runId]);
+    expect(mockActivityService.runsForIssue).toHaveBeenCalledWith(
+      "company-1",
+      "issue-uuid-1",
+      "user-1",
+      undefined,
+      [runId],
+      { skipLivenessBackfill: true },
+    );
     for (const ids of ["", "not-a-uuid", Array.from({ length: 101 }, () => runId).join(",")]) {
       const denied = await requestApp(app, base => request(base).get("/api/issues/PAP-1/runs").query({ runIds: ids }));
       expect(denied.status).toBe(400);

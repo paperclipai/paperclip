@@ -12,7 +12,7 @@ interface Span {
 interface Turn {
   runId: string; turnId: string; traceId: string; root: Span;
   tools: Map<string, Span>; usage: Map<string, Span>; stopReceipts: Set<string>; truncated: boolean;
-  receipt?: { span: Span; overflow: boolean };
+  receipt?: { span: Span; overflow: boolean } | { untimedOutput: string | undefined };
 }
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -138,7 +138,12 @@ export function createOpenCodeCompanyObservability(input: {
     turn.root.failed = failed;
     turn.root.attributes["paperclip.observability.truncated"] = turn.truncated;
     const tools = [...turn.tools.values()];
-    if (turn.receipt?.overflow) tools[maxRows - 1] = turn.receipt.span;
+    if (turn.receipt && "untimedOutput" in turn.receipt) {
+      turn.root.attributes["paperclip.tool.untimed_receipt"] = true;
+      if (turn.receipt.untimedOutput !== undefined) {
+        turn.root.attributes["paperclip.tool.untimed_receipt.output"] = turn.receipt.untimedOutput;
+      }
+    } else if (turn.receipt?.overflow) tools[maxRows - 1] = turn.receipt.span;
     const spans = [turn.root, ...tools, ...turn.usage.values()].map(span => ({
       traceId: turn.traceId, spanId: span.id, ...(span !== turn.root ? { parentSpanId: turn.root.id } : {}),
       name: span.name, kind: 0, startTimeUnixNano: String(BigInt(Math.trunc(span.start)) * 1_000_000n),
@@ -182,7 +187,7 @@ export function createOpenCodeCompanyObservability(input: {
     void job.finally(() => pending.delete(job));
   };
   return {
-    observe(event: PrpEvent, stop?: OpenCodeToolStop) {
+    observe(event: PrpEvent, stop?: OpenCodeToolStop, toolStartedAt?: string) {
       if (closed) return;
       const time = Date.parse(event.emittedAt);
       if (!Number.isFinite(time)) return;
@@ -217,8 +222,14 @@ export function createOpenCodeCompanyObservability(input: {
         if (!span) {
           const atCapacity = turn.tools.size >= maxRows;
           if (!atCapacity || (confirmedReceipt && !turn.receipt)) {
+            const start = confirmedReceipt ? Date.parse(toolStartedAt ?? "") : time;
+            if (confirmedReceipt && !(start >= turn.root.start && start <= time)) {
+              turn.receipt = { untimedOutput: capture("OTEL_LOG_TOOL_CONTENT") ? cleanOutput(outputText(item.result)) : undefined };
+              turn.truncated ||= atCapacity;
+              return;
+            }
             const name = clean(dynamic ? item.name : payload.name, 128);
-            span = makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, time, {
+            span = makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, start, {
               "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
               "paperclip.tool.source": dynamic ? "dispatch" : "provider" });
             if (atCapacity) {

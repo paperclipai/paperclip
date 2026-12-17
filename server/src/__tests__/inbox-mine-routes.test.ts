@@ -480,7 +480,8 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const candidateQuery = captured.queries.find((q) => q.query.includes("direct_issue_participants"));
     expect(candidateQuery).toBeDefined();
     expect(candidateQuery!.query).not.toContain("LEFT JOIN eligible _pe");
-    expect(candidateQuery!.query).toContain("array_agg(");
+    expect(candidateQuery!.query).not.toContain("comment_candidate_rows");
+    expect(candidateQuery!.query).toContain("recent_company_comments_scan");
     const liveDescQuery = captured.queries.find((q) => q.query.includes("live_ancestors"));
     expect(liveDescQuery).toBeDefined();
     expect(liveDescQuery!.query).toContain("unnest(");

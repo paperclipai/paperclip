@@ -2,6 +2,11 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import {
+  collectKnownBootstrapAliases,
+  refKey,
+  resolveCanonicalIssueId,
+} from "@/lib/issue-alias-cache";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
@@ -58,9 +63,7 @@ type Owner = { account: string | null | undefined; revoked: boolean };
 type Entry = { promise: Promise<ChatBootstrapItem | undefined>; owner: Owner; startedAt: number; settledAt?: number; batched: boolean };
 const entries = new Map<string, Entry>();
 
-function refKey(ref: string) {
-  return /^[0-9a-f-]{36}$/i.test(ref) ? ref.toLowerCase() : ref.toUpperCase();
-}
+export { resolveCanonicalIssueId };
 
 /** The session's user id, `null` without a user, `undefined` before the first session read. */
 function sessionAccount(queryClient: QueryClient): string | null | undefined {
@@ -313,6 +316,13 @@ function filterWantedTargets(
   });
 }
 
+export function hasBackgroundChatBootstrapWork(
+  queryClient: QueryClient,
+  targets: readonly ChatBootstrapTarget[],
+): boolean {
+  return filterWantedTargets(queryClient, targets, { background: true }).length > 0;
+}
+
 async function executeWantedChunks(
   queryClient: QueryClient,
   companyId: string,
@@ -552,23 +562,6 @@ function startSingle(queryClient: QueryClient, ref: string, refs: readonly strin
   }, () => undefined));
 }
 
-function collectKnownBootstrapAliases(
-  queryClient: QueryClient,
-  ref: string,
-  aliases: readonly (string | null | undefined)[],
-): string[] {
-  const known = new Set<string>([ref]);
-  for (const alias of aliases) {
-    if (typeof alias === "string" && alias.trim()) known.add(alias.trim());
-  }
-  for (const key of [queryKeys.issues.detail(ref), [...queryKeys.issues.detail(ref), "core"]]) {
-    const cached = queryClient.getQueryData<{ id?: unknown; identifier?: unknown }>(key);
-    if (typeof cached?.id === "string" && cached.id) known.add(cached.id);
-    if (typeof cached?.identifier === "string" && cached.identifier) known.add(cached.identifier);
-  }
-  return [...known];
-}
-
 /**
  * Start a single-task bootstrap for a cold open or an open intent, unless one
  * is loading, loaded recently, or the task's first frame is cached and fresh.
@@ -621,6 +614,222 @@ export function startIssueChatBootstrap(
   return settled();
 }
 
+type InFlightFallback<T = unknown> = {
+  promise: Promise<T>;
+  controller: AbortController;
+  subscribers: number;
+  keys: string[];
+};
+
+let inFlightFallbacks = new WeakMap<QueryClient, Map<string, InFlightFallback>>();
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+function isAbortError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "name" in error && (error as { name?: unknown }).name === "AbortError";
+}
+
+function shouldCoalesceFallbackKey(key: QueryKey): boolean {
+  return key.length >= 3 && key[0] === "issues" && (key[1] === "live-runs" || key[1] === "active-run");
+}
+
+function fallbackSliceKey(key: QueryKey, aliasKeys: ReadonlySet<string>): string {
+  const normalized = key.map((part) => (typeof part === "string" && aliasKeys.has(refKey(part)) ? "__ref__" : part));
+  return JSON.stringify(normalized);
+}
+
+function getFallbackMap(queryClient: QueryClient): Map<string, InFlightFallback> {
+  let map = inFlightFallbacks.get(queryClient);
+  if (!map) {
+    map = new Map();
+    inFlightFallbacks.set(queryClient, map);
+  }
+  return map;
+}
+
+function invokeFallbackRead<T>(
+  queryClient: QueryClient,
+  key: QueryKey,
+  ref: string,
+  read: (options?: { signal?: AbortSignal }) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  if (!shouldCoalesceFallbackKey(key)) {
+    return signal ? read({ signal }) : read();
+  }
+  return coalesceFallbackRead(queryClient, key, ref, read, signal, false);
+}
+
+function coalesceFallbackRead<T>(
+  queryClient: QueryClient,
+  key: QueryKey,
+  ref: string,
+  read: (options?: { signal?: AbortSignal }) => Promise<T>,
+  signal: AbortSignal | undefined,
+  retriedAfterPeerAbort: boolean,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  const knownRefs = collectKnownBootstrapAliases(queryClient, ref, []);
+  const aliasKeys = new Set(knownRefs.map(refKey));
+  const slice = fallbackSliceKey(key, aliasKeys);
+  const account = sessionAccount(queryClient) ?? "";
+  const lookupKeys = [...aliasKeys].map((aliasKey) => `${account}:${slice}:${aliasKey}`);
+  const map = getFallbackMap(queryClient);
+
+  let inFlight: InFlightFallback<T> | undefined;
+  for (const lookupKey of lookupKeys) {
+    const existing = map.get(lookupKey) as InFlightFallback<T> | undefined;
+    if (existing) {
+      inFlight = existing;
+      break;
+    }
+  }
+
+  const cleanupEntry = (target: InFlightFallback<T>) => {
+    for (const lookupKey of target.keys) {
+      if (map.get(lookupKey) === target) map.delete(lookupKey);
+    }
+  };
+
+  const startedByCaller = !inFlight;
+  if (!inFlight) {
+    const controller = new AbortController();
+    const created: InFlightFallback<T> = {
+      promise: Promise.resolve() as Promise<T>,
+      controller,
+      subscribers: 0,
+      keys: [...lookupKeys],
+    };
+    let rawPromise: Promise<T>;
+    try {
+      rawPromise = read({ signal: controller.signal });
+    } catch (error) {
+      rawPromise = Promise.reject(error);
+    }
+    const promise = rawPromise.finally(() => cleanupEntry(created));
+    // Prevent unhandled rejection when all subscribers abort before the underlying promise settles.
+    void promise.catch(() => undefined);
+    created.promise = promise;
+    for (const lookupKey of lookupKeys) map.set(lookupKey, created);
+    inFlight = created;
+  } else {
+    for (const lookupKey of lookupKeys) {
+      if (!map.has(lookupKey)) {
+        map.set(lookupKey, inFlight);
+        inFlight.keys.push(lookupKey);
+      }
+    }
+  }
+
+  inFlight.subscribers += 1;
+  const activeEntry = inFlight;
+
+  const recoverIfPeerAborted = (error: unknown): Promise<T> => {
+    // If a joined peer's own closure signal aborted the shared fetch while this
+    // subscriber is still active, retry once with this subscriber's own read.
+    if (!startedByCaller && !retriedAfterPeerAbort && !signal?.aborted && isAbortError(error)) {
+      cleanupEntry(activeEntry);
+      return coalesceFallbackRead(queryClient, key, ref, read, signal, true);
+    }
+    return Promise.reject(error);
+  };
+
+  if (!signal) {
+    return activeEntry.promise.catch(recoverIfPeerAborted);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
+      if (activeEntry.subscribers === 0) {
+        cleanupEntry(activeEntry);
+        activeEntry.controller.abort(signal.reason);
+      }
+      reject(createAbortError(signal.reason));
+    };
+
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    activeEntry.promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        recoverIfPeerAborted(error).then(resolve, reject);
+      },
+    );
+  });
+}
+
+function awaitBootstrapEntry(
+  promise: Promise<ChatBootstrapItem | undefined>,
+  signal?: AbortSignal,
+): Promise<ChatBootstrapItem | undefined | "stalled"> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  return new Promise<ChatBootstrapItem | undefined | "stalled">((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError(signal?.reason));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve("stalled");
+    }, CHAT_BOOTSTRAP_SHARE_DEADLINE_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * For a task page's first read of `key`: when this account's bootstrap for
  * the task is loading or just arrived, use its part of the answer instead of
@@ -629,32 +838,45 @@ export function startIssueChatBootstrap(
  * it always asks the server. Data restored from the saved read cache has not
  * been read yet: its first revalidation shares the bootstrap like an empty key.
  * Falls back to the normal read when there is no bootstrap, or it lacks the task.
+ * Concurrent fallback reads for `live-runs` and `active-run` (across identifier
+ * and UUID aliases) coalesce onto a single in-flight request with shared abort
+ * reference counting; receipt-sensitive slices (such as `comment-inputs` and
+ * `work-products`) always bypass coalescing.
  */
 export async function readFromIssueChatBootstrap<T>(
   queryClient: QueryClient,
   key: QueryKey,
   ref: string,
   pick: (item: ChatBootstrapItem) => T | undefined,
-  read: () => Promise<T>,
+  read: (options?: { signal?: AbortSignal }) => Promise<T>,
+  options?: { signal?: AbortSignal },
 ): Promise<T> {
-  if (queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key)) return read();
-  const entry = currentEntry(queryClient, ref);
+  if (options?.signal?.aborted) {
+    throw createAbortError(options.signal.reason);
+  }
+  if (queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key)) {
+    return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
+  }
+  let entry = currentEntry(queryClient, ref);
+  if (!entry) {
+    for (const candidate of collectKnownBootstrapAliases(queryClient, ref, [])) {
+      entry = currentEntry(queryClient, candidate);
+      if (entry) break;
+    }
+  }
   // Only share an answer that is still loading or a moment old.
   if (entry && (entry.settledAt === undefined || Date.now() - entry.settledAt < SHARE_WINDOW_MS)) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const stalled = new Promise<"stalled">((resolve) => { timer = setTimeout(() => resolve("stalled"), CHAT_BOOTSTRAP_SHARE_DEADLINE_MS); });
-    const answer = await Promise.race([entry.promise, stalled]);
-    clearTimeout(timer);
+    const answer = await awaitBootstrapEntry(entry.promise, options?.signal);
     if (answer === "stalled") {
       // Later reads (and Retry) go to the server instead of the stuck request.
       forget(entry);
-      return read();
+      return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
     }
     const item = answer;
     const value = item ? pick(item) : undefined;
     if (value !== undefined) return value;
   }
-  return read();
+  return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
 }
 
 /** Whether two sorted id lists are the same set. */
@@ -665,6 +887,7 @@ export function sameIds(a: readonly string[], b: readonly string[]) {
 /** Test seam. */
 export function resetIssueChatBootstrapsForTest() {
   entries.clear();
+  inFlightFallbacks = new WeakMap();
   backgroundPreloadedAt = new WeakMap();
   backgroundChains = new WeakMap();
   for (const state of activeBackgroundWarmupStates) {

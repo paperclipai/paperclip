@@ -1441,6 +1441,7 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
   companyId: string,
   rows: ExecutionWorkspaceRow[],
 ) {
+  if (rows.length === 0) return new Map<string, Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }>>();
   const inheritedRows = rows.filter((row) => usesInheritedProjectRuntimeServices(row));
   const projectWorkspaceIds = inheritedRows
     .map((row) => row.projectWorkspaceId)
@@ -1452,11 +1453,13 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
       companyId,
       rows.map((row) => row.id),
     ),
-    listCurrentRuntimeServicesForProjectWorkspaces(
-      db,
-      companyId,
-      uniqueProjectWorkspaceIds,
-    ),
+    uniqueProjectWorkspaceIds.length > 0
+      ? listCurrentRuntimeServicesForProjectWorkspaces(
+          db,
+          companyId,
+          uniqueProjectWorkspaceIds,
+        )
+      : Promise.resolve(new Map<string, WorkspaceRuntimeServiceRow[]>()),
     uniqueProjectWorkspaceIds.length > 0
       ? db
           .select({
@@ -3297,6 +3300,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         .from(executionWorkspaces)
         .where(and(...conditions))
         .orderBy(desc(executionWorkspaces.lastUsedAt), desc(executionWorkspaces.createdAt));
+      if (rows.length === 0) return [];
       const runtimeServicesByWorkspaceId = await loadEffectiveRuntimeServicesByExecutionWorkspace(db, companyId, rows);
       // Collection reads are deliberately DB-only. Delivery-state hydration
       // inspects git and may resolve pull requests, so doing it for every row

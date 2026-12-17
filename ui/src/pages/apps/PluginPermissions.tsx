@@ -101,7 +101,7 @@ function ActionBlock({
         >
           <Chevron className="size-4 text-muted-foreground" aria-hidden />
           {title}
-          <span className="font-normal text-muted-foreground tabular-nums">{entries.length}</span>
+          <span className="count-badge font-normal text-muted-foreground tabular-nums">{entries.length}</span>
         </button>
         <PolicyMenu value={groupPolicy(ids, enabledIds, askFirstIds)} label={`All ${title.toLowerCase()}`} disabled={disabled} onChange={(next) => onChange(ids, next)} />
       </div>

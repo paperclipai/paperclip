@@ -256,9 +256,12 @@ export function useInboxMineIssues({ companyId, userId, enabled }: {
     queryKey,
     queryFn: ({ signal }) => fetchInboxMineIssues(client, companyId!, userId!, signal),
     enabled: active,
-    refetchOnMount: snapshot ? undefined : "always",
+    refetchOnMount: (currentQuery) => {
+      if (currentQuery.state.fetchStatus === "fetching") return false;
+      return client.getQueryData(contextKey) === undefined ? "always" : true;
+    },
     refetchOnWindowFocus: false,
-    staleTime: snapshot ? INBOX_MINE_STALE_TIME_MS : 0,
+    staleTime: INBOX_MINE_STALE_TIME_MS,
     refetchInterval: () => {
       const current = client.getQueryData<InboxMineSnapshot>(contextKey);
       return [current?.failureError, current?.contextError].some(error =>

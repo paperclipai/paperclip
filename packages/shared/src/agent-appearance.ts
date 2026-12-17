@@ -5,7 +5,7 @@ export type AgentPaletteId = typeof AGENT_PALETTE_IDS[number];
 export type CharacterPaletteId = AgentPaletteId | "muted-dream";
 export const AGENT_AVATAR_SIZES = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256, 512] as const;
 export type AgentAvatarSize = typeof AGENT_AVATAR_SIZES[number];
-export const ASSET_THUMBNAIL_SIZES = [32, 48, 64, 96, 128, 256, 512] as const;
+export const ASSET_THUMBNAIL_SIZES = [32, 48, 64, 96, 128, 256, 512, 1024, 1600] as const;
 export type AssetThumbnailSize = typeof ASSET_THUMBNAIL_SIZES[number];
 const LOCAL_ASSET_CONTENT_PATH_PATTERN = /^\/api\/assets\/[^/?#]+\/content$/;
 
@@ -74,7 +74,7 @@ export function resolveAgentAppearance(appearance: unknown, id = "agent"): Agent
 }
 export function agentAvatarUrl(appearance: AgentAppearance, size: AgentAvatarSize = 512, scale: 1 | 2 = 1, pose: CharacterState = "rest", muted = false, background: AgentAvatarBackground = "transparent", view: AgentAvatarView = "front"): string {
   if (appearance.customAvatarAssetId) {
-    const thumbnailSize = resolveAssetThumbnailSize(size * scale);
+    const thumbnailSize = resolveAssetThumbnailSize(Math.min(size * scale, 512));
     return `/api/assets/${appearance.customAvatarAssetId}/content?size=${thumbnailSize}`;
   }
   return `/api/agent-avatars/${appearance.characterVersion}/${muted ? "muted-dream" : appearance.paletteId}/${pose}.png?size=${size}&scale=${scale}${background === "paperclip-dark" ? "&background=paperclip-dark" : ""}${view === "portrait" ? "&view=portrait" : ""}`;

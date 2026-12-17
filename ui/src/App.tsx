@@ -92,19 +92,12 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({ default: module.StatusCards })));
+import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
+
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
 const RecordDetail = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDetail })));
 const RecordPathRoute = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordPathRoute })));
 const RequirementDetail = lazy(() => import("./components/coordination/RecordRequirementsSection").then((module) => ({ default: module.RequirementDetail })));
-
-function RecordsExperimentalGate({ children }: { children: ReactNode }) {
-  const { data: experimentalSettings, isFetched } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
-  if (!isFetched) return null;
-  return experimentalSettings?.enableRecords === true ? <>{children}</> : <CompanyHomeRedirect />;
-}
 const RoutineDetail = lazy(() => import("./pages/RoutineDetail").then((module) => ({ default: module.RoutineDetail })));
 const UserProfile = lazy(() => import("./pages/UserProfile").then((module) => ({ default: module.UserProfile })));
 const ExecutionWorkspaceDetail = lazy(() => import("./pages/ExecutionWorkspaceDetail").then((module) => ({ default: module.ExecutionWorkspaceDetail })));

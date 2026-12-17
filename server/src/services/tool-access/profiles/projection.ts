@@ -303,29 +303,91 @@ export function profileCatalogMatcher(entries: ProfileEntryMatch[]) {
     || toolNames.has(entry.toolName) || risks.has(entry.riskLevel);
 }
 
+export interface ProfileCatalogStats {
+  uniqueToolCount: number;
+  distinctApplicationCount: number;
+}
+
+export function createProfileCatalogStats(
+  catalog: ProfileCatalogEntry[],
+): () => ProfileCatalogStats {
+  let cached: ProfileCatalogStats | undefined;
+  return () => {
+    if (cached) return cached;
+    const uniqueIds = new Set<string>();
+    const applicationIds = new Set<string>();
+    for (const entry of catalog) {
+      uniqueIds.add(entry.id);
+      if (entry.applicationId) applicationIds.add(entry.applicationId);
+    }
+    cached = {
+      uniqueToolCount: uniqueIds.size,
+      distinctApplicationCount: applicationIds.size,
+    };
+    return cached;
+  };
+}
+
 export function summarizeProfile(input: {
   profile: Pick<typeof toolProfiles.$inferSelect, "companyId" | "defaultAction">;
   entries: ProfileSummaryEntry[];
   bindings: Pick<typeof toolProfileBindings.$inferSelect, "targetType" | "targetId">[];
   catalog: ProfileCatalogEntry[];
+  catalogStats?: () => ProfileCatalogStats;
   agentIds: string[];
+  agentIdSet?: ReadonlySet<string>;
 }): ToolProfileSummary {
-  const included = profileCatalogMatcher(input.entries.filter((entry) => entry.effect === "include"));
-  const excluded = profileCatalogMatcher(input.entries.filter((entry) => entry.effect === "exclude"));
-  const allowedCatalogIds = new Set<string>();
-  const allowedApplicationIds = new Set<string>();
-  const excludedCatalogIds = new Set<string>();
+  const includeEntries: ProfileSummaryEntry[] = [];
+  const excludeEntries: ProfileSummaryEntry[] = [];
+  for (const entry of input.entries) {
+    if (entry.effect === "include") includeEntries.push(entry);
+    else if (entry.effect === "exclude") excludeEntries.push(entry);
+  }
 
-  for (const catalogEntry of input.catalog) {
-    if (excluded(catalogEntry)) {
-      excludedCatalogIds.add(catalogEntry.id);
-      continue;
+  let allowedToolCount = 0;
+  let allowedApplicationCount = 0;
+  let excludedToolCount = 0;
+
+  if (excludeEntries.length === 0 && input.profile.defaultAction === "allow") {
+    const stats = (input.catalogStats ?? createProfileCatalogStats(input.catalog))();
+    allowedToolCount = stats.uniqueToolCount;
+    allowedApplicationCount = stats.distinctApplicationCount;
+    excludedToolCount = 0;
+  } else if (
+    excludeEntries.length === 0 &&
+    includeEntries.length === 0 &&
+    input.profile.defaultAction !== "allow"
+  ) {
+    allowedToolCount = 0;
+    allowedApplicationCount = 0;
+    excludedToolCount = 0;
+  } else {
+    const included =
+      input.profile.defaultAction === "allow" || includeEntries.length === 0
+        ? null
+        : profileCatalogMatcher(includeEntries);
+    const excluded =
+      excludeEntries.length === 0
+        ? null
+        : profileCatalogMatcher(excludeEntries);
+    const allowedCatalogIds = new Set<string>();
+    const allowedApplicationIds = new Set<string>();
+    const excludedCatalogIds = new Set<string>();
+
+    for (const catalogEntry of input.catalog) {
+      if (excluded?.(catalogEntry)) {
+        excludedCatalogIds.add(catalogEntry.id);
+        continue;
+      }
+      if (input.profile.defaultAction === "allow" || included?.(catalogEntry)) {
+        allowedCatalogIds.add(catalogEntry.id);
+        if (catalogEntry.applicationId)
+          allowedApplicationIds.add(catalogEntry.applicationId);
+      }
     }
-    if (input.profile.defaultAction === "allow" || included(catalogEntry)) {
-      allowedCatalogIds.add(catalogEntry.id);
-      if (catalogEntry.applicationId)
-        allowedApplicationIds.add(catalogEntry.applicationId);
-    }
+    allowedToolCount = allowedCatalogIds.size;
+    allowedApplicationCount = allowedApplicationIds.size;
+    excludedToolCount = excludedCatalogIds.size;
   }
 
   const isCompanyDefault = input.bindings.some(
@@ -333,11 +395,14 @@ export function summarizeProfile(input: {
       binding.targetType === "company" &&
       binding.targetId === input.profile.companyId,
   );
-  const appliesToAgents = new Set<string>();
+  let appliesToAgentCount = 0;
   if (isCompanyDefault) {
-    for (const agentId of input.agentIds) appliesToAgents.add(agentId);
-  } else {
-    const companyAgentIds = new Set(input.agentIds);
+    appliesToAgentCount = input.agentIdSet
+      ? input.agentIdSet.size
+      : new Set(input.agentIds).size;
+  } else if (input.bindings.length > 0) {
+    const companyAgentIds = input.agentIdSet ?? new Set(input.agentIds);
+    const appliesToAgents = new Set<string>();
     for (const binding of input.bindings) {
       if (
         binding.targetType === "agent" &&
@@ -346,17 +411,18 @@ export function summarizeProfile(input: {
         appliesToAgents.add(binding.targetId);
       }
     }
+    appliesToAgentCount = appliesToAgents.size;
   }
 
   return {
     accessMode:
       input.profile.defaultAction === "allow" ? "all_except" : "selected",
-    allowedToolCount: allowedCatalogIds.size,
-    allowedApplicationCount: allowedApplicationIds.size,
-    excludedToolCount: excludedCatalogIds.size,
+    allowedToolCount,
+    allowedApplicationCount,
+    excludedToolCount,
     totalToolCount: input.catalog.length,
     assignmentCount: input.bindings.length,
-    appliesToAgentCount: appliesToAgents.size,
+    appliesToAgentCount,
     isCompanyDefault,
   };
 }
@@ -510,9 +576,9 @@ export function buildProfileDetails(input: {
   bindings: Array<typeof toolProfileBindings.$inferSelect>;
   catalog: ProfileCatalogEntry[];
   catalogById?: Map<string, ProfileCatalogEntry> | (() => Map<string, ProfileCatalogEntry>);
+  catalogStats?: () => ProfileCatalogStats;
   agentIds: string[];
-  applicationsById?: Map<string, ProfileApplication>;
-  connectionsById?: Map<string, ProfileConnection>;
+  agentIdSet?: ReadonlySet<string>;
 }): ToolProfileWithDetails {
   const newToolsPendingCount = countPendingNewToolsForProfile({
     profile: input.profile,

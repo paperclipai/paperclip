@@ -5,7 +5,12 @@ import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { accessService, heartbeatService, issueService } from "../services/index.js";
+import {
+  accessService,
+  heartbeatService,
+  issueService,
+} from "../services/index.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -152,7 +157,9 @@ export function activityRoutes(db: Db) {
 
   async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId">) {
     const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
-    return { ...page, items: await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items) };
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items);
+    const items = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    return { ...page, items };
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
@@ -273,8 +280,9 @@ export function activityRoutes(db: Db) {
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
     const listed = await svc.list(filters);
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
     const [sanitized, named] = await Promise.all([
-      withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed),
+      redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle),
       svc.withActorNames(listed),
     ]);
     res.json(
@@ -404,8 +412,24 @@ export function activityRoutes(db: Db) {
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
-    const result = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
-    res.json(await svc.withActorNames(result));
+    if (rows.length === 0) {
+      res.json([]);
+      return;
+    }
+    const [redacted, named] = await Promise.all([
+      withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows).then((withoutGoogle) =>
+        redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle),
+      ),
+      svc.withActorNames(rows),
+    ]);
+    res.json(
+      redacted === rows
+        ? named
+        : redacted.map((row, index) => ({
+            ...row,
+            actorName: named[index]?.actorName ?? row.actorId,
+          })),
+    );
   });
 
   router.get("/issues/:id/runs", async (req, res) => {
@@ -419,7 +443,14 @@ export function activityRoutes(db: Db) {
         typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
       );
       if (!parsed.success) throw badRequest("runIds must contain 1 to 100 UUIDs");
-      const selected = await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, parsed.data);
+      const selected = await svc.runsForIssue(
+        issue.companyId,
+        issue.id,
+        viewerUserId,
+        undefined,
+        parsed.data,
+        { skipLivenessBackfill: true },
+      );
       res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, selected, run => run.runId));
       return;
     }
@@ -430,7 +461,7 @@ export function activityRoutes(db: Db) {
   });
 
   router.get("/issues/:id/context-usage", async (req, res) => {
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(req.params.id as string), "Issue not found");
+    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(req.params.id as string), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     if (!issue.assigneeAgentId) {

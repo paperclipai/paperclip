@@ -36,8 +36,17 @@ export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretR
   const managedGoogleAccess = createManagedGoogleAccessRemoval(db, { currentCloudConnector });
   const antigravitySignIn = createAntigravitySignInRemoval(db, { secrets });
   return {
-    listConnectionGrants: async (idOrUid: string, companyId?: string) => {
-      const connection = await getConnectionRow(idOrUid, companyId);
+    listConnectionGrants: async (
+      idOrUid: string,
+      companyId?: string,
+      existingConnection?: typeof toolConnections.$inferSelect,
+    ) => {
+      const connection =
+        existingConnection
+        && (existingConnection.id === idOrUid || existingConnection.uid === idOrUid)
+        && (companyId === undefined || existingConnection.companyId === companyId)
+          ? existingConnection
+          : await getConnectionRow(idOrUid, companyId);
       const grants = await db
         .select()
         .from(connectionGrants)

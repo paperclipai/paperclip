@@ -2537,9 +2537,7 @@ export function routineService(
       });
     },
 
-    getDetail: async (id: string): Promise<RoutineDetail | null> => {
-      const row = await getRoutineById(id);
-      if (!row) return null;
+    hydrateDetail: async (row: typeof routines.$inferSelect): Promise<RoutineDetail> => {
       const [project, assignee, parentIssue, descriptionDocument, triggers, recentRuns, activeIssue, managedByRoutine] = await Promise.all([
         row.projectId
           ? db.select().from(projects).where(eq(projects.id, row.projectId)).then((rows) => rows[0] ?? null)
@@ -2547,7 +2545,20 @@ export function routineService(
         row.assigneeAgentId
           ? getRoutineAgentSummary(row.companyId, row.assigneeAgentId)
           : null,
-        row.parentIssueId ? issueSvc.getById(row.parentIssueId) : null,
+        row.parentIssueId
+          ? db
+            .select({
+              id: issues.id,
+              identifier: issues.identifier,
+              title: issues.title,
+              status: issues.status,
+              priority: issues.priority,
+              updatedAt: issues.updatedAt,
+            })
+            .from(issues)
+            .where(and(eq(issues.id, row.parentIssueId), eq(issues.companyId, row.companyId)))
+            .then((rows) => rows[0] ?? null)
+          : null,
         getRoutineDescriptionDocument(row.id),
         db.select().from(routineTriggers).where(and(eq(routineTriggers.routineId, row.id), eq(routineTriggers.archived, false))).orderBy(asc(routineTriggers.createdAt)),
         db
@@ -2641,6 +2652,12 @@ export function routineService(
         recentRuns,
         activeIssue,
       };
+    },
+
+    getDetail: async function (id: string): Promise<RoutineDetail | null> {
+      const row = await getRoutineById(id);
+      if (!row) return null;
+      return this.hydrateDetail(row);
     },
 
     getDescriptionDocument: async (routineId: string) => getRoutineDescriptionDocument(routineId),

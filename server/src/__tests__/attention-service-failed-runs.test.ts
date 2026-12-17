@@ -2,14 +2,20 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
+  approvals,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  issueApprovals,
+  issueRecoveryActions,
+  issueRelations,
 } from "@paperclipai/db";
 import { attentionService } from "../services/attention.js";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import { scheduledProviderWaits } from "../services/attention-provider-limits.js";
+import { createAttentionReadTiming } from "../services/attention-read-timing.js";
 import { listFailedRunsWithNewerRun } from "../services/attention-source-eligibility.js";
+import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
 import {
   createFullDatabaseResponseCapture,
   installDatabaseResponseCapture,
@@ -656,5 +662,254 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     expect(rows.find((row) => row.id === nativeRunId)?.contextSnapshot).toEqual({ issueId: nativeBoundIssueId, taskId: null });
     expect(rows.find((row) => row.id === legacyRunId)?.contextSnapshot).toEqual({ issueId: null, taskId: legacyTaskId });
     expect(rows.every((row) => row.providerRetryAt === null)).toBe(true);
+  });
+
+  it("fast-paths native UUID issue joins and gates settledProviderHold in listAttentionExhaustedRuns", async () => {
+    const { companyId, workerId } = await seedCompany("FPR");
+    const openIssueId = await insertIssue({ companyId, identifier: "FPR-1", title: "Open bound issue", status: "in_progress" });
+    const closedIssueId = await insertIssue({ companyId, identifier: "FPR-2", title: "Closed bound issue", status: "done" });
+    const nativeOpenIssueId = await insertIssue({ companyId, identifier: "FPR-3", title: "Native open issue", status: "in_progress" });
+    const legacyOpenIssueId = await insertIssue({ companyId, identifier: "FPR-4", title: "Legacy open issue", status: "in_progress" });
+    const legacyClosedIssueId = await insertIssue({ companyId, identifier: "FPR-5", title: "Legacy closed issue", status: "done" });
+    const limitSettledIssueId = await insertIssue({ companyId, identifier: "FPR-6", title: "Usage limit settled hold", status: "in_progress" });
+    const limitResumedIssueId = await insertIssue({ companyId, identifier: "FPR-7", title: "Usage limit resumed", status: "in_progress" });
+    const at = new Date("2026-07-09T12:00:00.000Z");
+    const laterAt = new Date("2026-07-09T12:05:00.000Z");
+
+    const openBoundRunId = randomUUID();
+    const closedBoundRunId = randomUUID();
+    const nativeOpenRunId = randomUUID();
+    const legacyOpenRunId = randomUUID();
+    const legacyClosedRunId = randomUUID();
+    const legacyInvalidUuidRunId = randomUUID();
+    const unkeyedRunId = randomUUID();
+    const limitSettledRunId = randomUUID();
+    const limitResumedRunId = randomUUID();
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: openBoundRunId, companyId, agentId: workerId, scopeKind: "issue", issueId: openIssueId,
+        status: "failed", errorCode: "adapter_failed", contextSnapshot: { issueId: openIssueId },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: closedBoundRunId, companyId, agentId: workerId, scopeKind: "issue", issueId: closedIssueId,
+        status: "failed", errorCode: "adapter_failed", contextSnapshot: { issueId: closedIssueId },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: nativeOpenRunId, companyId, agentId: workerId, nativeIssueId: nativeOpenIssueId,
+        status: "failed", errorCode: "adapter_failed", contextSnapshot: {},
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: legacyOpenRunId, companyId, agentId: workerId,
+        status: "failed", errorCode: "adapter_failed", contextSnapshot: { issueId: legacyOpenIssueId.toUpperCase() },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: legacyClosedRunId, companyId, agentId: workerId,
+        status: "failed", errorCode: "adapter_failed", contextSnapshot: { taskId: legacyClosedIssueId },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: legacyInvalidUuidRunId, companyId, agentId: workerId,
+        status: "failed", errorCode: "adapter_failed", contextSnapshot: { issueId: "not-a-uuid" },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: unkeyedRunId, companyId, agentId: workerId,
+        status: "failed", errorCode: "adapter_failed", contextSnapshot: {},
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: limitSettledRunId, companyId, agentId: workerId, scopeKind: "issue", issueId: limitSettledIssueId,
+        status: "failed", errorCode: "native_provider_usage_limit",
+        contextSnapshot: { issueId: limitSettledIssueId, aiConnection: { subscriptionId: "sub-1" } },
+        resultJson: { providerFailure: { category: "quota_exhausted", retryAt: "2026-07-09T13:00:00.000Z" } },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: limitResumedRunId, companyId, agentId: workerId, scopeKind: "issue", issueId: limitResumedIssueId,
+        status: "failed", errorCode: "native_provider_usage_limit",
+        contextSnapshot: { issueId: limitResumedIssueId },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: randomUUID(), companyId, agentId: workerId, scopeKind: "issue", issueId: limitResumedIssueId,
+        status: "succeeded", contextSnapshot: { issueId: limitResumedIssueId },
+        createdAt: laterAt, updatedAt: laterAt, finishedAt: laterAt,
+      },
+    ]);
+    await db.insert(heartbeatRunEvents).values(
+      [
+        openBoundRunId,
+        closedBoundRunId,
+        nativeOpenRunId,
+        legacyOpenRunId,
+        legacyClosedRunId,
+        legacyInvalidUuidRunId,
+        unkeyedRunId,
+        limitSettledRunId,
+        limitResumedRunId,
+      ].map((runId) => ({
+        companyId, agentId: workerId, runId, seq: 1, eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      })),
+    );
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: limitSettledIssueId,
+      kind: "operator_action",
+      status: "resolved",
+      ownerType: "board",
+      cause: "native_provider_usage_limit",
+      fingerprint: `limit:${limitSettledRunId}`,
+      evidence: { runId: limitSettledRunId },
+      nextAction: "Retry after cooldown",
+    });
+
+    const compactSql = listAttentionExhaustedRuns(db, companyId, {
+      excludeClosedIssues: true,
+      compact: true,
+    }).toSQL().sql;
+    // Native UUID columns must bypass text cast + regex + uuid cast on the issues join.
+    expect(compactSql).toMatch(/when "heartbeat_runs"\."issue_id" is not null then "heartbeat_runs"\."issue_id"\s+when "heartbeat_runs"\."native_issue_id" is not null then "heartbeat_runs"\."native_issue_id"/i);
+    // settledProviderHold must short-circuit via CASE WHEN so non-usage-limit runs never probe issue_recovery_actions.
+    expect(compactSql).toMatch(/case\s+when "heartbeat_runs"\."error_code" = 'native_provider_usage_limit'/i);
+
+    const filteredRows = await listAttentionExhaustedRuns(db, companyId, {
+      excludeClosedIssues: true,
+      compact: true,
+    });
+    expect(filteredRows.map((row) => row.id).sort()).toEqual([
+      openBoundRunId,
+      nativeOpenRunId,
+      legacyOpenRunId,
+      unkeyedRunId,
+      limitSettledRunId,
+      limitResumedRunId,
+    ].sort());
+
+    const byId = new Map(filteredRows.map((row) => [row.id, row]));
+    expect(byId.get(openBoundRunId)).toMatchObject({
+      providerLimited: false,
+      providerResumed: false,
+      settledProviderHold: false,
+      providerRetryAt: null,
+      account: null,
+    });
+    expect(byId.get(limitSettledRunId)).toMatchObject({
+      providerLimited: true,
+      providerResumed: false,
+      settledProviderHold: true,
+      providerRetryAt: "2026-07-09T13:00:00.000Z",
+      account: "sub-1",
+    });
+    expect(byId.get(limitResumedRunId)).toMatchObject({
+      providerLimited: true,
+      providerResumed: true,
+      settledProviderHold: false,
+    });
+
+    const unfilteredRows = await listAttentionExhaustedRuns(db, companyId, {
+      excludeClosedIssues: false,
+      compact: false,
+    });
+    expect(unfilteredRows.map((row) => row.id)).toContain(closedBoundRunId);
+    expect(unfilteredRows.map((row) => row.id)).toContain(legacyClosedRunId);
+  });
+
+  it("scopes issue_approvals to reviewIssueIds when no blocked roots exist and preserves company scope for blocked graphs", async () => {
+    const { companyId, workerId } = await seedCompany("APS");
+    const reviewIssueId = await insertIssue({
+      companyId, identifier: "APS-1", title: "Review with approval", status: "in_review", assigneeAgentId: workerId,
+    });
+    const unrelatedIssueIds = await Promise.all(
+      Array.from({ length: 4 }, (_, index) =>
+        insertIssue({
+          companyId, identifier: `APS-${index + 2}`, title: `Unrelated ${index + 1}`, status: "in_progress", assigneeAgentId: workerId,
+        }),
+      ),
+    );
+    const reviewApprovalId = randomUUID();
+    const unrelatedApprovalIds = unrelatedIssueIds.map(() => randomUUID());
+    await db.insert(approvals).values([
+      { id: reviewApprovalId, companyId, type: "approve_ceo_strategy", status: "pending", payload: {} },
+      ...unrelatedApprovalIds.map((id) => ({
+        id, companyId, type: "approve_ceo_strategy", status: "pending", payload: {},
+      })),
+    ]);
+    await db.insert(issueApprovals).values([
+      { companyId, issueId: reviewIssueId, approvalId: reviewApprovalId },
+      ...unrelatedIssueIds.map((issueId, idx) => ({
+        companyId, issueId, approvalId: unrelatedApprovalIds[idx]!,
+      })),
+    ]);
+
+    let approvalJoinSql = "";
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (
+        typeof args[0] === "string"
+        && args[0].includes('"issue_approvals"')
+        && args[0].includes("'revision_requested'")
+      ) {
+        approvalJoinSql = args[0];
+      }
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    let noBlockedLanes!: Awaited<ReturnType<typeof loadAttentionSourceLanes>>;
+    try {
+      noBlockedLanes = await loadAttentionSourceLanes({
+        readDb: db,
+        companyId,
+        readCondition: sql`true`,
+        dismissals: new Map(),
+        timing: createAttentionReadTiming(),
+        summaryOnly: true,
+        countsOnly: true,
+        includeQueues: false,
+        includeApprovals: true,
+        includeAllSources: true,
+        includeJoins: false,
+        openDecisionLimit: 50,
+      });
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(approvalJoinSql).toMatch(/"issue_approvals"\."issue_id"\s*=\s*any\(/i);
+    expect(noBlockedLanes.pre.pendingApprovalByIssueId.get(reviewIssueId)).toBe(reviewApprovalId);
+    expect(noBlockedLanes.pre.pendingOrRevisionApprovalFacts.map((row) => row.id)).toEqual([reviewApprovalId]);
+
+    // When a blocked root exists, the approval preload must stay company-scoped so
+    // transitive blockers outside reviewIssueIds retain approval coverage.
+    const blockedRootId = await insertIssue({
+      companyId, identifier: "APS-99", title: "Blocked root", status: "blocked", assigneeAgentId: workerId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockedRootId,
+      relatedIssueId: unrelatedIssueIds[0]!,
+      type: "blocks",
+    });
+
+    const withBlockedLanes = await loadAttentionSourceLanes({
+      readDb: db,
+      companyId,
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: false,
+      openDecisionLimit: 50,
+    });
+    expect(withBlockedLanes.pre.pendingOrRevisionApprovalFacts.map((row) => row.id)).toContain(unrelatedApprovalIds[0]);
+    expect(withBlockedLanes.pre.pendingApprovalByIssueId.get(reviewIssueId)).toBe(reviewApprovalId);
   });
 });
