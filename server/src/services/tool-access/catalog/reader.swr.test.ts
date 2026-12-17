@@ -31,6 +31,7 @@ function deferred<T>() {
 
 function makeMockDb(tableRows: Map<unknown, () => Promise<unknown[]> | unknown[]>) {
   const queriedTables: unknown[] = [];
+  const joinedTables: unknown[] = [];
   const db = {
     select: () => ({
       from: (table: unknown) => {
@@ -43,8 +44,14 @@ function makeMockDb(tableRows: Map<unknown, () => Promise<unknown[]> | unknown[]
           return Promise.resolve(handler());
         };
         const builder: Record<string, unknown> = {
-          leftJoin: () => builder,
-          innerJoin: () => builder,
+          leftJoin: (joinedTable: unknown) => {
+            joinedTables.push(joinedTable);
+            return builder;
+          },
+          innerJoin: (joinedTable: unknown) => {
+            joinedTables.push(joinedTable);
+            return builder;
+          },
           where: () => builder,
           orderBy: () => builder,
           limit: () => builder,
@@ -57,7 +64,7 @@ function makeMockDb(tableRows: Map<unknown, () => Promise<unknown[]> | unknown[]
       },
     }),
   } as unknown as Db;
-  return { db, queriedTables };
+  return { db, queriedTables, joinedTables };
 }
 
 const now = new Date("2026-04-10T12:00:00.000Z");
@@ -227,16 +234,20 @@ const outsiderActor: Express.Request["actor"] = {
 describe("tool-access catalog SWR, lightweight installs, and parallel grants audience", () => {
   it("returns warm mcp_remote catalog rows immediately under SWR while running a single-flight background refresh and recovering from background errors", async () => {
     const row = makeConnectionRow();
-    const cachedRow = makeCatalogRow({ toolName: "cached_tool" });
+    let dbRows = [makeCatalogRow({ toolName: "cached_tool" })];
     const firstRefresh = deferred<void>();
     const secondRefresh = deferred<void>();
     const refreshCatalog = vi
       .fn()
       .mockImplementationOnce(() => firstRefresh.promise)
-      .mockImplementationOnce(() => secondRefresh.promise);
+      .mockImplementationOnce(async () => {
+        await secondRefresh.promise;
+        dbRows = [makeCatalogRow({ toolName: "refreshed_tool" })];
+        row.lastCatalogRefreshAt = now;
+      });
 
     const tableRows = new Map<unknown, () => unknown[]>([
-      [toolCatalogEntries, () => [cachedRow]],
+      [toolCatalogEntries, () => dbRows],
     ]);
     const { db } = makeMockDb(tableRows);
     const reader = createToolCatalogReader(
@@ -298,6 +309,13 @@ describe("tool-access catalog SWR, lightweight installs, and parallel grants aud
     await vi.waitFor(() => {
       expect(idleWorkSnapshot().active).toBe(idleBefore);
     });
+
+    // Subsequent read observes the refreshed catalog rows without starting another refresh.
+    const fourthResult = await reader.listCatalog(row.id, row.companyId, undefined, row, {
+      staleWhileRevalidate: true,
+    });
+    expect(fourthResult.map((e) => e.toolName)).toEqual(["refreshed_tool"]);
+    expect(refreshCatalog).toHaveBeenCalledTimes(2);
   });
 
   it("awaits refreshCatalog synchronously on cold start (rows.length === 0) even with SWR enabled and propagates errors", async () => {
@@ -452,22 +470,30 @@ describe("tool-access catalog SWR, lightweight installs, and parallel grants aud
     expect(res.body.capabilities.canConfigure).toBe(true);
     expect(res.body.members).toHaveLength(1);
 
-    // Non-manager company member must receive empty members array (redacted).
+    // Non-manager company member must skip listConnectionAudienceMembers (which joins authUsers) and receive empty members array.
     const memberTableRows = new Map<unknown, () => unknown[]>([
       [toolConnections, () => [row]],
       [connectionGrants, () => [makeGrantRow()]],
       [connectionGrantMembers, () => []],
       [connectionGrantDelegations, () => []],
       [agents, () => [{ id: "agent-1" }]],
-      [companyMemberships, () => [{ userId: "user-1", name: "Admin User", email: "admin@example.com" }]],
+      [companyMemberships, () => [{
+        id: "mem-1",
+        companyId: "company-1",
+        principalType: "user",
+        principalId: "member-1",
+        status: "active",
+        membershipRole: "member",
+      }]],
       [authUsers, () => []],
       [toolConnectionInstalls, () => []],
     ]);
-    const memberDb = makeMockDb(memberTableRows).db;
+    const { db: memberDb, joinedTables: memberJoinedTables } = makeMockDb(memberTableRows);
     const memberApp = mountApp(memberDb, nonManagerMemberActor);
     const memberRes = await request(memberApp).get(`/api/tool-connections/${row.id}/grants`);
     expect(memberRes.status, JSON.stringify(memberRes.body)).toBe(200);
     expect(memberRes.body.capabilities.canConfigure).toBe(false);
     expect(memberRes.body.members).toEqual([]);
+    expect(memberJoinedTables).not.toContain(authUsers);
   });
 });

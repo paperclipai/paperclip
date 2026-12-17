@@ -1042,7 +1042,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
           else setRenaming(false);
         }}
       />
-      <ConnectionTabs connectionId={connectionId} active={activeTab} />
+      <ConnectionTabs connectionId={connectionId} reviewConnectionId={connection.id} active={activeTab} />
       </div>
       <div className={cn("flex flex-col gap-8", ANALYTICS_MASK_CLASS)}>
 
@@ -1426,12 +1426,20 @@ export function ConnectionBackLink({ label, href }: { label: string; href: strin
 }
 
 /** Permissions and Review for one connection, with how many requests and new actions are waiting. */
-function ConnectionTabs({ connectionId, active }: { connectionId: string; active: AppTabKey }) {
+function ConnectionTabs({
+  connectionId,
+  reviewConnectionId,
+  active,
+}: {
+  connectionId: string;
+  reviewConnectionId: string;
+  active: AppTabKey;
+}) {
   const { selectedCompanyId } = useCompany();
   const counts = useQuery({
-    queryKey: queryKeys.apps.connectionReviewCounts(selectedCompanyId ?? "__none__", connectionId),
-    queryFn: () => toolsApi.getConnectionReviewCounts(connectionId),
-    enabled: !!selectedCompanyId && !!connectionId,
+    queryKey: queryKeys.apps.connectionReviewCounts(selectedCompanyId ?? "__none__", reviewConnectionId),
+    queryFn: () => toolsApi.getConnectionReviewCounts(reviewConnectionId),
+    enabled: !!selectedCompanyId && !!reviewConnectionId,
     refetchInterval: 30_000,
     staleTime: 15_000,
     refetchOnWindowFocus: false,
