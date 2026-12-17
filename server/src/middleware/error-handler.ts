@@ -26,6 +26,7 @@ import { isTransientUpgradeReadinessCensusMiss } from "../services/heartbeat/upg
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { isSecretProviderClientError } from "../secrets/types.js";
 import { isStorageCredentialRejection, isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 
 export interface ErrorContext {
@@ -161,13 +162,32 @@ function clientToolGatewayErrorAsHttpError(err: unknown): unknown {
   return mapped;
 }
 
+/**
+ * A secret provider vault refusal (for example an IAM policy that denies the
+ * server's AWS credentials) is a vault configuration problem the company must
+ * fix, not a server fault. Providers classify it with a 4xx status and a fixed
+ * message without provider text, so answer with those. Provider failures with
+ * a 5xx status stay on the crash path: their messages are not always safe to
+ * return to the client.
+ */
+function clientSecretProviderErrorAsHttpError(err: unknown): unknown {
+  if (!isSecretProviderClientError(err) || err.status >= 500) return err;
+  logger.warn(
+    { provider: err.provider, operation: err.operation, providerErrorCode: err.code, status: err.status },
+    "secret provider refused a request",
+  );
+  const mapped = new HttpError(err.status, err.message, { code: err.code });
+  mapped.stack = err.stack;
+  return mapped;
+}
+
 export function errorHandler(
   thrown: unknown,
   req: Request,
   res: Response,
   _next: NextFunction,
 ) {
-  const err = clientToolGatewayErrorAsHttpError(thrown);
+  const err = clientSecretProviderErrorAsHttpError(clientToolGatewayErrorAsHttpError(thrown));
   if (err instanceof AgentLifecycleConflict) { res.status(409).json({ error: err.message }); return; }
   if (err instanceof HttpError) {
     const details =
