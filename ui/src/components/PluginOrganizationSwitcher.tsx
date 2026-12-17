@@ -76,5 +76,5 @@ function OrganizationSwitcher({ children, settled, loading, companyId, company, 
   };
   return <PluginSlotMount slot={slots[0]!}
     context={{ companyId, companyPrefix: company?.issuePrefix ?? null }}
-    componentProps={{ ...props }} fallback={children} />;
+    componentProps={{ ...props }} fallback={children} reactOnly />;
 }

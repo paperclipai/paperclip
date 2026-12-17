@@ -242,7 +242,7 @@ function isGlobalUnhandledRejection(event: { exception?: { values?: Array<{ mech
   ) ?? false;
 }
 
-type StackFrameShape = { filename?: string; lineno?: number };
+type StackFrameShape = { filename?: string; function?: string; lineno?: number };
 type ExceptionShape = { stacktrace?: { frames?: StackFrameShape[] } };
 
 const EVALUATED_SCRIPT_FILENAME = "<anonymous>";
@@ -270,6 +270,70 @@ export function isPageEvaluatedScriptError(
   }
 }
 
+/** A path the browser loads as script: a module file or a Vite dev module such as `/@vite/client`. */
+const SCRIPT_RESOURCE_PATH = /(?:\.[cm]?[jt]sx?$|^\/@)/i;
+
+function readPageOrigin(): string | undefined {
+  try {
+    return typeof window === "undefined" ? undefined : window.location.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The SDK's WebKit/Gecko stack parser splits a `render@blob:https://host/id`
+ * frame into the function `render@blob:` and the filename `https://host/id`.
+ */
+const SPLIT_BLOB_FUNCTION = /(?:^|@)blob:$/;
+
+function isPageDocumentFrame(frame: StackFrameShape, pageOrigin: string): boolean {
+  if (typeof frame.filename !== "string" || typeof frame.lineno !== "number") return false;
+  // A plugin module runs from a same-origin `blob:` URL, which has the page's
+  // origin too but is never the page document.
+  if (typeof frame.function === "string" && SPLIT_BLOB_FUNCTION.test(frame.function)) return false;
+  let url: URL;
+  try {
+    url = new URL(frame.filename);
+  } catch {
+    return false;
+  }
+  return (url.protocol === "http:" || url.protocol === "https:")
+    && url.origin === pageOrigin
+    && !SCRIPT_RESOURCE_PATH.test(url.pathname);
+}
+
+/**
+ * Whether an uncaught error came from a script that WebKit attributes to the
+ * page document itself, such as one an in-app browser or page translator
+ * injects with `evaluateJavaScript`. Each frame then carries the address of
+ * the route the page showed, for example `/ACME/dashboard:236:427`. Paperclip's
+ * application code runs from script files (bundle, lazy chunks, Vite dev
+ * modules) or plugin `blob:` modules, never from a route address. The only
+ * code in the document is two small inline scripts in `index.html` that catch
+ * their own failures. A frame with no line number is a built-in such as
+ * `forEach@[native code]` and decides nothing, so at least one document frame
+ * is required and every located frame must be one.
+ */
+export function isPageDocumentScriptError(
+  event: { exception?: { values?: ExceptionShape[] } },
+  pageOrigin: string | undefined = readPageOrigin(),
+): boolean {
+  try {
+    if (!pageOrigin) return false;
+    const frames = (event.exception?.values ?? []).flatMap((value) => value.stacktrace?.frames ?? []);
+    const located = frames.filter((frame) => typeof frame.lineno === "number");
+    return located.length > 0 && located.every((frame) => isPageDocumentFrame(frame, pageOrigin));
+  } catch {
+    return false;
+  }
+}
+
+/** An uncaught error from code something else put into the page, not Paperclip code. */
+function isInjectedPageScriptError(event: { exception?: { values?: ExceptionShape[] } }): boolean {
+  return isPageEvaluatedScriptError(event) || isPageDocumentScriptError(event);
+}
+
 /**
  * Build the `Sentry.init` options object. A pure function, split out from
  * `initBrowserErrorMonitoring` so a test can call it with the real
@@ -294,16 +358,16 @@ export function buildBrowserSentryInitOptions(
     denyUrls: [...BROWSER_EXTENSION_SCRIPT_URLS],
     beforeSend: (event, hint) => {
       const isUnhandledRejection = isGlobalUnhandledRejection(event);
-      // A console or automation script that throws is not a Paperclip error.
-      // Only uncaught errors qualify: an error Paperclip code captures itself
-      // is reported whatever its stack holds.
-      if (isGlobalOnError(event) && isPageEvaluatedScriptError(event)) return null;
+      // A console, automation or injected script that throws is not a
+      // Paperclip error. Only uncaught errors qualify: an error Paperclip code
+      // captures itself is reported whatever its stack holds.
+      if (isGlobalOnError(event) && isInjectedPageScriptError(event)) return null;
       if (
         isUnhandledRejection
         && (
           isIntentionalAbortReason(hint.originalException)
           || isPostHogRequestTimeout(hint.originalException)
-          || isPageEvaluatedScriptError(event)
+          || isInjectedPageScriptError(event)
         )
       ) {
         takeRejectionEventSnapshot(classifyRejectionReason(hint.originalException));

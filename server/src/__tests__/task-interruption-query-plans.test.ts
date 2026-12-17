@@ -532,7 +532,8 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       ),
       ops as (
         insert into workspace_operations (company_id, heartbeat_run_id, phase, status, metadata)
-        select ${companyId}, id, 'workspace_recovery', 'succeeded', '{}'::jsonb from noise_runs
+        select ${companyId}, id, 'workspace_recovery', 'succeeded', '{}'::jsonb
+        from noise_runs cross join generate_series(1, 3)
       ),
       leases as (
         insert into environment_leases (company_id, heartbeat_run_id, provider, provider_lease_id, status, released_at, cleanup_status)
@@ -602,9 +603,10 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       expect(restoreHoldQueries.length).toBeGreaterThan(0);
       expect(restoreHoldQueries.length).toBeLessThanOrEqual(14);
 
-      const holdQ = restoreHoldQueries.find((q) => q.query.includes('from "issue_recovery_actions"'));
-      expect(holdQ).toBeDefined();
-      const holdNodes = await explainGenericPlan(planDb, holdQ!);
+      const recoveryQueries = restoreHoldQueries.filter((q) => q.query.includes('from "issue_recovery_actions"'));
+      expect(recoveryQueries.length).toBeGreaterThanOrEqual(1);
+      const holdQ = recoveryQueries[0]!;
+      const holdNodes = await explainGenericPlan(planDb, holdQ);
       const holdIndexNode = holdNodes.find((n) => n.index === "issue_recovery_actions_company_source_restore_hold_idx");
       expect(holdIndexNode, `holdNodes: ${JSON.stringify(holdNodes)}`).toBeDefined();
       expect(holdNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
@@ -613,10 +615,14 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
         `holdNodes: ${JSON.stringify(holdNodes)}`,
       ).toEqual([]);
       expect(holdIndexNode!.removed, `holdNodes: ${JSON.stringify(holdNodes)}`).toBeLessThanOrEqual(2);
-      expect(holdNodes.some((n) => n.index === "heartbeat_runs_pkey"), `holdNodes: ${JSON.stringify(holdNodes)}`).toBe(true);
-      expect(holdNodes.some((n) => n.index === "heartbeat_runs_company_status_process_started_idx")).toBe(false);
-      expect(holdNodes.some((n) => n.index === "workspace_operations_company_run_started_idx"), `holdNodes: ${JSON.stringify(holdNodes)}`).toBe(true);
-      expect(holdNodes.some((n) => n.type === "Seq Scan" && n.relation === "workspace_operations")).toBe(false);
+      const verifyQueries = recoveryQueries.slice(1);
+      const verifyNodes = verifyQueries.length
+        ? (await Promise.all(verifyQueries.map((q) => explainGenericPlan(planDb, q)))).flat()
+        : holdNodes;
+      expect(verifyNodes.some((n) => n.index === "heartbeat_runs_pkey"), `verifyNodes: ${JSON.stringify(verifyNodes)}`).toBe(true);
+      expect(verifyNodes.some((n) => n.index === "heartbeat_runs_company_status_process_started_idx")).toBe(false);
+      expect(verifyNodes.some((n) => n.index === "workspace_operations_company_run_started_idx"), `verifyNodes: ${JSON.stringify(verifyNodes)}`).toBe(true);
+      expect(verifyNodes.some((n) => n.type === "Seq Scan" && n.relation === "workspace_operations"), `verifyNodes: ${JSON.stringify(verifyNodes)}`).toBe(false);
 
       const ownershipQ = restoreHoldQueries.find((q) => q.query.includes("union all"));
       expect(ownershipQ).toBeDefined();

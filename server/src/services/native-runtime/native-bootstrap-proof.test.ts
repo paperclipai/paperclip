@@ -7,6 +7,7 @@ import {
   runnerdStateIsOpenedSessionBeforeTurn,
   runnerdStateIsUnconnectedAuthority,
   runnerdStateIsUnconnectedBootstrap,
+  unconnectedAuthorityRefusals,
 } from "./native-bootstrap-proof.js";
 
 describe("attemptLaunchesFreshBootstrap", () => {
@@ -145,6 +146,21 @@ describe("runnerdStateIsUnconnectedAuthority", () => {
     expect(runnerdStateIsUnconnectedAuthority({ ...validState(), tickets: { ticket_1: { usedAt: "2026-12-13T00:00:00Z" } } }, expected)).toBe(false);
     expect(runnerdStateIsUnconnectedAuthority({ ...validState(), ackedSourceSeq: 1, committedEvents: [{ sourceSeq: 1, eventType: "run.attached" }] }, expected)).toBe(false);
     expect(runnerdStateIsUnconnectedAuthority({ ...validState(), commands: [{ type: "turn.start", status: "pending" }] }, expected)).toBe(false);
+  });
+
+  it("names every refusal from a closed vocabulary", () => {
+    expect(unconnectedAuthorityRefusals(validState(), expected)).toEqual([]);
+    expect(unconnectedAuthorityRefusals({ ...validState(), identity: { ...expected, turnId: "other", itemId: "other" },
+      connectionCount: 1, leases: { lease_1: {} }, tickets: { ticket_1: { usedAt: "2026-12-13T00:00:00Z" } } }, expected))
+      .toEqual(["identity_mismatch:turnId", "identity_mismatch:itemId", "connected", "leases", "ticket_used"]);
+    expect(unconnectedAuthorityRefusals({ ...validState(), ackedSourceSeq: 1,
+      committedEvents: [{ sourceSeq: 1, eventType: "run.attached" }] }, expected)).toEqual(["acked_events", "committed_events"]);
+    expect(unconnectedAuthorityRefusals({ ...validState(), commands: [{ type: "turn.start", status: "pending" }] }, expected))
+      .toEqual(["turn_command"]);
+    expect(unconnectedAuthorityRefusals({ ...validState(), bootstrapHistory: { adopted: true } }, expected)).toEqual(["adopted"]);
+    expect(unconnectedAuthorityRefusals({ ...validState(), compactedThroughControllerSeq: 3 }, expected)).toEqual(["compacted"]);
+    expect(unconnectedAuthorityRefusals({ ...validState(), ackedSourceSeq: 0,
+      committedEvents: [{ sourceSeq: 1, eventType: "turn.accepted" }] }, expected)).toEqual(["event_not_pre_turn"]);
   });
 });
 

@@ -5,6 +5,7 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { prefetchIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -67,14 +68,29 @@ export function prefetchIssueCommentInputFacts(queryClient: QueryClient, issueRe
 }
 
 /** Recent activity, merged with events already observed while the task is open. */
-export async function fetchRecentIssueActivity(queryClient: QueryClient, issueRef: string) {
+export async function fetchRecentIssueActivity(
+  queryClient: QueryClient,
+  issueRef: string,
+  options?: { signal?: AbortSignal },
+) {
   const key = recentIssueActivityQueryKey(issueRef);
   // Restored (saved) events are replaced by the first read, never merged.
   const cached = isRestoredSavedRead(queryClient, key) ? undefined : queryClient.getQueryData<ActivityEvent[]>(key);
+  const requestOptions = options?.signal ? { signal: options.signal } : undefined;
   // A cold open may already have this in a loading bootstrap; a refresh asks the server.
   const recent = cached
-    ? await activityApi.recentForIssue(issueRef)
-    : await readFromIssueChatBootstrap(queryClient, recentIssueActivityQueryKey(issueRef), issueRef, (item) => item.recentActivity, () => activityApi.recentForIssue(issueRef));
+    ? await (requestOptions ? activityApi.recentForIssue(issueRef, requestOptions) : activityApi.recentForIssue(issueRef))
+    : await readFromIssueChatBootstrap(
+        queryClient,
+        recentIssueActivityQueryKey(issueRef),
+        issueRef,
+        (item) => item.recentActivity,
+        (readOptions) =>
+          requestOptions && readOptions
+            ? activityApi.recentForIssue(issueRef, readOptions)
+            : activityApi.recentForIssue(issueRef),
+        requestOptions,
+      );
   const previous = cached ?? [];
   return [...new Map([...previous, ...recent].map((event) => [event.id, event])).values()];
 }
@@ -83,14 +99,25 @@ export async function fetchRecentIssueActivity(queryClient: QueryClient, issueRe
 export async function fetchRecentIssueRunWindow(
   queryClient: QueryClient,
   issueRef: string,
-  options: { conversationMode?: boolean } = {},
+  options: { conversationMode?: boolean; signal?: AbortSignal } = {},
 ): Promise<RecentIssueRunWindow> {
   const key = recentIssueRunWindowQueryKey(issueRef);
   // A restored (saved) window is replaced by the first read, never merged.
   const previousWindow = isRestoredSavedRead(queryClient, key) ? undefined : queryClient.getQueryData<RecentIssueRunWindow>(key);
+  const requestOptions = options.signal ? { signal: options.signal } : undefined;
   let recent = previousWindow
-    ? await activityApi.recentRunsForIssue(issueRef)
-    : await readFromIssueChatBootstrap(queryClient, key, issueRef, (item) => item.recentRuns, () => activityApi.recentRunsForIssue(issueRef));
+    ? await (requestOptions ? activityApi.recentRunsForIssue(issueRef, requestOptions) : activityApi.recentRunsForIssue(issueRef))
+    : await readFromIssueChatBootstrap(
+        queryClient,
+        key,
+        issueRef,
+        (item) => item.recentRuns,
+        (readOptions) =>
+          requestOptions && readOptions
+            ? activityApi.recentRunsForIssue(issueRef, readOptions)
+            : activityApi.recentRunsForIssue(issueRef),
+        requestOptions,
+      );
   let previous = previousWindow?.runs ?? [];
   let reconciledFullHistory = false;
   if (previous.some((run) =>
@@ -99,8 +126,10 @@ export async function fetchRecentIssueRunWindow(
     // After a reconnect, several turns may have completed beyond the small
     // window. Reconcile watched runs once against authoritative summaries.
     recent = options.conversationMode
-      ? await activityApi.runsByIdsForIssue(issueRef, [...new Set([...previous.map(run => run.runId), ...recent.map(run => run.runId)])])
-      : await activityApi.runsForIssue(issueRef);
+      ? await (requestOptions
+          ? activityApi.runsByIdsForIssue(issueRef, [...new Set([...previous.map(run => run.runId), ...recent.map(run => run.runId)])], requestOptions)
+          : activityApi.runsByIdsForIssue(issueRef, [...new Set([...previous.map(run => run.runId), ...recent.map(run => run.runId)])]))
+      : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
     reconciledFullHistory = true;
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
@@ -134,9 +163,6 @@ export function buildRecentIssueRunWindow(
   return window;
 }
 
-/** Prefetched answers for live state stay usable only briefly. */
-const LIVE_STATE_PREFETCH_STALE_TIME_MS = 5_000;
-
 /**
  * Warm the reads that gate the compact chat's first frame, so a task the person
  * is about to open renders from cache. Comments and the core issue are warmed by
@@ -151,17 +177,18 @@ export function prefetchIssueChatHistory(
   },
 ) {
   const { staleTime } = options;
+  const liveStateStaleTime = ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
   // Same mode as the page, so a reconnect reconciles only the watched runs.
   const conversationMode = !!options.issue?.conversationAgentId;
   const reads: Promise<unknown>[] = [
     queryClient.prefetchQuery({
       queryKey: recentIssueActivityQueryKey(issueRef),
-      queryFn: () => fetchRecentIssueActivity(queryClient, issueRef),
+      queryFn: ({ signal }) => fetchRecentIssueActivity(queryClient, issueRef, { signal }),
       staleTime,
     }),
     queryClient.prefetchQuery({
       queryKey: recentIssueRunWindowQueryKey(issueRef),
-      queryFn: () => fetchRecentIssueRunWindow(queryClient, issueRef, { conversationMode }),
+      queryFn: ({ signal }) => fetchRecentIssueRunWindow(queryClient, issueRef, { conversationMode, signal }),
       staleTime,
     }),
     queryClient.prefetchQuery({
@@ -176,16 +203,32 @@ export function prefetchIssueChatHistory(
     }),
     queryClient.prefetchQuery({
       queryKey: queryKeys.issues.liveRuns(issueRef),
-      queryFn: () => heartbeatsApi.liveRunsForIssue(issueRef),
-      staleTime: LIVE_STATE_PREFETCH_STALE_TIME_MS,
+      queryFn: ({ signal }) =>
+        readFromIssueChatBootstrap(
+          queryClient,
+          queryKeys.issues.liveRuns(issueRef),
+          issueRef,
+          (item) => item.liveRuns,
+          (readOptions) => heartbeatsApi.liveRunsForIssue(issueRef, readOptions),
+          { signal },
+        ),
+      staleTime: liveStateStaleTime,
     }),
   ];
   // The page reads the active run only for work that is running.
   if (options.issue && (options.issue.executionRunId || options.issue.status === "in_progress")) {
     reads.push(queryClient.prefetchQuery({
       queryKey: queryKeys.issues.activeRun(issueRef),
-      queryFn: () => heartbeatsApi.activeRunForIssue(issueRef),
-      staleTime: LIVE_STATE_PREFETCH_STALE_TIME_MS,
+      queryFn: ({ signal }) =>
+        readFromIssueChatBootstrap(
+          queryClient,
+          queryKeys.issues.activeRun(issueRef),
+          issueRef,
+          (item) => item.activeRun,
+          (readOptions) => heartbeatsApi.activeRunForIssue(issueRef, readOptions),
+          { signal },
+        ),
+      staleTime: liveStateStaleTime,
     }));
   }
   return Promise.all(reads);

@@ -35,6 +35,10 @@ const TEXT_PREVIEW_BYTES = 4096;
 const PREVIEW_TEXT_MAX_LENGTH = 280;
 const GROUP_PREVIEW_ARTIFACT_LIMIT = 3;
 const GROUPED_ARTIFACT_FETCH_LIMIT = COMPANY_ARTIFACTS_MAX_LIMIT * 10;
+const TEXT_PREVIEW_CACHE_MAX_ENTRIES = 500;
+const TEXT_PREVIEW_COLD_CONCURRENCY = 6;
+const ADAPTIVE_TASK_FIRST_PAGE_MIN_FETCH = 180;
+const ADAPTIVE_TASK_FIRST_PAGE_MULTIPLIER = 6;
 
 type ArtifactCursor = {
   updatedAt: string;
@@ -50,6 +54,30 @@ type IssueGroupingRow = {
   title: string;
   updatedAt: Date;
 };
+
+type TextAttachmentPreviewSource = {
+  companyId: string;
+  objectKey: string;
+  byteSize: number;
+};
+
+type TextPreviewCacheState = {
+  cache: Map<string, string | null>;
+  inFlight: Map<string, Promise<string | null>>;
+  activeCold: number;
+  waitQueue: Array<() => void>;
+};
+
+const textPreviewCaches = new WeakMap<StorageService, TextPreviewCacheState>();
+
+function getTextPreviewCacheState(storage: StorageService): TextPreviewCacheState {
+  let state = textPreviewCaches.get(storage);
+  if (!state) {
+    state = { cache: new Map(), inFlight: new Map(), activeCold: 0, waitQueue: [] };
+    textPreviewCaches.set(storage, state);
+  }
+  return state;
+}
 
 function encodeCursor(cursor: ArtifactCursor) {
   return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
@@ -160,18 +188,49 @@ function attachmentContentPath(attachmentId: string) {
 
 async function readTextAttachmentPreview(
   storage: StorageService | undefined,
-  input: { companyId: string; objectKey: string; byteSize: number },
-) {
+  input: TextAttachmentPreviewSource,
+): Promise<string | null> {
   if (!storage || input.byteSize <= 0) return null;
-  try {
-    const object = await storage.getObject(input.companyId, input.objectKey, {
-      range: { start: 0, end: Math.min(input.byteSize, TEXT_PREVIEW_BYTES) - 1 },
-    });
-    const body = await buffer(object.stream);
-    return normalizePreviewText(body.toString("utf8"));
-  } catch {
-    return null;
+  const state = getTextPreviewCacheState(storage);
+  const cacheKey = `${input.companyId}:${input.objectKey}`;
+  if (state.cache.has(cacheKey)) {
+    const cached = state.cache.get(cacheKey) ?? null;
+    state.cache.delete(cacheKey);
+    state.cache.set(cacheKey, cached);
+    return cached;
   }
+  const existingInFlight = state.inFlight.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight.catch(() => null);
+  }
+  const loadPromise = (async () => {
+    if (state.activeCold >= TEXT_PREVIEW_COLD_CONCURRENCY) {
+      await new Promise<void>((resolve) => {
+        state.waitQueue.push(resolve);
+      });
+    }
+    state.activeCold += 1;
+    try {
+      const object = await storage.getObject(input.companyId, input.objectKey, {
+        range: { start: 0, end: Math.min(input.byteSize, TEXT_PREVIEW_BYTES) - 1 },
+      });
+      const body = await buffer(object.stream);
+      const preview = normalizePreviewText(body.toString("utf8"));
+      state.cache.delete(cacheKey);
+      state.cache.set(cacheKey, preview);
+      while (state.cache.size > TEXT_PREVIEW_CACHE_MAX_ENTRIES) {
+        const oldest = state.cache.keys().next().value;
+        if (oldest !== undefined) state.cache.delete(oldest);
+      }
+      return preview;
+    } finally {
+      state.activeCold -= 1;
+      state.waitQueue.shift()?.();
+      state.inFlight.delete(cacheKey);
+    }
+  })();
+  state.inFlight.set(cacheKey, loadPromise);
+  return loadPromise.catch(() => null);
 }
 
 function sortArtifacts(artifacts: CompanyArtifact[], sortDates = new Map<string, string>()) {
@@ -196,33 +255,102 @@ function pageByCursor<T extends { id: string; updatedAt: string }>(
   return { page, nextCursor };
 }
 
-async function loadIssueGroupingRows(db: Db, companyId: string, seedIssueIds: Iterable<string>, readCondition?: SQL) {
-  const rowsById = new Map<string, IssueGroupingRow>();
-  let pending = [...new Set(seedIssueIds)];
+async function loadAncestorIssueRows(
+  db: Db,
+  companyId: string,
+  seedIssueIds: string[],
+  readCondition?: SQL,
+): Promise<IssueGroupingRow[]> {
+  if (seedIssueIds.length === 0) return [];
+  const readClause = readCondition ? sql` AND (${readCondition})` : sql``;
+  const rows = (await db.execute(sql`
+    WITH RECURSIVE ancestors AS (
+      SELECT "issues"."id" AS id, "issues"."parent_id" AS parent_id, "issues"."identifier" AS identifier,
+             "issues"."title" AS title, "issues"."updated_at" AS updated_at
+      FROM "issues"
+      WHERE "issues"."company_id" = ${companyId}::uuid
+        AND "issues"."id" = ANY(string_to_array(${seedIssueIds.join(",")}, ',')::uuid[])
+        ${readClause}
+      UNION
+      SELECT "issues"."id" AS id, "issues"."parent_id" AS parent_id, "issues"."identifier" AS identifier,
+             "issues"."title" AS title, "issues"."updated_at" AS updated_at
+      FROM "issues"
+      INNER JOIN ancestors ON "issues"."id" = ancestors.parent_id AND "issues"."company_id" = ${companyId}::uuid
+      WHERE ancestors.parent_id IS NOT NULL ${readClause}
+    )
+    SELECT id, parent_id, identifier, title, updated_at FROM ancestors
+  `)) as unknown as Array<{
+    id: string;
+    parent_id: string | null;
+    identifier: string | null;
+    title: string;
+    updated_at: Date | string;
+  }>;
 
-  while (pending.length > 0) {
-    const rows = await db
-      .select({
-        id: issues.id,
-        parentId: issues.parentId,
-        identifier: issues.identifier,
-        title: issues.title,
-        updatedAt: issues.updatedAt,
-      })
-      .from(issues)
-      .where(and(eq(issues.companyId, companyId), inArray(issues.id, pending), readCondition));
+  return rows.map((row) => ({
+    id: row.id,
+    parentId: row.parent_id,
+    identifier: row.identifier,
+    title: row.title,
+    updatedAt: row.updated_at instanceof Date ? row.updated_at : new Date(row.updated_at),
+  }));
+}
 
-    const nextPending = new Set<string>();
-    for (const row of rows) {
-      rowsById.set(row.id, row);
-      if (row.parentId && !rowsById.has(row.parentId)) {
-        nextPending.add(row.parentId);
-      }
+async function hydrateArtifactPreviews(
+  db: Db,
+  storage: StorageService | undefined,
+  companyId: string,
+  targetArtifacts: CompanyArtifact[],
+  documentIdByArtifactId: Map<string, string>,
+  textAttachmentMetaById: Map<string, TextAttachmentPreviewSource>,
+) {
+  const uniqueArtifacts = new Map<string, CompanyArtifact>();
+  for (const artifact of targetArtifacts) {
+    if (!uniqueArtifacts.has(artifact.id)) uniqueArtifacts.set(artifact.id, artifact);
+  }
+  if (uniqueArtifacts.size === 0) return;
+
+  const docArtifactsToHydrate: Array<{ artifact: CompanyArtifact; documentId: string }> = [];
+  const textAttachmentsToHydrate: Array<{ artifact: CompanyArtifact; meta: TextAttachmentPreviewSource }> = [];
+
+  for (const artifact of uniqueArtifacts.values()) {
+    const documentId = documentIdByArtifactId.get(artifact.id);
+    if (documentId) docArtifactsToHydrate.push({ artifact, documentId });
+    if (storage) {
+      const meta = textAttachmentMetaById.get(artifact.id);
+      if (meta) textAttachmentsToHydrate.push({ artifact, meta });
     }
-    pending = [...nextPending];
   }
 
-  return rowsById;
+  const tasks: Promise<void>[] = [];
+  if (docArtifactsToHydrate.length > 0) {
+    const documentIds = [...new Set(docArtifactsToHydrate.map((entry) => entry.documentId))];
+    tasks.push(
+      db
+        .select({
+          id: documents.id,
+          latestBody: sql<string | null>`left(${documents.latestBody}, ${TEXT_PREVIEW_BYTES})`,
+        })
+        .from(documents)
+        .where(and(eq(documents.companyId, companyId), inArray(documents.id, documentIds)))
+        .then((rows) => {
+          const bodyById = new Map(rows.map((row) => [row.id, row.latestBody]));
+          for (const entry of docArtifactsToHydrate) {
+            entry.artifact.previewText = normalizePreviewText(bodyById.get(entry.documentId));
+          }
+        }),
+    );
+  }
+  if (textAttachmentsToHydrate.length > 0) {
+    tasks.push(
+      Promise.all(
+        textAttachmentsToHydrate.map(async ({ artifact, meta }) => {
+          artifact.previewText = await readTextAttachmentPreview(storage, meta);
+        }),
+      ).then(() => undefined),
+    );
+  }
+  if (tasks.length > 0) await Promise.all(tasks);
 }
 
 function getIssueSummary(issue: IssueGroupingRow) {
@@ -250,6 +378,150 @@ function resolveGroupIssueId(groupBy: ArtifactGroupBy, issueId: string, issueRow
   return groupBy === "task" ? issueId : resolveRootIssueId(issueId, issueRows);
 }
 
+function formatArtifactGroupId(groupBy: ArtifactGroupBy, groupIssueId: string) {
+  return `${groupBy}:${groupIssueId}`;
+}
+
+function compareArtifactGroupOrder(
+  left: { id: string; updatedAtMs: number },
+  right: { id: string; updatedAtMs: number },
+) {
+  const dateDiff = right.updatedAtMs - left.updatedAtMs;
+  if (dateDiff !== 0) return dateDiff;
+  return right.id.localeCompare(left.id);
+}
+
+function mergeRowsByArtifactId<T extends { artifactId: string }>(primary: T[], extra: T[]): T[] {
+  if (extra.length === 0) return primary;
+  const seen = new Set(primary.map((row) => row.artifactId));
+  const merged = [...primary];
+  for (const row of extra) {
+    if (!seen.has(row.artifactId)) {
+      seen.add(row.artifactId);
+      merged.push(row);
+    }
+  }
+  return merged;
+}
+
+export type AdaptiveTaskFirstPageSaturation = {
+  documents: boolean;
+  workProducts: boolean;
+  attachments: boolean;
+};
+
+export type AdaptiveTaskFirstPagePlan =
+  | { kind: "complete" }
+  | { kind: "top_up_issues"; pageIssueIds: string[]; saturated: AdaptiveTaskFirstPageSaturation }
+  | { kind: "full_fallback"; saturated: AdaptiveTaskFirstPageSaturation };
+
+type AdaptiveSourceTimestampRow = {
+  issueId: string;
+  updatedAt: Date;
+};
+
+export function planAdaptiveTaskFirstPageTopUp(input: {
+  limit: number;
+  sourceFetchLimit: number;
+  includeDocuments: boolean;
+  includeNonDocuments: boolean;
+  documentRows: readonly AdaptiveSourceTimestampRow[];
+  workProductRows: readonly AdaptiveSourceTimestampRow[];
+  attachmentRows: readonly AdaptiveSourceTimestampRow[];
+}): AdaptiveTaskFirstPagePlan {
+  const saturated: AdaptiveTaskFirstPageSaturation = {
+    documents: input.includeDocuments && input.documentRows.length >= input.sourceFetchLimit,
+    workProducts: input.includeNonDocuments && input.workProductRows.length >= input.sourceFetchLimit,
+    attachments: input.includeNonDocuments && input.attachmentRows.length >= input.sourceFetchLimit,
+  };
+  if (!saturated.documents && !saturated.workProducts && !saturated.attachments) {
+    return { kind: "complete" };
+  }
+
+  const guaranteedSafeAboveMs = Math.max(
+    saturated.documents ? input.documentRows[input.documentRows.length - 1]!.updatedAt.getTime() : -Infinity,
+    saturated.workProducts ? input.workProductRows[input.workProductRows.length - 1]!.updatedAt.getTime() : -Infinity,
+    saturated.attachments ? input.attachmentRows[input.attachmentRows.length - 1]!.updatedAt.getTime() : -Infinity,
+  );
+  const safeNewestByIssue = new Map<string, number>();
+  for (const row of [...input.documentRows, ...input.workProductRows, ...input.attachmentRows]) {
+    const ts = row.updatedAt.getTime();
+    if (ts > guaranteedSafeAboveMs) {
+      const prev = safeNewestByIssue.get(row.issueId);
+      if (prev === undefined || ts > prev) {
+        safeNewestByIssue.set(row.issueId, ts);
+      }
+    }
+  }
+
+  if (safeNewestByIssue.size < input.limit + 1) {
+    return { kind: "full_fallback", saturated };
+  }
+
+  const pageIssueIds = [...safeNewestByIssue.entries()]
+    .map(([issueId, updatedAtMs]) => ({
+      issueId,
+      id: formatArtifactGroupId("task", issueId),
+      updatedAtMs,
+    }))
+    .sort(compareArtifactGroupOrder)
+    .slice(0, input.limit)
+    .map((entry) => entry.issueId);
+
+  return { kind: "top_up_issues", pageIssueIds, saturated };
+}
+
+async function resolveAdaptiveFirstPageTaskSources<
+  DocRow extends { artifactId: string; issueId: string; updatedAt: Date },
+  WpRow extends { artifactId: string; issueId: string; updatedAt: Date },
+  AttRow extends { artifactId: string; issueId: string; updatedAt: Date },
+>(input: {
+  limit: number;
+  sourceFetchLimit: number;
+  includeDocuments: boolean;
+  includeNonDocuments: boolean;
+  documentRows: DocRow[];
+  workProductRows: WpRow[];
+  attachmentRows: AttRow[];
+  fetchDocumentRows: (limit: number, onlyIssueIds?: string[]) => Promise<DocRow[]>;
+  fetchWorkProductRows: (limit: number, onlyIssueIds?: string[]) => Promise<WpRow[]>;
+  fetchAttachmentRows: (limit: number, onlyIssueIds?: string[]) => Promise<AttRow[]>;
+}) {
+  const plan = planAdaptiveTaskFirstPageTopUp(input);
+
+  if (plan.kind === "complete") {
+    return {
+      documentRows: input.documentRows,
+      workProductRows: input.workProductRows,
+      attachmentRows: input.attachmentRows,
+    };
+  }
+
+  if (plan.kind === "top_up_issues") {
+    const [extraDocs, extraWps, extraAtts] = await Promise.all([
+      plan.saturated.documents ? input.fetchDocumentRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
+      plan.saturated.workProducts ? input.fetchWorkProductRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
+      plan.saturated.attachments ? input.fetchAttachmentRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
+    ]);
+    return {
+      documentRows: mergeRowsByArtifactId(input.documentRows, extraDocs),
+      workProductRows: mergeRowsByArtifactId(input.workProductRows, extraWps),
+      attachmentRows: mergeRowsByArtifactId(input.attachmentRows, extraAtts),
+    };
+  }
+
+  const [fullDocs, fullWps, fullAtts] = await Promise.all([
+    plan.saturated.documents ? input.fetchDocumentRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.documentRows),
+    plan.saturated.workProducts ? input.fetchWorkProductRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.workProductRows),
+    plan.saturated.attachments ? input.fetchAttachmentRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.attachmentRows),
+  ]);
+  return {
+    documentRows: fullDocs,
+    workProductRows: fullWps,
+    attachmentRows: fullAtts,
+  };
+}
+
 function emptyGroup(input: {
   companyPrefix: string;
   query: CompanyArtifactsQuery;
@@ -258,7 +530,7 @@ function emptyGroup(input: {
 }): CompanyArtifactGroup {
   const summary = getIssueSummary(input.issue);
   return {
-    id: `${input.groupBy}:${input.issue.id}`,
+    id: formatArtifactGroupId(input.groupBy, input.issue.id),
     groupBy: input.groupBy,
     issue: summary,
     title: summary.title,
@@ -288,7 +560,7 @@ function buildArtifactGroups(input: {
       title: artifact.issue.title,
       updatedAt: new Date(artifact.updatedAt),
     };
-    const groupId = `${input.groupBy}:${groupIssueId}`;
+    const groupId = formatArtifactGroupId(input.groupBy, groupIssueId);
     const existing = groups.get(groupId);
     const group = existing ?? emptyGroup({
       companyPrefix: input.companyPrefix,
@@ -313,11 +585,12 @@ function buildArtifactGroups(input: {
     }
   }
 
-  return [...groups.values()].sort((a, b) => {
-    const dateDiff = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-    if (dateDiff !== 0) return dateDiff;
-    return b.id.localeCompare(a.id);
-  });
+  return [...groups.values()].sort((a, b) =>
+    compareArtifactGroupOrder(
+      { id: a.id, updatedAtMs: Date.parse(a.updatedAt) },
+      { id: b.id, updatedAtMs: Date.parse(b.updatedAt) },
+    ),
+  );
 }
 
 export function companyArtifactsService(db: Db, storage?: StorageService) {
@@ -325,31 +598,37 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
     list: async (
       companyId: string,
       rawQuery: Partial<CompanyArtifactsQuery> = {},
-      /** `readCondition` limits artifacts and group tasks to tasks the caller can read. */
       options: {
         issueConditions?: SQL[];
         readCondition?: SQL;
         userId?: string;
-        /** Leave out the `artifact-review-*` documents materialized to review a work product (the work product is listed). */
         excludeArtifactReviewDocuments?: boolean;
       } = {},
     ): Promise<CompanyArtifactsResponse> => {
       const query = companyArtifactsQuerySchema.parse(rawQuery);
       const cursor = decodeCursor(query.cursor);
       const groupBy = query.groupBy === "none" ? null : query.groupBy;
-      const company = await db
+
+      const companyQuery = db
         .select({ id: companies.id, issuePrefix: companies.issuePrefix })
         .from(companies)
         .where(eq(companies.id, companyId))
         .then((rows) => rows[0] ?? null);
-      if (!company) throw notFound("Company not found");
 
       if (query.starred && !options.userId) {
+        const company = await companyQuery;
+        if (!company) throw notFound("Company not found");
         return { artifacts: [], nextCursor: null };
       }
 
       const fetchLimit = Math.min(query.limit + 1, COMPANY_ARTIFACTS_MAX_LIMIT + 1);
-      const sourceFetchLimit = groupBy ? GROUPED_ARTIFACT_FETCH_LIMIT : fetchLimit;
+      const useAdaptiveTaskFirstPage = groupBy === "task" && !query.groupIssueId && !cursor && !query.starred;
+      const sourceFetchLimit = useAdaptiveTaskFirstPage
+        ? Math.min(
+          GROUPED_ARTIFACT_FETCH_LIMIT,
+          Math.max(query.limit * ADAPTIVE_TASK_FIRST_PAGE_MULTIPLIER, ADAPTIVE_TASK_FIRST_PAGE_MIN_FETCH),
+        )
+        : (groupBy ? GROUPED_ARTIFACT_FETCH_LIMIT : fetchLimit);
       const q = query.q ? `%${escapeLikePattern(query.q)}%` : null;
       const issueConditions: SQL[] = [
         isNull(issues.hiddenAt),
@@ -357,11 +636,15 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         ...(options.issueConditions ?? []),
         ...(options.readCondition ? [options.readCondition] : []),
       ];
-      const artifacts: CompanyArtifact[] = [];
-      const artifactSortDates = new Map<string, string>();
-      const workProductAttachmentIds = new Set<string>();
 
-      if (query.kind === "all" || query.kind === "document") {
+      const includeDocuments = query.kind === "all" || query.kind === "document";
+      const includeNonDocuments = !query.starred && query.kind !== "document";
+      // Always defer `documents.latest_body` TOAST reads to `hydrateArtifactPreviews`
+      // so Postgres only detoasts the winning top-N page rows on both flat and grouped views.
+      const deferDocumentBodies = true;
+
+      const fetchDocumentRows = (limit: number, onlyIssueIds?: string[]) => {
+        if (!includeDocuments) return Promise.resolve([]);
         const createdAgent = alias(agents, "document_created_agent");
         const updatedAgent = alias(agents, "document_updated_agent");
         const documentArtifactId = sql<string>`concat('document:', ${documents.id})`;
@@ -389,6 +672,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         const documentCursor = groupBy ? undefined : cursorCondition(documentSortDate, documentArtifactId, cursor);
         if (documentCursor) documentConditions.push(documentCursor);
         if (groupBy === "task" && query.groupIssueId) documentConditions.push(eq(issues.id, query.groupIssueId));
+        if (onlyIssueIds) documentConditions.push(inArray(issues.id, onlyIssueIds));
         if (query.projectId) documentConditions.push(eq(issues.projectId, query.projectId));
         if (query.agentId) documentConditions.push(sql`coalesce(${createdAgent.id}, ${updatedAgent.id}) = ${query.agentId}`);
         if (q) {
@@ -400,23 +684,28 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           )`);
         }
 
-        const documentRowsQuery = db
-          .select({
-            artifactId: documentArtifactId,
-            documentId: documents.id,
-            issueId: issues.id,
-            issueIdentifier: issues.identifier,
-            issueTitle: issues.title,
-            projectId: projects.id,
-            projectName: projects.name,
-            key: issueDocuments.key,
-            title: documents.title,
-            latestBody: documents.latestBody,
-            createdByAgentId: sql<string | null>`coalesce(${createdAgent.id}, ${updatedAgent.id})`,
-            createdByAgentName: sql<string | null>`coalesce(${createdAgent.name}, ${updatedAgent.name})`,
-            updatedAt: documents.updatedAt,
-            starredAt: documentMemberships.starredAt,
-          })
+        const baseSelect = {
+          artifactId: documentArtifactId,
+          documentId: documents.id,
+          issueId: issues.id,
+          issueParentId: issues.parentId,
+          issueIdentifier: issues.identifier,
+          issueTitle: issues.title,
+          projectId: projects.id,
+          projectName: projects.name,
+          key: issueDocuments.key,
+          title: documents.title,
+          latestBody: deferDocumentBodies
+            ? sql<string | null>`NULL`
+            : sql<string | null>`left(${documents.latestBody}, ${TEXT_PREVIEW_BYTES})`,
+          createdByAgentId: sql<string | null>`coalesce(${createdAgent.id}, ${updatedAgent.id})`,
+          createdByAgentName: sql<string | null>`coalesce(${createdAgent.name}, ${updatedAgent.name})`,
+          updatedAt: documents.updatedAt,
+          starredAt: query.starred ? documentMemberships.starredAt : sql<Date | null>`NULL`,
+        };
+
+        const baseFrom = db
+          .select(baseSelect)
           .from(issueDocuments)
           .innerJoin(
             documents,
@@ -424,15 +713,20 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               eq(issueDocuments.documentId, documents.id),
               eq(documents.companyId, issueDocuments.companyId),
             ),
-          )
-          .leftJoin(
+          );
+
+        const joinedMemberships = query.starred
+          ? baseFrom.innerJoin(
             documentMemberships,
             and(
               eq(documentMemberships.documentId, documents.id),
               eq(documentMemberships.companyId, documents.companyId),
-              eq(documentMemberships.userId, options.userId ?? ""),
+              eq(documentMemberships.userId, options.userId!),
             ),
           )
+          : baseFrom;
+
+        return joinedMemberships
           .innerJoin(
             issues,
             and(
@@ -462,82 +756,54 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             ),
           )
           .where(and(...documentConditions))
-          .orderBy(desc(documentSortDate), desc(documentArtifactId));
-        const documentRows = await documentRowsQuery.limit(sourceFetchLimit);
+          .orderBy(desc(documentSortDate), desc(documentArtifactId))
+          .limit(limit);
+      };
 
-        for (const row of documentRows) {
-          const identifier = row.issueIdentifier ?? row.issueId;
-          artifactSortDates.set(row.artifactId, (row.starredAt ?? row.updatedAt).toISOString());
-          artifacts.push({
-            id: row.artifactId,
-            source: "document",
-            mediaKind: "document",
-            title: row.title ?? row.key,
-            previewText: normalizePreviewText(row.latestBody),
-            contentType: "text/markdown",
-            contentPath: null,
-            openPath: null,
-            downloadPath: null,
-            issue: { id: row.issueId, identifier, title: row.issueTitle },
-            project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
-            createdByAgent: row.createdByAgentId && row.createdByAgentName
-              ? { id: row.createdByAgentId, name: row.createdByAgentName }
-              : null,
-            updatedAt: row.updatedAt.toISOString(),
-            href: buildIssueHref(company.issuePrefix, identifier, `document-${row.key}`),
-          });
-        }
-      }
-
-      if (!query.starred && query.kind !== "document") {
+      const fetchWorkProductRows = (limit: number, onlyIssueIds?: string[]) => {
+        if (!includeNonDocuments) return Promise.resolve([]);
         const workProductAgent = alias(agents, "work_product_agent");
         const workProductArtifactId = sql<string>`concat('work_product:', ${issueWorkProducts.id})`;
         const workProductContentType = sql<string>`coalesce(${issueWorkProducts.metadata}->>'contentType', '')`;
-        const workProductBaseConditions: SQL[] = [
+        const workProductConditions: SQL[] = [
           eq(issueWorkProducts.companyId, companyId),
           eq(issueWorkProducts.type, "artifact"),
           eq(issueWorkProducts.provider, "paperclip"),
           ...issueConditions,
         ];
-        const workProductConditions: SQL[] = [...workProductBaseConditions];
         const workProductCursor = groupBy
           ? undefined
           : cursorCondition(sql<Date>`${issueWorkProducts.updatedAt}`, workProductArtifactId, cursor);
         const workProductKind = contentTypeKindCondition(workProductContentType, query.kind);
         if (workProductCursor) workProductConditions.push(workProductCursor);
         if (groupBy === "task" && query.groupIssueId) {
-          const selectedIssueCondition = eq(issues.id, query.groupIssueId);
-          workProductBaseConditions.push(selectedIssueCondition);
-          workProductConditions.push(selectedIssueCondition);
+          workProductConditions.push(eq(issues.id, query.groupIssueId));
+        }
+        if (onlyIssueIds) {
+          workProductConditions.push(inArray(issues.id, onlyIssueIds));
         }
         if (workProductKind) {
-          workProductBaseConditions.push(workProductKind);
           workProductConditions.push(workProductKind);
         }
         if (query.projectId) {
-          const projectCondition = eq(issues.projectId, query.projectId);
-          workProductBaseConditions.push(projectCondition);
-          workProductConditions.push(projectCondition);
+          workProductConditions.push(eq(issues.projectId, query.projectId));
         }
-        // Agent filter applies to the listed rows only; the attachment dedupe
-        // below stays company-wide so a work product's file never re-lists.
         if (query.agentId) workProductConditions.push(eq(workProductAgent.id, query.agentId));
         if (q) {
-          const searchCondition = sql`(
+          workProductConditions.push(sql`(
             ${issueWorkProducts.title} ILIKE ${q} ESCAPE '\\'
             OR coalesce(${issueWorkProducts.summary}, '') ILIKE ${q} ESCAPE '\\'
             OR coalesce(${issues.identifier}, '') ILIKE ${q} ESCAPE '\\'
             OR ${issues.title} ILIKE ${q} ESCAPE '\\'
-          )`;
-          workProductBaseConditions.push(searchCondition);
-          workProductConditions.push(searchCondition);
+          )`);
         }
 
-        const workProductRowsQuery = db
+        return db
           .select({
             artifactId: workProductArtifactId,
             workProductId: issueWorkProducts.id,
             issueId: issues.id,
+            issueParentId: issues.parentId,
             issueIdentifier: issues.identifier,
             issueTitle: issues.title,
             projectId: projects.id,
@@ -579,65 +845,44 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             ),
           )
           .where(and(...workProductConditions))
-          .orderBy(desc(issueWorkProducts.updatedAt), desc(workProductArtifactId));
-        const workProductRows = await workProductRowsQuery.limit(sourceFetchLimit);
+          .orderBy(desc(issueWorkProducts.updatedAt), desc(workProductArtifactId))
+          .limit(limit);
+      };
 
-        const workProductAttachmentRows = await db
-          .select({
-            attachmentId: sql<string | null>`${issueWorkProducts.metadata}->>'attachmentId'`,
-          })
-          .from(issueWorkProducts)
-          .innerJoin(
-            issues,
-            and(
-              eq(issueWorkProducts.issueId, issues.id),
-              eq(issues.companyId, issueWorkProducts.companyId),
-            ),
-          )
-          .where(and(...workProductBaseConditions, sql`${issueWorkProducts.metadata}->>'attachmentId' IS NOT NULL`))
-          .limit(sourceFetchLimit);
-
-        for (const row of workProductAttachmentRows) {
-          if (row.attachmentId) {
-            workProductAttachmentIds.add(row.attachmentId);
-          }
-        }
-
-        for (const row of workProductRows) {
-          const metadata = attachmentArtifactWorkProductMetadataSchema.safeParse(row.metadata);
-          const attachmentMetadata = metadata.success ? metadata.data : null;
-          if (attachmentMetadata) {
-            workProductAttachmentIds.add(attachmentMetadata.attachmentId);
-          }
-          const contentType = attachmentMetadata?.contentType ?? null;
-          const identifier = row.issueIdentifier ?? row.issueId;
-          artifacts.push({
-            id: row.artifactId,
-            source: "work_product",
-            mediaKind: classifyMediaKind(contentType, attachmentMetadata ? "file" : "empty"),
-            title: row.title,
-            previewText: normalizePreviewText(row.summary),
-            contentType,
-            contentPath: attachmentMetadata?.contentPath ?? null,
-            openPath: attachmentMetadata?.openPath ?? (typeof row.metadata?.openPath === "string" ? row.metadata.openPath : null),
-            downloadPath: attachmentMetadata?.downloadPath ?? null,
-            issue: { id: row.issueId, identifier, title: row.issueTitle },
-            project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
-            createdByAgent: row.createdByAgentId && row.createdByAgentName
-              ? { id: row.createdByAgentId, name: row.createdByAgentName }
-              : null,
-            updatedAt: row.updatedAt.toISOString(),
-            href: buildIssueHref(company.issuePrefix, identifier, `work-product-${row.workProductId}`),
-          });
-        }
-
+      const fetchAttachmentRows = (limit: number, onlyIssueIds?: string[]) => {
+        if (!includeNonDocuments) return Promise.resolve([]);
         const attachmentAgent = alias(agents, "attachment_agent");
+        const dedupeWorkProduct = alias(issueWorkProducts, "dedupe_work_product");
         const attachmentArtifactId = sql<string>`concat('attachment:', ${issueAttachments.id})`;
+        const dedupeWpContentType = sql<string>`coalesce(${dedupeWorkProduct.metadata}->>'contentType', '')`;
+        const dedupeWpConditions: SQL[] = [
+          eq(dedupeWorkProduct.companyId, issueAttachments.companyId),
+          eq(dedupeWorkProduct.issueId, issueAttachments.issueId),
+          eq(dedupeWorkProduct.type, "artifact"),
+          eq(dedupeWorkProduct.provider, "paperclip"),
+          sql`${dedupeWorkProduct.metadata}->>'attachmentId' = ${issueAttachments.id}::text`,
+        ];
+        const dedupeWpKind = contentTypeKindCondition(dedupeWpContentType, query.kind);
+        if (dedupeWpKind) dedupeWpConditions.push(dedupeWpKind);
+        if (q) {
+          dedupeWpConditions.push(sql`(
+            ${dedupeWorkProduct.title} ILIKE ${q} ESCAPE '\\'
+            OR coalesce(${dedupeWorkProduct.summary}, '') ILIKE ${q} ESCAPE '\\'
+            OR coalesce(${issues.identifier}, '') ILIKE ${q} ESCAPE '\\'
+            OR ${issues.title} ILIKE ${q} ESCAPE '\\'
+          )`);
+        }
+
         const attachmentConditions: SQL[] = [
           eq(issueAttachments.companyId, companyId),
           isNull(issueAttachments.issueCommentId),
           isNotNull(assets.createdByAgentId),
           ...issueConditions,
+          sql`NOT EXISTS (
+            SELECT 1
+            FROM ${issueWorkProducts} AS "dedupe_work_product"
+            WHERE ${and(...dedupeWpConditions)}
+          )`,
         ];
         const attachmentCursor = groupBy
           ? undefined
@@ -645,6 +890,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         const attachmentKind = contentTypeKindCondition(sql<string>`${assets.contentType}`, query.kind);
         if (attachmentCursor) attachmentConditions.push(attachmentCursor);
         if (groupBy === "task" && query.groupIssueId) attachmentConditions.push(eq(issues.id, query.groupIssueId));
+        if (onlyIssueIds) attachmentConditions.push(inArray(issues.id, onlyIssueIds));
         if (attachmentKind) attachmentConditions.push(attachmentKind);
         if (query.projectId) attachmentConditions.push(eq(issues.projectId, query.projectId));
         if (query.agentId) attachmentConditions.push(eq(attachmentAgent.id, query.agentId));
@@ -656,12 +902,13 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           )`);
         }
 
-        const attachmentRowsQuery = db
+        return db
           .select({
             artifactId: attachmentArtifactId,
             attachmentId: issueAttachments.id,
             companyId: issueAttachments.companyId,
             issueId: issues.id,
+            issueParentId: issues.parentId,
             issueIdentifier: issues.identifier,
             issueTitle: issues.title,
             projectId: projects.id,
@@ -704,41 +951,162 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             ),
           )
           .where(and(...attachmentConditions))
-          .orderBy(desc(issueAttachments.updatedAt), desc(attachmentArtifactId));
-        const attachmentRows = await attachmentRowsQuery.limit(sourceFetchLimit);
+          .orderBy(desc(issueAttachments.updatedAt), desc(attachmentArtifactId))
+          .limit(limit);
+      };
 
-        const attachmentArtifacts = await Promise.all(attachmentRows.map(async (row): Promise<CompanyArtifact | null> => {
-          if (workProductAttachmentIds.has(row.attachmentId)) return null;
-          const mediaKind = classifyMediaKind(row.contentType);
-          const contentPath = attachmentContentPath(row.attachmentId);
-          const identifier = row.issueIdentifier ?? row.issueId;
-          return {
-            id: row.artifactId,
-            source: "attachment",
-            mediaKind,
-            title: row.originalFilename ?? "Attachment",
-            previewText: mediaKind === "text"
-              ? await readTextAttachmentPreview(storage, {
-                companyId: row.companyId,
-                objectKey: row.objectKey,
-                byteSize: row.byteSize,
-              })
-              : null,
-            contentType: row.contentType,
-            contentPath,
-            openPath: contentPath,
-            downloadPath: `${contentPath}?download=1`,
-            issue: { id: row.issueId, identifier, title: row.issueTitle },
-            project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
-            createdByAgent: row.createdByAgentId && row.createdByAgentName
-              ? { id: row.createdByAgentId, name: row.createdByAgentName }
-              : null,
-            updatedAt: row.updatedAt.toISOString(),
-            href: buildIssueHref(company.issuePrefix, identifier, `attachment-${row.attachmentId}`),
-          };
+      const selectedTaskIssuePromise = groupBy === "task" && query.groupIssueId
+        ? db
+          .select({
+            id: issues.id,
+            parentId: issues.parentId,
+            identifier: issues.identifier,
+            title: issues.title,
+            updatedAt: issues.updatedAt,
+          })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, query.groupIssueId), options.readCondition))
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+        : Promise.resolve(null);
+
+      let [company, documentRows, workProductRows, attachmentRows, selectedTaskIssue] = await Promise.all([
+        companyQuery,
+        fetchDocumentRows(sourceFetchLimit),
+        fetchWorkProductRows(sourceFetchLimit),
+        fetchAttachmentRows(sourceFetchLimit),
+        selectedTaskIssuePromise,
+      ]);
+
+      if (!company) throw notFound("Company not found");
+
+      if (useAdaptiveTaskFirstPage && sourceFetchLimit < GROUPED_ARTIFACT_FETCH_LIMIT) {
+        ({ documentRows, workProductRows, attachmentRows } = await resolveAdaptiveFirstPageTaskSources({
+          limit: query.limit,
+          sourceFetchLimit,
+          includeDocuments,
+          includeNonDocuments,
+          documentRows,
+          workProductRows,
+          attachmentRows,
+          fetchDocumentRows,
+          fetchWorkProductRows,
+          fetchAttachmentRows,
         }));
+      }
 
-        artifacts.push(...attachmentArtifacts.filter((artifact): artifact is CompanyArtifact => artifact !== null));
+      const artifacts: CompanyArtifact[] = [];
+      const artifactSortDates = new Map<string, string>();
+      const workProductAttachmentIds = new Set<string>();
+      const documentIdByArtifactId = new Map<string, string>();
+      const textAttachmentMetaById = new Map<string, TextAttachmentPreviewSource>();
+      const knownIssueRows = new Map<string, IssueGroupingRow>();
+
+      const recordKnownIssue = (row: {
+        issueId: string;
+        issueParentId: string | null;
+        issueIdentifier: string | null;
+        issueTitle: string;
+        updatedAt: Date;
+      }) => {
+        if (!knownIssueRows.has(row.issueId)) {
+          knownIssueRows.set(row.issueId, {
+            id: row.issueId,
+            parentId: row.issueParentId,
+            identifier: row.issueIdentifier,
+            title: row.issueTitle,
+            updatedAt: row.updatedAt,
+          });
+        }
+      };
+
+      for (const row of documentRows) {
+        recordKnownIssue(row);
+        const identifier = row.issueIdentifier ?? row.issueId;
+        artifactSortDates.set(row.artifactId, (row.starredAt ?? row.updatedAt).toISOString());
+        if (deferDocumentBodies) {
+          documentIdByArtifactId.set(row.artifactId, row.documentId);
+        }
+        artifacts.push({
+          id: row.artifactId,
+          source: "document",
+          mediaKind: "document",
+          title: row.title ?? row.key,
+          previewText: deferDocumentBodies ? null : normalizePreviewText(row.latestBody),
+          contentType: "text/markdown",
+          contentPath: null,
+          openPath: null,
+          downloadPath: null,
+          issue: { id: row.issueId, identifier, title: row.issueTitle },
+          project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
+          createdByAgent: row.createdByAgentId && row.createdByAgentName
+            ? { id: row.createdByAgentId, name: row.createdByAgentName }
+            : null,
+          updatedAt: row.updatedAt.toISOString(),
+          href: buildIssueHref(company.issuePrefix, identifier, `document-${row.key}`),
+        });
+      }
+
+      for (const row of workProductRows) {
+        recordKnownIssue(row);
+        const metadata = attachmentArtifactWorkProductMetadataSchema.safeParse(row.metadata);
+        const attachmentMetadata = metadata.success ? metadata.data : null;
+        if (attachmentMetadata) {
+          workProductAttachmentIds.add(attachmentMetadata.attachmentId);
+        }
+        const contentType = attachmentMetadata?.contentType ?? null;
+        const identifier = row.issueIdentifier ?? row.issueId;
+        artifacts.push({
+          id: row.artifactId,
+          source: "work_product",
+          mediaKind: classifyMediaKind(contentType, attachmentMetadata ? "file" : "empty"),
+          title: row.title,
+          previewText: normalizePreviewText(row.summary),
+          contentType,
+          contentPath: attachmentMetadata?.contentPath ?? null,
+          openPath: attachmentMetadata?.openPath ?? (typeof row.metadata?.openPath === "string" ? row.metadata.openPath : null),
+          downloadPath: attachmentMetadata?.downloadPath ?? null,
+          issue: { id: row.issueId, identifier, title: row.issueTitle },
+          project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
+          createdByAgent: row.createdByAgentId && row.createdByAgentName
+            ? { id: row.createdByAgentId, name: row.createdByAgentName }
+            : null,
+          updatedAt: row.updatedAt.toISOString(),
+          href: buildIssueHref(company.issuePrefix, identifier, `work-product-${row.workProductId}`),
+        });
+      }
+
+      for (const row of attachmentRows) {
+        if (workProductAttachmentIds.has(row.attachmentId)) continue;
+        recordKnownIssue(row);
+        const mediaKind = classifyMediaKind(row.contentType);
+        const contentPath = attachmentContentPath(row.attachmentId);
+        const identifier = row.issueIdentifier ?? row.issueId;
+        if (mediaKind === "text") {
+          textAttachmentMetaById.set(row.artifactId, {
+            companyId: row.companyId,
+            objectKey: row.objectKey,
+            byteSize: row.byteSize,
+          });
+        }
+        artifacts.push({
+          id: row.artifactId,
+          source: "attachment",
+          mediaKind,
+          title: row.originalFilename ?? "Attachment",
+          previewText: null,
+          contentType: row.contentType,
+          contentPath,
+          openPath: contentPath,
+          downloadPath: `${contentPath}?download=1`,
+          issue: { id: row.issueId, identifier, title: row.issueTitle },
+          project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
+          createdByAgent: row.createdByAgentId && row.createdByAgentName
+            ? { id: row.createdByAgentId, name: row.createdByAgentName }
+            : null,
+          updatedAt: row.updatedAt.toISOString(),
+          href: buildIssueHref(company.issuePrefix, identifier, `attachment-${row.attachmentId}`),
+        });
       }
 
       const sorted = sortArtifacts(artifacts, artifactSortDates);
@@ -752,12 +1120,41 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           })
           : null;
 
+        await hydrateArtifactPreviews(db, storage, companyId, page, documentIdByArtifactId, textAttachmentMetaById);
         return { artifacts: page, nextCursor };
       }
 
-      const issueSeedIds = new Set(artifacts.map((artifact) => artifact.issue.id));
-      if (query.groupIssueId) issueSeedIds.add(query.groupIssueId);
-      const issueRows = await loadIssueGroupingRows(db, companyId, issueSeedIds, options.readCondition);
+      const issueRows = new Map<string, IssueGroupingRow>(knownIssueRows);
+      if (groupBy === "task") {
+        if (query.groupIssueId) {
+          if (!selectedTaskIssue) {
+            return { artifacts: [], selectedGroup: null, nextCursor: null };
+          }
+          issueRows.set(selectedTaskIssue.id, selectedTaskIssue);
+        }
+      } else {
+        const ancestorSeedIds = new Set<string>();
+        for (const row of knownIssueRows.values()) {
+          if (row.parentId && !knownIssueRows.has(row.parentId)) {
+            ancestorSeedIds.add(row.parentId);
+          }
+        }
+        if (query.groupIssueId) {
+          ancestorSeedIds.add(query.groupIssueId);
+        }
+        if (ancestorSeedIds.size > 0) {
+          const ancestorRows = await loadAncestorIssueRows(
+            db,
+            companyId,
+            [...ancestorSeedIds],
+            options.readCondition,
+          );
+          for (const row of ancestorRows) {
+            issueRows.set(row.id, row);
+          }
+        }
+      }
+
       const groups = buildArtifactGroups({
         artifacts: sorted,
         companyPrefix: company.issuePrefix,
@@ -784,10 +1181,26 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           resolveGroupIssueId(groupBy, artifact.issue.id, issueRows) === selectedGroupIssueId
         );
         const { page, nextCursor } = pageByCursor(selectedArtifacts, query.limit, cursor);
+        await hydrateArtifactPreviews(
+          db,
+          storage,
+          companyId,
+          [...page, ...selectedGroup.previewArtifacts],
+          documentIdByArtifactId,
+          textAttachmentMetaById,
+        );
         return { artifacts: page, selectedGroup, nextCursor };
       }
 
       const { page, nextCursor } = pageByCursor(groups, query.limit, cursor);
+      await hydrateArtifactPreviews(
+        db,
+        storage,
+        companyId,
+        page.flatMap((group) => group.previewArtifacts),
+        documentIdByArtifactId,
+        textAttachmentMetaById,
+      );
       return { artifacts: [], groups: page, nextCursor };
     },
   };

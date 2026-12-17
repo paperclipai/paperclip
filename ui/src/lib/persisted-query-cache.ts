@@ -2,6 +2,7 @@ import { dehydrate, hashKey, hydrate, type DehydratedState, type Query, type Que
 import { classifyError, isTransientError } from "@/api/errors";
 import { detachInflightGets } from "@/api/client";
 import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./cached-session";
+import { isLiveReconciledQuery, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
 import { queryKeys } from "./queryKeys";
 import { createUuid } from "./uuid";
 
@@ -12,6 +13,8 @@ export const QUERY_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
 export const QUERY_CACHE_MAX_ISSUES = 20;
 const MAX_LINK_PREVIEWS = 100;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
+export const QUERY_CACHE_WRITE_BYTES_PER_SECOND = 100_000;
+const UNCHANGED_RECORD_REFRESH = 60 * 60 * 1000;
 export const REVISION_PREFIX = "paperclip:query-cache-revision:";
 const controllers = new WeakMap<QueryClient, { clear: () => void; open?: (issueId: string) => void }>();
 /** Per client: each restored query's hash and the read time it was restored with. */
@@ -227,6 +230,7 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
     && hashKey(key) === hashKey(queryKeys.linkPreview(second, userId, key[3]))) return second;
   if (isLegacyInboxQuery(key) && Array.isArray(data)) return second;
   if (["sidebar-badges", "agents", "built-in-agents"].includes(String(root)) && key.length === 2) return second;
+  if (root === "sidebar-badges" && key.length === 3 && third === "joins") return second;
   if (root === "projects" && key.length <= 3) return second;
   if (root === "agent-chats" && key.length === 3 && third === userId) return second;
   if (root === "primary-agent" && third === userId && key.length === 3) return second;
@@ -258,14 +262,18 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   now?: () => number;
   eventTarget?: Window | null;
   debounceMs?: number;
+  writeBytesPerSecond?: number;
 }): { flush: () => void; clear: () => void; dispose: () => void } {
   const storage = options.storage === undefined ? browserStorage() : options.storage;
   const buildId = options.buildId;
   const now = options.now ?? Date.now;
   const target = options.eventTarget === undefined ? (typeof window === "undefined" ? null : window) : options.eventTarget;
+  const page: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener"> | null = target?.document ?? null;
   let owner: string | null = null;
   let ownerRevision: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let dirty = false;
+  let nextWriteAt = Number.NEGATIVE_INFINITY;
   let suspended = false;
   let disposed = false;
   let sessionEpoch = 0;
@@ -439,14 +447,18 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (typeof at === "number" && fresh(at) && at > (visits.get(hash) ?? -Infinity)) visits.set(hash, at);
     }
   };
+  const isFreshLiveEventFree = (query: SavedQuery) => {
+    const ageMs = now() - query.state.dataUpdatedAt;
+    return !isLiveReconciledQuery(query) && !query.state.isInvalidated && ageMs >= 0 && ageMs < LIVE_EVENT_FREE_STALE_TIME_MS;
+  };
   const restoreState = (entry: Envelope, companyIds: string[]) => {
     const queries = savedQueries(entry, companyIds).filter(allowedIssue)
       .map(query => ({ queryKey: query.queryKey, queryHash: hashKey(query.queryKey), state: {
         data: queryDisplayData(query.queryKey, query.state.data, deniedIssues), dataUpdatedAt: query.state.dataUpdatedAt, dataUpdateCount: 1,
         error: null, errorUpdateCount: 0, errorUpdatedAt: 0, fetchFailureCount: 0, fetchFailureReason: null,
-        // Optional link enrichment stays demand-driven. Keep its original read
-        // time so a fresh hover reuses it and a stale hover refreshes it.
-        fetchMeta: null, isInvalidated: query.queryKey[0] !== "link-preview", status: "success" as const, fetchStatus: "idle" as const,
+        fetchMeta: null,
+        isInvalidated: query.queryKey[0] !== "link-preview" && !isFreshLiveEventFree(query),
+        status: "success" as const, fetchStatus: "idle" as const,
       } }));
     hydrate(client, { mutations: [], queries });
     rememberVisits(entry);
@@ -477,6 +489,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
 
   const flush = () => {
     cancelTimer();
+    dirty = false;
     if (observeStorage()) return;
     if (!storage || disposed || suspended || hasUnverifiedSession(client)) return;
     const session = client.getQueryData(queryKeys.auth.session);
@@ -546,6 +559,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const task = chatTaskOf(query);
       return task === null || savedChatTasks.has(task);
     });
+    let written = 0;
     try {
       const expected = new Set([QUERY_CACHE_ACTIVE]);
       for (const companyId of [null, ...companies]) {
@@ -559,10 +573,16 @@ export function startPersistedQueryCache(client: QueryClient, options: {
             const at = visits.get(identity);
             return at === undefined ? [] : [[identity, at]];
           }));
-          const serialized = JSON.stringify({ version: 1, userId, companyId, buildId, revision: ownerRevision, savedAt: now(),
+          const envelope = (savedAt: number) => JSON.stringify({ version: 1, userId, companyId, buildId, revision: ownerRevision, savedAt,
             state: { mutations: [], queries: records }, visits: savedVisits } satisfies Envelope);
+          const previous = entries.find(entry => entry.companyId === companyId);
+          if (previous && now() - previous.savedAt < UNCHANGED_RECORD_REFRESH) {
+            const unchanged = envelope(previous.savedAt);
+            if (unchanged.length <= MAX_RECORD_BYTES && storage.getItem(key) === unchanged) return true;
+          }
+          const serialized = envelope(now());
           if (serialized.length > MAX_RECORD_BYTES) return false;
-          try { storage.setItem(key, serialized); return true; } catch { return false; }
+          try { storage.setItem(key, serialized); written += serialized.length; return true; } catch { return false; }
         };
         // Saved chat is optional: when it does not fit, keep the rest of the record.
         if (!write(scoped) && !write(scoped.filter(query => taskChatFirstFrameRef(query.queryKey) === null))) storage.removeItem(key);
@@ -574,7 +594,28 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const active = storage.getItem(QUERY_CACHE_ACTIVE);
       if (ownerRevision !== revisionFor(userId) || (active && active !== userId)) { suspendAccount(); return; }
       if (active !== userId) storage.setItem(QUERY_CACHE_ACTIVE, userId);
-    } catch {}
+    } catch {} finally {
+      nextWriteAt = now() + written * 1000 / (options.writeBytesPerSecond ?? QUERY_CACHE_WRITE_BYTES_PER_SECOND);
+    }
+  };
+  const schedule = () => {
+    dirty = true;
+    if (page?.visibilityState === "hidden") { cancelTimer(); return; }
+    if (timer !== undefined) return;
+    timer = setTimeout(flush, Math.max(options.debounceMs ?? 250, nextWriteAt - now()));
+  };
+  const dropsSavedCompany = (query: Query) => {
+    if (!owner || !storage || hashKey(query.queryKey) !== hashKey(queryKeys.companies.list(owner))) return false;
+    const companies = object(query.state.data)?.companies;
+    if (!Array.isArray(companies)) return false;
+    const kept = new Set(companies.flatMap(company => {
+      const id = object(company)?.id;
+      return typeof id === "string" ? [recordKey(owner!, id)] : [];
+    }));
+    const prefix = `${QUERY_CACHE_PREFIX}${encodeURIComponent(owner)}:`;
+    try {
+      return storageKeys(storage).some(key => key.startsWith(prefix) && key !== recordKey(owner!, null) && !kept.has(key));
+    } catch { return true; }
   };
   const unsubscribe = client.getQueryCache().subscribe(event => {
     if (disposed) return;
@@ -662,8 +703,8 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (userId) scrubSaved(userId, saved);
       flush(); return;
     }
-    cancelTimer();
-    timer = setTimeout(flush, options.debounceMs ?? 250);
+    if (event.type === "updated" && event.action.type === "success" && dropsSavedCompany(event.query)) { flush(); return; }
+    schedule();
   });
   const onStorage = (event: StorageEvent) => {
     if (owner && event.key === revisionKey(owner) && event.newValue !== ownerRevision) { suspendAccount(); return; }
@@ -675,14 +716,21 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     observeStorage();
   };
   const onPageHide = () => flush();
+  const onVisibilityChange = () => {
+    if (!dirty) return;
+    if (page?.visibilityState === "hidden") flush();
+    else schedule();
+  };
   target?.addEventListener("storage", onStorage);
   target?.addEventListener("pagehide", onPageHide);
+  page?.addEventListener("visibilitychange", onVisibilityChange);
   const dispose = () => {
     disposed = true;
     cancelTimer();
     unsubscribe();
     target?.removeEventListener("storage", onStorage);
     target?.removeEventListener("pagehide", onPageHide);
+    page?.removeEventListener("visibilitychange", onVisibilityChange);
     controllers.delete(client);
   };
   const open = (issueId: string) => {

@@ -152,7 +152,8 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
 export async function expireAbandonedWorkspaceFileHolds(db: Db, now = new Date()): Promise<{ expired: number }> {
   const rows = await db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
     receipts: sql<unknown>`${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs'` }).from(executionWorkspaces)
-    .where(sql`jsonb_typeof(${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs') = 'array'
+    .where(sql`${executionWorkspaces.metadata} ? 'remoteWorkspaceAbandonedEpochs'
+      and jsonb_typeof(${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs') = 'array'
       and exists (select 1 from jsonb_array_elements(${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs') receipt
         where receipt->>'schema' = ${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA}
           and coalesce(jsonb_typeof(receipt->'released'), 'null') = 'null')`);

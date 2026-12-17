@@ -136,6 +136,7 @@ export async function readUserCommentStatsForIssues(
         LEFT JOIN ${issueReadStates} rs
           ON rs.company_id = ${companyId}
           AND rs.issue_id = ${issues.id}
+          AND rs.issue_id = ANY(${sql.param(issueIdChunk)}::uuid[])
           AND rs.user_id = ${userId}
         WHERE ${issues.companyId} = ${companyId}
           AND ${issues.id} = ANY(${sql.param(issueIdChunk)}::uuid[])
