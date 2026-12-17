@@ -40,7 +40,8 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
-import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
+import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
+import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
 import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
@@ -512,6 +513,7 @@ export async function deliverReconciledExecutions(
     for (const action of pending) {
       if ((admittedByCompany.get(action.companyId) ?? 0) >= companyLimit) continue;
       seenActionIds.add(action.id);
+      let releasePace: (() => void) | null = null;
       if (action.returnOwnerAgentId && seenAgents.has(action.returnOwnerAgentId)) continue;
       try {
         const decision = action.evidence.executionReconciliation as
@@ -577,8 +579,12 @@ export async function deliverReconciledExecutions(
           seenAgents.add(action.returnOwnerAgentId);
           continue;
         }
+        const pace = await followsFailedSameRunRetry(db, action.companyId, decision.runId)
+          ? automaticFollowUpPacing(db).reserve(new Date()) : null;
+        if (pace?.heldUntil) { await deferContinuationDelivery(db, action, pace.heldUntil); continue; }
+        releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
-        if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
+        if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -602,10 +608,12 @@ export async function deliverReconciledExecutions(
         }).catch(async error => { await slot.release(); throw error; });
         seenAgents.add(action.returnOwnerAgentId);
         if (!run) {
+          releasePace?.();
           await slot.release();
           await deferRefusedContinuation(action);
           continue;
         }
+        releasePace = null;
         admittedByCompany.set(action.companyId, (admittedByCompany.get(action.companyId) ?? 0) + 1);
         await db.transaction(async (tx) => {
           await tx
@@ -638,6 +646,7 @@ export async function deliverReconciledExecutions(
               sourceRunId: decision.runId });
         });
       } catch {
+        releasePace?.();
         if (action.returnOwnerAgentId) seenAgents.add(action.returnOwnerAgentId);
         await deferRefusedContinuation(action).catch(() => undefined);
         logger.warn(
