@@ -93,6 +93,41 @@ function preTurnEventIsSafe(event: Record<string, unknown>, allowedTypes: Readon
   return true;
 }
 
+const UNCONNECTED_AUTHORITY_CHECK_REFUSALS = [
+  "compacted", "schema", "connection_count_invalid", "warm_transition", "adopted", "journal_shape",
+  "turn_command", "acked_seq_invalid", "event_not_pre_turn",
+  "connected", "acked_events", "committed_events", "leases", "ticket_used",
+] as const;
+
+export type UnconnectedAuthorityRefusal =
+  | typeof UNCONNECTED_AUTHORITY_CHECK_REFUSALS[number]
+  | `identity_mismatch:${typeof UNCONNECTED_AUTHORITY_IDENTITY_FIELDS[number]}`;
+
+function controlPlanePreTurnShapeRefusal(
+  state: Record<string, unknown>,
+  options: {
+    commandAllowed: (command: Record<string, unknown>) => boolean;
+    allowedEventTypes: ReadonlySet<string>;
+  },
+): UnconnectedAuthorityRefusal | null {
+  if (state.compactedThroughControllerSeq != null) return "compacted";
+  if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return "schema";
+  if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
+      state.connectionCount < 0) return "connection_count_invalid";
+  if (state.warmTransition != null || state.completedWarmTransition != null ||
+      state.stagedRunAttachment != null) return "warm_transition";
+  if (record(state.bootstrapHistory).adopted === true) return "adopted";
+  if (!Array.isArray(state.commands) || !Array.isArray(state.committedEvents)) return "journal_shape";
+  const commands = state.commands.map(record);
+  if (!commands.every(options.commandAllowed)) return "turn_command";
+  const events = state.committedEvents.map(record);
+  // Every event since the first must still be here, in order, so none is hidden.
+  if (typeof state.ackedSourceSeq !== "number" || !Number.isSafeInteger(state.ackedSourceSeq) ||
+      state.ackedSourceSeq < 0 || state.ackedSourceSeq > events.length) return "acked_seq_invalid";
+  return events.every((event, index) => event.sourceSeq === index + 1 &&
+    preTurnEventIsSafe(event, options.allowedEventTypes)) ? null : "event_not_pre_turn";
+}
+
 function controlPlaneMatchesPreTurnShape(
   state: Record<string, unknown>,
   options: {
@@ -100,22 +135,7 @@ function controlPlaneMatchesPreTurnShape(
     allowedEventTypes: ReadonlySet<string>;
   },
 ): boolean {
-  if (state.compactedThroughControllerSeq != null) return false;
-  if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
-  if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
-      state.connectionCount < 0) return false;
-  if (state.warmTransition != null || state.completedWarmTransition != null ||
-      state.stagedRunAttachment != null) return false;
-  if (record(state.bootstrapHistory).adopted === true) return false;
-  if (!Array.isArray(state.commands) || !Array.isArray(state.committedEvents)) return false;
-  const commands = state.commands.map(record);
-  if (!commands.every(options.commandAllowed)) return false;
-  const events = state.committedEvents.map(record);
-  // Every event since the first must still be here, in order, so none is hidden.
-  if (typeof state.ackedSourceSeq !== "number" || !Number.isSafeInteger(state.ackedSourceSeq) ||
-      state.ackedSourceSeq < 0 || state.ackedSourceSeq > events.length) return false;
-  return events.every((event, index) => event.sourceSeq === index + 1 &&
-    preTurnEventIsSafe(event, options.allowedEventTypes));
+  return controlPlanePreTurnShapeRefusal(state, options) === null;
 }
 
 /**
@@ -218,6 +238,25 @@ const UNCONNECTED_AUTHORITY_IDENTITY_FIELDS = [
   "itemId",
 ] as const;
 
+export const UNCONNECTED_AUTHORITY_REFUSALS: readonly UnconnectedAuthorityRefusal[] = [
+  ...UNCONNECTED_AUTHORITY_CHECK_REFUSALS,
+  ...UNCONNECTED_AUTHORITY_IDENTITY_FIELDS.map(field => `identity_mismatch:${field}` as const),
+];
+
+const UNCONNECTED_AUTHORITY_TARGET_REFUSALS = [
+  "plugin_task", "target_not_remote_sandbox", "replacement_lease", "provider_lease_mismatch", "remote_cwd_mismatch",
+  "control_plane_root_missing", "control_plane_unreadable",
+] as const;
+
+export type UnconnectedAuthorityRelaunchRefusal =
+  | UnconnectedAuthorityRefusal
+  | typeof UNCONNECTED_AUTHORITY_TARGET_REFUSALS[number];
+
+export const UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS: readonly UnconnectedAuthorityRelaunchRefusal[] = [
+  ...UNCONNECTED_AUTHORITY_TARGET_REFUSALS,
+  ...UNCONNECTED_AUTHORITY_REFUSALS,
+];
+
 export type UnconnectedAuthorityIdentity = {
   runId: string;
   normalizedSessionId: string;
@@ -233,11 +272,13 @@ export type UnconnectedAuthorityIdentity = {
  * Stays fail-closed on adopted journals and never authorizes quarantining a saved session root.
  */
 export function runnerdStateHasNoTurnCommand(state: Record<string, unknown>): boolean {
-  return controlPlaneMatchesPreTurnShape(state, {
-    commandAllowed: command => PRE_TURN_COMMAND_TYPES.has(String(command.type)),
-    allowedEventTypes: NO_TURN_COMMAND_EVENT_TYPES,
-  });
+  return controlPlaneMatchesPreTurnShape(state, NO_TURN_COMMAND_SHAPE);
 }
+
+const NO_TURN_COMMAND_SHAPE = {
+  commandAllowed: (command: Record<string, unknown>) => PRE_TURN_COMMAND_TYPES.has(String(command.type)),
+  allowedEventTypes: NO_TURN_COMMAND_EVENT_TYPES,
+};
 
 /**
  * Proves this controller authority record belongs to the exact expected run/lease/turn
@@ -248,21 +289,30 @@ export function runnerdStateIsUnconnectedAuthority(
   state: Record<string, unknown>,
   expected: UnconnectedAuthorityIdentity,
 ): boolean {
-  if (!runnerdStateHasNoTurnCommand(state)) return false;
+  return unconnectedAuthorityRefusals(state, expected).length === 0;
+}
+
+export function unconnectedAuthorityRefusals(
+  state: Record<string, unknown>,
+  expected: UnconnectedAuthorityIdentity,
+): UnconnectedAuthorityRefusal[] {
+  const shape = controlPlanePreTurnShapeRefusal(state, NO_TURN_COMMAND_SHAPE);
+  if (shape) return [shape];
+  const refusals: UnconnectedAuthorityRefusal[] = [];
   const identity = record(state.identity);
-  if (UNCONNECTED_AUTHORITY_IDENTITY_FIELDS.some(
-    field => typeof expected[field] !== "string" || !expected[field] || identity[field] !== expected[field],
-  )) {
-    return false;
+  for (const field of UNCONNECTED_AUTHORITY_IDENTITY_FIELDS) {
+    if (typeof expected[field] !== "string" || !expected[field] || identity[field] !== expected[field]) {
+      refusals.push(`identity_mismatch:${field}`);
+    }
   }
   const events = state.committedEvents as unknown[];
-  const leases = record(state.leases);
   const tickets = Object.values(record(state.tickets)).map(record);
-  return state.connectionCount === 0
-    && state.ackedSourceSeq === 0
-    && events.length === 0
-    && Object.keys(leases).length === 0
-    && tickets.every(ticket => ticket.usedAt === null);
+  if (state.connectionCount !== 0) refusals.push("connected");
+  if (state.ackedSourceSeq !== 0) refusals.push("acked_events");
+  if (events.length !== 0) refusals.push("committed_events");
+  if (Object.keys(record(state.leases)).length !== 0) refusals.push("leases");
+  if (!tickets.every(ticket => ticket.usedAt === null)) refusals.push("ticket_used");
+  return refusals;
 }
 
 /** Collects every recorded process and process-group id so each can be proven gone. */

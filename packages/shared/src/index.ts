@@ -365,6 +365,7 @@ export {
   resolveConnectionMethodServerUrl,
   setPluginAppDefinitions,
 } from "./app-definitions.js";
+export { policyGovernsAgent } from "./tool-policy-audience.js";
 export {
   connectionSourceSlug,
   isPluginAppSlug,
@@ -1665,6 +1666,7 @@ export type {
   ToolConnectionTransport,
   ToolConnectionStatus,
   ToolConnectionKind,
+  ConnectionCredentialDestinations,
   VercelConnectCredentialReference,
   VercelConnectCredentialSummary,
   VercelConnectGrantReference,
@@ -1737,7 +1739,10 @@ export type {
   ToolProfileEntry,
   ToolProfileEntryEffect,
   ToolProfileEntrySelectorType,
+  ToolCatalogSummaryEntry,
   ToolProfileEffectiveSummary,
+  ToolProfileEffectiveSummaryView,
+  ToolProfileEffectiveConnectionsView,
   ToolProfileNewToolReviewDecision,
   ToolProfileNewToolReviewItem,
   ToolProfileNewToolsReview,
@@ -1767,6 +1772,8 @@ export type {
   McpConnectionCredentialRef,
   ToolApplication,
   ToolConnection,
+  ToolConnectionPermissionsView,
+  ToolConnectionPermissionsViewConfig,
   ToolCatalogEntry,
   ProviderToolIconEntry,
   ProviderToolIconsResponse,
@@ -1800,6 +1807,7 @@ export type {
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
   RoutineListItem,
+  RoutineAutocompleteItem,
   JsonSchema,
   PluginJobDeclaration,
   PluginWebhookDeclaration,
@@ -1819,6 +1827,7 @@ export type {
   PluginManagedSkillResolution,
   PluginManagedResourceKind,
   PluginManagedResourceRef,
+  IssuePluginChatEmbed,
   PluginUiSlotDeclaration,
   PluginLauncherActionDeclaration,
   PluginLauncherRenderDeclaration,
@@ -2516,6 +2525,7 @@ export {
   connectionTokenSubjectSchema,
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   replaceDedicatedAccountAgentsSchema,
   DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,
@@ -3163,6 +3173,7 @@ export * from "./mcp-setup.js";
 export * from "./money.js";
 export * from "./accounting.js";
 export * from "./ai-provider-routing.js";
+export * from "./ai-provider-plugin.js";
 export { aiConnectionRouterSlug, aiConnectionRouterAppDefinition, aiConnectionRouterPluginKey } from "./ai-connection-router.js";
 export { isAppAggregator, aggregatorManagementUrl, aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema, type AggregatorAppSnapshot, type AggregatorAppsResponse, type ArcadeDiscoverySetupInput } from "./aggregator-apps.js";
 
@@ -3276,3 +3287,6 @@ export * from "./oauth-code-input.js";
 export * from "./types/records.js";
 export * from "./validators/records.js";
 export * from "./records-schema.js";
+export * from "./types/coordination.js";
+export * from "./validators/coordination.js";
+export * from "./coordination-cel.js";

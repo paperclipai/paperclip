@@ -1,4 +1,6 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
+import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import {
   deriveProjectDefaultWorkspaceBinding,
@@ -337,7 +339,7 @@ function preserveWorkspaceMetadataForPatch(
     }
   }
   const coreOwnedKeys = ["workspaceProviderFresh", "runnerTaskFreshWorkspace", "runnerTaskWorkspaceOwner", TERMINAL_WORKSPACE_RETRY_KEY,
-    TERMINAL_WORKSPACE_HOLD_KEY] as const;
+    TERMINAL_WORKSPACE_HOLD_KEY, PENDING_FOLDER_NOTICE_KEY] as const;
   if (patch.metadata !== undefined && (patch.metadata !== null || coreOwnedKeys.some(key => current.metadata?.[key] !== undefined))) {
     nextPatch.metadata = { ...(nextPatch.metadata ?? patch.metadata) };
     for (const key of coreOwnedKeys) {
@@ -517,7 +519,10 @@ function readNullableString(value: unknown): string | null {
 
 function cloneRecord(value: unknown): Record<string, unknown> | null {
   if (!isRecord(value)) return null;
-  return { ...value };
+  if (Object.prototype.hasOwnProperty.call(value, "__proto__")) {
+    return { ...value };
+  }
+  return Object.assign({}, value);
 }
 
 function assigneeMatchesExecutionPrincipal(input: {
@@ -1436,6 +1441,7 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
   companyId: string,
   rows: ExecutionWorkspaceRow[],
 ) {
+  if (rows.length === 0) return new Map<string, Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }>>();
   const inheritedRows = rows.filter((row) => usesInheritedProjectRuntimeServices(row));
   const projectWorkspaceIds = inheritedRows
     .map((row) => row.projectWorkspaceId)
@@ -1447,11 +1453,13 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
       companyId,
       rows.map((row) => row.id),
     ),
-    listCurrentRuntimeServicesForProjectWorkspaces(
-      db,
-      companyId,
-      uniqueProjectWorkspaceIds,
-    ),
+    uniqueProjectWorkspaceIds.length > 0
+      ? listCurrentRuntimeServicesForProjectWorkspaces(
+          db,
+          companyId,
+          uniqueProjectWorkspaceIds,
+        )
+      : Promise.resolve(new Map<string, WorkspaceRuntimeServiceRow[]>()),
     uniqueProjectWorkspaceIds.length > 0
       ? db
           .select({
@@ -3292,6 +3300,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         .from(executionWorkspaces)
         .where(and(...conditions))
         .orderBy(desc(executionWorkspaces.lastUsedAt), desc(executionWorkspaces.createdAt));
+      if (rows.length === 0) return [];
       const runtimeServicesByWorkspaceId = await loadEffectiveRuntimeServicesByExecutionWorkspace(db, companyId, rows);
       // Collection reads are deliberately DB-only. Delivery-state hydration
       // inspects git and may resolve pull requests, so doing it for every row
@@ -4777,7 +4786,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       authorizationActor: AuthorizationActor;
     }): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
       const { issue, actor } = input;
-      const [boundSnapshot] = await db.select({ id: issues.id }).from(issues).where(and(
+      const [boundSnapshot] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(and(
         eq(issues.id, issue.id), eq(issues.companyId, issue.companyId),
         eq(issues.executionWorkspaceId, input.workspaceId),
         await issueReadSqlCondition(db, input.authorizationActor),
@@ -4786,6 +4795,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         eq(executionWorkspaces.id, input.workspaceId), eq(executionWorkspaces.companyId, issue.companyId),
         reopenableWorkspaceMode(),
       )).then(rows => rows[0] ?? null) : null;
+      const taskAgentId = boundSnapshot?.assigneeAgentId ?? actor.agentId;
       if (!authorizedSnapshot) return { ok: false, code: "not_reopenable", message: "Execution workspace is not reopenable" };
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: authorizedSnapshot.id });
       const sourceIssueId = authorizedSnapshot.sourceIssueId;
@@ -4880,6 +4890,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         });
       }
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: snapshot.id });
+      const folder = snapshot.providerRef ?? snapshot.cwd;
+      if (folder && await permittedHostFolder(folder, { companyId: issue.companyId, agentId: taskAgentId }) === null) {
+        return { ok: true, reopened: false, workspace: toExecutionWorkspace(snapshot),
+          generation: readExecutionWorkspaceLifecycleGeneration(snapshot.metadata) };
+      }
       let recipe: ReturnType<typeof readGitCacheRestoration> = null;
       const rebuildFailed = (step: WorkspaceReopenFailureStep, error: unknown, restoration = recipe !== null): ReopenClosedIsolatedExecutionWorkspaceResult => {
         const diagnostic = workspaceReopenDiagnostic(step, error);
@@ -5177,6 +5192,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             issue: row.sourceIssueId
               ? { id: row.sourceIssueId, identifier: null, title: row.name }
               : null,
+            taskAgentId,
             agent: {
               id: actor.agentId ?? null,
               name: actor.actorType === "user" ? "User" : "Agent",
@@ -5592,6 +5608,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const existing = toExecutionWorkspace(existingRow);
       if (!existing.sourceIssueId) {
         throw unprocessable("Execution workspace needs a source issue before Paperclip can audit branch reconciliation");
+      }
+
+      const reconcilePath = existing.providerRef ?? existing.cwd;
+      if (reconcilePath && (await permittedHostFolder(reconcilePath, { companyId: existing.companyId })) === null) {
+        throw unprocessable("This instance keeps workspace jobs inside the managed sandbox.", {
+          code: "managed_sandbox_host_command_unavailable",
+        });
       }
 
       const inspection = await inspectExecutionWorkspaceBranchForReconcile(existing);

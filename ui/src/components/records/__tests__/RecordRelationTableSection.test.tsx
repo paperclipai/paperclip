@@ -12,6 +12,7 @@ import type {
 } from "@paperclipai/shared";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordRelationTableSection } from "@/components/records/RecordRelationTableSection";
+import { detailTitleClassName } from "@/lib/detailTypography";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -548,5 +549,299 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
 
     // Option index should not rebuild on pagination
     expect(optionIndexEntries).toBe(optionBuildsAfterPage1);
+  });
+
+  it("renders full-bleed horizontal scroll containers for relation tables in page mode, but not in drawer mode", async () => {
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const relatedSection = container.querySelector('section[aria-label="Related records"]');
+      expect(relatedSection?.textContent).toContain("D+0");
+    });
+
+    expect(container.querySelector(".record-page-layout")).not.toBeNull();
+
+    const relatedSection = container.querySelector('section[aria-label="Related records"]')!;
+    const pageTable = relatedSection.querySelector("table")!;
+    const pageScroller = pageTable.closest(".overflow-x-auto");
+    expect(pageScroller).not.toBeNull();
+    expect(pageScroller?.className).toContain("record-page-bleed");
+    expect(pageScroller?.querySelectorAll(".overflow-x-auto").length).toBe(0);
+    expect(pageTable.closest(".record-page-column")).toBeNull();
+
+    await render(
+      <RecordDetailContent
+        mode="drawer"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const drawerRelated = container.querySelector('section[aria-label="Related records"]');
+      expect(drawerRelated?.textContent).toContain("D+0");
+    });
+
+    expect(container.querySelector(".record-page-layout")).toBeNull();
+    const drawerRelated = container.querySelector('section[aria-label="Related records"]')!;
+    const drawerTable = drawerRelated.querySelector("table")!;
+    const drawerScroller = drawerTable.closest(".overflow-x-auto");
+    expect(drawerScroller).not.toBeNull();
+    expect(drawerRelated.querySelector(".record-page-bleed")).toBeNull();
+    expect(drawerRelated.querySelector(".record-page-bleed-track")).toBeNull();
+  });
+
+  it("aligns record header typography and flush-edge geometry across editable, edit-input, read-only, and drawer modes", async () => {
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const editableTitle = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === CAMPAIGN_RECORD.title,
+    );
+    expect(editableTitle).toBeDefined();
+    expect(editableTitle?.closest(".record-page-column")).not.toBeNull();
+    expect(editableTitle?.parentElement?.className).toContain("-mx-1.5");
+    expect(editableTitle?.className).toContain("block");
+    expect(editableTitle?.className).toContain("w-full");
+    expect(editableTitle?.className).toContain("px-1.5");
+    expect(editableTitle?.className).not.toContain("-mx-1.5");
+    for (const token of detailTitleClassName("page").split(" ")) {
+      expect(editableTitle?.className).toContain(token);
+    }
+
+    await act(async () => {
+      editableTitle?.click();
+    });
+
+    const editInput = container.querySelector('input[aria-label="Edit record title"]');
+    expect(editInput).not.toBeNull();
+    expect(editInput?.parentElement?.className).toContain("-mx-1.5");
+    expect(editInput?.className).toContain("px-1.5");
+    expect(editInput?.className).not.toContain("px-3");
+    expect(editInput?.className).not.toContain("md:text-sm");
+    for (const token of detailTitleClassName("page", { input: true }).split(" ")) {
+      expect(editInput?.className).toContain(token);
+    }
+
+    const readOnlyDatabase = {
+      id: "db-campaigns",
+      path: "marketing/campaigns",
+      name: "Campaigns",
+      effectivePermissions: {
+        read: true,
+        create: false,
+        update: false,
+        delete: false,
+        manage_schema: false,
+      },
+    };
+
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={readOnlyDatabase}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const heading = container.querySelector("h1");
+    expect(heading?.textContent).toBe(CAMPAIGN_RECORD.title);
+    expect(heading?.closest(".record-page-column")).not.toBeNull();
+    for (const token of detailTitleClassName("page").split(" ")) {
+      expect(heading?.className).toContain(token);
+    }
+
+    await render(
+      <RecordDetailContent
+        mode="drawer"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={readOnlyDatabase}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const drawerHeading = container.querySelector("h2");
+    expect(drawerHeading?.textContent).toBe(CAMPAIGN_RECORD.title);
+    for (const token of detailTitleClassName("drawer").split(" ")) {
+      expect(drawerHeading?.className).toContain(token);
+    }
+  });
+
+  it("skips target database and record queries for empty relation sections and reuses cache across drawer reopens", async () => {
+    const sharedQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // 1. Empty relation column (0 linked items) should not fetch targetDb or linked records.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={sharedQueryClient}>
+          <MemoryRouter>
+            <RecordRelationTableSection
+              companyId="company-1"
+              record={CAMPAIGN_RECORD}
+              column={CAMPAIGN_COLUMNS[1]!}
+              items={[]}
+              onLink={vi.fn()}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockRecordsApi.getDatabase).not.toHaveBeenCalled();
+    expect(mockRecordsApi.queryRecords).not.toHaveBeenCalled();
+
+    // 2. Populated relation section fetches targetDb + linkedRecords once.
+    const populatedNode = (
+      <QueryClientProvider client={sharedQueryClient}>
+        <MemoryRouter>
+          <RecordRelationTableSection
+            companyId="company-1"
+            record={CAMPAIGN_RECORD}
+            column={CAMPAIGN_COLUMNS[1]!}
+            items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+            onLink={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    await act(async () => {
+      root.render(populatedNode);
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("D+0");
+    });
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+
+    // 3. Unmount and remount (drawer close + reopen) reuses staleTime caches with 0 extra requests.
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(populatedNode);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("D+0");
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards AbortSignal to getDatabase and queryRecords and aborts in-flight requests on unmount", async () => {
+    let dbSignal: AbortSignal | undefined;
+    let querySignal: AbortSignal | undefined;
+
+    mockRecordsApi.getDatabase.mockImplementation(
+      (_companyId: string, _dbRef: string, params?: { signal?: AbortSignal }) => {
+        dbSignal = params?.signal;
+        return Promise.resolve(WAVES_DATABASE);
+      },
+    );
+    mockRecordsApi.queryRecords.mockImplementation(
+      (_companyId: string, _dbRef: string, _body: unknown, options?: { signal?: AbortSignal }) => {
+        querySignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    const freshClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={freshClient}>
+          <MemoryRouter>
+            <RecordRelationTableSection
+              companyId="company-1"
+              record={CAMPAIGN_RECORD}
+              column={CAMPAIGN_COLUMNS[1]!}
+              items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+              onLink={vi.fn()}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(querySignal).toBeInstanceOf(AbortSignal);
+    });
+
+    expect(dbSignal).toBeInstanceOf(AbortSignal);
+    expect(querySignal?.aborted).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+    expect(querySignal?.aborted).toBe(true);
   });
 });

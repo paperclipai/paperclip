@@ -25,7 +25,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import { RecordColumnIcon } from "./RecordPrimitives";
+import { recordDatabaseQueryOptions } from "@/pages/records/records-queries";
+import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
 import { RecordTableView } from "./RecordTableView";
 import {
   normalizeRecordViewSettings,
@@ -40,6 +41,7 @@ export interface RecordRelationTableSectionProps {
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
   disabled?: boolean;
+  fullBleed?: boolean;
   onLink: (columnKey: string, targetRecordId: string) => void;
   onOpenRecord?: (recordId: string) => void;
   /** Optional deterministic instrumentation callbacks for render-cost testing. */
@@ -84,6 +86,7 @@ export function RecordRelationTableSection({
   userLabels,
   agentLabels,
   disabled = false,
+  fullBleed = false,
   onLink,
   onOpenRecord,
   onOptionIndexEntry,
@@ -116,11 +119,12 @@ export function RecordRelationTableSection({
 
   const canAddMore = cardinality === "many" || items.length === 0;
 
-  const targetDbQuery = useQuery({
-    queryKey: queryKeys.records.database(companyId, targetDbRef),
-    queryFn: () => recordsApi.getDatabase(companyId, targetDbRef),
-    enabled: Boolean(companyId && targetDbRef && !hasOnlyRedactedItems),
-  });
+  const targetDbQuery = useQuery(
+    recordDatabaseQueryOptions(companyId, targetDbRef, {
+      enabled: !hasOnlyRedactedItems && visibleItems.length > 0,
+      staleTime: 5 * 60_000,
+    }),
+  );
   const targetDbQueryView = useQueryView(targetDbQuery);
 
   const targetDb = targetDbQuery.data ?? null;
@@ -184,24 +188,30 @@ export function RecordRelationTableSection({
       sorts: effectiveSorts,
     }),
     initialPageParam: undefined as string | undefined,
-    queryFn: async ({ pageParam }) => {
+    queryFn: async ({ pageParam, signal }) => {
       if (pairedFilterField) {
-        return recordsApi.queryRecords(companyId, targetDbRef, {
-          filters: [
-            {
-              field: pairedFilterField,
-              operator: "contains",
-              value: record.id,
-            },
-          ],
-          sorts: effectiveSorts,
-          limit: 100,
-          cursor: pageParam,
-        });
+        return recordsApi.queryRecords(
+          companyId,
+          targetDbRef,
+          {
+            filters: [
+              {
+                field: pairedFilterField,
+                operator: "contains",
+                value: record.id,
+              },
+            ],
+            sorts: effectiveSorts,
+            limit: 100,
+            cursor: pageParam,
+          },
+          { signal },
+        );
       }
       const list = await recordsApi.listRecords(companyId, targetDbRef, {
         limit: 100,
         cursor: pageParam,
+        signal,
       });
       const idSet = new Set(visibleItems.map((i) => i.id));
       return {
@@ -217,6 +227,8 @@ export function RecordRelationTableSection({
         visibleItems.length > 0 &&
         !collapsed,
     ),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const linkedRecordsQueryView = useQueryView(linkedRecordsQuery);
 
@@ -225,12 +237,15 @@ export function RecordRelationTableSection({
       q: linkSearch.trim(),
       picker: true,
     }),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       recordsApi.listRecords(companyId, targetDbRef, {
         q: linkSearch.trim() || undefined,
         limit: 25,
+        signal,
       }),
     enabled: Boolean(linkPopoverOpen && companyId && targetDbRef),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const candidates = useMemo(
@@ -484,12 +499,47 @@ export function RecordRelationTableSection({
   const targetDbLabel =
     targetDb?.name ?? column.relationTargetDatabaseName ?? column.name;
 
+  const tableView = (
+    <RecordTableView
+      databaseId={targetDb ? `rel:${record.databaseId}:${column.id}:${targetDb.id}` : undefined}
+      companyId={companyId}
+      records={resolvedRecords}
+      columns={tableColumns}
+      primaryTitleLabel={targetDb?.singularName || "Name"}
+      wrapContent={viewSettings.wrapContent}
+      scrollable={!fullBleed}
+      sorts={effectiveSorts}
+      readOnly={targetReadOnly}
+      userLabels={userLabels}
+      agentLabels={agentLabels}
+      nextCursor={linkedRecordsQuery.hasNextPage ? "more" : null}
+      loadingMore={linkedRecordsQuery.isFetchingNextPage}
+      onLoadMore={
+        linkedRecordsQuery.hasNextPage
+          ? () => {
+              void linkedRecordsQuery.fetchNextPage();
+            }
+          : undefined
+      }
+      uploadingFiles={uploadFilesMutation.isPending}
+      onSortColumn={targetDb ? handleSortColumn : undefined}
+      onOpenRecord={handleOpenRecord}
+      onUpdateProperty={handleUpdateProperty}
+      onLinkRelation={handleLinkNestedRelation}
+      onUnlinkRelation={handleUnlinkNestedRelation}
+      onUploadFiles={handleUploadFiles}
+      onRemoveAttachment={handleRemoveAttachment}
+      onOptionIndexEntry={onOptionIndexEntry}
+      onRowRender={onRowRender}
+    />
+  );
+
   return (
     <div
       aria-label={`${column.name} related records`}
       className="space-y-1.5"
     >
-      <div className="flex items-center justify-between gap-2 px-1">
+      <div className="record-page-column flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           {visibleItems.length > 0 ? (
             <button
@@ -599,23 +649,25 @@ export function RecordRelationTableSection({
       </div>
 
       {mutationError ? (
-        <div className="rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive">
+        <div className="record-page-column rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive">
           {mutationError}
         </div>
       ) : null}
 
       {readErrorView ? (
-        <QueryErrorState
-          size="inline"
-          error={readErrorView.error}
-          action={readErrorView.action}
-          onRetry={readErrorView.retry}
-          retrying={readErrorView.retrying}
-        />
+        <div className="record-page-column">
+          <QueryErrorState
+            size="inline"
+            error={readErrorView.error}
+            action={readErrorView.action}
+            onRetry={readErrorView.retry}
+            retrying={readErrorView.retrying}
+          />
+        </div>
       ) : null}
 
       {hasOnlyRedactedItems ? (
-        <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
+        <div className="record-page-column flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
           <Lock className="size-3 shrink-0" aria-hidden="true" />
           <span>
             Private database · {items.length}{" "}
@@ -623,50 +675,26 @@ export function RecordRelationTableSection({
           </span>
         </div>
       ) : visibleItems.length === 0 ? (
-        <p className="px-2 text-xs text-muted-foreground/60">
+        <p className="record-page-column px-2 text-xs text-muted-foreground/60">
           No linked {column.name.toLowerCase()}
         </p>
       ) : collapsed ? null : isTableLoading && fallbackRecords.length === 0 ? (
-        <div className="space-y-1.5 py-1">
+        <div className="record-page-column space-y-1.5 py-1">
           <Skeleton className="h-7 w-full" />
           <Skeleton className="h-8 w-full" />
         </div>
       ) : (
         <div className={cn(isTableLoading && "opacity-75 transition-opacity")}>
-          <RecordTableView
-            databaseId={targetDb ? `rel:${record.databaseId}:${column.id}:${targetDb.id}` : undefined}
-            companyId={companyId}
-            records={resolvedRecords}
-            columns={tableColumns}
-            primaryTitleLabel={targetDb?.singularName || "Name"}
-            wrapContent={viewSettings.wrapContent}
-            sorts={effectiveSorts}
-            readOnly={targetReadOnly}
-            userLabels={userLabels}
-            agentLabels={agentLabels}
-            nextCursor={linkedRecordsQuery.hasNextPage ? "more" : null}
-            loadingMore={linkedRecordsQuery.isFetchingNextPage}
-            onLoadMore={
-              linkedRecordsQuery.hasNextPage
-                ? () => {
-                    void linkedRecordsQuery.fetchNextPage();
-                  }
-                : undefined
-            }
-            uploadingFiles={uploadFilesMutation.isPending}
-            onSortColumn={targetDb ? handleSortColumn : undefined}
-            onOpenRecord={handleOpenRecord}
-            onUpdateProperty={handleUpdateProperty}
-            onLinkRelation={handleLinkNestedRelation}
-            onUnlinkRelation={handleUnlinkNestedRelation}
-            onUploadFiles={handleUploadFiles}
-            onRemoveAttachment={handleRemoveAttachment}
-            onOptionIndexEntry={onOptionIndexEntry}
-            onRowRender={onRowRender}
-          />
+          {fullBleed ? (
+            <RecordHorizontalScrollArea className="record-page-bleed">
+              <div className="record-page-bleed-track">{tableView}</div>
+            </RecordHorizontalScrollArea>
+          ) : (
+            tableView
+          )}
 
           {redactedCount > 0 ? (
-            <p className="mt-1 flex items-center gap-1 px-1.5 text-xs text-muted-foreground">
+            <p className="record-page-column mt-1 flex items-center gap-1 px-1.5 text-xs text-muted-foreground">
               <Lock className="size-3 shrink-0" aria-hidden="true" />
               <span>
                 +{redactedCount} private{" "}

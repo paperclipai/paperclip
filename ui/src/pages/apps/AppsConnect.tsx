@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
 import { aiProviderSetupPreset, type ToolConnectionCredentialSource } from "@paperclipai/shared";
 import { useCompany } from "@/context/CompanyContext";
-import { useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { consumeSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
 
 export { AccessStep, OAuthConnectStateScreen, type OAuthConnectPhase } from "@/features/connections/ConnectionSetupFlow";
@@ -36,10 +36,12 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   const loginView = useQueryView(login);
   const routedPreset = aiProviderSetupPreset(source);
   const preset = routedPreset?.provider === "google" ? undefined : routedPreset;
-  const aiReconnectRequested = Boolean(reconnectId && (preset || ["openai", "anthropic", "xai", "antigravity"].includes(source ?? "")));
-  const aiAccounts = useQuery({ queryKey: ["ai-connections", selectedCompanyId], queryFn: () => aiConnectionsApi.list(selectedCompanyId!), enabled: Boolean(selectedCompanyId && aiReconnectRequested) });
+  const pluginProviderRequested = Boolean(source?.startsWith("ai-provider-"));
+  const aiReconnectRequested = Boolean(reconnectId && (preset || pluginProviderRequested || ["openai", "anthropic", "xai", "antigravity"].includes(source ?? "")));
+  const aiAccounts = useQuery({ queryKey: ["ai-connections", selectedCompanyId], queryFn: () => aiConnectionsApi.list(selectedCompanyId!), enabled: Boolean(selectedCompanyId && (aiReconnectRequested || pluginProviderRequested)) });
   const aiAccountsView = useQueryView(aiAccounts);
   const aiReconnect = aiAccounts.data?.connections.find(c => c.id === reconnectId);
+  const pluginProvider = pluginProviderRequested ? aiAccounts.data?.pluginProviders?.find((p) => p.slug === source) : undefined;
   const pluginApp = isPluginAppSlug(source);
   const gallery = useQuery({ queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"), queryFn: () => toolsApi.listGallery(selectedCompanyId!), enabled: !!selectedCompanyId && (!!source?.startsWith("ai-router-") || pluginApp) });
   const galleryView = useQueryView(gallery);
@@ -87,19 +89,26 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
       environmentId={environmentId} hideName onCancel={() => navigate("/apps")}
       onComplete={binding => navigate(`/apps/${binding.connectionId}/permissions`)} />;
   }
-  if (aiReconnectRequested && (aiAccountsView.kind === "loading" || aiAccountsView.kind === "reconnecting")) return <p role="status">Loading connection…</p>;
-  if (aiReconnectRequested && aiAccountsView.kind === "error") return <p role="alert">Could not load this connection. Refresh to try again.</p>;
+  if ((aiReconnectRequested || pluginProviderRequested) && (aiAccountsView.kind === "loading" || aiAccountsView.kind === "reconnecting")) return <p role="status">Loading connection…</p>;
+  if ((aiReconnectRequested || pluginProviderRequested) && aiAccountsView.kind === "error") return <p role="alert">Could not load this connection. Refresh to try again.</p>;
   if (aiReconnectRequested && !aiReconnect) return <p role="alert">This connection is unavailable. Return to Connectors to choose an account.</p>;
-  if (selectedCompanyId && (preset || aiReconnect?.routing)) return (
+  if (pluginProviderRequested && !aiReconnect && (!pluginProvider || !pluginProvider.available)) {
+    return <div className="space-y-3">
+      <p role="alert">{pluginProvider?.reason || "This AI provider plugin is currently unavailable."}</p>
+      <Button asChild variant="ghost"><Link to="/apps">Back to Connectors</Link></Button>
+    </div>;
+  }
+  if (selectedCompanyId && (preset || pluginProvider || aiReconnect?.routing)) return (
     <AiProviderSetup
       key={reconnectId ?? source}
       companyId={selectedCompanyId}
       reconnect={aiReconnect}
       initialProvider={preset?.provider}
-      initialProtocol={preset?.protocol}
+      initialProtocol={preset?.protocol ?? pluginProvider?.protocol}
+      initialPluginKey={pluginProvider?.pluginKey}
       initialBaseUrl={preset?.baseUrl}
       initialModels={preset?.models}
-      providerLabel={preset?.label}
+      providerLabel={preset?.label ?? pluginProvider?.name}
       onCancel={() => navigate("/apps")}
       onComplete={binding => navigate(`/apps/${binding.connectionId}/permissions`)}
     />

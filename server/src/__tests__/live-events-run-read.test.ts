@@ -1,4 +1,4 @@
-import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
+import { readIssuePluginChatEmbeds, readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { secretSafeTaskTitle } from "../services/task-title-secrets.js";
 import { plugins, heartbeatRunEvents } from "@paperclipai/db";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -84,6 +84,77 @@ describe("live-event run read boundaries", () => {
     expect(await readTaskPanelActivations(db, randomUUID(), run.id)).toEqual([]);
     await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
     expect(await readTaskPanelActivations(db, companyId, run.id)).toEqual([]);
+  });
+
+  it("lists issue-scoped runner-authenticated plugin chat embeds across multiple runs and agents", async () => {
+    const companyId = randomUUID(), pluginKey = "example.chat-embed-live";
+    await db.insert(companies).values({ id: companyId, name: "Chat embeds", issuePrefix: "CHTEMB" });
+    const [agentA] = await db.insert(agents).values({ companyId, name: "Agent A", adapterType: "process" }).returning();
+    const [agentB] = await db.insert(agents).values({ companyId, name: "Agent B", adapterType: "process" }).returning();
+    const issueId = randomUUID(), otherIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Target task" },
+      { id: otherIssueId, companyId, title: "Other task" },
+    ]);
+    const [run1] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentA.id, scopeKind: "issue", issueId, status: "succeeded" }).returning();
+    const [run2] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentB.id, scopeKind: "issue", contextSnapshot: { issueId }, status: "running" }).returning();
+    const [otherRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentA.id, scopeKind: "issue", issueId: otherIssueId, status: "succeeded" }).returning();
+    await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        ui: {
+          slots: [
+            { type: "detailTab", id: "desktop", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/desktop/availability", activation: { namespace: "example.computer", activityKey: "desktop.used" }, preferInline: true } },
+            { type: "detailTab", id: "browser", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/browser/availability", activation: { namespace: "example.computer", activityKey: "view.opened" }, preferInline: true } },
+          ],
+        },
+      } as never,
+    });
+    const record = (runId: string, agentId: string, seq: number, activityKey: string, sourceKind = "runner") =>
+      db.insert(heartbeatRunEvents).values({
+        companyId,
+        agentId,
+        runId,
+        seq,
+        eventType: "runtime.activity.recorded",
+        payload: { prpEvent: { sourceKind, eventType: "runtime.activity.recorded", payload: { namespace: "example.computer", activityKey } } },
+      });
+    await record(run1.id, agentA.id, 1, "desktop.used");
+    await record(run1.id, agentA.id, 4, "view.opened");
+    await record(run1.id, agentA.id, 7, "view.opened");
+    await record(run2.id, agentB.id, 2, "desktop.used");
+    await record(run2.id, agentB.id, 3, "view.opened", "control_plane");
+    await record(otherRun.id, agentA.id, 1, "view.opened");
+    // Unrelated activities across multiple runs must be filtered before LIMIT 256 so older embeds never disappear.
+    await db.insert(heartbeatRunEvents).values(
+      Array.from({ length: 260 }, (_, idx) => ({
+        companyId,
+        agentId: idx % 2 === 0 ? agentA.id : agentB.id,
+        runId: idx % 2 === 0 ? run1.id : run2.id,
+        seq: 100 + idx,
+        eventType: "runtime.activity.recorded",
+        payload: {
+          prpEvent: {
+            sourceKind: "runner",
+            eventType: "runtime.activity.recorded",
+            payload: { namespace: "example.unrelated", activityKey: `noise.${idx}` },
+          },
+        },
+      })),
+    );
+
+    const embeds = await readIssuePluginChatEmbeds(db, companyId, issueId);
+    expect(embeds.map(({ runId, agentId, pluginKey: pk, slotId, lastSeq }) => ({ runId, agentId, pluginKey: pk, slotId, lastSeq }))).toEqual([
+      { runId: run1.id, agentId: agentA.id, pluginKey, slotId: "desktop", lastSeq: 1 },
+      { runId: run1.id, agentId: agentA.id, pluginKey, slotId: "browser", lastSeq: 7 },
+      { runId: run2.id, agentId: agentB.id, pluginKey, slotId: "desktop", lastSeq: 2 },
+    ]);
+    expect(await readIssuePluginChatEmbeds(db, randomUUID(), issueId)).toEqual([]);
+    await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
+    expect(await readIssuePluginChatEmbeds(db, companyId, issueId)).toEqual([]);
   });
 
   it("reads only run bindings and reauthorizes every delivery after revocation or deletion", async () => {
@@ -243,8 +314,44 @@ describe("live-event run read boundaries", () => {
         .toEqual(Array.from({ length: 100 }, (_, index) => index + 1));
       expect(first.delivered.filter(message => message.type === "heartbeat.run.event")).toHaveLength(100);
       expect(first.queries.length).toBeLessThanOrEqual(40);
+      expect(first.queries.filter((query) => /from "heartbeat_runs"\s+left join "issues"/i.test(query)).length).toBe(0);
+      expect(first.queries.filter((query) => query.includes('from "projects" where "projects"."id"')).length).toBe(0);
       await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant.id));
       expect((await burst(20)).delivered).toEqual([]);
+    } finally {
+      socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it("caches full membership rows on WS delivery so viewer write denials remain enforced", async () => {
+    const companyId = randomUUID(), viewer = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Viewer WS", issuePrefix: `VW${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: viewer, name: "Viewer", email: `${viewer}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: viewer, membershipRole: "viewer", status: "active" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Open task", visibility: "open" });
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: viewer, companyIds: [companyId] }),
+    });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+    const messages: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    try {
+      await once(socket, "open");
+      const marker = randomUUID();
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: marker, status: "idle" } });
+      await expect.poll(() => messages.some(message => message.payload.agentId === marker), { timeout: 10_000 }).toBe(true);
+      const decision = await authorizationService(db).decide({
+        actor: { type: "board", userId: viewer, source: "session", companyIds: [companyId] },
+        action: "tasks:assign",
+        resource: { type: "issue", companyId, issueId },
+      });
+      expect(decision.allowed).toBe(false);
     } finally {
       socket.terminate();
       await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));

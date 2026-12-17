@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Network, Monitor } from "lucide-react";
+import { Network, Monitor, Sparkles } from "lucide-react";
 import {
   aiConnectionCatalogSlug,
   aiProviderRoutingSchema,
@@ -80,6 +80,7 @@ export function AiProviderSetup({
   initialProtocol,
   initialBaseUrl,
   initialModels,
+  initialPluginKey,
   providerLabel,
   advancedOnly = false,
   providerGrid = false,
@@ -97,6 +98,7 @@ export function AiProviderSetup({
   initialProtocol?: AiProviderRouting["protocol"];
   initialBaseUrl?: string;
   initialModels?: ReadonlyArray<{ id: string; label?: string }>;
+  initialPluginKey?: string;
   providerLabel?: string;
   advancedOnly?: boolean;
   providerGrid?: boolean;
@@ -109,17 +111,22 @@ export function AiProviderSetup({
     binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>,
   ) => void;
 }) {
+  const [pluginKey, setPluginKey] = useState<string | undefined>(
+    reconnect?.routing?.kind === "plugin" ? reconnect.routing.pluginKey : initialPluginKey,
+  );
   const [provider, setProvider] = useState<ProviderChoice | undefined>(
     reconnect
       ? reconnect.routing?.kind === "gateway" ||
         reconnect.routing?.kind === "local" ||
         reconnect.routing?.kind === "bedrock"
         ? reconnect.routing.kind
-        : reconnect.provider
+        : reconnect.routing?.kind === "plugin"
+          ? undefined
+          : reconnect.provider
       : initialProvider,
   );
   const [step, setStep] = useState(
-    reconnect || initialProvider ? "connect" : "provider",
+    reconnect || initialProvider || initialPluginKey ? "connect" : "provider",
   );
   const [ownershipChoice, setOwnership] = useState<"personal" | "shared">();
   const [allAgentsChoice, setAllAgents] = useState<boolean>();
@@ -152,16 +159,24 @@ export function AiProviderSetup({
     queryFn: () => agentsApi.list(companyId),
   });
   const agentsView = useQueryView(agents);
-  const label = providerLabel ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
-  const advanced = reconnect ? Boolean(reconnect.routing) : ["openrouter", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const pluginProviders = accounts.data?.pluginProviders ?? [];
+  const selectedPlugin = pluginKey ? pluginProviders.find((p) => p.pluginKey === pluginKey) : undefined;
+  const isPluginProvider = Boolean(pluginKey);
+  const label = providerLabel ?? selectedPlugin?.name ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
+  const advanced = reconnect ? Boolean(reconnect.routing) : isPluginProvider || ["openrouter", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const effectiveProtocol = selectedPlugin?.protocol ?? (reconnect?.routing?.kind === "plugin" ? reconnect.routing.protocol : protocol);
   const nativeProvider: AiProvider =
-    provider === "bedrock"
-      ? "anthropic"
-      : provider === "gateway" || provider === "local"
-        ? protocol === "messages"
-          ? "anthropic"
-          : "openai"
-        : (provider ?? "openai");
+    isPluginProvider
+      ? effectiveProtocol === "messages"
+        ? "anthropic"
+        : "openai"
+      : provider === "bedrock"
+        ? "anthropic"
+        : provider === "gateway" || provider === "local"
+          ? protocol === "messages"
+            ? "anthropic"
+            : "openai"
+          : (provider ?? "openai");
   const name =
     reconnect?.name ??
     `${ownership === "personal" ? "My" : "Company"} ${
@@ -191,26 +206,37 @@ export function AiProviderSetup({
   };
   const save = useMutation({
     mutationFn: () => {
-      const routing =
-        reconnect?.routing ??
-        aiProviderRoutingSchema.parse({
-          kind: provider,
-          protocol: provider === "bedrock" ? "bedrock" : protocol,
-          auth: provider === "openrouter" ? "bearer" : auth,
-          ...(provider === "bedrock"
-            ? { region }
-            : provider === "gateway" || provider === "local"
-              ? { baseUrl }
-              : {}),
-          models: models
-            .split(",")
-            .map((id) => id.trim())
-            .filter(Boolean)
-            .map((id) => {
-              const preset = baseUrl === initialBaseUrl ? initialModels?.find((model) => model.id === id) : undefined;
-              return { id, ...(preset?.label ? { label: preset.label } : {}) };
-            }),
-        });
+      const routing = isPluginProvider
+        ? aiProviderRoutingSchema.parse({
+            kind: "plugin",
+            pluginKey,
+            protocol: effectiveProtocol,
+            auth: "bearer",
+            ...(selectedPlugin?.harnesses ? { harnesses: selectedPlugin.harnesses } : reconnect?.routing?.harnesses ? { harnesses: reconnect.routing.harnesses } : {}),
+            models: (selectedPlugin?.models ?? reconnect?.routing?.models ?? []).map((m) => ({
+              id: m.id,
+              ...(m.label ? { label: m.label } : {}),
+            })),
+          })
+        : reconnect?.routing ??
+          aiProviderRoutingSchema.parse({
+            kind: provider,
+            protocol: provider === "bedrock" ? "bedrock" : protocol,
+            auth: provider === "openrouter" ? "bearer" : auth,
+            ...(provider === "bedrock"
+              ? { region }
+              : provider === "gateway" || provider === "local"
+                ? { baseUrl }
+                : {}),
+            models: models
+              .split(",")
+              .map((id) => id.trim())
+              .filter(Boolean)
+              .map((id) => {
+                const preset = baseUrl === initialBaseUrl ? initialModels?.find((model) => model.id === id) : undefined;
+                return { id, ...(preset?.label ? { label: preset.label } : {}) };
+              }),
+          });
       return aiConnectionsApi.create(
         companyId,
         createAiConnectionSchema.parse({
@@ -222,7 +248,7 @@ export function AiProviderSetup({
           agentIds: [...agentIds],
           connectionId: reconnect?.id,
           routing,
-          ...(auth !== "none" ? { apiKey } : {}),
+          ...(!isPluginProvider && auth !== "none" ? { apiKey } : {}),
         }),
       );
     },
@@ -232,23 +258,49 @@ export function AiProviderSetup({
     },
   });
   function selectProvider(id: string) {
-    setProvider(id as ProviderChoice);
+    if (id.startsWith("plugin:")) {
+      const nextPluginKey = id.slice("plugin:".length);
+      const nextPlugin = pluginProviders.find((p) => p.pluginKey === nextPluginKey);
+      setPluginKey(nextPluginKey);
+      setProvider(undefined);
+      if (nextPlugin) setProtocol(nextPlugin.protocol);
+    } else {
+      setPluginKey(undefined);
+      setProvider(id as ProviderChoice);
+    }
     setStep("connect");
     setApiKey("");
     setAuth("bearer");
     save.reset();
   }
   function choices(advancedFilter?: boolean) {
-    const options = providers
-      .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
-      .map(p => ({
-        ...p,
-        icon: p.id === "gateway" || p.id === "local" ? (
-          <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
-            {p.id === "gateway" ? <Network className="size-5" /> : <Monitor className="size-5" />}
-          </span>
-        ) : <AppLogo name={p.name} brandKey={aiConnectionCatalogSlug(p.id)} />,
-      }));
+    const pluginOptions = advancedFilter === true
+      ? []
+      : pluginProviders
+          .filter((p) => p.available)
+          .map((p) => ({
+            id: `plugin:${p.pluginKey}`,
+            name: p.name,
+            description: p.description,
+            icon: (
+              <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
+                <Sparkles className="size-5" />
+              </span>
+            ),
+          }));
+    const options = [
+      ...pluginOptions,
+      ...providers
+        .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
+        .map(p => ({
+          ...p,
+          icon: p.id === "gateway" || p.id === "local" ? (
+            <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
+              {p.id === "gateway" ? <Network className="size-5" /> : <Monitor className="size-5" />}
+            </span>
+          ) : <AppLogo name={p.name} brandKey={aiConnectionCatalogSlug(p.id)} />,
+        })),
+    ];
     if (providerGrid) return (
       <div role="list" aria-label="Model providers" className="grid gap-2 sm:grid-cols-2">
         {options.map(p => <PluginTile key={p.id} slug={p.id} name={p.name}
@@ -277,11 +329,11 @@ export function AiProviderSetup({
     <ConnectionAccessDefaults
       flat={providerGrid}
       companyId={companyId}
-      extra={advanced ? modelSettings : undefined}
+      extra={advanced && !isPluginProvider ? modelSettings : undefined}
       agents={agents.data ?? []}
-      sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
+      sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: isPluginProvider || auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
       capabilities={{ canCreateOrganizationGrant: canManageConnections, canSetCompanyInstall: canManageConnections }}
-      authKind={auth === "none" ? "none" : "api_key"}
+      authKind={isPluginProvider || auth === "none" ? "none" : "api_key"}
       grantKind={ownership === "shared" ? "organization" : "user"}
       grantKinds={["user", "organization"]}
       setGrantKind={kind => setOwnership(kind === "organization" ? "shared" : "personal")}
@@ -293,7 +345,7 @@ export function AiProviderSetup({
       notice={!canManageConnections ? ["Only a connection manager can share this credential with everyone or give every agent access."] : undefined}
     />
   ) : undefined;
-  const cancel = () => reconnect || initialProvider ? onCancel() : setStep("provider");
+  const cancel = () => reconnect || initialProvider || initialPluginKey ? onCancel() : setStep("provider");
   if (!reconnect && (accounts.isPending || accountsView.kind === "reconnecting")) return <p role="status">Loading connection permissions…</p>;
   if (!reconnect && accountsView.kind === "error") return <QueryErrorState error={accounts.error} action="load connection permissions" onRetry={accountsView.retry} retrying={accountsView.isFetching} />;
   return (
@@ -353,7 +405,31 @@ export function AiProviderSetup({
             save.mutate();
           }}
         >
-          {providerGrid && provider && <AccountProviderTiles source={{ id: provider, label, icon: provider === "gateway" ? <Network /> : provider === "local" ? <Monitor /> : <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider)} /> }} mode={provider === "gateway" || provider === "local" ? "advanced" : "api"} onOtherModels={cancel} />}
+          {providerGrid && (provider || isPluginProvider) && <AccountProviderTiles source={{ id: isPluginProvider ? `plugin:${pluginKey}` : provider!, label, icon: isPluginProvider ? <Sparkles /> : provider === "gateway" ? <Network /> : provider === "local" ? <Monitor /> : <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider!)} /> }} mode={isPluginProvider || provider === "gateway" || provider === "local" ? "advanced" : "api"} onOtherModels={cancel} />}
+          {isPluginProvider && (
+            <div className="space-y-3 rounded-lg border border-border/70 bg-muted/30 p-4 text-sm">
+              <p className="text-muted-foreground">
+                {selectedPlugin?.description || "Managed credentials are supplied automatically by this AI provider plugin."}
+              </p>
+              {selectedPlugin && !selectedPlugin.available && (
+                <p role="alert" className="text-destructive">
+                  {selectedPlugin.reason || "This provider is currently unavailable."}
+                </p>
+              )}
+              {(selectedPlugin?.models ?? reconnect?.routing?.models ?? []).length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-muted-foreground">Available models</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(selectedPlugin?.models ?? reconnect?.routing?.models ?? []).map((model) => (
+                      <span key={model.id} className="rounded-md border border-border bg-background px-2 py-0.5 text-xs">
+                        {model.label || model.id}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
           {(provider === "gateway" || provider === "local") && (
             <>
               <label className="block space-y-2 text-xs text-muted-foreground">
@@ -410,7 +486,7 @@ export function AiProviderSetup({
               />
             </label>
           )}
-          {provider !== "openrouter" && (
+          {!isPluginProvider && provider !== "openrouter" && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -442,7 +518,7 @@ export function AiProviderSetup({
             </label>
           )}
           {
-            auth !== "none" && (
+            !isPluginProvider && auth !== "none" && (
               <label className="block space-y-2 text-xs text-muted-foreground">
                 API key
                 <Input
@@ -455,7 +531,7 @@ export function AiProviderSetup({
               </label>
             )
           }
-          {reconnect && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
+          {reconnect && !isPluginProvider && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
           <p className="text-xs text-muted-foreground">
             Test the connection with your chosen model in the agent’s execution
             environment after connecting.
@@ -482,7 +558,7 @@ export function AiProviderSetup({
               disabled={
                 save.isPending || accounts.isPending || accountsView.kind === "reconnecting" || accountsView.kind === "error" ||
                 (!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0) ||
-                (auth !== "none" && !apiKey.trim())
+                (isPluginProvider ? Boolean(selectedPlugin && !selectedPlugin.available) : (auth !== "none" && !apiKey.trim()))
               }
             >
               {save.isPending

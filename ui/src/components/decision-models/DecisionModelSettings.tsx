@@ -91,7 +91,12 @@ export function DecisionModelSettingsView({ settings, choices, saving, testing, 
 export function DecisionModelSettingsSection({ companyId }: { companyId: string }) {
   const client = useQueryClient();
   const key = ["decision-model", companyId];
-  const query = useQuery({ queryKey: key, queryFn: () => decisionModelsApi.settings(companyId) });
+  const query = useQuery({
+    queryKey: key,
+    queryFn: () => decisionModelsApi.settings(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
   const view = useQueryView(query);
   const [adding, setAdding] = useState(false);
   const [provider, setProvider] = useState<DecisionProvider | null>(null);

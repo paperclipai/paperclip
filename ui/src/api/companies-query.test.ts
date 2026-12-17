@@ -24,6 +24,10 @@ vi.mock("./companies", () => ({
 }));
 
 describe("companyListQueryOptions", () => {
+  it("sets an explicit 2-minute staleTime so route transitions do not refetch the root company list every 30s", () => {
+    expect((companyListQueryOptions("user-1") as { staleTime?: number }).staleTime).toBe(2 * 60_000);
+  });
+
   it.each([401, 403])("treats %s company-list failures as unauthorized bootstrap state", async (status) => {
     mockCompaniesApi.list.mockRejectedValueOnce(new ApiError("User access required", status, { error: "User access required" }));
 

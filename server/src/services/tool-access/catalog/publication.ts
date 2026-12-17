@@ -5,6 +5,7 @@ function pluginDeclaredRisk(descriptor: { annotations?: Record<string, unknown> 
   const declared = descriptor.annotations?.paperclipRisk;
   return declared === "read" || declared === "write" || declared === "destructive" ? declared : "write";
 }
+import { ADD_APP_URL, CREDENTIAL_DESTINATION_CHANGED } from "../../connection-credential-destination.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { createToolRuntimeSlots } from "../runtime/slots.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
@@ -129,7 +130,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       });
       throw retainMcpConnectionFailure(error, new HttpError(healthFailureHttpStatus(failure), failure.message, {
         code: failure.code,
-        setupUrl: connectionSetupUrl(connection),
+        setupUrl: failure.code === CREDENTIAL_DESTINATION_CHANGED ? ADD_APP_URL : connectionSetupUrl(connection),
         reconnectUrl: connectionReconnectUrl(connection),
         ...unreachableServerRemediation(error, actor),
       }));

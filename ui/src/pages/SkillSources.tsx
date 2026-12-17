@@ -10,6 +10,7 @@ import { RefreshCw, Plus, ExternalLink, Check, Lock, GitBranch, FileText, MoreVe
 import { parseGitHubSkillRepositoryUrl, type SkillSourceDisconnectRequest, type SkillSource, type SkillSourceDiscovery, type SkillSourceRefreshResult, type SkillSourceScanProgress } from '@paperclipai/shared';
 import { Link, useNavigate, useParams } from '@/lib/router';
 import { useCompany } from '@/context/CompanyContext';
+import { trackSkillsSurfaceViewed } from '@/lib/analytics/skills-analytics';
 import { useBreadcrumbs } from '@/context/BreadcrumbContext';
 import { queryKeys } from '@/lib/queryKeys';
 import { skillSourcesApi } from '@/api/skillSources';
@@ -19,6 +20,8 @@ import { QueryErrorState, useQueryView } from '@/components/QueryView';
 import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from '@/components/ui/command';
 import { appSourceConnectHref } from './apps/app-connect-policy';
 import { Button } from '@/components/ui/button';
+import { InlineBanner } from '@/components/InlineBanner';
+import { RECOMMENDED_MAX_PINNED_SKILLS } from './agent-skills/AgentSkillsTab';
 import { Input } from '@/components/ui/input';
 import { RadioCardGroup } from '@/components/ui/radio-card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -46,6 +49,7 @@ export function SkillSources() {
   const [disconnectSource, setDisconnectSource] = useState<SkillSource | null>(null);
   const companyId = selectedCompanyId ?? '';
   useEffect(() => { setBreadcrumbs([{ label: 'Skills', href: '/skills' }, { label: 'Sources' }]); }, [setBreadcrumbs]);
+  useEffect(() => { trackSkillsSurfaceViewed({ surface: 'sources' }); }, []);
   const query = useQuery({ queryKey: sourceKey(companyId), queryFn: () => skillSourcesApi.list(companyId), enabled: Boolean(companyId), refetchInterval: 5000 });
   const repairSource = query.data?.find(source => source.id === repairSourceId);
   const branchSource = query.data?.find(source => source.id === branchSourceId);
@@ -372,6 +376,11 @@ function SourceDialog({ companyId, source, onClose, onSaved }: {
           {candidates[0] && <Button variant="outline" size="sm" onClick={() => setPreview({ skill: candidates[0]!, repository: true })}><FileText className="size-4" />View {repositoryPackage?.files.length ?? 0} {repositoryPackage?.files.length === 1 ? 'file' : 'files'}</Button>}
         </> : null}
         {selectionTree}
+        {selectedCount > RECOMMENDED_MAX_PINNED_SKILLS ? (
+          <InlineBanner tone="warning" compact>
+            {selectedCount} skills selected. Imported skills stay in the company library (discoverable on demand by supported Paperclip Runner agents) — if you assign them to an agent later, keep always-on skills to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
+          </InlineBanner>
+        ) : null}
         <SkillImportWarnings warnings={warnings} />
       </div>}
       {error && <p role="alert" className="text-sm text-destructive">{describeError(error).body}{' '}<Link onClick={rememberReturn} to={connectHref} className="underline">Connect a GitHub account</Link></p>}

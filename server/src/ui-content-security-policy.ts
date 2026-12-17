@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Response } from "express";
 import { BROWSER_USE_LIVE_VIEW_ORIGIN } from "@paperclipai/shared";
+import { resolveBrowserTracingConfig } from "./browser-tracing-config.js";
 import { resolveSentryDsns } from "./sentry-dsn.js";
 
 /**
@@ -15,7 +16,8 @@ import { resolveSentryDsns } from "./sentry-dsn.js";
  * - Images may come from any https origin: avatars, connector logos and
  *   Markdown images are hosted wherever their owners put them.
  * - Network: same origin, `wss:` for the voice media transport (its server
- *   address is assigned per call), and the browser error-reporting endpoint.
+ *   address is assigned per call), and the browser error-reporting and
+ *   performance-tracing endpoints.
  * - Frames: same origin (plugin pages, sandboxed previews) and the Browser
  *   Use live viewer.
  *
@@ -50,6 +52,8 @@ export interface UiCspOptions {
   extraSources?: Readonly<Record<string, readonly string[]>>;
   /** Browser error-reporting DSN; its origin is added to connect-src. */
   sentryDsn?: string | null;
+  /** Browser performance-tracing OTLP endpoint URL; its origin is added to connect-src. */
+  browserTracesUrl?: string | null;
   /** Dev-server origins (Vite HMR websocket). */
   devConnectSources?: readonly string[];
 }
@@ -116,6 +120,7 @@ function originOf(url: string | null | undefined): string | undefined {
 export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions): string {
   const extra = options.extraSources ?? {};
   const sentryOrigin = originOf(options.sentryDsn);
+  const browserTracesOrigin = originOf(options.browserTracesUrl);
   const directive = (name: string, ...sources: Array<string | undefined | false>) => {
     const values = [...new Set([...sources.filter((s): s is string => Boolean(s)), ...(extra[name] ?? [])])];
     return `${name} ${values.join(" ")}`;
@@ -129,7 +134,15 @@ export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions
     directive("font-src", "'self'", "data:"),
     directive("media-src", "'self'", "data:", "blob:"),
     // registry.npmjs.org: the adapter manager reads public package versions.
-    directive("connect-src", "'self'", "wss:", "https://registry.npmjs.org", sentryOrigin, ...(options.devConnectSources ?? [])),
+    directive(
+      "connect-src",
+      "'self'",
+      "wss:",
+      "https://registry.npmjs.org",
+      sentryOrigin,
+      browserTracesOrigin,
+      ...(options.devConnectSources ?? []),
+    ),
     directive("frame-src", "'self'", BROWSER_USE_LIVE_VIEW_ORIGIN),
     directive("worker-src", "'self'", "blob:"),
     "manifest-src 'self'",
@@ -186,6 +199,8 @@ export function applyUiContentSecurityPolicy(
     nonce,
     extraSources: configuredExtraSources(env),
     sentryDsn: resolveSentryDsns(env).frontend,
+    // Silent warning callback: `/api/auth/get-session` logs any invalid setting once.
+    browserTracesUrl: resolveBrowserTracingConfig(env, () => {})?.tracesUrl,
     devConnectSources: options.devConnectSources,
   });
   res.setHeader(

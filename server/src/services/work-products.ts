@@ -208,6 +208,52 @@ export function reconcileRuntimeServiceWorkProducts(
   });
 }
 
+type WorkProductWithRuntimeServiceRow = {
+  product: IssueWorkProductRow;
+  runtimeService: {
+    id: string;
+    url: string | null;
+    status: string;
+    healthStatus: string;
+  } | null;
+};
+
+function reconcileJoinedWorkProductRows(
+  rows: WorkProductWithRuntimeServiceRow[],
+): IssueWorkProduct[] {
+  if (rows.length === 0) return [];
+  const products = rows.map((row) => toIssueWorkProduct(row.product));
+  const hasRuntimeServiceProduct = products.some(
+    (product) => product.type === "runtime_service" && Boolean(product.runtimeServiceId),
+  );
+  if (!hasRuntimeServiceProduct) return products;
+  const liveRuntimeServices = rows
+    .map((row) => row.runtimeService)
+    .filter(
+      (service): service is NonNullable<WorkProductWithRuntimeServiceRow["runtimeService"]> =>
+        Boolean(service?.id),
+    );
+  return reconcileRuntimeServiceWorkProducts(products, liveRuntimeServices);
+}
+
+const workProductWithRuntimeServiceSelect = {
+  product: issueWorkProducts,
+  runtimeService: {
+    id: workspaceRuntimeServices.id,
+    url: workspaceRuntimeServices.url,
+    status: workspaceRuntimeServices.status,
+    healthStatus: workspaceRuntimeServices.healthStatus,
+  },
+};
+
+function runtimeServiceJoinCondition() {
+  return and(
+    eq(issueWorkProducts.type, "runtime_service"),
+    eq(workspaceRuntimeServices.id, issueWorkProducts.runtimeServiceId),
+    eq(workspaceRuntimeServices.companyId, issueWorkProducts.companyId),
+  );
+}
+
 export function workProductService(
   db: Db,
   opts: {
@@ -236,29 +282,41 @@ export function workProductService(
       return byIssue;
     },
 
-    listForIssue: async (issueId: string, options: { refreshPullRequests?: boolean } = {}) => {
-      // Both selects are read-only, so a dropped or timed-out pooled
-      // connection can replay them. The pull-request refresh is not replayed.
+    listForIssues: async (companyId: string, issueIds: readonly string[]) => {
+      const uniqueIds = [...new Set(issueIds)];
+      const byIssue = new Map<string, IssueWorkProduct[]>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
       const rows = await retryIdempotentDatabaseOperation(() => db
-        .select()
+        .select(workProductWithRuntimeServiceSelect)
         .from(issueWorkProducts)
-        .where(eq(issueWorkProducts.issueId, issueId))
+        .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+        .where(and(
+          eq(issueWorkProducts.companyId, companyId),
+          inArray(issueWorkProducts.issueId, uniqueIds),
+        ))
         .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
-      const products = rows.map(toIssueWorkProduct);
-      const runtimeServiceIds = products
-        .map((product) => (product.type === "runtime_service" ? product.runtimeServiceId : null))
-        .filter((value): value is string => Boolean(value));
-      const reconciled = runtimeServiceIds.length === 0
-        ? products
-        : reconcileRuntimeServiceWorkProducts(products, await retryIdempotentDatabaseOperation(() => db
-            .select({
-              id: workspaceRuntimeServices.id,
-              url: workspaceRuntimeServices.url,
-              status: workspaceRuntimeServices.status,
-              healthStatus: workspaceRuntimeServices.healthStatus,
-            })
-            .from(workspaceRuntimeServices)
-            .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)]))));
+      const reconciled = reconcileJoinedWorkProductRows(rows);
+      for (const product of reconciled) {
+        byIssue.get(product.issueId)?.push(product);
+      }
+      return byIssue;
+    },
+
+    listForIssue: async (
+      issueId: string,
+      options: { refreshPullRequests?: boolean; companyId?: string } = {},
+    ) => {
+      // The select is read-only, so a dropped or timed-out pooled connection
+      // can replay it. The pull-request refresh is not replayed.
+      const rows = await retryIdempotentDatabaseOperation(() => db
+        .select(workProductWithRuntimeServiceSelect)
+        .from(issueWorkProducts)
+        .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+        .where(options.companyId
+          ? and(eq(issueWorkProducts.companyId, options.companyId), eq(issueWorkProducts.issueId, issueId))
+          : eq(issueWorkProducts.issueId, issueId))
+        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
+      const reconciled = reconcileJoinedWorkProductRows(rows);
       return options.refreshPullRequests
         ? refreshPullRequestWorkProductMetadata(reconciled, resolvePullRequestDetails)
         : reconciled;

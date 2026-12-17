@@ -20,6 +20,24 @@
       ]
     },
     {
+      "slug": "abstractapi",
+      "provider": "Abstract API",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/abstractapi.png"
+    },
+    {
+      "slug": "activepieces",
+      "provider": "Activepieces",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/activepieces.svg"
+    },
+    {
+      "slug": "aftership",
+      "provider": "AfterShip",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/aftership.png"
+    },
+    {
       "slug": "agentmail",
       "provider": "AgentMail",
       "catalogVisible": true,
@@ -37,6 +55,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/algolia.svg",
       "darkAsset": "/brands/apps/algolia-dark.svg"
+    },
+    {
+      "slug": "alpha-vantage",
+      "provider": "Alpha Vantage",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/alpha-vantage.svg",
+      "darkAsset": "/brands/apps/alpha-vantage-dark.svg"
     },
     {
       "slug": "amplitude",
@@ -69,10 +94,22 @@
       "sourceUrl": "https://docs.apify.com/img/apify_logo.svg"
     },
     {
+      "slug": "apilayer-numverify",
+      "provider": "Numverify",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/apilayer-numverify.png"
+    },
+    {
       "slug": "apollo",
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "appwrite",
+      "provider": "Appwrite",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/appwrite.svg"
     },
     {
       "slug": "arcade",
@@ -121,6 +158,12 @@
       "darkAsset": "/brands/apps/basecamp-dark.svg"
     },
     {
+      "slug": "baserow",
+      "provider": "Baserow",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/baserow.png"
+    },
+    {
       "slug": "bedrock",
       "provider": "Amazon Bedrock",
       "catalogVisible": true,
@@ -159,6 +202,12 @@
       "darkAsset": "/brands/apps/braintrust-dark.png"
     },
     {
+      "slug": "brandfetch",
+      "provider": "Brandfetch",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/brandfetch.png"
+    },
+    {
       "slug": "brevo",
       "provider": "Brevo",
       "catalogVisible": true,
@@ -186,6 +235,12 @@
       "localAsset": "/brands/apps/browserbase.svg"
     },
     {
+      "slug": "browserless",
+      "provider": "Browserless",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/browserless.png"
+    },
+    {
       "slug": "buffer",
       "provider": "Buffer",
       "catalogVisible": true,
@@ -193,10 +248,28 @@
       "darkAsset": "/brands/apps/buffer-dark.svg"
     },
     {
+      "slug": "bugsnag",
+      "provider": "Bugsnag",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/bugsnag.png"
+    },
+    {
       "slug": "buildkite",
       "provider": "Buildkite",
       "catalogVisible": true,
       "localAsset": "/brands/apps/buildkite.svg"
+    },
+    {
+      "slug": "bunny-net",
+      "provider": "Bunny.net",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/bunny-net.png"
+    },
+    {
+      "slug": "buttondown",
+      "provider": "Buttondown",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/buttondown.png"
     },
     {
       "slug": "cal-com",
@@ -230,6 +303,12 @@
       "localAsset": "/brands/apps/canva.png"
     },
     {
+      "slug": "capsule-crm",
+      "provider": "Capsule CRM",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/capsule-crm.png"
+    },
+    {
       "slug": "chartmogul",
       "provider": "ChartMogul",
       "catalogVisible": true,
@@ -240,6 +319,12 @@
       "provider": "Chat Completions API",
       "catalogVisible": true,
       "localAsset": "/brands/apps/api-key-generic.svg"
+    },
+    {
+      "slug": "checkly",
+      "provider": "Checkly",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/checkly.png"
     },
     {
       "slug": "circleback",
@@ -273,6 +358,25 @@
       "localAsset": "/brands/apps/clickup.png"
     },
     {
+      "slug": "clinicaltrials-gov",
+      "provider": "ClinicalTrials.gov",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/clinicaltrials-gov.png",
+      "darkAsset": "/brands/apps/clinicaltrials-gov-dark.png"
+    },
+    {
+      "slug": "clockify",
+      "provider": "Clockify",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/clockify.svg"
+    },
+    {
+      "slug": "cloudconvert",
+      "provider": "CloudConvert",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/cloudconvert.png"
+    },
+    {
       "slug": "cloudflare",
       "provider": "Cloudflare",
       "catalogVisible": true,
@@ -298,6 +402,18 @@
       "localAsset": "/brands/apps/cognee.png"
     },
     {
+      "slug": "coingecko",
+      "provider": "CoinGecko",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/coingecko.svg"
+    },
+    {
+      "slug": "coinmarketcap",
+      "provider": "CoinMarketCap",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/coinmarketcap.png"
+    },
+    {
       "slug": "composio",
       "provider": "Composio",
       "catalogVisible": true,
@@ -312,6 +428,12 @@
       "darkAsset": "/brands/apps/context7-dark.svg"
     },
     {
+      "slug": "convertapi",
+      "provider": "ConvertAPI",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/convertapi.png"
+    },
+    {
       "slug": "convex",
       "provider": "Convex",
       "catalogVisible": true,
@@ -322,6 +444,42 @@
       "provider": "Copper",
       "catalogVisible": true,
       "localAsset": "/brands/apps/copper.png"
+    },
+    {
+      "slug": "courier",
+      "provider": "Courier",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/courier.png"
+    },
+    {
+      "slug": "cron-job-org",
+      "provider": "cron-job.org",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/cron-job-org.svg"
+    },
+    {
+      "slug": "cronitor",
+      "provider": "Cronitor",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/cronitor.png"
+    },
+    {
+      "slug": "crossref",
+      "provider": "Crossref",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/crossref.svg"
+    },
+    {
+      "slug": "crowdin",
+      "provider": "Crowdin",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/crowdin.png"
+    },
+    {
+      "slug": "currencyfreaks",
+      "provider": "CurrencyFreaks",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/currencyfreaks.png"
     },
     {
       "slug": "customer-io",
@@ -353,6 +511,31 @@
       "provider": "Deepgram",
       "catalogVisible": true,
       "localAsset": "/brands/apps/deepgram.svg"
+    },
+    {
+      "slug": "deepnote",
+      "provider": "Deepnote",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/deepnote.svg"
+    },
+    {
+      "slug": "descope",
+      "provider": "Descope",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/descope.png"
+    },
+    {
+      "slug": "dev-to",
+      "provider": "DEV.to",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/dev-to.svg",
+      "darkAsset": "/brands/apps/dev-to-dark.svg"
+    },
+    {
+      "slug": "diffbot",
+      "provider": "Diffbot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/diffbot.png"
     },
     {
       "slug": "discord",
@@ -387,10 +570,28 @@
       "localAsset": "/brands/apps/dropbox.svg"
     },
     {
+      "slug": "dub",
+      "provider": "Dub",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/dub.png"
+    },
+    {
+      "slug": "e2b",
+      "provider": "E2B",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/e2b.png"
+    },
+    {
       "slug": "egnyte",
       "provider": "Egnyte",
       "catalogVisible": false,
       "localAsset": "/brands/apps/egnyte.svg"
+    },
+    {
+      "slug": "emailoctopus",
+      "provider": "EmailOctopus",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/emailoctopus.png"
     },
     {
       "slug": "embat",
@@ -417,16 +618,53 @@
       "localAsset": "/brands/apps/exa.svg"
     },
     {
+      "slug": "exchangerate-api",
+      "provider": "ExchangeRate-API",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/exchangerate-api.svg"
+    },
+    {
       "slug": "executor",
       "provider": "Executor",
       "catalogVisible": true,
       "localAsset": "/brands/apps/executor.png"
     },
     {
+      "slug": "featurebase",
+      "provider": "Featurebase",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/featurebase.png"
+    },
+    {
+      "slug": "fibery",
+      "provider": "Fibery",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/fibery.svg"
+    },
+    {
       "slug": "figma",
       "provider": "Figma",
       "catalogVisible": true,
       "localAsset": "/brands/apps/figma.svg"
+    },
+    {
+      "slug": "figshare",
+      "provider": "Figshare",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/figshare.svg",
+      "darkAsset": "/brands/apps/figshare-dark.svg"
+    },
+    {
+      "slug": "fillout",
+      "provider": "Fillout",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/fillout.png"
+    },
+    {
+      "slug": "finnhub",
+      "provider": "Finnhub",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/finnhub.png"
     },
     {
       "slug": "firecrawl",
@@ -439,6 +677,18 @@
       "provider": "Fireflies",
       "catalogVisible": true,
       "localAsset": "/brands/apps/fireflies.svg"
+    },
+    {
+      "slug": "fixer",
+      "provider": "Fixer",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/fixer.svg"
+    },
+    {
+      "slug": "flagsmith",
+      "provider": "Flagsmith",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/flagsmith.png"
     },
     {
       "slug": "folk",
@@ -455,10 +705,29 @@
       "darkAsset": "/brands/apps/framer-dark.svg"
     },
     {
+      "slug": "frankfurter",
+      "provider": "Frankfurter",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/frankfurter.svg",
+      "darkAsset": "/brands/apps/frankfurter-dark.svg"
+    },
+    {
       "slug": "gauge",
       "provider": "Gauge",
       "catalogVisible": true,
       "localAsset": "/brands/apps/gauge.png"
+    },
+    {
+      "slug": "geoapify",
+      "provider": "Geoapify",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/geoapify.png"
+    },
+    {
+      "slug": "giphy",
+      "provider": "GIPHY",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/giphy.png"
     },
     {
       "slug": "github",
@@ -486,6 +755,12 @@
       "provider": "Gmail",
       "catalogVisible": true,
       "localAsset": "/brands/apps/gmail.svg"
+    },
+    {
+      "slug": "gnews",
+      "provider": "GNews",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/gnews.png"
     },
     {
       "slug": "google",
@@ -584,6 +859,12 @@
       "darkAsset": "/brands/apps/granola-dark.svg"
     },
     {
+      "slug": "growthbook",
+      "provider": "GrowthBook",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/growthbook.svg"
+    },
+    {
       "slug": "gsc-wizard",
       "provider": "GSC Wizard",
       "catalogVisible": true,
@@ -596,10 +877,28 @@
       "localAsset": "/brands/apps/gumroad.svg"
     },
     {
+      "slug": "hacker-news",
+      "provider": "Hacker News",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/hacker-news.svg"
+    },
+    {
       "slug": "harvest",
       "provider": "Harvest",
       "catalogVisible": true,
       "localAsset": "/brands/apps/harvest.svg"
+    },
+    {
+      "slug": "hashnode",
+      "provider": "Hashnode",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/hashnode.svg"
+    },
+    {
+      "slug": "healthchecks",
+      "provider": "Healthchecks.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/healthchecks.png"
     },
     {
       "slug": "honcho",
@@ -612,6 +911,13 @@
       "provider": "Honeycomb",
       "catalogVisible": true,
       "localAsset": "/brands/apps/honeycomb.png"
+    },
+    {
+      "slug": "htmlcss-to-image",
+      "provider": "HTML/CSS to Image",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/htmlcss-to-image.png",
+      "darkAsset": "/brands/apps/htmlcss-to-image-dark.png"
     },
     {
       "slug": "hubspot",
@@ -635,10 +941,28 @@
       "localAsset": "/brands/apps/hunter.png"
     },
     {
+      "slug": "hygraph",
+      "provider": "Hygraph",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/hygraph.png"
+    },
+    {
       "slug": "imessage-photon",
       "provider": "iMessage Photon",
       "catalogVisible": true,
       "localAsset": "/brands/apps/imessage-photon.png"
+    },
+    {
+      "slug": "imgbb",
+      "provider": "ImgBB",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/imgbb.png"
+    },
+    {
+      "slug": "inngest",
+      "provider": "Inngest",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/inngest.png"
     },
     {
       "slug": "instantly",
@@ -647,14 +971,45 @@
       "localAsset": "/brands/apps/instantly.png"
     },
     {
+      "slug": "instatus",
+      "provider": "Instatus",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/instatus.png",
+      "sourceUrl": "https://github.com/instatushq.png?size=256"
+    },
+    {
+      "slug": "ipgeolocation",
+      "provider": "IPGeolocation",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ipgeolocation.png"
+    },
+    {
+      "slug": "ipinfo",
+      "provider": "IPinfo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ipinfo.png"
+    },
+    {
+      "slug": "ipstack",
+      "provider": "ipstack",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ipstack.png"
+    },
+    {
       "slug": "jam-dev",
       "provider": "Jam.dev",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/jam-dev.svg",
       "darkAsset": "/brands/apps/jam-dev-dark.svg",
       "aliases": [
         "jam"
       ]
+    },
+    {
+      "slug": "jina",
+      "provider": "Jina AI",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/jina.png"
     },
     {
       "slug": "jira",
@@ -674,6 +1029,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/kernel.svg",
       "darkAsset": "/brands/apps/kernel-dark.svg"
+    },
+    {
+      "slug": "kickbox",
+      "provider": "Kickbox",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/kickbox.svg"
     },
     {
       "slug": "kit",
@@ -697,6 +1058,13 @@
       "localAsset": "/brands/apps/klaviyo.png"
     },
     {
+      "slug": "knock",
+      "provider": "Knock",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/knock.svg",
+      "darkAsset": "/brands/apps/knock-dark.svg"
+    },
+    {
       "slug": "launch-darkly",
       "provider": "LaunchDarkly",
       "catalogVisible": true,
@@ -715,6 +1083,12 @@
       "provider": "LinkedIn",
       "catalogVisible": true,
       "localAsset": "/brands/apps/linkedin.svg"
+    },
+    {
+      "slug": "liveblocks",
+      "provider": "Liveblocks",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/liveblocks.png"
     },
     {
       "slug": "local",
@@ -739,6 +1113,12 @@
       "provider": "Lusha",
       "catalogVisible": true,
       "localAsset": "/brands/apps/lusha.png"
+    },
+    {
+      "slug": "mailboxlayer",
+      "provider": "Mailboxlayer",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/mailboxlayer.svg"
     },
     {
       "slug": "mailchimp",
@@ -774,16 +1154,46 @@
       "darkAsset": "/brands/apps/mapbox-dark.svg"
     },
     {
+      "slug": "marketstack",
+      "provider": "Marketstack",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/marketstack.png"
+    },
+    {
+      "slug": "mediastack",
+      "provider": "Mediastack",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/mediastack.png"
+    },
+    {
+      "slug": "meilisearch",
+      "provider": "Meilisearch",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/meilisearch.png"
+    },
+    {
       "slug": "mem0",
       "provider": "Mem0",
       "catalogVisible": true,
       "localAsset": "/brands/apps/mem0.svg"
     },
     {
+      "slug": "mermaid-chart",
+      "provider": "Mermaid Chart",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/mermaid-chart.svg"
+    },
+    {
       "slug": "messages-api",
       "provider": "Messages API",
       "catalogVisible": true,
       "localAsset": "/brands/apps/api-key-generic.svg"
+    },
+    {
+      "slug": "microlink",
+      "provider": "Microlink",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/microlink.png"
     },
     {
       "slug": "microsoft-teams",
@@ -846,6 +1256,12 @@
       "localAsset": "/brands/apps/new-relic.png"
     },
     {
+      "slug": "newsdata-io",
+      "provider": "NewsData.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/newsdata-io.png"
+    },
+    {
       "slug": "ngrok",
       "provider": "ngrok",
       "catalogVisible": true,
@@ -853,10 +1269,46 @@
       "darkAsset": "/brands/apps/ngrok-dark.svg"
     },
     {
+      "slug": "nhost",
+      "provider": "Nhost",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/nhost.svg"
+    },
+    {
+      "slug": "nocodb",
+      "provider": "NocoDB",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/nocodb.png"
+    },
+    {
       "slug": "notion",
       "provider": "Notion",
       "catalogVisible": true,
       "localAsset": "/brands/apps/notion.svg"
+    },
+    {
+      "slug": "novu",
+      "provider": "Novu",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/novu.png"
+    },
+    {
+      "slug": "npm-registry",
+      "provider": "npm Registry",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/npm-registry.svg"
+    },
+    {
+      "slug": "ntfy",
+      "provider": "ntfy",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ntfy.svg"
+    },
+    {
+      "slug": "oh-dear",
+      "provider": "Oh Dear",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/oh-dear.png"
     },
     {
       "slug": "okara",
@@ -866,6 +1318,12 @@
       "darkAsset": "/brands/apps/okara-dark.svg"
     },
     {
+      "slug": "olostep",
+      "provider": "Olostep",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/olostep.png"
+    },
+    {
       "slug": "onesignal",
       "provider": "OneSignal",
       "catalogVisible": true,
@@ -873,11 +1331,41 @@
       "darkAsset": "/brands/apps/onesignal-dark.png"
     },
     {
+      "slug": "open-library",
+      "provider": "Open Library",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/open-library.png"
+    },
+    {
+      "slug": "open-meteo",
+      "provider": "Open-Meteo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/open-meteo.svg"
+    },
+    {
+      "slug": "open-pagerank",
+      "provider": "Open PageRank",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/open-pagerank.png"
+    },
+    {
       "slug": "openai",
       "provider": "OpenAI",
       "catalogVisible": true,
       "localAsset": "/brands/apps/openai.svg",
       "darkAsset": "/brands/apps/openai-dark.svg"
+    },
+    {
+      "slug": "openalex",
+      "provider": "OpenAlex",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/openalex.svg"
+    },
+    {
+      "slug": "opencage",
+      "provider": "OpenCage",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/opencage.png"
     },
     {
       "slug": "openrouter",
@@ -891,6 +1379,12 @@
       "provider": "O'Reilly",
       "catalogVisible": false,
       "localAsset": "/brands/apps/oreilly.svg"
+    },
+    {
+      "slug": "orshot",
+      "provider": "Orshot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/orshot.svg"
     },
     {
       "slug": "otter-ai",
@@ -925,10 +1419,28 @@
       "darkAsset": "/brands/apps/parallel-dark.svg"
     },
     {
+      "slug": "pdf4me",
+      "provider": "PDF4me",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/pdf4me.png"
+    },
+    {
+      "slug": "peopledatalabs",
+      "provider": "People Data Labs",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/peopledatalabs.png"
+    },
+    {
       "slug": "pinecone",
       "provider": "Pinecone",
       "catalogVisible": true,
       "localAsset": "/brands/apps/pinecone.png"
+    },
+    {
+      "slug": "pixabay",
+      "provider": "Pixabay",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/pixabay.png"
     },
     {
       "slug": "plain",
@@ -950,6 +1462,18 @@
       "localAsset": "/brands/apps/plausible.png"
     },
     {
+      "slug": "polygon-io",
+      "provider": "Polygon.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/polygon-io.png"
+    },
+    {
+      "slug": "positionstack",
+      "provider": "Positionstack",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/positionstack.svg"
+    },
+    {
       "slug": "posthog",
       "provider": "PostHog",
       "catalogVisible": true,
@@ -963,11 +1487,43 @@
       "localAsset": "/brands/apps/postman.svg"
     },
     {
+      "slug": "printify",
+      "provider": "Printify",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/printify.png"
+    },
+    {
       "slug": "prisma",
       "provider": "Prisma",
       "catalogVisible": true,
       "localAsset": "/brands/apps/prisma.svg",
       "darkAsset": "/brands/apps/prisma-dark.svg"
+    },
+    {
+      "slug": "prismic",
+      "provider": "Prismic",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/prismic.svg",
+      "darkAsset": "/brands/apps/prismic-dark.svg"
+    },
+    {
+      "slug": "prospeo",
+      "provider": "Prospeo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/prospeo.png",
+      "sourceUrl": "https://prospeo.io/favicon/apple-touch-icon.png"
+    },
+    {
+      "slug": "pubmed",
+      "provider": "PubMed",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/pubmed.svg"
+    },
+    {
+      "slug": "pusher",
+      "provider": "Pusher",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/pusher.png"
     },
     {
       "slug": "railway",
@@ -982,6 +1538,19 @@
       "catalogVisible": false,
       "localAsset": "/brands/apps/razorpay.svg",
       "darkAsset": "/brands/apps/razorpay-dark.svg"
+    },
+    {
+      "slug": "rebrandly",
+      "provider": "Rebrandly",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/rebrandly.png",
+      "sourceUrl": "https://app.rebrandly.com/apple-touch-icon.png"
+    },
+    {
+      "slug": "refiner",
+      "provider": "Refiner",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/refiner.png"
     },
     {
       "slug": "render",
@@ -1017,10 +1586,28 @@
       "localAsset": "/brands/apps/retool.svg"
     },
     {
+      "slug": "rocket-reach",
+      "provider": "RocketReach",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/rocket-reach.png"
+    },
+    {
+      "slug": "rollbar",
+      "provider": "Rollbar",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/rollbar.png"
+    },
+    {
       "slug": "rootly",
       "provider": "Rootly",
       "catalogVisible": true,
       "localAsset": "/brands/apps/rootly.svg"
+    },
+    {
+      "slug": "salesflare",
+      "provider": "Salesflare",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/salesflare.svg"
     },
     {
       "slug": "sanity",
@@ -1030,10 +1617,42 @@
       "darkAsset": "/brands/apps/sanity-dark.svg"
     },
     {
+      "slug": "savvycal",
+      "provider": "SavvyCal",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/savvycal.png"
+    },
+    {
+      "slug": "scrapingant",
+      "provider": "ScrapingAnt",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/scrapingant.svg"
+    },
+    {
+      "slug": "scrapingbee",
+      "provider": "ScrapingBee",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/scrapingbee.png",
+      "sourceUrl": "https://github.com/scrapingbee.png?size=256"
+    },
+    {
+      "slug": "screenshotone",
+      "provider": "ScreenshotOne",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/screenshotone.png"
+    },
+    {
       "slug": "sec-edgar",
       "provider": "SEC EDGAR",
       "catalogVisible": true,
       "localAsset": "/brands/apps/sec-edgar.svg"
+    },
+    {
+      "slug": "semantic-scholar",
+      "provider": "Semantic Scholar",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/semantic-scholar.svg",
+      "darkAsset": "/brands/apps/semantic-scholar-dark.svg"
     },
     {
       "slug": "sentry",
@@ -1043,10 +1662,36 @@
       "darkAsset": "/brands/apps/sentry-dark.svg"
     },
     {
+      "slug": "serper",
+      "provider": "Serper",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/serper.png",
+      "sourceUrl": "https://serper.dev/android-chrome-512x512.png"
+    },
+    {
+      "slug": "shippo",
+      "provider": "Shippo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/shippo.png",
+      "darkAsset": "/brands/apps/shippo-dark.png"
+    },
+    {
+      "slug": "shodan",
+      "provider": "Shodan",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/shodan.png"
+    },
+    {
       "slug": "shopify",
       "provider": "Shopify",
       "catalogVisible": true,
       "localAsset": "/brands/apps/shopify.svg"
+    },
+    {
+      "slug": "short-io",
+      "provider": "Short.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/short-io.png"
     },
     {
       "slug": "shortcut",
@@ -1086,6 +1731,12 @@
       "localAsset": "/brands/apps/smartlead.png"
     },
     {
+      "slug": "softr",
+      "provider": "Softr",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/softr.png"
+    },
+    {
       "slug": "sparkmaas",
       "provider": "SparkMaaS",
       "catalogVisible": true,
@@ -1110,10 +1761,22 @@
       "localAsset": "/brands/apps/statsig.svg"
     },
     {
+      "slug": "storyblok",
+      "provider": "Storyblok",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/storyblok.svg"
+    },
+    {
       "slug": "stripe",
       "provider": "Stripe",
       "catalogVisible": true,
       "localAsset": "/brands/apps/stripe.svg"
+    },
+    {
+      "slug": "stytch",
+      "provider": "Stytch",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/stytch.svg"
     },
     {
       "slug": "supabase",
@@ -1138,6 +1801,19 @@
       "provider": "SurveyMonkey",
       "catalogVisible": true,
       "localAsset": "/brands/apps/survey-monkey.png"
+    },
+    {
+      "slug": "survicate",
+      "provider": "Survicate",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/survicate.png",
+      "darkAsset": "/brands/apps/survicate-dark.png"
+    },
+    {
+      "slug": "svix",
+      "provider": "Svix",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/svix.png"
     },
     {
       "slug": "tailscale",
@@ -1172,6 +1848,12 @@
       "darkAsset": "/brands/apps/telem-dark.svg"
     },
     {
+      "slug": "templated",
+      "provider": "Templated",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/templated.png"
+    },
+    {
       "slug": "ticket-tailor",
       "provider": "Ticket Tailor",
       "catalogVisible": true,
@@ -1183,6 +1865,19 @@
       "provider": "TickTick",
       "catalogVisible": true,
       "localAsset": "/brands/apps/ticktick.svg"
+    },
+    {
+      "slug": "tinyurl",
+      "provider": "TinyURL",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/tinyurl.png"
+    },
+    {
+      "slug": "tmdb",
+      "provider": "TMDB",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/tmdb.svg",
+      "sourceUrl": "https://cdn.simpleicons.org/themoviedatabase/01B4E4"
     },
     {
       "slug": "todoist",
@@ -1216,10 +1911,22 @@
       "darkAsset": "/brands/apps/turso-dark.svg"
     },
     {
+      "slug": "twelve-data",
+      "provider": "Twelve Data",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/twelve-data.png"
+    },
+    {
       "slug": "twenty",
       "provider": "Twenty",
       "catalogVisible": true,
       "localAsset": "/brands/apps/twenty.png"
+    },
+    {
+      "slug": "typebot",
+      "provider": "Typebot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/typebot.svg"
     },
     {
       "slug": "typeform",
@@ -1229,10 +1936,23 @@
       "darkAsset": "/brands/apps/typeform-dark.svg"
     },
     {
+      "slug": "typefully",
+      "provider": "Typefully",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/typefully.png"
+    },
+    {
       "slug": "unikraft",
       "provider": "Unikraft",
       "catalogVisible": true,
       "localAsset": "/brands/apps/unikraft.svg"
+    },
+    {
+      "slug": "unsplash",
+      "provider": "Unsplash",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/unsplash.png",
+      "darkAsset": "/brands/apps/unsplash-dark.png"
     },
     {
       "slug": "upstash",
@@ -1242,6 +1962,24 @@
       "darkAsset": "/brands/apps/upstash-dark.svg"
     },
     {
+      "slug": "uptimerobot",
+      "provider": "UptimeRobot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/uptimerobot.png"
+    },
+    {
+      "slug": "urlbox",
+      "provider": "Urlbox",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/urlbox.png"
+    },
+    {
+      "slug": "urlscan",
+      "provider": "urlscan.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/urlscan.png"
+    },
+    {
       "slug": "vercel",
       "provider": "Vercel",
       "catalogVisible": true,
@@ -1249,10 +1987,48 @@
       "darkAsset": "/brands/apps/vercel-dark.svg"
     },
     {
+      "slug": "vimeo",
+      "provider": "Vimeo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/vimeo.png",
+      "sourceUrl": "https://i.vimeocdn.com/favicon/main_touch.png"
+    },
+    {
+      "slug": "visualping",
+      "provider": "Visualping",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/visualping.png"
+    },
+    {
+      "slug": "weatherapi",
+      "provider": "WeatherAPI",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/weatherapi.svg"
+    },
+    {
+      "slug": "weaviate",
+      "provider": "Weaviate Cloud",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/weaviate.png"
+    },
+    {
       "slug": "webflow",
       "provider": "Webflow",
       "catalogVisible": true,
       "localAsset": "/brands/apps/webflow.svg"
+    },
+    {
+      "slug": "whoisxml",
+      "provider": "WhoisXML API",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/whoisxml.png",
+      "darkAsset": "/brands/apps/whoisxml-dark.svg"
+    },
+    {
+      "slug": "wikipedia",
+      "provider": "Wikipedia",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/wikipedia.svg"
     },
     {
       "slug": "windsor-ai",
@@ -1278,6 +2054,12 @@
       "provider": "WorkOS",
       "catalogVisible": true,
       "localAsset": "/brands/apps/workos.png"
+    },
+    {
+      "slug": "world-bank",
+      "provider": "World Bank",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/world-bank.svg"
     },
     {
       "slug": "xai",
@@ -1306,10 +2088,29 @@
       "localAsset": "/brands/apps/zapier.svg"
     },
     {
+      "slug": "zenodo",
+      "provider": "Zenodo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/zenodo.svg",
+      "darkAsset": "/brands/apps/zenodo-dark.svg"
+    },
+    {
       "slug": "zep",
       "provider": "Zep",
       "catalogVisible": true,
       "localAsset": "/brands/apps/zep.png"
+    },
+    {
+      "slug": "zeplin",
+      "provider": "Zeplin",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/zeplin.svg"
+    },
+    {
+      "slug": "zerobounce",
+      "provider": "ZeroBounce",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/zerobounce.png"
     }
   ]
 }

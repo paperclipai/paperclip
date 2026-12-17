@@ -4,8 +4,10 @@ import { DEFAULT_OWNERSHIP_AVAILABILITY, getConnectableAppDefinition } from "@pa
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { toolsApi } from "@/api/tools";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { environmentsApi } from "@/api/environments";
+import { healthApi } from "@/api/health";
+import { toolsApi } from "@/api/tools";
 import { AppsConnect } from "./AppsConnect";
 
 const mocks = vi.hoisted(() => ({
@@ -176,6 +178,85 @@ describe("AppsConnect SparkMaaS preset", () => {
     expect(host.querySelectorAll('[aria-label="Model IDs"]')).toHaveLength(1);
     expect((host.querySelector('[aria-label="Model IDs"]') as HTMLInputElement).disabled).toBe(true);
     expect((host.querySelector('[aria-label="Provider URL"]') as HTMLInputElement).disabled).toBe(true);
+  });
+});
+
+describe("AppsConnect OpenAI Cancel", () => {
+  const cancelButtons = () => Array.from(host.querySelectorAll("button"))
+    .filter((button) => button.textContent?.trim() === "Cancel");
+  const apiKeySwitch = () => host.querySelector<HTMLButtonElement>('button[aria-label="Use API key instead"]');
+
+  beforeEach(() => {
+    vi.mocked(toolsApi.listGallery).mockResolvedValueOnce({
+      apps: [getConnectableAppDefinition("openai")!],
+      capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "openai" });
+  });
+
+  it.each([
+    { state: "preparing", prompt: {} },
+    { state: "code ready", prompt: { authorizationUrl: "https://example.test/device", code: "TEST-0000" } },
+  ])("keeps one Cancel below the subscription controls when sign-in is $state", async ({ state, prompt }) => {
+    vi.mocked(healthApi.get).mockResolvedValueOnce({
+      status: "ok",
+      deploymentMode: "local_trusted",
+      localAiLoginSupported: true,
+    });
+    vi.mocked(environmentsApi.list).mockResolvedValueOnce([{
+      id: "local-env",
+      name: "Local",
+      description: null,
+      driver: "local",
+      status: "active",
+      config: {},
+      envVars: {},
+      metadata: { defaultForInstance: true },
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+    }]);
+    vi.mocked(aiConnectionsApi.startLocalLogin).mockResolvedValueOnce({
+      sessionId: "openai-attempt",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+    vi.mocked(aiConnectionsApi.checkLocalLogin).mockResolvedValueOnce({ status: "sign_in_required", ...prompt });
+    renderAppsConnect();
+
+    await vi.waitFor(() => {
+      expect(aiConnectionsApi.checkLocalLogin).toHaveBeenCalledWith("company-1", expect.objectContaining({
+        provider: "openai",
+        localSessionId: "openai-attempt",
+      }));
+      if (state === "preparing") {
+        expect(host.querySelector('[role="status"][aria-label="Preparing the sign-in"]')).not.toBeNull();
+      } else {
+        expect(host.querySelector('a[href="https://example.test/device"]')?.textContent).toContain("Sign in");
+        expect(host.textContent).toContain(prompt.code);
+      }
+    });
+    expect(cancelButtons()).toHaveLength(1);
+    const [cancel] = cancelButtons();
+    expect(cancel.disabled).toBe(false);
+    expect(apiKeySwitch()!.compareDocumentPosition(cancel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    flushSync(() => cancel.click());
+    expect(mocks.navigate).toHaveBeenCalledWith("/apps");
+    expect(aiConnectionsApi.cancelLocalLogin).not.toHaveBeenCalled();
+  });
+
+  it("moves the single Cancel between the form and header when the method changes", async () => {
+    renderAppsConnect();
+    await vi.waitFor(() => expect(apiKeySwitch()).not.toBeNull());
+    expect(cancelButtons()).toHaveLength(1);
+    expect(apiKeySwitch()!.compareDocumentPosition(cancelButtons()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    flushSync(() => apiKeySwitch()!.click());
+    const subscriptionSwitch = host.querySelector<HTMLButtonElement>('button[aria-label="Use subscription instead"]')!;
+    expect(cancelButtons()).toHaveLength(1);
+    expect(cancelButtons()[0].compareDocumentPosition(subscriptionSwitch) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    flushSync(() => subscriptionSwitch.click());
+    expect(cancelButtons()).toHaveLength(1);
+    expect(apiKeySwitch()!.compareDocumentPosition(cancelButtons()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 

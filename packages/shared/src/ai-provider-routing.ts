@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AI_PROVIDER_PLUGIN_HARNESSES, aiProviderPluginSlug } from "./ai-provider-plugin.js";
 
 export const SPARKMAAS_BASE_URL = "https://maas-api.cn-huabei-1.xf-yun.com/v2";
 export const SPARKMAAS_MODELS = [
@@ -43,7 +44,7 @@ function isPrivateNetworkHost(hostname: string): boolean {
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
-    kind: z.enum(["openrouter", "bedrock", "gateway", "local"]),
+    kind: z.enum(["openrouter", "bedrock", "gateway", "local", "plugin"]),
     protocol: z.enum(["responses", "messages", "chat", "bedrock"]),
     baseUrl: z.string().trim().max(2048).optional(),
     auth: z
@@ -53,6 +54,8 @@ export const aiProviderRoutingSchema = z
       .string()
       .regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/)
       .optional(),
+    pluginKey: z.string().trim().min(1).max(160).optional(),
+    harnesses: z.array(z.enum(AI_PROVIDER_PLUGIN_HARNESSES)).min(1).max(8).optional(),
     models: z
       .array(
         z
@@ -84,6 +87,13 @@ export const aiProviderRoutingSchema = z
       route.region
     )
       invalid("AWS settings require Bedrock.");
+    if (route.kind === "plugin") {
+      if (!route.pluginKey || route.baseUrl || route.region || route.auth !== "bearer" || route.protocol === "bedrock") {
+        invalid("Plugin AI providers require a plugin key, non-Bedrock protocol, and bearer runtime auth.");
+      }
+    } else if (route.pluginKey || route.harnesses) {
+      invalid("Plugin routing fields require kind 'plugin'.");
+    }
     if (
       route.kind === "openrouter" &&
       (route.baseUrl || route.auth !== "bearer")
@@ -155,9 +165,17 @@ export function isAiRoutingCompatible(
       "pi_local",
       "hermes_local",
     ].includes(harness);
-  if (route.protocol === "responses") return harness === "codex_local";
-  if (route.protocol === "messages") return harness === "claude_local";
-  return ["opencode_local", "hermes_local"].includes(harness);
+  const protocolCompatible =
+    route.protocol === "responses"
+      ? harness === "codex_local"
+      : route.protocol === "messages"
+        ? harness === "claude_local"
+        : ["opencode_local", "hermes_local"].includes(harness);
+  if (!protocolCompatible) return false;
+  if (route.kind === "plugin" && route.harnesses?.length) {
+    return (route.harnesses as readonly string[]).includes(harness);
+  }
+  return true;
 }
 export function aiRoutingBaseUrl(
   route: AiProviderRouting,
@@ -179,7 +197,10 @@ export function aiRoutingModel(
 }
 
 /** Catalog identity is derived from routing, including accounts saved before these rows existed. */
-export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProviderRouting, "kind" | "protocol" | "baseUrl">): string {
+export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProviderRouting, "kind" | "protocol" | "pluginKey" | "baseUrl">): string {
+  if (routing?.kind === "plugin" && routing.pluginKey) {
+    return aiProviderPluginSlug(routing.pluginKey);
+  }
   if (routing?.kind === "gateway") {
     if (routing.protocol === "chat" && isSparkMaaSUrl(routing.baseUrl)) return "sparkmaas";
     return routing.protocol === "messages" ? "messages-api"

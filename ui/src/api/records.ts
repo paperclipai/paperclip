@@ -33,7 +33,7 @@ import type {
   UpsertCompanyRecordResponse,
 } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { ApiError, api } from "./client";
+import { ApiError, api, type RequestOptions } from "./client";
 import { describeError } from "./errors";
 
 export interface ListRecordDatabasesParams {
@@ -68,6 +68,17 @@ function buildQueryString(
   return serialized ? `?${serialized}` : "";
 }
 
+function pickRequestOptions(options?: RequestOptions): RequestOptions | undefined {
+  if (!options) return undefined;
+  const picked: RequestOptions = {};
+  if (options.fresh !== undefined) picked.fresh = options.fresh;
+  if (options.timeoutMs !== undefined) picked.timeoutMs = options.timeoutMs;
+  if (options.signal !== undefined) picked.signal = options.signal;
+  if (options.headers !== undefined) picked.headers = options.headers;
+  if (options.cache !== undefined) picked.cache = options.cache;
+  return Object.keys(picked).length > 0 ? picked : undefined;
+}
+
 /**
  * REST client for Paperclip Record Databases & Records (Web UI routes gated by `enableRecords`;
  * backend REST APIs remain active for agents even when the experimental UI toggle is off).
@@ -75,13 +86,17 @@ function buildQueryString(
  * database identifiers like `aeo/competitors` travel safely in URL segments.
  */
 export const recordsApi = {
-  listDatabases: (companyId: string, params?: ListRecordDatabasesParams) => {
+  listDatabases: (
+    companyId: string,
+    params?: ListRecordDatabasesParams & RequestOptions,
+  ) => {
     const query = buildQueryString([
       ["prefix", params?.prefix],
       ["includeArchived", params?.includeArchived],
     ]);
     return api.get<ListRecordDatabasesResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases${query}`,
+      pickRequestOptions(params),
     );
   },
 
@@ -97,12 +112,17 @@ export const recordsApi = {
       body,
     ),
 
-  getDatabase: (companyId: string, dbRef: string, params?: GetRecordDatabaseParams) => {
+  getDatabase: (
+    companyId: string,
+    dbRef: string,
+    params?: GetRecordDatabaseParams & RequestOptions,
+  ) => {
     const query = buildQueryString([
       ["includeArchivedColumns", params?.includeArchivedColumns],
     ]);
     return api.get<RecordDatabaseDetail>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}${query}`,
+      pickRequestOptions(params),
     );
   },
 
@@ -171,7 +191,11 @@ export const recordsApi = {
       body,
     ),
 
-  listRecords: (companyId: string, dbRef: string, params?: ListCompanyRecordsQueryDto) => {
+  listRecords: (
+    companyId: string,
+    dbRef: string,
+    params?: ListCompanyRecordsQueryDto & RequestOptions,
+  ) => {
     const query = buildQueryString([
       ["q", params?.q],
       ["search", params?.search],
@@ -183,13 +207,20 @@ export const recordsApi = {
     ]);
     return api.get<QueryCompanyRecordsResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/records${query}`,
+      pickRequestOptions(params),
     );
   },
 
-  queryRecords: (companyId: string, dbRef: string, body: QueryCompanyRecordsDto) =>
+  queryRecords: (
+    companyId: string,
+    dbRef: string,
+    body: QueryCompanyRecordsDto,
+    options?: RequestOptions,
+  ) =>
     api.post<QueryCompanyRecordsResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/records/query`,
       body,
+      options,
     ),
 
   createRecord: (companyId: string, dbRef: string, body: CreateCompanyRecordDto) =>
@@ -219,13 +250,14 @@ export const recordsApi = {
   getRecord: (
     companyId: string,
     recordId: string,
-    opts?: { includeArchived?: boolean },
+    opts?: { includeArchived?: boolean } & RequestOptions,
   ) => {
     const query = buildQueryString([
       ["includeArchived", opts?.includeArchived ?? true],
     ]);
     return api.get<CompanyRecordDetail>(
       `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}${query}`,
+      pickRequestOptions(opts),
     );
   },
 

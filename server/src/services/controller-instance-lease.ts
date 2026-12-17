@@ -6,6 +6,11 @@ import {
 } from "./controller-process-identity.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import {
+  normalizePeerInternalUrl,
+  resolveControllerPeerMetadata,
+  type ControllerPeerMetadata,
+} from "./peer-ipc.js";
 import { setControllerLeaseQuiesce, subscribeIdleWorkSettled } from "./task-admission.js";
 
 export const CONTROLLER_LEASE_TTL_MS = 90_000;
@@ -86,14 +91,33 @@ function holdsStampedWorkSql(bootId: string) {
     or exists (select 1 from heartbeat_runs where status = 'running' and controller_boot_id::text = ${bootId}))`;
 }
 
+function validatedPeerMetadata(
+  override?: Partial<ControllerPeerMetadata>,
+): ControllerPeerMetadata {
+  const fromEnv = resolveControllerPeerMetadata();
+  if (!override) return fromEnv;
+  const internalUrl = override.internalUrl !== undefined
+    ? (override.internalUrl === null ? null : normalizePeerInternalUrl(override.internalUrl))
+    : fromEnv.internalUrl;
+  return {
+    internalUrl,
+    processRole: override.processRole !== undefined ? override.processRole : fromEnv.processRole,
+    cohortId: override.cohortId !== undefined ? override.cohortId : fromEnv.cohortId,
+  };
+}
+
 /**
  * One statement: create this boot's row on first use, and extend its lease only while the boot
  * holds work (a stamp within the TTL, or an in-progress record stamped with its boot id).
  * Returns whether it still holds work, or that a newer boot fenced it.
  */
-function renewInDatabase(db: Db): (stampedRecently: boolean) => Promise<RenewResult> {
+function renewInDatabase(
+  db: Db,
+  peerMetadataOverride?: Partial<ControllerPeerMetadata>,
+): (stampedRecently: boolean) => Promise<RenewResult> {
   return async stampedRecently => {
     const bootId = currentControllerBootId();
+    const peerMetadata = validatedPeerMetadata(peerMetadataOverride);
     const records = holdsStampedWorkSql(bootId);
     const holds = sql`(${stampedRecently} or ${records})`;
     const expires = sql`now() + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval`;
@@ -104,11 +128,14 @@ function renewInDatabase(db: Db): (stampedRecently: boolean) => Promise<RenewRes
     // client timeout) makes the server cancel a slow renewal, so it never holds
     // the connection the next renewal needs.
     const renew = (lease: Db) => lease.execute(sql`
-      insert into controller_instances (boot_id, process_space, pid, lease_expires_at)
-      values (${bootId}, ${currentProcessSpaceHash()}, ${process.pid}, ${expires})
+      insert into controller_instances (boot_id, process_space, pid, lease_expires_at, internal_url, process_role, cohort_id)
+      values (${bootId}, ${currentProcessSpaceHash()}, ${process.pid}, ${expires}, ${peerMetadata.internalUrl}, ${peerMetadata.processRole}, ${peerMetadata.cohortId})
       on conflict (boot_id) do update set
         lease_expires_at = case when ${holds} then ${expires} else controller_instances.lease_expires_at end,
-        renewed_at = case when ${holds} then now() else controller_instances.renewed_at end
+        renewed_at = case when ${holds} then now() else controller_instances.renewed_at end,
+        internal_url = coalesce(${peerMetadata.internalUrl}, controller_instances.internal_url),
+        process_role = coalesce(${peerMetadata.processRole}, controller_instances.process_role),
+        cohort_id = coalesce(${peerMetadata.cohortId}, controller_instances.cohort_id)
       where controller_instances.fenced_at is null and controller_instances.stopped_at is null
       returning epoch, ${holds} as holds, ${records} as records`) as unknown as Promise<Array<{ epoch: string | number; holds: boolean; records: boolean }>>;
     let rows: Awaited<ReturnType<typeof renew>>;
@@ -143,11 +170,12 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     onLost?: (reason: "fenced" | "lease_lost") => void;
     now?: () => number;
     renew?: (stampedRecently: boolean) => Promise<RenewResult>;
+    peerMetadata?: Partial<ControllerPeerMetadata>;
   } = {}) {
   registeredDb = db;
   const current: LeaseState = {
     onLost: options.onLost ?? exitOnLostLease, now: options.now ?? (() => performance.now()),
-    renew: options.renew ?? renewInDatabase(db), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
+    renew: options.renew ?? renewInDatabase(db, options.peerMetadata), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
     active: false, epoch: null, stopped: false, unsubscribe: () => {}, wake: () => {},
     lastStampWallAt: Number.NEGATIVE_INFINITY, lastTickAt: Number.NEGATIVE_INFINITY, stampSeq: 0,
     unobservedStampSince: null,

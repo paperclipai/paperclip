@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -330,9 +332,9 @@ function formatRelative(value: Date | string | null | undefined): string {
 function statusTextTone(status: SecretStatus) {
   switch (status) {
     case "active":
-      return "text-emerald-700 dark:text-emerald-300";
+      return uiStyle("text-emerald-700 dark:text-emerald-300", "text-success");
     case "disabled":
-      return "text-amber-700 dark:text-amber-300";
+      return uiStyle("text-amber-700 dark:text-amber-300", "text-warning");
     case "archived":
       return "text-muted-foreground";
     case "deleted":
@@ -390,9 +392,9 @@ function statusLabel(status: SecretStatus) {
 function statusDotTone(status: SecretStatus) {
   switch (status) {
     case "active":
-      return "bg-emerald-500";
+      return uiStyle("bg-emerald-500", "bg-success");
     case "disabled":
-      return "bg-amber-500";
+      return uiStyle("bg-amber-500", "bg-warning");
     case "archived":
       return "bg-muted-foreground";
     case "deleted":
@@ -724,6 +726,11 @@ export function getAwsManagedPathPreview(input: {
   return `${prefix}/${deploymentId}/${input.companyId}/${secretKey}`;
 }
 
+const SECRETS_READ_QUERY_OPTIONS = {
+  staleTime: 30_000,
+  refetchOnWindowFocus: false,
+} as const;
+
 export function Secrets() {
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
@@ -820,6 +827,7 @@ export function Secrets() {
       : ["secrets", "__disabled__"],
     queryFn: () => secretsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const userDefinitionsQuery = useQuery({
@@ -828,6 +836,7 @@ export function Secrets() {
       : ["user-secret-definitions", "__disabled__"],
     queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const myUserSecretsQuery = useQuery({
@@ -836,6 +845,7 @@ export function Secrets() {
       : ["my-user-secrets", "__disabled__"],
     queryFn: () => secretsApi.listMyUserSecrets(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const providersQuery = useQuery({
@@ -844,6 +854,7 @@ export function Secrets() {
       : ["secret-providers", "__disabled__"],
     queryFn: () => secretsApi.providers(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
     staleTime: 5 * 60_000,
   });
 
@@ -853,6 +864,7 @@ export function Secrets() {
       : ["secret-provider-health", "__disabled__"],
     queryFn: () => secretsApi.providerHealth(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
     refetchInterval: 60_000,
   });
 
@@ -862,6 +874,7 @@ export function Secrets() {
       : ["secret-provider-configs", "__disabled__"],
     queryFn: () => secretsApi.providerConfigs(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const proposalsQuery = useQuery({
@@ -870,6 +883,7 @@ export function Secrets() {
       : ["secret-proposals", "__disabled__"],
     queryFn: () => secretsApi.listProposals(selectedCompanyId!, "pending"),
     enabled: Boolean(selectedCompanyId) && !hideProposalsTab,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   // One agents read answers "who uses this?" for every row and for the
@@ -878,7 +892,7 @@ export function Secrets() {
     queryKey: selectedCompanyId ? queryKeys.agents.list(selectedCompanyId) : ["agents", "__disabled__"],
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const agentUsage = useMemo(() => buildSecretAgentUsage(agentsQuery.data ?? EMPTY_AGENTS), [agentsQuery.data]);
 
@@ -2275,7 +2289,7 @@ export function Secrets() {
                         {pendingProposalCount > 0 ? (
                           <Badge
                             variant="outline"
-                            className="h-4 min-w-4 justify-center rounded-full border-amber-500/40 bg-amber-500/10 px-1 text-(length:--text-nano) font-medium text-amber-700 dark:text-amber-300"
+                            className={`h-4 min-w-4 justify-center rounded-full ${uiStyle("border-amber-500/40 bg-amber-500/10 px-1 text-(length:--text-nano) font-medium text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface px-1 text-(length:--text-nano) font-medium text-warning")}`}
                           >
                             {pendingProposalCount}
                           </Badge>
@@ -2292,17 +2306,21 @@ export function Secrets() {
 
         <TabsContent value="secrets" className="flex flex-col gap-3">
           <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
-            <div className="relative w-full sm:w-64 md:w-80">
-              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search all secrets"
-                className="pl-7 text-xs sm:text-sm"
-                aria-label="Search secrets"
-                data-page-search-target="true"
-              />
-            </div>
+            {uiRefresh ? (
+              <ToolbarSearch query={search} onQueryChange={setSearch} label="Search secrets" placeholder="Search all secrets" pageSearchTarget />
+            ) : (
+              <div className="relative w-full sm:w-64 md:w-80">
+                <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search all secrets"
+                  className="pl-7 text-xs sm:text-sm"
+                  aria-label="Search secrets"
+                  data-page-search-target="true"
+                />
+              </div>
+            )}
             <SecretsFiltersPopover
               statusFilter={statusFilter}
               providerFilter={providerFilter}
@@ -2468,7 +2486,7 @@ export function Secrets() {
                         aria-hidden
                       />
                       <span className="shrink-0 text-sm font-medium">Managed by Paperclip</span>
-                      <span className="shrink-0 text-sm tabular-nums text-muted-foreground">{managedCount}</span>
+                      <span className="count-badge shrink-0 text-sm tabular-nums text-muted-foreground">{managedCount}</span>
                       <span className="hidden min-w-0 truncate text-sm text-muted-foreground @min-[40rem]:inline">
                         · Saved by your connections and sign-ins, and kept up to date for you
                       </span>
@@ -3069,7 +3087,7 @@ export function Secrets() {
                 <label className="text-sm font-medium" htmlFor="new-secret-vault">Stored in</label>
                 <select
                   id="new-secret-vault"
-                  className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm outline-none aria-invalid:border-destructive"
+                  className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background px-2 text-sm outline-none aria-invalid:border-destructive", "field-outline bg-background px-2 text-sm")}`}
                   value={createVaultValue}
                   aria-invalid={Boolean(createProviderBlockReason)}
                   aria-describedby={createProviderBlockReason ? "new-secret-vault-hint" : undefined}
@@ -3442,7 +3460,7 @@ export function Secrets() {
             <label className="text-sm font-medium" htmlFor="rotate-secret-vault">Stored in</label>
             <select
               id="rotate-secret-vault"
-              className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm outline-none"
+              className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background px-2 text-sm outline-none", "field-outline bg-background px-2 text-sm")}`}
               value={rotateProviderConfigId}
               onChange={(event) => setRotateProviderConfigId(event.target.value)}
             >
@@ -3719,11 +3737,11 @@ function SecretsFiltersPopover({
 function providerConfigStatusTone(status: SecretProviderConfigStatus) {
   switch (status) {
     case "ready":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+      return uiStyle("border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success");
     case "warning":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+      return uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning");
     case "coming_soon":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300";
+      return uiStyle("border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300", "border-info/30 bg-info-surface text-info");
     case "disabled":
       return "border-muted bg-muted text-muted-foreground";
     default:
@@ -3758,7 +3776,7 @@ function ProviderVaultInlineWarning({ config }: { config: CompanySecretProviderC
   }
   const warning = config.status === "warning" || config.healthStatus === "warning";
   return (
-    <p className={cn("mt-1 flex items-center gap-1 text-(length:--text-micro)", warning ? "text-amber-600 dark:text-amber-400" : "text-destructive")}>
+    <p className={cn("mt-1 flex items-center gap-1 text-(length:--text-micro)", warning ? uiStyle("text-amber-600 dark:text-amber-400", "text-warning") : "text-destructive")}>
       {warning ? <AlertTriangle className="h-3 w-3" /> : <AlertCircle className="h-3 w-3" />}
       {message}
     </p>
@@ -4171,7 +4189,7 @@ function AwsProviderVaultDiscoveryPanel({
       ) : null}
 
       {warnings.length > 0 ? (
-        <div className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-300">
+        <div className={`space-y-1 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface p-3 text-xs text-warning")}`}>
           {warnings.map((warning) => (
             <div key={warning} className="flex gap-2">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -4438,7 +4456,7 @@ function AwsProviderVaultDiscoveryCandidateRow({
         </Button>
       </div>
       {candidate.warnings.length > 0 ? (
-        <div className="mt-2 space-y-1 text-xs text-amber-700 dark:text-amber-300">
+        <div className={uiStyle("mt-2 space-y-1 text-xs text-amber-700 dark:text-amber-300", "mt-2 space-y-1 text-xs text-warning")}>
           {candidate.warnings.map((warning) => (
             <div key={warning} className="flex gap-2">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -4602,7 +4620,7 @@ function AgentAccessSection({
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
-    staleTime: 30_000,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const agentsView = useQueryView(agentsQuery);
   const agents = useMemo(

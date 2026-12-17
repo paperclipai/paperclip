@@ -1,6 +1,8 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { CoordinatorNeedsYou } from "../components/coordinator/CoordinatorNeedsYou";
 import { CheckCircle2, History, Inbox } from "lucide-react";
 import type { Agent, AttentionItem, AttentionPersonalView, AttentionSubject } from "@paperclipai/shared";
@@ -11,7 +13,7 @@ import { agentsApi } from "../api/agents";
 import { decisionsApi } from "../api/decisions";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { useAttentionBadge, useAttentionCloseActions, useAttentionEveryoneView, useClaimAttentionItem, useDismissAttentionReceipt } from "../hooks/useAttentionViews";
+import { ATTENTION_VIEW_FEED_STALE_TIME_MS, useAttentionBadge, useAttentionCloseActions, useAttentionEveryoneView, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt } from "../hooks/useAttentionViews";
 import { ATTENTION_VIEW_PARAM, parseAttentionView } from "../lib/attention-views";
 import { buildCompanyUserLabelMap } from "../lib/company-members";
 import { AttentionReceiptList, AttentionUnassignedBanner, AttentionViewSwitch } from "../components/AttentionViews";
@@ -180,10 +182,12 @@ function ClassicWhatNeedsMe() {
     setCollapsedGroupKeys(loadCollapsedAttentionGroupKeys(selectedCompanyId));
   }, [selectedCompanyId]);
 
-  const feedQuery = useQuery({
-    // Distinct from the sidebar badge's `queryKeys.attention` so dismissed rows
-    // (needed for the curtains) never inflate the badge count. Invalidating the
-    // `["attention", companyId]` prefix still cascades to this query.
+  const hasActivityBounds = Boolean(activityBounds.activitySince || activityBounds.activityUntil);
+  const useSharedMineFeed = view === "mine" && !hasActivityBounds;
+  const sharedMineFeedQuery = useAttentionViewFeed(selectedCompanyId, "mine", {
+    enabled: useSharedMineFeed,
+  });
+  const customFeedQuery = useQuery({
     queryKey: [
       ...queryKeys.attention(selectedCompanyId!),
       currentUserId,
@@ -197,11 +201,15 @@ function ClassicWhatNeedsMe() {
       view,
       ...activityBounds,
     }),
-    enabled: !!selectedCompanyId && !!currentUserId,
-    refetchOnWindowFocus: true,
+    enabled: !!selectedCompanyId && !!currentUserId && !useSharedMineFeed,
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
+  const feedQuery = useSharedMineFeed ? sharedMineFeedQuery : customFeedQuery;
   const { data: feed, isLoading } = feedQuery;
   const feedView = useQueryView(feedQuery);
+  const feedWaiting = feedView.kind === "loading" || feedView.kind === "reconnecting";
+  usePageContentReady(!selectedCompanyId || !currentUserId || !feedWaiting);
 
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId!),
@@ -673,7 +681,7 @@ function ClassicWhatNeedsMe() {
                       collapsed={collapsed}
                       onToggle={() => toggleGroupCollapse(group.key)}
                       trailing={
-                        <span className="text-xs tabular-nums text-muted-foreground">{group.items.length}</span>
+                        <span className="count-badge text-xs tabular-nums text-muted-foreground">{group.items.length}</span>
                       }
                     />
                   )}
@@ -708,7 +716,7 @@ function ClassicWhatNeedsMe() {
                           return (
                             <Fragment key={item.id}>
                               {header}
-                              <div className={bundleId ? "border-l-2 border-violet-500/40 pl-3" : undefined}>
+                              <div className={bundleId ? uiStyle("border-l-2 border-violet-500/40 pl-3", "border-l-2 border-review/30 pl-3") : undefined}>
                                 <AttentionQueueRow
                                   item={item}
                                   companyId={selectedCompanyId}
@@ -907,8 +915,8 @@ export function DecisionBundleHeader({
 }) {
   const noun = count === 1 ? "decision" : "decisions";
   return (
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-sm border-l-2 border-violet-500/60 bg-violet-500/5 px-3 py-1.5 text-xs">
-      <span className="font-semibold text-violet-800 dark:text-violet-200">
+    <div className={`flex flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-sm border-l-2 ${uiStyle("border-violet-500/60 bg-violet-500/5", "border-review/30 bg-review-surface")} px-3 py-1.5 text-xs`}>
+      <span className={uiStyle("font-semibold text-violet-800 dark:text-violet-200", "font-semibold text-review")}>
         {agentName ?? "An agent"} proposed {count} {noun}
       </span>
       {originIssue && (originIssue.identifier || originIssue.title) && (
@@ -963,8 +971,8 @@ const ZERO_STATE_DETAIL: Record<AttentionPersonalView, string> = {
 function ZeroState({ view }: { view: AttentionPersonalView }) {
   return (
     <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-20 text-center">
-      <div className="mb-4 rounded-full bg-green-500/10 p-4">
-        <CheckCircle2 className="h-10 w-10 text-green-500" />
+      <div className={uiStyle("mb-4 rounded-full bg-green-500/10 p-4", "mb-4 rounded-full bg-success-surface p-4")}>
+        <CheckCircle2 className={uiStyle("h-10 w-10 text-green-500", "h-10 w-10 text-success")} />
       </div>
       <p className="text-lg font-semibold text-foreground">{view === "mine" ? "You're all caught up" : CAUGHT_UP_TEXT[view]}</p>
       <p className="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground">
