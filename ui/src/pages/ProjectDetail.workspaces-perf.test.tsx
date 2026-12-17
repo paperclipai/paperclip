@@ -309,4 +309,65 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
   });
+
+  it("aborts a pending execution-workspaces request on tab switch away and loads cleanly when returning", async () => {
+    let firstSignal: AbortSignal | undefined;
+    api.listExecutionWorkspaces
+      .mockImplementationOnce(
+        (_companyId: string, _filters: unknown, options?: { signal?: AbortSignal }) =>
+          new Promise<ExecutionWorkspace[]>((_resolve, reject) => {
+            firstSignal = options?.signal;
+            options?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          }),
+      )
+      .mockResolvedValueOnce([makeExecutionWorkspace("exec-ws-recovered")]);
+
+    // 1. Open Workspaces tab while execution-workspaces request stays pending.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
+    });
+    expect(firstSignal).toBeInstanceOf(AbortSignal);
+    expect(firstSignal?.aborted).toBe(false);
+
+    // 2. Switch away to Tasks tab -> TanStack Query aborts the pending request signal.
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(firstSignal?.aborted).toBe(true);
+    });
+
+    // 3. Return to Workspaces tab -> fresh request succeeds with no error state.
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(
+        "execution:exec-ws-recovered",
+      );
+    });
+    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toMatch(/failed|could not load/i);
+  });
 });
