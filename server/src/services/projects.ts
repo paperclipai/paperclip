@@ -453,17 +453,28 @@ async function loadProjectWorkspaceAttachments(
   });
 }
 
-/** Batch-load workspace refs for a set of projects. */
-async function attachWorkspaces(
+/** Hydrate project rows with goals and workspace attachments in parallel. */
+async function hydrateProjects(
   db: Db,
-  rows: ProjectWithGoals[],
+  rows: ProjectRow[],
   options: { workspaceProvider?: boolean } = {},
 ): Promise<ProjectWithGoals[]> {
   if (rows.length === 0) return [];
-  const attachments = await loadProjectWorkspaceAttachments(db, rows, options);
-  return rows.map((row, index) => ({
-    ...row,
-    ...attachments[index]!,
+  const [withGoals, workspaceAttachments] = await Promise.all([
+    attachGoals(db, rows),
+    loadProjectWorkspaceAttachments(
+      db,
+      rows.map((row) => ({
+        id: row.id,
+        companyId: row.companyId,
+        executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy),
+      })),
+      options,
+    ),
+  ]);
+  return withGoals.map((project, index) => ({
+    ...project,
+    ...workspaceAttachments[index]!,
   }));
 }
 
@@ -744,8 +755,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await syncGoalLinks(txDb, row.id, companyId, ids);
       }
       await recordResourceCreationEvent(txDb, companyId, "project", row.id);
-      const [withGoals] = await attachGoals(txDb, [row]);
-      const [enriched] = withGoals ? await attachWorkspaces(txDb, [withGoals]) : [];
+      const [enriched] = await hydrateProjects(txDb, [row]);
       return enriched!;
     });
   };
@@ -761,20 +771,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       .where(eq(projects.id, id))
       .then((rows) => rows[0] ?? null);
     if (!row) return null;
-    const executionWorkspacePolicy = parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy);
-    const [[withGoals], [workspaceAttachments]] = await Promise.all([
-      attachGoals(db, [row]),
-      loadProjectWorkspaceAttachments(
-        db,
-        [{ id: row.id, companyId: row.companyId, executionWorkspacePolicy }],
-        options,
-      ),
-    ]);
-    if (!withGoals || !workspaceAttachments) return null;
-    return {
-      ...withGoals,
-      ...workspaceAttachments,
-    };
+    const [hydrated] = await hydrateProjects(db, [row], options);
+    return hydrated ?? null;
   };
 
   return {
@@ -850,9 +848,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         .select()
         .from(projects)
         .where(and(eq(projects.companyId, companyId), inArray(projects.id, dedupedIds)));
-      const withGoals = await attachGoals(db, rows);
-      const withWorkspaces = await attachWorkspaces(db, withGoals);
-      const byId = new Map(withWorkspaces.map((project) => [project.id, project]));
+      const hydrated = await hydrateProjects(db, rows);
+      const byId = new Map(hydrated.map((project) => [project.id, project]));
       return dedupedIds.map((id) => byId.get(id)).filter((project): project is ProjectWithGoals => Boolean(project));
     },
 
@@ -1029,7 +1026,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       });
     },
 
-    replaceRepositories: async (projectId: string, repositories: import("@paperclipai/shared").ProjectRepository[]): Promise<ProjectWithGoals | null> => {
+    replaceRepositories: async (projectId: string, repositories: import("@paperclipai/shared").ProjectRepository[], defaultRepositoryId?: string): Promise<ProjectWithGoals | null> => {
       return db.transaction(async (tx) => {
         const project = await lockProjectRootMutation(tx, projectId);
         if (!project) return null;
@@ -1058,6 +1055,10 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           if (legacy) {
             await service.updateWorkspace(projectId, legacy.id, { metadata: { ...legacy.metadata, githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
           } else await service.createWorkspace(projectId, { name: repo.fullName, repoUrl: repo.url, metadata: { githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
+        }
+        if (defaultRepositoryId) {
+          const target = (await service.listWorkspaces(projectId)).find((workspace) => workspace.metadata?.githubRepositoryId === defaultRepositoryId);
+          if (target && !target.isPrimary) await service.updateWorkspace(projectId, target.id, { isPrimary: true });
         }
         await tx.update(projects).set({ updatedAt: new Date() }).where(eq(projects.id, projectId));
         await recordProjectLifecycleEvent(tx as unknown as Db, project.companyId, projectId);
@@ -1157,9 +1158,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await recordProjectLifecycleEvent(db, row.companyId, id, "archive");
       }
 
-      const [withGoals] = await attachGoals(db, [row]);
-      const [enriched] = withGoals ? await attachWorkspaces(db, [withGoals]) : [];
-      return enriched ?? null;
+      const [hydrated] = await hydrateProjects(db, [row]);
+      return hydrated ?? null;
     }),
 
     clearExecutionWorkspaceEnvironmentSelection: async (companyId: string, environmentId: string) => {

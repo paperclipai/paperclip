@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ArrowUpRight, FlaskConical, Lock, Play } from "lucide-react";
@@ -20,6 +21,7 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { UiRefreshSetting } from "@/components/UiRefreshSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { describeError } from "@/api/errors";
 
@@ -187,6 +189,7 @@ export function InstanceExperimentalSettings() {
   if (experimentalQuery.isLoading || experimentalView.kind === "reconnecting") {
     return (
       <div className="max-w-6xl space-y-6">
+        <UiRefreshSetting key="ui-refresh" />
         <ClassicWorkspaceSetting key="personal-workspace" />
         <div className="text-sm text-muted-foreground">Loading experimental settings...</div>
       </div>
@@ -195,14 +198,17 @@ export function InstanceExperimentalSettings() {
 
   if (experimentalView.kind === "error") {
     return (
-<div className="max-w-6xl space-y-6"><ClassicWorkspaceSetting key="personal-workspace" />      <QueryErrorState
-        size="page"
-        error={experimentalQuery.error}
-        action="load experimental settings"
-        onRetry={experimentalView.retry}
-        retrying={experimentalView.isFetching}
-      />
-</div>
+      <div className="max-w-6xl space-y-6">
+        <UiRefreshSetting key="ui-refresh" />
+        <ClassicWorkspaceSetting key="personal-workspace" />
+        <QueryErrorState
+          size="page"
+          error={experimentalQuery.error}
+          action="load experimental settings"
+          onRetry={experimentalView.retry}
+          retrying={experimentalView.isFetching}
+        />
+      </div>
     );
   }
 
@@ -280,14 +286,15 @@ export function InstanceExperimentalSettings() {
         </p>
       </div>
 
+      <UiRefreshSetting key="ui-refresh" />
       <ClassicWorkspaceSetting key="personal-workspace" />
 
       <div
         role="alert"
-        className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3"
+        className={`rounded-lg border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-4 py-3`}
       >
         <div className="flex items-start gap-3">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <AlertTriangle className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-amber-700", "mt-0.5 h-4 w-4 shrink-0 text-warning")} />
           <div className="space-y-1 text-sm">
             <p className="font-medium text-foreground">Experimental features may break at any time.</p>
             <p className="text-muted-foreground">
@@ -787,8 +794,8 @@ export function InstanceExperimentalSettings() {
                 </div>
 
                 {worktreeRunExecutionState.kind === "armed" ? (
-                  <div className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-sm text-foreground">
-                    <Play className="h-4 w-4 shrink-0 text-emerald-600" />
+                  <div className={`flex items-center gap-2 rounded-md border ${uiStyle("border-emerald-500/30 bg-emerald-500/5", "border-success/30 bg-success-surface")} px-3 py-2 text-sm text-foreground`}>
+                    <Play className={uiStyle("h-4 w-4 shrink-0 text-emerald-600", "h-4 w-4 shrink-0 text-success")} />
                     <span>
                       Running tasks created after{" "}
                       <span className="font-medium">
@@ -800,8 +807,8 @@ export function InstanceExperimentalSettings() {
                 ) : null}
 
                 {worktreeRunExecutionState.kind === "fail_closed" ? (
-                  <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-sm">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                  <div className={`flex items-start gap-2 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-2 text-sm`}>
+                    <AlertTriangle className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-amber-700", "mt-0.5 h-4 w-4 shrink-0 text-warning")} />
                     <div className="space-y-0.5">
                       <p className="font-medium text-foreground">Execution is suppressed — effectively off.</p>
                       <p className="text-muted-foreground">

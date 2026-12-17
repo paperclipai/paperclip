@@ -4682,7 +4682,11 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     await act(async () => takeover()!.querySelector<HTMLButtonElement>('[aria-label^="Dismiss "]')!.click());
   };
   const click = async (text: string) => {
-    const button = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent?.trim() === text);
+    const button = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        'button, [role="radio"], [role="checkbox"]',
+      ),
+    ).find(button => button.textContent?.trim() === text);
     expect(button).toBeTruthy();
     await act(async () => button!.click());
   };
@@ -6516,7 +6520,9 @@ describe("TaskChatThread live transcript", () => {
       />,
     );
 
-    const option = Array.from(container.querySelectorAll("button")).find(
+    const option = Array.from(
+      container.querySelectorAll<HTMLElement>('[role="radio"], [role="checkbox"]'),
+    ).find(
       (button) => button.textContent?.includes("Starter API"),
     );
     await act(async () => option?.click());

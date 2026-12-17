@@ -180,19 +180,55 @@ export function groupProviderLimits(items: AttentionItem[], legacyDismissals?: R
 
 /** Only load diagnostic history when opened. Every run must join a task the board actor may read. */
 export function attentionRunHistoryQuery(db: Db, companyId: string, readCondition: SQL, before?: { at: string; id: string }) {
-  return db.select({ runId: heartbeatRuns.id, agentId: agents.id, agentName: agents.name,
-    taskId: issues.id, taskTitle: issues.title, identifier: issues.identifier, status: issues.status,
-    holdStatus: issueRecoveryActions.status, recordedAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`, code: heartbeatRuns.errorCode,
-    resumed: providerWorkResumed })
-    .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId,companyId), eq(issues.id, taskIdUuid)))
-    .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
-    .leftJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
-      sql`${issueRecoveryActions.evidence}->>'runId' = ${heartbeatRuns.id}::text`, eq(issueRecoveryActions.cause, "native_provider_usage_limit")))
-    .where(and(eq(heartbeatRuns.companyId,companyId),
-      sql`(${heartbeatRuns.status} in ('failed', 'timed_out') or ${heartbeatRuns.errorCode} = 'provider_limit_wait')`,
-      attentionIssueCondition(), readCondition,
-      before ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${before.at}::timestamptz, ${before.id}::uuid)` : undefined))
-    .orderBy(sql`${heartbeatRuns.createdAt} desc nulls last`, sql`${heartbeatRuns.id} desc nulls last`).limit(100);
+  const topRuns = db.$with("top_runs").as(
+    db.select({
+      runId: sql<string>`${heartbeatRuns.id}`.as("run_id"),
+      runCompanyId: sql<string>`${heartbeatRuns.companyId}`.as("run_company_id"),
+      runAgentId: sql<string>`${heartbeatRuns.agentId}`.as("run_agent_id"),
+      runCreatedAt: sql<Date>`${heartbeatRuns.createdAt}`.as("run_created_at"),
+      code: sql<string | null>`${heartbeatRuns.errorCode}`.as("run_error_code"),
+      taskKey: sql<string>`${taskId}`.as("task_key"),
+      taskId: sql<string>`${issues.id}`.as("task_id"),
+      taskTitle: sql<string>`${issues.title}`.as("task_title"),
+      identifier: sql<string | null>`${issues.identifier}`.as("task_identifier"),
+      status: sql<string>`${issues.status}`.as("task_status"),
+    })
+      .from(heartbeatRuns)
+      .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, taskIdUuid)))
+      .where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        sql`(${heartbeatRuns.status} in ('failed', 'timed_out') or ${heartbeatRuns.errorCode} = 'provider_limit_wait')`,
+        attentionIssueCondition(),
+        readCondition,
+        before ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${before.at}::timestamptz, ${before.id}::uuid)` : undefined,
+      ))
+      .orderBy(sql`${heartbeatRuns.createdAt} desc nulls last`, sql`${heartbeatRuns.id} desc nulls last`)
+      .limit(100),
+  );
+  return db.with(topRuns).select({
+    runId: topRuns.runId,
+    agentId: agents.id,
+    agentName: agents.name,
+    taskId: topRuns.taskId,
+    taskTitle: topRuns.taskTitle,
+    identifier: topRuns.identifier,
+    status: topRuns.status,
+    holdStatus: sql<string | null>`(select hold.status from ${issueRecoveryActions} hold
+      where hold.company_id = ${companyId}
+        and hold.source_issue_id = ${topRuns.taskId}
+        and hold.evidence->>'runId' = ${topRuns.runId}::text
+        and hold.cause = 'native_provider_usage_limit'
+      order by (hold.status = 'resolved') desc, hold.updated_at desc, hold.id desc
+      limit 1)`,
+    recordedAt: sql<string>`to_char(${topRuns.runCreatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+    code: topRuns.code,
+    resumed: sql<boolean>`exists(select 1 from heartbeat_runs later where later.company_id = ${topRuns.runCompanyId}
+      and later.created_at > ${topRuns.runCreatedAt} and later.status in ('running','succeeded')
+      and coalesce(later.issue_id::text,later.native_issue_id::text,later.context_snapshot->>'issueId',later.context_snapshot->>'taskId') = ${topRuns.taskKey})`,
+  })
+    .from(topRuns)
+    .innerJoin(agents, and(eq(agents.id, topRuns.runAgentId), eq(agents.companyId, companyId)))
+    .orderBy(sql`${topRuns.runCreatedAt} desc nulls last`, sql`${topRuns.runId} desc nulls last`);
 }
 
 export async function attentionRunHistory(db: Db, companyId: string, readCondition: SQL,
