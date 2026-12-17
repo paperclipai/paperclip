@@ -969,7 +969,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(315);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(316);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
