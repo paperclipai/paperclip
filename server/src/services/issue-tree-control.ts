@@ -620,6 +620,8 @@ export function issueTreeControlService(db: Db) {
     companyId: string,
     issueId: string,
   ): Promise<ActiveIssueTreePauseHoldGate | null> {
+    // Tie-break on the same root (`created_at desc, id desc`) preserves the prior
+    // `new Map(activePauseHolds)` last-write-wins behavior over `created_at asc, id asc`.
     const result = await db.execute<{
       holdId: string;
       rootIssueId: string;

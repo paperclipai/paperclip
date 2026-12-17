@@ -135,6 +135,19 @@ describePostgres("issue tree-control state performance and semantics", () => {
       issueId: mid.id,
       isRoot: true,
     });
+
+    // Overlapping pause holds on the same root select the newest hold (matching prior Map last-write-wins semantics).
+    const newerMidHold = await treeSvc.createHold(companyId, mid.id, {
+      mode: "pause",
+      reason: "newer mid pause",
+      actor: { actorType: "user", actorId: "u-1", userId: "u-1" },
+    });
+    expect(await treeSvc.getActivePauseHoldGate(companyId, leaf.id)).toMatchObject({
+      holdId: newerMidHold.hold.id,
+      rootIssueId: mid.id,
+      issueId: leaf.id,
+      reason: "newer mid pause",
+    });
   });
 
   it("terminates safely on parent cycles, enforces company isolation, and caps depth at 100", async () => {

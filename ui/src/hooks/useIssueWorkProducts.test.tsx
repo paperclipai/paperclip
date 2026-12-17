@@ -246,3 +246,35 @@ it("deduplicates work-products and attachments across identifier-to-UUID transit
   expect(attachmentFetches).toHaveLength(1);
   expect(attachmentFetches[0]).toContain(canonicalUuid);
 });
+
+it("switches from identifier key to canonical UUID key when issues.detail resolves later", async () => {
+  const canonicalUuid = "22222222-2222-4222-8222-222222222222";
+  const identifier = "ACME-88";
+  const fetchedPaths: string[] = [];
+  vi.stubGlobal("fetch", vi.fn((path: string) => {
+    fetchedPaths.push(path);
+    return Promise.resolve(response([product("art-late", { type: "artifact" })]));
+  }));
+
+  function LateAliasHarness() {
+    observed = useIssueWorkProducts(identifier, { enableProviderRefresh: false });
+    return null;
+  }
+
+  // Cold cache: first render falls back to identifier key.
+  await act(async () => {
+    root.render(<QueryClientProvider client={client}><LateAliasHarness /></QueryClientProvider>);
+  });
+  await waitFor(() => expect(observed.data?.map((row) => row.id)).toEqual(["art-late"]));
+  expect(fetchedPaths).toHaveLength(1);
+  expect(fetchedPaths[0]).toContain(identifier);
+
+  // Once detail resolves and canonical UUID cache is seeded, rerendering with identifier switches to the UUID key without another fetch.
+  client.setQueryData(queryKeys.issues.detail(identifier), { id: canonicalUuid, identifier });
+  client.setQueryData(queryKeys.issues.workProducts(canonicalUuid), [product("art-canonical", { type: "artifact" })]);
+  await act(async () => {
+    root.render(<QueryClientProvider client={client}><LateAliasHarness /></QueryClientProvider>);
+  });
+  await waitFor(() => expect(observed.data?.map((row) => row.id)).toEqual(["art-canonical"]));
+  expect(fetchedPaths).toHaveLength(1);
+});
