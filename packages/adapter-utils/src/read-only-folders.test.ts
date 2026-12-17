@@ -237,6 +237,48 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
       expect(await Promise.all(["x/HEAD", "x/config", "zz/link"].map(read))).toEqual(["ENOENT", plain, "ENOENT"]);
     });
 
+    it.each([
+      ["has excluded files", true], ["has excluded files", false], ["cannot be emptied", true], ["cannot be emptied", false],
+    ] as const)("checks the settings in a folder that stays because it %s before it completes a repository that uses them (ordinary: %s)", async (reason, isOrdinary) => {
+      const settings = isOrdinary ? plain : "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = marker\n";
+      for (const [name, text] of Object.entries({ "settings/config": settings, "x/objects/info/packs": "", "x/refs/heads/main": "" })) {
+        for (const directory of [local, incoming]) await put(directory, name, text);
+      }
+      for (const directory of [local, incoming]) await fs.symlink("../settings/config", path.join(directory, "x/config"));
+      if (reason === "has excluded files") await put(local, "settings/node_modules/pkg/index.js", "installed");
+      else refuse("access", ["settings"]);
+      baseline = await captureDirectorySnapshot(local, { exclude: ["*/node_modules"] });
+      await fs.rm(path.join(incoming, "settings"), { recursive: true });
+      await put(incoming, "settings", "a file");
+      await put(incoming, "x/HEAD", head);
+      await put(incoming, "later.txt", "later");
+      await restore();
+      expect(await Promise.all(["settings/config", "later.txt", "x/HEAD"].map(read))).toEqual([settings, "later", isOrdinary ? head : "ENOENT"]);
+      expect(notices.join("")).toContain("settings");
+    });
+
+    it.each(["has excluded files", "cannot be emptied"])("restores a new repository next to a folder that stays because it %s", async (reason) => {
+      await setUp({ "other/one": "before" }, { "x/config": plain, "x/objects/info/packs": "", "x/refs/heads/main": "", "x/HEAD": head });
+      if (reason === "has excluded files") await put(local, "other/node_modules/one", "installed");
+      else refuse("access", ["other"]);
+      baseline = { ...baseline, exclude: ["*/node_modules"] };
+      await fs.rm(path.join(incoming, "other"), { recursive: true });
+      await put(incoming, "other", "a file");
+      await restore();
+      expect(await Promise.all(["other/one", "x/HEAD", "x/config"].map(read))).toEqual(["before", head, plain]);
+      expect(notices.join("")).toContain('"other"');
+    });
+
+    it("stops before the first change when a folder inside a repository has to be replaced and cannot be emptied", async () => {
+      await setUp({ "x/HEAD": head, "x/config": plain, "x/objects/info/packs": "", "x/refs/heads/main": "", "gone.txt": "before" }, {});
+      refuse("access", ["x/objects"]);
+      await fs.rm(path.join(incoming, "x/objects"), { recursive: true });
+      await put(incoming, "x/objects", "a file");
+      await fs.rm(path.join(incoming, "gone.txt"));
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(await Promise.all(["gone.txt", "x/HEAD"].map(read))).toEqual(["before", head]);
+    });
+
     it("treats a new HEAD that cannot be read as a file of a repository", async () => {
       await setUp({ "docs/one": "before" }, { "docs/HEAD": "Some text", "a/open": "after" });
       refuse("rename", ["a/open"]);

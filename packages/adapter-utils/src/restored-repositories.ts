@@ -23,6 +23,7 @@ export type RestoredRepositoryPlan = {
   links: ReadonlySet<string>;
   staysLocal: (relative: string) => boolean;
   decidesGit: (relative: string) => boolean;
+  isInsideRepository: (relative: string) => boolean;
 };
 
 export type RestoredRepositoryChanges = { leftOut: string[]; stays: string[] };
@@ -911,6 +912,11 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
   return {
     withheld, kept, unreported, ordinarySettings, rewritten, shortened: new Set(dropped.keys()), overLimit: reader.overLimit, unchecked, hasUnknownIncludes, allGitChanges, links,
     staysLocal: (relative) => kept.has(relative) || isWithheld(relative),
+    isInsideRepository: (relative) => {
+      const id = idOf(relative);
+      return id.split("/").slice(0, -1).includes(".git")
+        || [inputsBefore, inputsLatest].some(({ gitFolders }) => [...gitFolders].some((folder) => folder ? holds(idOf(folder), id) : repositoryNames.has(id.split("/")[0]!)));
+    },
     decidesGit: (relative) => {
       const id = idOf(relative);
       const names = id.split("/");

@@ -835,11 +835,30 @@ export async function mergeDirectoryWithBaseline(input: {
           const conflicts = directoryMergeConflicts(input.baseline, source, current);
           if (conflicts.length) throw new DirectoryMergeConflict(conflicts);
         }
+        const unreplaced: string[] = [];
+        const notEmptied = new Map<string, unknown>();
+        const isUnreplaced = (relative: string) => [...unreplaced, ...notEmptied.keys()].some((name) => relative === name || relative.startsWith(`${name}/`));
+        for (const [relative, entry] of orderedEntries(source)) {
+          if (entry.kind === "dir" || entriesMatch(input.baseline.entries.get(relative), entry)) continue;
+          const folder = path.join(canonicalTargetDir, relative);
+          if (await replacementWouldDiscardExcludedEntry(folder, relative, input.baseline.exclude)) unreplaced.push(relative);
+          else if ((await fs.lstat(folder).catch(() => null))?.isDirectory()) {
+            await folders.write(relative, () => assertFolderCanBeDeleted(folder)).catch((error: unknown) => {
+              if (!isNotPermitted(error)) throw error;
+              notEmptied.set(relative, error);
+            });
+          }
+        }
+        await folders.close();
         const plan = input.checkRepositories ? await planRestoredRepositories({
           sourceDir: input.sourceDir, targetDir: canonicalTargetDir, source: source.entries, local: current.entries, limits: input.repositoryLimits, runDir: input.runDir, publishedDir: input.publishedDir,
-          isChanged: (relative) => !entriesMatch(input.baseline.entries.get(relative), source.entries.get(relative)),
-          isRemoved: (relative) => !source.entries.has(relative) && entriesMatch(current.entries.get(relative), input.baseline.entries.get(relative)),
+          isChanged: (relative) => !isUnreplaced(relative) && !entriesMatch(input.baseline.entries.get(relative), source.entries.get(relative)),
+          isRemoved: (relative) => !source.entries.has(relative) && !isUnreplaced(relative) && entriesMatch(current.entries.get(relative), input.baseline.entries.get(relative)),
         }) : null;
+        for (const [relative, error] of notEmptied) {
+          if (plan?.staysLocal(relative)) notEmptied.delete(relative);
+          else if (!input.onFilesNotWritten || input.conflictPolicy === "reject" || plan?.isInsideRepository(relative)) throw error;
+        }
         if (plan && input.onRepositoryFilesLeftOut) {
           const changes = listRestoredRepositoryChanges(plan);
           const message = describeRestoredRepositories(plan, changes);
@@ -856,19 +875,6 @@ export async function mergeDirectoryWithBaseline(input: {
             notWritten.push(relative);
           });
         };
-        const unreplaced: string[] = [];
-        const checked = new Set<string>();
-        const checkReplacedFolder = async (relative: string): Promise<void> => {
-          if (checked.has(relative)) return;
-          checked.add(relative);
-          const folder = path.join(canonicalTargetDir, relative);
-          if (await replacementWouldDiscardExcludedEntry(folder, relative, input.baseline.exclude)) unreplaced.push(relative);
-          else if ((await fs.lstat(folder).catch(() => null))?.isDirectory()) await write(relative, () => assertFolderCanBeDeleted(folder));
-        };
-        for (const [relative, baselineEntry] of orderedEntries(input.baseline)) {
-          if (baselineEntry.kind === "dir" && !plan?.staysLocal(relative) && (source.entries.get(relative)?.kind ?? "dir") !== "dir") await checkReplacedFolder(relative);
-        }
-        const isUnreplaced = (relative: string) => unreplaced.some((name) => relative === name || relative.startsWith(`${name}/`));
         for (const [relative, baselineEntry] of orderedEntries(input.baseline)) {
           if (baselineEntry.kind === "dir" || source.entries.has(relative) || isUnreplaced(relative) || plan?.staysLocal(relative)) continue;
           if (!entriesMatch(current.entries.get(relative), baselineEntry)) continue;
@@ -881,11 +887,9 @@ export async function mergeDirectoryWithBaseline(input: {
           }));
         }
         const apply = async (relative: string, entry: SnapshotEntry) => {
-          if (plan?.staysLocal(relative)) return;
+          if (plan?.staysLocal(relative) || isUnreplaced(relative)) return;
           if (entriesMatch(input.baseline.entries.get(relative), entry) ||
               (input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) return;
-          if (entry.kind !== "dir") await checkReplacedFolder(relative);
-          if (isUnreplaced(relative)) return;
           if (plan && entry.kind !== "dir" && notWritten.length > 0 && plan.decidesGit(relative) && completesRepository(relative, current.entries.get(relative)?.kind)) throw firstFailure;
           const replacesFolder = entry.kind !== "dir" && (await fs.lstat(path.join(canonicalTargetDir, relative)).catch(() => null))?.isDirectory() === true;
           await write(relative, () => copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, plan?.rewritten.get(relative)), !replacesFolder);
@@ -900,7 +904,7 @@ export async function mergeDirectoryWithBaseline(input: {
         if (plan) await writeOrdinarySettings(plan, canonicalTargetDir, write);
         for (const [relative, entry] of [...links, ...last]) await apply(relative, entry);
         await folders.close();
-        const message = describeUnwrittenFiles(notWritten, unreplaced);
+        const message = describeUnwrittenFiles([...notEmptied.keys(), ...notWritten], unreplaced);
         if (message) await input.onFilesNotWritten?.(message);
         await input.afterApply?.();
       } finally {

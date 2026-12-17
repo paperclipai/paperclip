@@ -1500,7 +1500,7 @@ describe("the log of a restore that leaves out many changes", () => {
 
   it("names settings, hooks and .git files before 20,000 plain links, and stays below 16 KB", async () => {
     const plan = { withheld: new Set<string>(), kept: new Set<string>(), unreported: new Set<string>(), ordinarySettings: new Map(), rewritten: new Map(), shortened: new Set(), overLimit: true, unchecked: true, hasUnknownIncludes: true, allGitChanges: true,
-      links: new Set<string>(), staysLocal: (relative: string) => plan.withheld.has(relative), decidesGit: () => false } as RestoredRepositoryPlan & Record<"withheld" | "kept" | "links", Set<string>>;
+      links: new Set<string>(), staysLocal: (relative: string) => plan.withheld.has(relative), decidesGit: () => false, isInsideRepository: () => false } as RestoredRepositoryPlan & Record<"withheld" | "kept" | "links", Set<string>>;
     for (let index = 0; index < 20_000; index += 1) for (const set of [plan.withheld, plan.links]) set.add(`a-${index}`);
     const git_ = ["project/.git/config", "project/.git/hooks/pre-commit", "z/.git"];
     for (const name of git_) plan.withheld.add(name);
@@ -1519,7 +1519,7 @@ describe("the log of a restore that leaves out many changes", () => {
   it.each([["long", "a".repeat(4_000)], ["many parts", "a/".repeat(2_000)], ["not Latin", "\u6587".repeat(1_300)], ["control characters", "\u0001".repeat(4_000)]])("stays below 16 KB when both lists have names that are %s", (_name, text) => {
     const withheld = new Set(Array.from({ length: 500 }, (_, index) => `out-${index}/${text}${index}`));
     const kept = new Set(Array.from({ length: 500 }, (_, index) => `stays-${index}/${text}${index}`));
-    const plan: RestoredRepositoryPlan = { withheld, kept, unreported: new Set(), ordinarySettings: new Map(), rewritten: new Map(), shortened: new Set(), overLimit: true, unchecked: true, hasUnknownIncludes: true, allGitChanges: true, links: new Set(), staysLocal: (relative) => withheld.has(relative), decidesGit: () => false };
+    const plan: RestoredRepositoryPlan = { withheld, kept, unreported: new Set(), ordinarySettings: new Map(), rewritten: new Map(), shortened: new Set(), overLimit: true, unchecked: true, hasUnknownIncludes: true, allGitChanges: true, links: new Set(), staysLocal: (relative) => withheld.has(relative), decidesGit: () => false, isInsideRepository: () => false };
     const message = describeRestoredRepositories(plan, listRestoredRepositoryChanges(plan))!;
     expect(Buffer.byteLength(message)).toBeLessThan(16 * 1024);
     expect(message).toContain('"out-0/');
