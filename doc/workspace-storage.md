@@ -541,6 +541,10 @@ The save of a task goes only into a repository that belongs to this task alone:
 gets nothing from a save, because a save also has files that the task did not
 commit. The save does not change its branch either.
 
+If the server needs the save of a task and the save is damaged, the run ends with
+`git_cache_restoration_failed`, like in a normal restore. The old Git folder and
+the save stay. The server reads a save two times before it counts as damaged.
+
 The old Git folder stays in `replaced-repositories/<company>` for 30 days. If the
 server stops during a replacement, the next start of the server or of any run
 completes it. Code that makes a repository in a folder calls

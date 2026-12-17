@@ -30,6 +30,12 @@ export type ServerRepositorySource = {
 export type OwnRepository = { folder: string; branchName: string | null; addSaved?: (folder: string, signal: AbortSignal) => Promise<string | null> };
 type Work = { source: ServerRepositorySource; own: OwnRepository | null; hasLostHead: boolean; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean; hasLostBranches: boolean };
 
+export class SaveUnusableError extends Error {
+  constructor(readonly outcome: Error) {
+    super("the last save of this task is damaged");
+  }
+}
+
 class CannotReplaceError extends Error {}
 
 function git(work: Pick<Work, "signal">, folder: string, args: readonly string[], input?: string): Promise<string> {
@@ -211,19 +217,27 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   work.hasLostHistory = !isWhole && !borrowsFromOutside && await isComplete(next, work, ["--no-reflogs"]);
   if ((isWhole || work.hasLostHistory) && (!work.hasLostBranches || await everyHeadReads(next, work))) return;
   let saved: string | null = null;
+  let damage: SaveUnusableError | null = null;
   if (work.source.repoUrl) {
     const clone = path.join(folder, "clone");
     await work.source.create(clone, work.signal);
-    saved = await work.own?.addSaved?.(clone, work.signal) ?? null;
+    saved = await work.own?.addSaved?.(clone, work.signal).catch((error: unknown) => {
+      if (!(error instanceof SaveUnusableError)) throw error;
+      damage = error;
+      return null;
+    }) ?? null;
     await copyFolder(path.join(clone, ".git"), next, work, "objects");
     await takeRemoteBranches(clone, next, work);
   }
   if (!await isComplete(next, work)) {
-    if (!await isComplete(next, work, ["--no-reflogs"])) throw new CannotReplaceError("some of its files or commits are missing");
+    if (!await isComplete(next, work, ["--no-reflogs"])) throw damage ?? new CannotReplaceError("some of its files or commits are missing");
     work.hasLostHistory = true;
   }
   if (!work.hasLostBranches) return;
-  if (!await readsHead(next, work)) await pointHead(next, saved, work, true);
+  if (!await readsHead(next, work)) {
+    if (damage) throw damage;
+    await pointHead(next, saved, work, true);
+  }
   if (!await everyHeadReads(next, work) && !await hasNoObjects(next, work)) throw new CannotReplaceError("its branches cannot be read, and no other place has a commit for this task");
   if (!await isComplete(next, work, ["--no-reflogs"])) throw new CannotReplaceError("some of its files or commits are missing");
 }
@@ -304,9 +318,9 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
       await fs.rm(path.join(folder, "clone"), { recursive: true, force: true });
     } catch (cause) {
       if (!await lstat(path.join(folder, "old"))) await fs.rm(folder, { recursive: true, force: true });
-      if (cause instanceof CannotReplaceError) {
+      if (cause instanceof CannotReplaceError || cause instanceof SaveUnusableError) {
         await say(`[paperclip] ${error.message} Paperclip did not change it, because ${cause.message}.\n`);
-        throw error;
+        throw cause instanceof SaveUnusableError ? cause.outcome : error;
       }
       if (work.signal.aborted) throw new RepositoryBusyError(0);
       const { syscall } = cause as NodeJS.ErrnoException;

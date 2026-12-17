@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { Readable } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executionWorkspaces } from "@paperclipai/db";
 import { recordStorageFailure } from "../storage/failure-diagnostics.js";
 import { getStorageService } from "../storage/index.js";
@@ -58,7 +59,7 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } }))
       .toMatchObject({ expired: true, restorePoint: true });
   };
-  const makeStandalone = async (f: Fixture, missing: string) => {
+  const makeStandalone = async (f: Fixture, missing: string | null) => {
     const [branch, url] = [git(f.cwd, "branch", "--show-current"), (await f.row()).repoUrl!];
     const clone = `${f.cwd}-clone`;
     git(f.baseCwd, "clone", "--no-local", "--branch", branch, f.baseCwd, clone);
@@ -72,7 +73,7 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     for (const name of (await fs.readdir(moved)).filter((entry) => entry.endsWith(".pack"))) {
       execFileSync("git", ["-C", f.cwd, "unpack-objects", "-q"], { input: await fs.readFile(path.join(moved, name)) });
     }
-    await fs.rm(path.join(f.cwd, ".git/objects", missing.slice(0, 2), missing.slice(2)));
+    if (missing) await fs.rm(path.join(f.cwd, ".git/objects", missing.slice(0, 2), missing.slice(2)));
     git(f.cwd, "config", "core.repositoryformatversion", "1");
     git(f.cwd, "config", "extensions.madeUpFormat", "true");
   };
@@ -188,6 +189,95 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     expect(git(f.cwd, "show", "HEAD:local.txt")).toBe("local.txt");
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  });
+
+  it("the default branch of a shared repository comes from the remote, not from a save, when its .git file leads to another company", async () => {
+    const f = await fixture(false, true);
+    const local = await commitLocally(f, "local.txt");
+    await save(f);
+    const pushed = git(f.baseCwd, "rev-parse", "refs/remotes/origin/main");
+    const other = path.join(resolvePaperclipInstanceRoot(), "projects", randomUUID(), "made-up/repo.git");
+    await fs.mkdir(path.dirname(other), { recursive: true });
+    await fs.rename(path.join(f.baseCwd, ".git"), other);
+    await fs.writeFile(path.join(f.baseCwd, ".git"), `gitdir: ${other}\n`);
+    const getObject = vi.spyOn(getStorageService(), "getObject");
+    await prepareOwn(f, f.baseCwd);
+    expect(getObject).not.toHaveBeenCalled();
+    expect(git(f.baseCwd, "symbolic-ref", "HEAD")).toBe("refs/heads/main");
+    expect(git(f.baseCwd, "rev-parse", "HEAD", "refs/heads/main")).toBe(`${pushed}\n${pushed}`);
+    expect(() => git(f.baseCwd, "cat-file", "-e", local)).toThrow();
+    expect(git(f.baseCwd, "branch", "--list", (await f.row()).branchName!)).toBe("");
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  describe("with a damaged save", () => {
+    const damageSave = () => {
+      const storage = getStorageService();
+      const getObject = storage.getObject.bind(storage);
+      return vi.spyOn(storage, "getObject").mockImplementation(async (...args) => ({ ...await getObject(...args), stream: Readable.from([Buffer.from("made up")]) }));
+    };
+
+    it.each(["a commit is missing", "its .git file leads to another company"])("a repository that Git cannot use stays in place, and the run stops like in a normal restore, when %s", async (reason) => {
+      const f = await fixture(false, true);
+      const local = await commitLocally(f, "local.txt");
+      await save(f);
+      expect(await f.reopen()).toMatchObject({ ok: true });
+      await makeStandalone(f, local);
+      const target = path.join(f.cwd, ".git");
+      if (reason.includes("file")) {
+        const other = path.join(resolvePaperclipInstanceRoot(), "projects", randomUUID(), "made-up/repo.git");
+        await fs.mkdir(path.dirname(other), { recursive: true });
+        await fs.rename(target, other);
+        await fs.writeFile(target, `gitdir: ${other}\n`);
+      }
+      const before = await fs.lstat(target);
+      const getObject = damageSave();
+      const notices: string[] = [];
+      await expect(collectRepositoryNotices(notices, () => prepareOwn(f, f.cwd))).rejects.toMatchObject({ code: "git_cache_restoration_failed" });
+      expect(getObject).toHaveBeenCalledTimes(2);
+      expect((await fs.lstat(target)).ino).toBe(before.ino);
+      expect(notices.join("")).toContain("did not change it, because the last save of this task is damaged");
+      expect(await fs.readFile(path.join(f.cwd, "local.txt"), "utf8")).toBe("local.txt\n");
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    });
+
+    it("a download that was cut off once is read again", async () => {
+      const f = await fixture(false, true);
+      const local = await commitLocally(f, "local.txt");
+      await save(f);
+      expect(await f.reopen()).toMatchObject({ ok: true });
+      await makeStandalone(f, local);
+      const storage = getStorageService();
+      const getObject = storage.getObject.bind(storage);
+      vi.spyOn(storage, "getObject").mockImplementationOnce(async (...args) => ({ ...await getObject(...args), stream: Readable.from([Buffer.from("made up")]) }));
+      await prepareOwn(f, f.cwd);
+      expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    });
+
+    it.each([false, true])("a task continues when the save is not needed (new Git folder: %s)", async (isReplaced) => {
+      const f = await fixture(false, true);
+      const local = await commitLocally(f, "local.txt");
+      await save(f);
+      expect(await f.reopen()).toMatchObject({ ok: true });
+      await makeStandalone(f, null);
+      if (!isReplaced) {
+        const settings = path.join(f.cwd, ".git/config");
+        git(f.baseCwd, "config", "--file", settings, "core.repositoryformatversion", "0");
+        git(f.baseCwd, "config", "--file", settings, "--unset", "extensions.madeUpFormat");
+      }
+      const before = await fs.lstat(path.join(f.cwd, ".git"));
+      const getObject = damageSave();
+      await prepareOwn(f, f.cwd);
+      expect(getObject).not.toHaveBeenCalled();
+      expect((await fs.lstat(path.join(f.cwd, ".git"))).ino === before.ino).toBe(!isReplaced);
+      expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    });
   });
 
   it.each([false, true])("changes nothing, and says so, when the repository that tasks share lost a commit (in a save: %s)", async (isSaved) => {
