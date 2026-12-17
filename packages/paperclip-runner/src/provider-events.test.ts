@@ -1315,4 +1315,224 @@ describe("edit file changes", () => {
     });
     expect(validatePrpEvent(envelope(event!)).ok).toBe(true);
   });
+
+  it("populates Codex subAgentActivity delegation children and keys delegationId stably by agentThreadId", () => {
+    const childThreadId = "01a28640-cd7f-7762-82b1-0092c1a26169";
+    const [started] = canonicalProviderEventsFromCodex("item/started", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        reasoningEffort: "high",
+        id: "call_915faec45a92475796e56cae0f145d36",
+        kind: "started",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    });
+    const [startedItemCompleted] = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        reasoningEffort: "high",
+        id: "call_915faec45a92475796e56cae0f145d36",
+        kind: "started",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    });
+    const [completed] = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: null,
+        reasoningEffort: null,
+        id: "subagent-completed-01a28640-cdd4-75d1-8a3c-047dca6c696f",
+        kind: "completed",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    });
+
+    expect(started).toMatchObject({
+      eventType: "delegation.started",
+      itemId: childThreadId,
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: childThreadId,
+        action: "spawn",
+        status: "running",
+        children: [
+          {
+            childId: childThreadId,
+            role: "read_alpha",
+            model: "gpt-5.6-sol",
+            status: "running",
+            summary: "read_alpha",
+            activitySummary: null,
+          },
+        ],
+      },
+    });
+    expect(startedItemCompleted).toMatchObject({
+      eventType: "delegation.started",
+      itemId: childThreadId,
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: childThreadId,
+        status: "running",
+        children: [{ childId: childThreadId, status: "running" }],
+      },
+    });
+    expect(completed).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: childThreadId,
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: childThreadId,
+        action: "spawn",
+        status: "completed",
+        children: [
+          {
+            childId: childThreadId,
+            role: "read_alpha",
+            model: null,
+            status: "completed",
+            summary: "read_alpha",
+            activitySummary: null,
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(started!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(startedItemCompleted!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(completed!)).ok).toBe(true);
+  });
+
+  it("populates Codex collabAgentToolCall children keyed by childId and keeps running children running", () => {
+    const spawnEvents = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_spawn_1",
+        tool: "spawnAgent",
+        status: "completed",
+        senderThreadId: "root-thread",
+        receiverThreadIds: ["child-1", "child-2"],
+        prompt: "Inspect alpha.txt and beta.txt",
+        model: "gpt-5.6-sol",
+        agentsStates: {
+          "child-1": { role: "read_alpha", message: "Reading alpha.txt" },
+          "child-2": { nickname: "read_beta", status: "completed", message: "Found AMBER-OTTER-89" },
+        },
+      },
+    });
+    expect(spawnEvents).toHaveLength(2);
+    // child-1 has no explicit state status on a completed spawnAgent call -> stays running
+    expect(spawnEvents[0]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "child-1",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "child-1",
+        action: "spawn",
+        status: "running",
+        children: [
+          {
+            childId: "child-1",
+            role: "read_alpha",
+            model: "gpt-5.6-sol",
+            status: "running",
+            summary: "Inspect alpha.txt and beta.txt",
+            activitySummary: "Reading alpha.txt",
+            prompt: "Inspect alpha.txt and beta.txt",
+          },
+        ],
+      },
+    });
+    expect(spawnEvents[1]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "child-2",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "child-2",
+        action: "spawn",
+        status: "completed",
+        children: [
+          {
+            childId: "child-2",
+            role: "read_beta",
+            model: "gpt-5.6-sol",
+            status: "completed",
+            summary: "Inspect alpha.txt and beta.txt",
+            activitySummary: "Found AMBER-OTTER-89",
+            prompt: "Inspect alpha.txt and beta.txt",
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(spawnEvents[0]!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(spawnEvents[1]!)).ok).toBe(true);
+
+    // Follow-up non-empty wait reuses the same child-based delegationId so it coalesces onto the same card
+    const [waitWithChild] = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_wait_2",
+        tool: "wait",
+        status: "completed",
+        senderThreadId: "root-thread",
+        receiverThreadIds: ["child-1"],
+        agentsStates: {
+          "child-1": { role: "read_alpha", status: "completed", message: "Done" },
+        },
+      },
+    });
+    expect(waitWithChild).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "child-1",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "child-1",
+        action: "wait",
+        status: "completed",
+        children: [{ childId: "child-1", status: "completed", activitySummary: "Done" }],
+      },
+    });
+    expect(validatePrpEvent(envelope(waitWithChild!)).ok).toBe(true);
+
+    const [wait] = canonicalProviderEventsFromCodex("item/started", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_wait_1",
+        tool: "wait",
+        status: "inProgress",
+        senderThreadId: "root-thread",
+        receiverThreadIds: [],
+        prompt: null,
+        model: null,
+        agentsStates: {},
+      },
+    });
+    expect(wait).toMatchObject({
+      eventType: "delegation.started",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "call_wait_1",
+        action: "wait",
+        status: "running",
+        children: [],
+      },
+    });
+    expect(validatePrpEvent(envelope(wait!)).ok).toBe(true);
+  });
 });
