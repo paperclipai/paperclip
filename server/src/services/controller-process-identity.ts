@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { hostname } from "node:os";
-import { databaseClientOptionsFromEnv, type DatabaseClientOptions } from "@paperclipai/db";
+import { databaseClientOptionsFromEnv, databaseConnectionBudget, type DatabaseClientOptions } from "@paperclipai/db";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/native-workspace-platform-proof.js";
 
@@ -134,25 +134,33 @@ export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env
 
   // When an explicit container-wide DB connection ceiling is set (without
   // per-process overrides), partition this process's share strictly across
-  // primary pool + dedicated lock connections + private lease pools so
-  // aggregate open PostgreSQL sessions never exceed PAPERCLIP_CONTAINER_DB_POOL_MAX.
+  // primary pool + worst-case nested dedicated lock connections (2 * dedicatedMax)
+  // + all fixed private pools (liveness, leases, checkpoint, file storage)
+  // + owned listener connections so aggregate open PostgreSQL sessions never
+  // exceed PAPERCLIP_CONTAINER_DB_POOL_MAX.
   const hasContainerCap = Boolean(env.PAPERCLIP_CONTAINER_DB_POOL_MAX?.trim());
   const hasProcessOverride = Boolean(env.PAPERCLIP_PROCESS_DB_POOL_MAX?.trim());
   const hasDedicatedOverride = Boolean(env.DATABASE_DEDICATED_CONNECTION_MAX?.trim());
   if (hasContainerCap && !hasProcessOverride && !hasDedicatedOverride && typeof options.maxConnections === "number") {
     const processBudget = options.maxConnections;
-    const role = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase() || "all";
-    if (role === "web") {
-      options.dedicatedConnectionMax = 1;
-      options.maxConnections = Math.max(1, processBudget - 1);
-    } else {
-      // Reserve 2 connections for controller_instance_lease (1) + controller_lease (1).
-      const leaseReserve = processBudget >= 4 ? 2 : Math.max(0, processBudget - 2);
-      const remaining = Math.max(2, processBudget - leaseReserve);
-      const dedicatedMax = Math.max(1, Math.min(6, Math.floor(remaining / 3)));
-      options.dedicatedConnectionMax = dedicatedMax;
-      options.maxConnections = Math.max(1, remaining - dedicatedMax);
+    const { privatePools, listeners } = databaseConnectionBudget();
+    const fixedPoolReserve = privatePools + listeners;
+    // Need at least 1 primary connection + 2 dedicated slots (1 outer + 1 nested)
+    // on top of every reachable private pool and listener connection.
+    const minimumProcessBudget = fixedPoolReserve + 3;
+    if (processBudget < minimumProcessBudget) {
+      throw new Error(
+        `PAPERCLIP_CONTAINER_DB_POOL_MAX yields ${processBudget} connections for this process, ` +
+          `but at least ${minimumProcessBudget} are required (${fixedPoolReserve} fixed private/listener pools + 1 primary + 2 nested-safe dedicated).`,
+      );
     }
+    const remaining = processBudget - fixedPoolReserve;
+    const role = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase() || "all";
+    const dedicatedMax = role === "web"
+      ? 1
+      : Math.max(1, Math.min(6, Math.floor((remaining - 1) / 6)));
+    options.dedicatedConnectionMax = dedicatedMax;
+    options.maxConnections = remaining - 2 * dedicatedMax;
   }
 
   return options;
