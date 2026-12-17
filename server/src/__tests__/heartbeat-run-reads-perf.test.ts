@@ -260,6 +260,7 @@ describe("heartbeat run reads perf, overlap, redaction, and fail-closed auth", (
       companyId: run.companyId,
       scopeKind: run.scopeKind,
       issueId: run.issueId,
+      status: run.status,
     });
     mockHeartbeatService.getRunLogAccess.mockResolvedValue(run);
     mockHeartbeatService.getRunWorkspaceAccess.mockResolvedValue(run);
@@ -435,6 +436,74 @@ describe("heartbeat run reads perf, overlap, redaction, and fail-closed auth", (
     expect(mockRunSecretRedactionRegistry.redactorForRun).toHaveBeenCalledWith(companyId, runId);
     expect(mockRunSecretRedactionRegistry.redactForRun).not.toHaveBeenCalled();
     expect(res.body).toEqual({ content: "[REDACTED]", nextOffset: 18 });
+  });
+
+  it("GET /heartbeat-runs/:runId/log masks secrets registered mid-flight during active runs", async () => {
+    const activeRun = { ...makeRun(), status: "running" };
+    mockHeartbeatService.getRunLogAccess.mockResolvedValue(activeRun);
+    const registeredSecrets = ["initial-secret"];
+    mockRunSecretRedactionRegistry.redactorForRun.mockImplementation(async () => {
+      const snapshot = [...registeredSecrets];
+      return <T>(value: T) => snapshot.reduce((acc, s) => makeMaskingRedactor(s)(acc), value);
+    });
+    mockRunSecretRedactionRegistry.redactForRun.mockImplementation(async (_cid, _rid, value) =>
+      registeredSecrets.reduce((acc, s) => makeMaskingRedactor(s)(acc), value),
+    );
+    mockHeartbeatService.readLog.mockImplementation(async () => {
+      registeredSecrets.push("mid-flight-secret");
+      return { content: "initial-secret and mid-flight-secret", nextOffset: 36 };
+    });
+
+    const res = await request(createApp(boardActor)).get(`/api/heartbeat-runs/${runId}/log`);
+
+    expect(res.status).toBe(200);
+    expect(mockRunSecretRedactionRegistry.redactorForRun).not.toHaveBeenCalled();
+    expect(mockRunSecretRedactionRegistry.redactForRun).toHaveBeenCalledTimes(1);
+    expect(res.body).toEqual({ content: "[REDACTED] and [REDACTED]", nextOffset: 36 });
+  });
+
+  it("GET /heartbeat-runs/:runId masks secrets registered mid-flight during active runs", async () => {
+    const activeRun = { ...makeRun(), status: "running", stdoutExcerpt: "initial-secret mid-flight-secret" };
+    mockHeartbeatService.getRun.mockResolvedValue(activeRun);
+    const registeredSecrets = ["initial-secret"];
+    mockRunSecretRedactionRegistry.redactForRun.mockImplementation(async (_cid, _rid, value) =>
+      registeredSecrets.reduce((acc, s) => makeMaskingRedactor(s)(acc), value),
+    );
+    mockExecutionProjectionForRun.mockImplementation(async () => {
+      registeredSecrets.push("mid-flight-secret");
+      return { mode: "native" };
+    });
+
+    const res = await request(createApp(boardActor)).get(`/api/heartbeat-runs/${runId}`);
+
+    expect(res.status).toBe(200);
+    expect(mockRunSecretRedactionRegistry.redactorForRun).not.toHaveBeenCalled();
+    expect(mockRunSecretRedactionRegistry.redactForRun).toHaveBeenCalledTimes(1);
+    expect(res.body.stdoutExcerpt).toBe("[REDACTED] [REDACTED]");
+  });
+
+  it("GET /heartbeat-runs/:runId/events fails closed to post-read redaction when run status is active or absent", async () => {
+    mockHeartbeatService.getRunReadAccess.mockResolvedValue({
+      id: runId,
+      companyId,
+      scopeKind: "issue" as const,
+      issueId,
+    });
+    const registeredSecrets = ["initial-secret"];
+    mockRunSecretRedactionRegistry.redactForRun.mockImplementation(async (_cid, _rid, value) =>
+      registeredSecrets.reduce((acc, s) => makeMaskingRedactor(s)(acc), value),
+    );
+    mockHeartbeatService.listEvents.mockImplementation(async () => {
+      registeredSecrets.push("mid-flight-secret");
+      return [{ id: "evt-1", seq: 1, payload: { text: "initial-secret mid-flight-secret" } }];
+    });
+
+    const res = await request(createApp(boardActor)).get(`/api/heartbeat-runs/${runId}/events`);
+
+    expect(res.status).toBe(200);
+    expect(mockRunSecretRedactionRegistry.redactorForRun).not.toHaveBeenCalled();
+    expect(mockRunSecretRedactionRegistry.redactForRun).toHaveBeenCalledTimes(1);
+    expect(res.body).toEqual([{ id: "evt-1", seq: 1, payload: { text: "[REDACTED] [REDACTED]" } }]);
   });
 
   it("GET /heartbeat-runs/:runId/workspace-operations short-circuits support-session Google filtering for non-support actors", async () => {
