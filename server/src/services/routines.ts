@@ -1478,6 +1478,27 @@ export function routineService(
     );
   }
 
+  // Single-flight gate for routine executions: find the routine's OPEN run
+  // issue. The execution stays single-flight until the ISSUE reaches a
+  // terminal status — a heartbeat run that exits (finished/failed/cancelled)
+  // before its run issue closes does not end the execution. Two arms:
+  //
+  //  1. The run issue has been bound to a heartbeat run (issues.executionRunId
+  //     set at dispatch/claim). It gates regardless of that run's current
+  //     state: gating on live run statuses only made an open run issue with an
+  //     exited heartbeat invisible to dispatch, which then created duplicate
+  //     run issues on later ticks (skip_if_active and coalesce_if_active both
+  //     consume this lookup, as does the issues_open_routine_execution_uq
+  //     fallback coalesce path). Note the unique index cannot prevent this:
+  //     a freshly dispatched issue has execution_run_id null at insert time,
+  //     so it is outside the index predicate.
+  //  2. In-flight window: a live heartbeat run already references the run
+  //     issue (contextSnapshot.issueId) before the claim binds
+  //     issues.executionRunId. The heartbeat join is only needed here.
+  //
+  // An open run issue that was never bound to any run stays ungated on
+  // purpose: it is idle/abandoned before pickup, and dispatch must be able to
+  // create a fresh execution issue (see the "open but idle" test).
   async function findLiveExecutionIssue(
     routine: typeof routines.$inferSelect,
     executor: Db = db,
@@ -1487,30 +1508,22 @@ export function routineService(
     const fingerprintCondition = routineExecutionFingerprintCondition(dispatchFingerprint, origin?.allowLegacyDefault);
     const originKind = origin?.kind ?? "routine_execution";
     const originId = origin?.id ?? routine.id;
-    const executionBoundIssue = await executor
+    const baseConditions = and(
+      eq(issues.companyId, routine.companyId),
+      eq(issues.originKind, originKind),
+      eq(issues.originId, originId),
+      inArray(issues.status, OPEN_ISSUE_STATUSES),
+      visibleIssueCondition(),
+      ...(fingerprintCondition ? [fingerprintCondition] : []),
+    );
+    const boundIssue = await executor
       .select()
       .from(issues)
-      .innerJoin(
-        heartbeatRuns,
-        and(
-          eq(heartbeatRuns.id, issues.executionRunId),
-          inArray(heartbeatRuns.status, LIVE_HEARTBEAT_RUN_STATUSES),
-        ),
-      )
-      .where(
-        and(
-          eq(issues.companyId, routine.companyId),
-          eq(issues.originKind, originKind),
-          eq(issues.originId, originId),
-          inArray(issues.status, OPEN_ISSUE_STATUSES),
-          visibleIssueCondition(),
-          ...(fingerprintCondition ? [fingerprintCondition] : []),
-        ),
-      )
+      .where(and(baseConditions, isNotNull(issues.executionRunId)))
       .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
       .limit(1)
-      .then((rows) => rows[0]?.issues ?? null);
-    if (executionBoundIssue) return executionBoundIssue;
+      .then((rows) => rows[0] ?? null);
+    if (boundIssue) return boundIssue;
 
     return executor
       .select()
@@ -1523,16 +1536,7 @@ export function routineService(
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = cast(${issues.id} as text)`,
         ),
       )
-      .where(
-        and(
-          eq(issues.companyId, routine.companyId),
-          eq(issues.originKind, originKind),
-          eq(issues.originId, originId),
-          inArray(issues.status, OPEN_ISSUE_STATUSES),
-          visibleIssueCondition(),
-          ...(fingerprintCondition ? [fingerprintCondition] : []),
-        ),
-      )
+      .where(baseConditions)
       .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
       .limit(1)
       .then((rows) => rows[0]?.issues ?? null);
