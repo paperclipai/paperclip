@@ -4,7 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RoutineDetail as RoutineDetailType } from "@paperclipai/shared";
+import type { CompanySecret, EnvBinding, RoutineDetail as RoutineDetailType } from "@paperclipai/shared";
+import { EnvironmentVariablesEditor } from "@/components/environment-variables-editor";
 import { RoutineDetail } from "./RoutineDetail";
 import { AgentCommentary } from "./audit/AgentCommentary";
 
@@ -100,6 +101,7 @@ vi.mock("@/context/SidebarContext", () => ({
 
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
 vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({
@@ -134,7 +136,30 @@ vi.mock("@/components/routine-page/RoutineEditDialog", async (importOriginal) =>
   const actual = await importOriginal<typeof import("@/components/routine-page/RoutineEditDialog")>();
   return {
     ...actual,
-    RoutineEditDialog: ({ open }: { open: boolean }) => (open ? <div data-testid="routine-edit-dialog" /> : null),
+    RoutineEditDialog: ({
+      open,
+      initial,
+      secrets,
+      secretsLoading,
+    }: {
+      open: boolean;
+      initial: { env?: Record<string, unknown> | null };
+      secrets: readonly CompanySecret[];
+      secretsLoading?: boolean;
+    }) =>
+      open ? (
+        <div data-testid="routine-edit-dialog">
+          {initial.env && Object.keys(initial.env).length > 0 ? (
+            <EnvironmentVariablesEditor
+              value={initial.env as Record<string, EnvBinding>}
+              secrets={secrets}
+              secretsLoading={secretsLoading}
+              onChange={() => {}}
+              onCreateSecret={vi.fn()}
+            />
+          ) : null}
+        </div>
+      ) : null,
   };
 });
 
@@ -337,5 +362,84 @@ describe("RoutineDetail and AgentCommentary performance", () => {
 
     expect(mocks.listCommentary).toHaveBeenCalledTimes(1);
     expect(mocks.listAgents).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report saved secret bindings as missing while lazy secrets are loading", async () => {
+    let resolveSecrets!: (secrets: CompanySecret[]) => void;
+    mocks.listSecrets.mockImplementation(
+      () => new Promise<CompanySecret[]>((resolve) => { resolveSecrets = resolve; }),
+    );
+    mocks.getRoutine.mockResolvedValue({
+      ...sampleRoutine,
+      env: {
+        API_KEY: { type: "secret_ref", secretId: "sec-1", version: "latest" },
+      },
+    });
+
+    renderRoutineAt(`/routines/${ROUTINE_ID}`);
+    await flushMicrotasks();
+
+    // Still lazy on read-only view
+    expect(mocks.listSecrets).not.toHaveBeenCalled();
+
+    // Open Edit while secrets response is delayed
+    const editButton = container.querySelector("button");
+    expect(editButton).not.toBeNull();
+    await act(async () => {
+      editButton!.click();
+    });
+    await flushMicrotasks();
+
+    expect(mocks.listSecrets).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="routine-edit-dialog"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("This secret no longer exists");
+
+    // Resolve with the bound secret present -> still healthy
+    await act(async () => {
+      resolveSecrets([
+        {
+          id: "sec-1",
+          companyId: COMPANY_ID,
+          name: "API_KEY",
+          key: "API_KEY",
+          provider: "local_encrypted",
+          externalRef: null,
+          latestVersion: 1,
+          description: null,
+          status: "active",
+          managedMode: "managed",
+          providerConfigId: null,
+          providerMetadata: null,
+          createdByAgentId: null,
+          createdByUserId: "user-1",
+          createdAt: new Date("2026-01-01T00:00:00Z"),
+          updatedAt: new Date("2026-01-01T00:00:00Z"),
+        } as unknown as CompanySecret,
+      ]);
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).not.toContain("This secret no longer exists");
+  });
+
+  it("reports a saved secret binding as missing once secrets finish loading without it", async () => {
+    mocks.listSecrets.mockResolvedValue([]);
+    mocks.getRoutine.mockResolvedValue({
+      ...sampleRoutine,
+      env: {
+        API_KEY: { type: "secret_ref", secretId: "sec-deleted", version: "latest" },
+      },
+    });
+
+    renderRoutineAt(`/routines/${ROUTINE_ID}`);
+    await flushMicrotasks();
+
+    const editButton = container.querySelector("button");
+    await act(async () => {
+      editButton!.click();
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain("This secret no longer exists");
   });
 });

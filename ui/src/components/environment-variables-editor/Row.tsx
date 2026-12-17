@@ -48,6 +48,7 @@ export interface EnvironmentVariableRowProps {
   row: EnvRow;
   isLast: boolean;
   secrets: readonly CompanySecret[];
+  secretsLoading?: boolean;
   userSecretDefinitions?: readonly UserSecretDefinition[];
   recentlyUsedSecrets?: readonly CompanySecret[];
   disabled?: boolean;
@@ -73,6 +74,7 @@ export function EnvironmentVariableRow({
   row,
   isLast,
   secrets,
+  secretsLoading = false,
   userSecretDefinitions,
   recentlyUsedSecrets,
   disabled,
@@ -97,7 +99,7 @@ export function EnvironmentVariableRow({
   const [versionOpen, setVersionOpen] = useState(false);
   const [undoPrev, setUndoPrev] = useState<EnvRow | null>(null);
 
-  const health = computeRowHealth(row, secrets) ?? computeUserSecretRowHealth(row, userSecretDefinitions);
+  const health = (secretsLoading ? null : computeRowHealth(row, secrets)) ?? computeUserSecretRowHealth(row, userSecretDefinitions);
   const boundSecret = row.source === "secret" ? secrets.find((s) => s.id === row.secretId) ?? null : null;
   const userSecretsEnabled = (userSecretDefinitions?.length ?? 0) > 0;
   const nameLooksLikeSecret = looksLikeCredentialToken(row.name);

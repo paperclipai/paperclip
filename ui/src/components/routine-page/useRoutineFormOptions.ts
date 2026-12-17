@@ -146,6 +146,8 @@ export function useRoutineFormOptions(
     allProjects: allProjects ?? NO_PROJECTS,
     people,
     secrets: secretsQuery.data ?? NO_SECRETS,
+    /** True while company secrets are being fetched for the first time. */
+    secretsLoading: secretsEnabled && secretsQuery.isPending,
     mentions,
     responsibilitiesOn,
     responsibilities,

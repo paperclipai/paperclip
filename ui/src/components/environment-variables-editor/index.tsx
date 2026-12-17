@@ -121,6 +121,8 @@ export interface EnvironmentVariablesEditorProps {
   value: Record<string, EnvBinding>;
   onChange: (next: Record<string, EnvBinding> | undefined) => void;
   secrets: readonly CompanySecret[];
+  /** True while company secrets are still loading; suppresses false missing-secret warnings. */
+  secretsLoading?: boolean;
   /**
    * Optional company user-secret definitions. When present, the "User secret"
    * source becomes a picker; otherwise operators can type the definition key.
@@ -165,6 +167,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
   value,
   onChange,
   secrets,
+  secretsLoading = false,
   userSecretDefinitions,
   onCreateSecret,
   onRotateSecret,
@@ -448,12 +451,12 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
     () =>
       rows.reduce(
         (count, row) =>
-          computeRowHealth(row, secrets) || computeUserSecretRowHealth(row, userSecretDefinitions)
+          (secretsLoading ? null : computeRowHealth(row, secrets)) || computeUserSecretRowHealth(row, userSecretDefinitions)
             ? count + 1
             : count,
         0,
       ),
-    [rows, secrets, userSecretDefinitions],
+    [rows, secrets, secretsLoading, userSecretDefinitions],
   );
 
   const quickBind = useMemo(() => {
@@ -499,6 +502,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
                 row={row}
                 isLast={index === rows.length - 1}
                 secrets={secrets}
+                secretsLoading={secretsLoading}
                 userSecretDefinitions={userSecretDefinitions}
                 recentlyUsedSecrets={recentlyUsedSecrets}
                 disabled={disabled}

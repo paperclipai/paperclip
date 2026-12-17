@@ -668,6 +668,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           projects={projects}
           people={options.people}
           secrets={options.secrets}
+          secretsLoading={options.secretsLoading}
           responsibilities={responsibilityOptions}
           mentions={options.mentions}
           canChangeResponsibleUser={routine.canChangeResponsibleUser !== false}
