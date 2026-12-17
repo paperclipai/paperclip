@@ -1186,17 +1186,47 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
         }
         for (const block of collectedBlocks) {
           const ref = `${block.schema}@${block.version}`;
-          const resolvedSchema =
-            (parsedRef && ref === parsedRef.ref && task.resultSchema ? task.resultSchema : undefined) ??
-            task.schemas?.[ref] ??
-            BUILT_IN_ISSUE_SCHEMAS[ref];
-          if (!resolvedSchema) {
-            throw new CapabilityMockControlPlaneError(
-              "semantic_rule_violation",
-              `Unknown schema '${ref}'. Register it on task.schemas or use a built-in schema.`,
-            );
-          }
+          const resolvedSchema = this.#resolveIssueSchema(task, ref, parsedRef);
           this.#validateIssueSchemaBlock(ref, resolvedSchema, block.data);
+        }
+        let matchedExistingBlock: CapabilitySchemaBlock | null = null;
+        if (parsedRef) {
+          const requiredSchema = this.#resolveIssueSchema(task, parsedRef.ref, parsedRef);
+          const matchedInCurrent = collectedBlocks.some(
+            (block) => block.schema === parsedRef.name && block.version === parsedRef.version,
+          );
+          if (!matchedInCurrent) {
+            let validationFailure: string | null = null;
+            const matchPool = (blocks: readonly CapabilitySchemaBlock[] | undefined): CapabilitySchemaBlock | null => {
+              if (!blocks) return null;
+              for (const block of blocks) {
+                if (block.schema !== parsedRef.name || block.version !== parsedRef.version) {
+                  continue;
+                }
+                const check = this.#validateAgainstIssueSchema(parsedRef.ref, requiredSchema, block.data);
+                if (check.valid) return clone(block);
+                if (!validationFailure) validationFailure = check.detail;
+              }
+              return null;
+            };
+            matchedExistingBlock = matchPool(task.schemaBlocks);
+            if (!matchedExistingBlock) {
+              for (let i = this.#state.comments.length - 1; i >= 0; i -= 1) {
+                const existingComment = this.#state.comments[i]!;
+                if (existingComment.taskId !== task.id) continue;
+                matchedExistingBlock = matchPool(existingComment.schemaBlocks);
+                if (matchedExistingBlock) break;
+              }
+            }
+            if (!matchedExistingBlock) {
+              throw new CapabilityMockControlPlaneError(
+                "semantic_rule_violation",
+                validationFailure
+                  ? `Structured result failed validation for schema '${parsedRef.ref}': ${validationFailure}`
+                  : `Task requires a valid '${parsedRef.ref}' schema block before finishing`,
+              );
+            }
+          }
         }
         this.#transitionTask(run, task, "done", command.kind);
         task.completedAt = this.#now();
@@ -1204,6 +1234,8 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
         if (collectedBlocks.length > 0) {
           persistedBlocks = mergeMockSchemaBlocks(undefined, collectedBlocks);
           task.schemaBlocks = mergeMockSchemaBlocks(task.schemaBlocks, persistedBlocks);
+        } else if (matchedExistingBlock) {
+          task.schemaBlocks = mergeMockSchemaBlocks(task.schemaBlocks, [matchedExistingBlock]);
         }
         const comment = this.#appendComment(
           task.id,
@@ -1442,11 +1474,29 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
       .some((blocker) => this.#dependsOn(blocker.blockedByTaskId, candidateAncestorId, visited));
   }
 
-  #validateIssueSchemaBlock(
+  #resolveIssueSchema(
+    task: CapabilityFixtureTask,
+    ref: string,
+    parsedRef: ReturnType<typeof parseMockSchemaRef> | null,
+  ): Record<string, CapabilityJsonValue> {
+    const resolvedSchema =
+      (parsedRef && ref === parsedRef.ref && task.resultSchema ? task.resultSchema : undefined) ??
+      task.schemas?.[ref] ??
+      BUILT_IN_ISSUE_SCHEMAS[ref];
+    if (!resolvedSchema) {
+      throw new CapabilityMockControlPlaneError(
+        "semantic_rule_violation",
+        `Unknown schema '${ref}'. Register it on task.schemas or use a built-in schema.`,
+      );
+    }
+    return resolvedSchema;
+  }
+
+  #validateAgainstIssueSchema(
     ref: string,
     schema: Record<string, CapabilityJsonValue>,
     data: Record<string, CapabilityJsonValue>,
-  ): void {
+  ): { valid: true } | { valid: false; detail: string } {
     const cacheKey = `${ref}:${canonicalJson(schema)}`;
     let validate = this.#compiledIssueValidators.get(cacheKey);
     if (!validate) {
@@ -1457,9 +1507,21 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
       const detail = (validate.errors ?? [])
         .map((err) => `${err.instancePath || "/"} ${err.message ?? "invalid"}`.trim())
         .join("; ");
+      return { valid: false, detail: detail || "validation failed" };
+    }
+    return { valid: true };
+  }
+
+  #validateIssueSchemaBlock(
+    ref: string,
+    schema: Record<string, CapabilityJsonValue>,
+    data: Record<string, CapabilityJsonValue>,
+  ): void {
+    const result = this.#validateAgainstIssueSchema(ref, schema, data);
+    if (!result.valid) {
       throw new CapabilityMockControlPlaneError(
         "semantic_rule_violation",
-        `Structured result failed validation for schema '${ref}': ${detail || "validation failed"}`,
+        `Structured result failed validation for schema '${ref}': ${result.detail}`,
       );
     }
   }

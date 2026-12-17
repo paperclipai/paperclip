@@ -229,6 +229,7 @@ import {
   type IssueBlockerDiagnosticsResponse,
   type IssueSubtreeDiagnosticEdge,
   type IssueSubtreeDiagnosticNode,
+  type SchemaBlock,
   type IssueSubtreeDiagnosticsResponse,
   type IssueWakeDiagnosticActivityRecord,
   type IssueWakeDiagnosticEvent,
@@ -16313,12 +16314,6 @@ export function issueRoutes(
             ...scanSchemaFences(commentBody, { strict: true }),
           ])
         : [];
-      const rawCandidateCommentSchemaBlocks =
-        commentBody && preLockOutputBlock
-          ? mergeSchemaBlocksBounded(baseCandidateCommentSchemaBlocks, [
-              preLockOutputBlock,
-            ])
-          : baseCandidateCommentSchemaBlocks;
       if (
         typeof rawChannelPatch === "string" &&
         (existing.conversationAgentId || req.body.scope === "chat")
@@ -16857,7 +16852,7 @@ export function issueRoutes(
           nextIssueSchemaBlocks: preLockExplicitIssueSchemaBlocks,
           nextOutputBlock: preLockOutputBlock,
           incomingCommentBody: commentBody,
-          incomingCommentSchemaBlocks: rawCandidateCommentSchemaBlocks,
+          incomingCommentSchemaBlocks: baseCandidateCommentSchemaBlocks,
           actorSourceTrust: patchActorSourceTrust,
         });
       }
@@ -16882,12 +16877,12 @@ export function issueRoutes(
               descriptionOnlyFenceBlocks,
             )
           : [];
-      const validatedPatchCommentSchemaBlocks =
-        rawCandidateCommentSchemaBlocks.length > 0
+      const validatedBaseCommentSchemaBlocks =
+        baseCandidateCommentSchemaBlocks.length > 0
           ? await validateSchemaBlocks(
               db,
               existing.companyId,
-              rawCandidateCommentSchemaBlocks,
+              baseCandidateCommentSchemaBlocks,
             )
           : [];
       if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
@@ -17416,6 +17411,7 @@ export function issueRoutes(
         completesTaskOrFinalStage ||
         validatedExplicitIssueSchemaBlocks !== undefined ||
         validatedDescriptionOnlyFenceBlocks.length > 0;
+      let resolvedLockedOutputBlock: SchemaBlock | null = null;
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
@@ -17425,8 +17421,8 @@ export function issueRoutes(
                 tx: Parameters<typeof applyStructuredIssueCompletionInTransaction>[0],
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
-              ) =>
-                applyStructuredIssueCompletionInTransaction(tx, {
+              ) => {
+                const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
                   isAgent: req.actor.type === "agent",
                   lockedIssue,
@@ -17442,9 +17438,11 @@ export function issueRoutes(
                       ? (rawOutputBody as Record<string, unknown>)
                       : undefined,
                   commentBody,
-                  rawCandidateCommentSchemaBlocks,
-                  validatedPatchCommentSchemaBlocks,
-                }),
+                  rawCandidateCommentSchemaBlocks: baseCandidateCommentSchemaBlocks,
+                  validatedPatchCommentSchemaBlocks: validatedBaseCommentSchemaBlocks,
+                });
+                resolvedLockedOutputBlock = completion.lockedOutputBlock;
+              },
             }
           : {}),
         ...(updateFields.parentId !== undefined ? { parentDepthPolicy } : {}),
@@ -17474,6 +17472,7 @@ export function issueRoutes(
       const shouldCollectTerminalIssueActions =
         updateFields.status === "done" || updateFields.status === "cancelled";
       const updateIssue = (tx?: Parameters<typeof svc.update>[2]) => {
+        resolvedLockedOutputBlock = null;
         if (tx) {
           if (shouldCollectCompletionPublication) {
             return svc.update(
@@ -17613,10 +17612,17 @@ export function issueRoutes(
       const commentWithAdapterOverrides = Boolean(
         commentBody && updateFields.assigneeAdapterOverrides !== undefined,
       );
+      const resolveCommentSchemaBlocksForCommit = () => {
+        const outputBlock = resolvedLockedOutputBlock ?? preLockOutputBlock;
+        return commentBody && outputBlock
+          ? mergeSchemaBlocksBounded(validatedBaseCommentSchemaBlocks, [outputBlock])
+          : validatedBaseCommentSchemaBlocks;
+      };
       const commentWithStructuredPayload = Boolean(
         commentBody &&
-          (validatedPatchCommentSchemaBlocks.length > 0 ||
+          (validatedBaseCommentSchemaBlocks.length > 0 ||
             rawCommentSchemaBlocks !== undefined ||
+            rawOutputBody !== undefined ||
             validatedPatchCommentKvLabels !== undefined),
       );
       const agentCommentUpdate = Boolean(commentBody && actor.actorType === "agent");
@@ -17656,6 +17662,7 @@ export function issueRoutes(
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
               // Adapter settings, reassignment, comment and upload binding commit together.
               // A failed comment or invalid receipt rolls back the issue update.
+              const commentSchemaBlocksForCommit = resolveCommentSchemaBlocksForCommit();
               transactionalComment = await svc.addComment(
                 id,
                 commentBody,
@@ -17671,9 +17678,9 @@ export function issueRoutes(
                   ...(validatedPatchCommentKvLabels !== undefined
                     ? { kvLabels: validatedPatchCommentKvLabels }
                     : {}),
-                  ...(validatedPatchCommentSchemaBlocks.length > 0 ||
+                  ...(commentSchemaBlocksForCommit.length > 0 ||
                   rawCommentSchemaBlocks !== undefined
-                    ? { schemaBlocks: validatedPatchCommentSchemaBlocks }
+                    ? { schemaBlocks: commentSchemaBlocksForCommit }
                     : {}),
                   clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
                   mirrorToSlack: actor.actorType === "user",
@@ -18299,6 +18306,7 @@ export function issueRoutes(
           updateReferenceSummaryAfter ??
           (await issueReferencesSvc.listIssueReferenceSummary(issue.id));
         const addCommentAndReceipt = async (tx: Db) => {
+          const commentSchemaBlocksForCommit = resolveCommentSchemaBlocksForCommit();
           const saved = await svc.addComment(
           id,
           commentBody,
@@ -18313,9 +18321,9 @@ export function issueRoutes(
             ...(validatedPatchCommentKvLabels !== undefined
               ? { kvLabels: validatedPatchCommentKvLabels }
               : {}),
-            ...(validatedPatchCommentSchemaBlocks.length > 0 ||
+            ...(commentSchemaBlocksForCommit.length > 0 ||
             rawCommentSchemaBlocks !== undefined
-              ? { schemaBlocks: validatedPatchCommentSchemaBlocks }
+              ? { schemaBlocks: commentSchemaBlocksForCommit }
               : {}),
             clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
             mirrorToSlack: actor.actorType === "user",

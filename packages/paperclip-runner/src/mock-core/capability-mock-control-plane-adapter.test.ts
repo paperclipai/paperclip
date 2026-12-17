@@ -1820,6 +1820,37 @@ describe("CapabilityMockControlPlaneAdapter", () => {
     await expect(
       schemaAdapter.applyCommand({
         runId: "run-1",
+        idempotencyKey: "finish-summary-only-missing-required",
+        command: {
+          kind: "finish_task",
+          summary: "Finished without required block",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    expect(schemaAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    await expect(
+      schemaAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-wrong-schema-missing-required",
+        command: {
+          kind: "finish_task",
+          summary: "Supplied unrelated schema only",
+          schemaBlocks: [{ schema: "test-report", version: 1, data: { passed: true } }],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    expect(schemaAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    await expect(
+      schemaAdapter.applyCommand({
+        runId: "run-1",
         idempotencyKey: "finish-invalid-output",
         command: {
           kind: "finish_task",
@@ -1849,6 +1880,54 @@ describe("CapabilityMockControlPlaneAdapter", () => {
     ]);
     expect(schemaAdapter.snapshot().comments[0]?.schemaBlocks).toEqual([
       { schema: "finding", version: 1, data: { severity: "high", title: "Lock order issue" } },
+    ]);
+
+    const preExistingBlockAdapter = seeded({
+      tasks: [
+        {
+          id: "task-1",
+          companyId: "company-1",
+          identifier: "MCK-1",
+          title: "Task with prior matching comment block",
+          description: null,
+          status: "todo",
+          priority: "medium",
+          workMode: "standard",
+          resultSchemaRef: "finding@1",
+          parentId: null,
+          assigneeActorId: "actor-1",
+          checkoutRunId: null,
+          executionRunId: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+      comments: [
+        {
+          id: "comment-prior-finding",
+          taskId: "task-1",
+          authorActorId: "actor-1",
+          body: "Recorded finding earlier",
+          schemaBlocks: [
+            { schema: "finding", version: 1, data: { severity: "medium", title: "Prior block" } },
+          ],
+          createdAt: "2026-08-09T00:00:01.000Z",
+        },
+      ],
+    });
+    await preExistingBlockAdapter.start();
+    await preExistingBlockAdapter.openFixtureRun(OPEN);
+    await preExistingBlockAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-using-prior-comment-block",
+      command: {
+        kind: "finish_task",
+        summary: "Completing with prior matching schema block",
+      },
+    });
+    expect(preExistingBlockAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(preExistingBlockAdapter.snapshot().tasks[0]?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "medium", title: "Prior block" } },
     ]);
   });
 });

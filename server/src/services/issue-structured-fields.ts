@@ -674,7 +674,7 @@ export interface StructuredIssueCompletionTxArgs {
 export async function applyStructuredIssueCompletionInTransaction(
   tx: DbOrTx,
   args: StructuredIssueCompletionTxArgs,
-): Promise<void> {
+): Promise<{ lockedOutputBlock: SchemaBlock | null }> {
   if (args.guardAgentResultSchema) {
     assertAgentCannotModifyExistingResultSchemaRef(
       args.lockedIssue.resultSchemaRef,
@@ -827,4 +827,6 @@ export async function applyStructuredIssueCompletionInTransaction(
       args.lockedPatch.schemaBlocks = merged;
     }
   }
+
+  return { lockedOutputBlock };
 }
