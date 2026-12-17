@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
-import { withRepositoryNotices, withServerGit } from "./server-git.js";
+import { SUBMODULE_CHECK_LIMITS, withRepositoryNotices, withServerGit } from "./server-git.js";
 import { withRepositoryToItself } from "./repository-lock.js";
 import { REPLACED_REPOSITORY_DAYS, REPLACEMENT_LIMITS, finishServerReplacements, prepareServerRepository, type ServerRepositorySource } from "./server-git-replace.js";
 
@@ -406,17 +406,77 @@ describe("a repository that Git cannot use", () => {
     });
   });
 
-  it.each([["its own history", true], ["the new clone", false]])("starts the task's branch from %s when no branch can be read", async (_from, hasHistory) => {
-    const pushed = await git(project, "rev-parse", "HEAD");
-    const local = hasHistory ? await commit(project, "b.txt") : pushed;
-    if (!hasHistory) await fs.rm(path.join(project, ".git/logs"), { recursive: true });
-    await fs.rm(path.join(project, ".git/packed-refs"), { force: true });
-    await fs.rm(path.join(project, ".git/refs"), { recursive: true });
-    await fs.symlink("/made-up/place", path.join(project, ".git/refs"));
-    await prepare(project, clone, { branchName: "main" });
-    expect(await server(project, "rev-parse", "main")).toBe(local);
-    expect(await server(project, "status", "--porcelain")).toBe("");
-    expect(messages.join("")).toContain("that Paperclip could read");
+  describe("when all its branches are behind a link that leads outside", () => {
+    let pushed: string;
+    const linkRefs = async (keepsHistory = false) => {
+      if (!keepsHistory) await fs.rm(path.join(project, ".git/logs"), { recursive: true, force: true });
+      await fs.rm(path.join(project, ".git/packed-refs"), { force: true });
+      await fs.rm(path.join(project, ".git/refs"), { recursive: true });
+      await fs.symlink("/made-up/place", path.join(project, ".git/refs"));
+    };
+    beforeEach(async () => { pushed = await git(project, "rev-parse", "HEAD"); });
+    afterEach(() => { if (messages.length > 0) expect(messages.join("")).toMatch(/branches (could not be read|cannot be read)|commits are missing/); });
+
+    it.each([["the remote branch", true, false], ["the default branch", false, false], ["the save", true, true], ["the save, with no remote branch", false, true]])("the task's branch starts from %s", async (_from, isOnRemote, hasSave) => {
+      await git(project, "checkout", "-qb", "task");
+      const local = await commit(project, "b.txt");
+      let expected = pushed;
+      if (isOnRemote) {
+        await git(origin, "checkout", "-qb", "task");
+        expected = await commit(origin, "pushed.txt");
+        await git(origin, "checkout", "-q", "main");
+      }
+      await linkRefs();
+      await prepare(project, clone, { branchName: "task", addSaved: async () => hasSave ? local : null });
+      expect(await server(project, "rev-parse", "HEAD", "task")).toBe(hasSave ? `${local}\n${local}` : `${expected}\n${expected}`);
+      expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/task");
+      expect(await server(project, "rev-parse", "refs/remotes/origin/main", "refs/remotes/origin/HEAD")).toBe(`${pushed}\n${pushed}`);
+      expect(await fs.readFile(path.join(project, "b.txt"), "utf8")).toBe("b.txt\n");
+    });
+
+    it("every branch and worktree continues from its own history", async () => {
+      const worktree = path.join(path.dirname(project), "worktree");
+      await git(project, "worktree", "add", "-q", "-b", "team/other", worktree);
+      const theirs = await commit(worktree, "w.txt");
+      const local = await commit(project, "b.txt");
+      await linkRefs(true);
+      await prepare(project, noClone, { repoUrl: null });
+      expect(await server(project, "rev-parse", "HEAD", "team/other")).toBe(`${local}\n${theirs}`);
+      expect([await server(project, "status", "--porcelain"), await server(worktree, "status", "--porcelain")]).toEqual(["", ""]);
+    });
+
+    it.each(["the project has no address", "a worktree has no commit to continue from"])("nothing changes when %s", async (reason) => {
+      const isWorktree = reason.startsWith("a worktree");
+      if (isWorktree) await git(project, "worktree", "add", "-q", "-b", "other", path.join(path.dirname(project), "worktree"));
+      await linkRefs();
+      const before = await stateOf(project);
+      await expect(prepare(project, isWorktree ? clone : noClone, { branchName: "main", ...isWorktree ? {} : { repoUrl: null } })).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+      expect(await stateOf(project)).toBe(before);
+      expect(messages.join("")).toContain("did not change it, because its branches cannot be read");
+    });
+
+    it("a new repository without commits continues", async () => {
+      for (const folder of [origin, project]) {
+        await fs.rm(folder, { recursive: true });
+        await fs.mkdir(folder);
+        await git(folder, "init", "-q", "-b", "main");
+      }
+      await linkRefs();
+      await prepare(project, clone);
+      expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/main");
+      expect(await server(project, "status", "--porcelain")).toBe("");
+    });
+  });
+
+  it("uses the newest commit of a branch whose own file is a link, not an older packed one", async () => {
+    await git(project, "branch", "other");
+    await git(project, "pack-refs", "--all");
+    const local = await commit(project, "b.txt");
+    await git(project, "update-ref", "--create-reflog", "refs/heads/other", local);
+    await fs.rm(path.join(project, ".git/refs/heads/other"));
+    await fs.symlink("/made-up/place", path.join(project, ".git/refs/heads/other"));
+    await prepare(project, noClone);
+    expect(await server(project, "rev-parse", "other")).toBe(local);
   });
 
   it("stays unchanged when no branch can be read and a file of the last commit is missing", async () => {
@@ -430,21 +490,26 @@ describe("a repository that Git cannot use", () => {
     expect(messages.join("")).toContain("some of its files or commits are missing");
   });
 
-  it("checks 500 submodules at most", async () => {
+  it.each(["500 submodules", "its number of files", "its time"])("a check of submodules stops at %s, and the task continues", async (limit) => {
     const head = await git(project, "rev-parse", "HEAD");
     await fs.writeFile(path.join(project, ".gitmodules"), "");
     const index = execFile("git", ["-C", project, "update-index", "--index-info"], { env: plainEnv });
-    for (let count = 0; count < 600; count += 1) index.stdin!.write(`160000 ${head}\tsub-${count}\n`);
+    for (let count = 0; count < 501; count += 1) {
+      index.stdin!.write(`160000 ${head}\tsub-${count}\n`);
+      if (count > 2 && !limit.startsWith("500")) continue;
+      for (const name of ["objects", "refs"]) await fs.mkdir(path.join(project, `sub-${count}/.git`, name), { recursive: true });
+      await fs.writeFile(path.join(project, `sub-${count}/.git/HEAD`), "ref: refs/heads/main\n");
+    }
     index.stdin!.end();
     await once(index, "close");
-    const realpath = fs.realpath;
-    const checked = new Set<string>();
-    vi.spyOn(fs, "realpath").mockImplementation((async (file: string) => {
-      if (/\/sub-\d+$/.test(String(file))) checked.add(String(file));
-      return await realpath(file);
-    }) as typeof fs.realpath);
-    await prepare(project, noClone);
-    expect(checked.size).toBe(500);
+    const usual = { ...SUBMODULE_CHECK_LIMITS };
+    if (limit.endsWith("files")) SUBMODULE_CHECK_LIMITS.entries = 5;
+    if (limit.endsWith("time")) SUBMODULE_CHECK_LIMITS.timeMs = 1;
+    await prepare(project, noClone).finally(() => Object.assign(SUBMODULE_CHECK_LIMITS, usual));
+    expect(messages).toEqual(["[paperclip] Paperclip did not check all submodules of this task, because the check reached its limit. The task continues.\n"]);
+    messages = [];
+    if (!limit.startsWith("500")) await prepare(project, noClone);
+    expect(messages).toEqual([]);
   });
 
   it("keeps the commits of the task's branch when HEAD names a branch that does not exist", async () => {
