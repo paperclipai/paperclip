@@ -217,6 +217,65 @@ describe("AgentToolsTab & AgentAllowedConnectors cache reuse and AbortSignal", (
     expect(mockToolsApi.listCatalog).toHaveBeenCalledTimes(1);
   });
 
+  it("does not refetch on window focus even after queries become stale past 60s", async () => {
+    vi.useFakeTimers();
+    const companyId = "company-1";
+    const agent = makeAgent("agent-1");
+    setupDefaultMocks(companyId, agent.id);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    // Mount both AgentAllowedConnectors and AgentToolsTab so all queries are active observers.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AgentAllowedConnectors companyId={companyId} agentId={agent.id} />
+            <AgentToolsTab companyId={companyId} agent={agent} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listApplications).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.getEffectiveProfilesForAgent).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listPolicies).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listConnectionGrants).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listCatalog).toHaveBeenCalledTimes(1);
+
+    // Advance past the 60s staleTime so every query is now stale.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(61_000);
+    });
+
+    // Trigger window focus — with refetchOnWindowFocus: false, zero reads should re-run.
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listApplications).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.getEffectiveProfilesForAgent).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listPolicies).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listConnectionGrants).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listCatalog).toHaveBeenCalledTimes(1);
+  });
+
   it("refreshes connections and effective profiles immediately after install mutation invalidation", async () => {
     const companyId = "company-1";
     const agent = makeAgent("agent-1");
