@@ -505,7 +505,6 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     );
     const app = await createApp(storage);
 
-    // 1. Browser Accept header with image/webp gets WebP thumbnail, Vary: Accept, and -webp ETag.
     const webpRes = await request(app)
       .get("/api/attachments/att-webp-neg/content?size=512")
       .set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
@@ -520,7 +519,6 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(webpMeta.height).toBeLessThanOrEqual(512);
     expect(storage.getObject).toHaveBeenCalledTimes(1);
 
-    // 2. Conditional 304 with -webp ETag and Accept: image/webp preserves Vary: Accept before storage.
     const webp304 = await request(app)
       .get("/api/attachments/att-webp-neg/content?size=512")
       .set("Accept", "image/webp")
@@ -530,7 +528,6 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(webp304.headers["vary"]).toContain("Accept");
     expect(storage.getObject).toHaveBeenCalledTimes(1);
 
-    // 3. Non-WebP client sending -webp ETag must NOT get 304; gets PNG with non-webp ETag and separate cache entry.
     const pngRes = await request(app)
       .get("/api/attachments/att-webp-neg/content?size=512")
       .set("Accept", "image/png")
@@ -545,7 +542,6 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(webpBody.byteLength).toBeLessThan(pngBody.byteLength / 2);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
 
-    // 4. */* and explicit image/webp;q=0 must NOT receive WebP and hit the PNG cache entry.
     const wildcardRes = await request(app)
       .get("/api/attachments/att-webp-neg/content?size=512")
       .set("Accept", "*/*")
@@ -562,7 +558,6 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(rejectedWebpRes.headers["etag"]).toBe(`"${sha}-s512"`);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
 
-    // 5. Subsequent WebP request hits the WebP cache entry (no cross-cache poisoning).
     const cachedWebp = await request(app)
       .get("/api/attachments/att-webp-neg/content?size=512")
       .set("Accept", "image/webp")
@@ -571,7 +566,6 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(Buffer.from(cachedWebp.body)).toEqual(webpBody);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
 
-    // 6. Unresized and ?download=1 preserve original PNG bytes & MIME even with Accept: image/webp.
     const rawRes = await request(app)
       .get("/api/attachments/att-webp-neg/content")
       .set("Accept", "image/webp")

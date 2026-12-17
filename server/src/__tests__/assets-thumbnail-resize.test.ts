@@ -651,7 +651,6 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
 
     const app = await buildApp(storage);
 
-    // Concurrent WebP and PNG requests must not poison each other's single-flight or cache entry.
     const [webpRes, pngRes] = await Promise.all([
       request(app)
         .get("/api/assets/webp-neg-avatar/content?size=256")
@@ -677,7 +676,6 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     expect(webpBody.byteLength).toBeLessThan(pngBody.byteLength / 2);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
 
-    // Conditional 304 for WebP includes Vary: Accept and hits before storage.
     const notModWebp = await request(app)
       .get("/api/assets/webp-neg-avatar/content?size=256")
       .set("Accept", "image/webp")
@@ -687,7 +685,6 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     expect(notModWebp.headers["vary"]).toContain("Accept");
     expect(storage.getObject).toHaveBeenCalledTimes(2);
 
-    // Cross-format If-None-Match does not return 304 and hits the PNG cache entry.
     const mismatch = await request(app)
       .get("/api/assets/webp-neg-avatar/content?size=256")
       .set("Accept", "image/webp;q=0")
@@ -697,7 +694,6 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     expect(mismatch.headers["etag"]).toBe(`"${sha}-s256"`);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
 
-    // Same-dimension PNG (<= targetSize) still converts to WebP when Accept: image/webp.
     const sameDimWebp = await request(app)
       .get("/api/assets/webp-neg-avatar/content?size=512")
       .set("Accept", "image/webp")
@@ -706,7 +702,6 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     expect(sameDimWebp.headers["etag"]).toBe(`"${sha}-s512-webp"`);
     expect((await sharp(Buffer.from(sameDimWebp.body)).metadata()).format).toBe("webp");
 
-    // Unresized asset preserves original PNG even when Accept: image/webp.
     const fullRes = await request(app)
       .get("/api/assets/webp-neg-avatar/content")
       .set("Accept", "image/webp")
