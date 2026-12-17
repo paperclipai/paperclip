@@ -359,6 +359,34 @@ describe("connected account quotas", () => {
     expect(mocks.codex).toHaveBeenCalledTimes(10);
   });
 
+  it("coalesces a queued foreground probe even if it waits past 30s before starting", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T06:00:00.000Z"));
+    const blockers = Array.from({ length: 4 }, (_, i) => account(`fg-blocker-${i}`));
+    const target = account("fg-queued-target");
+    const resolvers: Array<(w: Array<{ label: string; usedPercent: number; resetsAt: null; valueLabel: null }>) => void> = [];
+    mocks.codex.mockImplementation(() => new Promise((resolve) => { resolvers.push(resolve); }));
+
+    mocks.accounts.mockResolvedValue([...blockers, target]);
+    const firstBatch = fetchCompanyQuotaWindows(db, "fg-queue-co", "fg-queue-user");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(4); // target is waiting in queue
+
+    // Advance 35s while target is still queued; a second request for target must coalesce.
+    await vi.advanceTimersByTimeAsync(35_000);
+    mocks.accounts.mockResolvedValue([target]);
+    const secondCall = fetchCompanyQuotaWindows(db, "fg-queue-co", "fg-queue-user");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Blockers timed out at 20s and released slots, so target started once.
+    expect(resolvers).toHaveLength(5);
+    resolvers[4]!([{ label: "5h", usedPercent: 0.33, resetsAt: null, valueLabel: null }]);
+    const [batchRes, secondRes] = await Promise.all([firstBatch, secondCall]);
+    expect(batchRes[4]?.ok).toBe(true);
+    expect(secondRes[0]?.windows[0]?.usedPercent).toBe(0.33);
+    expect(mocks.codex).toHaveBeenCalledTimes(5); // 4 blockers + 1 coalesced target
+  });
+
   it("caches successful quota for 180s fresh, serves stale-while-revalidate up to 300s with coalesced refresh, and blocks after 300s", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-17T00:00:00.000Z"));

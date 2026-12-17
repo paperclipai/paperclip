@@ -103,7 +103,10 @@ function enqueueQuotaProbe(
 
 function setAccountCacheEntry(cacheKey: string, entry: AccountQuotaCacheEntry) {
   if (!accountRequests.has(cacheKey) && accountRequests.size >= MAX_ACCOUNT_CACHE_ENTRIES) {
-    accountRequests.delete(accountRequests.keys().next().value!);
+    const oldestKey = accountRequests.keys().next().value!;
+    const oldest = accountRequests.get(oldestKey);
+    oldest?.revalidating?.cancelIfQueued();
+    accountRequests.delete(oldestKey);
   }
   accountRequests.set(cacheKey, entry);
 }
@@ -268,11 +271,13 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       existing.revalidating = null;
     }
 
+    // Keep in-flight foreground probes coalesced until they settle (the 30s/180s/300s
+    // cache TTL starts when the probe completes, not while waiting in the queue).
     const entry: AccountQuotaCacheEntry = {
       result: null!,
       settled: null,
-      freshUntil: now + QUOTA_ERROR_TTL_MS,
-      staleUntil: now + QUOTA_ERROR_TTL_MS,
+      freshUntil: Number.POSITIVE_INFINITY,
+      staleUntil: Number.POSITIVE_INFINITY,
       nextRevalidateAfter: 0,
       revalidating: null,
     };
