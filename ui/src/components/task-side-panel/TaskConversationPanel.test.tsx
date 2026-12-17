@@ -6,6 +6,7 @@ import type { Issue } from "@paperclipai/shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import type { TaskChatThread } from "@/components/TaskChatThread";
+import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskConversationPanel } from "./TaskConversationPanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -18,23 +19,29 @@ vi.mock("@/lib/router", () => ({
   useLocation: () => ({ pathname: "/task", search: "", hash: "", state: null }),
 }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [{ id: "company", issuePrefix: "SRC" }] }) }));
-vi.mock("@/components/TaskChatThread", () => ({
-  TaskChatThread: (props: ThreadProps) => {
-    thread.props = props as unknown as Record<string, unknown>;
-    const brief = props.issueBrief;
-    const files = [
-      ...(props.attachments ?? []).map(file => file.originalFilename),
-      ...(props.workProducts ?? []).map(product => product.title),
-    ];
-    return (
-      <div data-testid="thread">
-        {brief && <div data-testid="brief">{brief.description}</div>}
-        {files.map(name => <div key={name} data-testid="file">{name}</div>)}
-        {!brief && !props.comments?.length && <p>No messages yet.</p>}
-      </div>
-    );
-  },
-}));
+vi.mock("@/components/TaskChatThread", async () => {
+  const { useContext } = await import("react");
+  const { TextAttachmentContext } = await import("@/context/TextAttachmentContext");
+  return {
+    TaskChatThread: (props: ThreadProps) => {
+      thread.props = props as unknown as Record<string, unknown>;
+      const openText = useContext(TextAttachmentContext);
+      const brief = props.issueBrief;
+      const files = [
+        ...(props.attachments ?? []).map(file => file.originalFilename),
+        ...(props.workProducts ?? []).map(product => product.title),
+      ];
+      return (
+        <div data-testid="thread">
+          {brief && <div data-testid="brief">{brief.description}</div>}
+          {files.map(name => <div key={name} data-testid="file">{name}</div>)}
+          {openText && <button type="button" data-testid="open-text" onClick={() => openText("attachment", "evidence.txt")}>Open</button>}
+          {!brief && !props.comments?.length && <p>No messages yet.</p>}
+        </div>
+      );
+    },
+  };
+});
 
 const source = {
   id: "source",
@@ -115,11 +122,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function renderPanel() {
+async function renderPanel(panel = <TaskConversationPanel issue={source} currentUserId="user" />) {
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
-        <TaskConversationPanel issue={source} currentUserId="user" />
+        {panel}
       </QueryClientProvider>,
     );
   });
@@ -174,4 +181,27 @@ it("refreshes the related task's status when its company has no live connection"
     responses.find(([pattern]) => pattern.source === /\/issues\/source$/.source)![1] = source;
     vi.useRealTimers();
   }
+});
+
+it("opens the related task's text files with its own handler, not the host task's", async () => {
+  const hostTask = vi.fn();
+  const relatedTask = vi.fn();
+  await renderPanel(
+    <TextAttachmentContext.Provider value={hostTask}>
+      <TaskConversationPanel issue={source} currentUserId="user" onOpenTextAttachment={relatedTask} />
+    </TextAttachmentContext.Provider>,
+  );
+  await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="open-text"]')!.click(); });
+  expect(relatedTask).toHaveBeenCalledWith("attachment", "evidence.txt");
+  expect(hostTask).not.toHaveBeenCalled();
+});
+
+it("does not hand the related task's text files to the host task without its own handler", async () => {
+  const hostTask = vi.fn();
+  await renderPanel(
+    <TextAttachmentContext.Provider value={hostTask}>
+      <TaskConversationPanel issue={source} currentUserId="user" />
+    </TextAttachmentContext.Provider>,
+  );
+  expect(container.querySelector('[data-testid="open-text"]')).toBeNull();
 });

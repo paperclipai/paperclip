@@ -8,6 +8,7 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { TaskChatThread } from "@/components/TaskChatThread";
 import { FileViewerProvider, type FileViewerUrlState, type FileViewerFolderState } from "@/context/FileViewerContext";
+import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection, useTaskRunLiveUpdates } from "@/context/LiveUpdatesProvider";
 import { useConversationHistoryPages } from "@/hooks/useConversationHistoryPages";
 import { useIssueWorkProducts } from "@/hooks/useIssueWorkProducts";
@@ -27,7 +28,7 @@ function isReadDenied(error: Error | null | undefined): error is Error {
   return Boolean(error && ["auth", "forbidden", "not_found"].includes(classifyError(error)));
 }
 
-export function TaskConversationPanel({ issue, target, requestId, currentUserId, onResponse, onOpenFile, onOpenFolder }: {
+export function TaskConversationPanel({ issue, target, requestId, currentUserId, onResponse, onOpenFile, onOpenFolder, onOpenTextAttachment }: {
   issue: Issue;
   target?: TaskConversationTarget;
   requestId?: number;
@@ -35,6 +36,8 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   onResponse?: () => void;
   onOpenFile?: (file: FileViewerUrlState) => void;
   onOpenFolder?: (folder: FileViewerFolderState) => void;
+  /** Opens one of this task's text attachments; never inherit the host task's handler. */
+  onOpenTextAttachment?: (attachmentId: string, title: string) => void;
 }) {
   const { id, companyId } = issue;
   const { companies } = useCompany();
@@ -287,7 +290,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
       )}
       {!accessDenied && (
         <div ref={container} className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <FileViewerProvider issueId={id} enabled={Boolean(onOpenFile)} taskPath={sourceHref} onOpenFile={onOpenFile} onOpenFolder={onOpenFolder}>
+          <TextAttachmentContext.Provider value={onOpenTextAttachment ?? null}><FileViewerProvider issueId={id} enabled={Boolean(onOpenFile)} taskPath={sourceHref} onOpenFile={onOpenFile} onOpenFolder={onOpenFolder}>
             <TaskChatThread
               issueId={id}
               companyId={companyId}
@@ -338,7 +341,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
               onSubmitInteractionVerdicts={(card, verdicts) =>
                 resolve(card.id, issuesApi.submitInteractionVerdicts(id, card.id, verdicts))}
             />
-          </FileViewerProvider>
+          </FileViewerProvider></TextAttachmentContext.Provider>
         </div>
       )}
     </section>
