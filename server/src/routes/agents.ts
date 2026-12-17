@@ -7717,13 +7717,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
       : { summary, offset };
     const recentRuns = await heartbeat.list(companyId, agentId, limit, listOptions);
     const runs = latestFailuresOnly ? latestFailedRunsByAgent(recentRuns) : recentRuns;
-    const readDecisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
-      verifiedCompanyScopeReadId: companyId,
-    });
     const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
     // A Paperclip support session gets the unreadable shape for runs that
     // used the owner's Google Workspace connections.
-    const googleRuns = await runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id));
+    const [readDecisions, googleRuns] = await Promise.all([
+      getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
+        verifiedCompanyScopeReadId: companyId,
+      }),
+      runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id)),
+    ]);
     const payload = runs.map((run, index) =>
       (readDecisions[index] && !googleRuns.has(run.id) ? run : redactHeartbeatRunListRow(run)));
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;

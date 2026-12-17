@@ -1,6 +1,10 @@
-import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
-import type { HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
+import { useEffect, useMemo, useState } from "react";
+import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import {
+  HEARTBEAT_RUN_LIST_MAX_LIMIT,
+  type HeartbeatRun,
+  type RoutineRunSummary,
+} from "@paperclipai/shared";
 import { Activity, CircleDotDashed } from "lucide-react";
 import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -23,7 +27,9 @@ import { issueUrl, relativeTime } from "@/lib/utils";
 import { AgentScopedRuns } from "./AgentScopedRuns";
 
 const ALL = "__all";
-const RUN_LIMIT = 200;
+const RUN_PAGE_SIZE = 50;
+const ROUTINE_RUN_MAX_LIMIT = 200;
+const RUNS_STALE_TIME_MS = 30_000;
 
 function runSummary(run: HeartbeatRun) {
   const result = run.resultJson as { summary?: unknown; result?: unknown } | null;
@@ -38,9 +44,15 @@ function routineRunTitle(run: RoutineRunSummary) {
 function RoutineScopedRuns({
   runs,
   view,
+  canLoadMore,
+  loadingMore,
+  onLoadMore,
 }: {
   runs: RoutineRunSummary[];
   view: QueryViewState<RoutineRunSummary[]>;
+  canLoadMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
 }) {
   // A loaded list stays on screen through a failed refetch; an outage before
   // the first load reads as loading, and only a real failure shows copy.
@@ -110,7 +122,16 @@ function RoutineScopedRuns({
           );
         })}
       </ul>
-      <p className="text-xs text-muted-foreground">Showing the {RUN_LIMIT} most recent routine runs.</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-muted-foreground">
+          Showing {runs.length} most recent routine {runs.length === 1 ? "run" : "runs"}.
+        </p>
+        {canLoadMore ? (
+          <Button variant="outline" size="sm" onClick={onLoadMore} disabled={loadingMore}>
+            {loadingMore ? "Loading more…" : "Load more"}
+          </Button>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -128,41 +149,76 @@ export function AuditRuns({
   hideHeader?: boolean;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const [routineLimit, setRoutineLimit] = useState(RUN_PAGE_SIZE);
+  useEffect(() => {
+    setRoutineLimit(RUN_PAGE_SIZE);
+  }, [routineId]);
+
   const agentId = lockedAgentId ?? searchParams.get("agentId") ?? ALL;
   const status = searchParams.get("runStatus") ?? ALL;
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
+    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
+    staleTime: RUNS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     enabled: !routineId && !lockedAgentId,
   });
-  const runs = useQuery({
+  const runs = useInfiniteQuery({
     queryKey: queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId),
-    queryFn: () =>
-      heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, RUN_LIMIT, {
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) =>
+      heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, RUN_PAGE_SIZE, {
         summary: true,
+        offset: pageParam,
+        signal,
       }),
+    getNextPageParam: (lastPage, allPages) => {
+      if (lastPage.length < RUN_PAGE_SIZE) return undefined;
+      const nextOffset = allPages.length * RUN_PAGE_SIZE;
+      return nextOffset < HEARTBEAT_RUN_LIST_MAX_LIMIT ? nextOffset : undefined;
+    },
+    staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
+    refetchOnWindowFocus: false,
     enabled: !routineId,
   });
   const routineRuns = useQuery({
-    queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit"],
-    queryFn: () => routinesApi.listRuns(routineId!, RUN_LIMIT),
+    queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit", routineLimit],
+    queryFn: ({ signal }) => routinesApi.listRuns(routineId!, routineLimit, { signal }),
     enabled: Boolean(routineId),
+    placeholderData: keepPreviousData,
+    staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
+    refetchOnWindowFocus: false,
   });
   const runsView = useQueryView(runs);
   const routineRunsView = useQueryView(routineRuns);
+  const loadedRuns = useMemo(() => {
+    const pages = runs.data?.pages;
+    if (!pages) return [];
+    if (pages.length === 1) return pages[0] ?? [];
+    const seen = new Set<string>();
+    const merged: HeartbeatRun[] = [];
+    for (const page of pages) {
+      for (const run of page) {
+        if (seen.has(run.id)) continue;
+        seen.add(run.id);
+        merged.push(run);
+      }
+    }
+    return merged;
+  }, [runs.data?.pages]);
   const agentById = useMemo(
     () => new Map((agents.data ?? []).map((agent) => [agent.id, agent])),
     [agents.data],
   );
   const statuses = useMemo(
-    () => Array.from(new Set((runs.data ?? []).map((run) => run.status))).sort(),
-    [runs.data],
+    () => Array.from(new Set(loadedRuns.map((run) => run.status))).sort(),
+    [loadedRuns],
   );
   const visibleRuns = useMemo(
-    () => (runs.data ?? []).filter((run) => status === ALL || run.status === status),
-    [runs.data, status],
+    () => loadedRuns.filter((run) => status === ALL || run.status === status),
+    [loadedRuns, status],
   );
 
   const updateFilter = (key: "agentId" | "runStatus", value: string) => {
@@ -190,10 +246,14 @@ export function AuditRuns({
   };
 
   if (routineId) {
+    const routineRunItems = routineRuns.data ?? [];
     return (
       <RoutineScopedRuns
-        runs={routineRuns.data ?? []}
+        runs={routineRunItems}
         view={routineRunsView}
+        canLoadMore={routineRunItems.length >= routineLimit && routineLimit < ROUTINE_RUN_MAX_LIMIT}
+        loadingMore={routineRuns.isFetching && routineRuns.isPlaceholderData}
+        onLoadMore={() => setRoutineLimit((current) => Math.min(ROUTINE_RUN_MAX_LIMIT, current + RUN_PAGE_SIZE))}
       />
     );
   }
@@ -309,7 +369,25 @@ export function AuditRuns({
         </ul>
       )}
 
-      <p className="text-xs text-muted-foreground">Showing the {RUN_LIMIT} most recent runs.</p>
+      {runsView.kind === "ready" || runsView.kind === "stale" ? (
+        loadedRuns.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-muted-foreground">
+              Showing {loadedRuns.length} most recent {loadedRuns.length === 1 ? "run" : "runs"}.
+            </p>
+            {runs.hasNextPage ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void runs.fetchNextPage()}
+                disabled={runs.isFetchingNextPage}
+              >
+                {runs.isFetchingNextPage ? "Loading more…" : "Load more"}
+              </Button>
+            ) : null}
+          </div>
+        ) : null
+      ) : null}
     </div>
   );
 }

@@ -63,7 +63,10 @@ export const routinesApi = {
       `/routines/${id}/revisions/${revisionId}/restore`,
       body,
     ),
-  listRuns: (id: string, limit: number = 50) => api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`),
+  listRuns: (id: string, limit: number = 50, options?: RequestOptions) =>
+    options?.signal
+      ? api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`, { signal: options.signal })
+      : api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`),
   createTrigger: (id: string, data: Record<string, unknown>) =>
     api.post<RoutineTriggerResponse>(`/routines/${id}/triggers`, data),
   updateTrigger: (id: string, data: Record<string, unknown>) =>
