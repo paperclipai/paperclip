@@ -1121,7 +1121,7 @@ export async function taskInterruptionPresentations(
             presentation.canRetry = false;
             delete presentation.retryAction;
             if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
-              presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
+              presentation.retryWait = { reason: "workspace_repair_required", message: savedInputCopy(retryWaitMessages.workspace_repair_required!, presentation.hasSavedInput) };
           }
         },
         { "paperclip.issue_list.issue_count": offered.length },

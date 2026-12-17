@@ -9,6 +9,7 @@ function persistedUserInput(issueId: SQL<string>, companyId: SQLWrapper, refs: S
     where ${issueComments.companyId} = ${companyId}
       and ${issueComments.issueId} = ${canonicalExecutionUuid(issueId)}
       and ${issueComments.authorUserId} is not null and ${issueComments.authorAgentId} is null
+      and ${issueComments.derivedAuthorAgentId} is null
       and ${issueComments.deletedAt} is null
       and (${issueComments.authorType} = 'user' or ${issueComments.authorType} is null)
       and ${issueComments.presentation}->>'kind' is distinct from 'system_notice')`;

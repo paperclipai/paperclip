@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, applyPendingMigrations, heartbeatRuns, issueComments, issues,
-  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, applyPendingMigrations, heartbeatRuns, issueComments, issueRecoveryActions,
+  issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -122,5 +122,64 @@ describe.skipIf(!support.supported)("task interruption saved message", () => {
       expect(await taskRetryRefusal(db, companyId, requests.get(task.id)!, presentations.get(task.id)), task.title)
         .toEqual({ reason: "previous_execution_unverified", message });
     }
+  });
+
+  it("does not count a legacy agent comment stored under a board user as a person's message", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Legacy author", issuePrefix: `L${companyId.slice(0, 7)}` });
+    await db.insert(agents).values([{ id: agentId, companyId, name: "Saved input agent", adapterType: "process" },
+      { id: otherAgentId, companyId, name: "Legacy commenting agent", adapterType: "process" }]);
+    const tasks = await db.insert(issues).values(["legacy agent", "legacy agent untyped", "person"]
+      .map(title => ({ companyId, title, status: "in_progress", assigneeAgentId: agentId }))).returning();
+    const [legacy, untyped, person] = tasks;
+    const comment = (issueId: string, values: Partial<typeof issueComments.$inferInsert> = {}) => db.insert(issueComments)
+      .values({ companyId, issueId, authorUserId: "local-board", authorType: "user", body: "Please continue", ...values })
+      .returning().then(([row]) => row!.id);
+    const refs: Record<string, string> = {
+      [legacy!.id]: await comment(legacy!.id, { derivedAuthorAgentId: otherAgentId }),
+      [untyped!.id]: await comment(untyped!.id, { authorType: null, derivedAuthorAgentId: otherAgentId }),
+      [person!.id]: await comment(person!.id),
+    };
+    for (const task of tasks) await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: task.id,
+      status: "failed", errorCode: "adapter_failed", finishedAt: new Date(Date.now() - 60_000),
+      contextSnapshot: { issueId: task.id, wakeCommentId: refs[task.id] } });
+    const presentations = await taskInterruptionPresentations(db, companyId, tasks);
+    expect(presentations.get(person!.id)).toMatchObject({ state: "failed", canRetry: true, hasSavedInput: true });
+    for (const task of [legacy!, untyped!]) {
+      expect(presentations.get(task.id), task.title).toMatchObject({ state: "failed", canRetry: true });
+      expect(presentations.get(task.id)?.hasSavedInput, task.title).toBeUndefined();
+    }
+  });
+
+  it("says a message is saved for a workspace repair hold only when the stopped run carried one", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Repair hold", issuePrefix: `R${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Repair agent", adapterType: "paperclip_runner" });
+    const tasks = await db.insert(issues).values(["timer", "person"]
+      .map(title => ({ companyId, title, status: "in_progress", assigneeAgentId: agentId }))).returning();
+    const [timer, person] = tasks;
+    const [saved] = await db.insert(issueComments).values({ companyId, issueId: person!.id, authorUserId: "board-user",
+      authorType: "user", body: "Continue after repair" }).returning();
+    for (const task of tasks) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: task.id, issueId: task.id,
+        scopeKind: "issue", runtimeMode: "native", status: "failed", errorCode: "adapter_failed",
+        createdAt: new Date(Date.now() - 60_000), finishedAt: new Date(Date.now() - 50_000),
+        contextSnapshot: { issueId: task.id, ...(task.id === person!.id ? { wakeCommentId: saved!.id } : {}) },
+        runnerProfileJson: { nativeWorkspaceSync: { state: "prepared" } } });
+      await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: task.id, kind: "active_run_watchdog",
+        status: "resolved", outcome: "blocked", cause: "legacy_execution_requires_reconciliation", fingerprint: `blocked-${runId}`,
+        nextAction: "Repair workspace.", evidence: { runId, automaticRecovery: { replay: "blocked" }, workspaceRestoreFailure: "restore_failed",
+          workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [] },
+          workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId, stage: "verifying_stop", status: "blocked",
+            attempt: 1, requestIds: [] } } });
+    }
+    const presentations = await taskInterruptionPresentations(db, companyId, tasks);
+    const repair = "Retry is waiting for Paperclip to recover the saved files.";
+    expect(presentations.get(timer!.id)).toMatchObject({ canRetry: false,
+      retryWait: { reason: "workspace_repair_required", message: repair } });
+    expect(presentations.get(timer!.id)?.hasSavedInput).toBeUndefined();
+    expect(presentations.get(person!.id)).toMatchObject({ canRetry: false, hasSavedInput: true,
+      retryWait: { reason: "workspace_repair_required", message: `${repair} Your message is saved.` } });
   });
 });
