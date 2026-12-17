@@ -81,6 +81,9 @@ import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } fro
 import {
   buildNativeExecutionWithCheckpoint,
   findNativeSessionResumeRun,
+  LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  legacyV21CodexToolContractFingerprintForTarget,
   NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
   NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   NATIVE_PROVIDER_STATE_UNSAVED_KEY,
@@ -2528,6 +2531,54 @@ const recoveryFakeCodex = resolve(
 );
 
 describe("rebindNativeSessionCheckpoint", () => {
+  it("preserves legacy v21 Codex contract compatibility only when the target run already locked v21 for that target", () => {
+    expect(legacyV21CodexToolContractFingerprintForTarget("local")).toBe(
+      LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    );
+    expect(LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT).toBe(
+      "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445",
+    );
+    expect(LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT).toBe(
+      legacyV21CodexToolContractFingerprintForTarget("remote"),
+    );
+    expect(LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT).not.toBe(
+      LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    );
+
+    const priorRemoteV21 = previousRun({
+      nativeToolContractFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    });
+    const current = execution(currentRunId);
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      }),
+    ).not.toBeNull();
+    // Unlocked or v22 current runs must continue rotating legacy v21 sources.
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+      }),
+    ).toBeNull();
+    // Target mismatch (local fingerprint locked against remote source) fails closed.
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      }),
+    ).toBeNull();
+  });
+
   it("rotates a carried session id when no checkpoint source exists", () => {
     const calls: boolean[] = [];
     const result = buildNativeExecutionWithCheckpoint({

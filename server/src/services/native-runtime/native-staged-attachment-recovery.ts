@@ -33,6 +33,7 @@ export type NativeStagedAttachmentRecovery = Omit<StagedRunAttachment, "runAttac
   runnerVersion: string;
   runnerDigest: string;
   toolRefreshOnResume: boolean;
+  currentToolContractFingerprint?: string;
 };
 
 function record(value: unknown): Record<string, unknown> {
@@ -83,6 +84,7 @@ export async function resolveNativeStagedAttachmentRecovery(input: {
     previous: NativeExecutionInput,
     current: NativeExecutionInput,
     previousProfile?: Record<string, unknown>,
+    currentProfile?: Record<string, unknown>,
   ) => boolean;
 }): Promise<NativeStagedAttachmentRecovery | null> {
   const proof = inspectStagedRunAttachmentHeader(input.header);
@@ -110,10 +112,11 @@ export async function resolveNativeStagedAttachmentRecovery(input: {
     source.coordinator.leaseOwner !== null || source.coordinator.leaseExpiresAt !== null) return null;
   const previous = frozenExecution(source.run);
   const sourceProfile = record(source.run.runnerProfileJson);
-  if (!previous || (input.matchesExecution && !input.matchesExecution(previous, current, sourceProfile))) return null;
+  const currentProfile = record(input.currentRun.runnerProfileJson);
+  if (!previous || (input.matchesExecution && !input.matchesExecution(previous, current, sourceProfile, currentProfile))) return null;
   // Reuse the existing provider, tool-contract, workspace, runtime-context and
   // normalized-session compatibility owner; no second set of digest formulas.
-  const persistedToolRefreshOnResume = record(input.currentRun.runnerProfileJson).nativeToolRefreshOnResume === true;
+  const persistedToolRefreshOnResume = currentProfile.nativeToolRefreshOnResume === true;
   const toolRefreshOnResume =
     input.toolRefreshOnResume === undefined
       ? persistedToolRefreshOnResume
@@ -121,12 +124,18 @@ export async function resolveNativeStagedAttachmentRecovery(input: {
   const codeModeEnabled =
     input.codeModeEnabled ??
     (record(input.currentRun.contextSnapshot).paperclipCodeModeEnabled === true);
+  const rawCurrentToolContractFingerprint = currentProfile.nativeToolContractFingerprint;
+  const currentToolContractFingerprint =
+    typeof rawCurrentToolContractFingerprint === "string" && rawCurrentToolContractFingerprint.length > 0
+      ? rawCurrentToolContractFingerprint
+      : undefined;
   const checkpoint = rebindNativeSessionCheckpoint({
     previousRun: source.run,
     currentExecution: current,
     executionTargetKind: "remote",
     toolRefreshOnResume,
     codeModeEnabled,
+    lockedCurrentToolContractFingerprint: currentToolContractFingerprint,
   });
   if (!checkpoint || !(typeof checkpoint.providerSessionId === "string" && checkpoint.providerSessionId.length > 0 ||
     checkpoint.providerIdentity && Object.keys(checkpoint.providerIdentity).length > 0)) return null;
@@ -144,5 +153,6 @@ export async function resolveNativeStagedAttachmentRecovery(input: {
   return { ...attachment, sourceRun: source.run, sourceExecution: previous, currentExecution: current,
     checkpoint, hasTargetCheckpoint, targetCheckpoint,
     protocolIdentity: proof.protocolIdentity, phase: proof.phase, receipt: proof.receipt,
-    runnerVersion: proof.runnerVersion, runnerDigest: proof.runnerDigest, toolRefreshOnResume };
+    runnerVersion: proof.runnerVersion, runnerDigest: proof.runnerDigest, toolRefreshOnResume,
+    ...(currentToolContractFingerprint ? { currentToolContractFingerprint } : {}) };
 }

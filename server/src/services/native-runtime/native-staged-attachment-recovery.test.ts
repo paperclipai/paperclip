@@ -14,7 +14,11 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import * as runnerCheckpoint from "./native-runner-checkpoint.js";
 import { resolveNativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
-import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import {
+  LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  nativeToolContractFingerprintForTarget,
+} from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 function runtimeContextFixture(mcpDigest = "a".repeat(64), instructionsDigest?: string): NativeRuntimeContextSnapshot {
@@ -238,10 +242,55 @@ describe("resolveNativeStagedAttachmentRecovery", () => {
     { label: "off->on via contextSnapshot", sourceCodeMode: false, currentCodeMode: true, passExplicit: false, expectResolved: false },
     { label: "on->off", sourceCodeMode: true, currentCodeMode: false, passExplicit: true, expectResolved: false },
     { label: "on->off via contextSnapshot", sourceCodeMode: true, currentCodeMode: false, passExplicit: false, expectResolved: false },
-  ])("enforces Code Mode compatibility on staged attachment rescue: $label", async ({
+    {
+      label: "v21 remote source -> locked v21 remote current run",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: true,
+    },
+    {
+      label: "v21 remote source -> unlocked current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: false,
+    },
+    {
+      label: "v21 remote source -> v22 current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: false,
+    },
+    {
+      label: "v21 remote source -> locked v21 local current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: false,
+    },
+  ] as ReadonlyArray<{
+    label: string;
+    sourceCodeMode: boolean;
+    currentCodeMode: boolean;
+    passExplicit: boolean;
+    sourceFingerprint?: string;
+    currentFingerprint?: string;
+    expectResolved: boolean;
+  }>)("enforces Code Mode compatibility on staged attachment rescue: $label", async ({
     sourceCodeMode,
     currentCodeMode,
     passExplicit,
+    sourceFingerprint,
+    currentFingerprint,
     expectResolved,
   }) => {
     const companyId = randomUUID();
@@ -306,9 +355,11 @@ describe("resolveNativeStagedAttachmentRecovery", () => {
           finishedAt: new Date(),
           runnerProfileJson: {
             nativeExecutionInput: sourceExecution,
-            nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", {
-              codeModeEnabled: sourceCodeMode,
-            }),
+            nativeToolContractFingerprint:
+              sourceFingerprint ??
+              nativeToolContractFingerprintForTarget("remote", "codex", {
+                codeModeEnabled: sourceCodeMode,
+              }),
             sessionCheckpoint: {
               sessionId: "provider-session-code-mode",
               providerSessionId: "provider-session-code-mode",
@@ -341,6 +392,7 @@ describe("resolveNativeStagedAttachmentRecovery", () => {
         contextSnapshot: passExplicit ? {} : { paperclipCodeModeEnabled: currentCodeMode },
         runnerProfileJson: {
           nativeExecutionInput: currentExecution,
+          ...(currentFingerprint ? { nativeToolContractFingerprint: currentFingerprint } : {}),
         },
       };
       const resolved = await resolveNativeStagedAttachmentRecovery({

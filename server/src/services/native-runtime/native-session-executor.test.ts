@@ -129,6 +129,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { prepareIsolatedCodexHome } from "../../vendor/paperclip-runner/testing.js";
 import {
   LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
   nativeToolContractFingerprintForTarget,
 } from "./native-session-resume.js";
 import { forwardRemoteMcpRequest } from "./remote-mcp-relay.js";
@@ -21108,9 +21109,41 @@ describe("runnerd provider runtime wiring", () => {
     { label: "on_to_on", sourceCodeMode: true, currentCodeMode: true, expectAdmitted: true },
     { label: "off_to_on", sourceCodeMode: false, currentCodeMode: true, expectAdmitted: false },
     { label: "on_to_off", sourceCodeMode: true, currentCodeMode: false, expectAdmitted: false },
-  ] as const)("gates staged attachment restart and recovery usage matching on Code Mode: $label", async ({
+    {
+      label: "v21_source_to_locked_v21_current",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectAdmitted: true,
+    },
+    {
+      label: "v21_source_to_unlocked_current",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectAdmitted: false,
+    },
+    {
+      label: "v21_source_to_v22_current",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectAdmitted: false,
+    },
+  ] as ReadonlyArray<{
+    label: string;
+    sourceCodeMode: boolean;
+    currentCodeMode: boolean;
+    sourceFingerprint?: string;
+    currentFingerprint?: string;
+    expectAdmitted: boolean;
+  }>)("gates staged attachment restart and recovery usage matching on Code Mode: $label", async ({
     sourceCodeMode,
     currentCodeMode,
+    sourceFingerprint,
+    currentFingerprint,
     expectAdmitted,
   }) => {
     const sharedContext = nativeRuntimeContextFixture();
@@ -21190,9 +21223,11 @@ describe("runnerd provider runtime wiring", () => {
       finishedAt: new Date(),
       runnerProfileJson: {
         nativeExecutionInput: sourceExecution,
-        nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", {
-          codeModeEnabled: sourceCodeMode,
-        }),
+        nativeToolContractFingerprint:
+          sourceFingerprint ??
+          nativeToolContractFingerprintForTarget("remote", "codex", {
+            codeModeEnabled: sourceCodeMode,
+          }),
         sessionCheckpoint: {
           sessionId: "provider-session-code-mode",
           providerSessionId: "provider-session-code-mode",
@@ -21228,6 +21263,7 @@ describe("runnerd provider runtime wiring", () => {
       contextSnapshot: { paperclipCodeModeEnabled: currentCodeMode },
       runnerProfileJson: {
         nativeExecutionInput: currentExecution,
+        ...(currentFingerprint ? { nativeToolContractFingerprint: currentFingerprint } : {}),
       },
     };
     const realDb = {
