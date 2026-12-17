@@ -158,9 +158,6 @@ describe("IssuePropertiesArtifactsTab run loading", () => {
     expect(container.textContent).toContain("Builder Bot");
   });
 
-  // Rendering 400 rows in jsdom takes most of a second on an idle machine, so
-  // the default 1s waitFor (and 5s test) budget times out on a loaded CI shard.
-  // This test asserts the linear read bound, not render speed.
   it("collects deduplicated sorted runIds in linear work on large work-product lists", { timeout: 30_000 }, async () => {
     const rowCount = 400;
     const distinctRunCount = 25;
