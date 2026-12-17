@@ -159,4 +159,30 @@ describe("subscription discovery capacity", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not start cooldown when a per-connection credential read or provider probe fails", async () => {
+    const db = database();
+    mocks.accounts.mockResolvedValue([{
+      summary: { status: "connected", provider: "openai" },
+      connection: { id: "conn-err", name: "Broken account" },
+      grant: { id: "grant-err", subjectUserId: "alice" },
+    }]);
+
+    // Case 1: per-connection credential() throws (e.g. ai_connection_busy)
+    mocks.credential.mockRejectedValueOnce(new Error("ai_connection_busy"));
+    await refreshCompanySubscriptions(db, "err-co", "alice");
+    expect(isCompanySubscriptionRefreshCoolingDown(db, "err-co", "alice")).toBe(false);
+
+    // Case 2: provider probe fails inside refreshSubscriptionConnection
+    mocks.credential.mockResolvedValueOnce("fixture");
+    mocks.probe.mockRejectedValueOnce(new Error("provider 503"));
+    await refreshCompanySubscriptions(db, "err-co", "alice");
+    expect(isCompanySubscriptionRefreshCoolingDown(db, "err-co", "alice")).toBe(false);
+
+    // Case 3: subsequent retry succeeds and records cooldown
+    mocks.credential.mockResolvedValueOnce("fixture");
+    mocks.probe.mockResolvedValueOnce({ credentialKey: "fixture-key" });
+    await refreshCompanySubscriptions(db, "err-co", "alice");
+    expect(isCompanySubscriptionRefreshCoolingDown(db, "err-co", "alice")).toBe(true);
+  });
 });

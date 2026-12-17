@@ -8,6 +8,7 @@ import { tooManyRequests } from "../errors.js";
 import { trackIdleWork } from "./task-admission.js";
 
 const jobs = new WeakMap<Db, Map<string, Promise<void>>>();
+const failedJobs = new WeakSet<Promise<void>>();
 const discovery = new WeakMap<Db, Map<string, Promise<void>>>();
 const discoveryCooldown = new WeakMap<Db, Map<string, number>>();
 const REFRESH_MS = 6 * 60 * 60 * 1000;
@@ -75,6 +76,7 @@ export function refreshSubscriptionConnection(db: Db, input: SubscriptionConnect
   // Bound provider concurrency across all companies on this instance. Dashboard
   // discovery waits below; opportunistic run observations remain due when busy.
   if (active.size >= 4) return Promise.resolve();
+  let failed = false;
   const task = trackIdleWork((async () => {
     const [claimed] = await db.update(aiSubscriptions).set({ lastCheckedAt: new Date() }).where(and(
       eq(aiSubscriptions.companyId, input.companyId), eq(aiSubscriptions.id, id),
@@ -89,12 +91,17 @@ export function refreshSubscriptionConnection(db: Db, input: SubscriptionConnect
       if (binding?.credentialKey !== observation.credentialKey) return;
       await subscriptionService(db).register(input, observation);
     } catch {
+      failed = true;
       await db.update(aiSubscriptions).set({ refreshStatus: "unavailable" }).where(and(eq(aiSubscriptions.companyId, input.companyId), eq(aiSubscriptions.id, id)));
     }
   })().catch(() => {
+    failed = true;
     // No raw provider/credential errors are logged or returned to a user.
     logger.warn({ companyId: input.companyId, subscriptionId: id }, "Subscription observation could not be saved");
-  }).finally(() => active!.delete(id)));
+  }).finally(() => {
+    if (failed) failedJobs.add(task);
+    active!.delete(id);
+  }));
   active.set(id, task);
   return task;
 }
@@ -141,8 +148,13 @@ export function refreshCompanySubscriptions(
           await Promise.race(providers.values());
           providers = jobs.get(db);
         }
-        await refreshSubscriptionConnection(db, input, id);
+        const connectionTask = refreshSubscriptionConnection(db, input, id);
+        await connectionTask;
+        if (failedJobs.has(connectionTask)) {
+          succeeded = false;
+        }
       } catch {
+        succeeded = false;
         logger.warn({ companyId, connectionId: row.connection.id }, "Subscription discovery unavailable for a connection");
       }
     }

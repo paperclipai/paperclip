@@ -140,7 +140,7 @@ describe("subscription reporting authorization", () => {
     expect(mocks.refresh).toHaveBeenCalledWith(expect.anything(), companyId, "alice", { force: true });
   });
 
-  it("coalesces identical concurrent by-provider and by-biller bursts and invalidates on cost mutation", async () => {
+  it("coalesces identical concurrent in-flight by-provider and by-biller bursts without caching completed responses", async () => {
     let releaseProvider!: (rows: unknown[]) => void;
     let releaseBiller!: (rows: unknown[]) => void;
     mocks.byProvider.mockImplementationOnce(
@@ -176,29 +176,11 @@ describe("subscription reporting authorization", () => {
     expect(mocks.byProvider).toHaveBeenCalledTimes(1);
     expect(mocks.byBiller).toHaveBeenCalledTimes(1);
 
-    // Within micro-TTL, an identical repeat call reuses the cached response
+    // After completion, a subsequent read queries fresh data immediately (no stale micro-TTL)
+    mocks.byProvider.mockResolvedValueOnce([{ provider: "openai", costCents: 43 }]);
     const pr3 = await request(server).get(providerPath);
     expect(pr3.status).toBe(200);
-    expect(mocks.byProvider).toHaveBeenCalledTimes(1);
-
-    // A cost mutation invalidates the company's micro-TTL cache
-    const postEvent = await request(server)
-      .post(`/api/companies/${companyId}/cost-events`)
-      .send({
-        agentId: accountId,
-        provider: "openai",
-        model: "gpt-5",
-        inputTokens: 10,
-        outputTokens: 5,
-        costCents: 1,
-        occurredAt: "2026-10-08T00:00:00Z",
-      });
-    expect(postEvent.status).toBe(201);
-
-    mocks.byProvider.mockResolvedValueOnce([{ provider: "openai", costCents: 43 }]);
-    const pr4 = await request(server).get(providerPath);
-    expect(pr4.status).toBe(200);
-    expect(pr4.body).toEqual([{ provider: "openai", costCents: 43 }]);
+    expect(pr3.body).toEqual([{ provider: "openai", costCents: 43 }]);
     expect(mocks.byProvider).toHaveBeenCalledTimes(2);
   });
 });
