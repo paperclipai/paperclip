@@ -6,6 +6,7 @@ import {
   issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
+import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { CONTINUATION_CAP, STALE_BLOCK_MS } from "../services/recovery/assigned-work-invariant.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -77,6 +78,29 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
       .toMatchObject({ outcome: "stale_reported", verdict: { kind: "violation", stale: true } });
     expect((await sweep.listSuspects({ companyId: f.companyId }, null, 100)).map(row => row.id)).not.toContain(issueId);
     expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  }, 60_000);
+
+  it.each([
+    { blocked: false, person: true }, { blocked: false, person: false }, { blocked: true, person: true }, { blocked: true, person: false },
+  ])("repairs a task behind a refused Retry while the start limit is used up only for a person (blocked=$blocked, person=$person)", async ({ blocked, person }) => {
+    const f = await seedCompany();
+    const at = new Date();
+    const blockedAt = new Date(at.getTime() - 2 * HOUR);
+    const issueId = await f.issue(blocked ? { status: "blocked", blockedTransitionAt: blockedAt, updatedAt: blockedAt } : {});
+    const source = await f.run(issueId, { finishedAt: blockedAt, issueId });
+    if (blocked) await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active",
+      ownerType: "system", cause: "execution_reconciliation_required", fingerprint: `legacy:${source!.id}`, nextAction: "Continue the task.",
+      evidence: { runId: source!.id, previousStatus: "in_progress" }, updatedAt: blockedAt });
+    const refusedAt = new Date(at.getTime() - 90 * 60_000);
+    const [retry] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand", reason: "task_retry",
+      status: "cancelled", requestedByActorType: "user", requestedByActorId: "operator", requestedAt: refusedAt, finishedAt: refusedAt,
+      payload: { issueId, taskRetry: { sourceRunId: source!.id, ...(person ? {} : { initiatedBy: "restart_recovery" }) } } }).returning();
+    await f.run(issueId, { status: "cancelled", errorCode: "execution_reconciliation_required", startedAt: null, createdAt: refusedAt, finishedAt: refusedAt,
+      issueId, wakeupRequestId: retry!.id, contextSnapshot: { issueId, taskId: issueId, wakeReason: "task_retry" } });
+    const pacing = createAutomaticFollowUpPacing();
+    for (let place = 0; place < AUTOMATIC_FOLLOW_UPS_PER_MINUTE; place += 1) pacing.record(at);
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: vi.fn(async () => ({ id: randomUUID() }) as never), pacing, now: () => at });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: person ? "repaired" : "deferred_rate_limit" });
   }, 60_000);
 
   it("restores a continuedBySweep hold on refusal and keeps unchanged-refusal backoff across unrelated agent heartbeats", async () => {

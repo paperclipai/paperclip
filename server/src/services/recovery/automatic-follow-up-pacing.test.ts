@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, chatEndpoints, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+  nativeRunFinalizations, toolApplications, toolConnections } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
+import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
 import type { heartbeatService } from "../heartbeat.js";
 import { sameRunResumeClaimEntry } from "../native-runtime/scheduled-resume-continuation.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
@@ -126,31 +129,122 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
     expect(starts.filter(start => start.server === second).length).toBeGreaterThan(0);
   }, 120_000);
 
-  it.each(["message", "retry"])("starts a task with a person's saved %s at once while the limit is used up, and takes no place", async kind => {
-    vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
-    starts.length = 0;
-    const [person] = await seed(12);
-    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, person!.issueId));
-    await db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server", processStartedAt: new Date(Date.now() - 600_000) })
-      .where(eq(heartbeatRuns.id, person!.runId));
-    await db.insert(agentWakeupRequests).values({ companyId, agentId: person!.agentId, source: "on_demand", status: "deferred_issue_execution",
-      reason: kind === "retry" ? "task_retry" : "issue_commented", requestedByActorType: "user", requestedByActorId: "operator",
-      payload: { issueId: person!.issueId } });
-    expect(await ensureFreshContinuation(db, { companyId, runId: person!.runId, trigger: "recovery_refused" }))
-      .toMatchObject({ kind: "continued", delivery: "recorded" });
+  type Task = Awaited<ReturnType<typeof seed>>[number];
+  const ago = (ms: number) => new Date(Date.now() - ms);
 
-    const server = startServer();
-    const pacing = automaticFollowUpPacing(server);
-    const places = Array.from({ length: AUTOMATIC_FOLLOW_UPS_PER_MINUTE }, () => pacing.reserve(new Date()));
-    await deliverReconciledExecutions(server, wakeOn(server));
-    expect(starts.map(start => start.issueId)).toEqual([person!.issueId]);
+  async function holdTask(task: Task) {
+    await db.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null, evidence: { runId: task.runId } })
+      .where(eq(issueRecoveryActions.sourceIssueId, task.issueId));
+    await db.update(heartbeatRuns).set({ errorCode: "native_restart_recovery_blocked", processPid: 4242, processHostHash: "replaced-server",
+      processStartedAt: ago(600_000) })
+      .where(eq(heartbeatRuns.id, task.runId));
+  }
 
-    const [place] = places;
-    if (place!.heldUntil) throw new Error("The first place was held.");
-    place!.release();
-    expect(pacing.reserve(new Date()).heldUntil).toBeNull();
-    expect(pacing.reserve(new Date()).heldUntil).not.toBeNull();
-  }, 60_000);
+  async function wake(task: Task, values: Partial<typeof agentWakeupRequests.$inferInsert> = {}) {
+    const [row] = await db.insert(agentWakeupRequests).values({ companyId, agentId: task.agentId, source: "on_demand", status: "deferred_issue_execution",
+      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "operator", requestedAt: new Date(),
+      ...values, payload: { issueId: task.issueId, ...values.payload } }).returning();
+    return row!;
+  }
+
+  const retryPayload = (task: Task, automatic = false) => ({ taskRetry: { schema: "paperclip.task-retry.v1", generationId: randomUUID(),
+    sourceRunId: task.runId, actorId: "operator", ...(automatic ? { initiatedBy: "restart_recovery" } : {}) } });
+  const retry = (task: Task, values: Partial<typeof agentWakeupRequests.$inferInsert> = {}, automatic = false) =>
+    wake(task, { reason: "task_retry", ...values, payload: { ...retryPayload(task, automatic), ...values.payload } });
+
+  async function message(task: Task, author: "user" | "agent" | "system" = "user") {
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: task.issueId, body: "Please also check the totals.", authorType: author,
+      ...(author === "user" ? { authorUserId: "operator" } : author === "agent" ? { authorAgentId: task.agentId } : {}) }).returning();
+    return comment!.id;
+  }
+
+  async function refusedRun(task: Task, request?: { id: string }, wakeReason = "issue_continuation_needed") {
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: task.agentId, invocationSource: "automation", issueId: task.issueId,
+      runtimeMode: "legacy", status: "queued", createdAt: ago(200), wakeupRequestId: request?.id ?? null, contextSnapshot: { issueId: task.issueId, wakeReason } }).returning();
+    if (request) await db.update(agentWakeupRequests).set({ status: "queued", runId: run!.id }).where(eq(agentWakeupRequests.id, request.id));
+    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: run!.id, expectedStatus: "queued", now: new Date() }))
+      .toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    return run!;
+  }
+
+  async function channelMessage(task: Task) {
+    const [application] = await db.insert(toolApplications).values({ companyId, name: "Chat", type: "chat" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Chat", uid: randomUUID(),
+      transport: "chat_sdk", connectionPurpose: "channel" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection!.id, assignedAgentId: task.agentId, provider: "slack",
+      publicId: randomUUID(), status: "active" }).returning();
+    const request = await wake(task, { requestedByActorType: "system", requestedByActorId: "chat",
+      payload: { commentId: await message(task, "system") } });
+    await db.insert(chatActions).values({ id: request.id, companyId, endpointId: endpoint!.id, kind: "inbound_wakeup",
+      providerActionId: request.id, payload: { issueId: task.issueId, agentId: task.agentId }, status: "processed" });
+  }
+
+  const waitingInput: Array<[string, (task: Task) => Promise<unknown>]> = [
+    ["a saved message", async task => wake(task, { payload: { commentId: await message(task) } })],
+    ["a saved answer without a message", task => wake(task, { reason: "interaction_resolved" })],
+    ["a message joined to an agent's saved message", async task => wake(task, { requestedByActorType: "agent", requestedByActorId: task.agentId,
+      payload: withQueuedCommentIdsInWakePayload({}, [await message(task, "agent"), await message(task)]) })],
+    ["a message from a connected channel", channelMessage],
+    ["a message whose run was refused", async task => refusedRun(task, await wake(task, { payload: { commentId: await message(task) } }), "issue_commented")],
+    ["a saved Retry", task => retry(task)],
+    ["a saved Retry that took over a message", async task => {
+      const request = await retry(task);
+      await wake(task, { status: "coalesced", payload: { commentId: await message(task), coalescedIntoWakeupRequestId: request.id } });
+    }],
+    ["a Retry joined to the follow-up", async task => { await retry(task); await refusedRun(task); }],
+    ["a Retry whose run was refused", async task => refusedRun(task, await retry(task), "task_retry")],
+    ["a Retry whose run was refused before an automatic run was refused", async task => {
+      const request = await retry(task);
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: task.agentId, issueId: task.issueId, runtimeMode: "legacy",
+        status: "cancelled", errorCode: "execution_reconciliation_required", wakeupRequestId: request.id, createdAt: ago(400), finishedAt: ago(300),
+        contextSnapshot: { issueId: task.issueId, wakeReason: "task_retry" } }).returning();
+      await db.update(agentWakeupRequests).set({ status: "cancelled", runId: run!.id }).where(eq(agentWakeupRequests.id, request.id));
+      await refusedRun(task);
+    }],
+    ["a Retry joined to a run that was refused", async task => {
+      const run = await refusedRun(task);
+      await retry(task, { status: "coalesced", runId: run.id, finishedAt: new Date() });
+    }],
+  ];
+  const automaticInput: Array<[string, (task: Task) => Promise<unknown>]> = [
+    ["a saved automatic Retry", task => retry(task, {}, true)],
+    ["an automatic Retry joined to the follow-up", async task => { await retry(task, {}, true); await refusedRun(task); }],
+    ["an automatic Retry whose run was refused", async task => refusedRun(task, await retry(task, {}, true), "task_retry")],
+    ["an agent's saved message", async task => wake(task, { requestedByActorType: "agent", requestedByActorId: task.agentId,
+      payload: { commentId: await message(task, "agent") } })],
+    ["a Retry from before the last run", task => retry(task, { requestedAt: ago(60_000) })],
+    ["a Retry that the last run answered", task => retry(task, { status: "coalesced", runId: task.runId, requestedAt: ago(60_000) })],
+    ["a Retry joined to an earlier follow-up", task => retry(task, { status: "coalesced", requestedAt: ago(60_000),
+      payload: { coalescedIntoFreshContinuationOf: randomUUID() } })],
+    ["a message that the last run received", async task => {
+      const commentId = await message(task);
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: task.issueId, wakeCommentId: commentId } }).where(eq(heartbeatRuns.id, task.runId));
+      await wake(task, { payload: { commentId } });
+    }],
+  ];
+
+  it.each([...waitingInput.map(([name, save]) => ({ name, save, atOnce: true })), ...automaticInput.map(([name, save]) => ({ name, save, atOnce: false }))])(
+    "when the limit is used up, $name starts at once: $atOnce", async ({ save, atOnce }) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+      starts.length = 0;
+      const [task] = await seed(1);
+      await holdTask(task!);
+      await save(task!);
+      expect(await ensureFreshContinuation(db, { companyId, runId: task!.runId, trigger: "recovery_refused" }))
+        .toMatchObject({ kind: expect.stringMatching(/continued$/) });
+      expect(await pending()).toHaveLength(1);
+      const server = startServer();
+      const pacing = automaticFollowUpPacing(server);
+      const [place] = Array.from({ length: AUTOMATIC_FOLLOW_UPS_PER_MINUTE }, () => pacing.reserve(new Date()));
+      await deliverReconciledExecutions(server, wakeOn(server));
+      expect(starts.map(start => start.issueId)).toEqual(atOnce ? [task!.issueId] : []);
+      expect(await pending()).toHaveLength(atOnce ? 0 : 1);
+      if (!atOnce) return;
+      if (place!.heldUntil) throw new Error("The first place was held.");
+      place!.release();
+      expect(pacing.reserve(new Date()).heldUntil).toBeNull();
+      expect(pacing.reserve(new Date()).heldUntil).not.toBeNull();
+    }, 60_000);
 
   it("does not slow a follow-up whose run had no failed same-run retry", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date() });

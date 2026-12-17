@@ -1,5 +1,5 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { agents, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { SAME_RUN_RESUME_DISPOSITION } from "../native-runtime/same-run-resume-disposition.js";
@@ -40,15 +40,6 @@ export async function followsFailedSameRunRetry(db: Db, companyId: string, sourc
   const last = Array.isArray(history) ? history.at(-1) as Record<string, unknown> | undefined : undefined;
   return source?.phase === "terminal_failure" && last?.disposition === SAME_RUN_RESUME_DISPOSITION
     && last.providerAttempt === source.attempt;
-}
-
-export async function personInputWaitsForContinuation(db: Db, companyId: string, issueId: string) {
-  const [waiting] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), isNull(agentWakeupRequests.runId),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-    sql`${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}' is null`)).limit(1);
-  return Boolean(waiting);
 }
 
 export function continuationAgentWait(evidence: Record<string, unknown>, now = new Date()) {
