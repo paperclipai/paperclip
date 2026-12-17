@@ -65,6 +65,10 @@ import {
   parseSkillImportSourceInput,
 } from "../services/company-skills.js";
 import {
+  formatSkillDescriptionPreview,
+  resolveSkillDescriptionPreviews,
+} from "../services/company-skills-list-view.js";
+import {
   getCatalogSkillOrThrow,
   listCatalogSkillsOrEmpty,
   readCatalogSkillFile,
@@ -193,31 +197,11 @@ export function formatSkillAutocompleteDescription(
   raw: string | null,
   options?: { boundedPrefix?: boolean },
 ): { preview: string | null; needsFullFallback: boolean } {
-  if (raw == null) {
-    return { preview: null, needsFullFallback: false };
-  }
-  const boundedPrefix = options?.boundedPrefix ?? false;
-  const rawChars = Array.from(raw);
-  const hitSqlPrefixCap = boundedPrefix && rawChars.length > SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS;
-  const candidate = hitSqlPrefixCap
-    ? rawChars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS).join("")
-    : raw;
-  const collapsed = candidate.replace(/\s+/g, " ").trim();
-  const collapsedChars = Array.from(collapsed);
-
-  if (hitSqlPrefixCap && collapsedChars.length <= SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS) {
-    return { preview: collapsed.length > 0 ? collapsed : null, needsFullFallback: true };
-  }
-  if (collapsedChars.length === 0) {
-    return { preview: null, needsFullFallback: false };
-  }
-  if (collapsedChars.length <= SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS) {
-    return { preview: collapsed, needsFullFallback: false };
-  }
-  return {
-    preview: `${collapsedChars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS - 1).join("").trimEnd()}…`,
-    needsFullFallback: false,
-  };
+  return formatSkillDescriptionPreview(raw, {
+    maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
+    sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
+    boundedPrefix: options?.boundedPrefix,
+  });
 }
 
 export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: PluginWorkerManager } = {}) {
@@ -724,40 +708,23 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           refreshDurationMs = performance.now() - refreshStart;
           rows = await loadAutocompleteSkills();
         }
-        const initialPreviews = rows.map((row) =>
-          formatSkillAutocompleteDescription(row.description, { boundedPrefix: true }),
-        );
-        const fallbackIds = rows
-          .filter((_, index) => initialPreviews[index]!.needsFullFallback)
-          .map((row) => row.id);
-        let fallbackDescriptionsById: Map<string, string | null> | null = null;
-        if (fallbackIds.length > 0) {
-          const fallbackRows = await db
-            .select({
-              id: companySkills.id,
-              description: companySkills.description,
-            })
-            .from(companySkills)
-            .where(and(eq(companySkills.companyId, companyId), inArray(companySkills.id, fallbackIds)));
-          fallbackDescriptionsById = new Map(fallbackRows.map((row) => [row.id, row.description]));
-        }
+        const descriptionsById = await resolveSkillDescriptionPreviews(db, companyId, rows, {
+          maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
+          sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
+          boundedPrefix: true,
+        });
         res.setHeader(
           "Server-Timing",
           `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
         );
         res.json(
-          rows.map(({ id, key, name, slug }, index) => {
-            const description = fallbackDescriptionsById?.has(id)
-              ? formatSkillAutocompleteDescription(fallbackDescriptionsById.get(id) ?? null).preview
-              : initialPreviews[index]!.preview;
-            return {
-              id,
-              key,
-              name,
-              slug,
-              description,
-            };
-          }),
+          rows.map(({ id, key, name, slug }) => ({
+            id,
+            key,
+            name,
+            slug,
+            description: descriptionsById.get(id) ?? null,
+          })),
         );
         return;
       }

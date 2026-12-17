@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import express from "express";
 import request from "supertest";
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import {
   agents,
@@ -296,5 +300,61 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=list", () =>
     expect(Array.from(searchItems[0]!.description as string).length).toBeLessThanOrEqual(
       SKILL_LIST_DESCRIPTION_MAX_CHARS,
     );
+  }, 60_000);
+
+  it("preserves full metadata and fileInventory during local_path reconciliation in view=list mode", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Slim Local Reconcile");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    const tempSkillDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-slim-local-"));
+    try {
+      await writeFile(path.join(tempSkillDir, "SKILL.md"), "---\nname: Local Reconcile\n---\n# Local\n");
+      await writeFile(path.join(tempSkillDir, "extra.md"), "# Extra\n");
+
+      const localSkillId = randomUUID();
+      await ctx.db.insert(companySkills).values({
+        id: localSkillId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/local-reconcile`,
+        slug: "local-reconcile",
+        name: "Local Reconcile",
+        description: "Local path skill",
+        markdown: "# Local",
+        sourceType: "local_path",
+        sourceLocator: tempSkillDir,
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+        metadata: {
+          sourceKind: "project_scan",
+          projectName: "Alpha",
+          workspaceName: "main",
+          preservedCustomFlag: "must-not-be-wiped",
+        },
+      });
+
+      const res = await request(app)
+        .get(`/api/companies/${company.companyId}/skills?view=list`)
+        .expect(200);
+      const slimLocal = (res.body as Array<Record<string, unknown>>).find((item) => item.id === localSkillId);
+      expect(slimLocal).toBeDefined();
+      expect(slimLocal!.fileInventory).toEqual([]);
+      expect(slimLocal!.sourceLabel).toBe("Alpha / main");
+
+      const [persisted] = await ctx.db
+        .select({
+          metadata: companySkills.metadata,
+          fileInventory: companySkills.fileInventory,
+        })
+        .from(companySkills)
+        .where(eq(companySkills.id, localSkillId));
+      expect((persisted?.metadata as Record<string, unknown> | null)?.preservedCustomFlag).toBe(
+        "must-not-be-wiped",
+      );
+      expect(Array.isArray(persisted?.fileInventory)).toBe(true);
+      expect((persisted?.fileInventory as unknown[]).length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await rm(tempSkillDir, { recursive: true, force: true });
+    }
   }, 60_000);
 });

@@ -4256,6 +4256,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+  const skillsSearchView = useQueryView(skillsSearchQuery);
   const serverMatchedSkillIds = useMemo(
     () => new Set((skillsSearchQuery.data ?? []).map((skill) => skill.id)),
     [skillsSearchQuery.data],
@@ -4626,7 +4627,20 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     staleTime: 60_000,
   });
   const catalogListView = useQueryView(catalogListQuery);
-  const discoveryFailure = [skillsView, catalogListView].find((view) => view.kind === "error");
+  const trimmedDiscoverySearch = discoverySearch.trim();
+  const discoverySearchActive = trimmedDiscoverySearch.length > 0;
+  const activeSearchMatchesDebounced = discoverySearchActive && debouncedDiscoverySearch === trimmedDiscoverySearch;
+  const activeSearchQueryPending = Boolean(
+    discoverySearchActive
+      && (!activeSearchMatchesDebounced
+        || skillsSearchQuery.isLoading
+        || skillsSearchView.kind === "reconnecting"),
+  );
+  const discoveryFailure = [
+    skillsView,
+    catalogListView,
+    ...(activeSearchMatchesDebounced ? [skillsSearchView] : []),
+  ].find((view) => view.kind === "error");
 
   const catalogDetailQuery = useQuery({
     queryKey: queryKeys.companySkills.catalogDetail(selectedCatalogRef ?? ""),
@@ -4686,19 +4700,17 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       .map(([slug, count]) => ({ slug, count }))
       .sort((a, b) => b.count - a.count || a.slug.localeCompare(b.slug));
   }, [discoveryTabCards]);
-  const trimmedDiscoverySearch = discoverySearch.trim();
-  const discoverySearchActive = trimmedDiscoverySearch.length > 0;
   const matchesDiscoveryCardSearch = useCallback(
     (card: DiscoveryCard) => {
       if (!discoverySearchActive) return true;
       if (discoveryMatchesSearch(card, trimmedDiscoverySearch)) return true;
       return Boolean(
         card.skillId
-          && debouncedDiscoverySearch === trimmedDiscoverySearch
+          && activeSearchMatchesDebounced
           && serverMatchedSkillIds.has(card.skillId),
       );
     },
-    [debouncedDiscoverySearch, discoverySearchActive, serverMatchedSkillIds, trimmedDiscoverySearch],
+    [activeSearchMatchesDebounced, discoverySearchActive, serverMatchedSkillIds, trimmedDiscoverySearch],
   );
   // Selecting a folder shows its whole subtree (folder + descendants), matching
   // the folder-browser model. `null` means no subtree constraint (All/Unfiled).
@@ -5554,7 +5566,13 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onSortChange={setDiscoverySort}
           cards={visibleDiscoveryCards}
           onOpenCard={openDiscoveryCard}
-          loading={skillsQuery.isLoading || catalogListQuery.isLoading || skillsView.kind === "reconnecting" || catalogListView.kind === "reconnecting"}
+          loading={
+            skillsQuery.isLoading
+            || catalogListQuery.isLoading
+            || skillsView.kind === "reconnecting"
+            || catalogListView.kind === "reconnecting"
+            || (activeSearchQueryPending && visibleDiscoveryCards.length === 0)
+          }
           error={discoveryFailure?.error}
           onRetry={discoveryFailure?.retry}
           retrying={discoveryFailure?.isFetching}

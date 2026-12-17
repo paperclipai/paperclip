@@ -3951,7 +3951,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const loadSkillListRows = () =>
       (slim
         ? db
-            .select(selectCompanySkillSlimListColumns({ fullDescription: hasTextSearch }))
+            .select(
+              selectCompanySkillSlimListColumns(selectCompanySkillListColumns(), {
+                fullDescription: hasTextSearch,
+              }),
+            )
             .from(companySkills)
             .where(eq(companySkills.companyId, companyId))
             .orderBy(asc(companySkills.name), asc(companySkills.key))
