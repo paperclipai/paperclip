@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { RestoredRepositoryChanges, RestoredSettingsLimits } from "./restored-repositories.js";
 import { captureDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 
@@ -441,6 +441,27 @@ async function findMarkers(local: string): Promise<string[]> {
 
 const copy = (from: string, to: string) => fs.cp(from, to, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
 
+const EXCLUDE = ["*/node_modules"];
+const stuck = new Set<string>();
+
+async function keepFolder(random: ReturnType<typeof randomOf>, local: string, incoming: string, folder: string): Promise<string | null> {
+  if (!(await fs.lstat(path.join(local, folder)).catch(() => null))?.isDirectory()) return null;
+  if (random.next() < 0.5) await put(path.join(local, folder, "node_modules/one"), "installed");
+  else stuck.add(path.join(local, folder));
+  await fs.rm(path.join(incoming, folder), { recursive: true, force: true });
+  if (random.next() < 0.5) await put(path.join(incoming, folder), "a file");
+  else await fs.symlink(random.pick(["settings", "nowhere", "a"]), path.join(incoming, folder));
+  return folder;
+}
+
+async function addWaitingRepository(random: ReturnType<typeof randomOf>, local: string) {
+  await put(path.join(local, "kept/config"), random.pick([UNKNOWN, ORDINARY, "[include]\n\tpath = nested\n"]));
+  await put(path.join(local, "kept/nested"), random.pick([UNKNOWN, ORDINARY]));
+  await addObjects(path.join(local, "waiting"));
+  if (random.next() < 0.5) await fs.symlink("../kept/config", path.join(local, "waiting/config"));
+  else await put(path.join(local, "waiting/config"), `${ORDINARY}[include]\n\tpath = ../kept/config\n`);
+}
+
 async function runSequence(seed: number, mode: typeof MODES[number], small: boolean) {
   const history: string[] = [];
   try {
@@ -462,14 +483,16 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
   await prepareLocal(random, local);
   const repositoryLimits = small ? SMALL_LIMITS : undefined;
   await addUserFiles(local, "start");
+  const keeping = randomOf(seed + 1_000_000);
+  if (keeping.next() < 0.3) await addWaitingRepository(keeping, local);
   const steps = 2 + Math.floor(random.next() * 3);
-  let allGitChanges = 0, conflicts = 0, unknownIncludes = 0, ended = false;
+  let allGitChanges = 0, conflicts = 0, unknownIncludes = 0, keptFolders = 0, ended = false;
   const nothing: RestoredRepositoryChanges = { leftOut: [], stays: [] };
   let reported = nothing;
   const onRepositoryFilesLeftOut = (message: string, changes: RestoredRepositoryChanges) => { reported = changes; if (message.includes("all of them")) allGitChanges += 1; if (message.includes("all include entries")) unknownIncludes += 1; };
   for (let step = 0; step < steps && !ended; step += 1) {
     const runs = mode !== "without a baseline" && random.next() < 0.3 ? 2 : 1;
-    const baseline = await captureDirectorySnapshot(local, { exclude: [] });
+    const baseline = await captureDirectorySnapshot(local, { exclude: EXCLUDE });
     const baselineFiles = mode === "without a baseline" ? null : await readUserFiles(local);
     const sources: string[] = [];
     for (let run = 0; run < runs; run += 1) {
@@ -485,6 +508,11 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
       if (run === 0) for (const folder of new Set([...PROJECTS, ...REPOSITORIES])) {
         if ((await fs.lstat(path.join(incoming, folder)).catch(() => null))?.isDirectory()) await fs.writeFile(path.join(incoming, folder, `user-run-${step}-${run}.txt`), `run ${step}.${run} ${folder}`);
       }
+      if (mode !== "without a baseline" && keeping.next() < 0.35) {
+        const folder = await keepFolder(keeping, local, incoming, keeping.pick(["kept", "kept", "settings", "plain", ...PROJECTS, ...REPOSITORIES.filter(Boolean)]));
+        history.push(`${step}.${run} folder that stays: ${folder}`);
+        if (keeping.next() < 0.6 && await isPresent(path.join(incoming, "waiting"))) await put(path.join(incoming, "waiting/HEAD"), "ref: refs/heads/main\n");
+      }
       sources.push(incoming);
     }
     for (const [run, incoming] of sources.entries()) {
@@ -493,12 +521,12 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
       const before = await readUserFiles(local);
       const repositoriesBefore = await describeRepositories(local);
       const sourceFiles = await readUserFiles(incoming);
-      const sourceKinds = (await captureDirectorySnapshot(incoming, { exclude: [] })).entries;
+      const sourceKinds = (await captureDirectorySnapshot(incoming, { exclude: EXCLUDE })).entries;
       if (mode === "without a baseline") {
         const waiting = new Promise<never>((_resolve, reject) => { setTimeout(reject, 20_000, new Error("the restore waits for a named pipe")).unref(); });
         await Promise.race([mergeDirectoryWithBaseline({ baseline: await captureDirectorySnapshot(local), sourceDir: incoming, targetDir: local, checkRepositories: true, runDir: incoming, repositoryLimits, onRepositoryFilesLeftOut }), waiting]);
       } else {
-        const source = await captureDirectorySnapshot(incoming, { exclude: [] });
+        const source = await captureDirectorySnapshot(incoming, { exclude: EXCLUDE });
         if (mode === "only changed files") {
           const changed = [...source.entries].filter(([name, entry]) => JSON.stringify(entry) !== JSON.stringify(baseline.entries.get(name))).map(([name]) => name);
           for (const [name, entry] of [...source.entries].reverse()) {
@@ -508,8 +536,12 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
         }
         const unchecked = path.join(work, "unchecked");
         if (run > 0) await copy(local, unchecked);
-        const merge = { baseline, sourceDir: incoming, ...mode === "only changed files" ? { snapshots: { source } } : {} };
+        const merge = { baseline, sourceDir: incoming, onFilesNotWritten: () => {}, ...mode === "only changed files" ? { snapshots: { source } } : {} };
         await mergeDirectoryWithBaseline({ ...merge, targetDir: local, checkRepositories: true, runDir: incoming, repositoryLimits, onRepositoryFilesLeftOut }).catch(async (error: NodeJS.ErrnoException) => {
+          if (error.code === "EPERM" && [...stuck].some((folder) => folder.startsWith(`${local}/`))) {
+            ended = true;
+            return;
+          }
           const failure = run > 0 && await mergeDirectoryWithBaseline({ ...merge, targetDir: unchecked, checkRepositories: false }).then(() => null, (other: NodeJS.ErrnoException) => other);
           const isBlockedFolder = [error, failure].every((each) => each && ["EEXIST", "ENOTDIR"].includes(each.code ?? ""));
           if (!failure || !error.code || failure.code !== error.code && !isBlockedFolder) throw error;
@@ -519,30 +551,41 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
         await fs.rm(unchecked, { recursive: true, force: true });
       }
       const found = await findMarkers(local);
+      const stayed: string[] = [];
+      for (const [relative, { kind }] of sourceKinds) if (kind !== "dir" && (await fs.lstat(path.join(local, relative)).catch(() => null))?.isDirectory()) stayed.push(relative);
+      keptFolders += stayed.length;
       if (!ended && run === 0 && !small && mode !== "only changed files" && allGitChanges === allGitChangesBefore) found.push(...await findMissingWork(incoming, local));
       if (!ended) found.push(...findChangedRepositories(repositoriesBefore, await describeRepositories(local)));
       if (!ended && !await isPresent(path.join(local, `notes-${step}-${run}.txt`))) found.push("a missing ordinary file");
-      if (!ended) found.push(...findLostFiles({ baseline: baselineFiles, before, source: sourceFiles, after: await readUserFiles(local), sourceKinds, changes: reported, first: run === 0 }));
+      if (!ended) found.push(...findLostFiles({ baseline: baselineFiles, before, source: sourceFiles, after: await readUserFiles(local), sourceKinds, changes: { leftOut: reported.leftOut, stays: [...reported.stays, ...stayed] }, first: run === 0 }));
       if (found.length > 0) throw new Error(`restore ${step}.${run}: ${found.join("; ")}`);
       if (ended) break;
     }
   }
+  for (const folder of stuck) if (folder.startsWith(`${work}/`)) stuck.delete(folder);
   await fs.rm(work, { recursive: true, force: true });
-  return { allGitChanges, conflicts, unknownIncludes };
+  return { allGitChanges, conflicts, unknownIncludes, keptFolders };
 }
 
 describe("random sequences of restores", () => {
   it.each([...MODES.map((mode) => ({ mode, limits: "ordinary limits", count: SEQUENCES })), ...MODES.map((mode) => ({ mode, limits: "small limits", count: SMALL_SEQUENCES }))])(
     "never put an unknown setting or hook into effect according to Git, never add a link out of the workspace in a Git folder or objects from outside, and keep user files and local hooks ($mode, $limits, $count sequences)", async ({ mode, limits, count }) => {
     const failures: string[] = [];
-    let allGitChanges = 0, conflicts = 0, unknownIncludes = 0;
+    let allGitChanges = 0, conflicts = 0, unknownIncludes = 0, keptFolders = 0;
+    const { access } = fs;
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(fs, "access").mockImplementation(async (file, kind) => {
+      if (stuck.has(String(file))) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      await access(file, kind);
+    });
     const waiting = Array.from({ length: count }, (_, index) => FIRST_SEED + index);
     await Promise.all(Array.from({ length: 4 }, async () => {
       for (let seed = waiting.pop(); seed !== undefined; seed = waiting.pop()) {
-        await runSequence(seed, mode, limits === "small limits").then((result) => { allGitChanges += result.allGitChanges; conflicts += result.conflicts; unknownIncludes += result.unknownIncludes; }, (error: Error) => { failures.push(error.message); });
+        await runSequence(seed, mode, limits === "small limits").then((result) => { allGitChanges += result.allGitChanges; conflicts += result.conflicts; unknownIncludes += result.unknownIncludes; keptFolders += result.keptFolders; }, (error: Error) => { failures.push(error.message); });
       }
     }));
-    if (process.env.PAPERCLIP_RESTORE_REPORT) await fs.appendFile(process.env.PAPERCLIP_RESTORE_REPORT, `${mode}, ${limits}: ${count} sequences from seed ${FIRST_SEED}, ${failures.length} failed, on a disk that ${ignoresCase ? "ignores" : "tells apart"} upper and lower case, ${allGitChanges} left out all Git changes, ${unknownIncludes} restores with unknown includes, ${conflicts} ended in an expected error\n${failures.map((text) => `${text}\n`).join("")}`);
+    if (process.env.PAPERCLIP_RESTORE_REPORT) await fs.appendFile(process.env.PAPERCLIP_RESTORE_REPORT, `${mode}, ${limits}: ${count} sequences from seed ${FIRST_SEED}, ${failures.length} failed, on a disk that ${ignoresCase ? "ignores" : "tells apart"} upper and lower case, ${allGitChanges} left out all Git changes, ${unknownIncludes} restores with unknown includes, ${keptFolders} folders stayed, ${conflicts} ended in an expected error\n${failures.map((text) => `${text}\n`).join("")}`);
+    vi.restoreAllMocks();
     expect(failures.slice(0, 3)).toEqual([]);
   }, 60_000 + Math.max(SEQUENCES, SMALL_SEQUENCES) * 3_000);
 });

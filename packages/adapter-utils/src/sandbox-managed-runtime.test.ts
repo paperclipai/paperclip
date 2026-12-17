@@ -2,7 +2,7 @@ import { readGitWorkspaceSnapshot } from "./git-workspace-sync.js";
 import * as restoredRepositories from "./restored-repositories.js";
 import { randomBytes } from "node:crypto";
 import { promises as fsPromises } from "node:fs";
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFile as execFileCallback, spawn } from "node:child_process";
@@ -610,6 +610,36 @@ describe("sandbox managed runtime", () => {
     expect(await readFile(path.join(local, "common/config"), "utf8")).toBe(settings);
     expect(await readFile(path.join(local, "added.txt"), "utf8")).toBe("added");
     expect(lines.filter((line) => line.includes('"common/config"'))).toHaveLength(1);
+  }, 30_000);
+
+  it.each([["sparse", true], ["sparse", false], ["full", true], ["full", false]] as const)("restores changes in a folder that is read-only in the workspace, in a %s restore (in Git: %s)", async (mode, inGit) => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-read-only-")));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote"), locked = path.join(local, "library/locked");
+    await mkdir(locked, { recursive: true });
+    for (const name of ["changed", "deleted"]) await writeFile(path.join(locked, name), "before");
+    if (inGit) for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "first"]]) await git(local, args);
+    await chmod(locked, 0o555);
+    for (const text of ["first", "second"]) {
+      const prepared = await prepareSandboxManagedRuntime({
+        ...sandboxRuntimeInput(sandboxSpec("read-only", remote), "test-adapter", makeCheckpointClient(), local), workspaceCheckpoint: mode === "sparse",
+      });
+      const directory = path.join(remote, "library/locked");
+      await chmod(directory, 0o755);
+      await writeFile(path.join(directory, "changed"), text);
+      await writeFile(path.join(directory, `added-${text}`), text);
+      await rm(path.join(directory, "deleted"), { force: true });
+      await chmod(directory, 0o555);
+      await writeFile(path.join(remote, "zebra.txt"), text);
+      if (inGit) for (const args of [["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", text]]) await git(remote, args);
+      await prepared.restoreWorkspace();
+      if (inGit) expect((await git(local, ["log", "-1", "--format=%s"])).trim()).toBe(text);
+      for (const file of [path.join(locked, "changed"), path.join(locked, `added-${text}`), path.join(local, "zebra.txt")]) expect(await readFile(file, "utf8")).toBe(text);
+      await expect(stat(path.join(locked, "deleted"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(locked)).mode & 0o777).toBe(0o555);
+      await chmod(directory, 0o755);
+    }
+    await chmod(locked, 0o755);
   }, 30_000);
 
   it.each([

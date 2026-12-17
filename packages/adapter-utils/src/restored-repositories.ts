@@ -22,6 +22,8 @@ export type RestoredRepositoryPlan = {
   allGitChanges: boolean;
   links: ReadonlySet<string>;
   staysLocal: (relative: string) => boolean;
+  decidesGit: (relative: string) => boolean;
+  isInsideRepository: (relative: string) => boolean;
 };
 
 export type RestoredRepositoryChanges = { leftOut: string[]; stays: string[] };
@@ -58,7 +60,7 @@ type Kind = "file" | "dir" | "symlink" | "other";
 type Entry = { kind: Kind; file: string; isLocal: boolean; size: number; version: string };
 type Place = { inside: string | null; outside: string; links: string[] };
 type Input = { paths: string[]; links?: string[]; same: string | null; settings?: Entry; line?: { file: string; text: string }; effects: () => Promise<string[]> };
-type Inputs = { byOwner: Map<string, Input[]>; repositories: Set<string>; hasUnknownIncludes: boolean };
+type Inputs = { byOwner: Map<string, Input[]>; repositories: Set<string>; gitFolders: Set<string>; gitPaths: Set<string>; hasUnknownIncludes: boolean };
 type SettingsText = { hash: string; hasInclude: boolean; hasWorktree: boolean };
 type Settings = { effects: string[]; worktrees: string[]; includes: string[]; ordinary: string | null };
 
@@ -92,7 +94,8 @@ const isUnchanged = async (entry: Entry) => (await readEntry(entry.file, entry.i
 async function isRepositoryHead(entry: Entry): Promise<boolean> {
   if (entry.kind === "symlink") return (await fs.readlink(entry.file)).startsWith("refs/");
   if (entry.kind !== "file") return false;
-  const handle = await fs.open(entry.file);
+  const handle = await fs.open(entry.file).catch(() => null);
+  if (!handle) return true;
   try {
     const { buffer, bytesRead } = await handle.read(Buffer.alloc(256), 0, 256, 0);
     return /^(ref:\s*refs\/|[0-9a-f]{40})/i.test(buffer.toString("utf8", 0, bytesRead));
@@ -126,7 +129,11 @@ async function tellsCaseApart(directory: string): Promise<boolean> {
     if (other !== name) return names.has(other) || !await exists(other);
   }
   const probe = `.paperclip-case-${randomUUID()}`;
-  await fs.writeFile(path.join(directory, probe), "", { flag: "wx" });
+  const isWritten = await fs.writeFile(path.join(directory, probe), "", { flag: "wx" }).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (["EACCES", "EPERM", "EROFS"].includes(error.code ?? "")) return false;
+    throw error;
+  });
+  if (!isWritten) return false;
   try {
     return !await exists(probe.toUpperCase());
   } finally {
@@ -506,6 +513,8 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
 
   const uncheckedFolders = new Set<string>();
   const collectInputs = async (view: WorkspaceView, earlier: Iterable<string> = []): Promise<Inputs> => {
+    const gitFolders = new Set<string>();
+    const gitPaths = new Set<string>();
     let hasUnknownIncludes = false;
     const inputs = new Map<string, Input[]>();
     const repositories = new Set<string>();
@@ -534,6 +543,7 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
       const first = await view.locate(directory, "objects");
       const stores = new Set(first.inside === null ? [] : [first.inside]);
       for (const store of stores) {
+        gitFolders.add(store);
         const file = await view.locate(store, "info/alternates");
         const entry = file.inside === null ? null : await view.entry(file.inside);
         if (file.inside !== null && (!entry || entry.kind === "dir")) continue;
@@ -704,6 +714,8 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
         const place = target === null ? null : await view.locate(directory, target);
         if (place?.inside) rewritten.set(relative, `${path.join(input.publishedDir ?? root, place.inside)}\n`);
       }
+      for (const folder of [directory, common]) if (folder !== null) gitFolders.add(folder);
+      for (const { paths, links: passed = [] } of found) for (const relative of [...paths, ...passed]) gitPaths.add(relative);
       if (common !== null && ((await named(common, "objects")).length === 0 || (await named(common, "refs")).length === 0)) return;
       const roots: Array<{ directory: string; name: string }> = [];
       for (const folder of new Set([directory, common ?? directory])) {
@@ -722,7 +734,7 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
       const place = await view.locate(parentOf(relative), baseName(relative));
       if (place.inside === null) inputs.set(`link ${idOf(relative)}`, [{ paths: [relative], links: place.links, same: null, effects: async () => [`link ${place.outside}`] }]);
     });
-    return { byOwner: inputs, repositories, hasUnknownIncludes };
+    return { byOwner: inputs, repositories, gitFolders, gitPaths, hasUnknownIncludes };
   };
 
   const before = new BeforeView(root);
@@ -744,9 +756,10 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
     });
     return found;
   };
-  const readAfter = () => {
+  let inputsLatest = inputsBefore;
+  const readAfter = async () => {
     rewritten.clear();
-    return collectInputs(new AfterView(root), inputsBefore.repositories);
+    return inputsLatest = await collectInputs(new AfterView(root), inputsBefore.repositories);
   };
 
   const isPlainSample = async (folder: string, name: string) => isSample(name) && (await readEntry(path.join(sourceDir, folder, name), false))?.kind === "file";
@@ -899,18 +912,37 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
   return {
     withheld, kept, unreported, ordinarySettings, rewritten, shortened: new Set(dropped.keys()), overLimit: reader.overLimit, unchecked, hasUnknownIncludes, allGitChanges, links,
     staysLocal: (relative) => kept.has(relative) || isWithheld(relative),
+    isInsideRepository: (relative) => {
+      const id = idOf(relative);
+      return id.split("/").slice(0, -1).includes(".git")
+        || [inputsBefore, inputsLatest].some(({ gitFolders }) => [...gitFolders].some((folder) => folder ? holds(idOf(folder), id) : repositoryNames.has(id.split("/")[0]!)));
+    },
+    decidesGit: (relative) => {
+      const id = idOf(relative);
+      const names = id.split("/");
+      const isOrHolds = (name: string) => idOf(name) === id || holds(id, idOf(name));
+      return hasUnknownIncludes || names.includes(".git")
+        || [inputsBefore, inputsLatest].some(({ byOwner, gitFolders, gitPaths }) => [...gitPaths].some(isOrHolds)
+          || [...gitFolders].some((folder) => folder ? isOrHolds(folder) || holds(idOf(folder), id) : repositoryNames.has(names[0]!))
+          || [...byOwner.values()].flat().some(({ paths, links: passed = [] }) => paths.some(isOrHolds) || passed.some(isOrHolds)));
+    },
   };
 }
 
 export function opensRepository(relative: string, kind: string): boolean {
-  return kind === "symlink" || kind !== "dir" && ["head", "commondir", ".git"].includes(baseName(relative).toLowerCase());
+  return kind !== "dir" && ["head", "commondir", ".git"].includes(baseName(relative).toLowerCase());
 }
 
-export async function writeOrdinarySettings(plan: RestoredRepositoryPlan, directory: string): Promise<void> {
+export function completesRepository(relative: string, localKind: string | undefined): boolean {
+  const name = baseName(relative).toLowerCase();
+  return name === ".git" || name === "commondir" || name === "head" && localKind !== "file";
+}
+
+export async function writeOrdinarySettings(plan: RestoredRepositoryPlan, directory: string, write: (relative: string, work: () => Promise<void>) => Promise<void>): Promise<void> {
   for (const [relative, text] of plan.ordinarySettings) {
-    await fs.writeFile(path.join(directory, relative), text, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
+    await write(relative, () => fs.writeFile(path.join(directory, relative), text, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
-    });
+    }));
   }
 }
 
@@ -936,7 +968,7 @@ function shorten(relative: string): string {
   return `${relative.slice(0, MAX_NAME_LENGTH / 2)}...${relative.slice(-MAX_NAME_LENGTH / 2)}`;
 }
 
-function nameSome(entries: string[]): string {
+export function nameSome(entries: readonly string[]): string {
   const named: string[] = [];
   let bytes = 0;
   for (const relative of entries.slice(0, MAX_NAMED)) {

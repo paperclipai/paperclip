@@ -2355,6 +2355,7 @@ export async function prepareSandboxManagedRuntime(input: {
                       checkRepositories: true,
                       runDir: workspaceRemoteDir,
                       onRepositoryFilesLeftOut: (message) => (input.onNotice ?? restoreSink)?.(message),
+                      onFilesNotWritten: (message) => (input.onNotice ?? restoreSink)?.(message),
                       // Runs under the merge lock, before the first host write.
                       beforeApply: async () => {
                         markHostWriteStarted();
