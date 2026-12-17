@@ -716,8 +716,8 @@ export function RecordEdgeNoticeCard({
   retrying?: boolean;
 }) {
   const isConflict = notice.kind === "conflict";
-  const isError = notice.kind === "error";
-  const isDestructive = isConflict || isError;
+  const isLoadError = notice.kind === "error";
+  const isDestructive = isConflict || isLoadError;
   return (
     <article
       data-testid={`chat-record-edge-${notice.kind}`}
@@ -780,7 +780,7 @@ export function RecordEdgeNoticeCard({
               <ArrowUpRight className="size-3.5" aria-hidden="true" />
             </Link>
           </Button>
-        ) : isError && onRetry ? (
+        ) : isLoadError && onRetry ? (
           <Button
             type="button"
             variant="outline"
