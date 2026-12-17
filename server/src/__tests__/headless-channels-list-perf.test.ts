@@ -13,6 +13,7 @@ import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   executionWorkspaces,
   heartbeatRuns,
+  issueComments,
   issueRelations,
   issues,
   projects,
@@ -21,6 +22,7 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
+import { listChannelThreads } from "../services/headless-channels.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -819,5 +821,129 @@ describeEmbeddedPostgres("GET /companies/:companyId/channels fast path", () => {
       readyTaskCount: items[0]!.readyTaskCount,
     }).toEqual(expectedCountsByPath.get("ops"));
     expect(captured.queries.length).toBe(1);
+  });
+
+  it("computes listChannelThreads replyCounts and latestReplies in SQL with literal LIMIT", async () => {
+    const opsChannelId = channelIdsByPath.get("ops")!;
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    const t1 = new Date("2026-01-01T00:01:00.000Z");
+    const t2 = new Date("2026-01-01T00:02:00.000Z");
+
+    const threadWithRepliesId = randomUUID();
+    const threadWithoutRepliesId = randomUUID();
+    await db.insert(issues).values([
+      {
+        id: threadWithRepliesId,
+        companyId,
+        channelId: opsChannelId,
+        title: "Thread with replies",
+        status: "todo",
+        priority: "medium",
+        createdAt: new Date("2099-01-02T00:00:00.000Z"),
+        updatedAt: new Date("2099-01-02T00:00:00.000Z"),
+      },
+      {
+        id: threadWithoutRepliesId,
+        companyId,
+        channelId: opsChannelId,
+        title: "Thread without replies",
+        status: "todo",
+        priority: "medium",
+        createdAt: new Date("2099-01-01T00:00:00.000Z"),
+        updatedAt: new Date("2099-01-01T00:00:00.000Z"),
+      },
+    ]);
+
+    const lowerTieId = "00000000-0000-4000-8000-000000000001";
+    const higherTieId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    await db.insert(issueComments).values([
+      {
+        id: randomUUID(),
+        companyId,
+        issueId: threadWithRepliesId,
+        authorUserId: ownerUserId,
+        body: "Older comment",
+        createdAt: t0,
+        updatedAt: t0,
+      },
+      {
+        id: lowerTieId,
+        companyId,
+        issueId: threadWithRepliesId,
+        authorUserId: ownerUserId,
+        body: "Tie comment lower id",
+        createdAt: t1,
+        updatedAt: t1,
+      },
+      {
+        id: higherTieId,
+        companyId,
+        issueId: threadWithRepliesId,
+        authorAgentId: agentId,
+        authorType: "agent",
+        body: "Tie comment higher id (expected latest)",
+        createdAt: t1,
+        updatedAt: t1,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        issueId: threadWithRepliesId,
+        authorUserId: ownerUserId,
+        body: "Deleted newer comment",
+        createdAt: t2,
+        updatedAt: t2,
+        deletedAt: t2,
+      },
+    ]);
+
+    const captured = await captureClientQueries(db, () =>
+      listChannelThreads(
+        db,
+        companyId,
+        {
+          companyId,
+          companyName: "Channels Perf Primary",
+          companyPrefix: "CHP",
+          agentIdentityPolicy: "open_local_profiles",
+          principalType: "user",
+          userId: ownerUserId,
+          agentId: null,
+          agentName: null,
+          agentRole: null,
+          actorProfile: null,
+          isInstanceAdmin: true,
+          responsibleUserId: ownerUserId,
+          scopes: null,
+        },
+        { channel: "ops", limit: 2 },
+      ),
+    );
+
+    const byId = new Map(captured.result.items.map((item) => [item.id, item]));
+    const withReplies = byId.get(threadWithRepliesId);
+    const withoutReplies = byId.get(threadWithoutRepliesId);
+    expect(withReplies).toBeDefined();
+    expect(withReplies!.replyCount).toBe(3);
+    expect(withReplies!.latestReply?.id).toBe(higherTieId);
+    expect(withReplies!.latestReply?.body).toBe("Tie comment higher id (expected latest)");
+    expect(withReplies!.latestReply?.authorType).toBe("agent");
+    expect(withoutReplies).toBeDefined();
+    expect(withoutReplies!.replyCount).toBe(0);
+    expect(withoutReplies!.latestReply).toBeNull();
+
+    const issuePageQuery = captured.queries.find(
+      (q) => /\bfrom\s+"issues"(?=\s|$)/i.test(q.query) && /\blimit\b/i.test(q.query),
+    );
+    expect(issuePageQuery).toBeDefined();
+    expect(issuePageQuery!.query).toMatch(/\blimit\s+2\b/i);
+    expect(issuePageQuery!.query).not.toMatch(/\blimit\s+\$\d+/i);
+
+    const commentQueries = captured.queries.filter((q) =>
+      /\bfrom\s+"issue_comments"(?=\s|$)/i.test(q.query),
+    );
+    expect(commentQueries).toHaveLength(1);
+    expect(commentQueries[0]!.query).toMatch(/\bdistinct on\b/i);
+    expect(commentQueries[0]!.query).toMatch(/\bcount\(\*\)\s+over\s*\(/i);
   });
 });

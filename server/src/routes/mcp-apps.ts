@@ -17,7 +17,10 @@ import { authorizationService } from "../services/authorization.js";
 import { withoutGoogleToolRowsForSupportSession } from "../services/cloud-support-session.js";
 import { mcpAppViewsService, toMcpAppViewSummary } from "../services/mcp-app-views.js";
 import { listToolCallProgress } from "../services/tool-call-progress.js";
-import { readIssuePluginChatEmbeds } from "../services/plugin-task-panels.js";
+import {
+  DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+  readIssuePluginChatEmbeds,
+} from "../services/plugin-task-panels.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 
 const uuidSchema = z.string().uuid();
@@ -178,7 +181,9 @@ export function mcpAppsRoutes(db: Db, toolGateway: McpAppsGateway) {
   // Runner-authenticated plugin chat-embed activations across runs on this task or agent chat.
   router.get("/issues/:issueId/plugin-chat-embeds", async (_req, res) => {
     const issue = res.locals.mcpAppIssue as { id: string; companyId: string };
-    res.json(await readIssuePluginChatEmbeds(db, issue.companyId, issue.id));
+    res.json(await readIssuePluginChatEmbeds(db, issue.companyId, issue.id, {
+      cacheTtlMs: DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+    }));
   });
 
   router.get("/issues/:issueId/mcp-app-views", async (req, res) => {

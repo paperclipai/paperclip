@@ -15,6 +15,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../__tests__/helpers/embedded-postgres.js";
+import { captureClientQueries } from "../__tests__/helpers/query-plan.js";
 import {
   applyRunnerGoalPrpEvent,
   isRunnerGoalActionCompleted,
@@ -676,5 +677,61 @@ describeEmbeddedPostgres("runner goal service", () => {
         .select({ status: agentSessionGoalActions.status })
         .from(agentSessionGoalActions),
     ).resolves.toEqual([{ status: "pending" }]);
+  });
+
+  it("projects runner goals in 2 sequential DB round-trips (3 queries) without SELECT * on agent_task_sessions", async () => {
+    const binding = await seed();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      nativeIssueId: binding.issueId,
+      status: "running",
+    });
+    const service = runnerGoalService(db, {
+      enqueueOfflineControl: async () => {},
+    });
+    await service.act(binding.companyId, binding.issueId, {
+      requestId: randomUUID(),
+      agentId: binding.agentId,
+      expectedRevision: 0,
+      action: "create",
+      objective: "Verify 2-round-trip projection parity",
+    });
+
+    const connStr = external ?? tempDb!.connectionString;
+    const planDb = createDb(connStr, { maxConnections: 1 });
+    try {
+      const planService = runnerGoalService(planDb);
+      const captured = await captureClientQueries(planDb, () =>
+        planService.projection(binding.companyId, binding.issueId),
+      );
+      expect(captured.result).toMatchObject({
+        issueId: binding.issueId,
+        agentId: binding.agentId,
+        adapterType: "paperclip_runner",
+        activeRunId: runId,
+        pendingAction: "starting",
+        revision: 1,
+      });
+      expect(captured.queries).toHaveLength(3);
+      expect(captured.queries[0]!.query).toContain('left join "agents"');
+      const sessionQuery = captured.queries.find((q) => q.query.includes('from "agent_task_sessions"'));
+      expect(sessionQuery).toBeDefined();
+      expect(sessionQuery!.query).toContain('from "agent_session_goal_actions"');
+      expect(sessionQuery!.query).not.toContain('"session_params_json"');
+
+      // Verify missing issue & missing requested agent parity
+      expect(await planService.projection(binding.companyId, randomUUID())).toBeNull();
+      const missingAgent = await planService.projection(binding.companyId, binding.issueId, randomUUID());
+      expect(missingAgent).toMatchObject({
+        issueId: binding.issueId,
+        agentId: null,
+        capability: { availability: "unsupported", reasonCode: "no_agent_selected" },
+      });
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
   });
 });

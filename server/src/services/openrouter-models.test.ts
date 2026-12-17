@@ -79,3 +79,57 @@ it("keeps contract failures and unrelated errors reportable", async () => {
   await expect(listOpenRouterModels()).rejects.toThrow("OpenRouter returned an invalid model catalog.");
   expect(isOpenRouterCatalogUnavailable(new HttpError(503, "Could not load OpenRouter models. Retry or enter a model ID manually.", { code: "openrouter_catalog_unavailable" }))).toBe(false);
 });
+
+it("serves cached models fresh for 10m, revalidates in background during the 60m stale window, and preserves cache on background failure", async () => {
+  let nowMs = Date.parse("2026-12-16T00:00:00.000Z");
+  const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+  let resolveRefresh!: (value: unknown) => void;
+  let rejectSecondRefresh!: (reason?: unknown) => void;
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ data: [{ id: "org/model-v1", name: "Model V1" }] }) })
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveRefresh = resolve; }))
+    .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSecondRefresh = reject; }))
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ data: [{ id: "org/model-v3", name: "Model V3" }] }) });
+  vi.stubGlobal("fetch", fetchMock);
+
+  try {
+    const { listOpenRouterModels } = await import("./openrouter-models.js");
+
+    // Cold fetch
+    expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v1", label: "Model V1" }]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 9m later -> still fresh, no extra fetch
+    nowMs += 9 * 60_000;
+    expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v1", label: "Model V1" }]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 11m total -> past 10m fresh TTL, inside 60m SWR window: returns stale immediately and deduplicates background refresh
+    nowMs += 2 * 60_000;
+    const [staleA, staleB] = await Promise.all([listOpenRouterModels(), listOpenRouterModels()]);
+    expect(staleA).toEqual([{ id: "openrouter/org/model-v1", label: "Model V1" }]);
+    expect(staleB).toEqual([{ id: "openrouter/org/model-v1", label: "Model V1" }]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Complete background refresh -> subsequent call gets fresh v2
+    resolveRefresh({ ok: true, json: async () => ({ data: [{ id: "org/model-v2", name: "Model V2" }] }) });
+    await vi.waitFor(async () => {
+      expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v2", label: "Model V2" }]);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Advance into stale window again and fail the background refresh -> cache is NOT poisoned
+    nowMs += 11 * 60_000;
+    expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v2", label: "Model V2" }]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    rejectSecondRefresh(new TypeError("network down"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Past stale window (10m + 60m) -> blocks on fresh fetch and returns v3
+    nowMs += 65 * 60_000;
+    expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v3", label: "Model V3" }]);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  } finally {
+    dateNowSpy.mockRestore();
+  }
+});

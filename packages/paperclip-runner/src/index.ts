@@ -112,6 +112,7 @@ export {
   revertUnattachedRelaunchRotation,
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
+  NativeEnvironmentProbeInterruptedError,
   runnerCodexDynamicToolsFit,
   defaultCapabilityRunnerdBinary,
   defaultCapabilityRunnerdBinaryAsync,

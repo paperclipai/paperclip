@@ -5,7 +5,7 @@ import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskViews } from "./CoordinatorTaskViews";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
-import { lazy, Suspense, useEffect, useMemo, useCallback, useRef, useState } from "react";
+import { lazy, startTransition, Suspense, useEffect, useMemo, useCallback, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -157,7 +157,9 @@ function StreamlinedTasks() {
     saveLastTaskView(next);
     // A view switch starts clean: the previous view's search and filters are
     // its own, not the new view's.
-    navigate(`/issues?${TASK_VIEW_PARAM}=${next}`);
+    startTransition(() => {
+      navigate(`/issues?${TASK_VIEW_PARAM}=${next}`);
+    });
   }, [navigate]);
 
   const prefetchView = useCallback((next: TaskViewKey) => {
@@ -360,6 +362,8 @@ function OrganizationIssues({
     getNextPageParam: (lastPage, _allPages, lastPageParam) =>
       getNextIssuesPageOffset(lastPage.length, lastPageParam, issuePageSize),
     enabled: !!selectedCompanyId && (archiveView !== "archived" || !!userId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey.at(-1) === archiveQueryScope ? previousData : undefined,
   });

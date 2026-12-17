@@ -26,7 +26,7 @@ describe("demand-driven link preview cache", () => {
     });
     const resolve = vi.fn(() => new Promise<typeof unavailable | { preview: typeof oldPreview; maxAgeMs: number }>(done => { finish = done; }));
     const service = createLinkPreviewService([{ key: "github", resolve }], {
-      now: () => now, timeoutMs: 20,
+      now: () => now, timeoutMs: 20, staleWhileRevalidateMs: 0,
       store: { read: async () => new Map([[url, stored]]), write },
     });
     await service.cached(scope, [url]);
@@ -272,5 +272,129 @@ describe("demand-driven link preview cache", () => {
 
     await store.write(scope, target, entry, 4_002);
     expect(mockDb.transaction).toHaveBeenCalledTimes(4);
+  });
+
+  it("serves expired durable previews via SWR immediately and refreshes in the background without duplicating calls", async () => {
+    let now = 10_000;
+    const target = recognizeLinkPreview(url)!;
+    const stalePreview = { target, title: "Old PR title", state: "open" as const, author: "alice", updatedAt: null };
+    const freshPreview = { target, title: "Merged PR title", state: "merged" as const, author: "alice", updatedAt: "2026-01-01T00:00:00Z" };
+    let stored: StoredLinkPreview = {
+      result: { preview: stalePreview, maxAgeMs: 60_000 },
+      expiresAt: 5_000,
+      checkedAt: 1_000,
+    };
+    let finishProvider!: (value: { preview: typeof freshPreview; maxAgeMs: number }) => void;
+    const resolve = vi.fn(
+      () => new Promise<{ preview: typeof freshPreview; maxAgeMs: number }>(done => { finishProvider = done; }),
+    );
+    const write = vi.fn(async (_s, _t, entry, checkedAt) => {
+      stored = { ...entry, checkedAt };
+    });
+    const service = createLinkPreviewService([{ key: "github", resolve }], {
+      now: () => now,
+      store: { read: async () => new Map([[url, stored]]), write },
+    });
+
+    // Cold memory, expired durable row -> returns stale preview immediately without blocking on provider.resolve
+    const first = await service.get(scope, url);
+    expect(first).toEqual({ preview: stalePreview, maxAgeMs: 0 });
+    expect(resolve).toHaveBeenCalledTimes(1);
+
+    // Concurrent/subsequent callers while background refresh is in flight also get stale preview and do not duplicate provider calls
+    const second = await service.get(scope, url);
+    expect(second).toEqual({ preview: stalePreview, maxAgeMs: 0 });
+    expect(resolve).toHaveBeenCalledTimes(1);
+
+    // Background refresh completes and persists fresh preview
+    finishProvider({ preview: freshPreview, maxAgeMs: 120_000 });
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+
+    const third = await service.get(scope, url);
+    expect(third).toEqual({ preview: freshPreview, maxAgeMs: 120_000 });
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps cold first-time misses and previews past the stale window synchronous", async () => {
+    const eightDaysMs = 8 * 24 * 60 * 60_000;
+    let now = eightDaysMs + 10_000;
+    const target = recognizeLinkPreview(url)!;
+    const veryOldPreview = { target, title: "Ancient", state: "open" as const, author: null, updatedAt: null };
+    const freshPreview = { target, title: "Fresh", state: "merged" as const, author: null, updatedAt: null };
+    const stored: StoredLinkPreview = {
+      result: { preview: veryOldPreview, maxAgeMs: 60_000 },
+      expiresAt: 1_000,
+      checkedAt: 500,
+    };
+    const resolve = vi.fn(async () => ({ preview: freshPreview, maxAgeMs: 60_000 }));
+    const service = createLinkPreviewService([{ key: "github", resolve }], {
+      now: () => now,
+      store: { read: async () => new Map([[url, stored]]), write: async () => {} },
+    });
+
+    // Expired more than 7 days ago -> refreshes synchronously
+    expect(await service.get(scope, url)).toEqual({ preview: freshPreview, maxAgeMs: 60_000 });
+    expect(resolve).toHaveBeenCalledTimes(1);
+
+    // Cold miss for another URL -> refreshes synchronously
+    expect(await service.get(scope, `${url}9`)).toEqual({ preview: freshPreview, maxAgeMs: 60_000 });
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  it("swallows background SWR refresh and write errors cleanly while preserving the stale preview", async () => {
+    let now = 10_000;
+    const target = recognizeLinkPreview(url)!;
+    const stalePreview = { target, title: "Saved PR", state: "open" as const, author: null, updatedAt: null };
+    const stored: StoredLinkPreview = {
+      result: { preview: stalePreview, maxAgeMs: 60_000 },
+      expiresAt: 5_000,
+      checkedAt: 1_000,
+    };
+    const resolve = vi.fn(async () => { throw new Error("github 503"); });
+    const write = vi.fn(async () => { throw new Error("db write failed"); });
+    const service = createLinkPreviewService([{ key: "github", resolve }], {
+      now: () => now,
+      store: { read: async () => new Map([[url, stored]]), write },
+    });
+
+    expect(await service.get(scope, url)).toEqual({ preview: stalePreview, maxAgeMs: 0 });
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+
+    // Failure backoff preserves the last known preview for 60s without hammering the provider
+    const afterFailure = await service.get(scope, url);
+    expect(afterFailure).toEqual({ preview: stalePreview, maxAgeMs: 60_000 });
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps concurrent hydration newer than a pending background SWR refresh", async () => {
+    let now = 1_000;
+    const target = recognizeLinkPreview(url)!;
+    const oldPreview = { target, title: "Old", state: "open" as const, author: null, updatedAt: null };
+    const newPreview = { target, title: "New", state: "merged" as const, author: null, updatedAt: null };
+    let stored: StoredLinkPreview = { result: { preview: oldPreview, maxAgeMs: 1_000 }, expiresAt: 2_000, checkedAt: 1_000 };
+    let finishProvider!: (value: { preview: typeof oldPreview; maxAgeMs: number }) => void;
+    const resolve = vi.fn(() => new Promise<{ preview: typeof oldPreview; maxAgeMs: number }>(done => { finishProvider = done; }));
+    const write = vi.fn(async () => {});
+    const service = createLinkPreviewService([{ key: "github", resolve }], {
+      now: () => now,
+      store: { read: async () => new Map([[url, stored]]), write },
+    });
+
+    await service.cached(scope, [url]);
+    now = 3_000;
+    // Returns stale immediately via SWR and starts background refresh
+    expect(await service.get(scope, url)).toEqual({ preview: oldPreview, maxAgeMs: 0 });
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+
+    // Newer hydration arrives before background refresh settles
+    now = 4_000;
+    stored = { result: { preview: newPreview, maxAgeMs: 30_000 }, expiresAt: 34_000, checkedAt: 4_000 };
+    expect((await service.cached(scope, [url])).results[url].preview).toEqual(newPreview);
+
+    finishProvider({ preview: oldPreview, maxAgeMs: 60_000 });
+    await new Promise(resolveTick => setTimeout(resolveTick, 10));
+
+    expect(await service.get(scope, url)).toEqual({ preview: newPreview, maxAgeMs: 30_000 });
+    expect(write).not.toHaveBeenCalled();
   });
 });

@@ -476,6 +476,7 @@ export function createPluginRunnerTaskOwner(input: {
     let registrationReleased = false;
     let outbound: ReturnType<typeof connectRunnerPrpIngress> | null = null;
     let activation: Promise<void> | null = null;
+    let prefetchedEndpoint: Promise<RunnerIngressEndpoint> | null = null;
     let quiesceExitProbe: Promise<void> | null = null;
     const endpoint = async (): Promise<RunnerIngressEndpoint> => {
       const result = await call({ kind: "connection" });
@@ -485,6 +486,11 @@ export function createPluginRunnerTaskOwner(input: {
     return {
       connection: { mode: "external" as const },
       startupFailureCode: "runner_ingress_unavailable" as const,
+      prefetchEndpoint: () => {
+        if (registrationReleased || signal?.aborted || prefetchedEndpoint) return;
+        prefetchedEndpoint = endpoint();
+        void prefetchedEndpoint.catch(() => undefined);
+      },
       activate: () => {
         activation = (async () => {
           if (input.adoptIdentity) {
@@ -503,10 +509,11 @@ export function createPluginRunnerTaskOwner(input: {
             }
           } else await running;
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
-          const ingress = await endpoint();
+          const pendingEndpoint = prefetchedEndpoint;
+          prefetchedEndpoint = null;
+          const ingress = await (pendingEndpoint ? pendingEndpoint.catch(() => endpoint()) : endpoint());
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
-          await activeOutbound?.close();
-          if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
+          const previousClose = activeOutbound ? activeOutbound.close() : null;
           let authenticatedOnce = false;
           let reconnectStatusCheckInFlight = false;
           const canRecord = () => !released && !registrationReleased && !detached && generation === registrationGeneration;
@@ -526,7 +533,12 @@ export function createPluginRunnerTaskOwner(input: {
           });
           activeOutbound = outbound;
           void outbound.failure?.catch(rejectFailure);
-          await outbound.ready;
+          const [readyResult, closeResult] = await Promise.allSettled([
+            outbound.ready,
+            previousClose ?? Promise.resolve(),
+          ]);
+          if (readyResult.status === "rejected") throw readyResult.reason;
+          if (closeResult.status === "rejected") throw closeResult.reason;
         })();
         void activation.catch(() => undefined);
       },
@@ -563,6 +575,7 @@ export function createPluginRunnerTaskOwner(input: {
       },
       release: async (reason?: "detach") => {
         registrationReleased = true;
+        prefetchedEndpoint = null;
         if (generation === registrationGeneration) released = true;
         if (reason === "detach") { released = true; detached = true; }
         // Closing WSS does not retire the provider process or release its lease.

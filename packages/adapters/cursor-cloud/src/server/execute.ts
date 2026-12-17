@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
@@ -181,16 +182,16 @@ function buildWakeEnv(ctx: AdapterExecutionContext, configEnv: Record<string, st
 }
 
 async function buildInstructionsPrefix(
-  config: Record<string, unknown>,
-  onLog: AdapterExecutionContext["onLog"],
+  ctx: AdapterExecutionContext,
 ): Promise<{ prefix: string; notes: string[]; chars: number }> {
+  const { config, onLog } = ctx;
   const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
   if (!instructionsFilePath) {
     return { prefix: "", notes: [], chars: 0 };
   }
 
   try {
-    const contents = await fs.readFile(instructionsFilePath, "utf8");
+    const contents = await readInstructionsFile(ctx, instructionsFilePath);
     const instructionsDir = `${path.dirname(instructionsFilePath)}/`;
     const prefix = `${contents.trim()}\n\nThe above agent instructions were loaded from ${instructionsFilePath}. Resolve any relative file references from ${instructionsDir}.\n`;
     return {
@@ -419,7 +420,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     run: { id: runId, source: "on_demand" },
     context,
   };
-  const instructions = await buildInstructionsPrefix(config, onLog);
+  const instructions = await buildInstructionsPrefix(ctx);
   await hydrateFreshSessionHandoff(ctx, { resumedSession: canReuseSession });
   const { taskContextNote, wakePrompt } = selectPaperclipPromptSections(context, {
     resumedSession: canReuseSession,
