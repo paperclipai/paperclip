@@ -254,8 +254,6 @@ export async function terminalizeLegacyExecution(input: {
       )
       .returning();
     if (!updated) return null;
-    // The status CAS and the proof are held under the same run lock. A
-    // dispatcher that claimed the run first keeps the normal Stop policy.
     if (!input.recordRestoreFailureOnly && updated.errorCode === "issue_reassigned"
         && ["queued", "scheduled_retry"].includes(current.status)) {
       const [verified] = await tx.update(heartbeatRuns).set({

@@ -120,10 +120,6 @@ export function noRetainedExecutionPredicate() {
 
 export const QUEUED_REASSIGNMENT_OUTCOME = { kind: "queued_reassignment", actionOutcome: "not_performed" } as const;
 
-/** The reassignment Stop fence is written for both queued and executing runs.
- * Only an unclaimed, terminal run with no retained execution can use it. Old
- * rows also need the exact server event. The terminal writer owns the only
- * call that can make the receipt before that event exists. */
 export function queuedReassignmentNeverStartedPredicate(requireReceipt = true) {
   const result = heartbeatRuns.resultJson;
   const issueId = canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`);
@@ -187,8 +183,6 @@ export function queuedReassignmentNeverStartedPredicate(requireReceipt = true) {
   ), false)`;
 }
 
-/** A hold can only speak for its own source run. Resource and operator
- * decisions still belong to their existing recovery paths. */
 export function queuedReassignmentHoldPredicate() {
   return sql`(${issueRecoveryActions.kind} = 'active_run_watchdog'
     AND ${issueRecoveryActions.cause} = 'legacy_execution_requires_reconciliation'

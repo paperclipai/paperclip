@@ -732,8 +732,6 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
     .limit(limit);
 }
 
-// Give historical reassignment holds their own indexed lookup. Combining
-// resolved and active statuses prevents use of the active partial index.
 export function resolvedQueuedReassignmentDispositions(db: Db, limit: number) {
   return db.select({ action: issueRecoveryActions }).from(issueRecoveryActions)
     .innerJoin(heartbeatRuns, and(
@@ -745,7 +743,6 @@ export function resolvedQueuedReassignmentDispositions(db: Db, limit: number) {
       sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
       sql`${issueRecoveryActions.status} = 'resolved'`,
       sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
-      // Expose necessary run conditions to the planner outside the coalesced proof.
       sql`${heartbeatRuns.status} = 'cancelled'`,
       sql`${heartbeatRuns.runtimeMode} = 'legacy'`,
       sql`${heartbeatRuns.errorCode} = 'issue_reassigned'`,
@@ -879,7 +876,6 @@ export async function settleUnrecoverableExecutions(
         )
           return;
         if (run.errorCode === "issue_reassigned") {
-          // Revalidate the action with the same run proof under the locks.
           const [verified] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
             .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, run.id)))
             .where(and(eq(issueRecoveryActions.id, action.id), queuedReassignmentHoldPredicate()));
