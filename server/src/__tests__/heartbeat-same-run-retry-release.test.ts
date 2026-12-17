@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { authUsers, companyMemberships, heartbeatRuns, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { authUsers, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
@@ -9,11 +9,13 @@ import { NativeWorkspaceFinalizationBusyError } from "../services/native-runtime
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
 import { sameRunResumeClaimEntry } from "../services/native-runtime/scheduled-resume-continuation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 
 const preparationFault = vi.hoisted(() => ({
   current: null as null | { runId: string; phase: string; act: () => Promise<void> },
+  always: null as null | (() => Promise<void>),
 }));
 vi.mock("../services/heartbeat/preparation-timing.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/heartbeat/preparation-timing.js")>();
@@ -26,6 +28,7 @@ vi.mock("../services/heartbeat/preparation-timing.js", async (importOriginal) =>
           preparationFault.current = null;
           await fault.act();
         }
+        if (phase === "workspace_selection") await preparationFault.always?.();
         return timing(phase, work);
       }) as typeof timing;
     },
@@ -70,7 +73,7 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
         .where(eq(heartbeatRuns.id, f.runId));
       throw new Error("The sandbox did not answer");
     } };
-    const backendFactory = vi.fn(() => { throw new Error("No provider session may be opened"); });
+    const backendFactory = vi.fn(() => { throw new Error("Provider session requested"); });
     const heartbeat = heartbeatService(f.db, { nativeSessionBackendFactory: backendFactory });
     try {
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -87,13 +90,38 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
       .toEqual({ status: "failed", phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null });
     expect(run.error).toContain("The sandbox did not answer");
 
-    await settleUnrecoverableExecutions(f.db);
-    await deliverReconciledExecutions(f.db, heartbeat.wakeup);
-    await heartbeat.drainActiveRunExecutions();
+    const followUpStarts = vi.fn(async () => { throw new Error("The sandbox still did not answer"); });
+    preparationFault.always = followUpStarts;
+    try {
+      for (let pass = 0; pass < 4; pass += 1) {
+        await settleUnrecoverableExecutions(f.db);
+        await deliverReconciledExecutions(f.db, heartbeat.wakeup);
+        await heartbeat.reconcileStrandedAssignedIssues();
+        await heartbeat.checkAssignedWorkInvariant({ companyId, issueId: f.issueId });
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+      }
+    } finally {
+      preparationFault.always = null;
+    }
+    expect(followUpStarts).toHaveBeenCalledTimes(1);
     const successors = await f.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, f.runId),
       sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${f.runId}`));
     expect(successors).toHaveLength(1);
+    const [task] = await f.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId));
+    expect(task!.status).toBe("blocked");
+    const notices = await f.db.select({ nextAction: issueRecoveryActions.nextAction }).from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    expect(notices.some(notice => notice.nextAction?.includes("Press Retry"))).toBe(true);
+
+    const receipt = await requestTaskRetry({ db: f.db, companyId, issueId: f.issueId, actorId: userId, actorSource: "session",
+      idempotencyKey: randomUUID(), observedRunId: successors[0]!.id });
+    expect(receipt).toMatchObject({ accepted: true });
+    await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(backendFactory).toHaveBeenCalledTimes(1);
   }, 90_000);
 
   it.each(["provider attempt started", "another owner", "expired lease", "result accepted"] as const)(
