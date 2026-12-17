@@ -5,7 +5,7 @@ import { readGitHubRepositoryCatalogFailure } from "./github-repository-catalog-
 
 const MAX_INSTALLATION_FETCH_CONCURRENCY = 4;
 
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T, index: number, signal: AbortSignal) => Promise<R>,

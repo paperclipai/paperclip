@@ -91,7 +91,7 @@ export {
   projectedConnectionToolArguments,
   projectedConnectionToolInputSchema,
 } from "./tool-access/connection-methods.js";
-import { loadGitHubTokenRepositories } from "./tool-access/github-access-discovery.js";
+import { loadGitHubTokenRepositories, mapWithConcurrency } from "./tool-access/github-access-discovery.js";
 export { loadGitHubGrantMetadata, loadGitHubTokenRepositories } from "./tool-access/github-access-discovery.js";
 
 import { stableHash } from "./tool-catalog-hash.js";
@@ -773,27 +773,6 @@ function canReusePersistedGitHubGrantCatalog(
   }
   const ageMs = nowMs - refreshedAtMs;
   return ageMs >= -60_000 && ageMs <= GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS;
-}
-
-async function mapWithBoundedConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const index = nextIndex;
-        nextIndex += 1;
-        if (index >= items.length) return;
-        results[index] = await worker(items[index]!, index);
-      }
-    }),
-  );
-  return results;
 }
 
 interface GitHubRepositoryCatalogResult {
@@ -4530,7 +4509,6 @@ export function toolAccessService(
     options?: {
       requiredRepositoryIds?: readonly string[];
       preferPersistedCatalog?: boolean;
-      forceRefresh?: boolean;
     },
   ): Promise<GitHubRepositoryCatalogResult> => measureRunPhase("connectors.github.catalog", async () => {
       const [connections, grants, members, memberships] = await Promise.all([
@@ -4619,8 +4597,7 @@ export function toolAccessService(
         actorType: "user",
         actorId: userId ?? "board",
       };
-      const preferPersistedCatalog =
-        options?.preferPersistedCatalog === true && options?.forceRefresh !== true;
+      const preferPersistedCatalog = options?.preferPersistedCatalog === true;
       const nowMs = now().getTime();
 
       type GrantCatalogOutcome = {
@@ -4706,7 +4683,7 @@ export function toolAccessService(
         }
       };
 
-      const outcomes = await mapWithBoundedConcurrency(
+      const outcomes = await mapWithConcurrency(
         grantTasks,
         GITHUB_CATALOG_FETCH_CONCURRENCY,
         (task) => loadGrantCatalog(task, preferPersistedCatalog),
@@ -4726,7 +4703,7 @@ export function toolAccessService(
         reusedIndices.length > 0 &&
         options?.requiredRepositoryIds?.some((id) => !firstPassRepoIds.has(id))
       ) {
-        const refreshOutcomes = await mapWithBoundedConcurrency(
+        const refreshOutcomes = await mapWithConcurrency(
           reusedIndices,
           GITHUB_CATALOG_FETCH_CONCURRENCY,
           (taskIndex) => loadGrantCatalog(grantTasks[taskIndex]!, false),
@@ -4771,15 +4748,14 @@ export function toolAccessService(
     companyId: string,
     userId: string | null,
     localTrusted = false,
-    options?: { requiredRepositoryIds?: readonly string[]; forceRefresh?: boolean },
+    options?: { requiredRepositoryIds?: readonly string[] },
   ): Promise<GitHubRepositoryCatalogResult> => {
     const cache = getGitHubRepositoryCatalogCache(db);
     const cacheKey = githubRepositoryCatalogCacheKey(companyId, userId, localTrusted);
     const nowMs = now().getTime();
     const requiredIds = options?.requiredRepositoryIds;
-    const forceRefresh = options?.forceRefresh === true;
 
-    const cached = !forceRefresh ? cache.entries.get(cacheKey) : undefined;
+    const cached = cache.entries.get(cacheKey);
     if (cached) {
       if (cached.expiresAt > nowMs) {
         const cachedRepoIds = requiredIds?.length
@@ -4797,10 +4773,9 @@ export function toolAccessService(
       }
     }
 
-    const baseInflightKey = requiredIds?.length
+    const inflightKey = requiredIds?.length
       ? `${cacheKey}:req:${[...new Set(requiredIds)].sort().join(",")}`
       : cacheKey;
-    const inflightKey = forceRefresh ? `${baseInflightKey}:force` : baseInflightKey;
     const existingInflight = cache.inflight.get(inflightKey);
     if (existingInflight) {
       return cloneGitHubRepositoryCatalogResult(await existingInflight.promise);
@@ -4809,7 +4784,7 @@ export function toolAccessService(
     const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
     const pending = listGitHubRepositories(companyId, userId, localTrusted, {
       ...options,
-      preferPersistedCatalog: !forceRefresh,
+      preferPersistedCatalog: true,
     }).then((result) => {
       if (
         result.failedConnectionCount === 0 &&
