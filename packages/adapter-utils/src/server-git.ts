@@ -635,11 +635,15 @@ async function withSubmodules(repository: ServerRepository, env: NodeJS.ProcessE
   return [...found.values()];
 }
 
+const SUBMODULE_CHECK_MS = 10_000;
+
 export async function findUnusableSubmodules(repository: ServerRepository): Promise<Array<{ name: string; error: RepositoryUnreadableError }>> {
   if (!repository.top || !await fs.lstat(path.join(repository.top, ".gitmodules")).catch(() => null)) return [];
   const { overrides } = await settingsOverrides(repository);
   const found: Array<{ name: string; error: RepositoryUnreadableError }> = [];
-  for (const folder of await listSubmodules(repository, await serverEnvironment(undefined, repository, repository.top), toArguments([...FIXED_OVERRIDES, ...overrides]))) {
+  const deadline = Date.now() + SUBMODULE_CHECK_MS;
+  for (const folder of (await listSubmodules(repository, await serverEnvironment(undefined, repository, repository.top), toArguments([...FIXED_OVERRIDES, ...overrides]))).slice(0, MAX_SUBMODULES)) {
+    if (Date.now() > deadline) break;
     const actual = await fs.realpath(folder).catch(() => null);
     const nested = actual ? await findServerRepository(actual, repository.company) : null;
     if (!nested || nested.top !== actual) continue;

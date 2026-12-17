@@ -525,8 +525,10 @@ When Git cannot use a repository, the caller gets
 
 Before a run, `prepareTaskRepository` makes a new Git folder for a repository in
 that state (`server-git-replace.ts`). It copies branches, commits, stashes, the
-index, worktrees, and the known settings. It leaves out links, unknown settings,
-and borrowed files from outside the company. Git then checks the copy. If
+index, worktrees, and the known settings. It copies the files of linked folders
+of the same company. It leaves out links that lead outside the company or that it
+followed before, unknown settings, and borrowed files from outside the company.
+Git then checks the copy. If
 something is missing, the server takes it from a new clone of the project and
 from the last save of the same task. If something is still missing, the server
 changes nothing, and the run log says why. The new folder takes the place of the

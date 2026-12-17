@@ -14,6 +14,7 @@ import {
 export const REPLACED_REPOSITORY_DAYS = 30;
 export const REPLACEMENT_LIMITS = { copiedBytes: 2 * 1024 ** 3, files: 2_000_000, keptBytes: 20 * 1024 ** 3, kept: 1_000, timeMs: 10 * 60_000 };
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_HISTORY_BYTES = 32 * 1024 * 1024;
 const UNUSED_COPY_MS = 60 * 60 * 1000;
 const REPLACEABLE = new Set(["settings", "format", "folder", "objects", "links"]);
 const NOT_COPIED = /^(config|commondir|objects\/info)$|^(worktrees\/[^/]+\/)?config\.worktree$|\.lock$/;
@@ -123,11 +124,14 @@ async function writeSettings(old: string, next: string, work: Work): Promise<voi
   await write();
 }
 
-async function pointHead(folder: string, saved: string | null, work: Work, keepsBranch: boolean): Promise<void> {
+async function pointHead(folder: string, saved: string | null, work: Work, source: string | null): Promise<void> {
   const branch = work.source.branchName ?? (await ask(work, folder, ["symbolic-ref", "--short", "HEAD"]) || "main");
-  const isKept = keepsBranch && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
-  if (!isKept) for (const start of [saved, `refs/remotes/origin/${branch}`, "refs/remotes/origin/HEAD", "HEAD"]) {
-    const commit = start && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `${start}^{commit}`]);
+  const isKept = source && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
+  const history = source && await readLimited(path.join(folder, "logs/refs/heads", branch), MAX_HISTORY_BYTES);
+  const last = /^[0-9a-f]+ ([0-9a-f]{40,64}) /.exec(history?.trimEnd().split("\n").at(-1) ?? "")?.[1] ?? null;
+  if (!isKept) for (const start of [last, saved, `refs/remotes/origin/${branch}`, "refs/remotes/origin/HEAD", "HEAD"]) {
+    const commit = start && (await ask(work, folder, ["rev-parse", "--verify", "--quiet", `${start}^{commit}`])
+      ?? (source && source !== folder ? await ask(work, source, ["rev-parse", "--verify", "--quiet", `${start}^{commit}`]) : null));
     if (!commit) continue;
     await git(work, folder, ["update-ref", `refs/heads/${branch}`, commit]);
     break;
@@ -159,8 +163,8 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   work.hasLostHistory = !isWhole && !borrowsFromOutside && await isComplete(next, work, ["--no-reflogs"]);
   if ((isWhole || work.hasLostHistory) && (work.leftOut.length === 0 || await ask(work, next, ["rev-parse", "--verify", "--quiet", "HEAD"]))) return;
   let saved: string | null = null;
+  const clone = path.join(folder, "clone");
   if (work.source.repoUrl) {
-    const clone = path.join(folder, "clone");
     await work.source.create(clone, work.signal);
     saved = await work.source.addSaved?.(clone, work.signal) ?? null;
     await copyFolder(path.join(clone, ".git"), next, work, "objects");
@@ -169,7 +173,9 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
     if (!await isComplete(next, work, ["--no-reflogs"])) throw new CannotReplaceError("some of its files or commits are missing");
     work.hasLostHistory = true;
   }
-  if (!await ask(work, next, ["rev-parse", "--verify", "--quiet", "HEAD"])) await pointHead(next, saved, work, true);
+  if (await ask(work, next, ["rev-parse", "--verify", "--quiet", "HEAD"])) return;
+  await pointHead(next, saved, work, work.source.repoUrl ? clone : next);
+  if (!await isComplete(next, work, ["--no-reflogs"])) throw new CannotReplaceError("some of its files or commits are missing");
 }
 
 async function listKept(): Promise<string[]> {
@@ -225,7 +231,7 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
       if (isFolder) await makeCopy(repository, target, folder, work);
       else {
         await source.create(path.dirname(next), work.signal);
-        await pointHead(next, await source.addSaved?.(path.dirname(next), work.signal) ?? null, work, false);
+        await pointHead(next, await source.addSaved?.(path.dirname(next), work.signal) ?? null, work, null);
         await ask(work, path.dirname(next), ["read-tree", "HEAD"]);
       }
       work.signal.throwIfAborted();
@@ -247,7 +253,7 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
     }
     console.warn(`Replaced ${target}. The old one is in ${folder}.`);
     const left = work.leftOut.sort();
-    await say(`[paperclip] ${error.message} Paperclip made a new one. ${isFolder ? "It has the same branches, commits and staged changes." : "Commits that were only in the old one are not in it."} The files of the task are unchanged.${
+    await say(`[paperclip] ${error.message} Paperclip made a new one. ${isFolder ? left.length > 0 ? "It has all branches, commits and staged changes that Paperclip could read." : "It has the same branches, commits and staged changes." : "Commits that were only in the old one are not in it."} The files of the task are unchanged.${
       left.length > 0 ? ` Links that are not in the new one: ${left.slice(0, 20).join(", ")}${left.length > 20 ? ` and ${left.length - 20} more` : ""}.` : ""}${work.hasLostHistory ? " Some older commits that no branch uses are missing. They are not in the old one either, or only outside this company's folders." : ""} Paperclip keeps the old one for ${REPLACED_REPOSITORY_DAYS} days.\n`);
   }, { onWait: say });
 }

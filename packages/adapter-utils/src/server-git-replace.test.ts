@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -403,6 +404,47 @@ describe("a repository that Git cannot use", () => {
       expect(await fs.readdir(project)).not.toContain(".git");
       expect(await fs.readdir(theirs)).toEqual([name]);
     });
+  });
+
+  it.each([["its own history", true], ["the new clone", false]])("starts the task's branch from %s when no branch can be read", async (_from, hasHistory) => {
+    const pushed = await git(project, "rev-parse", "HEAD");
+    const local = hasHistory ? await commit(project, "b.txt") : pushed;
+    if (!hasHistory) await fs.rm(path.join(project, ".git/logs"), { recursive: true });
+    await fs.rm(path.join(project, ".git/packed-refs"), { force: true });
+    await fs.rm(path.join(project, ".git/refs"), { recursive: true });
+    await fs.symlink("/made-up/place", path.join(project, ".git/refs"));
+    await prepare(project, clone, { branchName: "main" });
+    expect(await server(project, "rev-parse", "main")).toBe(local);
+    expect(await server(project, "status", "--porcelain")).toBe("");
+    expect(messages.join("")).toContain("that Paperclip could read");
+  });
+
+  it("stays unchanged when no branch can be read and a file of the last commit is missing", async () => {
+    await commit(project, "b.txt");
+    await removeObject(await git(project, "rev-parse", "HEAD:b.txt"));
+    await fs.rm(path.join(project, ".git/refs"), { recursive: true });
+    await fs.symlink("/made-up/place", path.join(project, ".git/refs"));
+    const before = await stateOf(project);
+    await expect(prepare(project, clone, { branchName: "main" })).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+    expect(await stateOf(project)).toBe(before);
+    expect(messages.join("")).toContain("some of its files or commits are missing");
+  });
+
+  it("checks 500 submodules at most", async () => {
+    const head = await git(project, "rev-parse", "HEAD");
+    await fs.writeFile(path.join(project, ".gitmodules"), "");
+    const index = execFile("git", ["-C", project, "update-index", "--index-info"], { env: plainEnv });
+    for (let count = 0; count < 600; count += 1) index.stdin!.write(`160000 ${head}\tsub-${count}\n`);
+    index.stdin!.end();
+    await once(index, "close");
+    const realpath = fs.realpath;
+    const checked = new Set<string>();
+    vi.spyOn(fs, "realpath").mockImplementation((async (file: string) => {
+      if (/\/sub-\d+$/.test(String(file))) checked.add(String(file));
+      return await realpath(file);
+    }) as typeof fs.realpath);
+    await prepare(project, noClone);
+    expect(checked.size).toBe(500);
   });
 
   it("keeps the commits of the task's branch when HEAD names a branch that does not exist", async () => {
