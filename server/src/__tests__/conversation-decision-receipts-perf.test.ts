@@ -258,7 +258,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
       status: 404,
       message: "Conversation not found",
     });
-    expect(queriedTables).toEqual(["issues"]);
+    expect(queriedTables).toEqual(["issues", "issue_thread_interactions"]);
     expect(taskQuestionsMock).not.toHaveBeenCalled();
   });
 
