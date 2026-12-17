@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companies,
@@ -184,9 +184,32 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     expect(queries).toHaveLength(1);
     expect(queries[0]).toMatch(/^with "matching_runs" as/i);
 
-    // Cleanup plugin row so subsequent tests see clean state
-    await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
-    clearDeclaredAgentSlotActivationsCache(observed);
+    // TTL expiry: uninstall plugin WITHOUT manual cache clear, verify cache expires after cacheTtlMs
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    try {
+      clearDeclaredAgentSlotActivationsCache(observed);
+      expect(await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs })).toHaveLength(2);
+
+      await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
+
+      // Still inside TTL -> uses cached declarations (no plugins query)
+      nowSpy.mockReturnValue(baseNow + cacheTtlMs - 1);
+      queries.length = 0;
+      expect(await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs })).toHaveLength(2);
+      expect(queries).toHaveLength(1);
+      expect(queries[0]).toMatch(/^with "matching_runs" as/i);
+
+      // Past TTL -> re-queries plugins and observes the uninstall (0 CTE queries)
+      nowSpy.mockReturnValue(baseNow + cacheTtlMs + 1);
+      queries.length = 0;
+      expect(await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs })).toEqual([]);
+      expect(queries).toHaveLength(1);
+      expect(queries[0]).toContain("->'ui'->'slots'");
+    } finally {
+      nowSpy.mockRestore();
+      clearDeclaredAgentSlotActivationsCache(observed);
+    }
   });
 
   it("reads external-objects.listForIssue with lean issue projection, single joined data query, and exact disabled/404 precedence", async () => {
