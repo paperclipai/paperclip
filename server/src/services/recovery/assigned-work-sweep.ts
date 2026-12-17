@@ -34,6 +34,7 @@ import { CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE 
 import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing, type AutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
+import { personInputAwaitsContinuation } from "./person-input-awaiting-continuation.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
@@ -670,6 +671,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     return check;
   }
 
+  const personInputWaits = async (issue: IssueRow) => Boolean(issue.assigneeAgentId)
+    && personInputAwaitsContinuation(db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId! });
+
   async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date): Promise<AssignedWorkCheck> {
     // A queued saved-work recovery is pending only for its bound: look again
     // when the bound ends, so an overdue recovery is started even if nothing
@@ -689,11 +693,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // sweep reports it and repairs only blocks that have no hold at all, so
     if (issue.status === "blocked" && facts.activeRecoveryAction && !facts.activeRecoveryAction.continuedBySweep) {
       const behindRefusedRun = facts.latestRun?.status === "cancelled" && facts.latestRun.errorCode === "execution_reconciliation_required";
-      const pace = behindRefusedRun ? pacing.reserve(at) : null;
+      const pace = behindRefusedRun && !await personInputWaits(issue) ? pacing.reserve(at) : null;
       if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
       let refused: Awaited<ReturnType<typeof continueFromSavedWork>> = null;
       try {
-        if (pace) refused = await continueFromSavedWork(issue, facts, at);
+        if (behindRefusedRun) refused = await continueFromSavedWork(issue, facts, at);
       } finally {
         if (refused?.kind !== "continued") pace?.release();
       }
@@ -737,8 +741,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       ...(refusals.count ? { message: CONTINUATION_REFUSED_AGAIN_MESSAGE } : {}) };
     // A small process-wide budget keeps a post-deploy backlog from starting
     // hundreds of runs at once. Deferred tasks come back on their deadline.
-    const pace = pacing.reserve(at);
-    if (pace.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+    const pace = await personInputWaits(issue) ? null : pacing.reserve(at);
+    if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
     let claimed: Awaited<ReturnType<typeof claimContinuation>> | null = null;
     try {
       const heldUntil = facts.latestRun
@@ -746,7 +750,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
       claimed = await claimContinuation(issue, at);
     } finally {
-      if (claimed?.kind !== "claimed") pace.release();
+      if (claimed?.kind !== "claimed") pace?.release();
     }
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
