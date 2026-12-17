@@ -11829,8 +11829,6 @@ export function createToolGatewayService(
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
       }
-      // The agent caller receives the full result live, so only an approver-run
-      // execution keeps a copy for the agent's later replay.
       const resultArtifactId = input.consumeResultArtifact
         ? null
         : await saveToolInvocationResultArtifact(db, {
