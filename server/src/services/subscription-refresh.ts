@@ -9,7 +9,62 @@ import { trackIdleWork } from "./task-admission.js";
 
 const jobs = new WeakMap<Db, Map<string, Promise<void>>>();
 const discovery = new WeakMap<Db, Map<string, Promise<void>>>();
+const discoveryCooldown = new WeakMap<Db, Map<string, number>>();
 const REFRESH_MS = 6 * 60 * 60 * 1000;
+export const SUBSCRIPTION_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_COOLDOWN_ENTRIES = 1000;
+
+function getCooldownMap(db: Db): Map<string, number> {
+  let map = discoveryCooldown.get(db);
+  if (!map) discoveryCooldown.set(db, map = new Map());
+  return map;
+}
+
+function recordCooldown(db: Db, key: string, completedAt = Date.now()): void {
+  const map = getCooldownMap(db);
+  if (map.has(key)) map.delete(key);
+  map.set(key, completedAt);
+  while (map.size > MAX_COOLDOWN_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function isCompanySubscriptionRefreshCoolingDown(
+  db: Db,
+  companyId: string,
+  userId: string,
+  now = Date.now(),
+): boolean {
+  const map = discoveryCooldown.get(db);
+  if (!map) return false;
+  const key = `${companyId}:${userId}`;
+  const completedAt = map.get(key);
+  if (completedAt === undefined) return false;
+  if (now - completedAt >= SUBSCRIPTION_REFRESH_COOLDOWN_MS) {
+    map.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function clearSubscriptionRefreshCooldown(db: Db, companyId?: string): void {
+  const map = discoveryCooldown.get(db);
+  if (!map) return;
+  if (!companyId) {
+    map.clear();
+    return;
+  }
+  const prefix = `${companyId}:`;
+  for (const key of map.keys()) {
+    if (key.startsWith(prefix)) map.delete(key);
+  }
+}
+
+export function resetSubscriptionRefreshCooldownForTests(db: Db): void {
+  clearSubscriptionRefreshCooldown(db);
+}
 
 /** Cached metadata refresh only. Never exchanges tokens or blocks a run/page on a provider. */
 export function refreshSubscriptionConnection(db: Db, input: SubscriptionConnection, id: string, request: typeof fetch = fetch): Promise<void> {
@@ -44,13 +99,28 @@ export function refreshSubscriptionConnection(db: Db, input: SubscriptionConnect
   return task;
 }
 
-export function refreshCompanySubscriptions(db: Db, companyId: string, userId: string): Promise<void> {
+export interface RefreshCompanySubscriptionsOptions {
+  force?: boolean;
+  manual?: boolean;
+}
+
+export function refreshCompanySubscriptions(
+  db: Db,
+  companyId: string,
+  userId: string,
+  options?: RefreshCompanySubscriptionsOptions,
+): Promise<void> {
   let active = discovery.get(db);
   if (!active) discovery.set(db, active = new Map());
   const key = `${companyId}:${userId}`;
   const existing = active.get(key);
   if (existing) return existing;
+  const force = Boolean(options?.force || options?.manual);
+  if (!force && isCompanySubscriptionRefreshCoolingDown(db, companyId, userId)) {
+    return Promise.resolve();
+  }
   if (active.size >= 20) throw tooManyRequests("Subscription account checks are busy. Try again shortly.");
+  let succeeded = true;
   const task = trackIdleWork((async () => {
     const service = aiConnectionService(db);
     // Uses the existing credential audience. Being a company admin does not
@@ -76,8 +146,15 @@ export function refreshCompanySubscriptions(db: Db, companyId: string, userId: s
         logger.warn({ companyId, connectionId: row.connection.id }, "Subscription discovery unavailable for a connection");
       }
     }
-  })().catch(() => logger.warn({ companyId }, "Subscription discovery unavailable"))
-    .finally(() => active!.delete(key)));
+  })().catch(() => {
+    succeeded = false;
+    logger.warn({ companyId }, "Subscription discovery unavailable");
+  }).finally(() => {
+    active!.delete(key);
+    if (succeeded) {
+      recordCooldown(db, key);
+    }
+  }));
   active.set(key, task);
   return task;
 }

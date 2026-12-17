@@ -6,13 +6,36 @@ import { costRoutes } from "../routes/costs.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { tooManyRequests } from "../errors.js";
 
-const mocks = vi.hoisted(() => ({ report: vi.fn(), refresh: vi.fn(), updatePrice: vi.fn(), merge: vi.fn(), decide: vi.fn(), canManage: vi.fn(async () => false) }));
+const mocks = vi.hoisted(() => ({
+  report: vi.fn(),
+  refresh: vi.fn(),
+  isCoolingDown: vi.fn(() => false),
+  clearCooldown: vi.fn(),
+  updatePrice: vi.fn(),
+  merge: vi.fn(),
+  decide: vi.fn(),
+  canManage: vi.fn(async () => false),
+  byProvider: vi.fn(),
+  byBiller: vi.fn(),
+  createCostEvent: vi.fn(),
+}));
 vi.mock("../services/subscription-report.js", () => ({ subscriptionCostReport: mocks.report }));
-vi.mock("../services/subscription-refresh.js", () => ({ refreshCompanySubscriptions: mocks.refresh }));
+vi.mock("../services/subscription-refresh.js", () => ({
+  refreshCompanySubscriptions: mocks.refresh,
+  isCompanySubscriptionRefreshCoolingDown: mocks.isCoolingDown,
+  clearSubscriptionRefreshCooldown: mocks.clearCooldown,
+}));
 vi.mock("../services/subscriptions.js", () => ({ subscriptionService: () => mocks }));
 vi.mock("../routes/ai-connections.js", () => ({ canManageAiConnections: mocks.canManage }));
 vi.mock("../services/index.js", () => ({
-  heartbeatService: () => ({}), costService: () => ({}), financeService: () => ({}), budgetService: () => ({}),
+  heartbeatService: () => ({}),
+  costService: () => ({
+    byProvider: mocks.byProvider,
+    byBiller: mocks.byBiller,
+    createEvent: mocks.createCostEvent,
+  }),
+  financeService: () => ({}),
+  budgetService: () => ({}),
   companyService: () => ({}), agentService: () => ({}), issueService: () => ({}), accessService: () => ({ decide: mocks.decide }),
 }));
 vi.mock("../services/accounting-integrity.js", () => ({ accountingIntegrityService: () => ({}) }));
@@ -20,12 +43,23 @@ vi.mock("../services/billing-reconciliation.js", () => ({ billingReconciliationS
 
 const companyId = "11111111-1111-4111-8111-111111111111";
 const accountId = "22222222-2222-4222-8222-222222222222";
-function app(type: "board" | "agent" = "board", role = "member") {
+function app(type: "board" | "agent" = "board", role = "member", userId = "alice") {
   const app = express(); app.use(express.json());
-  app.use((req, _res, next) => { req.actor = type === "board" ? { type: "board", source: "session", userId: "alice", companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: role }] } as typeof req.actor : { type: "agent", agentId: "agent", companyId } as typeof req.actor; next(); });
+  app.use((req, _res, next) => { req.actor = type === "board" ? { type: "board", source: "session", userId, companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: role }] } as typeof req.actor : { type: "agent", agentId: "agent", companyId } as typeof req.actor; next(); });
   app.use("/api", costRoutes({} as Db)); app.use(errorHandler); return app;
 }
-beforeEach(() => { vi.clearAllMocks(); mocks.canManage.mockResolvedValue(false); mocks.decide.mockResolvedValue({ allowed: true }); mocks.report.mockResolvedValue({ accounts: [] }); mocks.refresh.mockResolvedValue(undefined); mocks.updatePrice.mockResolvedValue({ id: accountId }); });
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.canManage.mockResolvedValue(false);
+  mocks.decide.mockResolvedValue({ allowed: true });
+  mocks.report.mockResolvedValue({ accounts: [] });
+  mocks.refresh.mockResolvedValue(undefined);
+  mocks.isCoolingDown.mockReturnValue(false);
+  mocks.updatePrice.mockResolvedValue({ id: accountId });
+  mocks.byProvider.mockResolvedValue([{ provider: "openai", costCents: 100 }]);
+  mocks.byBiller.mockResolvedValue([{ biller: "openai", costCents: 100 }]);
+  mocks.createCostEvent.mockResolvedValue({ id: "evt-1" });
+});
 describe("subscription reporting authorization", () => {
   it("allows company cost reads but rejects agents, other companies and invalid dates", async () => {
     const path = `/api/companies/${companyId}/costs/subscriptions`;
@@ -89,5 +123,82 @@ describe("subscription reporting authorization", () => {
       expect.objectContaining({ userId: "alice", canManage: true, readOnly: false }),
       undefined,
     );
+  });
+
+  it("returns 202 skipped when refresh is cooling down and bypasses cooldown when manual or force is set", async () => {
+    const path = `/api/companies/${companyId}/costs/subscriptions/refresh`;
+    mocks.isCoolingDown.mockReturnValue(true);
+
+    const skipped = await request(app()).post(path).send({});
+    expect(skipped.status).toBe(202);
+    expect(skipped.body).toEqual({ status: "skipped" });
+    expect(mocks.refresh).not.toHaveBeenCalled();
+
+    const manual = await request(app()).post(path).send({ manual: true });
+    expect(manual.status).toBe(202);
+    expect(manual.body).toEqual({ status: "accepted" });
+    expect(mocks.refresh).toHaveBeenCalledWith(expect.anything(), companyId, "alice", { force: true });
+  });
+
+  it("coalesces identical concurrent by-provider and by-biller bursts and invalidates on cost mutation", async () => {
+    let releaseProvider!: (rows: unknown[]) => void;
+    let releaseBiller!: (rows: unknown[]) => void;
+    mocks.byProvider.mockImplementationOnce(
+      () => new Promise((resolve) => { releaseProvider = resolve; }),
+    );
+    mocks.byBiller.mockImplementationOnce(
+      () => new Promise((resolve) => { releaseBiller = resolve; }),
+    );
+
+    const server = app();
+    const providerPath = `/api/companies/${companyId}/costs/by-provider?from=2026-10-01&to=2026-10-08`;
+    const billerPath = `/api/companies/${companyId}/costs/by-biller?from=2026-10-01&to=2026-10-08`;
+
+    const p1 = request(server).get(providerPath).then((r) => r);
+    const p2 = request(server).get(providerPath).then((r) => r);
+    const b1 = request(server).get(billerPath).then((r) => r);
+    const b2 = request(server).get(billerPath).then((r) => r);
+
+    await vi.waitFor(() => {
+      expect(mocks.byProvider).toHaveBeenCalledTimes(1);
+      expect(mocks.byBiller).toHaveBeenCalledTimes(1);
+    });
+    releaseProvider([{ provider: "openai", costCents: 42 }]);
+    releaseBiller([{ biller: "openai", costCents: 42 }]);
+
+    const [pr1, pr2, br1, br2] = await Promise.all([p1, p2, b1, b2]);
+    expect(pr1.status).toBe(200);
+    expect(pr2.status).toBe(200);
+    expect(pr1.body).toEqual([{ provider: "openai", costCents: 42 }]);
+    expect(pr2.body).toEqual([{ provider: "openai", costCents: 42 }]);
+    expect(br1.status).toBe(200);
+    expect(br2.status).toBe(200);
+    expect(mocks.byProvider).toHaveBeenCalledTimes(1);
+    expect(mocks.byBiller).toHaveBeenCalledTimes(1);
+
+    // Within micro-TTL, an identical repeat call reuses the cached response
+    const pr3 = await request(server).get(providerPath);
+    expect(pr3.status).toBe(200);
+    expect(mocks.byProvider).toHaveBeenCalledTimes(1);
+
+    // A cost mutation invalidates the company's micro-TTL cache
+    const postEvent = await request(server)
+      .post(`/api/companies/${companyId}/cost-events`)
+      .send({
+        agentId: accountId,
+        provider: "openai",
+        model: "gpt-5",
+        inputTokens: 10,
+        outputTokens: 5,
+        costCents: 1,
+        occurredAt: "2026-10-08T00:00:00Z",
+      });
+    expect(postEvent.status).toBe(201);
+
+    mocks.byProvider.mockResolvedValueOnce([{ provider: "openai", costCents: 43 }]);
+    const pr4 = await request(server).get(providerPath);
+    expect(pr4.status).toBe(200);
+    expect(pr4.body).toEqual([{ provider: "openai", costCents: 43 }]);
+    expect(mocks.byProvider).toHaveBeenCalledTimes(2);
   });
 });

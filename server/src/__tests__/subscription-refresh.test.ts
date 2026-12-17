@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
-import { refreshCompanySubscriptions, refreshSubscriptionConnection } from "../services/subscription-refresh.js";
+import {
+  clearSubscriptionRefreshCooldown,
+  isCompanySubscriptionRefreshCoolingDown,
+  refreshCompanySubscriptions,
+  refreshSubscriptionConnection,
+  SUBSCRIPTION_REFRESH_COOLDOWN_MS,
+} from "../services/subscription-refresh.js";
 import type { SubscriptionConnection } from "../services/subscriptions.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 
@@ -112,5 +118,45 @@ describe("subscription discovery capacity", () => {
     }
     await refreshCompanySubscriptions(db, "company", "overflow");
     expect(mocks.accounts).toHaveBeenCalledTimes(21);
+  });
+
+  it("applies a 5-minute post-completion cooldown that can be bypassed with force/manual or cleared", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-10-08T12:00:00Z"));
+      const db = database();
+      mocks.accounts.mockResolvedValue([]);
+
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(false);
+      await refreshCompanySubscriptions(db, "cool-co", "alice");
+      expect(mocks.accounts).toHaveBeenCalledTimes(1);
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(true);
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "bob")).toBe(false);
+
+      // Automatic refresh within cooldown skips background probing
+      await refreshCompanySubscriptions(db, "cool-co", "alice");
+      expect(mocks.accounts).toHaveBeenCalledTimes(1);
+
+      // Manual / forced refresh bypasses cooldown
+      await refreshCompanySubscriptions(db, "cool-co", "alice", { manual: true });
+      expect(mocks.accounts).toHaveBeenCalledTimes(2);
+      await refreshCompanySubscriptions(db, "cool-co", "alice", { force: true });
+      expect(mocks.accounts).toHaveBeenCalledTimes(3);
+
+      // Clearing cooldown for the company allows automatic refresh immediately
+      clearSubscriptionRefreshCooldown(db, "cool-co");
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(false);
+      await refreshCompanySubscriptions(db, "cool-co", "alice");
+      expect(mocks.accounts).toHaveBeenCalledTimes(4);
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(true);
+
+      // Advancing past 5 minutes expires the cooldown
+      vi.advanceTimersByTime(SUBSCRIPTION_REFRESH_COOLDOWN_MS + 1);
+      expect(isCompanySubscriptionRefreshCoolingDown(db, "cool-co", "alice")).toBe(false);
+      await refreshCompanySubscriptions(db, "cool-co", "alice");
+      expect(mocks.accounts).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

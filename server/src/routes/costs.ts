@@ -2,7 +2,11 @@ import { importProviderDailyCosts } from "../services/provider-billing-import.js
 import { subscriptionPriceSchema, mergeSubscriptionsSchema } from "@paperclipai/shared";
 import { subscriptionService } from "../services/subscriptions.js";
 import { subscriptionCostReport } from "../services/subscription-report.js";
-import { refreshCompanySubscriptions } from "../services/subscription-refresh.js";
+import {
+  clearSubscriptionRefreshCooldown,
+  isCompanySubscriptionRefreshCoolingDown,
+  refreshCompanySubscriptions,
+} from "../services/subscription-refresh.js";
 import { canManageAiConnections } from "./ai-connections.js";
 import { importProviderCostsSchema } from "@paperclipai/shared";
 import { accountingIntegrityService } from "../services/accounting-integrity.js";
@@ -99,6 +103,83 @@ export function costRoutes(
   const issues = issueService(db);
   const access = accessService(db);
 
+  const COST_READ_MICRO_TTL_MS = 3_000;
+  const MAX_COST_READ_CACHE_ENTRIES = 256;
+  const costReadInFlight = new Map<string, Promise<unknown>>();
+  const costReadRecent = new Map<string, { value: unknown; expiresAt: number }>();
+  const costReadGeneration = new Map<string, number>();
+
+  function costReadActorKey(req: Parameters<typeof assertCompanyAccess>[0]) {
+    if (req.actor.type === "agent") {
+      return `agent:${req.actor.agentId ?? "unknown"}`;
+    }
+    return `board:${getActorInfo(req).actorId}`;
+  }
+
+  function costReadRangeKey(range: ReturnType<typeof parseCostDateRange>) {
+    if (!range) return "default";
+    if ("allTime" in range && range.allTime) return "all";
+    return `${range.from?.toISOString() ?? ""}:${range.to?.toISOString() ?? ""}`;
+  }
+
+  function invalidateCompanyCostReads(companyId: string) {
+    costReadGeneration.set(companyId, (costReadGeneration.get(companyId) ?? 0) + 1);
+    if (costReadGeneration.size > MAX_COST_READ_CACHE_ENTRIES * 2) {
+      const oldest = costReadGeneration.keys().next().value;
+      if (oldest !== undefined) costReadGeneration.delete(oldest);
+    }
+    const marker = `\0${companyId}\0`;
+    for (const key of costReadRecent.keys()) {
+      if (key.includes(marker)) costReadRecent.delete(key);
+    }
+    for (const key of costReadInFlight.keys()) {
+      if (key.includes(marker)) costReadInFlight.delete(key);
+    }
+  }
+
+  function coalesceCostRead<T>(
+    endpoint: "by-provider" | "by-biller",
+    companyId: string,
+    req: Parameters<typeof assertCompanyAccess>[0],
+    range: ReturnType<typeof parseCostDateRange>,
+    load: () => Promise<T>,
+  ): Promise<T> {
+    const key = `${endpoint}\0${companyId}\0${costReadActorKey(req)}\0${costReadRangeKey(range)}`;
+    const now = Date.now();
+    const cached = costReadRecent.get(key);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        costReadRecent.delete(key);
+        costReadRecent.set(key, cached);
+        return Promise.resolve(cached.value as T);
+      }
+      costReadRecent.delete(key);
+    }
+    const existing = costReadInFlight.get(key);
+    if (existing) return existing as Promise<T>;
+    const gen = costReadGeneration.get(companyId) ?? 0;
+    const pending = load()
+      .then((value) => {
+        if ((costReadGeneration.get(companyId) ?? 0) === gen) {
+          if (costReadRecent.has(key)) costReadRecent.delete(key);
+          costReadRecent.set(key, { value, expiresAt: Date.now() + COST_READ_MICRO_TTL_MS });
+          while (costReadRecent.size > MAX_COST_READ_CACHE_ENTRIES) {
+            const oldest = costReadRecent.keys().next().value;
+            if (oldest === undefined) break;
+            costReadRecent.delete(oldest);
+          }
+        }
+        return value;
+      })
+      .finally(() => {
+        if (costReadInFlight.get(key) === pending) {
+          costReadInFlight.delete(key);
+        }
+      });
+    costReadInFlight.set(key, pending);
+    return pending;
+  }
+
   function costReaderActor(req: Parameters<typeof assertCompanyAccess>[0], companyId: string) {
     assertBoard(req);
     assertCompanyAccess(req, companyId);
@@ -121,7 +202,9 @@ export function costRoutes(
     const actor = costReaderActor(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     if (actor.readOnly) throw forbidden("Viewers cannot retry cost recording");
-    res.json(await accountingIntegrityService(db, budgetHooks, heartbeat.recoverLegacyAccountingReceipt).retry(companyId, req.body.runId, actor.userId));
+    const result = await accountingIntegrityService(db, budgetHooks, heartbeat.recoverLegacyAccountingReceipt).retry(companyId, req.body.runId, actor.userId);
+    invalidateCompanyCostReads(companyId);
+    res.json(result);
   });
 
   router.get("/companies/:companyId/costs/subscriptions", async (req, res) => {
@@ -144,7 +227,14 @@ export function costRoutes(
     if (!allowed) return;
     const actor = { ...reader, canManage };
     if (actor.readOnly) throw forbidden("Viewers cannot refresh subscription accounts");
-    void refreshCompanySubscriptions(db, companyId, actor.userId);
+    const force = req.body?.force === true || req.body?.manual === true;
+    if (!force && isCompanySubscriptionRefreshCoolingDown(db, companyId, actor.userId)) {
+      res.status(202).json({ status: "skipped" });
+      return;
+    }
+    void (force
+      ? refreshCompanySubscriptions(db, companyId, actor.userId, { force: true })
+      : refreshCompanySubscriptions(db, companyId, actor.userId));
     res.status(202).json({ status: "accepted" });
   });
   router.patch("/companies/:companyId/costs/subscriptions/:subscriptionId", validate(subscriptionPriceSchema), async (req, res) => {
@@ -153,7 +243,9 @@ export function costRoutes(
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const id = z.string().uuid().safeParse(req.params.subscriptionId);
     if (!id.success) throw badRequest("Invalid subscription ID");
-    res.json(await subscriptionService(db).updatePrice(companyId, id.data, req.body, actor));
+    const updated = await subscriptionService(db).updatePrice(companyId, id.data, req.body, actor);
+    clearSubscriptionRefreshCooldown(db, companyId);
+    res.json(updated);
   });
   router.post("/companies/:companyId/costs/subscriptions/:subscriptionId/link", validate(mergeSubscriptionsSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -161,7 +253,9 @@ export function costRoutes(
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const id = z.string().uuid().safeParse(req.params.subscriptionId);
     if (!id.success) throw badRequest("Invalid subscription ID");
-    res.json(await subscriptionService(db).merge(companyId, id.data, req.body.targetId, req.body.expectedRevision, req.body.targetRevision, actor));
+    const merged = await subscriptionService(db).merge(companyId, id.data, req.body.targetId, req.body.expectedRevision, req.body.targetRevision, actor);
+    clearSubscriptionRefreshCooldown(db, companyId);
+    res.json(merged);
   });
 
   async function resolveIssueByRef(rawId: string) {
@@ -225,6 +319,7 @@ export function costRoutes(
       ...req.body,
       occurredAt: new Date(req.body.occurredAt),
     }, { actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId });
+    invalidateCompanyCostReads(companyId);
 
     res.status(201).json(event);
   });
@@ -239,6 +334,7 @@ export function costRoutes(
       ...req.body,
       occurredAt: new Date(req.body.occurredAt),
     }, { actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId });
+    invalidateCompanyCostReads(companyId);
 
     res.status(201).json(event);
   });
@@ -293,7 +389,7 @@ export function costRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const range = parseCostDateRange(req.query);
-    const rows = await costs.byProvider(companyId, range);
+    const rows = await coalesceCostRead("by-provider", companyId, req, range, () => costs.byProvider(companyId, range));
     res.json(rows);
   });
 
@@ -302,7 +398,7 @@ export function costRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const range = parseCostDateRange(req.query);
-    const rows = await costs.byBiller(companyId, range);
+    const rows = await coalesceCostRead("by-biller", companyId, req, range, () => costs.byBiller(companyId, range));
     res.json(rows);
   });
 
@@ -484,24 +580,41 @@ export function costRoutes(
     assertCompanyAccess(req, companyId);
     assertBoard(req);
     const result = await importProviderDailyCosts(db, companyId, req.body, getActorInfo(req).actorId);
+    invalidateCompanyCostReads(companyId);
     res.json(result);
   });
 
   router.get("/companies/:companyId/accounting/health", async (req, res) => res.json(await integrity.health(req.params.companyId as string)));
   router.get("/companies/:companyId/accounting/inspect", async (req, res) => res.json(await integrity.inspect(req.params.companyId as string)));
-  router.post("/companies/:companyId/accounting/repair", validate(repairAccountingSchema), async (req, res) =>
-    res.json(await integrity.repair(req.params.companyId as string, req.body.fingerprint, req.body.reason, getActorInfo(req).actorId)));
-  router.post("/companies/:companyId/accounting/retry", validate(retryAccountingSchema), async (req, res) =>
-    res.json(await integrity.retry(req.params.companyId as string, req.body.runId, getActorInfo(req).actorId)));
+  router.post("/companies/:companyId/accounting/repair", validate(repairAccountingSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const result = await integrity.repair(companyId, req.body.fingerprint, req.body.reason, getActorInfo(req).actorId);
+    invalidateCompanyCostReads(companyId);
+    res.json(result);
+  });
+  router.post("/companies/:companyId/accounting/retry", validate(retryAccountingSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const result = await integrity.retry(companyId, req.body.runId, getActorInfo(req).actorId);
+    invalidateCompanyCostReads(companyId);
+    res.json(result);
+  });
   router.get("/companies/:companyId/accounting/invoices", async (req, res) => res.json(await billing.list(req.params.companyId as string)));
-  router.post("/companies/:companyId/accounting/invoices", validate(importBillingInvoiceSchema), async (req, res) =>
-    res.status(201).json(await billing.importInvoice(req.params.companyId as string, req.body, getActorInfo(req).actorId)));
+  router.post("/companies/:companyId/accounting/invoices", validate(importBillingInvoiceSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const result = await billing.importInvoice(companyId, req.body, getActorInfo(req).actorId);
+    invalidateCompanyCostReads(companyId);
+    res.status(201).json(result);
+  });
   router.get("/companies/:companyId/accounting/invoices/:invoiceId", async (req, res) =>
     res.json(await billing.reconcile(req.params.companyId as string, req.params.invoiceId as string)));
   router.get("/companies/:companyId/accounting/events/:eventId/adjustments", async (req, res) =>
     res.json(await billing.adjustments(req.params.companyId as string, req.params.eventId as string)));
-  router.post("/companies/:companyId/accounting/events/:eventId/adjustments", validate(adjustCostSchema), async (req, res) =>
-    res.status(201).json(await billing.adjust(req.params.companyId as string, req.params.eventId as string, req.body, getActorInfo(req).actorId)));
+  router.post("/companies/:companyId/accounting/events/:eventId/adjustments", validate(adjustCostSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const result = await billing.adjust(companyId, req.params.eventId as string, req.body, getActorInfo(req).actorId);
+    invalidateCompanyCostReads(companyId);
+    res.status(201).json(result);
+  });
 
   return router;
 }
