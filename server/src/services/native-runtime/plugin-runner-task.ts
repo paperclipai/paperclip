@@ -114,6 +114,8 @@ export function pluginRunnerHarnessSupportsReleaseResume(
 /** Adapts a lease-bound task provider to the existing native process owner.
  * No provider pid is treated as a local pid. Only executionStopped settles it.
  */
+const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
+
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
   taskId: string;
@@ -153,7 +155,9 @@ export function createPluginRunnerTaskOwner(input: {
 }) {
   const taskId = input.taskId;
   if (!taskId) throw new Error("Plugin Runner physical task unavailable");
-  const pollMs = input.pollMs ?? 500;
+  const explicitPollMs = input.pollMs;
+  const pollDelayMs = (attempt: number) =>
+    explicitPollMs ?? DEFAULT_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STATUS_POLL_BACKOFF_MS.length - 1)]!;
   let registrationGeneration = 0;
   let registeredAuthority: DurablePrpControlPlane | null = null;
   let relaunchProgress: "none" | "sent" | "refused" = "none";
@@ -296,21 +300,23 @@ export function createPluginRunnerTaskOwner(input: {
     return stoppedState;
   };
   const readStatus = async (deadline = Date.now() + 15_000) => {
+    let attempt = 0;
     for (;;) {
       const state = await probeStatusOnce();
       if (state) return state;
       if (Date.now() >= deadline) throw new Error("Plugin Runner status unavailable; reconcile the saved task");
-      await delay(pollMs);
+      await delay(pollDelayMs(attempt++));
     }
   };
   const pollUntilStopped = async (deadline: number, shouldContinue = () => true) => {
     let observedStatus = Boolean(stoppedState);
+    let attempt = 0;
     while (!stoppedState && shouldContinue()) {
       const state = await probeStatusOnce(shouldContinue);
       if (state) observedStatus = true;
       if (state?.executionStopped === true) return { stopped: true, observedStatus };
       if (!shouldContinue() || Date.now() >= deadline) break;
-      await delay(pollMs);
+      await delay(pollDelayMs(attempt++));
     }
     return { stopped: Boolean(stoppedState), observedStatus };
   };
@@ -460,6 +466,7 @@ export function createPluginRunnerTaskOwner(input: {
         confirmStopped(1, error);
         return;
       }
+      let pollAttempt = 0;
       while (child.exitCode === null) {
         if (detached) return;
         if (stopRequested) { await stopAndConfirm(); return; }
@@ -470,7 +477,8 @@ export function createPluginRunnerTaskOwner(input: {
           return;
         }
         if (state.executionStopped === true) return;
-        await delay(pollMs);
+        const waitMs = pollDelayMs(pollAttempt++);
+        await delay(waitMs);
       }
     })().catch(error => {
       if (stoppedState) return;
