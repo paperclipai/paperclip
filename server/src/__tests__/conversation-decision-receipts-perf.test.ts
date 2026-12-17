@@ -1,9 +1,11 @@
-import { sql } from "drizzle-orm";
+import { getTableName, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
+import type { AttentionItem } from "@paperclipai/shared";
 import type { AuthorizationActor } from "../services/authorization.js";
 
 const issueReadSqlConditionMock = vi.fn();
+const taskQuestionsMock = vi.fn();
 
 vi.mock("../services/authorization.js", async () => {
   const actual = await vi.importActual<typeof import("../services/authorization.js")>(
@@ -12,6 +14,18 @@ vi.mock("../services/authorization.js", async () => {
   return {
     ...actual,
     issueReadSqlCondition: (...args: unknown[]) => issueReadSqlConditionMock(...args),
+  };
+});
+
+vi.mock("../services/attention.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/attention.js")>(
+    "../services/attention.js",
+  );
+  return {
+    ...actual,
+    attentionService: () => ({
+      taskQuestions: (...args: unknown[]) => taskQuestionsMock(...args),
+    }),
   };
 });
 
@@ -43,11 +57,19 @@ function makeConversationRow() {
 
 function makeMockDb(results: unknown[][]) {
   let callIndex = 0;
+  const queriedTables: string[] = [];
   const nextResult = () => results[callIndex++] ?? [];
   const makeChain = () => {
     const chain: Record<string, unknown> = {};
     const pass = () => chain;
-    chain.from = pass;
+    chain.from = (table: Parameters<typeof getTableName>[0]) => {
+      try {
+        queriedTables.push(getTableName(table));
+      } catch {
+        queriedTables.push(String(table));
+      }
+      return chain;
+    };
     chain.innerJoin = pass;
     chain.where = pass;
     chain.orderBy = pass;
@@ -57,18 +79,23 @@ function makeMockDb(results: unknown[][]) {
     return chain;
   };
   return {
-    select: vi.fn(() => makeChain()),
-  } as unknown as Db;
+    db: {
+      select: vi.fn(() => makeChain()),
+    } as unknown as Db,
+    queriedTables,
+  };
 }
 
-describe("conversationDecisionReceiptsService ACL deduplication", () => {
+describe("conversationDecisionReceiptsService ACL deduplication and pending-questions fast-path", () => {
   beforeEach(() => {
     issueReadSqlConditionMock.mockReset();
     issueReadSqlConditionMock.mockResolvedValue(sql`true`);
+    taskQuestionsMock.mockReset();
+    taskQuestionsMock.mockResolvedValue([]);
   });
 
   it("evaluates issueReadSqlCondition once across source() and taskScopes() for list() on empty scope", async () => {
-    const db = makeMockDb([
+    const { db } = makeMockDb([
       [makeConversationRow()], // source()
       [], // handoffTasks
       [], // directTasks
@@ -85,11 +112,10 @@ describe("conversationDecisionReceiptsService ACL deduplication", () => {
     expect(issueReadSqlConditionMock).toHaveBeenCalledWith(db, actor);
   });
 
-  it("evaluates issueReadSqlCondition once across source() and taskScopes() for listPendingQuestions() on empty scope", async () => {
-    const db = makeMockDb([
+  it("evaluates issueReadSqlCondition once and short-circuits listPendingQuestions() without scanning task scopes when 0 pending questions exist", async () => {
+    const { db, queriedTables } = makeMockDb([
       [makeConversationRow()], // source()
-      [], // handoffTasks
-      [], // directTasks
+      [], // pending issue_thread_interactions
     ]);
     const service = conversationDecisionReceiptsService(db);
 
@@ -101,12 +127,139 @@ describe("conversationDecisionReceiptsService ACL deduplication", () => {
     expect(items).toEqual([]);
     expect(issueReadSqlConditionMock).toHaveBeenCalledTimes(1);
     expect(issueReadSqlConditionMock).toHaveBeenCalledWith(db, actor);
+    expect(queriedTables).toEqual(["issues", "issue_thread_interactions"]);
+    expect(taskQuestionsMock).not.toHaveBeenCalled();
+  });
+
+  it("short-circuits listPendingQuestions() with preauthorized conversation and 0 pending questions without scanning issues or chat_task_handoffs", async () => {
+    const { db, queriedTables } = makeMockDb([
+      [], // pending issue_thread_interactions
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    const items = await service.listPendingQuestions(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: makeConversationRow(),
+    });
+
+    expect(items).toEqual([]);
+    expect(queriedTables).toEqual(["issue_thread_interactions"]);
+    expect(taskQuestionsMock).not.toHaveBeenCalled();
+  });
+
+  it("short-circuits listPendingQuestions() when the only pending question belongs to the conversation itself", async () => {
+    const { db, queriedTables } = makeMockDb([
+      [{ issueId: CONVERSATION_ID }], // pending question on the conversation itself
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    const items = await service.listPendingQuestions(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: makeConversationRow(),
+    });
+
+    expect(items).toEqual([]);
+    expect(queriedTables).toEqual(["issue_thread_interactions"]);
+    expect(taskQuestionsMock).not.toHaveBeenCalled();
+  });
+
+  it("fails closed with 404 for unauthorized or nonexistent conversations even when 0 pending questions exist", async () => {
+    const { db, queriedTables } = makeMockDb([
+      [], // source() blocked by ACL or missing conversation
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    await expect(
+      service.listPendingQuestions(COMPANY_ID, CONVERSATION_ID, { actor, userId: USER_ID }),
+    ).rejects.toMatchObject({
+      status: 404,
+      message: "Conversation not found",
+    });
+    expect(queriedTables).toEqual(["issues"]);
+    expect(taskQuestionsMock).not.toHaveBeenCalled();
+  });
+
+  it("returns pending questions from both handoff and direct tasks when pending interactions exist", async () => {
+    const handoffTaskId = "55555555-5555-4555-8555-555555555555";
+    const directTaskId = "66666666-6666-4666-8666-666666666666";
+    const expectedItems = [
+      { id: "q-handoff" },
+      { id: "q-direct" },
+    ] as unknown as AttentionItem[];
+    taskQuestionsMock.mockResolvedValueOnce(expectedItems);
+
+    const { db, queriedTables } = makeMockDb([
+      [
+        { issueId: handoffTaskId },
+        { issueId: directTaskId },
+        { issueId: CONVERSATION_ID },
+      ], // pending issue_thread_interactions
+      [{ id: handoffTaskId }], // handoffTasks
+      [{ id: directTaskId }], // directTasks
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    const items = await service.listPendingQuestions(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: makeConversationRow(),
+    });
+
+    expect(items).toEqual(expectedItems);
+    expect(queriedTables).toEqual([
+      "issue_thread_interactions",
+      "chat_task_handoffs",
+      "issues",
+    ]);
+    expect(taskQuestionsMock).toHaveBeenCalledTimes(1);
+    expect(taskQuestionsMock).toHaveBeenCalledWith(
+      COMPANY_ID,
+      [handoffTaskId, directTaskId],
+      expect.objectContaining({ actor, userId: USER_ID }),
+    );
+  });
+
+  it("overlaps boundary comment lookup with issueReadSqlCondition in list() when conversation is preauthorized", async () => {
+    const boundaryCommentId = "77777777-7777-4777-8777-777777777777";
+    let resolveReadable!: (value: unknown) => void;
+    issueReadSqlConditionMock.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveReadable = resolve;
+      }),
+    );
+
+    const { db, queriedTables } = makeMockDb([
+      [{ createdAt: new Date("2026-10-06T12:10:00Z") }], // boundary comment lookup
+      [], // handoffTasks
+      [], // directTasks
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    const listPromise = service.list(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: {
+        ...makeConversationRow(),
+        conversationSessionGeneration: 1,
+        conversationBoundaryCommentId: boundaryCommentId,
+      },
+    });
+
+    // Boundary lookup must have started before issueReadSqlCondition resolves.
+    expect(queriedTables).toEqual(["issue_comments"]);
+
+    resolveReadable(sql`true`);
+    const page = await listPromise;
+    expect(page).toEqual({ items: [], nextCursor: null });
+    expect(queriedTables).toEqual(["issue_comments", "chat_task_handoffs", "issues"]);
   });
 
   it("evaluates issueReadSqlCondition once across source() and handoffs query for listCreatedTasks() including non-empty rows", async () => {
     const taskId = "44444444-4444-4444-8444-444444444444";
     const createdAt = new Date("2026-10-06T12:05:00Z");
-    const db = makeMockDb([
+    const { db } = makeMockDb([
       [makeConversationRow()], // source()
       [
         {
@@ -137,7 +290,7 @@ describe("conversationDecisionReceiptsService ACL deduplication", () => {
   });
 
   it("preserves fail-closed notFound when source() returns no readable conversation", async () => {
-    const db = makeMockDb([
+    const { db } = makeMockDb([
       [], // source() blocked by ACL / company boundary
     ]);
     const service = conversationDecisionReceiptsService(db);

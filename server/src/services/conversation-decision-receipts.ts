@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableName, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { chatCompletionDeliveries, chatTaskHandoffs, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
@@ -10,6 +10,8 @@ import { badRequest, notFound } from "../errors.js";
 import { z } from "zod";
 
 const handoffCursorIdSchema = z.uuid();
+const _assertSinglePendingInteractionStatus: readonly ["pending"] = PENDING_INTERACTION_STATUSES;
+void _assertSinglePendingInteractionStatus;
 
 /** Read the same canonical decisions as Needs You, without copying content into
  * comments or scheduling an agent turn. Stable source IDs are timeline identity.
@@ -20,20 +22,38 @@ export function conversationDecisionReceiptsService(db: Db) {
     typeof issues.$inferSelect,
     "id" | "companyId" | "conversationAgentId" | "conversationUserId" | "conversationSessionGeneration" | "conversationBoundaryCommentId" | "createdAt"
   >;
+  function matchedConversation(
+    companyId: string,
+    conversationId: string,
+    userId: string,
+    conversation?: AuthorizedConversation,
+  ): AuthorizedConversation | null {
+    if (
+      conversation &&
+      conversation.id === conversationId &&
+      conversation.companyId === companyId &&
+      conversation.conversationAgentId &&
+      conversation.conversationUserId === userId
+    ) {
+      return conversation;
+    }
+    return null;
+  }
+  async function loadBoundaryComment(companyId: string, conversationId: string, boundaryCommentId: string | null) {
+    if (!boundaryCommentId) return [];
+    return db.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
+      eq(issueComments.id, boundaryCommentId),
+      eq(issueComments.companyId, companyId),
+      eq(issueComments.issueId, conversationId),
+    ));
+  }
   async function source(
     companyId: string,
     conversationId: string,
     options: { actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation; readable?: SQL },
   ): Promise<AuthorizedConversation> {
-    if (
-      options.conversation &&
-      options.conversation.id === conversationId &&
-      options.conversation.companyId === companyId &&
-      options.conversation.conversationAgentId &&
-      options.conversation.conversationUserId === options.userId
-    ) {
-      return options.conversation;
-    }
+    const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
+    if (preauthorized) return preauthorized;
     const readable = options.readable ?? await issueReadSqlCondition(db, options.actor);
     const [conversation] = await db.select().from(issues).where(and(eq(issues.id, conversationId), eq(issues.companyId, companyId),
       isNotNull(issues.conversationAgentId), eq(issues.conversationUserId, options.userId), readable));
@@ -83,23 +103,51 @@ export function conversationDecisionReceiptsService(db: Db) {
     async listPendingQuestions(companyId: string, conversationId: string, options: {
       actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation;
     }): Promise<AttentionItem[]> {
-      const readable = await issueReadSqlCondition(db, options.actor);
-      const conversation = await source(companyId, conversationId, { ...options, readable });
-      // Filter candidate tasks in SQL to those with at least one pending
-      // ask_user_questions interaction so historical tasks without open
-      // questions are never fetched or hydrated. Qualify the outer issues.id
-      // column explicitly so Drizzle's single-table directTasks query cannot
-      // resolve it against issue_thread_interactions.id.
-      const outerIssueId = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
-      const hasPendingQuestion = sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${outerIssueId} and ${inArray(issueThreadInteractions.status, [...PENDING_INTERACTION_STATUSES])} and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`;
+      const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
+      // Drive from the partial index issue_thread_interactions_company_pending_created_idx
+      // (company_id, created_at) WHERE status = 'pending' using a literal status predicate
+      // so even generic plans select the index instead of scanning historical issues.
+      const loadPendingQuestionIssueIds = () =>
+        db
+          .select({ issueId: issueThreadInteractions.issueId })
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.companyId, companyId),
+            sql`${issueThreadInteractions.status} = 'pending'`,
+            eq(issueThreadInteractions.kind, "ask_user_questions"),
+          ));
+
+      let readable: SQL;
+      let conversation: AuthorizedConversation;
+      let pendingRows: Array<{ issueId: string }>;
+
+      if (preauthorized) {
+        conversation = preauthorized;
+        [readable, pendingRows] = await Promise.all([
+          issueReadSqlCondition(db, options.actor),
+          loadPendingQuestionIssueIds(),
+        ]);
+      } else {
+        readable = await issueReadSqlCondition(db, options.actor);
+        // Verify conversation access before querying company-wide pending interactions
+        // so unauthorized or missing conversations always fail closed with 404.
+        conversation = await source(companyId, conversationId, { ...options, readable });
+        pendingRows = await loadPendingQuestionIssueIds();
+      }
+
+      // The conversation already renders its own forms in the transcript.
+      // Direct-task questions remain current obligations across chat resets.
+      const pendingQuestionIssueIds = [
+        ...new Set(pendingRows.map((row) => row.issueId).filter((id) => id !== conversationId)),
+      ];
+      if (pendingQuestionIssueIds.length === 0) return [];
+
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {
         ...options,
         readable,
-        extraIssueCondition: hasPendingQuestion,
+        extraIssueCondition: inArray(issues.id, pendingQuestionIssueIds),
       });
-      // The conversation already renders its own forms in the transcript.
-      // Direct-task questions remain current obligations across chat resets.
-      const taskIds = new Set([...handoffIds, ...directIds].filter(id => id !== conversationId));
+      const taskIds = new Set([...handoffIds, ...directIds].filter((id) => id !== conversationId));
       if (taskIds.size === 0) return [];
 
       return attentionService(db).taskQuestions(companyId, [...taskIds], options);
@@ -151,18 +199,18 @@ export function conversationDecisionReceiptsService(db: Db) {
       userId: string;
       conversation?: AuthorizedConversation;
     } & Pick<DecisionHistoryQuery, "cursor" | "limit">): Promise<DecisionHistoryPage> {
+      const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
+      const boundaryPromise = preauthorized?.conversationBoundaryCommentId
+        ? loadBoundaryComment(companyId, conversationId, preauthorized.conversationBoundaryCommentId)
+        : null;
+      boundaryPromise?.catch(() => {});
       const readable = await issueReadSqlCondition(db, options.actor);
-      const conversation = await source(companyId, conversationId, { ...options, readable });
+      const conversation = preauthorized ?? await source(companyId, conversationId, { ...options, readable });
       const canHaveDirectHistory =
         Boolean(conversation.conversationBoundaryCommentId) || conversation.conversationSessionGeneration === 0;
       const [{ handoffIds, directIds }, [boundary]] = await Promise.all([
         taskScopes(companyId, conversation, { ...options, readable, includeDirect: canHaveDirectHistory }),
-        conversation.conversationBoundaryCommentId
-          ? db.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
-              eq(issueComments.id, conversation.conversationBoundaryCommentId), eq(issueComments.companyId, companyId),
-              eq(issueComments.issueId, conversationId),
-            ))
-          : Promise.resolve([]),
+        boundaryPromise ?? loadBoundaryComment(companyId, conversationId, conversation.conversationBoundaryCommentId),
       ]);
       // /new resets the standing chat's receipt timeline, but does not reset an
       // ordinary task. Missing reset provenance fails closed for direct history.
