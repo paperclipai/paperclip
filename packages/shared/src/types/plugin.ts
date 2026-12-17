@@ -774,6 +774,8 @@ export interface PaperclipPluginManifestV1 {
   resourceLifecycle?: Array<"agent" | "project" | "agent_runtime">;
   /** Opt into the native pooled-connection catalog, setup, and management UI. */
   aiConnectionRouter?: { name: string; description: string };
+  /** Opt into the native AI Connections catalog and dynamic runtime auth for a plugin-managed AI provider. */
+  aiProvider?: import("../ai-provider-plugin.js").AiProviderPluginDescriptor;
   /** Entrypoint paths relative to the package root. */
   entrypoints: {
     /** Path to the worker entrypoint (required). */

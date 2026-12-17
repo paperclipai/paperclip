@@ -33,6 +33,7 @@ import { CONNECTABLE_APP_DEFINITIONS } from "../app-definitions.js";
 import { PLUGIN_APP_SLUG_MAX_LENGTH, pluginAppSlug } from "../plugin-apps.js";
 import { jsonSchemaSchema } from "./json-schema.js";
 import { externalObjectProviderKeySchema, externalObjectTypeSchema } from "./external-object.js";
+import { aiProviderPluginDescriptorSchema } from "../ai-provider-plugin.js";
 
 // ---------------------------------------------------------------------------
 // JSON Schema placeholder – a permissive validator for JSON Schema objects
@@ -863,6 +864,7 @@ export const pluginManifestV1Schema = z.object({
   }).strict().optional(),
   resourceLifecycle: z.array(z.enum(["agent", "project", "agent_runtime"])).min(1).max(3).optional(),
   aiConnectionRouter: z.object({ name: z.string().trim().min(1).max(100), description: z.string().trim().min(1).max(500) }).strict().optional(),
+  aiProvider: aiProviderPluginDescriptorSchema.optional(),
   entrypoints: z.object({
     worker: z.string().min(1),
     ui: z.string().min(1).optional(),
@@ -939,6 +941,9 @@ export const pluginManifestV1Schema = z.object({
   if (manifest.aiConnectionRouter && !manifest.capabilities.includes("ai.connections.route")) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "ai.connections.route is required for aiConnectionRouter", path: ["capabilities"] });
   }
+  if (manifest.aiProvider && !manifest.capabilities.includes("ai.providers.provide")) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "ai.providers.provide is required for aiProvider", path: ["capabilities"] });
+  }
 
   // Connector types require connectors.provide. A plugin app only adds a
   // connector type to the Connectors catalog; tool access still comes from
@@ -955,7 +960,7 @@ export const pluginManifestV1Schema = z.object({
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Duplicate app slug "${app.slug}"`, path: ["apps", index, "slug"] });
     }
     appSlugs.add(app.slug);
-    for (const field of ["plugin", "aiConnectionRouter", "experimentalFeatureKey", "availability"] as const) {
+    for (const field of ["plugin", "aiConnectionRouter", "aiProvider", "experimentalFeatureKey", "availability"] as const) {
       if (app[field] !== undefined) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Plugin apps cannot set ${field}; the host derives it`, path: ["apps", index, field] });
       }

@@ -9,7 +9,7 @@ import { Button } from "./ui/button";
 
 const phases = {
   preparing: ["Preparing agent", "Required resources are being prepared. Work stays queued."],
-  verifying: ["Verifying agent", "The saved execution configuration is being checked. Work stays queued."],
+  verifying: ["Verifying agent", "The agent's environment is starting and its configuration is being checked. This can take a few minutes. Work stays queued."],
   pausing: ["Pausing agent"],
   resuming: ["Resuming agent"],
   terminating: ["Terminating agent", "Stopping execution before resource cleanup."],

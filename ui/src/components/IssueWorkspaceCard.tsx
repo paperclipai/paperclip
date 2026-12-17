@@ -219,6 +219,8 @@ export function IssueWorkspaceCard({
     queryKey: queryKeys.environments.list(companyId!),
     queryFn: () => environmentsApi.list(companyId!),
     enabled: Boolean(companyId) && environmentsEnabled,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const {

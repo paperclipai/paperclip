@@ -316,7 +316,7 @@ function controlBacklogAtReattach(core: DurablePrpControlPlane, mode: BacklogAtR
   store.commitEvent = async (...args) => {
     while (!released) {
       await new Promise(done => setTimeout(done, 10));
-      if (disposed) throw new Error("fixture disposed");
+      if (disposed) return new Promise(() => undefined);
       released = mode !== "never" && waitingSince !== null && Date.now() - waitingSince > pauseMs;
     }
     return commitEvent(...args);

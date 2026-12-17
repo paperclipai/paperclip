@@ -22,6 +22,7 @@ export interface AgentAvatarResult {
 
 export interface AgentAvatarServiceOptions {
   maxCacheBytes?: number;
+  prewarmWorker?: boolean;
 }
 
 export const DEFAULT_AGENT_AVATAR_CACHE_BYTES = 32 * 1024 * 1024;
@@ -94,7 +95,10 @@ export function createAgentAvatarService(
   render?: (request: AgentAvatarRequest) => Promise<Buffer>,
   options?: AgentAvatarServiceOptions,
 ) {
-  const pool = render ? undefined : createAgentAvatarPool();
+  const shouldPrewarm =
+    options?.prewarmWorker
+    ?? (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test");
+  const pool = render ? undefined : createAgentAvatarPool({ prewarmOnCreate: shouldPrewarm });
   const maxCacheBytes = Math.max(0, options?.maxCacheBytes ?? DEFAULT_AGENT_AVATAR_CACHE_BYTES);
   const memoryCache = new Map<string, AgentAvatarResult>();
   let cachedBytes = 0;

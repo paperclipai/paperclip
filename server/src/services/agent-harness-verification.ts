@@ -234,7 +234,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       const input = { companyId: agent.companyId, adapterType: agent.adapterType,
         config: await permittedWorkingFolderConfig(config, { companyId: agent.companyId, agentId: agent.id }),
         executionTarget: target.executionTarget, environmentName: target.environmentName };
-      const result = binding ? await withManagedAiProbe(db, { ...input, agentId: agent.id, responsibleUserId, binding },
+      const result = binding ? await withManagedAiProbe(db, { ...input, agentId: agent.id, responsibleUserId, binding, pluginWorkerManager: manager },
         managed => {
           // The account this probe actually uses; the recorded digest must describe it.
           probed.account = { connectionId: managed.attribution.connectionId, grantId: managed.attribution.grantId };
