@@ -355,6 +355,8 @@ export async function loadCombinedRecoveryIssues(
 
 const TOOL_ACTION_RESPONSE_UUID_REGEX =
   "^tool-action-response:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+const CANONICAL_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function toolActionRequestIdFromKeyExpr(idempotencyKeyExpr: SQL): SQL {
   return sql`case
@@ -510,26 +512,34 @@ export async function loadConsolidatedReviewAttentionFacts(
 ) {
   const emptyJson = sql<unknown>`'[]'::json`;
   const hasTargets = targetReviewIds.length > 0;
-  const loadIssues = options.loadIssues && hasTargets;
+  const uuidTargetReviewIds = targetReviewIds.filter((id) => CANONICAL_UUID_RE.test(id));
+  const hasUuidTargets = uuidTargetReviewIds.length > 0;
+  const loadIssues = options.loadIssues && hasUuidTargets;
   const loadActiveRuns = options.loadActiveRuns !== false && hasTargets;
   const loadActiveWakes = options.loadActiveWakes !== false && hasTargets;
-  const toolActionKeyIssueIds = loadActiveWakes
-    ? targetReviewIds
-    : (options.toolActionReviewIds ?? targetReviewIds);
+  const toolActionKeyIssueIds = (options.toolActionReviewIds ?? targetReviewIds).filter((id) =>
+    CANONICAL_UUID_RE.test(id),
+  );
+  const activeRunUuidIds =
+    options.activeRunIds !== undefined
+      ? options.activeRunIds.filter((id) => CANONICAL_UUID_RE.test(id))
+      : undefined;
   const hasActiveRunsForToolWakes =
-    options.activeRunIds === undefined || options.activeRunIds.length > 0;
+    activeRunUuidIds === undefined || activeRunUuidIds.length > 0;
+  const loadActiveToolActionWakes = loadActiveWakes && toolActionKeyIssueIds.length > 0;
   const loadRunLinkedToolWakes =
     options.loadRunLinkedToolWakes !== false &&
     hasTargets &&
     hasActiveRunsForToolWakes &&
     toolActionKeyIssueIds.length > 0;
-  const undeliveredToolDeliveryIssueIds =
-    options.undeliveredToolDeliveryIssueIds ?? targetReviewIds;
+  const undeliveredToolDeliveryIssueIds = (
+    options.undeliveredToolDeliveryIssueIds ?? targetReviewIds
+  ).filter((id) => CANONICAL_UUID_RE.test(id));
   const loadUndeliveredToolDeliveries =
     hasTargets && undeliveredToolDeliveryIssueIds.length > 0;
-  const loadInteractions = options.loadInteractions !== false && hasTargets;
-  const loadApprovals = options.loadApprovals && hasTargets;
-  const loadRecoveryActions = options.loadRecoveryActions && hasTargets;
+  const loadInteractions = options.loadInteractions !== false && hasUuidTargets;
+  const loadApprovals = options.loadApprovals && hasUuidTargets;
+  const loadRecoveryActions = options.loadRecoveryActions && hasUuidTargets;
   const loadLivenessEscalations = options.loadLivenessEscalations !== false && hasTargets;
   const hasKnownUsers = !loadIssues && Boolean(options.knownUserIds && options.knownUserIds.length > 0);
 
@@ -577,25 +587,71 @@ export async function loadConsolidatedReviewAttentionFacts(
             ${issues.updatedAt} as "updatedAt"
           from ${issues}
           where ${issues.companyId} = ${companyId}
-            and ${issues.id} = any(${sql.param(targetReviewIds)}::uuid[])
+            and ${issues.id} = any(${sql.param(uuidTargetReviewIds)}::uuid[])
         )`);
   }
   if (loadActiveRuns) {
-    ctes.push(sql`_active_runs as materialized (
+    // Split indexed UUID lookups (`native_issue_id`, `issue_id`) from the legacy
+    // `context_snapshot` fallback into mutually-exclusive UNION ALL branches so
+    // Postgres can use the UUID indexes without detoasting `context_snapshot` on
+    // modern runs while preserving exact precedence (`native_issue_id` > `issue_id`
+    // > `coalesce(context_snapshot->>'issueId', context_snapshot->>'taskId')`).
+    const activeRunBranches: SQL[] = [];
+    if (hasUuidTargets) {
+      activeRunBranches.push(sql`(
+            select
+              ${heartbeatRuns.id} as "id",
+              ${heartbeatRuns.companyId} as "companyId",
+              ${heartbeatRuns.nativeIssueId}::text as "issueId",
+              ${heartbeatRuns.agentId} as "agentId",
+              ${heartbeatRuns.status} as "status",
+              ${heartbeatRuns.createdAt} as "createdAt"
+            from ${heartbeatRuns}
+            where ${heartbeatRuns.companyId} = ${companyId}
+              and ${heartbeatRuns.status} IN ('queued', 'running')
+              and ${heartbeatRuns.nativeIssueId} = any(${sql.param(uuidTargetReviewIds)}::uuid[])
+          )`);
+      activeRunBranches.push(sql`(
+            select
+              ${heartbeatRuns.id} as "id",
+              ${heartbeatRuns.companyId} as "companyId",
+              ${heartbeatRuns.issueId}::text as "issueId",
+              ${heartbeatRuns.agentId} as "agentId",
+              ${heartbeatRuns.status} as "status",
+              ${heartbeatRuns.createdAt} as "createdAt"
+            from ${heartbeatRuns}
+            where ${heartbeatRuns.companyId} = ${companyId}
+              and ${heartbeatRuns.status} IN ('queued', 'running')
+              and ${heartbeatRuns.nativeIssueId} is null
+              and ${heartbeatRuns.issueId} = any(${sql.param(uuidTargetReviewIds)}::uuid[])
+          )`);
+    }
+    activeRunBranches.push(sql`(
           select
             ${heartbeatRuns.id} as "id",
             ${heartbeatRuns.companyId} as "companyId",
-            ${activeRunIssueIdExpr} as "issueId",
+            coalesce(
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
+              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
+            ) as "issueId",
             ${heartbeatRuns.agentId} as "agentId",
             ${heartbeatRuns.status} as "status",
             ${heartbeatRuns.createdAt} as "createdAt"
           from ${heartbeatRuns}
           where ${heartbeatRuns.companyId} = ${companyId}
             and ${heartbeatRuns.status} IN ('queued', 'running')
-            and ${activeRunIssueIdExpr} = any(${sql.param(targetReviewIds)}::text[])
+            and ${heartbeatRuns.nativeIssueId} is null
+            and ${heartbeatRuns.issueId} is null
+            and coalesce(
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
+              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
+            ) = any(${sql.param(targetReviewIds)}::text[])
+        )`);
+    ctes.push(sql`_active_runs as materialized (
+          ${sql.join(activeRunBranches, sql` union all `)}
         )`);
   }
-  if (loadActiveWakes) {
+  if (loadActiveToolActionWakes) {
     ctes.push(sql`_active_tool_action_wakes as materialized (
           select
             ${agentWakeupRequests.id} as "id",
@@ -646,6 +702,46 @@ export async function loadConsolidatedReviewAttentionFacts(
     ${agentWakeupRequests.runId} as "runId",
     ${agentWakeupRequests.requestedAt} as "createdAt"`;
 
+  const activeWakeBranches: SQL[] = loadActiveWakes
+    ? [
+        sql`(
+          select ${activeWakeColumns(sql`${agentWakeupRequests.payload} ->> 'issueId'`)}
+          from ${agentWakeupRequests}
+          where ${agentWakeupRequests.companyId} = ${companyId}
+            and ${activeWakeupRequestStatusCondition()}
+            and (${agentWakeupRequests.payload} ->> 'issueId') = any(${sql.param(targetReviewIds)}::text[])
+        )`,
+        sql`(
+          select ${activeWakeColumns(fallbackWakeIssueIdExpr)}
+          from ${agentWakeupRequests}
+          where ${agentWakeupRequests.companyId} = ${companyId}
+            and ${activeWakeupRequestStatusCondition()}
+            and (${agentWakeupRequests.payload} ->> 'issueId') is null
+            and ${fallbackWakeIssueIdExpr} = any(${sql.param(targetReviewIds)}::text[])
+        )`,
+      ]
+    : [];
+  if (loadActiveToolActionWakes) {
+    activeWakeBranches.push(sql`(
+      select
+        w."id",
+        w."companyId",
+        w."issueId",
+        w."agentId",
+        w."status",
+        w."reason",
+        w."idempotencyKey",
+        w."runId",
+        w."createdAt"
+      from _active_tool_action_wakes w
+      inner join tool_action_requests
+        on tool_action_requests.id = w."toolActionRequestId"
+        and tool_action_requests.company_id = ${companyId}
+        and tool_action_requests.issue_id = any(${sql.param(toolActionKeyIssueIds)}::uuid[])
+      where w."toolActionRequestId" is not null
+    )`);
+  }
+
   const activeWakesExpr = loadActiveWakes
     ? sql`(
           select coalesce(json_agg(t), '[]'::json)
@@ -661,41 +757,7 @@ export async function loadConsolidatedReviewAttentionFacts(
               w."runId",
               w."createdAt"
             from (
-              (
-                select ${activeWakeColumns(sql`${agentWakeupRequests.payload} ->> 'issueId'`)}
-                from ${agentWakeupRequests}
-                where ${agentWakeupRequests.companyId} = ${companyId}
-                  and ${activeWakeupRequestStatusCondition()}
-                  and (${agentWakeupRequests.payload} ->> 'issueId') = any(${sql.param(targetReviewIds)}::text[])
-              )
-              union all
-              (
-                select ${activeWakeColumns(fallbackWakeIssueIdExpr)}
-                from ${agentWakeupRequests}
-                where ${agentWakeupRequests.companyId} = ${companyId}
-                  and ${activeWakeupRequestStatusCondition()}
-                  and (${agentWakeupRequests.payload} ->> 'issueId') is null
-                  and ${fallbackWakeIssueIdExpr} = any(${sql.param(targetReviewIds)}::text[])
-              )
-              union all
-              (
-                select
-                  w."id",
-                  w."companyId",
-                  w."issueId",
-                  w."agentId",
-                  w."status",
-                  w."reason",
-                  w."idempotencyKey",
-                  w."runId",
-                  w."createdAt"
-                from _active_tool_action_wakes w
-                inner join tool_action_requests
-                  on tool_action_requests.id = w."toolActionRequestId"
-                  and tool_action_requests.company_id = ${companyId}
-                  and tool_action_requests.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
-                where w."toolActionRequestId" is not null
-              )
+              ${sql.join(activeWakeBranches, sql` union all `)}
             ) w
             order by w."id"
           ) t
@@ -703,7 +765,7 @@ export async function loadConsolidatedReviewAttentionFacts(
     : emptyJson;
 
   const runLinkedToolWakesExpr = loadRunLinkedToolWakes
-    ? options.activeRunIds !== undefined
+    ? activeRunUuidIds !== undefined
       ? sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
@@ -719,7 +781,7 @@ export async function loadConsolidatedReviewAttentionFacts(
                 ${toolActionRequestIdFromKeyExpr(sql`agent_wakeup_requests.idempotency_key`)} as "toolActionRequestId"
               from agent_wakeup_requests
               where agent_wakeup_requests.company_id = ${companyId}
-                and agent_wakeup_requests.run_id = any(${sql.param(options.activeRunIds)}::uuid[])
+                and agent_wakeup_requests.run_id = any(${sql.param(activeRunUuidIds)}::uuid[])
                 and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
                 and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
             ) w
@@ -798,7 +860,7 @@ export async function loadConsolidatedReviewAttentionFacts(
             from ${issueThreadInteractions}
             where ${issueThreadInteractions.companyId} = ${companyId}
               and ${issueThreadInteractions.status} = 'pending'
-              and ${issueThreadInteractions.issueId} = any(${sql.param(targetReviewIds)}::uuid[])
+              and ${issueThreadInteractions.issueId} = any(${sql.param(uuidTargetReviewIds)}::uuid[])
           ) t
         )`
     : emptyJson;
@@ -818,7 +880,7 @@ export async function loadConsolidatedReviewAttentionFacts(
           where issue_approvals.company_id = ${companyId}
             and approvals.company_id = ${companyId}
             and approvals.status IN ('pending', 'revision_requested')
-            and issue_approvals.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
+            and issue_approvals.issue_id = any(${sql.param(uuidTargetReviewIds)}::uuid[])
         ) t
       )`
     : emptyJson;
@@ -836,7 +898,7 @@ export async function loadConsolidatedReviewAttentionFacts(
           from ${issueRecoveryActions}
           where ${issueRecoveryActions.companyId} = ${companyId}
             and ${issueRecoveryActions.status} IN ('active', 'escalated')
-            and ${issueRecoveryActions.sourceIssueId} = any(${sql.param(targetReviewIds)}::uuid[])
+            and ${issueRecoveryActions.sourceIssueId} = any(${sql.param(uuidTargetReviewIds)}::uuid[])
         ) t
       )`
     : emptyJson;

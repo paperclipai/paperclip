@@ -419,6 +419,64 @@ describe("useRecentTaskOpenWarmup", () => {
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-13", "id-14"]);
   });
 
+  it("suppresses unsolicited chat-bootstrap when usePreloadTaskChats unmounts and remounts across All <-> Mine view switches within cooldown", async () => {
+    function AllTasksList({ listTasks }: { listTasks: RecentTaskOpenWarmupTask[] }) {
+      usePreloadTaskChats("company-1", listTasks, true);
+      return null;
+    }
+    function MineTasksList({ listTasks }: { listTasks: RecentTaskOpenWarmupTask[] }) {
+      usePreloadTaskChats("company-1", listTasks, true);
+      return null;
+    }
+
+    // Initial visit to Tasks -> All warms its top tasks once.
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AllTasksList listTasks={tasks(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    // Switching Tasks -> All to Tasks -> Mine unmounts IssuesList and mounts Inbox with different tasks.
+    // Within the cooldown window, this view switch must NOT re-fire an unsolicited chat-bootstrap.
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MineTasksList listTasks={tasks(20).slice(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    // Switching back to All within the cooldown window also stays silent.
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AllTasksList listTasks={tasks(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    // After the cooldown window elapses, remounting Mine with unwarmed tasks warms only unwarmed ones.
+    vi.setSystemTime(Date.now() + 61_000);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MineTasksList listTasks={[tasks(20)[0]!, tasks(20)[10]!, tasks(20)[11]!]} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-10", "id-11"]);
+  });
+
   it("does not re-fire sidebar Recents chat-bootstrap on route/tab hops when companyId, userId, and topTasksKey are unchanged", async () => {
     const recentTasks = tasks(10);
     const pageTasks = tasks(20).slice(10);
