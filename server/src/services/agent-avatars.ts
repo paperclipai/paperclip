@@ -317,13 +317,16 @@ export function createAgentAvatarService(
     request: AgentAvatarRequest,
     key: string,
     bytes: Buffer,
+    cacheBudgetBytes?: number,
   ): Promise<AgentAvatarResult> {
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     if (storage) {
       await storage.putObject({ objectKey: key, body: bytes, contentLength: bytes.length, contentType: "image/png" });
     }
     const entry: AgentAvatarResult = { bytes, byteSize: bytes.length, etag: `"${sha256}"` };
-    writeMemoryCache(key, entry, request);
+    if (cacheBudgetBytes === undefined || cachedBytes + entry.byteSize <= cacheBudgetBytes) {
+      writeMemoryCache(key, entry, request);
+    }
     return entry;
   }
 
@@ -348,9 +351,13 @@ export function createAgentAvatarService(
     }
   }
 
-  async function renderColdUncached(request: AgentAvatarRequest, key: string): Promise<AgentAvatarResult> {
+  async function renderColdUncached(
+    request: AgentAvatarRequest,
+    key: string,
+    cacheBudgetBytes?: number,
+  ): Promise<AgentAvatarResult> {
     const bytes = await (render ?? pool!.render)(request);
-    return await storeAndCacheAvatar(request, key, bytes);
+    return await storeAndCacheAvatar(request, key, bytes, cacheBudgetBytes);
   }
 
   async function loadOrRender(request: AgentAvatarRequest, key: string, client: string): Promise<AgentAvatarResult> {
@@ -383,9 +390,10 @@ export function createAgentAvatarService(
       (async (): Promise<number> => {
         let warmed = 0;
         let completedAll = true;
+        let budgetExceeded = false;
         for (const size of sizes) {
           for (const palette of palettes) {
-            if (closed || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
+            if (closed || budgetExceeded || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
               completedAll = false;
               break;
             }
@@ -403,7 +411,7 @@ export function createAgentAvatarService(
 
             const geometryKey = avatarGeometryKey(req);
             const targetPixelSize = avatarPixelSize(req);
-            const inflight = renderColdUncached(req, key).finally(() => {
+            const inflight = renderColdUncached(req, key, prewarmBudgetBytes).finally(() => {
               pending.delete(key);
               const group = pendingByGeometry.get(geometryKey);
               if (group) {
@@ -421,15 +429,21 @@ export function createAgentAvatarService(
 
             try {
               await inflight;
-              warmed++;
+              if (memoryCache.has(key)) {
+                warmed++;
+              } else {
+                budgetExceeded = true;
+                completedAll = false;
+              }
             } catch {
               completedAll = false;
               if (closed) break;
             }
+            if (budgetExceeded) break;
             // Yield between renders so foreground HTTP requests take priority.
             await new Promise<void>((resolve) => setImmediate(resolve));
           }
-          if (closed || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
+          if (closed || budgetExceeded || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
             completedAll = false;
             break;
           }

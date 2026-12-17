@@ -615,15 +615,43 @@ describe("agent avatar multi-size downscale, dedup, and sleep-safe pool lifecycl
     expect(await service.prewarmCommonRest()).toBe(0);
     expect(render).toHaveBeenCalledTimes(expectedCount);
 
-    // Respects 25% maxCacheBytes budget cap
-    const tinyRender = vi.fn(async () => makeSyntheticPng(48));
-    const tinyService = createAgentAvatarService(null, tinyRender, {
-      maxCacheBytes: 1_024,
+    // Strictly enforces the 25% maxCacheBytes byte allowance: an oversized PNG is not cached,
+    // and prewarm stops as soon as the next PNG would exceed the remaining 25% byte budget.
+    const samplePng = await makeSyntheticPng(48);
+    const oversizedRender = vi.fn(async () => samplePng);
+    const oversizedBudgetService = createAgentAvatarService(null, oversizedRender, {
+      maxCacheBytes: samplePng.length * 4 - 4, // 25% allowance is 1 byte smaller than a single PNG
       prewarmSizes: [24],
     });
-    cleanups.push(() => tinyService.close());
-    const tinyWarmed = await tinyService.prewarmCommonRest();
-    expect(tinyWarmed).toBeLessThan(AGENT_PALETTE_IDS.length + 1);
+    cleanups.push(() => oversizedBudgetService.close());
+    expect(await oversizedBudgetService.prewarmCommonRest()).toBe(0);
+    expect(oversizedRender).toHaveBeenCalledTimes(1);
+    // Because the first PNG did not fit within the 25% allowance, it was not cached and get() renders fresh
+    await oversizedBudgetService.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]), size: 24, scale: 2, pose: "rest" }),
+    );
+    expect(oversizedRender).toHaveBeenCalledTimes(2);
+
+    const exactTwoRender = vi.fn(async () => samplePng);
+    const exactTwoService = createAgentAvatarService(null, exactTwoRender, {
+      maxCacheBytes: samplePng.length * 2 * 4, // 25% allowance fits exactly 2 PNGs
+      prewarmSizes: [24],
+    });
+    cleanups.push(() => exactTwoService.close());
+    expect(await exactTwoService.prewarmCommonRest()).toBe(2);
+    expect(exactTwoRender).toHaveBeenCalledTimes(2);
+    // First 2 palettes are warm in memory (0 extra renders); 3rd palette was not cached
+    await exactTwoService.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]), size: 24, scale: 2, pose: "rest" }),
+    );
+    await exactTwoService.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[1]), size: 24, scale: 2, pose: "rest" }),
+    );
+    expect(exactTwoRender).toHaveBeenCalledTimes(2);
+    await exactTwoService.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[2]), size: 24, scale: 2, pose: "rest" }),
+    );
+    expect(exactTwoRender).toHaveBeenCalledTimes(3);
 
     // Never runs background prewarm when a storage provider is attached (0 remote storage calls)
     const fakeStorage = {
