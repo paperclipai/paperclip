@@ -45,6 +45,7 @@ function randomOf(seed: number) {
 
 const PROJECTS = ["a", "a/b", "c"];
 const REPOSITORIES = ["a/.git", "a/b/.git", "c/.git", "a/data", "c/shared", ""];
+const BACKSLASH_FOLDER = process.platform === "win32" ? "x" : "x\\y";
 const LINKS = ["link", "a/link", "c/link"];
 const SETTINGS_ELSEWHERE = ["1", "2", "3", "4", "5", "nested", "101"];
 const ORDINARY = "[core]\n\tbare = false\n";
@@ -77,7 +78,7 @@ function makeChange(random: ReturnType<typeof randomOf>, outside: string, withPi
   const link = cased(random.pick(LINKS));
   const through = random.pick(["", "link", "outside"] as const);
   const pointTo = (from: string, to: string) => through === "link" ? `${path.relative(from, link) || "."}/${random.pick(["", "../", "../../"])}${to}`
-    : through === "outside" ? random.pick([outside, path.relative(path.join("/workspace", from), "/outside")]) : path.relative(from, to) || ".";
+    : through === "outside" ? random.pick([outside, path.relative(path.join("/workspace", from), "/outside"), `${path.relative(from, "") || "."}/${BACKSLASH_FOLDER}/../../outside`]) : path.relative(from, to) || ".";
   const gitName = cased(".git");
   const options: Array<[string, (directory: string) => Promise<unknown>]> = [
     ["unknown settings", (directory) => put(path.join(directory, repository, cased("config")), ORDINARY + UNKNOWN)],
@@ -238,7 +239,7 @@ function makeChange(random: ReturnType<typeof randomOf>, outside: string, withPi
 }
 
 async function prepareLocal(random: ReturnType<typeof randomOf>, local: string) {
-  for (const project of PROJECTS) await fs.mkdir(path.join(local, project), { recursive: true });
+  for (const folder of [...PROJECTS, BACKSLASH_FOLDER]) await fs.mkdir(path.join(local, folder), { recursive: true });
   for (const repository of REPOSITORIES.filter(() => random.next() < 0.35)) {
     await addObjects(path.join(local, repository));
     if (random.next() < 0.7) await put(path.join(local, repository, "HEAD"), "ref: refs/heads/main\n");

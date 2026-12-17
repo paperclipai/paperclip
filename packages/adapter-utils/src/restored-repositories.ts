@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
+import { pathSegments } from "./folder-files.js";
 import { formatRepositorySettings, hasOnlyPlainSettings, isPlainRepositorySetting, mayBeSettingsFile, readRepositoryIncludes, readRepositorySettingsFile } from "./repository-settings.js";
 
 type Entries = {
@@ -264,7 +265,7 @@ abstract class WorkspaceView {
     const tooLong = { inside: null, outside: `${directory} ${sha256(target)} is too long`, links };
     const add = (text: string): boolean => {
       if (text.length > MAX_TARGET_LENGTH) return false;
-      const names = text.slice(path.isAbsolute(text) ? path.parse(text).root.length : 0).split(/[\\/]+/).filter((name) => name && name !== ".");
+      const names = pathSegments(text.slice(path.isAbsolute(text) ? path.parse(text).root.length : 0));
       parts += names.length;
       pending.push(...names.reverse());
       return parts <= MAX_TARGET_PARTS;

@@ -1316,6 +1316,52 @@ describe.each([...SENT, "all files, without a baseline"] as const)("links in a G
   });
 });
 
+describe.skipIf(process.platform === "win32").each(SENT)("a folder with a backslash in its name when the run sends %s", (mode) => {
+  const folder = "a\\b";
+  const write = async (file: string, text: string) => {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, text);
+  };
+  beforeEach(async () => {
+    sent = mode;
+    await fs.mkdir(path.join(local, folder));
+    await place(local, "project/.git");
+    await git("config", "-f", path.join(local, "project/.git/config"), "core.bare", "false");
+    await place(root, "outside/.git");
+  });
+  const link = async (directory: string, name: string, target: string) => {
+    await fs.rm(path.join(directory, name), { recursive: true, force: true });
+    await fs.symlink(target, path.join(directory, name));
+  };
+
+  it.each<[string, string, (directory: string) => Promise<unknown>]>([
+    ["a .git file", ".git", (directory) => write(path.join(directory, ".git"), `gitdir: ${folder}/../../outside/.git\n`)],
+    ["commondir", "project/.git/commondir", (directory) => write(path.join(directory, "project/.git/commondir"), `../../${folder}/../../outside/.git\n`)],
+    ["borrowed objects", "project/.git/objects/info/alternates", (directory) => write(path.join(directory, "project/.git/objects/info/alternates"), `../../../${folder}/../../outside/.git/objects\n`)],
+    ["a link in a Git folder", "project/.git/logs", (directory) => link(directory, "project/.git/logs", `../../${folder}/../../outside/.git/objects`)],
+    ["a worktree setting", "project/.git/config", (directory) => git("config", "-f", path.join(directory, "project/.git/config"), "core.worktree", `../../${folder}/../../outside`)],
+    ["an include", "project/.git/config", (directory) => git("config", "-f", path.join(directory, "project/.git/config"), "include.path", `../../${folder}/../../outside/settings`)],
+  ])("counts as one folder, so %s through it does not lead outside the workspace", async (_kind, name, change) => {
+    await write(path.join(root, "outside/settings"), "[example]\n\tunknown = 1\n");
+    const reported = await restore(async (directory) => {
+      await change(directory);
+      await fs.writeFile(path.join(directory, "added.txt"), "example");
+    });
+    expect(reported).toEqual([name]);
+    expect(await fs.readFile(path.join(local, name), "utf8").catch(() => "")).not.toContain("outside");
+    expect(await fs.readlink(path.join(local, name)).catch(() => "")).toBe("");
+    expect(await exists("added.txt")).toBe(true);
+  });
+
+  it("can hold a repository and the .git file that points to it", async () => {
+    expect(await restore(async (directory) => {
+      await place(directory, `${folder}/data`);
+      await write(path.join(directory, "second/.git"), `gitdir: ../${folder}/data\n`);
+    })).toEqual([]);
+    expect(await git("-C", path.join(local, "second"), "log", "-1", "--format=%s")).toBe("first");
+  });
+});
+
 describe("a local settings file above 1 MB", () => {
   const prepare = async (megabytes: number) => {
     sent = "all files";
