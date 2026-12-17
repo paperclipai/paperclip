@@ -317,7 +317,7 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         runId: commentOnlyRun.id, previousContextRunId: f.run.id, summary: null, exposeLowTrustRaw: false });
       const wake = await buildPaperclipWakePayload({ ...bindingInput, contextSnapshot, runId: commentOnlyRun.id,
         executionContinuationPromise: Promise.resolve(continuation) });
-      expect(wake.fallbackFetchNeeded).toBe(true);
+      expect(wake?.fallbackFetchNeeded).toBe(true);
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...contextSnapshot, paperclipWake: wake } })
         .where(eq(heartbeatRuns.id, commentOnlyRun.id));
       const execution = buildNativeExecutionInput({

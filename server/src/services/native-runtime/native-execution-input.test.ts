@@ -563,7 +563,7 @@ describe("native execution input external-chat framing", () => {
 
 describe("follow-up context size", () => {
   it("skips delivered history on a verified GitHub reader turn", () => {
-    const issue = { id: "issue-1", identifier: "FIXTURE-1", title: "Review", description: null, workMode: "standard" as const };
+    const issue = { id: "issue-1", identifier: "FIXTURE-1", title: "Review", description: "Review the pull request.", workMode: "standard" as const };
     const comment = (id: string, body: string) => ({
       id, body, authorType: "user", authorId: "reviewer", createdAt: "2026-12-15T00:00:00Z",
       updatedAt: "2026-12-15T00:00:00Z", deleted: false, sourceTrust: null,
@@ -596,18 +596,34 @@ describe("follow-up context size", () => {
         contract: { revision: "1", objective: "Reply to the finding", criteria: [{ id: "objective", requirement: "Explain the outcome." }] } },
       runtimeContext: nativeRuntimeContextFixture(),
     };
-    const execution = buildNativeExecutionInput(args);
+    const delivery = {
+      delivered: {} as Record<string, string>,
+      bootstrap: {} as Record<string, string>,
+    };
+    const execution = buildNativeExecutionInput({ ...args, onDeliveredContinuationMessages: (_prompt, delivered, bootstrap) => {
+      delivery.delivered = delivered;
+      delivery.bootstrap = bootstrap;
+    } });
     const resumed = JSON.stringify(buildNativeModelEnvelope(execution, { resumedSession: true }));
     const fresh = JSON.stringify(buildNativeModelEnvelope(execution));
     expect(fresh).toContain(history);
     expect(resumed.includes("DELIVERED_REVIEW_HISTORY")).toBe(false);
     expect(resumed.length).toBeLessThan(fresh.length / 2);
     expect(resumed).toContain("read_current_wake_comments");
+    expect(resumed).not.toContain("fetch the issue if you need the latest brief");
     expect(resumed).toContain("Retain current review coverage.");
     expect(resumed).toContain("Explain the outcome.");
     expect(resumed).toContain(unseen.body);
+    expect(delivery.delivered).toEqual({ current: current.updatedAt, unseen: unseen.updatedAt });
+    expect(delivery.bootstrap).toEqual({ ...delivery.delivered, old: current.updatedAt });
     const unrelatedResume = buildNativeExecutionInput({ ...args, previousTurn: { ...args.previousTurn, runId: "different" } });
     expect(JSON.stringify(buildNativeModelEnvelope(unrelatedResume, { resumedSession: true })).includes(history)).toBe(true);
+    for (const mismatch of [{ companyId: "other-company" }, { issueId: "other-issue" }, { interruptedRunId: "interrupted" }]) {
+      const fallback = buildNativeExecutionInput({ ...args, wakePayload: {
+        ...wakePayload, executionContinuation: { ...wakePayload.executionContinuation, ...mismatch },
+      } });
+      expect(fallback.resumedTaskPrompt).toBeUndefined();
+    }
   });
 
   it("keeps old messages out of resume deltas while retaining scoped human answers", () => {

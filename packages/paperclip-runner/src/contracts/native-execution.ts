@@ -1027,7 +1027,10 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
     };
   }
-  const taskPrompt = options?.resumedSession && "resumedTaskPrompt" in input
+  // Source references are bound to task.prompt. Keep that text and its
+  // references together if an input supplies both forms.
+  const taskPrompt = options?.resumedSession && "resumedTaskPrompt" in input &&
+    !("completionSources" in input && input.completionSources)
     ? input.resumedTaskPrompt ?? input.task.prompt
     : input.task.prompt;
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
@@ -1044,7 +1047,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10) {
     const sourceBinding = input.completionSources;
     const references = sourceBinding?.contractRevision === input.completionContract.contract.revision
-      && sourceBinding.promptSha256 === createHash("sha256").update(taskPrompt).digest("hex")
+      && sourceBinding.promptSha256 === createHash("sha256").update(input.task.prompt).digest("hex")
       ? new Map(sourceBinding.criteria.map((criterion) => [criterion.id, criterion.source]))
       : new Map<string, NativeCompletionSource>();
     return {
