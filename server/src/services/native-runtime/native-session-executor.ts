@@ -21770,13 +21770,11 @@ async function createRunnerdBackendWithinSessionClaim(
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        ...(!stagedRecovery && !retainedTransition
-          ? {
-              get authorityRunId() {
-                return (sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch).runId;
-              },
-            }
-          : {}),
+        get authorityRunId() {
+          return input.remoteWarmRecovery && !stagedRecovery && !retainedTransition
+            ? (sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch).runId
+            : undefined;
+        },
         ...(settledWarmRelaunch && !adoptedProcess && input.execution.provider.kind === "codex"
           ? { codexSourceRecoveryVersion: 1 as const }
           : {}),

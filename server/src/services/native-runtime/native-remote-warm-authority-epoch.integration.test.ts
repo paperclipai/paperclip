@@ -34,11 +34,17 @@ import {
   PAPERCLIP_EXECUTION_PROMPT_REVISION,
   parseNativeExecutionInput,
   type NativeExecutionInput,
+  type PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { NATIVE_PROVIDER_SIDE_EFFECT_PENDING } from "./native-session-resume.js";
-import { createRunnerdBackend, nativeSessionFailureSourceCode } from "./native-session-executor.js";
+import { NATIVE_PROVIDER_SIDE_EFFECT_PENDING, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import {
+  closeIdleWarmNativeSessionsForRestart,
+  createRunnerdBackend,
+  executePaperclipNativeSession,
+  nativeSessionFailureSourceCode,
+} from "./native-session-executor.js";
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
@@ -146,6 +152,7 @@ describeEmbeddedPostgres("remote warm recovery authority epoch isolation", () =>
   async function setupWarmSandboxRuns(label: string, options: {
     emitToolCall?: boolean;
     completeAfterToolCall?: boolean;
+    openViaExecutor?: boolean;
   } = {}) {
     const remoteRoot = await mkdtemp(join(tmpdir(), `warm-epoch-${label}-`));
     cleanupDirs.push(remoteRoot);
@@ -276,7 +283,7 @@ describeEmbeddedPostgres("remote warm recovery authority epoch isolation", () =>
       environmentId,
       leaseId,
       providerKey: "daytona",
-      effectiveCapabilities: { runnerWebSocketIngress: true },
+      effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true },
       sandboxLeaseAcquisition: { outcome, providerLeaseId },
       runner,
       getRunnerIngressEndpoint: async ({ port, path }: { leaseId: string; port: number; path: string }) => {
@@ -323,32 +330,67 @@ describeEmbeddedPostgres("remote warm recovery authority epoch isolation", () =>
     const remoteStateDir = posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions", sessionDigest, "runner");
 
     const logs1: string[] = [];
-    const backend1 = await createRunnerdBackend({
-      db: run1Seed.db,
-      execution: execution1,
-      runnerInstanceId,
-      runnerIngressAuthorized: true,
-      runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(),
-      runnerRemoteCodexPath: codexWrapper,
-      controllerPersistence: { bootId: successor.bootId },
-      onLog: async (_stream, chunk) => {
-        logs1.push(chunk);
-      },
-      runnerExecutionTarget: makeTarget(lease1Id, "created") as never,
-    });
+    let session1: Awaited<ReturnType<Awaited<ReturnType<typeof createRunnerdBackend>>["openSession"]>> | null = null;
+    let checkpoint1!: PersistedNativeSession;
 
-    const session1 = await backend1.openSession({
-      identity: { companyId, agentId, issueId: run1Seed.issueId, runId: run1Seed.runId, sessionId },
-      workingDirectory: remoteCwd,
-    });
-    await session1.startTurn({
-      message: { role: "user", text: "Run turn 1" },
-    });
-    for await (const event of session1.events()) {
-      if (event.eventType === "turn.completed") break;
+    if (options.openViaExecutor) {
+      await run1Seed.db
+        .update(heartbeatRuns)
+        .set({
+          runnerInstanceId,
+          completionContractId: contract.id,
+          completionContractSha256: contract.canonicalSha256,
+          runnerProfileJson: {
+            nativeExecutionInput: execution1,
+            nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution1.provider.kind),
+          },
+        })
+        .where(eq(heartbeatRuns.id, run1Seed.runId));
+      const result1 = await executePaperclipNativeSession({
+        db: run1Seed.db,
+        execution: execution1,
+        runnerInstanceId,
+        leaseOwner: lease1Owner,
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(),
+        runnerRemoteCodexPath: codexWrapper,
+        runnerExecutionTarget: makeTarget(lease1Id, "created") as never,
+        onLog: async (_stream, chunk) => {
+          logs1.push(chunk);
+        },
+      });
+      expect(result1.exitCode).toBe(0);
+      const closed = await closeIdleWarmNativeSessionsForRestart();
+      expect(closed.closed).toBe(1);
+    } else {
+      const backend1 = await createRunnerdBackend({
+        db: run1Seed.db,
+        execution: execution1,
+        runnerInstanceId,
+        runnerIngressAuthorized: true,
+        runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(),
+        runnerRemoteCodexPath: codexWrapper,
+        controllerPersistence: { bootId: successor.bootId },
+        onLog: async (_stream, chunk) => {
+          logs1.push(chunk);
+        },
+        runnerExecutionTarget: makeTarget(lease1Id, "created") as never,
+      });
+
+      session1 = await backend1.openSession({
+        identity: { companyId, agentId, issueId: run1Seed.issueId, runId: run1Seed.runId, sessionId },
+        workingDirectory: remoteCwd,
+      });
+      await session1.startTurn({
+        message: { role: "user", text: "Run turn 1" },
+      });
+      for await (const event of session1.events()) {
+        if (event.eventType === "turn.completed") break;
+      }
+      checkpoint1 = await session1.snapshot();
+      expect(checkpoint1.providerSessionId).toBeTruthy();
     }
-    const checkpoint1 = await session1.snapshot();
-    expect(checkpoint1.providerSessionId).toBeTruthy();
 
     return {
       db: run1Seed.db,
@@ -365,7 +407,11 @@ describeEmbeddedPostgres("remote warm recovery authority epoch isolation", () =>
       lease2Owner,
       execution1,
       execution2,
-      session1,
+      baseExecution,
+      contract,
+      environmentId,
+      providerLeaseId,
+      session1: session1!,
       checkpoint1,
       remoteCwd,
       remoteStateDir,
@@ -462,35 +508,53 @@ describeEmbeddedPostgres("remote warm recovery authority epoch isolation", () =>
             );
           });
         }
-        await run1Seed.db
-          .update(heartbeatRuns)
-          .set({
-            status: "succeeded",
-            finishedAt: new Date(),
-            runnerInstanceId,
-            runnerProfileJson: {
-              nativeExecutionInput: execution1,
-              sessionCheckpoint: checkpoint1,
-              nativeControllerRecovery: createNativeControllerRecovery(
-                checkpoint1,
-                { configDigest: `sha256:${"0".repeat(64)}`, processConfigDigest: null },
-                { runId: run1Seed.runId, runnerInstanceId, normalizedSessionId: sessionId },
-              ),
-            },
-          })
-          .where(eq(heartbeatRuns.id, run1Seed.runId));
-        const resultId = randomUUID();
-        await run1Seed.db.insert(nativeRunResults).values({
-          id: resultId,
-          companyId,
-          issueId: run1Seed.issueId,
-          runId: run1Seed.runId,
-          completionContractId: contract.id,
-          serverFingerprint: `fp-${run1Seed.runId}`,
-          schemaStatus: "accepted",
-          resultJson: (checkpoint1 as unknown as Record<string, unknown>).semanticResult as Record<string, unknown> ?? {},
-          canonicalSha256: "0".repeat(64),
-        });
+        if (options.openViaExecutor) {
+          await run1Seed.db
+            .update(heartbeatRuns)
+            .set({
+              status: "succeeded",
+              finishedAt: new Date(Date.now() - 240_000),
+            })
+            .where(eq(heartbeatRuns.id, run1Seed.runId));
+        } else {
+          await run1Seed.db
+            .update(heartbeatRuns)
+            .set({
+              status: "succeeded",
+              finishedAt: new Date(Date.now() - 240_000),
+              runnerInstanceId,
+              runnerProfileJson: {
+                nativeExecutionInput: execution1,
+                nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution1.provider.kind),
+                sessionCheckpoint: checkpoint1,
+                nativeControllerRecovery: createNativeControllerRecovery(
+                  checkpoint1,
+                  { configDigest: `sha256:${"0".repeat(64)}`, processConfigDigest: null },
+                  { runId: run1Seed.runId, runnerInstanceId, normalizedSessionId: sessionId },
+                ),
+              },
+            })
+            .where(eq(heartbeatRuns.id, run1Seed.runId));
+        }
+        const [existingResult1] = await run1Seed.db
+          .select({ id: nativeRunResults.id })
+          .from(nativeRunResults)
+          .where(eq(nativeRunResults.runId, run1Seed.runId))
+          .limit(1);
+        const resultId = existingResult1?.id ?? randomUUID();
+        if (!existingResult1) {
+          await run1Seed.db.insert(nativeRunResults).values({
+            id: resultId,
+            companyId,
+            issueId: run1Seed.issueId,
+            runId: run1Seed.runId,
+            completionContractId: contract.id,
+            serverFingerprint: `fp-${run1Seed.runId}`,
+            schemaStatus: "accepted",
+            resultJson: (checkpoint1 as unknown as Record<string, unknown>)?.semanticResult as Record<string, unknown> ?? {},
+            canonicalSha256: "0".repeat(64),
+          });
+        }
         await run1Seed.db
           .update(nativeRunFinalizations)
           .set({
@@ -508,6 +572,13 @@ describeEmbeddedPostgres("remote warm recovery authority epoch isolation", () =>
           runtimeMode: "native",
           nativeIssueId: run1Seed.issueId,
           nativeSessionId: sessionId,
+          runnerInstanceId,
+          completionContractId: contract.id,
+          completionContractSha256: contract.canonicalSha256,
+          runnerProfileJson: {
+            nativeExecutionInput: execution2,
+            nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution2.provider.kind),
+          },
           invocationSource: "assignment",
           triggerDetail: "system",
           contextSnapshot: { issueId: run1Seed.issueId },
@@ -672,6 +743,140 @@ describeEmbeddedPostgres("remote warm recovery authority epoch isolation", () =>
         expect(sawTurnCompleted).toBe(true);
       } finally {
         await recovered.session!.close({ reason: "test cleanup" }).catch(() => undefined);
+      }
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
+
+  realProcessIt(
+    "updates authorityRunId dynamically when reusing a live warm session across consecutive follow-up runs",
+    async () => {
+      const f = await setupWarmSandboxRuns("live-warm-multi-run-reuse", {
+        emitToolCall: true,
+        completeAfterToolCall: true,
+        openViaExecutor: true,
+      });
+      await f.markRun1Settled();
+
+      const logs: string[] = [];
+      try {
+        const result2 = await executePaperclipNativeSession({
+          db: f.db,
+          execution: f.execution2,
+          runnerInstanceId: f.runnerInstanceId,
+          leaseOwner: f.lease2Owner,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(),
+          runnerRemoteCodexPath: f.codexWrapper,
+          runnerExecutionTarget: f.makeTarget(f.lease2Id, "resumed") as never,
+          onLog: async (_stream, chunk) => {
+            logs.push(chunk);
+          },
+        });
+        expect(result2.exitCode).toBe(0);
+        expect(logs.join("")).not.toContain("native_tool_authority_epoch_revoked");
+
+        // Mark run2 settled in DB while keeping the live warm session cached in warmNativeSessions,
+        // then run run3 on the same live warm session to verify authorityRunId advances dynamically.
+        const [existingResult2] = await f.db
+          .select({ id: nativeRunResults.id })
+          .from(nativeRunResults)
+          .where(eq(nativeRunResults.runId, f.run2Id))
+          .limit(1);
+        const result2RowId = existingResult2?.id ?? randomUUID();
+        if (!existingResult2) {
+          await f.db.insert(nativeRunResults).values({
+            id: result2RowId,
+            companyId: f.companyId,
+            issueId: f.issueId,
+            runId: f.run2Id,
+            completionContractId: f.contract.id,
+            serverFingerprint: `fp-${f.run2Id}`,
+            schemaStatus: "accepted",
+            resultJson: result2.resultJson ?? {},
+            canonicalSha256: "0".repeat(64),
+          });
+        }
+        await f.db
+          .update(heartbeatRuns)
+          .set({ status: "succeeded", finishedAt: new Date() })
+          .where(eq(heartbeatRuns.id, f.run2Id));
+        await f.db
+          .update(nativeRunFinalizations)
+          .set({ phase: "committed", resultId: result2RowId, leaseOwner: null, leaseExpiresAt: null })
+          .where(eq(nativeRunFinalizations.runId, f.run2Id));
+
+        const run3Id = randomUUID();
+        const lease3Id = randomUUID();
+        const execution3 = f.baseExecution(run3Id, f.execution2.binding.executionWorkspaceId);
+        await f.db.insert(heartbeatRuns).values({
+          id: run3Id,
+          companyId: f.companyId,
+          agentId: f.agentId,
+          status: "running",
+          runtimeMode: "native",
+          nativeIssueId: f.issueId,
+          nativeSessionId: f.sessionId,
+          runnerInstanceId: f.runnerInstanceId,
+          completionContractId: f.contract.id,
+          completionContractSha256: f.contract.canonicalSha256,
+          runnerProfileJson: {
+            nativeExecutionInput: execution3,
+            nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution3.provider.kind),
+          },
+          invocationSource: "assignment",
+          triggerDetail: "system",
+          contextSnapshot: { issueId: f.issueId },
+          createdAt: new Date(Date.now() + 200),
+        });
+        await f.db.insert(environmentLeases).values({
+          id: lease3Id,
+          companyId: f.companyId,
+          environmentId: f.environmentId,
+          issueId: f.issueId,
+          heartbeatRunId: run3Id,
+          provider: "daytona",
+          providerLeaseId: f.providerLeaseId,
+          status: "active",
+          metadata: { remoteCwd: f.remoteCwd },
+        });
+        await f.db
+          .update(issues)
+          .set({ executionRunId: run3Id })
+          .where(eq(issues.id, f.issueId));
+        await f.db.insert(nativeRunFinalizations).values({
+          runId: run3Id,
+          companyId: f.companyId,
+          issueId: f.issueId,
+          phase: "observed",
+          controllerBootId: f.successor.bootId,
+          controllerPid: f.successor.pid,
+          controllerProcessStartedAt: f.successor.processStartedAt,
+          controllerGeneration: 1,
+          leaseOwner: `lease-${run3Id}`,
+          leaseExpiresAt: new Date(Date.now() + 60_000),
+        });
+
+        const result3 = await executePaperclipNativeSession({
+          db: f.db,
+          execution: execution3,
+          runnerInstanceId: f.runnerInstanceId,
+          leaseOwner: `lease-${run3Id}`,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(),
+          runnerRemoteCodexPath: f.codexWrapper,
+          runnerExecutionTarget: f.makeTarget(lease3Id, "resumed") as never,
+          onLog: async (_stream, chunk) => {
+            logs.push(chunk);
+          },
+        });
+        expect(result3.exitCode).toBe(0);
+        expect(logs.join("")).not.toContain("native_runner_source_attachment_pending");
+        expect(logs.join("")).not.toContain("native_tool_authority_epoch_revoked");
+      } finally {
+        await closeIdleWarmNativeSessionsForRestart().catch(() => undefined);
       }
     },
     EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
