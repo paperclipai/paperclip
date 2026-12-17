@@ -11,7 +11,12 @@ import { usePageVisibility } from "../../lib/page-visibility";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
-import { isTerminalRunStatus, runEventsQueryKey } from "../../lib/agent-detail-query";
+import {
+  consumeRunObservedLive,
+  isTerminalRunStatus,
+  markRunObservedLive,
+  runEventsQueryKey,
+} from "../../lib/agent-detail-query";
 import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { ApiError } from "../../api/api-error";
@@ -174,15 +179,13 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   useEffect(() => {
     setLogUnavailableWithoutRef(false);
   }, [run.id, run.logRef, run.status]);
-  const prevLiveForInvalidationRef = useRef(isLive);
   useEffect(() => {
     if (isLive) {
       wasLiveRef.current = true;
-      prevLiveForInvalidationRef.current = true;
+      markRunObservedLive(queryClient, "log-viewer", run.id);
       return;
     }
-    if (isTerminalRun && prevLiveForInvalidationRef.current) {
-      prevLiveForInvalidationRef.current = false;
+    if (isTerminalRun && consumeRunObservedLive(queryClient, "log-viewer", run.id)) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.runWorkspaceOperations(run.id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.tools.runDecisions(run.companyId, run.id) });
     }

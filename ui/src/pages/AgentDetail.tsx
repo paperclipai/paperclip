@@ -41,8 +41,10 @@ import { queryKeys } from "../lib/queryKeys";
 import {
   AGENT_DETAIL_STALE_TIME_MS,
   agentDetailQueryKey,
+  consumeRunObservedLive,
   fetchAgentDetailWithAliases,
   isTerminalRunStatus,
+  markRunObservedLive,
 } from "../lib/agent-detail-query";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
@@ -3392,14 +3394,17 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   });
   const run = hydratedRun ?? initialRun;
   const isTerminalRun = isTerminalRunStatus(run.status);
-  const wasNonTerminalRef = useRef(!isTerminalRun);
+  const terminalCapturingDeadlineRef = useRef<number | null>(null);
   useEffect(() => {
+    terminalCapturingDeadlineRef.current = null;
+  }, [run.id, isTerminalRun]);
+  useEffect(() => {
+    if (!run.id) return;
     if (!isTerminalRun) {
-      wasNonTerminalRef.current = true;
+      markRunObservedLive(queryClient, "run-detail", run.id);
       return;
     }
-    if (wasNonTerminalRef.current) {
-      wasNonTerminalRef.current = false;
+    if (consumeRunObservedLive(queryClient, "run-detail", run.id)) {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
       });
@@ -3443,12 +3448,17 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
       return trace?.status === "capturing" ? 0 : Infinity;
     },
     refetchOnWindowFocus: false,
-    refetchInterval: (query) =>
-      run.status === "running"
-      || run.status === "queued"
-      || query.state.data?.[0]?.status === "capturing"
-        ? 3000
-        : false,
+    refetchInterval: (query) => {
+      if (run.status === "running" || run.status === "queued") return 3000;
+      if (isTerminalRun && query.state.data?.[0]?.status === "capturing") {
+        const now = Date.now();
+        if (terminalCapturingDeadlineRef.current === null) {
+          terminalCapturingDeadlineRef.current = now + 15_000;
+        }
+        return now < terminalCapturingDeadlineRef.current ? 3000 : false;
+      }
+      return false;
+    },
   });
   const providerTraceMetadata = providerTraceRows?.[0] ?? null;
   const metrics = runMetrics(run);

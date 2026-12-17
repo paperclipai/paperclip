@@ -21,6 +21,27 @@ export function runEventsQueryKey(runId: string, afterSeq: number, limit: number
   return ["heartbeat-run", runId, "events", afterSeq, limit] as const;
 }
 
+const liveObservedRunsByClient = new WeakMap<QueryClient, Set<string>>();
+
+function liveObservedRunKey(scope: string, runId: string) {
+  return `${scope}:${runId}`;
+}
+
+export function markRunObservedLive(queryClient: QueryClient, scope: string, runId: string) {
+  let set = liveObservedRunsByClient.get(queryClient);
+  if (!set) {
+    set = new Set();
+    liveObservedRunsByClient.set(queryClient, set);
+  }
+  set.add(liveObservedRunKey(scope, runId));
+}
+
+export function consumeRunObservedLive(queryClient: QueryClient, scope: string, runId: string): boolean {
+  const set = liveObservedRunsByClient.get(queryClient);
+  if (!set) return false;
+  return set.delete(liveObservedRunKey(scope, runId));
+}
+
 export function agentDetailQueryKey(agentRef: string, companyId?: string | null) {
   return [...queryKeys.agents.detail(agentRef), companyId ?? null] as const;
 }

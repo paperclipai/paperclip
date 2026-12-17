@@ -351,6 +351,34 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
 
     expect(mockHeartbeatsApi.providerTraceMetadata).toHaveBeenCalledTimes(2);
     expect(mockToolsApi.getRunDecisionLookup).toHaveBeenCalledTimes(2);
+
+    // Leave while another run is live, then revisit after it becomes terminal:
+    // workspaceOperations, toolDecisionLookup, and providerTraceMetadata must refresh once on revisit.
+    const leavingLiveRun = makeRun({ id: "run-leave-revisit", status: "running", finishedAt: null });
+    const revisitedDoneRun = makeRun({ id: "run-leave-revisit", status: "succeeded" });
+    mockHeartbeatsApi.get.mockResolvedValueOnce(leavingLiveRun);
+    await renderTree(
+      <RunDetail key={leavingLiveRun.id} run={leavingLiveRun} agentRouteId="run-agent" adapterType="process" adapterConfig={{}} />,
+    );
+    await flushReact();
+    const opsBeforeLeave = mockHeartbeatsApi.workspaceOperations.mock.calls.filter(([id]) => id === "run-leave-revisit").length;
+    const decisionsBeforeLeave = mockToolsApi.getRunDecisionLookup.mock.calls.filter(([, id]) => id === "run-leave-revisit").length;
+    expect(opsBeforeLeave).toBe(1);
+    expect(decisionsBeforeLeave).toBe(1);
+
+    // Unmount (user navigates away while run is still running)
+    await renderTree(<div />);
+    await flushReact(2);
+
+    // Revisit after run completed
+    mockHeartbeatsApi.get.mockResolvedValueOnce(revisitedDoneRun);
+    await renderTree(
+      <RunDetail key={revisitedDoneRun.id} run={revisitedDoneRun} agentRouteId="run-agent" adapterType="process" adapterConfig={{}} />,
+    );
+    await flushReact();
+
+    expect(mockHeartbeatsApi.workspaceOperations.mock.calls.filter(([id]) => id === "run-leave-revisit")).toHaveLength(2);
+    expect(mockToolsApi.getRunDecisionLookup.mock.calls.filter(([, id]) => id === "run-leave-revisit")).toHaveLength(2);
   });
 
   it("forwards AbortSignal options on heartbeatsApi.get, workspaceOperations, and providerTraceMetadata", async () => {
