@@ -242,14 +242,15 @@ it("ends a stopped turn once and before the next turn in every order of start, s
     await new Promise(done => setTimeout(done, 100));
     const transport = bundle.transport as unknown as { options: Record<string, unknown> };
     transport.options = { ...transport.options, ...optedInClaude };
-    const { state } = core.store, window = state.committedEvents;
-    const commands = state.commands as unknown as Array<Record<string, unknown>>;
+    const { state } = core.store, window = () => core.store.state.committedEvents;
+    const commands = () => core.store.state.commands as unknown as Array<Record<string, unknown>>;
     const changed = () => (core.store as unknown as { onChange: (() => void) | null }).onChange?.();
     const stored = (eventType: string, payload: Record<string, unknown>) =>
       ({ eventType, envelope: { runId: state.identity.runId, turnId: state.identity.turnId, payload: { eventType, turnId: state.identity.turnId, payload } } });
     const commit = (eventType: string, payload: Record<string, unknown>) => {
-      const sourceSeq = window.at(-1)!.sourceSeq + 1;
-      window.push({ ...stored(eventType, payload), sourceSeq, sourceEventId: `stopped-turn-${sourceSeq}`, priority: 1, deliveryCount: 1, logicalEffectCount: 1 });
+      const sourceSeq = window().at(-1)!.sourceSeq + 1;
+      window().push({ ...stored(eventType, payload), sourceSeq, sourceEventId: `stopped-turn-${sourceSeq}`, priority: 1, deliveryCount: 1, logicalEffectCount: 1 });
+      core.store.state.ackedSourceSeq = sourceSeq;
       changed();
     };
     const deliverAll = async (marker: string) => {
@@ -266,12 +267,12 @@ it("ends a stopped turn once and before the next turn in every order of start, s
       const events: Record<string, [string, Record<string, unknown>]> = { "turn start": ["turn.started", providerTurnStart(stopped)], resumed: ["session.resumed", {}], "next turn start": ["turn.started", providerTurnStart(next)] };
       const stop: Record<string, unknown> = { commandId: `stop-${index}`, controllerSeq: restoredStop ? 0 : 1_000_000, type: "turn.stop", payload: {}, status: "pending", result: null };
       const apply = (step: string) => {
-        if (step === "stop requested") restoredStop ? commands.unshift(stop) : commands.push(stop);
+        if (step === "stop requested") restoredStop ? commands().unshift(stop) : commands().push(stop);
         if (step === "stop confirmed") Object.assign(stop, { status: "completed", result: { result: { providerTurnId: stopped, status: "stopped", providerExitConfirmed: true } } });
       };
       const before = steps.slice(0, crashAt), from = delivered.length;
       const acknowledgedEvents = acknowledged ? before.filter(step => step in events) : [];
-      acknowledgedEvents.forEach((step, at) => Object.assign(window[window.length - acknowledgedEvents.length + at]!, stored(...events[step]!)));
+      acknowledgedEvents.forEach((step, at) => Object.assign(window().at(at - acknowledgedEvents.length)!, stored(...events[step]!)));
       before.forEach(apply);
       if (!acknowledged) for (const step of before) if (step in events) commit(...events[step]!);
       for (const step of steps.slice(crashAt + 1)) {
@@ -279,11 +280,12 @@ it("ends a stopped turn once and before the next turn in every order of start, s
         if (step in events) commit(...events[step]!);
         else { apply(step); changed(); }
       }
+      const endedEarlier = acknowledged && before.includes("next turn start");
+      if (!endedEarlier) await vi.waitFor(() => expect(delivered.slice(from).map(({ method, params }) => `${method} ${params.turnId}`), steps.join(", ")).toContain(`turn/started ${next}`), { timeout: 5_000, interval: 2 });
       await deliverAll(`after-${index}`);
-      commands.splice(commands.indexOf(stop), 1);
+      commands().splice(commands().indexOf(stop), 1);
       const order = `${steps.join(", ")} (${acknowledged ? "acknowledged" : "not acknowledged"}, ${together ? "together" : "one at a time"})`;
       const turns = delivered.slice(from).filter(({ method }) => method === "turn/started" || method === "turn/completed").map(({ method, params }) => `${method} ${params.turnId}`);
-      const endedEarlier = acknowledged && before.includes("next turn start");
       const ends = restoredStop && !endedEarlier;
       actual[order] = ends ? turns : turns.filter(turn => turn.startsWith("turn/completed"));
       expected[order] = ends ? [`turn/started ${stopped}`, `turn/completed ${stopped}`, `turn/started ${next}`] : [];
