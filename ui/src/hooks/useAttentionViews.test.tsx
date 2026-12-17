@@ -9,6 +9,8 @@ import { coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey 
 import { useCoordinatorAttentionCount } from "./useCoordinatorAttentionCount";
 import {
   ATTENTION_VIEW_FEED_STALE_TIME_MS,
+  seedSharedAttentionSummaryCache,
+  type SharedAttentionSummaryCounts,
   useAttentionBadge,
   useAttentionCloseActions,
   useAttentionViewFeed,
@@ -670,9 +672,90 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
       await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("7"));
       expect(fixture.summary).toHaveBeenCalledTimes(1);
       expect(fixture.list).not.toHaveBeenCalled();
+
+      // 7. Same-generation seeding from a view-filtered feed preserves totalCount & countsBySourceKind
+      //    populated by a prior view=all or /attention/summary read while advancing dataUpdatedAt.
+      const mergeClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      seedSharedAttentionSummaryCache(
+        mergeClient,
+        "company",
+        "scott",
+        {
+          companyId: "company",
+          generatedAt: "2026-12-15T12:10:00.000Z",
+          deskBadgeCount: 2,
+          viewCounts: { mine: 2, unassigned: 1, company: 0, archived: 0, all: 3 },
+          totalCount: 3,
+          countsBySourceKind: { approval: 2, decision: 1 } as SharedAttentionSummaryCounts["countsBySourceKind"],
+        },
+        nowMs,
+      );
+      seedSharedAttentionSummaryCache(
+        mergeClient,
+        "company",
+        "scott",
+        {
+          companyId: "company",
+          generatedAt: "2026-12-15T12:10:00.000Z",
+          deskBadgeCount: 2,
+          viewCounts: { mine: 2, unassigned: 1, company: 0, archived: 0, all: 3 },
+        },
+        nowMs + 25_000,
+      );
+      expect(mergeClient.getQueryData(summaryKey)).toEqual({
+        companyId: "company",
+        generatedAt: "2026-12-15T12:10:00.000Z",
+        deskBadgeCount: 2,
+        viewCounts: { mine: 2, unassigned: 1, company: 0, archived: 0, all: 3 },
+        totalCount: 3,
+        countsBySourceKind: { approval: 2, decision: 1 },
+      });
+      expect(mergeClient.getQueryState(summaryKey)?.dataUpdatedAt).toBe(nowMs + 25_000);
     } finally {
       fixture.coordinatorWorkspaceEnabled = true;
       dateNowSpy.mockRestore();
+    }
+  });
+
+  it("polls lightweight /attention/summary every 60s off-surface when refetchInterval is configured without calling full feed", async () => {
+    vi.useFakeTimers();
+    const pollClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fixture.summary.mockResolvedValue({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:00:00.000Z",
+      totalCount: 2,
+      deskBadgeCount: 2,
+      waitingCount: 0,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 2, unassigned: 0, company: 0, archived: 0, all: 2 },
+      countsBySourceKind: {},
+    });
+
+    function PollingSidebarBadge() {
+      const badge = useCoordinatorAttentionCount("company", true, { refetchInterval: 60_000 });
+      return <span data-badge>{badge}</span>;
+    }
+
+    try {
+      fixture.location = { pathname: "/DEMO/dashboard", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={pollClient}>
+            <PollingSidebarBadge />
+          </QueryClientProvider>,
+        );
+        await Promise.resolve();
+      });
+      expect(fixture.summary).toHaveBeenCalledTimes(1);
+      expect(fixture.list).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(fixture.summary).toHaveBeenCalledTimes(2);
+      expect(fixture.list).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

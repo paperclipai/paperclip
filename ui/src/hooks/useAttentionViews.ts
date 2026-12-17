@@ -38,21 +38,55 @@ export type SharedAttentionSummaryCounts = Pick<
 > &
   Partial<Pick<AttentionSummary, "totalCount" | "countsBySourceKind">>;
 
-function seedSummaryCacheFromFeed(
+export interface AttentionSummaryQueryOptions {
+  enabled?: boolean;
+  refetchInterval?: number | false;
+}
+
+/**
+ * Canonical TanStack Query options for the lightweight `/attention/summary`
+ * endpoint shared by off-surface nav badges and Decisions History.
+ */
+export function attentionSummaryQueryOptions(
+  companyId: string | null | undefined,
+  userId: string | null | undefined,
+  options: AttentionSummaryQueryOptions = {},
+) {
+  return {
+    queryKey: coordinatorAttentionSummaryQueryKey(companyId ?? "", userId ?? null),
+    queryFn: ({ signal }: { signal: AbortSignal }) => attentionApi.summary(companyId!, { signal }),
+    enabled: Boolean(companyId && userId && (options.enabled ?? true) && typeof attentionApi.summary === "function"),
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+    refetchInterval: options.refetchInterval,
+    refetchIntervalInBackground: false as const,
+  };
+}
+
+/**
+ * Seed the shared `/attention/summary` cache entry from another projection
+ * (a `/attention?view=...` feed or `/attention/tasks` index).
+ * - Rejects genuinely older out-of-order server responses (`incomingTime < existingTime`).
+ * - Never un-invalidates an invalidated summary from a historical `useEffect` sync.
+ * - Advances `dataUpdatedAt` when a fresher read arrives (including same-generation reads)
+ *   while preserving `totalCount`/`countsBySourceKind` from the same server generation.
+ */
+export function seedSharedAttentionSummaryCache(
   queryClient: QueryClient,
   companyId: string,
   userId: string,
-  feed: AttentionFeed,
-  view: AttentionFeedView,
+  incoming: SharedAttentionSummaryCounts,
   updatedAt?: number,
 ) {
   const summaryKey = coordinatorAttentionSummaryQueryKey(companyId, userId);
   const existingState = queryClient.getQueryState<SharedAttentionSummaryCounts>(summaryKey);
   const existing = existingState?.data;
-  const incomingTime = Date.parse(feed.generatedAt ?? "") || 0;
+  const incomingTime = Date.parse(incoming.generatedAt ?? "") || 0;
   const existingTime = Date.parse(existing?.generatedAt ?? "") || 0;
   const existingUpdatedAt = existingState?.dataUpdatedAt ?? 0;
   const targetUpdatedAt = updatedAt ?? Date.now();
+  const addsTotals =
+    incoming.totalCount !== undefined && existing?.totalCount === undefined;
   if (existing) {
     if (incomingTime < existingTime) {
       return;
@@ -64,11 +98,41 @@ function seedSummaryCacheFromFeed(
       !existingState?.isInvalidated &&
       incomingTime === existingTime &&
       existingUpdatedAt >= targetUpdatedAt &&
-      !(view === "all" && existing.totalCount === undefined)
+      !addsTotals
     ) {
       return;
     }
   }
+  const mergedSummary: SharedAttentionSummaryCounts = {
+    ...incoming,
+    ...(existing &&
+    incomingTime === existingTime &&
+    incoming.totalCount === undefined &&
+    existing.totalCount !== undefined
+      ? { totalCount: existing.totalCount }
+      : {}),
+    ...(existing &&
+    incomingTime === existingTime &&
+    incoming.countsBySourceKind === undefined &&
+    existing.countsBySourceKind !== undefined
+      ? { countsBySourceKind: existing.countsBySourceKind }
+      : {}),
+  };
+  queryClient.setQueryData<SharedAttentionSummaryCounts>(
+    summaryKey,
+    mergedSummary,
+    { updatedAt: targetUpdatedAt },
+  );
+}
+
+function seedSummaryCacheFromFeed(
+  queryClient: QueryClient,
+  companyId: string,
+  userId: string,
+  feed: AttentionFeed,
+  view: AttentionFeedView,
+  updatedAt?: number,
+) {
   const sharedSummary: SharedAttentionSummaryCounts = {
     companyId: feed.companyId,
     generatedAt: feed.generatedAt,
@@ -80,11 +144,7 @@ function seedSummaryCacheFromFeed(
       ? { totalCount: feed.totalCount, countsBySourceKind: feed.countsBySourceKind }
       : {}),
   };
-  queryClient.setQueryData<SharedAttentionSummaryCounts>(
-    summaryKey,
-    sharedSummary,
-    { updatedAt: targetUpdatedAt },
-  );
+  seedSharedAttentionSummaryCache(queryClient, companyId, userId, sharedSummary, updatedAt);
 }
 
 /**
