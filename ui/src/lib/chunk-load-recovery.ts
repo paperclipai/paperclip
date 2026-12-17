@@ -186,6 +186,7 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     if (!isChunkLoadError(error)) return false;
     // isChunkLoadError accepts Error instances only.
     const chunkError = error as Error;
+    priorOutcomes.delete(chunkError);
     if (reloading) return waitForReload(chunkError);
     const at = now();
     if (abandoned && at - abandoned.at < RELOAD_GUARD_MS) {

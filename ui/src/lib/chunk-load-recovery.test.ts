@@ -286,6 +286,26 @@ describe("readChunkLoadRecoveryOutcome", () => {
     expect(recovery.readChunkLoadRecoveryPriorOutcome(moduleScriptError())).toBeUndefined();
   });
 
+  it("drops the earlier reload's outcome when the same error is retried after the guard window", () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    let now = 1_000_000;
+    const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), reload, now: () => now });
+    recovery.reloadForChunkLoadError(moduleScriptError());
+    now += RELOAD_ABANDONED_MS;
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+
+    const cachedLazyError = moduleScriptError();
+    expect(recovery.reloadForChunkLoadError(cachedLazyError)).toBe(false);
+    expect(recovery.readChunkLoadRecoveryPriorOutcome(cachedLazyError)).toBe("reload_abandoned");
+
+    now += 5 * 60 * 1000;
+    expect(recovery.reloadForChunkLoadError(cachedLazyError)).toBe(true);
+    expect(recovery.readChunkLoadRecoveryOutcome(cachedLazyError)).toBe("reload_pending");
+    expect(recovery.readChunkLoadRecoveryPriorOutcome(cachedLazyError)).toBeUndefined();
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
   it("records why the error surfaced without a reload", () => {
     const storage = memoryStorage();
     let now = 1_000_000;
