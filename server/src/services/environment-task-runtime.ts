@@ -28,6 +28,7 @@ import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { NativeExecutionContext } from "./native-runtime/native-execution-context.js";
+import { runnerStateRequestsFreshBootstrap } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
 import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission, withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
@@ -162,7 +163,8 @@ export function readPluginTaskError(error: unknown): PluginTaskOperationErrorMet
 
 export function isSettledReadyRunnerState(state: Record<string, unknown>): boolean {
   const commands = state.processedCommands;
-  return state.schema === "paperclip.runner.durable.state.v1" && state.lifecycle === "ready" &&
+  return state.schema === "paperclip.runner.durable.state.v1" &&
+    (state.lifecycle === "ready" || runnerStateRequestsFreshBootstrap(state)) &&
     Array.isArray(state.outbox) && state.outbox.length === 0 && Number.isSafeInteger(state.nextSourceSeq) &&
     Number(state.nextSourceSeq) > 0 && state.ackedSourceSeq === Number(state.nextSourceSeq) - 1 &&
     state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null && state.warmTransition == null &&
@@ -773,7 +775,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       return parsed;
     }
     if (stoppedSourceCheckpoint && parsed.kind === "state" && isSettledReadyRunnerState(parsed.state)) {
-      parsed.state = { ...parsed.state, lifecycle: "suspended" };
+      parsed.state = {
+        ...parsed.state,
+        lifecycle: "suspended",
+        ...(parsed.state.recoverableFailure !== undefined ? { recoverableFailure: null } : {}),
+      };
     }
     if (portableCheckpoint && operation.kind === "read_state" || portableAttachment && operation.kind === "prepare") {
       const identity = operation.kind === "read_state" ? operation.identity : operation.priorIdentity;

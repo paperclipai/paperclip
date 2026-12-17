@@ -80,7 +80,10 @@ import {
 import { assertAttachedPortableTask, readyPortableTaskSource, unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
 import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
-import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from "./plugin-runner-task.js";
+import {
+  createPluginRunnerTaskOwner,
+  verifyPluginRunnerTaskReattachment,
+} from "./plugin-runner-task.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
@@ -258,6 +261,7 @@ import {
   createNativeSessionBackend,
   createRunnerdCodexTransport,
   executeNativeSession,
+  runnerProviderSupportsHostParking,
   applyNativeSessionGoalControl,
   inspectStagedRunAttachment,
   inspectReconcilableSuspendReceiptState,
@@ -12883,7 +12887,13 @@ async function executePaperclipNativeSessionAttempt(
       }) ?? undefined;
       if (remoteWarmRecovery) {
         const releasedSource = portableSource?.identity
-          ?? (pluginTaskDescription?.releaseResumeVersion === 1 ? releasedDurableIdentity(identity) : undefined);
+          ?? (pluginTaskDescription?.releaseResumeVersion === 1
+            && runnerProviderSupportsHostParking({
+              provider: input.execution.provider,
+              driverKind: input.execution.session.driverKind,
+            })
+            ? releasedDurableIdentity(identity)
+            : undefined);
         remoteWarmRecovery.releasedSource = releasedSource;
         if (releasedSource) {
           const header = await loadNativeRunnerCheckpointHeader(input.db, remoteWarmRecovery.previousExecution.binding).catch((error: unknown) => {
@@ -19760,7 +19770,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runId: prior.runId, normalizedSessionId: prior.normalizedSessionId,
         turnId: prior.turnId ?? "", itemId: prior.itemId ?? "",
       } : undefined), projectAuthCheckVersion: description.projectAuthCheckVersion, task: pluginTask, projectIds: remoteTarget.runnerTaskProjectIds ?? [],
-      harness, resumeFrom, priorIdentity: prior ? {
+      harness, acpxProfile: provider.kind === "acpx" ? provider.profile : undefined, resumeFrom, priorIdentity: prior ? {
         runnerInstanceId: prior.runnerInstanceId, environmentLeaseId: prior.environmentLeaseId,
         runId: prior.runId, normalizedSessionId: prior.normalizedSessionId,
         turnId: typeof prior.turnId === "string" ? prior.turnId : "",
