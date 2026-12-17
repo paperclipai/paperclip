@@ -844,9 +844,9 @@ describe("AgentConfigForm session replay masking", () => {
     await flushReact();
 
     // All three consumers (AgentConfigForm, useConnectionModels, AiConnectionField)
-    // share the same ["ai-connections", companyId, agentId] query key.
+    // share the same canonical ["ai-connections", companyId] query key.
     expect(listConnectionsSpy).toHaveBeenCalledTimes(1);
-    expect(listConnectionsSpy).toHaveBeenCalledWith("company-1", "agent-copilot-1");
+    expect(listConnectionsSpy).toHaveBeenCalledWith("company-1");
 
     // Account-bound catalog must not fire a second adapterModels request via mount useEffect.
     expect(mockAgentsApi.adapterModels).toHaveBeenCalledTimes(1);
@@ -932,5 +932,59 @@ describe("AgentConfigForm session replay masking", () => {
 
     expect(mockAgentsApi.adapterModels).not.toHaveBeenCalled();
     expect(listConnectionsSpy.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it("fetches the acpxAgent catalog instead of reusing parent externalModels for paperclip_runner acpx grok agents", async () => {
+    vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+    });
+    mockAgentsApi.adapterModels.mockClear();
+    mockAgentsApi.adapterModels.mockResolvedValue([{ id: "grok-4", label: "Grok 4" }]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const agent = makeAgent({
+      id: "agent-grok-1",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "grok" },
+      defaultEnvironmentId: null,
+      runtimeConfig: {},
+    });
+    const parentClaudeModels = [{ id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" }];
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={agent}
+                adapterModels={parentClaudeModels}
+                onSave={vi.fn()}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith(
+      "company-1",
+      "grok_local",
+      expect.objectContaining({
+        provider: "acpx",
+        acpxAgent: "grok",
+      }),
+    );
   });
 });

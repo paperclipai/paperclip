@@ -508,6 +508,20 @@ describe("useRecentTaskOpenWarmup", () => {
     }
   });
 
+  it("automatically gates non-task navigationKey routes even when enabled is omitted (default sidebar path)", async () => {
+    render({ tasks: tasks(4), navigationKey: "/ACME/agents/agent-1/permissions" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    render({ tasks: tasks(4), navigationKey: "/ACME/records/marketing/campaigns" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    render({ tasks: tasks(4), navigationKey: "/ACME/issues?view=mine" });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+  });
+
   it("gates automatic sidebar warmup strictly to task-focused routes", () => {
     for (const path of [
       "/issues",

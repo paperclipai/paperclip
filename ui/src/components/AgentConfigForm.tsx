@@ -1194,8 +1194,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const cloudHarnessAllowed = !cloud || harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
   const aiAccounts = useQuery({
-    queryKey: ["ai-connections", selectedCompanyId, isCreate ? undefined : props.agent.id],
-    queryFn: () => aiConnectionsApi.list(selectedCompanyId!, isCreate ? undefined : props.agent.id),
+    queryKey: ["ai-connections", selectedCompanyId],
+    queryFn: () => aiConnectionsApi.list(selectedCompanyId!),
     enabled: !isCreate && Boolean(selectedCompanyId && currentAiConnection),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -1235,7 +1235,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     isExternalRunner || !cloudHarnessAllowed ? null : selectedCompanyId,
     isCreate ? undefined : modelAiBinding,
     aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent),
-    isCreate ? undefined : props.agent.id,
   );
   // Fetch adapter models for the effective provider, including unsaved changes.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
@@ -1247,6 +1246,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const canReuseExternalModels = !isCreate
     && externalModels !== undefined
     && !accountBoundCatalog
+    && !runnerAcpxAgent
     && adapterType === props.agent.adapterType
     && modelProvider === savedAgentCatalogProvider
     && !(currentDefaultEnvironmentId || null);

@@ -509,4 +509,50 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       }),
     );
   });
+
+  it("keeps records loaded when switching fallback layout between Table and Board with no saved views", async () => {
+    const sampleRecord = {
+      id: "rec-fallback-1",
+      companyId: "company-1",
+      databaseId: SAMPLE_DATABASE.id,
+      recordKey: "fallback-1",
+      title: "Fallback Item",
+      properties: { status: "ready" },
+      position: 0,
+      generation: 1,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    mockRecordsApi.getDatabase.mockResolvedValue({
+      ...SAMPLE_DATABASE,
+      views: [],
+    });
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: [sampleRecord],
+      nextCursor: null,
+    });
+    mockRecordsApi.queryRecords.mockClear();
+
+    await renderDatabasePage("/records/connectors?view=table");
+    expect(latestSearch).toBe("?view=table");
+    expect(container.textContent).toContain("Fallback Item");
+
+    const boardButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Board",
+    );
+    expect(boardButton).toBeDefined();
+
+    await act(async () => {
+      boardButton!.click();
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    expect(latestSearch).toBe("?view=board");
+    expect(container.textContent).toContain("Fallback Item");
+  });
 });

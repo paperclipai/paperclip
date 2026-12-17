@@ -26,9 +26,10 @@ const TASK_FOCUSED_WARMUP_ROUTE_ROOTS = new Set([
  * or focus via `RecentTaskNavItem`.
  */
 export function isTaskFocusedWarmupRoute(pathname: string): boolean {
-  const segments = pathname.split("/").filter(Boolean);
+  const cleanPath = pathname.split(/[?#]/, 1)[0] ?? "";
+  const segments = cleanPath.split("/").filter(Boolean);
   if (segments.length === 0) return false;
-  const hasCompanyPrefix = extractCompanyPrefixFromPath(pathname) !== null;
+  const hasCompanyPrefix = extractCompanyPrefixFromPath(cleanPath) !== null;
   const routeRoot = (hasCompanyPrefix ? segments[1] : segments[0])?.toLowerCase();
   return routeRoot ? TASK_FOCUSED_WARMUP_ROUTE_ROOTS.has(routeRoot) : false;
 }
@@ -70,7 +71,7 @@ export function useRecentTaskOpenWarmup({
   userId,
   tasks,
   navigationKey,
-  enabled = true,
+  enabled,
 }: {
   companyId: string | null | undefined;
   userId: string | null | undefined;
@@ -78,9 +79,11 @@ export function useRecentTaskOpenWarmup({
   navigationKey?: string;
   enabled?: boolean;
 }) {
+  const effectiveEnabled =
+    enabled ?? (navigationKey !== undefined ? isTaskFocusedWarmupRoute(navigationKey) : true);
   const queryClient = useQueryClient();
   const hasTasks = tasks.length > 0;
-  useWarmTaskDetailCode(enabled && hasTasks);
+  useWarmTaskDetailCode(effectiveEnabled && hasTasks);
   const topTasks = tasks.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
   const topTasksKey = JSON.stringify(topTasks.map(task => [task.id, task.identifier]));
   const scopeKey = `${companyId ?? ""}|${userId ?? ""}|${topTasksKey}`;
@@ -97,7 +100,7 @@ export function useRecentTaskOpenWarmup({
   const cleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    if (!enabled || !companyId || !hasTasks || typeof window.requestAnimationFrame !== "function") {
+    if (!effectiveEnabled || !companyId || !hasTasks || typeof window.requestAnimationFrame !== "function") {
       cleanupRef.current?.();
       cleanupRef.current = null;
       scheduledRef.current = null;
@@ -140,7 +143,7 @@ export function useRecentTaskOpenWarmup({
         return currentTargets;
       },
     });
-  }, [companyId, enabled, hasTasks, queryClient, scopeKey, navigationKey]);
+  }, [companyId, effectiveEnabled, hasTasks, queryClient, scopeKey, navigationKey]);
 
   useEffect(() => {
     return () => {

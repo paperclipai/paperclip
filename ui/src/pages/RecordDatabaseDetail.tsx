@@ -192,15 +192,19 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [setSearchParams],
   );
 
+  const commitAppliedView = useCallback((databaseId: string, viewToken: string) => {
+    const nextAppliedView = { databaseId, viewToken };
+    lastAppliedViewRef.current = nextAppliedView;
+    setAppliedView(nextAppliedView);
+  }, []);
+
   const applyResolvedView = useCallback(
     (
       databaseId: string,
       resolved: ResolvedRecordDatabaseView,
       options?: { replaceUrl?: boolean; skipUrlSync?: boolean },
     ) => {
-      const nextAppliedView = { databaseId, viewToken: resolved.token };
-      lastAppliedViewRef.current = nextAppliedView;
-      setAppliedView(nextAppliedView);
+      commitAppliedView(databaseId, resolved.token);
       if (resolved.kind === "saved") {
         const { view } = resolved;
         setActiveViewId(view.id);
@@ -228,7 +232,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         syncViewInUrl(resolved.token, options?.replaceUrl ?? true);
       }
     },
-    [syncViewInUrl],
+    [commitAppliedView, syncViewInUrl],
   );
 
   const resolvedView = useMemo(() => {
@@ -717,7 +721,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         setBoardGroupColOverride(groupId);
       }
       if (database) {
-        lastAppliedViewRef.current = { databaseId: database.id, viewToken: nextLayout };
+        commitAppliedView(database.id, nextLayout);
         persistLastRecordDatabaseView(database.id, nextLayout);
         syncViewInUrl(nextLayout, false);
       }
@@ -726,6 +730,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       activeBoardGroupColumn?.id,
       activeSavedView,
       canManageSchema,
+      commitAppliedView,
       database,
       groupableColumns,
       syncViewInUrl,
