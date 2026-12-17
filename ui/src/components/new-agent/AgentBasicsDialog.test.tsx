@@ -84,15 +84,8 @@ vi.mock("@/api/ai-connections", () => ({
   },
 }));
 vi.mock("@/api/health", () => ({ healthApi: { get: mocks.healthGet } }));
-vi.mock("../onboarding/SavedProviderKeySelect", () => ({
-  SavedProviderKeySelect: () => null,
-  useSavedProviderKeys: () => ({
-    options: [],
-    subscriptions: [],
-    loading: false,
-    error: false,
-    storedLogin: { data: undefined, isPending: false, isError: false, isFetching: false },
-  }),
+vi.mock("@/api/secrets", () => ({
+  secretsApi: { list: async () => [], listMyUserSecrets: async () => [] },
 }));
 
 let root: Root;
@@ -116,6 +109,7 @@ function findButton(label: string) {
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listAdapters.mockResolvedValue([
+    { type: "codex_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     { type: "claude_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     { type: "opencode_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     {
@@ -329,6 +323,46 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
         }),
       }),
     );
+  });
+
+  it("hires with the default OpenAI subscription while the login computer prepares", async () => {
+    const draft = await mocks.getAgent("draft-codex");
+    mocks.getAgent.mockResolvedValue({ ...draft, adapterType: "codex_local", lifecycleState: "preparing" });
+    mocks.listAiConnections.mockResolvedValue({
+      currentUserId: "u1",
+      canManageConnections: true,
+      pluginProviders: [],
+      connections: [{
+        id: "connection-1", companyId: "company-1", grantId: "grant-1", name: "OpenAI",
+        provider: "openai", method: "subscription", status: "connected",
+        ownership: "personal", ownerUserId: "u1", isDefault: true,
+      }],
+    });
+    const onComplete = vi.fn();
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={makeClient()}>
+          <AgentBasicsDialog
+            open
+            setupAgentId="draft-codex"
+            initialName="Nova"
+            initialAdapter="codex_local"
+            initialStep="connect"
+            onClose={() => {}}
+            onComplete={onComplete}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(false));
+    expect(document.querySelector("[data-login-card]")).toBeNull();
+    flushSync(() => findButton("Use saved subscription")!.click());
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+    expect(mocks.hireAgent.mock.calls[0]![1].runtimeConfig.aiConnection).toMatchObject({
+      provider: "openai", method: "subscription", mode: "responsible_user",
+    });
+    expect(mocks.createAiConnection).not.toHaveBeenCalled();
   });
 
   it("preserves saved model, harness settings, and non-auth env vars when resuming a core-provider draft", async () => {

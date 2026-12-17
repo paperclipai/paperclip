@@ -376,8 +376,7 @@ export function AgentBasicsDialog({
       !settings.isPending &&
       !experimental.isPending &&
       !general.isPending &&
-      !caps.isPending &&
-      !preparingComputer,
+      !caps.isPending,
   );
 
   async function retryLoginComputer() {
