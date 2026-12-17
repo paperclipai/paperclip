@@ -146,6 +146,7 @@ describe("instance settings service", () => {
       enableMemoryConnectors: false,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
+      enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
       enableConferenceRoomChat: false,
       enableClassicTaskInterface: false,
@@ -177,6 +178,7 @@ describe("instance settings service", () => {
       enableAntigravitySwarm: false,
       enableRunnerPreviewIngress: false,
       enableWorktreeRunExecution: false,
+      enableInteractiveDecisionViews: false,
       worktreeRunExecutionActivatedAt: null,
       worktreeRunExecutionActivationInstanceId: null,
     });

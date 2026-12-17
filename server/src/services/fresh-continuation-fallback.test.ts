@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
-  activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
+  activityLog, agentWakeupRequests, agents, approvals, authUsers, chatActions, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
 } from "@paperclipai/db";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
@@ -20,6 +20,8 @@ import {
   continueFreshInTransaction, expediteFreshContinuationChecks, freshContinuationNote, heldExecutionsAwaitingFreshContinuation, runsAwaitingSystemContinuation, nextFreshContinuationCheckAt, recordFreshContinuationCheck, FRESH_CONTINUATION_PENDING_BOUND_MS, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS,
 } from "./fresh-continuation-fallback.js";
 import { heartbeatService } from "./heartbeat.js";
+import { logger } from "../middleware/logger.js";
+import { seedGitHubReviewWait } from "../__tests__/helpers/github-review-wait.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { currentProcessSpaceHash, observedProcessStartedAt } from "./controller-process-identity.js";
 import { executionControlSchedule } from "./execution-control-work.js";
@@ -175,6 +177,65 @@ suite("fresh-continuation fallback", () => {
     const hold = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!)))[0]!;
     expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
     expect(hold.evidence.automaticRecovery).toBeUndefined();
+    await expectOneFreshSuccessor(f);
+  }, 60_000);
+
+  // paperclip.staging, 2026-12-13: a replacement GitHub review
+  // cancelled the task's run, and saved-work recovery of that run's unsaved
+  // files ended with the files permanently lost (its sandbox was gone). The
+  // task's next run then ended in a restart, and Paperclip recorded its fresh
+  // continuation, but the older run's lost-files hold withheld that
+  // continuation: no run and no Retry for days.
+  it.each(["issued", "failed"] as const)("names the reason while saved chat input (%s) holds a continuation", async status => {
+    const chat = await seedGitHubReviewWait(db, { companyId, agentId });
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted" });
+    await settleUnrecoverableExecutions(db);
+    const id = randomUUID();
+    await db.insert(chatActions).values({ id, companyId, endpointId: chat.endpointId, conversationId: chat.conversationId, kind: "inbound_wakeup",
+      providerActionId: id, status, payload: { issueId: f.issueId, agentId, sessionGeneration: 1, text: "private message" } });
+    const warn = vi.spyOn(logger, "warn");
+    onTestFinished(() => warn.mockRestore());
+    await occupySlot();
+    await deliver();
+    expect(await successors(f.runId)).toHaveLength(0);
+    const refusals = warn.mock.calls.filter(([, message]) => message === "Reconciled execution continuation remains pending for retry");
+    expect(refusals[0]?.[0]).toEqual({ recoveryActionId: expect.any(String), issueId: f.issueId, refusalType: "HttpError",
+      refusalCode: "chat_inbound_wakeup_unadmitted" });
+    expect(JSON.stringify(refusals)).not.toContain("private message");
+    await db.update(chatActions).set({ status: "processed" }).where(eq(chatActions.id, id));
+    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt'` });
+    await deliver();
+    expect(await successors(f.runId)).toHaveLength(1);
+  });
+
+  it("delivers a newer run's continuation past an older run's lost-files hold", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked",
+      error: "native_interruption_deadline_exceeded" });
+    const [newer] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const olderRunId = randomUUID(), leaseId = randomUUID();
+    const createdAt = new Date(newer!.createdAt.getTime() - 8 * 60_000), finishedAt = new Date(createdAt.getTime() + 5 * 60_000);
+    await db.insert(heartbeatRuns).values({ id: olderRunId, companyId, agentId, invocationSource: "assignment", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "cancelled", errorCode: "github_review_superseded",
+      createdAt, startedAt: new Date(createdAt.getTime() + 60_000), finishedAt, responsibleUserId: userId,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned" },
+      resultJson: { stopReason: "cancelled", workspaceRestoreFailure: "restore_failed",
+        nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId: olderRunId, companyId, dispatchState: "acknowledged" } } });
+    const lost = "Paperclip cannot recover the unsaved files from the previous run: the saved files are no longer available where the run recorded them.";
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      status: "resolved", outcome: "blocked", resolvedAt: finishedAt, ownerType: "board",
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${olderRunId}`, nextAction: lost,
+      createdAt: finishedAt,
+      evidence: { runId: olderRunId, originalFailureCode: "github_review_superseded", continuationDelivery: "invalidated",
+        systemRecovery: { ...createSystemRecovery(olderRunId), state: "exhausted", attempts: 1, revision: 2,
+          firstFailureAt: finishedAt.getTime(),
+          failure: { code: "source_unavailable", retryClass: "use_alternative_strategy", evidenceFingerprint: "a".repeat(64) } },
+        automaticRecovery: { runId: olderRunId, policy: "preserve_without_replay_v1", replay: "blocked",
+          recordedAt: finishedAt.toISOString(), actionOutcome: "unknown" },
+        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: olderRunId, stage: "verifying_stop", status: "blocked",
+          attempt: 1, attemptLimit: 6, retryable: true, requestIds: [], message: lost },
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] } } });
+    await settleUnrecoverableExecutions(db);
     await expectOneFreshSuccessor(f);
   }, 60_000);
 

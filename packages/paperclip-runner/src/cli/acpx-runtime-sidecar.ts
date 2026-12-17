@@ -34,7 +34,7 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
 import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
@@ -432,6 +432,10 @@ async function dispatch(
       processGroupId: null,
       startedAt: new Date().toISOString(),
     });
+    const bootstrapTiming = openedHost.bootstrapTiming?.();
+    if (bootstrapTiming) {
+      diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),
@@ -771,7 +775,10 @@ function createRuntimeEventStep(
   const piMessages = initializedAgent === "pi" ? createPiMessageProjection<AcpRuntimeEvent>() : null;
   const kimiMessages = initializedAgent === "kimi" ? createKimiMessageProjection<AcpRuntimeEvent>() : null;
   const normalizeMessage = kimiMessages ? kimiMessages.normalize : piMessages ? piMessages.normalize : initializedAgent === "grok"
-    ? createGrokMessageNormalizer<AcpRuntimeEvent>() : (event: AcpRuntimeEvent) => event;
+    ? createGrokMessageNormalizer<AcpRuntimeEvent>()
+    : initializedAgent === "antigravity"
+      ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
+      : (event: AcpRuntimeEvent) => event;
   // Claude subagent lineage reads the bounded `_meta` and `rawInput` before
   // they are dropped at this boundary. Only display data leaves: a
   // schema-checked delegation rich event and a child tool's parent id.

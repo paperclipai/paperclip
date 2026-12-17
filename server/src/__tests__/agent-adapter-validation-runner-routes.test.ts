@@ -412,6 +412,111 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     });
   });
 
+  it("drops Grok-specific settings when switching a Paperclip Runner agent from Grok to Codex", async () => {
+    const existing = await mockAgentService.getById();
+    mockAgentService.getById.mockResolvedValue({
+      ...existing,
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        acpxPermissionMode: "approve-all",
+        lifecycleMode: "per_turn",
+        cwd: "/workspace/project",
+      },
+    });
+    const app = await createApp();
+    const res = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+      .send({
+        adapterType: "codex_local",
+        runner: "auto",
+        adapterConfig: { timeoutSec: 0, graceSec: 15, search: false, fastMode: false },
+      }));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const saved = mockAgentService.update.mock.calls.at(-1)?.[1];
+    expect(saved).toMatchObject({
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "codex",
+        cwd: "/workspace/project",
+        timeoutSec: 0,
+        graceSec: 15,
+      },
+    });
+    expect(saved.adapterConfig).not.toHaveProperty("disableWebSearch");
+    expect(saved.adapterConfig).not.toHaveProperty("acpxAgent");
+    expect(saved.adapterConfig).not.toHaveProperty("acpxPermissionMode");
+    expect(saved.adapterConfig.model).not.toBe("grok-4.7");
+  });
+
+  it("drops Grok-specific settings when switching a Paperclip Runner agent to another ACPX agent via adapterType", async () => {
+    const existing = await mockAgentService.getById();
+    mockAgentService.getById.mockResolvedValue({
+      ...existing,
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        cwd: "/workspace/project",
+      },
+    });
+    const app = await createApp();
+    const res = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+      .send({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+      }));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const saved = mockAgentService.update.mock.calls.at(-1)?.[1];
+    expect(saved).toMatchObject({
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "claude",
+        model: "claude-sonnet-4-6",
+        cwd: "/workspace/project",
+      },
+    });
+    expect(saved.adapterConfig).not.toHaveProperty("disableWebSearch");
+  });
+
+  it("preserves Grok settings on partial paperclip_runner PATCH that omits acpxAgent", async () => {
+    const existing = await mockAgentService.getById();
+    mockAgentService.getById.mockResolvedValue({
+      ...existing,
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        cwd: "/workspace/project",
+      },
+    });
+    const app = await createApp();
+    const res = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+      .send({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx" },
+      }));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const saved = mockAgentService.update.mock.calls.at(-1)?.[1];
+    expect(saved).toMatchObject({
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        cwd: "/workspace/project",
+      },
+    });
+  });
+
   it.each(["codex_local", "claude_local"])("upgrades an existing %s through runner selection with its saved settings", async adapterType => {
     const existing = await mockAgentService.getById();
     const env = { MIGRATION_MARKER: { type: "plain", value: "keep" } };

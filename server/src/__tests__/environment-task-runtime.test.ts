@@ -52,10 +52,26 @@ describe("stopped Runner checkpoint settlement", () => {
   const idle = () => ({ schema: "paperclip.runner.durable.state.v1", lifecycle: "ready", lastControllerCommandSeq: 7,
     ackedSourceSeq: 11, nextSourceSeq: 12, outbox: [] as unknown[], processedCommands: { done: { status: "completed" } } as Record<string, unknown>,
     pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null } as Record<string, unknown>);
-  it("treats only a ready journal at a fully settled cut as suspended", () => {
+  it("treats ready or fresh-bootstrap transport-exit journals at a fully settled cut as suspended", () => {
     expect(isSettledReadyRunnerState(idle())).toBe(true);
+    for (const recoverableFailure of [
+      "lease_expired_requires_bootstrap",
+      "transport_reconnect_deadline_exceeded",
+      "transport_reconnect_grace_exceeded",
+    ] as const) {
+      expect(
+        isSettledReadyRunnerState({ ...idle(), lifecycle: "recoverable_failure", recoverableFailure }),
+        recoverableFailure,
+      ).toBe(true);
+      expect(
+        isSettledReadyRunnerState({ ...idle(), lifecycle: "recoverable_failure", recoverableFailure, outbox: [{ sourceSeq: 12 }] }),
+        `${recoverableFailure} with pending outbox`,
+      ).toBe(false);
+    }
     for (const change of [
-      { lifecycle: "suspended" }, { lifecycle: "recoverable_failure" }, { lifecycle: "backpressure" }, { schema: "unknown" },
+      { lifecycle: "suspended" }, { lifecycle: "recoverable_failure" },
+      { lifecycle: "recoverable_failure", recoverableFailure: "provider_failed" },
+      { lifecycle: "backpressure" }, { schema: "unknown" },
       { outbox: [{ sourceSeq: 12 }] }, { outbox: undefined }, { ackedSourceSeq: 10 }, { nextSourceSeq: 0 }, { nextSourceSeq: undefined },
       { processedCommands: { turn: { status: "pending" } } }, { processedCommands: { turn: { status: "indeterminate" } } },
       { processedCommands: { turn: {} } }, { processedCommands: undefined }, { processedCommands: [] },
@@ -112,7 +128,15 @@ describe("plugin-provided Runner execution", () => {
     release();
     const result = await checked;
     if (preparationStopped) { expect(result).toEqual({ value: "completed", error: null }); expect(operations).toEqual(["stop", "status", "complete"]); }
-    else { expect(result.error?.message).toContain("termination is unconfirmed"); expect(fixture.sets).toContainEqual(expect.objectContaining({ status: "pending_cleanup", cleanupStatus: "failed" })); }
+    else {
+      expect(result.error?.message).toContain("termination is unconfirmed");
+      expect((result.error as { cleanupDiagnostic?: unknown })?.cleanupDiagnostic).toMatchObject({
+        stage: "status",
+        terminationConfirmed: false,
+        reason: "termination_unconfirmed",
+      });
+      expect(fixture.sets).toContainEqual(expect.objectContaining({ status: "pending_cleanup", cleanupStatus: "failed" }));
+    }
   });
   it.each([true, false])("checks startup preparation proof after resume observed the stop (%s)", async preparationStopped => {
     const value = row();

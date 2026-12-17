@@ -30,10 +30,15 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../contracts/runtime-context.js";
 import { createCodexTaskEnvelope } from "../../contracts/codex.js";
+import { openCodeProxyCompletionFeedback } from "../../cli/opencode-proxy-input.js";
 import { PRP_BLOCKER_ALREADY_REPORTED_MESSAGE, PRP_RESULT_ALREADY_ACCEPTED_MESSAGE } from "../../contracts/completion-result.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironmentProjection } from "../../configured-environment.js";
 import { createSanitizedOpenCodeRunnerEnvironment } from "../../live/runnerd-codex-transport.js";
 import { localIntegrityBoundaryGolden } from "../../../test-support/local-integrity-boundary-golden.js";
+import {
+  collectTurnEvents,
+  TURN_TERMINAL_EVENT_TYPES,
+} from "../../../test-support/opencode-chat-upstream.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import {
   OpenCodeServerDriver,
@@ -66,29 +71,6 @@ beforeAll(async () => {
   // Tests launch the fixture directly; it must not depend on run order.
   await chmod(fixture, 0o755);
 });
-
-const TURN_TERMINAL_EVENT_TYPES = new Set([
-  "turn.completed",
-  "turn.failed",
-  "turn.interrupted",
-  "turn.cancelled",
-]);
-
-/**
- * The session event stream stays open past a turn boundary so a session can
- * run more turns. Read one turn's events by stopping at its terminal event,
- * the same rule the production consumer applies.
- */
-async function collectTurnEvents(
-  events: AsyncIterable<PrpEvent>,
-): Promise<PrpEvent[]> {
-  const collected: PrpEvent[] = [];
-  for await (const event of events) {
-    collected.push(event);
-    if (TURN_TERMINAL_EVENT_TYPES.has(event.eventType)) break;
-  }
-  return collected;
-}
 
 function runtimeContext(
   skillRoot: string,
@@ -196,6 +178,63 @@ describe("OpenCodeServerDriver", () => {
         expect(errors[0]!.error).toHaveLength(8_192);
       }
     } finally { await session.close({ reason: "test" }); }
+  });
+
+  it("exports the original dispatch timestamps for a retained receipt beyond the tool cap", async () => {
+    const bodies: unknown[] = [];
+    const collector = createHttpServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      response.end("{}");
+    });
+    await new Promise<void>(resolve => collector.listen(0, "127.0.0.1", resolve));
+    const address = collector.address();
+    if (!address || typeof address === "string") throw new Error("collector did not bind");
+    const root = await mkdtemp(join(tmpdir(), "paperclip-late-review-timing-")); roots.push(root);
+    const start = Date.parse("2026-12-16T00:00:01.000Z");
+    const end = start + 125;
+    let now = start;
+    const receipt = "https://example.invalid/retained-review";
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", command: fixture, runtimeDirectory: root,
+      now: () => new Date(now),
+      environment: { PATH: process.env.PATH, PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`,
+        OTEL_LOG_TOOL_DETAILS: "1", OTEL_LOG_TOOL_CONTENT: "1" },
+      dynamicTools: [{ name: "paperclip_call_assigned_tool", inputSchema: { type: "object" } }],
+      dynamicToolHandler: async call => {
+        if ((call.arguments as { name: string }).name === "fixture_review") {
+          now = end;
+          return { paperclipRetainToolReceipt: true, receipt };
+        }
+        return { read: true };
+      },
+    });
+    let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
+    try {
+      session = await driver.openSession({ runId: "late-review", normalizedSessionId: "late-review", workingDirectory: root });
+      await session.startTurn({ message: { role: "user", text: "late-review-timing" } });
+      const events = await collectTurnEvents(session.events());
+      expect(events.at(-1)?.eventType).toBe("turn.completed");
+      await session.close({ reason: "test complete" });
+      session = undefined;
+
+      expect(bodies).toHaveLength(1);
+      const body = bodies[0] as { resourceSpans: Array<{ scopeSpans: Array<{ spans: unknown[] }> }> };
+      const spans = body.resourceSpans[0]!.scopeSpans[0]!.spans;
+      expect(spans).toHaveLength(65);
+      expect(spans.find(span => JSON.stringify(span).includes(receipt))).toMatchObject({
+        name: "tool paperclip_call_assigned_tool",
+        startTimeUnixNano: String(BigInt(start) * 1_000_000n),
+        endTimeUnixNano: String(BigInt(end) * 1_000_000n),
+        status: { code: 1 },
+      });
+    } finally {
+      await session?.close({ reason: "test cleanup" });
+      collector.closeAllConnections();
+      await new Promise<void>(resolve => collector.close(() => resolve()));
+    }
   });
 
   it.each(["1", "0"])("exports safe dispatch argument diagnostics with tool content=%s", async capture => {
@@ -4154,6 +4193,61 @@ describe("OpenCodeServerDriver", () => {
     } finally {
       releaseFeedback();
       await session.close({ reason: "test complete" });
+    }
+  });
+
+  it("exports a stopped finish dispatch without accepting the report", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-stopped-report-"));
+    roots.push(root);
+    const batches: any[] = [];
+    const receiver = createHttpServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      batches.push(JSON.parse(Buffer.concat(chunks).toString()));
+      response.end("{}");
+    });
+    await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve));
+    const address = receiver.address();
+    if (!address || typeof address === "string") throw new Error("collector did not bind");
+    let releaseFeedback!: () => void, feedbackStarted!: () => void;
+    const started = new Promise<void>(resolve => { feedbackStarted = resolve; });
+    const release = new Promise<void>(resolve => { releaseFeedback = resolve; });
+    const message = "Paperclip stopped the active provider turn";
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", runtimeDirectory: root, command: fixture,
+      environment: {
+        PATH: process.env.PATH, PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`,
+        OTEL_LOG_TOOL_DETAILS: "1",
+      },
+      completionFeedback: openCodeProxyCompletionFeedback(async () => {
+        feedbackStarted();
+        await release;
+        return { success: false, outcome: "cancelled", contentItems: [{ type: "inputText", text: message }] };
+      }),
+    });
+    let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
+    try {
+      session = await driver.openSession({ runId: "stopped-report", normalizedSessionId: "stopped-report", workingDirectory: root });
+      const turn = await session.startTurn({ message: { role: "user", text: "completion-feedback" } });
+      await started;
+      const stopping = session.interrupt!({ turnId: turn.turnId });
+      releaseFeedback();
+      await stopping;
+      expect((await session.snapshot()).semanticResult).toBeNull();
+      await session.close({ reason: "test complete" });
+      session = undefined;
+      const spans = batches.flatMap(batch => batch.resourceSpans[0].scopeSpans[0].spans);
+      expect(spans).toContainEqual(expect.objectContaining({
+        name: "tool paperclip_finish", status: { code: 0 },
+        attributes: expect.arrayContaining([{ key: "paperclip.tool.outcome", value: { stringValue: "cancelled" } }]),
+      }));
+    } finally {
+      releaseFeedback();
+      await session?.close({ reason: "test cleanup" });
+      receiver.closeAllConnections();
+      await new Promise<void>(resolve => receiver.close(() => resolve()));
     }
   });
 

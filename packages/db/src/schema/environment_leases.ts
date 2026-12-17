@@ -61,5 +61,34 @@ export const environmentLeases = pgTable(
       .on(sql`(${table.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256')`)
       .where(sql`(${table.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256') is not null`)
       .concurrently(),
+    legacyShutdownPendingIdx: index("environment_leases_legacy_shutdown_pending_idx")
+      .on(table.id)
+      .where(sql`${table.metadata}->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'`)
+      .concurrently(),
+    liveStatusIdIdx: index("environment_leases_live_status_id_idx")
+      .on(table.status, table.id)
+      .where(sql`${table.status} not in ('released', 'expired', 'failed')`)
+      .concurrently(),
+    retainedOrphanCandidateIdx: index("environment_leases_retained_orphan_candidate_idx")
+      .on(table.id)
+      .where(sql`${table.cleanupStatus} = 'success'
+        and ${table.heartbeatRunId} is not null
+        and ${table.provider} is not null
+        and ${table.providerLeaseId} is not null
+        and ((${table.status} = 'released' and ${table.leasePolicy} = 'ephemeral'
+          and ${table.metadata} ? 'orphanedRunLeaseRecovery'
+          and ${table.metadata} ? 'sandboxStopAndRetainReceipt')
+        or (${table.leasePolicy} = 'reuse_by_environment' and ${table.status} in ('released', 'failed')
+          and ${table.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped')
+        or (${table.status} = 'retained' and ${table.leasePolicy} = 'reuse_by_environment'
+          and ${table.executionWorkspaceId} is not null))`)
+      .concurrently(),
+    orphanLoginIdx: index("environment_leases_orphan_login_idx")
+      .on(table.id)
+      .where(sql`(${table.status} = 'active' or ${table.cleanupStatus} = 'failed')
+        and ${table.environmentId} is not null
+        and ${table.providerLeaseId} is not null
+        and jsonb_typeof(${table.metadata}->'adapterLoginSessionId') = 'string'`)
+      .concurrently(),
   }),
 );

@@ -15,6 +15,8 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -45,7 +47,7 @@ export function nativeToolContractFingerprintForTarget(
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: "paperclip.native-tool-contract.v20",
+        schema: "paperclip.native-tool-contract.v21",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -62,6 +64,7 @@ export function nativeToolContractFingerprintForTarget(
           structuredHumanInput:
             "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
+          runPaperclipScript: "always_advertised_standard_planning_ask.v1",
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -95,6 +98,7 @@ export function nativeToolContractFingerprintForTarget(
             version: 1,
           },
           { name: "request_human_input", version: 1 },
+          { name: "run_paperclip_script", version: 1 },
         ],
       }),
     )
@@ -110,6 +114,8 @@ export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
 export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompatible";
 /** The provider ended this run's session with a failed terminal. */
 const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
+const GITHUB_REVIEW_SUPERSEDED = "github_review_superseded";
+const NATIVE_RESTART_RECOVERY_BLOCKED = "native_restart_recovery_blocked";
 /**
  * `runnerProfileJson` key on a run whose result was accepted but whose
  * provider state backup was not saved. Its per-turn sandbox is released after
@@ -301,6 +307,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   RUNNER_REVISION_MISMATCH_CODE,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,
+  "native_continuation_requires_reconciliation",
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...WORKSPACE_STORAGE_RETRY_CODES,
 ]);
@@ -310,14 +317,18 @@ const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
 async function isUnstartedInheritedFollowUp(
   db: Db,
   input: NativeSessionResumeSelection,
-  run: { id: string; runtimeMode: string | null; status: string; processPid: number | null;
+  run: { id: string; runtimeMode: string | null; status: string; supersededByFreshContinuation: boolean; processPid: number | null;
     processGroupId: number | null; processStartedAt: Date | null; runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
 ): Promise<boolean> {
+  if (run.supersededByFreshContinuation) return false;
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) || run.processPid !== null ||
       run.processGroupId !== null || run.processStartedAt !== null || run.runnerProfileJson.nativeControllerRecovery != null ||
       identity.runId !== run.id || identity.sessionId !== input.normalizedSessionId || checkpoint.cursor !== null) return false;
+  const noOpenRequests = !Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0;
+  if (run.status === "failed" && checkpoint.activeTurnId == null && checkpoint.terminal == null && noOpenRequests
+    && await nativeRunNeverOpened(db, { ...input, runId: run.id })) return true;
   const [evidence] = await db.select({
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
     startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,
@@ -343,7 +354,7 @@ async function isUnstartedInheritedFollowUp(
     evidence?.sessionIdAfter === null &&
     checkpoint.activeTurnId == null &&
     checkpoint.terminal == null &&
-    (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
+    noOpenRequests &&
     PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence?.failureCode ?? "") &&
     !(await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: run.id }));
   const unstarted = run.status === "cancelled"
@@ -412,6 +423,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       runtimeMode: heartbeatRuns.runtimeMode,
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
+      supersededByFreshContinuation: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
@@ -679,6 +691,7 @@ export function rebindNativeSessionCheckpoint(input: {
     agentId: string;
     nativeSessionId: string | null;
     errorCode?: string | null;
+    supersededByFreshContinuation?: boolean;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -701,6 +714,9 @@ export function rebindNativeSessionCheckpoint(input: {
   // Resuming would fail every later follow-up, so start fresh in the same
   // workspace, as that recovery does.
   if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return null;
+  if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
+  if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
+  if (input.previousRun.supersededByFreshContinuation === true) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.

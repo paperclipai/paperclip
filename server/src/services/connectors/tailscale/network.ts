@@ -3,11 +3,26 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { logger } from "../../../middleware/logger.js";
 import { parseTailscaleLoginStatus, type TailscaleLoginStatus } from "./device-login-status.js";
 
 const exec = promisify(execFile);
 const STATE_PREFIX = "paperclip-tailscale-state-v1:";
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
+const MIN_TAILSCALE_MTU = 576;
+const MAX_TAILSCALE_MTU = 1500;
+
+export function parseTailscaleMtu(raw: string | undefined): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const message = `Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between ${MIN_TAILSCALE_MTU} and ${MAX_TAILSCALE_MTU}`;
+  if (!/^\d+$/.test(trimmed)) throw new Error(message);
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < MIN_TAILSCALE_MTU || value > MAX_TAILSCALE_MTU) {
+    throw new Error(message);
+  }
+  return value;
+}
 
 export function isTailscaleNodeState(value: string): boolean {
   return value.startsWith(STATE_PREFIX);
@@ -75,6 +90,16 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
     if (state && (state.length > MAX_STATE_BYTES || !state.length)) throw new Error("Invalid state");
     if (state) JSON.parse(state.toString("utf8"));
     if (!restored && (!input.credential || input.credential.length > 4096 || /\s/.test(input.credential))) throw new Error("Invalid authorization token");
+    let mtu: number | undefined;
+    try {
+      mtu = parseTailscaleMtu(process.env.PAPERCLIP_TAILSCALE_MTU);
+    } catch (error) {
+      logger.error(
+        { envVar: "PAPERCLIP_TAILSCALE_MTU", min: MIN_TAILSCALE_MTU, max: MAX_TAILSCALE_MTU },
+        `Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between ${MIN_TAILSCALE_MTU} and ${MAX_TAILSCALE_MTU}`,
+      );
+      throw error;
+    }
 
     let dir: string | undefined;
     let statePath: string | undefined;
@@ -140,8 +165,10 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
     if (connection.closed) throw new Error("Tailscale stopped");
     const daemonCommand = commands.daemon ?? (process.env.PAPERCLIP_TAILSCALED?.trim() || "tailscaled");
     const cliCommand = commands.cli ?? (process.env.PAPERCLIP_TAILSCALE_CLI?.trim() || "tailscale");
+    const daemonEnv = mtu === undefined ? undefined : { ...process.env, TS_DEBUG_MTU: String(mtu) };
     const child = spawn(daemonCommand, ["--tun=userspace-networking", "--port=0", `--socket=${socket}`, `--state=${statePath}`, `--statedir=${dir}`], {
       stdio: "ignore",
+      ...(daemonEnv ? { env: daemonEnv } : {}),
     });
     connection.child = child;
     let failed = false;

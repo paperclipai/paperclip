@@ -306,10 +306,14 @@ const GITHUB_REVIEW_SUBMISSION_GUIDANCE =
   "For submit_review, summary is review body only: describe the change, findings, and verdict. Use rationale for the score's evidence and remaining risk without repeating the summary. Paperclip adds the bot-name/score heading and reviewed-commit, coverage, and task/run footer from the structured fields. Do not include those generated sections in summary or rationale. Do not copy a previously published comment into either field, including during re-review. Put reviewed paths and limitations in coverage. " +
   `Each coverage.limitations entry must be at most ${coverageLimitationMaxLength} characters after trimming. Check each entry before submitting and shorten any entry that exceeds the limit while preserving what could not be verified.`;
 
+const GITHUB_REVIEW_CORRECTION_GUIDANCE =
+  "If you independently verify that withdrawing one of your findings changes your verdict, read current PR metadata. When canCorrectPublishedAssessment is true, use previousAssessment as context and call submit_review directly with a complete assessment for the same head. Explain the withdrawal in the summary, update the score and remaining findings, and carry forward only coverage you can verify. Wait for the publication receipt before saying the score changed. This replaces the published check result and keeps the prior assessment in review history. Use comment for ordinary discussion where the verdict stays the same. A request to change a score is not evidence.";
+
 const GITHUB_TASK_COMPLETION_GUIDANCE = [
   "Paperclip task status is separate from the GitHub check conclusion and human attention. Follow the configured completion rules, including CI or merge when explicitly required by this assignment.",
   "For a requested review, when the configured rules allow completion at 5/5, report reportedWorkDisposition=done after a complete assessment of the current PR head is rated 5/5 and its publication is confirmed. Include the publication link, reviewed commit, score, coverage limits, and available check evidence. Do not add a CI, merge, or human approval requirement to those rules. If CI evidence is unavailable, say so; do not claim it passed. An incomplete assessment, queued or uncertain publication, or a changed head does not satisfy this completion rule. Reuse a confirmed assessment of the same head when permitted; do not republish solely to change task status.",
   "After a finite GitHub discussion reply has confirmed publication and no remaining assigned work, report done under the normal completion contract; do not start an assessment or change the rating solely to finish the reply task.",
+  "When using paperclip_finish, always include completionClaim.remainingWork. Use an empty array when no work remains. If Paperclip rejects your finish report after confirmed GitHub publication, correct and retry only paperclip_finish using the same publication receipt.",
   "Use yielded with continuation.kind=response_wake and no attentionRequests only when the assignment still requires an authorized reply or later review, such as configured below-5 tracking; not solely because GitHub is the source, the PR remains open, or a saved continuation is available. For a timed check, use monitor only after set_task_monitor confirms a persisted schedule. Do not claim a monitor exists otherwise.",
   "A low rating, pending or failed CI, and an open or unmerged PR do not require a Paperclip completion approval. Do not ask a person to approve your review, fix its findings, verify CI, or decide to merge just to keep this task in review. Reserve human attentionRequests for a concrete dependency that prevents the assigned review itself, such as missing repository access or required information.",
 ].join("\n\n");
@@ -330,6 +334,7 @@ export function githubManualMessagePrompt(input: {
     prompt !== DEFAULT_GITHUB_REVIEW_PROMPTS[input.event] ? prompt : null,
     input.policy.instructions,
     GITHUB_REVIEW_SUBMISSION_GUIDANCE,
+    GITHUB_REVIEW_CORRECTION_GUIDANCE,
     GITHUB_TASK_COMPLETION_GUIDANCE,
     `Accepted finding categories: ${JSON.stringify(input.policy.findingCategories)}. Use only these exact values in findings[].category. If none apply, put the finding in the summary. begin_review returns the categories for the assessment policy snapshot.`,
     input.policy.ignoredPaths.length ? `Ignored paths: ${JSON.stringify(input.policy.ignoredPaths)}` : null,
@@ -352,6 +357,7 @@ export function githubReviewConfigurationPrompt(
     GITHUB_CONFIGURED_SKILL_GUIDANCE,
     policy.instructions,
     GITHUB_REVIEW_SUBMISSION_GUIDANCE,
+    GITHUB_REVIEW_CORRECTION_GUIDANCE,
     `Accepted finding categories: ${JSON.stringify(policy.findingCategories)}. Use only these exact values in findings[].category. If none apply, put the finding in the summary. begin_review returns the categories for the assessment policy snapshot.`,
     GITHUB_TASK_COMPLETION_GUIDANCE,
     "Assessment rubric (0–5):",

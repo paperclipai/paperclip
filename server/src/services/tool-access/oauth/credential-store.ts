@@ -1,3 +1,4 @@
+import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo, DbTransaction, ToolAccessMutationDb } from "../types.js";
 import { oauthConfig } from "./metadata.js";
@@ -19,6 +20,11 @@ export function actorForSecret(
   return undefined;
 }
 
+export type SavedOAuthClientSecretGrant = Pick<
+  typeof connectionGrants.$inferSelect,
+  "companyId" | "connectionId" | "kind" | "subjectUserId" | "status" | "credentialSecretRefs"
+>;
+
 export function createOAuthCredentialStore(db: Db, secrets: ReturnType<typeof secretService>) {
   /**
    * @param grantSecretRefs Secret refs held by a grant rather than the connection
@@ -34,18 +40,35 @@ async function syncCredentialBindings(
     await syncConnectionCredentialBindings(db, connection, grantSecretRefs, dbClient);
   }
 
-  async function annotateSavedOAuthClientSecret(connections: ToolConnection[], viewerUserId?: string) {
+  async function annotateSavedOAuthClientSecret(
+    connections: ToolConnection[],
+    viewerUserId?: string,
+    preloadedGrants?: readonly SavedOAuthClientSecretGrant[],
+  ) {
     const personal = connections.filter((connection) => connection.authKind === "oauth" && connection.credentialPolicy === "per_user");
+    const personalCompanyIds = new Set(personal.map((connection) => connection.companyId));
+    const personalConnectionIds = new Set(personal.map((connection) => connection.id));
     const grants = viewerUserId && personal.length > 0
-      ? await db.select({ connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs })
-        .from(connectionGrants)
-        .where(and(
-          inArray(connectionGrants.companyId, [...new Set(personal.map((connection) => connection.companyId))]),
-          inArray(connectionGrants.connectionId, personal.map((connection) => connection.id)),
-          eq(connectionGrants.kind, "user"),
-          eq(connectionGrants.subjectUserId, viewerUserId),
-          eq(connectionGrants.status, "active"),
-        ))
+      ? preloadedGrants !== undefined
+        ? preloadedGrants
+            .filter(
+              (grant) =>
+                personalCompanyIds.has(grant.companyId) &&
+                personalConnectionIds.has(grant.connectionId) &&
+                grant.kind === "user" &&
+                grant.subjectUserId === viewerUserId &&
+                grant.status === "active",
+            )
+            .map((grant) => ({ connectionId: grant.connectionId, refs: grant.credentialSecretRefs }))
+        : await db.select({ connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs })
+          .from(connectionGrants)
+          .where(and(
+            inArray(connectionGrants.companyId, [...personalCompanyIds]),
+            inArray(connectionGrants.connectionId, [...personalConnectionIds]),
+            eq(connectionGrants.kind, "user"),
+            eq(connectionGrants.subjectUserId, viewerUserId),
+            eq(connectionGrants.status, "active"),
+          ))
       : [];
     const savedPersonal = new Set(grants.filter((grant) => grant.refs.some((ref) => ref.configPath === "oauth.client_secret")).map((grant) => grant.connectionId));
     for (const connection of connections) {
@@ -114,6 +137,7 @@ async function syncCredentialBindings(
       : credentialSecretRefs.find(
           (ref) => ref.configPath === "oauth.client_secret",
         );
+    if (clientSecretRef) await assertCredentialDestination(db, connection);
     const clientSecret = clientSecretRef
       ? await secrets.resolveSecretValue(
           connection.companyId,

@@ -424,7 +424,7 @@ function runLeaseOwner(row: RunLeaseRow): RecordOwner {
 /** Shared path since Phase 2: replaces the "run terminal plus five minutes"
  * orphaned active lease sweep. */
 function runLeaseKind(): OwnableKind {
-  const where = and(eq(environmentLeases.status, "active"), isNotNull(environmentLeases.heartbeatRunId));
+  const where = and(sql`${environmentLeases.status} = 'active'`, isNotNull(environmentLeases.heartbeatRunId));
   const select = (db: Db) => db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId,
     heartbeatRunId: environmentLeases.heartbeatRunId, issueId: environmentLeases.issueId,
     metadata: environmentLeases.metadata, updatedAt: environmentLeases.updatedAt, runStatus: heartbeatRuns.status })
@@ -508,7 +508,7 @@ const PENDING_CLEANUP_OVERDUE_GRACE_MS = 2 * ENVIRONMENT_CLEANUP_RETRY_MS;
  * as a gap (I7), never released. Invariant 1 then measures only real gaps.
  */
 function pendingCleanupKind(): OwnableKind {
-  const where = and(eq(environmentLeases.status, "pending_cleanup"),
+  const where = and(sql`${environmentLeases.status} = 'pending_cleanup'`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`);
   // The first attempt of a settled orphan is due at once: the worker's "run
   // now" deadline is 0, so its due time is when the settle queued it (saved
@@ -850,8 +850,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   ownerGoneAttestable({
     // Shared path since Phase 2: a claimant proven gone ends its fence now.
     ...leaseKind("environment_teardown_claim", "Teardown claim (in-flight cleanup)", "ownership",
-      // Text compare: a malformed flag never makes the whole listing fail.
-      and(eq(environmentLeases.status, "pending_cleanup"),
+      and(sql`${environmentLeases.status} = 'pending_cleanup'`,
         sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'true'`),
       teardownClaimOwner),
     settle: settleEnvironmentTeardownClaim,
@@ -859,18 +858,14 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   }, versionLock(environmentLeases)),
   pendingCleanupKind(),
   leaseKind("environment_stop_and_retain_intent", "Stop-and-retain intent", "workspace_preservation",
-    and(eq(environmentLeases.status, "pending_cleanup"), sql`${environmentLeases.metadata} ? 'sandboxStopAndRetain'`),
+    and(sql`${environmentLeases.status} = 'pending_cleanup'`, sql`${environmentLeases.metadata} ? 'sandboxStopAndRetain'`),
     row => runOwner(row.heartbeatRunId)),
   leaseKind("environment_native_export_resume", "Native export resume (stop-only)", "workspace_preservation",
-    and(eq(environmentLeases.status, "pending_cleanup"), sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
+    and(sql`${environmentLeases.status} = 'pending_cleanup'`, sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
     row => runOwner(row.heartbeatRunId)),
   leaseKind("environment_retained_hold", "Retained / reusable hold", "workspace_preservation",
-    eq(environmentLeases.status, "retained"), () => ({ kind: "none" }), [1, 7]),
+    sql`${environmentLeases.status} = 'retained'`, () => ({ kind: "none" }), [1, 7]),
   {
-    // Shared path since Phase 2: a sandbox the orphaned-run-lease settle
-    // stopped and kept is destroyed once nothing references it. Only
-    // releasable orphans are listed, so a held one is never polled; its
-    // retention window end is a due time.
     ...leaseKind("environment_retained_orphan_sandbox", "Retained orphan sandbox", "workspace_preservation",
       releasableRetainedOrphanCondition(), row => runOwner(row.heartbeatRunId), [1]),
     settle: settleRetainedOrphanSandbox,
@@ -879,7 +874,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   spoolKind("sandbox_orphan_cleanup_spool", "Orphan cleanup buffer/spool", "ownership", idleOrphanSpoolPath),
   {
     ...leaseKind("environment_login_probe_lease", "Login/probe lease", "ownership",
-      and(eq(environmentLeases.status, "active"), isNull(environmentLeases.heartbeatRunId)),
+      and(sql`${environmentLeases.status} = 'active'`, isNull(environmentLeases.heartbeatRunId)),
       row => controllerStamp(json(row.metadata)[ENVIRONMENT_LEASE_CONTROLLER_KEY], "environment_login_probe_lease")),
     settle: settleEnvironmentLoginProbeLease,
   },
@@ -1031,7 +1026,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   },
   leaseKind("legacy_restore_recovery_hold", "Legacy restore-recovery preservation hold", "workspace_preservation",
     and(eq(environmentLeases.leasePolicy, "retain_on_failure"), sql`${environmentLeases.metadata} ? 'workspaceRestoreRecovery'`,
-      notInArray(environmentLeases.status, ["released", "expired", "failed"])),
+      sql`${environmentLeases.status} not in ('released', 'expired', 'failed')`),
     row => runOwner(row.heartbeatRunId), [2, 7]),
   recoveryActionKind("system_recovery_attempt", "System recovery attempt for retained work", "workspace_preservation",
     sql`${issueRecoveryActions.evidence}->'systemRecovery'->>'state' in ('scheduled', 'running', 'awaiting_evidence')`,

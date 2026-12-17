@@ -1,5 +1,5 @@
 import type { CompanySearchResponse, CompanySearchScope, CompanySearchSort, IssuePriority, IssueDisplayStatus } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 export interface CompanySearchParams {
   q: string;
@@ -22,7 +22,7 @@ function appendMulti(search: URLSearchParams, key: string, values: readonly stri
 }
 
 export const searchApi = {
-  search: (companyId: string, params: CompanySearchParams) => {
+  search: (companyId: string, params: CompanySearchParams, options?: RequestOptions) => {
     const search = new URLSearchParams();
     search.set("q", params.q);
     if (params.scope) search.set("scope", params.scope);
@@ -38,8 +38,9 @@ export const searchApi = {
     if (params.updatedAfter !== undefined) search.set("updatedAfter", params.updatedAfter);
     if (params.sort !== undefined) search.set("sort", params.sort);
     const qs = search.toString();
-    return api.get<CompanySearchResponse>(
-      `/companies/${companyId}/search${qs ? `?${qs}` : ""}`,
-    );
+    const path = `/companies/${companyId}/search${qs ? `?${qs}` : ""}`;
+    return options
+      ? api.get<CompanySearchResponse>(path, options)
+      : api.get<CompanySearchResponse>(path);
   },
 };

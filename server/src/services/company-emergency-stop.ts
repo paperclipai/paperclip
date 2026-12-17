@@ -1,4 +1,4 @@
-import { and, count, eq, gt, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -10,7 +10,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { logActivity } from "./activity-log.js";
@@ -30,6 +30,7 @@ import { notifyMuseContactVerification } from "../modules/external-agents/index.
 const TERMINAL_BROWSER_SESSION_STATUSES = ["stopped", "closed", "failed", "cancelled", "expired"] as const;
 const TERMINAL_BROWSER_RUN_STATUSES = ["completed", "succeeded", "stopped", "failed", "cancelled"] as const;
 const TERMINAL_FINALIZATION_PHASES = ["done", "completed", "failed", "cancelled", "terminal"] as const;
+const UNCONFIRMED_LEASES_LIMIT = 25;
 
 export interface EmergencyStopDependencies {
   cancelRun?: (runId: string, reason?: string, options?: { errorCode?: string }) => Promise<unknown>;
@@ -58,7 +59,19 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     throw notFound("Company not found");
   }
 
-  const [runCounts, browserSessionRow, controllerLeaseRow, activeLeaseRows, receiptRow] = await Promise.all([
+  const unconfirmedLeaseWhere = and(
+    eq(environmentLeases.companyId, companyId),
+    or(
+      inArray(environmentLeases.status, ["active", "pending_cleanup"]),
+      and(
+        eq(environmentLeases.status, "retained"),
+        or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
+      ),
+      eq(environmentLeases.cleanupStatus, "failed"),
+    ),
+  );
+
+  const [runCounts, browserSessionRow, controllerLeaseRow, leaseCounts, activeLeaseRows, receiptRow] = await Promise.all([
     db
       .select({
         queued: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'queued')::int`,
@@ -97,6 +110,14 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
       .then((rows) => rows[0] ?? { value: 0 }),
     db
       .select({
+        total: sql<number>`count(*)::int`,
+        liveProviderSandboxes: sql<number>`count(*) filter (where ${environmentLeases.status} in ('active', 'pending_cleanup', 'retained') or ${environmentLeases.cleanupStatus} = 'failed')::int`,
+      })
+      .from(environmentLeases)
+      .where(unconfirmedLeaseWhere)
+      .then((rows) => rows[0] ?? { total: 0, liveProviderSandboxes: 0 }),
+    db
+      .select({
         id: environmentLeases.id,
         provider: environmentLeases.provider,
         providerLeaseId: environmentLeases.providerLeaseId,
@@ -105,19 +126,9 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
         failureReason: environmentLeases.failureReason,
       })
       .from(environmentLeases)
-      .where(
-        and(
-          eq(environmentLeases.companyId, companyId),
-          or(
-            inArray(environmentLeases.status, ["active", "pending_cleanup"]),
-            and(
-              eq(environmentLeases.status, "retained"),
-              or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
-            ),
-            eq(environmentLeases.cleanupStatus, "failed"),
-          ),
-        ),
-      ),
+      .where(unconfirmedLeaseWhere)
+      .orderBy(desc(environmentLeases.updatedAt), desc(environmentLeases.id))
+      .limit(UNCONFIRMED_LEASES_LIMIT),
     db
       .select({ value: count() })
       .from(environmentLeases)
@@ -140,13 +151,8 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   const activeRuns = Number(runCounts.running ?? 0);
   const activeBrowserSessions = Number(browserSessionRow.value ?? 0);
   const activeControllerLeases = Number(controllerLeaseRow.value ?? 0);
-  const liveProviderSandboxes = activeLeaseRows.filter(
-    (lease) =>
-      lease.status === "active" ||
-      lease.status === "pending_cleanup" ||
-      lease.status === "retained" ||
-      lease.cleanupStatus === "failed",
-  ).length;
+  const unconfirmedLeaseCount = Number(leaseCounts.total ?? 0);
+  const liveProviderSandboxes = Number(leaseCounts.liveProviderSandboxes ?? 0);
   const terminationReceipts = Number(receiptRow.value ?? 0);
   const admissionBlocked = company.status !== "active";
   const emergencyStopped = company.status === "paused" && company.pauseReason === "emergency_stop";
@@ -158,7 +164,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     activeBrowserSessions === 0 &&
     activeControllerLeases === 0 &&
     liveProviderSandboxes === 0 &&
-    activeLeaseRows.length === 0;
+    unconfirmedLeaseCount === 0;
 
   return {
     companyId,
@@ -175,6 +181,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     activeControllerLeases,
     liveProviderSandboxes,
     terminationReceipts,
+    unconfirmedLeaseCount,
     unconfirmedLeases: activeLeaseRows.map((lease) => ({
       leaseId: lease.id,
       provider: lease.provider ?? null,
@@ -191,7 +198,12 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
 export async function emergencyStopCompany(
   db: Db,
   companyId: string,
-  input: { reason?: string | null; actor: CompanyActivityActor },
+  input: {
+    reason?: string | null;
+    actor: CompanyActivityActor;
+    /** Set when the caller was not checked for the archive role. Stopping an archived company restores it. */
+    refuseIfArchived?: boolean;
+  },
   deps: EmergencyStopDependencies = {},
 ): Promise<CompanyStopStatus> {
   const now = new Date();
@@ -207,6 +219,9 @@ export async function emergencyStopCompany(
       .where(eq(companies.id, companyId))
       .for("update");
     if (!existing) throw notFound("Company not found");
+    if (input.refuseIfArchived && existing.status === "archived") {
+      throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
+    }
 
     await notifyRunDispatch(tx, { companyId });
     await notifyGitHubCompanyChange(tx, companyId);

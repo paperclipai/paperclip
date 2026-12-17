@@ -1,0 +1,286 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { and, eq } from "drizzle-orm";
+import {
+  activityLog,
+  agents,
+  authUsers,
+  closeFileStorageDb,
+  companies,
+  companyMemberships,
+  createDb,
+  fileStorageDb,
+  principalPermissionGrants,
+} from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { agentFileStore, fileHash } from "../services/agent-file-store.js";
+import { readDurableAgentFileBytes } from "../services/agent-file-durability.js";
+import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+
+const objects = vi.hoisted(() => ({
+  bytes: new Map<string, Buffer>(),
+  downloads: [] as string[],
+}));
+
+vi.mock("../storage/index.js", () => ({
+  getStorageService: () => ({
+    provider: "s3",
+    async putFile(input: { companyId: string; namespace: string; body: Readable }) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of input.body) chunks.push(Buffer.from(chunk));
+      const objectKey = `${input.companyId}/${input.namespace}/${randomUUID()}`;
+      objects.bytes.set(objectKey, Buffer.concat(chunks));
+      return { objectKey };
+    },
+    async getObject(_companyId: string, objectKey: string) {
+      const body = objects.bytes.get(objectKey);
+      if (!body) throw new Error("fixture object missing");
+      objects.downloads.push(objectKey);
+      return { stream: Readable.from([body]) };
+    },
+  }),
+}));
+
+describe("agent instructions durable read performance caches and coalescing", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let home: string;
+  let companyId: string;
+  let agentId: string;
+  let userId: string;
+  let root: string;
+  const entryFile = "AGENTS.md";
+  const board = () => ({ type: "board" as const, userId, source: "session" as const });
+
+  async function captureQueries<T>(fn: () => Promise<T>): Promise<{ result: T; queries: string[] }> {
+    const queries: string[] = [];
+    const primaryClient = db.$client;
+    const storageClient = fileStorageDb(db).$client;
+    const prevPrimary = primaryClient.options.debug;
+    const prevStorage = storageClient.options.debug;
+    const record = (_connection: unknown, query: string) => {
+      queries.push(query);
+    };
+    primaryClient.options.debug = record;
+    storageClient.options.debug = record;
+    try {
+      const result = await fn();
+      return { result, queries };
+    } finally {
+      primaryClient.options.debug = prevPrimary;
+      storageClient.options.debug = prevStorage;
+    }
+  }
+
+  async function loseLocalProjection() {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(path.join(path.dirname(root), "file-sync", "durable-generation"), { force: true });
+  }
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("agent-inst-perf-");
+    db = createDb(database.connectionString);
+  }, 90_000);
+
+  afterAll(async () => {
+    if (db) {
+      await closeFileStorageDb(db, 1);
+      await db.$client.end({ timeout: 1 });
+    }
+    await database?.cleanup();
+  });
+
+  beforeEach(async () => {
+    home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "agent-inst-perf-")));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
+    objects.bytes.clear();
+    objects.downloads.length = 0;
+
+    companyId = randomUUID();
+    agentId = randomUUID();
+    userId = randomUUID();
+    root = resolveManagedInstructionsRoot({ id: agentId, companyId, name: "Codie", adapterConfig: {} });
+
+    await db.insert(companies).values({ id: companyId, name: "Perf Co", issuePrefix: randomUUID().slice(0, 8) });
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Editor",
+      email: `${userId}@example.test`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Codie",
+      adapterConfig: { instructionsBundleMode: "managed", instructionsRootPath: root, instructionsEntryFile: entryFile },
+    });
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: userId, membershipRole: "operator" },
+      { companyId, principalType: "agent", principalId: agentId, membershipRole: "member" },
+    ]);
+    await db.insert(principalPermissionGrants).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      permissionKey: "agents:configure",
+      scope: { agentIds: [agentId] },
+    });
+
+    await fs.mkdir(root, { recursive: true });
+    const entryBytes = Buffer.from("# Identity\nYou are Codie.\n");
+    await fs.writeFile(path.join(root, entryFile), entryBytes);
+    const store = agentFileStore(db);
+    await store.write({ companyId, agentId, path: "docs/TOOLS.md", bytes: Buffer.from("## Tools\n"), baseHash: null }, board());
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "agent.instructions_file_updated",
+      entityType: "agent",
+      entityId: agentId,
+      details: { path: entryFile, contentHash: fileHash(entryBytes), created: true },
+    });
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await fs.rm(home, { recursive: true, force: true });
+  });
+
+  it("coalesces concurrent cold getBundle + readFile root queries and serves warm repeats from byte and date caches", async () => {
+    const instructions = agentInstructionsService(db);
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    await loseLocalProjection();
+    objects.downloads.length = 0;
+
+    // 1. Concurrent cold getBundle + readFile("AGENTS.md") coalesce the joined root read to 1 query.
+    const { result: [bundle, firstFile], queries: firstQueries } = await captureQueries(() =>
+      Promise.all([
+        instructions.getBundle(agentRow!),
+        instructions.readFile(agentRow!, entryFile),
+      ]),
+    );
+    expect(bundle.files.some((f) => f.path === entryFile)).toBe(true);
+    expect(firstFile.content).toBe("# Identity\nYou are Codie.\n");
+    expect(firstFile.createdAt).toBeTruthy();
+    expect(objects.downloads).toHaveLength(1);
+    expect(firstQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
+    expect(firstQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    // 2. Subsequent cold read of the same unchanged file hits BOTH the byte cache (0 S3 downloads)
+    // and the managed file dates cache (0 activity_log scans).
+    objects.downloads.length = 0;
+    const { result: secondFile, queries: secondQueries } = await captureQueries(() =>
+      instructions.readFile(agentRow!, entryFile),
+    );
+    expect(secondFile).toEqual(firstFile);
+    expect(objects.downloads).toHaveLength(0);
+    expect(secondQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
+    expect(secondQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
+
+    // 3. Updating a file produces a new sha256 -> clean miss on byte cache and date cache.
+    const updatedBytes = Buffer.from("## Tools v2\n");
+    const store = agentFileStore(db);
+    await store.write(
+      {
+        companyId,
+        agentId,
+        path: "docs/TOOLS.md",
+        bytes: updatedBytes,
+        baseHash: fileHash(Buffer.from("## Tools\n")),
+      },
+      board(),
+    );
+    await loseLocalProjection();
+    objects.downloads.length = 0;
+
+    const { result: updatedFile, queries: updatedQueries } = await captureQueries(() =>
+      instructions.readFile(agentRow!, "docs/TOOLS.md"),
+    );
+    expect(updatedFile.content).toBe("## Tools v2\n");
+    expect(objects.downloads).toHaveLength(1);
+    expect(updatedQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    // 4. Reverting docs/TOOLS.md back to its original bytes advances head.generation,
+    // so the file-date cache misses and queries activity_log for the new save timestamp.
+    const revertedBytes = Buffer.from("## Tools\n");
+    await store.write(
+      {
+        companyId,
+        agentId,
+        path: "docs/TOOLS.md",
+        bytes: revertedBytes,
+        baseHash: fileHash(updatedBytes),
+      },
+      board(),
+    );
+    const revertedAt = new Date(Date.now() + 60_000);
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "agent.files_updated",
+      entityType: "agent",
+      entityId: agentId,
+      details: { path: "docs/TOOLS.md", contentHash: fileHash(revertedBytes) },
+      createdAt: revertedAt,
+    });
+    await loseLocalProjection();
+    const { result: revertedFile, queries: revertedQueries } = await captureQueries(() =>
+      instructions.readFile(agentRow!, "docs/TOOLS.md"),
+    );
+    expect(revertedFile.content).toBe("## Tools\n");
+    expect(revertedFile.updatedAt).toBe(revertedAt.toISOString());
+    expect(revertedQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+  });
+
+  it("skips byte caching for files larger than 512 KiB and isolates cached buffers from caller mutation", async () => {
+    const smallBytes = Buffer.from("immutable durable bytes");
+    const smallKey = `${companyId}/agent-files/${agentId}/small-${randomUUID()}`;
+    const smallSha = createHash("sha256").update(smallBytes).digest("hex");
+    objects.bytes.set(smallKey, smallBytes);
+
+    const smallEntry = {
+      path: "small.txt",
+      kind: "file" as const,
+      mode: 0o644,
+      size: smallBytes.length,
+      sha256: smallSha,
+      objectKey: smallKey,
+    };
+
+    objects.downloads.length = 0;
+    const firstSmall = await readDurableAgentFileBytes({ companyId }, smallEntry);
+    firstSmall[0] = 0x58; // mutate caller's buffer
+    const secondSmall = await readDurableAgentFileBytes({ companyId }, smallEntry);
+    expect(secondSmall.toString("utf8")).toBe("immutable durable bytes");
+    expect(objects.downloads).toHaveLength(1);
+
+    const largeBytes = Buffer.alloc(520 * 1024, "a");
+    const largeKey = `${companyId}/agent-files/${agentId}/large-${randomUUID()}`;
+    const largeSha = createHash("sha256").update(largeBytes).digest("hex");
+    objects.bytes.set(largeKey, largeBytes);
+
+    const largeEntry = {
+      path: "large.bin",
+      kind: "file" as const,
+      mode: 0o644,
+      size: largeBytes.length,
+      sha256: largeSha,
+      objectKey: largeKey,
+    };
+
+    objects.downloads.length = 0;
+    await readDurableAgentFileBytes({ companyId }, largeEntry);
+    await readDurableAgentFileBytes({ companyId }, largeEntry);
+    expect(objects.downloads).toHaveLength(2);
+  });
+});

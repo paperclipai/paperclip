@@ -70,7 +70,7 @@ export const RESTART_CLASS_FAILURE_CODES = [
   "native_restart_recovery_blocked", "native_continuation_requires_reconciliation", "native_session_interrupted",
   "native_runner_process_exited", "server_shutdown_interrupted", "process_lost", "controller_lease_lost",
   "execution_finalization_deadline_exceeded", "local_runtime_api_listener_unavailable",
-  "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing",
+  "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing", "runner_harness_state_mismatch",
 ] as const;
 
 /**
@@ -104,6 +104,7 @@ type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCo
 const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
+  "managed_project_auth_check_unavailable",
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;

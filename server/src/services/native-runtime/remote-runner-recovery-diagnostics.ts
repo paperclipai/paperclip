@@ -1,3 +1,5 @@
+import { UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS } from "./native-bootstrap-proof.js";
+
 export const REMOTE_RUNNER_RECOVERY_ERROR_CODE = "runner_remote_process_identity_unavailable";
 
 const stages = ["runner_state", "identity_marker", "process_verification"] as const;
@@ -29,6 +31,7 @@ export interface RemoteRunnerRecoveryDiagnostic {
   runnerDiagnostics?: string[];
   /** process_not_running: a redacted tail of the Runner's sandbox-local stderr and exit diagnostic files. */
   runnerExitEvidence?: string;
+  freshRelaunchRefusedBy?: string[];
 }
 
 /** Bounds for the exit evidence a recovery event carries. */
@@ -36,6 +39,7 @@ export const REMOTE_RUNNER_EXIT_EVIDENCE_MAX_CHARS = 4_096;
 const RUNNER_DIAGNOSTIC_MAX_CHARS = 500;
 const RUNNER_DIAGNOSTIC_COUNT = 4;
 const RECOVERABLE_FAILURE_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
+const RELAUNCH_REFUSALS: ReadonlySet<string> = new Set(UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS);
 
 /**
  * Prints a bounded tail of the exited Runner's sandbox-local exit evidence: the
@@ -135,7 +139,7 @@ export function readRemoteRunnerRecoveryDiagnostic(value: unknown): RemoteRunner
   if (!value || typeof value !== "object") return null;
   try {
     const { stage, reason, runnerLifecycle, runnerSettled, providerTurnIssued, runnerRecoverableFailure, runnerDiagnostics,
-      runnerExitEvidence } = value as Record<string, unknown>;
+      runnerExitEvidence, freshRelaunchRefusedBy } = value as Record<string, unknown>;
     if (!stages.some(candidate => candidate === stage) || !reasons.some(candidate => candidate === reason)) return null;
     const diagnostics = Array.isArray(runnerDiagnostics)
       ? runnerDiagnostics.filter((entry): entry is string => typeof entry === "string").slice(-RUNNER_DIAGNOSTIC_COUNT)
@@ -151,10 +155,18 @@ export function readRemoteRunnerRecoveryDiagnostic(value: unknown): RemoteRunner
       ...(diagnostics.length ? { runnerDiagnostics: diagnostics } : {}),
       ...(typeof runnerExitEvidence === "string" && runnerExitEvidence
         ? { runnerExitEvidence: runnerExitEvidence.slice(-REMOTE_RUNNER_EXIT_EVIDENCE_MAX_CHARS) } : {}),
+      ...readRelaunchRefusals(freshRelaunchRefusedBy),
     } as RemoteRunnerRecoveryDiagnostic;
   } catch {
     return null;
   }
+}
+
+function readRelaunchRefusals(value: unknown): Pick<RemoteRunnerRecoveryDiagnostic, "freshRelaunchRefusedBy"> {
+  if (!Array.isArray(value)) return {};
+  const refusals = [...new Set(value.filter((entry): entry is string =>
+    typeof entry === "string" && RELAUNCH_REFUSALS.has(entry)))];
+  return refusals.length ? { freshRelaunchRefusedBy: refusals } : {};
 }
 
 export function readRemoteRunnerRecoveryError(error: unknown): RemoteRunnerRecoveryDiagnostic | null {
@@ -227,9 +239,77 @@ function awaitExitingProcess() {
     Atomics.wait(pause, 0, 0, 50);
   }
 }
+function readDarwinProcess() {
+  const cp = require("node:child_process");
+  let status;
+  try {
+    status = cp.execFileSync("/bin/ps", ["-o", "state=,lstart=", "-p", pid], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    }).trim();
+  } catch {
+    requireLiveProcess();
+    process.exit(46);
+  }
+  if (!status) {
+    requireLiveProcess();
+    process.exit(46);
+  }
+  const match = status.match(/^(\S+)\s+(.+)$/);
+  if (!match) process.exit(46);
+  const started = Date.parse(match[2] + " UTC");
+  if (!Number.isSafeInteger(started) || started <= 0) process.exit(46);
+  return { state: match[1], started };
+}
+function awaitExitingDarwinProcess() {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const until = Date.now() + 1000;
+  while (Date.now() < until) {
+    const info = readDarwinProcess();
+    if (info.state.startsWith("Z")) process.exit(45);
+    requireLiveProcess();
+    Atomics.wait(pause, 0, 0, 50);
+  }
+}
+function verifyDarwinProcess() {
+  const cp = require("node:child_process");
+  const info = readDarwinProcess();
+  if (info.state.startsWith("Z")) process.exit(45);
+  if (expectedGeneration) {
+    let boot;
+    try {
+      boot = cp.execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
+        encoding: "utf8",
+      }).trim().toLowerCase();
+    } catch {
+      process.exit(46);
+    }
+    if (!/^[-a-f0-9]+$/.test(boot)) process.exit(46);
+    if ("darwin:" + boot + ":" + info.started !== expectedGeneration) process.exit(47);
+  }
+  let commandLine;
+  try {
+    commandLine = cp.execFileSync("/bin/ps", ["-ww", "-o", "args=", "-p", pid], {
+      encoding: "utf8",
+    }).trim();
+  } catch {
+    requireLiveProcess();
+    process.exit(46);
+  }
+  const darwinArgs = commandLine ? commandLine.split(/\s+/) : [];
+  if (!darwinArgs.includes("--runner-id") || !darwinArgs.includes(runnerId)) {
+    requireLiveProcess();
+    if (expectedGeneration && (commandLine === "" || /^\([^)]+\)$/.test(commandLine))) {
+      awaitExitingDarwinProcess();
+    }
+    process.exit(48);
+  }
+  process.exit(0);
+}
 requireLiveProcess();
 const commandPath = "/proc/" + pid + "/cmdline";
 if (process.platform !== "linux" && !expectedGeneration && !fs.existsSync(commandPath)) process.exit(0);
+if (process.platform === "darwin" && !fs.existsSync(commandPath)) verifyDarwinProcess();
 let args;
 try { args = fs.readFileSync(commandPath, "utf8").split("\0"); }
 catch (error) {
@@ -269,6 +349,7 @@ export type SettledRemoteRunnerExitPolicy =
   | "suspended"
   | "fresh_start"
   | "fresh_bootstrap"
+  | "settled_pre_turn"
   | "warm_settled";
 
 export function runnerStateAllowsFreshStart(state: Record<string, unknown>): boolean {
@@ -290,6 +371,13 @@ export function diagnosticMatchesSettledRunnerExit(
       return true;
     case "suspended":
       return diagnostic.runnerLifecycle === "suspended" && diagnostic.runnerSettled === true;
+    case "settled_pre_turn":
+      return diagnostic.runnerSettled === true && (
+        diagnostic.runnerLifecycle === "suspended"
+        || diagnostic.runnerLifecycle === "ready"
+        || diagnostic.runnerLifecycle === "connecting"
+        || exitedRunnerRequestedFreshBootstrap(diagnostic)
+      );
     case "warm_settled":
       return diagnostic.runnerSettled === true && (
         diagnostic.runnerLifecycle === "ready"
@@ -310,6 +398,11 @@ export function runnerStateMatchesSettledExitPolicy(
       return runnerStateAllowsFreshStart(state);
     case "suspended":
       return state.lifecycle === "suspended" && describeExitedRemoteRunner(state).runnerSettled === true;
+    case "settled_pre_turn":
+      return (
+        describeExitedRemoteRunner(state).runnerSettled === true
+        && runnerStateAllowsFreshStart(state)
+      ) || runnerStateRequestsFreshBootstrap(state);
     case "warm_settled":
       return describeExitedRemoteRunner(state).runnerSettled === true && (
         state.lifecycle === "ready"

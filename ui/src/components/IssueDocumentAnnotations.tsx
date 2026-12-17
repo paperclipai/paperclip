@@ -106,10 +106,11 @@ export function IssueDocumentAnnotations({
     queryKey: target?.kind === "routine"
       ? queryKeys.routines.documentAnnotations(target.routineId, target.documentKey, "all")
       : queryKeys.issues.documentAnnotations(issueId, doc.key, "all"),
-    queryFn: () => target
-      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true })
-      : documentAnnotationsApi.list(issueId, doc.key, { status: "all", includeComments: true }),
+    queryFn: ({ signal }) => target
+      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true }, { signal })
+      : documentAnnotationsApi.list(issueId, doc.key, { status: "all", includeComments: true }, { signal }),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const allThreads = annotationsQuery.data ?? [];
 
@@ -398,10 +399,11 @@ export function DocumentAnnotationsCountChip({
     queryKey: target?.kind === "routine"
       ? queryKeys.routines.documentAnnotations(target.routineId, target.documentKey, "all")
       : queryKeys.issues.documentAnnotations(issueId, docKey, "all"),
-    queryFn: () => target
-      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true })
-      : documentAnnotationsApi.list(issueId, docKey, { status: "all", includeComments: true }),
+    queryFn: ({ signal }) => target
+      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true }, { signal })
+      : documentAnnotationsApi.list(issueId, docKey, { status: "all", includeComments: true }, { signal }),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const threads = annotationsQuery.data ?? [];
   const openCount = useMemo(

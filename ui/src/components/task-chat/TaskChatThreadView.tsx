@@ -1,7 +1,9 @@
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
+import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
+import { TaskChatRecordActivityCard } from "./TaskChatRecordActivityCard";
 import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
 import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
 import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
@@ -98,6 +100,7 @@ interface TaskChatThreadViewProps {
   attachments?: IssueAttachment[];
   onOpenSkill?: (skillId: string, name: string) => void;
   onOpenBrowser?: (browserId: string) => void;
+  companyId?: string | null;
 }
 
 function TypewrittenWelcome({ item, historyVisible, onComplete }: {
@@ -161,6 +164,7 @@ function renderItem(
   attachments: IssueAttachment[] = [],
   onOpenSkill?: (skillId: string, name: string) => void,
   onOpenBrowser?: (browserId: string) => void,
+  companyId?: string | null,
 ) {
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
@@ -170,6 +174,7 @@ function renderItem(
     case "project_created": return <TaskChatProjectCreatedCard item={item} />;
     case "skill_created": return <TaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} />;
     case "task_created": return <TaskChatTaskCreatedCard item={item} />;
+    case "record_activity": return <TaskChatRecordActivityCard item={item} companyId={companyId} />;
     case "message": {
       // Compute the actions once: the bubble renders them for a runless reply
       // (footer = actions + timestamp), while an attached turn hands them to
@@ -219,6 +224,10 @@ function renderItem(
       const appViews = item.author === "agent" && item.sourceRunId
         ? <McpAppTurnViews runId={item.sourceRunId} notBeforeMs={item.createdAtIso ? Date.parse(item.createdAtIso) : undefined} />
         : null;
+      // Plugin chat embeds (e.g. Browser / Desktop) render directly below the agent's reply.
+      const pluginEmbeds = item.author === "agent" && item.sourceRunId
+        ? <PluginChatTurnEmbeds runId={item.sourceRunId} />
+        : null;
       const bubble = (
         <TaskChatBubble
           item={item}
@@ -242,7 +251,7 @@ function renderItem(
           attachments={attachments}
         />
       );
-      return <>{item.attachedTurn?.standaloneHeader && turn}{appViews}{bubble}</>;
+      return <>{item.attachedTurn?.standaloneHeader && turn}{appViews}{bubble}{pluginEmbeds}</>;
     }
     case "marker":
       return (
@@ -390,6 +399,7 @@ export function TaskChatThreadView({
   attachments = EMPTY_ATTACHMENTS,
   onOpenSkill,
   onOpenBrowser,
+  companyId,
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
@@ -422,7 +432,7 @@ export function TaskChatThreadView({
         renderQueuedAction, onRuntimeRequestDecision, "classic",
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
-        retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+        retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, companyId,
       );
     };
     const replayClass = (item: TaskChatItem) => replayMask
@@ -488,7 +498,7 @@ export function TaskChatThreadView({
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
-    replayMask,
+    companyId, replayMask,
   ]);
   const body = (
     <div

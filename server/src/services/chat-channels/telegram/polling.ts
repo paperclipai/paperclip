@@ -1,6 +1,8 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { chatEndpoints, toolConnections } from "@paperclipai/db";
+import { logger } from "../../../middleware/logger.js";
+import { redactSensitiveText } from "../../../redaction.js";
 import {
   createPaperclipChatSdkState,
   type ChatSdkStatePersistence,
@@ -32,10 +34,30 @@ const TELEGRAM_POLLING_LONG_POLL_TIMEOUT_SECONDS = 25;
 const TELEGRAM_POLLING_REQUEST_TIMEOUT_MS = 35_000;
 const TELEGRAM_POLLING_MAX_BACKOFF_MS = 30_000;
 const TELEGRAM_POLLING_INITIAL_BACKOFF_MS = 1_000;
+const TELEGRAM_POLLING_MAX_UPDATE_RETRIES = 5;
 
 export interface TelegramPolledUpdate {
   update_id: number;
   [key: string]: unknown;
+}
+
+function telegramPolledMediaGroupKey(update: TelegramPolledUpdate): string | null {
+  const message = update.message;
+  if (!message || typeof message !== "object" || Array.isArray(message)) return null;
+  const record = message as {
+    media_group_id?: unknown;
+    chat?: { id?: unknown };
+  };
+  if (
+    typeof record.media_group_id !== "string" ||
+    record.media_group_id.length === 0
+  ) {
+    return null;
+  }
+  const chatId = record.chat?.id;
+  const normalizedChatId =
+    typeof chatId === "number" || typeof chatId === "string" ? String(chatId) : null;
+  return normalizedChatId ? `${normalizedChatId}:${record.media_group_id}` : null;
 }
 
 export interface TelegramPollingLoopOptions {
@@ -71,6 +93,7 @@ function isPositiveSafeUpdateId(value: unknown): value is number {
 export class TelegramPollingLoop {
   private readonly apiBaseUrl: string;
   private readonly botToken: string;
+  private readonly endpointId: string;
   private readonly stateAdapter: PaperclipChatSdkStateAdapter;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly pollTimeoutSeconds: number;
@@ -90,6 +113,7 @@ export class TelegramPollingLoop {
       "",
     );
     this.botToken = options.botToken;
+    this.endpointId = options.endpointId;
     this.stateAdapter = createPaperclipChatSdkState({
       companyId: options.companyId,
       endpointId: options.endpointId,
@@ -162,6 +186,8 @@ export class TelegramPollingLoop {
   private async run(signal: AbortSignal): Promise<void> {
     let offset = await this.loadOffset().catch(() => undefined);
     let failureStreak = 0;
+    let lastFailedUpdateId: number | null = null;
+    let sameUpdateFailureCount = 0;
 
     while (!signal.aborted) {
       try {
@@ -206,6 +232,19 @@ export class TelegramPollingLoop {
             return;
           }
           failureStreak = Math.min(failureStreak + 1, 8);
+          logger.warn(
+            {
+              endpointId: this.endpointId,
+              status: response.status,
+              failureStreak,
+              description: redactSensitiveText(
+                body.description ?? `HTTP ${response.status}`,
+              ),
+            },
+            response.status === 409
+              ? "Telegram long-polling conflict (409): another poller or webhook is active"
+              : "Telegram long-polling getUpdates returned an error",
+          );
           const retryAfterMs =
             typeof body.parameters?.retry_after === "number" &&
             Number.isFinite(body.parameters.retry_after) &&
@@ -220,28 +259,80 @@ export class TelegramPollingLoop {
         }
 
         failureStreak = 0;
-        const updates = Array.isArray(body.result) ? body.result : [];
-        let batchFailed = false;
-        for (const candidate of updates) {
-          if (signal.aborted) return;
+        const rawUpdates = Array.isArray(body.result) ? body.result : [];
+        const validUpdates: TelegramPolledUpdate[] = [];
+        for (const candidate of rawUpdates) {
           if (
-            !candidate ||
-            typeof candidate !== "object" ||
-            Array.isArray(candidate) ||
-            !isPositiveSafeUpdateId((candidate as { update_id?: unknown }).update_id)
+            candidate &&
+            typeof candidate === "object" &&
+            !Array.isArray(candidate) &&
+            isPositiveSafeUpdateId((candidate as { update_id?: unknown }).update_id)
           ) {
-            continue;
+            validUpdates.push(candidate as TelegramPolledUpdate);
           }
-          const update = candidate as TelegramPolledUpdate;
-          const stillOwned = await this.assertOwned();
-          if (!stillOwned || signal.aborted) return;
+        }
+        let batchFailed = false;
+        let idx = 0;
+        while (idx < validUpdates.length) {
+          if (signal.aborted) return;
+          const first = validUpdates[idx]!;
+          const groupKey = telegramPolledMediaGroupKey(first);
+          const groupBatch: TelegramPolledUpdate[] = [first];
+          idx += 1;
+          if (groupKey) {
+            while (
+              idx < validUpdates.length &&
+              telegramPolledMediaGroupKey(validUpdates[idx]!) === groupKey
+            ) {
+              groupBatch.push(validUpdates[idx]!);
+              idx += 1;
+            }
+          }
+          const stillOwnedBefore = await this.assertOwned();
+          if (!stillOwnedBefore || signal.aborted) return;
 
-          const accepted = await this.onUpdate(update);
-          if (!accepted) {
+          const outcomes =
+            groupBatch.length === 1
+              ? [await this.onUpdate(groupBatch[0]!)]
+              : await Promise.all(
+                  groupBatch.map((item) => this.onUpdate(item)),
+                );
+          const stillOwnedAfter = await this.assertOwned();
+          if (!stillOwnedAfter || signal.aborted) return;
+
+          const allAccepted = outcomes.every(Boolean);
+          const batchMaxUpdateId = Math.max(
+            ...groupBatch.map((item) => item.update_id),
+          );
+          if (!allAccepted) {
+            if (lastFailedUpdateId === batchMaxUpdateId) {
+              sameUpdateFailureCount += 1;
+            } else {
+              lastFailedUpdateId = batchMaxUpdateId;
+              sameUpdateFailureCount = 1;
+            }
+            if (sameUpdateFailureCount >= TELEGRAM_POLLING_MAX_UPDATE_RETRIES) {
+              logger.error(
+                {
+                  endpointId: this.endpointId,
+                  updateId: batchMaxUpdateId,
+                  retries: sameUpdateFailureCount,
+                },
+                "Skipping permanently failing Telegram polled update after repeated rejections",
+              );
+              const nextOffset = batchMaxUpdateId + 1;
+              offset = nextOffset;
+              await this.saveOffset(nextOffset);
+              lastFailedUpdateId = null;
+              sameUpdateFailureCount = 0;
+              continue;
+            }
             batchFailed = true;
             break;
           }
-          const nextOffset = update.update_id + 1;
+          lastFailedUpdateId = null;
+          sameUpdateFailureCount = 0;
+          const nextOffset = batchMaxUpdateId + 1;
           offset = nextOffset;
           await this.saveOffset(nextOffset);
         }
@@ -255,9 +346,19 @@ export class TelegramPollingLoop {
             signal,
           );
         }
-      } catch {
+      } catch (error) {
         if (signal.aborted) return;
         failureStreak = Math.min(failureStreak + 1, 8);
+        logger.warn(
+          {
+            endpointId: this.endpointId,
+            failureStreak,
+            error: redactSensitiveText(
+              error instanceof Error ? error.message : String(error),
+            ),
+          },
+          "Telegram long-polling iteration failed; backing off",
+        );
         await this.waitBackoff(
           Math.min(
             TELEGRAM_POLLING_MAX_BACKOFF_MS,
@@ -360,7 +461,15 @@ export function createTelegramPolledUpdateHandler(
       undefined,
       Date.now(),
     );
-    if (!response.ok) return false;
+    if (!response.ok) {
+      if (response.status >= 500 || response.status === 429) {
+        throw new Error(
+          `Transient Telegram polled-update ingress error (${response.status})`,
+        );
+      }
+      return false;
+    }
+    if (!(await options.assertOwned())) return false;
     await processAcceptedTelegramUpdate({
       endpoint: options.endpoint,
       headers: request.headers,
@@ -405,21 +514,37 @@ export async function handleTelegramPollingFatalError(
     );
     if (!endpoint) return false;
     await notifyChatReceiver(tx, endpoint);
+    const setupGeneration = (
+      endpoint.setup as { runtimeGeneration?: unknown } | null | undefined
+    )?.runtimeGeneration;
+    const nextGeneration =
+      typeof setupGeneration === "number" &&
+      Number.isSafeInteger(setupGeneration) &&
+      setupGeneration >= 1
+        ? setupGeneration + 1
+        : input.context.generation + 1;
+    const generationPatch = JSON.stringify({
+      runtimeGeneration: nextGeneration,
+    });
     await tx
       .update(chatEndpoints)
       .set({
         status: "attention",
         healthMessage: message,
         lastError: message,
+        setup: sql`${chatEndpoints.setup} || ${generationPatch}::jsonb`,
         updatedAt: new Date(),
       })
       .where(eq(chatEndpoints.id, endpoint.id));
     await tx
       .update(toolConnections)
       .set({
+        status: "disabled",
         enabled: false,
-        healthStatus: "error",
+        healthStatus: "failed",
         healthMessage: message,
+        lastError: message,
+        updatedAt: new Date(),
       })
       .where(eq(toolConnections.id, endpoint.connectionId));
     return true;

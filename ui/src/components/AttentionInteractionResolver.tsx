@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
@@ -7,12 +7,14 @@ import { queryKeys } from "../lib/queryKeys";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
 import {
   interactionReadinessRefetchInterval,
+  isInteractionPreparingApproval,
   isIssueThreadInteraction,
   type AskUserQuestionsAnswer,
   type AskUserQuestionsInteraction,
   type IssueThreadInteraction,
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
+  type RequestDecisionViewInteraction,
   type RequestItemVerdictsInteraction,
   type RequestItemVerdictValue,
   type SuggestTasksInteraction,
@@ -42,6 +44,72 @@ interface AttentionInteractionResolverProps {
   onResolved?: (interaction?: IssueThreadInteraction) => void;
   /** Optional hydrated interaction already loaded by a batched endpoint (e.g. pending-questions). */
   initialInteraction?: IssueThreadInteraction | null;
+}
+
+function interactionTimestampMs(value: Date | string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = value instanceof Date ? value.getTime() : Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Pick the fresher projection of an interaction between the shared per-issue
+ * React Query cache and a batched hydrated feed record.
+ *
+ * Workspace finalization readiness (`acceptanceBlocker: "workspace_sync_pending"` -> ready)
+ * is a read-time projection that clears without bumping `updated_at`, so a ready
+ * record supersedes an older preparing record of the same version.
+ */
+export function pickFreshestInteraction(
+  cached: IssueThreadInteraction | null | undefined,
+  hydrated: IssueThreadInteraction | null | undefined,
+  options?: {
+    cachedUpdatedAt?: number;
+    hydratedReceivedAt?: number;
+  },
+): IssueThreadInteraction | null {
+  const validCached = cached && isIssueThreadInteraction(cached) ? cached : null;
+  const validHydrated = hydrated && isIssueThreadInteraction(hydrated) ? hydrated : null;
+  if (!validCached) return validHydrated;
+  if (!validHydrated) return validCached;
+
+  const cachedSettled = validCached.status !== "pending";
+  const hydratedSettled = validHydrated.status !== "pending";
+  if (cachedSettled !== hydratedSettled) {
+    return cachedSettled ? validCached : validHydrated;
+  }
+
+  const cachedUpdatedMs = interactionTimestampMs(validCached.updatedAt);
+  const hydratedUpdatedMs = interactionTimestampMs(validHydrated.updatedAt);
+  if (cachedUpdatedMs !== null && hydratedUpdatedMs !== null && cachedUpdatedMs !== hydratedUpdatedMs) {
+    return cachedUpdatedMs > hydratedUpdatedMs ? validCached : validHydrated;
+  }
+
+  const cachedDismissedMs = interactionTimestampMs(validCached.dismissedAt);
+  const hydratedDismissedMs = interactionTimestampMs(validHydrated.dismissedAt);
+  if (cachedDismissedMs !== hydratedDismissedMs) {
+    if (cachedDismissedMs === null) return validHydrated;
+    if (hydratedDismissedMs === null) return validCached;
+    return cachedDismissedMs > hydratedDismissedMs ? validCached : validHydrated;
+  }
+
+  const cachedPreparing = isInteractionPreparingApproval(validCached);
+  const hydratedPreparing = isInteractionPreparingApproval(validHydrated);
+  if (cachedPreparing !== hydratedPreparing) {
+    return cachedPreparing ? validHydrated : validCached;
+  }
+
+  if (
+    typeof options?.cachedUpdatedAt === "number"
+    && options.cachedUpdatedAt > 0
+    && typeof options?.hydratedReceivedAt === "number"
+    && options.hydratedReceivedAt > 0
+    && options.cachedUpdatedAt !== options.hydratedReceivedAt
+  ) {
+    return options.cachedUpdatedAt >= options.hydratedReceivedAt ? validCached : validHydrated;
+  }
+
+  return validCached;
 }
 
 export function replaceResolvedInteraction(
@@ -89,19 +157,48 @@ export function AttentionInteractionResolver({
       ? initialInteraction
       : null;
   }, [initialInteraction, interactionId]);
+  const hydratedReceivedAt = useMemo(
+    () => (hydratedInitialInteraction ? Date.now() : 0),
+    [hydratedInitialInteraction],
+  );
 
-  const { data: interactions, isLoading } = useQuery({
+  const shouldFetchInteractions = Boolean(issueId) && (
+    !hydratedInitialInteraction
+    || isInteractionPreparingApproval(hydratedInitialInteraction)
+  );
+  const { data: interactions, dataUpdatedAt, isLoading } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId),
     queryFn: () => issuesApi.listInteractions(issueId),
-    enabled: !!issueId && !hydratedInitialInteraction,
-    refetchInterval: (query) => interactionReadinessRefetchInterval(query.state.data),
+    enabled: shouldFetchInteractions,
+    refetchInterval: (query) =>
+      interactionReadinessRefetchInterval(
+        query.state.data ?? (hydratedInitialInteraction ? [hydratedInitialInteraction] : undefined),
+      ),
   });
 
-  const interaction = useMemo<IssueThreadInteraction | null>(() => {
-    const match = (interactions ?? []).find((entry) => entry.id === interactionId);
-    if (match && isIssueThreadInteraction(match)) return match;
-    return hydratedInitialInteraction;
-  }, [interactions, interactionId, hydratedInitialInteraction]);
+  const cachedMatch = useMemo(
+    () => (interactions ?? []).find((entry) => entry.id === interactionId) ?? null,
+    [interactions, interactionId],
+  );
+
+  const interaction = useMemo<IssueThreadInteraction | null>(
+    () =>
+      pickFreshestInteraction(cachedMatch, hydratedInitialInteraction, {
+        cachedUpdatedAt: dataUpdatedAt,
+        hydratedReceivedAt,
+      }),
+    [cachedMatch, dataUpdatedAt, hydratedInitialInteraction, hydratedReceivedAt],
+  );
+
+  useEffect(() => {
+    if (!issueId || !cachedMatch || !hydratedInitialInteraction) return;
+    if (interaction === hydratedInitialInteraction && interaction !== cachedMatch) {
+      queryClient.setQueryData<IssueThreadInteraction[] | undefined>(
+        queryKeys.issues.interactions(issueId),
+        (current) => (current ? replaceResolvedInteraction(current, hydratedInitialInteraction) : current),
+      );
+    }
+  }, [cachedMatch, hydratedInitialInteraction, interaction, issueId, queryClient]);
 
   const invalidate = (resolvedInteraction?: IssueThreadInteraction) => {
     // Cancel old reads before publishing the write's canonical response.
@@ -151,6 +248,20 @@ export function AttentionInteractionResolver({
       interactionId: string;
       verdicts: { id: string; verdict: RequestItemVerdictValue; reason?: string }[];
     }) => issuesApi.submitInteractionVerdicts(issueId, input.interactionId, input.verdicts),
+    onSuccess: invalidate,
+  });
+
+  const decisionMutation = useMutation({
+    mutationFn: (input: {
+      interactionId: string;
+      decision: { value: unknown; summary: string };
+    }) => issuesApi.submitInteractionDecision(issueId, input.interactionId, input.decision),
+    onSuccess: invalidate,
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: (input: { interactionId: string }) =>
+      issuesApi.cancelInteraction(issueId, input.interactionId),
     onSuccess: invalidate,
   });
 
@@ -204,6 +315,14 @@ export function AttentionInteractionResolver({
       onSubmitInteractionVerdicts={async (target: RequestItemVerdictsInteraction, verdicts) => {
         await confirmAction();
         await verdictsMutation.mutateAsync({ interactionId: target.id, verdicts });
+      }}
+      onSubmitInteractionDecision={async (target: RequestDecisionViewInteraction, decision) => {
+        await confirmAction();
+        await decisionMutation.mutateAsync({ interactionId: target.id, decision });
+      }}
+      onCancelInteraction={async (target) => {
+        await confirmAction();
+        await cancelMutation.mutateAsync({ interactionId: target.id });
       }}
     />
   );

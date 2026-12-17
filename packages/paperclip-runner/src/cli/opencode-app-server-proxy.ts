@@ -139,6 +139,9 @@ async function open(
     ),
     runtimeContext,
     dynamicTools,
+    // The Runner ends the session when a provider calls a tool outside its
+    // catalog, so offer exactly that catalog. An account test's is empty.
+    addCompletionTools: !Array.isArray(params.dynamicTools),
     // Runner owns these calls until a durable result, cancellation, or lease
     // expiry. A shorter MCP deadline would leave an unknown effect pending.
     durableToolRequests: true,
@@ -436,6 +439,7 @@ async function handle(message: RpcMessage): Promise<void> {
         thread: {
           id: session.ids().driverSessionId,
           cwd,
+          status: { type: activeTurnId ? "active" : "idle" },
           turns: activeTurnId
             ? [{ id: activeTurnId, status: "inProgress" }]
             : [],

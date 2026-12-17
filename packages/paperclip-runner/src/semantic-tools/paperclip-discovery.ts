@@ -52,6 +52,8 @@ const NAMESPACE: Readonly<Record<PaperclipSemanticActionId, string>> =
   query_records: "records", get_record: "records",
   upsert_record: "records", update_record: "records",
   attach_record_file: "records",
+  upsert_requirement: "records", set_record_requirements: "records",
+  inspect_work_frontier: "records", create_coordinated_tasks: "delegation",
     request_approval: "governance",
     decide_approval: "governance",
     comment_on_approval: "governance",

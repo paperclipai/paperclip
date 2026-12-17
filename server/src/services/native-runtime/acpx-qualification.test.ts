@@ -97,8 +97,8 @@ describe("host ACPX qualification admission", () => {
         .toMatchObject({ acpxAgent: "claude", model });
     }
   });
-  it("admits GPT-6.2 because the qualified ACPX runtime is Codex 0.170.0", () => {
-    expect(QUALIFIED_ACPX_PROFILES.codex.agentRuntimeVersion).toBe("0.170.0");
+  it("admits GPT-6.2 because the qualified ACPX runtime is Codex 0.177.4", () => {
+    expect(QUALIFIED_ACPX_PROFILES.codex.agentRuntimeVersion).toBe("0.177.4");
     for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"]) {
       expect(resolvePaperclipRunnerProviderProfile({ provider: "acpx", acpxAgent: "codex", model }))
         .toMatchObject({ acpxAgent: "codex", model });
