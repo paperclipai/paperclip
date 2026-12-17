@@ -186,6 +186,7 @@ import {
   type SchemaBlocksResponseBudget,
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
+import { measureToolPhase } from "./native-tool-trace.js";
 
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
@@ -238,6 +239,35 @@ const TRANSACTIONAL_RECOVERY_REFUSALS = new Set([
   "paperclip_runner_tool_idempotency_conflict", "paperclip_runner_tool_input_invalid",
   "paperclip_runner_tool_mode_denied",
 ]);
+// Closed vocabulary for run-log and OpenTelemetry `operation` attributes. It is
+// derived from the same definition lists this authority dispatches, so a new
+// first-party tool is attributed without a second list. App and assigned MCP
+// tool names are external input and are never reported verbatim.
+const TOOL_TELEMETRY_OPERATIONS: ReadonlySet<string> = new Set<string>([
+  ...CAPABILITY_SEMANTIC_TOOL_CATALOG.map(tool => tool.operationId),
+  ...CAPABILITY_CANONICAL_OPERATIONS.map(tool => tool.operationId),
+  ...IMPLEMENTED_OPERATIONS, ...MUSE_NATIVE_OPERATIONS,
+  ...RUNNER_BRIDGE_SCHEMAS.keys(), ...SKILL_LIBRARY_SCHEMAS.keys(), ...Object.keys(TASK_ATTACHMENT_SCHEMAS),
+  ...RUNTIME_CONNECTION_TOOL_DEFINITIONS.map(tool => tool.name),
+  RUN_PAPERCLIP_SCRIPT, READ_TOOL_RESULT, DOWNLOAD_ARTIFACT, GENERATE_IMAGE,
+  READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, LIST_CHAT_ATTACHMENTS_TOOL_NAME, REUSE_CHAT_ATTACHMENT_TOOL_NAME, READ_CHAT_ATTACHMENT_TOOL_NAME,
+  "resolve_review", "paperclip_finish", "paperclip_block",
+  "call_assigned_tool", "search_assigned_tools", "paperclip_call_assigned_tool", "paperclip_search_assigned_tools",
+]);
+
+/**
+ * Bounded `operation` for a tool name. First-party names are reported as
+ * themselves; built-in connector tools as `connector_tool`; tools from an
+ * assigned MCP server as `assigned_mcp_tool`; anything else as `other`.
+ */
+export function nativeToolTelemetryOperation(tool: unknown, options: { assignedMcpTool?: boolean } = {}): string {
+  const name = typeof tool === "string" ? tool.replace(/^mcp__paperclip__/, "") : "";
+  if (!name) return "other";
+  if (TOOL_TELEMETRY_OPERATIONS.has(name)) return name;
+  if (isConnectorTool(name)) return "connector_tool";
+  return options.assignedMcpTool ? "assigned_mcp_tool" : "other";
+}
+
 function nativeToolAllowedInMode(operationId: string, workMode: string): boolean {
   return CAPABILITY_SEMANTIC_TOOL_CATALOG.some(candidate => candidate.operationId === operationId
     && candidate.allowedModes.includes(workMode as "standard" | "planning" | "ask"));
@@ -736,7 +766,16 @@ export class PaperclipRunnerToolAuthority {
     return JSON.parse(text);
   }
 
-  async #assertToolScope(tool: string): Promise<void> {
+  /** Telemetry operation for a call, using this run's assigned MCP tool set. */
+  telemetryOperation(tool: string): string {
+    return nativeToolTelemetryOperation(tool, { assignedMcpTool: Boolean(this.binding.assignedMcpTools?.has(tool)) });
+  }
+
+  #assertToolScope(tool: string): Promise<void> {
+    return measureToolPhase("authorize", () => this.#assertToolScopeUntimed(tool));
+  }
+
+  async #assertToolScopeUntimed(tool: string): Promise<void> {
     if (this.binding.museRuntime) {
       await this.binding.assertBridgeAuthority?.();
       if (!MUSE_NATIVE_OPERATIONS.has(tool)) throw forbidden("This operation is outside the Muse first-party runtime profile");
@@ -2468,7 +2507,11 @@ export class PaperclipRunnerToolAuthority {
     return { executionContinuation: row?.executionContinuation ?? null };
   }
 
-  async #boundContext(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean } = {}) {
+  #boundContext(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean } = {}) {
+    return measureToolPhase("authorize", () => this.#boundContextUntimed(options));
+  }
+
+  async #boundContextUntimed(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean } = {}) {
     if (this.binding.museRuntime && !this.binding.externalAuthorizingUserId) throw forbidden("Muse authorizer is unavailable");
     const [row] = await this.db.select({ issue: { ...getTableColumns(issues),
       description: options.omitTaskText ? sql<string | null>`null` : issues.description,
@@ -4059,7 +4102,7 @@ export class PaperclipRunnerToolAuthority {
         if (effect === null || options.receiptOnly) return undefined;
         const result = JSON.parse(
           JSON.stringify(
-            describeResult(await effect(tx as unknown as Db, context)),
+            describeResult(await measureToolPhase("handler", () => effect(tx as unknown as Db, context))),
           ),
         ) as unknown;
         receipts[idempotencyKey] = {
@@ -4080,16 +4123,24 @@ export class PaperclipRunnerToolAuthority {
         throw error;
       }
     };
-    return this.db.transaction(async tx => {
+    return measureToolPhase("receipt", () => this.db.transaction(async tx => {
       if (operationId === "create_task") {
-        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, this.binding.companyId)).for("no key update");
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${this.binding.companyId}`}, 0))`);
+        // Company serialization waits are lock time, not receipt persistence.
+        await measureToolPhase("authorize", async () => {
+          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, this.binding.companyId)).for("no key update");
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${this.binding.companyId}`}, 0))`);
+        });
       }
       return mutate(tx);
-    });
+    }));
   }
 
-  async #lockAuthorizedMutationContext(tx: Db): Promise<{
+  #lockAuthorizedMutationContext(tx: Db) {
+    // Row-lock waits and rechecks are authorization, not receipt persistence.
+    return measureToolPhase("authorize", () => this.#lockAuthorizedMutationContextUntimed(tx));
+  }
+
+  async #lockAuthorizedMutationContextUntimed(tx: Db): Promise<{
     run: typeof heartbeatRuns.$inferSelect;
     issue: typeof issues.$inferSelect;
     actor: typeof agents.$inferSelect;
