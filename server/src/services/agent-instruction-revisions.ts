@@ -29,6 +29,7 @@ import {
   agentInstructionsBundleMode,
   deriveBundleState,
   resolveManagedInstructionsRoot,
+  type AgentLike,
 } from "./agent-instructions.js";
 import {
   instructionBytes,
@@ -118,7 +119,7 @@ export function agentInstructionRevisionService(db: Db) {
     return { agent, entryFile, root: resolveManagedInstructionsRoot(agent) };
   }
   async function authorizeRead(
-    tx: Tx,
+    tx: Db | Tx,
     actor: AuthorizationActor,
     target: InstructionTarget,
   ) {
@@ -244,10 +245,30 @@ export function agentInstructionRevisionService(db: Db) {
   async function readCurrent(
     target: InstructionTarget,
     actor: AuthorizationActor,
+    options?: {
+      /**
+       * Set only by HTTP route handlers that already ran `authorizeInstructionRead`
+       * for this `(target, actor)` in the same request. Direct service callers must
+       * omit this so `readCurrent` enforces read authorization itself.
+       */
+      alreadyAuthorized?: boolean;
+      /**
+       * Pre-loaded agent snapshot from the caller so cold durable reads can skip
+       * re-fetching `agents` under `FOR SHARE` when no local projection exists.
+       */
+      agent?: AgentLike;
+    },
   ): Promise<AgentInstructionSnapshot | null> {
     if (actor.type === "agent" && actor.companyId !== target.companyId) {
       throw notFound("Agent not found");
     }
+    const alreadyAuthorized = options?.alreadyAuthorized === true;
+    const preloadedAgent =
+      options?.agent
+      && options.agent.id === target.agentId
+      && options.agent.companyId === target.companyId
+        ? options.agent
+        : undefined;
     return withSharedAgentFileProjectionRead(
       db,
       { companyId: target.companyId, id: target.agentId },
@@ -261,7 +282,9 @@ export function agentInstructionRevisionService(db: Db) {
         return resolveManagedInstructionsRoot(agent);
       },
       async (tx, agent, root) => {
-        await authorizeRead(tx, actor, target);
+        if (!alreadyAuthorized) {
+          await authorizeRead(tx, actor, target);
+        }
         const entryFile = instructionPath(deriveBundleState(agent).entryFile);
         const bytes = await readInstructionBytes(root, entryFile);
         if (bytes === null) return null;
@@ -269,12 +292,16 @@ export function agentInstructionRevisionService(db: Db) {
       },
       () => withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
         const lockedState = await lockTarget(tx, target, actor);
-        await authorizeRead(tx, actor, target);
+        if (!alreadyAuthorized) {
+          await authorizeRead(tx, actor, target);
+        }
         const row = await currentFile(tx, target, lockedState);
         return row ? snapshot(await withSaveRecord(tx, row)) : null;
       }), { singleflight: true }),
-      async (tx, agent, _root, durableHead) => {
-        await authorizeRead(tx, actor, target);
+      async (connection, agent, _root, durableHead) => {
+        if (!alreadyAuthorized) {
+          await authorizeRead(connection, actor, target);
+        }
         const resolved = resolveDurableAgentFileEntry(durableHead, deriveBundleState(agent).entryFile, {
           maxBytes: MAX_INSTRUCTION_BYTES,
           oversizedError: () => unprocessable(
@@ -284,13 +311,16 @@ export function agentInstructionRevisionService(db: Db) {
         });
         if (!resolved) return async () => null;
         const { normalizedPath: entryFile, entry } = resolved;
-        const saved = await findSaveRecord(tx, target, entryFile, entry.sha256);
         return async () => {
-          const raw = await readDurableAgentFileBytes(agent, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+          const [raw, saved] = await Promise.all([
+            readDurableAgentFileBytes(agent, entry, { maxBytes: MAX_INSTRUCTION_BYTES }),
+            findSaveRecord(db, target, entryFile, entry.sha256),
+          ]);
           const bytes = instructionBytes(raw);
           return snapshot(applySaveRecord(currentRow(target, entryFile, bytes), saved));
         };
       },
+      preloadedAgent ? { agent: preloadedAgent } : undefined,
     );
   }
   /** Trusted orchestration read for the already authorized run target. This

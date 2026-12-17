@@ -690,6 +690,11 @@ describe("agent instructions bundle routes", () => {
     expect(res.body.content).toBe("committed");
     expect(res.body.updatedAt).toBe("2026-11-05T12:00:00.000Z");
     expect(res.body.revision.id).toBe("33333333-3333-4333-8333-333333333333");
+    expect(mockInstructionRevisions.readCurrent).toHaveBeenCalledWith(
+      { companyId: "company-1", agentId: "11111111-1111-4111-8111-111111111111" },
+      expect.objectContaining({ type: "board" }),
+      { agent: expect.objectContaining({ id: "11111111-1111-4111-8111-111111111111", companyId: "company-1" }), alreadyAuthorized: true },
+    );
     expect(mockAgentInstructionsService.readFile).not.toHaveBeenCalled();
   });
 

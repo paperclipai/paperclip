@@ -150,26 +150,64 @@ type SharedProjectionReadOutcome<T> =
   | { kind: "deferred"; finalize: () => Promise<T> }
   | { kind: "fallback" };
 
+export type SharedAgentFileProjectionReadConnection = Db | Tx;
+
+async function hasLocalProjectionOnDisk(root: string): Promise<boolean> {
+  const exists = (filename: string) => fs.stat(filename).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  return await exists(root) || await exists(marker(root));
+}
+
 /**
  * Run a read-only operation against a managed agent's local file projection
- * under a shared row lock (`FOR SHARE`) when the projection is already current.
+ * under a shared row lock (`FOR SHARE`) when the projection exists on disk.
  * Concurrent readers run in parallel without serializing on `FOR UPDATE`, while
  * writers (`FOR UPDATE`) remain mutually exclusive so reads never observe
- * half-written trees or removed files. When the local projection is cold or
- * behind an authoritative durable head, an optional `durableRead` hook can read
- * metadata under `FOR SHARE` and return an async finalizer that runs after the
- * transaction releases its lock (e.g. for a single-file object fetch). Falls
- * back to `fallback()` whenever the projection is not current and no direct
- * durable read handled it.
+ * half-written trees or removed files. When the local projection does not exist
+ * on disk (e.g. cold ephemeral Cloud disk) and both `durableRead` and a
+ * pre-loaded `options.agent` are supplied, the read queries `agent_file_roots`
+ * once without opening a `FOR SHARE` transaction because the durable head and
+ * its content-addressed objects form an immutable committed snapshot. When a
+ * local projection exists on disk or `options.agent` is omitted, `FOR SHARE` is
+ * acquired and `agent_file_roots` is still queried at most once.
  */
-export async function withSharedAgentFileProjectionRead<T>(
+export async function withSharedAgentFileProjectionRead<
+  T,
+  A extends { companyId: string; id: string } = typeof agents.$inferSelect,
+>(
   db: Db,
   owner: { companyId: string; id: string },
-  resolveRoot: (agent: typeof agents.$inferSelect) => string | null,
-  read: (tx: Tx, agent: typeof agents.$inferSelect, root: string) => Promise<T>,
+  resolveRoot: (agent: A | typeof agents.$inferSelect) => string | null,
+  read: (tx: Tx, agent: typeof agents.$inferSelect, root: string, head?: Head) => Promise<T>,
   fallback: () => Promise<T>,
-  durableRead?: (tx: Tx, agent: typeof agents.$inferSelect, root: string, head: Head) => Promise<(() => Promise<T>) | null>,
+  durableRead?: (
+    connection: SharedAgentFileProjectionReadConnection,
+    agent: A | typeof agents.$inferSelect,
+    root: string,
+    head: Head,
+  ) => Promise<(() => Promise<T>) | null>,
+  options?: {
+    agent?: A;
+  },
 ): Promise<T> {
+  if (
+    durableRead
+    && options?.agent
+    && options.agent.id === owner.id
+    && options.agent.companyId === owner.companyId
+  ) {
+    const candidateRoot = resolveRoot(options.agent);
+    if (candidateRoot && !(await hasLocalProjectionOnDisk(candidateRoot))) {
+      const [head] = await db.select().from(agentFileRoots).where(where(owner));
+      if (head) {
+        const finalize = await durableRead(db, options.agent, candidateRoot, head);
+        if (finalize !== null) return finalize();
+      }
+      return fallback();
+    }
+  }
   const outcome: SharedProjectionReadOutcome<T> = await db.transaction(async (tx) => {
     const [current] = await tx
       .select()
@@ -179,16 +217,20 @@ export async function withSharedAgentFileProjectionRead<T>(
     if (!current) throw notFound("Agent not found");
     const root = resolveRoot(current);
     if (!root) return { kind: "fallback" };
-    const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
-    if (await isLocalProjectionCurrent(headMeta, root)) {
-      return { kind: "value", value: await read(tx, current, root) };
-    }
-    if (headMeta && durableRead) {
+    if (durableRead) {
       const [head] = await tx.select().from(agentFileRoots).where(where(current));
+      if (await isLocalProjectionCurrent(head, root)) {
+        return { kind: "value", value: await read(tx, current, root, head) };
+      }
       if (head) {
         const finalize = await durableRead(tx, current, root, head);
         if (finalize !== null) return { kind: "deferred", finalize };
       }
+      return { kind: "fallback" };
+    }
+    const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
+    if (await isLocalProjectionCurrent(headMeta, root)) {
+      return { kind: "value", value: await read(tx, current, root) };
     }
     return { kind: "fallback" };
   });
