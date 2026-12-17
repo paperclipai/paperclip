@@ -2938,18 +2938,31 @@ function inlineAgentFileMimeType(filename: string): string | null {
     );
   }
 
-  function summarizeAgentUpdateDetails(patch: Record<string, unknown>) {
+  function changedConfigKeys(before: unknown, after: unknown) {
+    const beforeRecord = asRecord(before) ?? {};
+    const afterRecord = asRecord(after) ?? {};
+    return [...new Set([...Object.keys(beforeRecord), ...Object.keys(afterRecord)])]
+      .filter((key) => !isDeepStrictEqual(beforeRecord[key], afterRecord[key]))
+      .sort();
+  }
+
+  // The route merges a partial adapterConfig/runtimeConfig into the stored one,
+  // so the patch holds every stored key. Report the keys whose values differ
+  // between the row before the update and the row the update returned.
+  function summarizeAgentUpdateDetails(
+    patch: Record<string, unknown>,
+    before: { adapterConfig: unknown; runtimeConfig: unknown },
+    after: { adapterConfig: unknown; runtimeConfig: unknown },
+  ) {
     const changedTopLevelKeys = Object.keys(patch).sort();
     const details: Record<string, unknown> = { changedTopLevelKeys };
 
-    const adapterConfigPatch = asRecord(patch.adapterConfig);
-    if (adapterConfigPatch) {
-      details.changedAdapterConfigKeys = Object.keys(adapterConfigPatch).sort();
+    if (asRecord(patch.adapterConfig)) {
+      details.changedAdapterConfigKeys = changedConfigKeys(before.adapterConfig, after.adapterConfig);
     }
 
-    const runtimeConfigPatch = asRecord(patch.runtimeConfig);
-    if (runtimeConfigPatch) {
-      details.changedRuntimeConfigKeys = Object.keys(runtimeConfigPatch).sort();
+    if (asRecord(patch.runtimeConfig)) {
+      details.changedRuntimeConfigKeys = changedConfigKeys(before.runtimeConfig, after.runtimeConfig);
     }
 
     return details;
@@ -6460,7 +6473,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       action: "agent.updated",
       entityType: "agent",
       entityId: agent.id,
-      details: summarizeAgentUpdateDetails(patchData),
+      details: summarizeAgentUpdateDetails(patchData, existing, agent),
     });
 
     res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
