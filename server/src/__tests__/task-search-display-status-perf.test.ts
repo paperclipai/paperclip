@@ -32,8 +32,22 @@ type ExplainNode = {
   "Relation Name"?: string;
   "Subplan Name"?: string;
   "CTE Name"?: string;
+  "Actual Rows"?: number;
+  "Actual Loops"?: number;
+  "Rows Removed by Filter"?: number;
   Plans?: ExplainNode[];
 };
+
+function totalRowsTouchedOnRelation(root: ExplainNode | undefined, relation: string): number {
+  let total = 0;
+  for (const node of collectPlanNodes(root)) {
+    if (node["Relation Name"] !== relation) continue;
+    const loops = node["Actual Loops"] ?? 1;
+    const rows = (node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0);
+    total += rows * loops;
+  }
+  return total;
+}
 
 function collectPlanNodes(root: ExplainNode | undefined): ExplainNode[] {
   if (!root) return [];
@@ -239,7 +253,31 @@ describeEmbeddedPostgres("taskSearchCtes includeDisplayStatus set-based optimiza
       invocationSource: "assignment",
     });
 
-    // Bulk noise issues to ensure realistic planner behavior with many matched rows.
+    // 13. Fuzzy-only match issue (typo search "quasarflx" -> matches "quasarflux")
+    //     with an active pending interaction -> in_review.
+    const fuzzyOnlyIssueId = await seedIssue("fuzzy_only", {
+      title: "quasarflux typo target",
+    });
+    await db.insert(issueThreadInteractions).values({
+      companyId,
+      issueId: fuzzyOnlyIssueId,
+      kind: "request_confirmation",
+      status: "pending",
+      title: "Confirm fuzzy target",
+      effectiveResolverPolicy: "anyone",
+      effectiveResolverPolicySource: "requested",
+      payload: { prompt: "Confirm fuzzy target" } as unknown as IssueThreadInteractionPayload,
+    });
+
+    // 14. Selective non-in_progress target for narrow-search history isolation check.
+    await seedIssue("selective_done", {
+      title: "needleuniq selective done task",
+      status: "done",
+    });
+
+    // Bulk noise issues matching "broadterm" plus 150 unrelated issues with
+    // pending ask_user_questions interactions, comments, and recovery history
+    // so selective searches prove they do not scan unrelated company history.
     const bulkRows = Array.from({ length: 120 }, (_, idx) => ({
       id: randomUUID(),
       companyId,
@@ -251,7 +289,46 @@ describeEmbeddedPostgres("taskSearchCtes includeDisplayStatus set-based optimiza
       createdAt: baseTime,
       updatedAt: baseTime,
     }));
-    await db.insert(issues).values(bulkRows);
+    const unrelatedIds = Array.from({ length: 150 }, () => randomUUID());
+    const unrelatedRows = unrelatedIds.map((id, idx) => ({
+      id,
+      companyId,
+      identifier: `PERF-HIST-${idx + 1}`,
+      title: `unrelated archive task ${idx + 1}`,
+      status: "in_progress",
+      priority: "low",
+      assigneeAgentId: agentId,
+      createdAt: baseTime,
+      updatedAt: baseTime,
+    }));
+    await db.insert(issues).values([...bulkRows, ...unrelatedRows]);
+    await db.insert(issueThreadInteractions).values(
+      unrelatedIds.map((issueId, idx) => ({
+        companyId,
+        issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        title: `Unrelated pending question ${idx + 1}`,
+        effectiveResolverPolicy: "anyone" as const,
+        effectiveResolverPolicySource: "requested" as const,
+        payload: { questions: [{ id: "q1", prompt: `Question ${idx + 1}`, options: [] }] } as unknown as IssueThreadInteractionPayload,
+        createdAt: baseTime,
+      })),
+    );
+    await db.insert(issueRecoveryActions).values(
+      unrelatedIds.map((sourceIssueId, idx) => ({
+        companyId,
+        sourceIssueId,
+        kind: "workspace_recovery",
+        cause: "native_restart_recovery_blocked",
+        fingerprint: `fp-unrelated-${idx}`,
+        nextAction: "retry",
+        status: "resolved",
+        ownerAgentId: agentId,
+        evidence: { automaticRecovery: { replay: "blocked" } },
+      })),
+    );
+    await db.execute(sql`ANALYZE issues, heartbeat_runs, issue_recovery_actions, issue_thread_interactions, issue_comments`);
   });
 
   afterAll(async () => {
@@ -284,18 +361,33 @@ describeEmbeddedPostgres("taskSearchCtes includeDisplayStatus set-based optimiza
     expect(expectedById.get(issueIds.scheduled_monitor!)).toBe("monitoring");
     expect(expectedById.get(issueIds.stale_in_progress!)).toBe("todo");
 
-    // 1. Text search (n > 0)
+    // 1. Text search (n > 0) — matches all seeded "broadterm" issues.
     const textSearch = parseTaskSearch("broadterm");
     const textRows = await db.execute(sql`
       ${taskSearchCtes(companyId, textSearch, true, undefined, undefined, { includeDisplayStatus: true })}
       SELECT m.id, m.display_status AS "displayStatus" FROM matched m
     `) as unknown as Array<{ id: string; displayStatus: string }>;
-    expect(textRows.length).toBe(referenceRows.length);
+    expect(textRows.length).toBeGreaterThan(120);
     for (const row of textRows) {
       expect(row.displayStatus, `text search mismatch for ${row.id}`).toBe(expectedById.get(row.id));
     }
 
-    // 2. Empty-query search (n === 0)
+    // 2. Fuzzy fallback search (no literal matches -> exercises fuzzy_candidates arm).
+    const fuzzySearch = parseTaskSearch("quasarflx");
+    const fuzzyRows = await db.execute(sql`
+      ${taskSearchCtes(companyId, fuzzySearch, true, undefined, undefined, { includeDisplayStatus: true })}
+      SELECT m.id, m.display_status AS "displayStatus", m.fuzzy_title AS "fuzzyTitle" FROM matched m
+    `) as unknown as Array<{ id: string; displayStatus: string; fuzzyTitle: boolean }>;
+    expect(fuzzyRows).toEqual([
+      {
+        id: issueIds.fuzzy_only!,
+        displayStatus: "in_review",
+        fuzzyTitle: true,
+      },
+    ]);
+    expect(fuzzyRows[0]!.displayStatus).toBe(expectedById.get(issueIds.fuzzy_only!));
+
+    // 3. Empty-query search (n === 0) — covers every issue in the company.
     const emptySearch = parseTaskSearch("");
     const emptyRows = await db.execute(sql`
       ${taskSearchCtes(companyId, emptySearch, true, undefined, undefined, { includeDisplayStatus: true })}
@@ -306,12 +398,12 @@ describeEmbeddedPostgres("taskSearchCtes includeDisplayStatus set-based optimiza
       expect(row.displayStatus, `empty search mismatch for ${row.id}`).toBe(expectedById.get(row.id));
     }
 
-    // 3. companySearchService end-to-end (results + displayStatus facet counts + displayStatus filter)
+    // 4. companySearchService end-to-end (results + displayStatus facet counts + displayStatus filter)
     const service = companySearchService(db);
     const fullResp = await service.search(companyId, companySearchQuerySchema.parse({ q: "broadterm", limit: 50 }));
     const expectedFacetCounts: Record<string, number> = {};
-    for (const status of expectedById.values()) {
-      expectedFacetCounts[status] = (expectedFacetCounts[status] ?? 0) + 1;
+    for (const row of textRows) {
+      expectedFacetCounts[row.displayStatus] = (expectedFacetCounts[row.displayStatus] ?? 0) + 1;
     }
     expect(fullResp.filterOptionCounts.displayStatus).toEqual(expectedFacetCounts);
     for (const item of fullResp.results) {
@@ -328,31 +420,57 @@ describeEmbeddedPostgres("taskSearchCtes includeDisplayStatus set-based optimiza
     expect(blockedIds).toEqual([issueIds.active_recovery!, issueIds.replay_hold!].sort());
   });
 
-  it("avoids per-row correlated SubPlans on heartbeat_runs, issue_recovery_actions, and issue_thread_interactions in EXPLAIN", async () => {
-    const textSearch = parseTaskSearch("broadterm");
-    const explainRows = await db.execute(sql`
+  it("avoids per-row correlated SubPlans on broad search and skips unrelated signal history on selective searches", async () => {
+    const broadSearch = parseTaskSearch("broadterm");
+    const broadExplain = await db.execute(sql`
       EXPLAIN (FORMAT JSON)
-      ${taskSearchCtes(companyId, textSearch, true, undefined, undefined, { includeDisplayStatus: true })}
-      SELECT m.id, m.display_status, ${taskSearchScore(textSearch)} AS score
+      ${taskSearchCtes(companyId, broadSearch, true, undefined, undefined, { includeDisplayStatus: true })}
+      SELECT m.id, m.display_status, ${taskSearchScore(broadSearch)} AS score
       FROM matched m
       ORDER BY score DESC, m.updated_at DESC, m.id DESC
       LIMIT 25
     `) as unknown as Array<{ "QUERY PLAN": Array<{ Plan: ExplainNode }> }>;
 
-    const rootPlan = explainRows[0]?.["QUERY PLAN"]?.[0]?.Plan;
-    expect(rootPlan).toBeDefined();
+    const broadRoot = broadExplain[0]?.["QUERY PLAN"]?.[0]?.Plan;
+    expect(broadRoot).toBeDefined();
+    expect(
+      findCorrelatedSubplansOnTables(
+        broadRoot,
+        new Set(["heartbeat_runs", "issue_recovery_actions", "issue_thread_interactions"]),
+      ),
+    ).toEqual([]);
 
-    const correlatedDisplaySubplans = findCorrelatedSubplansOnTables(
-      rootPlan,
-      new Set(["heartbeat_runs", "issue_recovery_actions", "issue_thread_interactions"]),
-    );
-    expect(correlatedDisplaySubplans).toEqual([]);
+    // Selective search matching a single non-in_progress issue touches 0 signal rows
+    // despite 150 unrelated pending interactions and 150 unrelated recovery actions.
+    const selectiveDoneSearch = parseTaskSearch("needleuniq");
+    const selectiveDoneExplain = await db.execute(sql`
+      EXPLAIN (ANALYZE, FORMAT JSON)
+      ${taskSearchCtes(companyId, selectiveDoneSearch, true, undefined, undefined, { includeDisplayStatus: true })}
+      SELECT m.id, m.display_status, ${taskSearchScore(selectiveDoneSearch)} AS score
+      FROM matched m
+      ORDER BY score DESC, m.updated_at DESC, m.id DESC
+      LIMIT 25
+    `) as unknown as Array<{ "QUERY PLAN": Array<{ Plan: ExplainNode }> }>;
+    const doneRoot = selectiveDoneExplain[0]?.["QUERY PLAN"]?.[0]?.Plan;
+    expect(doneRoot).toBeDefined();
+    expect(totalRowsTouchedOnRelation(doneRoot, "issue_thread_interactions")).toBe(0);
+    expect(totalRowsTouchedOnRelation(doneRoot, "issue_recovery_actions")).toBe(0);
+    expect(totalRowsTouchedOnRelation(doneRoot, "heartbeat_runs")).toBe(0);
 
-    const allNodes = collectPlanNodes(rootPlan);
-    const cteNames = new Set(allNodes.map((n) => n["CTE Name"]).filter(Boolean));
-    expect(cteNames.has("display_active_runs")).toBe(true);
-    expect(cteNames.has("display_active_recoveries")).toBe(true);
-    expect(cteNames.has("display_replay_holds")).toBe(true);
-    expect(cteNames.has("display_pending_interactions")).toBe(true);
+    // Selective search matching a single in_progress issue probes only that candidate
+    // rather than scanning the 150 unrelated company-wide pending interactions or recoveries.
+    const selectiveActiveSearch = parseTaskSearch("active_interaction");
+    const selectiveActiveExplain = await db.execute(sql`
+      EXPLAIN (ANALYZE, FORMAT JSON)
+      ${taskSearchCtes(companyId, selectiveActiveSearch, true, undefined, undefined, { includeDisplayStatus: true })}
+      SELECT m.id, m.display_status, ${taskSearchScore(selectiveActiveSearch)} AS score
+      FROM matched m
+      ORDER BY score DESC, m.updated_at DESC, m.id DESC
+      LIMIT 25
+    `) as unknown as Array<{ "QUERY PLAN": Array<{ Plan: ExplainNode }> }>;
+    const activeRoot = selectiveActiveExplain[0]?.["QUERY PLAN"]?.[0]?.Plan;
+    expect(activeRoot).toBeDefined();
+    expect(totalRowsTouchedOnRelation(activeRoot, "issue_thread_interactions")).toBeLessThan(10);
+    expect(totalRowsTouchedOnRelation(activeRoot, "issue_recovery_actions")).toBeLessThan(10);
   });
 });
