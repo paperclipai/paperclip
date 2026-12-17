@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, databaseStatementCount, companies, agents, authUsers, companyMemberships, heartbeatRuns, costEvents, activityLog, aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, companySecrets, toolApplications, toolConnections, connectionGrants, connectionGrantMembers } from "@paperclipai/db";
+import { createDb, databaseStatementCount, companies, agents, authUsers, companyMemberships, heartbeatRuns, costEvents, financeEvents, activityLog, aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, companySecrets, toolApplications, toolConnections, connectionGrants, connectionGrantMembers } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { monthlySubscriptionCents, subscriptionPlan, subscriptionPriceSchema } from "@paperclipai/shared";
 import { subscriptionService, type SubscriptionActor, type SubscriptionConnection } from "../services/subscriptions.js";
@@ -10,6 +10,7 @@ import { subscriptionCostReport } from "../services/subscription-report.js";
 import { refreshSubscriptionConnection } from "../services/subscription-refresh.js";
 import { subscriptionCredentialIdentity, probeSubscriptionIdentity } from "../services/subscription-identity.js";
 import { costService } from "../services/costs.js";
+import { financeService } from "../services/finance.js";
 import { toolAccessService } from "../services/tool-access.js";
 import * as liveEvents from "../services/live-events.js";
 import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
@@ -711,6 +712,8 @@ describe("durable subscription reporting", () => {
       const rawNodes = flattenRawPlan(tree);
       const grantMemberScans = rawNodes.filter((node) => node["Relation Name"] === "connection_grant_members");
       expect(grantMemberScans).toHaveLength(1);
+      // Must NOT run a company-wide GROUP BY cgm.grant_id over connection_grant_members
+      expect(captured.queries[0]!.query.toLowerCase()).not.toContain("group by cgm.grant_id");
 
       const executed = await planDb.$client.unsafe(captured.queries[0]!.query, captured.queries[0]!.params as never[]);
       const row = executed[0] as unknown as { owners: Array<{ id: string; name: string }>; groups: Array<{ billingType: string; agentId: string | null }> };
@@ -729,5 +732,103 @@ describe("durable subscription reporting", () => {
       await planDb.$client.end();
     }
     void service;
+  });
+
+  it("extracts metadata_json->>'source' once in finance.summary() while preserving multi-currency and provider report parity", async () => {
+    const c = await company();
+    const finance = financeService(db);
+    const occurredAt = new Date("2026-10-08T00:00:00Z");
+
+    await db.insert(financeEvents).values([
+      {
+        companyId: c,
+        biller: "openai",
+        eventKind: "inference_charge",
+        direction: "debit",
+        amountCents: sql`1250::numeric`,
+        currency: "USD",
+        estimated: true,
+        receiptHash: "fin-1",
+        occurredAt,
+        metadataJson: null,
+      },
+      {
+        companyId: c,
+        biller: "openai",
+        eventKind: "credit_grant",
+        direction: "credit",
+        amountCents: sql`250::numeric`,
+        currency: "USD",
+        estimated: false,
+        receiptHash: "fin-2",
+        occurredAt,
+        metadataJson: { source: "manual" },
+      },
+      {
+        companyId: c,
+        biller: "openai",
+        eventKind: "inference_charge",
+        direction: "debit",
+        amountCents: sql`500::numeric`,
+        currency: "USD",
+        estimated: false,
+        receiptHash: "fin-3",
+        occurredAt,
+        metadataJson: { source: "provider_cost_report" },
+      },
+      {
+        companyId: c,
+        biller: "openai",
+        eventKind: "credit_grant",
+        direction: "credit",
+        amountCents: sql`100::numeric`,
+        currency: "USD",
+        estimated: false,
+        receiptHash: "fin-4",
+        occurredAt,
+        metadataJson: { source: "provider_cost_report" },
+      },
+      {
+        companyId: c,
+        biller: "anthropic",
+        eventKind: "inference_charge",
+        direction: "debit",
+        amountCents: sql`300::numeric`,
+        currency: "EUR",
+        estimated: false,
+        receiptHash: "fin-5",
+        occurredAt,
+        metadataJson: null,
+      },
+    ]);
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const captured = await captureClientQueries(planDb, () =>
+        financeService(planDb).summary(c, { allTime: true }),
+      );
+      expect(captured.queries).toHaveLength(1);
+      const sourceExtractions = captured.queries[0]!.query.match(/metadata_json["']?\s*->>\s*'source'/gi) ?? [];
+      expect(sourceExtractions).toHaveLength(1);
+    } finally {
+      await planDb.$client.end();
+    }
+
+    const summary = await finance.summary(c, { allTime: true });
+    expect(summary.debitCents).toBe(1250);
+    expect(summary.creditCents).toBe(250);
+    expect(summary.netCents).toBe(1000);
+    expect(summary.estimatedDebitCents).toBe(1250);
+    expect(summary.providerReportedCents).toBe(400);
+    expect(summary.eventCount).toBe(4);
+    expect(summary.currencies).toHaveLength(2);
+    expect(summary.currencies.find((r) => r.currency === "EUR")).toMatchObject({
+      currency: "EUR",
+      debitCents: 300,
+      creditCents: 0,
+      netCents: 300,
+      estimatedDebitCents: 0,
+      eventCount: 1,
+    });
   });
 });
