@@ -389,6 +389,7 @@ vi.mock("@paperclipai/adapter-codex-local/server", async (importOriginal) => ({
 }));
 
 vi.mock("./paperclip-runner-tool-authority.js", () => ({
+  nativeToolTelemetryOperation: () => "other",
   PaperclipRunnerToolAuthority: class {
     close() {}
     readonly binding: Record<string, unknown>;

@@ -232,13 +232,24 @@ export function documentService(db: Db) {
       return filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true));
     },
 
-    getIssueDocumentByKey: async (issueId: string, rawKey: string) => {
+    getIssueDocumentByKey: async (issueId: string, rawKey: string, options: { companyId?: string } = {}) => {
       const key = normalizeDocumentKey(rawKey);
+      // With companyId the lookup seeks issue_documents_company_issue_key_uq on
+      // its leading column instead of scanning issue_documents.
       const row = await db
         .select(issueDocumentSelect)
         .from(issueDocuments)
-        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
+        .innerJoin(
+          documents,
+          options.companyId
+            ? and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, options.companyId))
+            : eq(issueDocuments.documentId, documents.id),
+        )
+        .where(and(
+          ...(options.companyId ? [eq(issueDocuments.companyId, options.companyId)] : []),
+          eq(issueDocuments.issueId, issueId),
+          eq(issueDocuments.key, key),
+        ))
         .then((rows) => rows[0] ?? null);
       return row ? mapIssueDocumentRow(row, true) : null;
     },
@@ -294,7 +305,7 @@ export function documentService(db: Db) {
       return { ...rest, body: bodies.get(revision.id) ?? revision.body, isLatest: revision.latestRevisionId === revision.id };
     },
 
-    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number } = {}) => {
+    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number; companyId?: string } = {}) => {
       const key = normalizeDocumentKey(rawKey);
       const query = db
         .select({
@@ -318,7 +329,11 @@ export function documentService(db: Db) {
         .from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .innerJoin(documentRevisions, eq(documentRevisions.documentId, documents.id))
-        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
+        .where(and(
+          ...(options.companyId ? [eq(issueDocuments.companyId, options.companyId), eq(documents.companyId, options.companyId)] : []),
+          eq(issueDocuments.issueId, issueId),
+          eq(issueDocuments.key, key),
+        ))
         .orderBy(desc(documentRevisions.revisionNumber));
       // Newest first, so a limit keeps the most recent revisions.
       const rows = await (options.limit === undefined ? query : query.limit(options.limit));
@@ -389,7 +404,11 @@ export function documentService(db: Db) {
             })
             .from(issueDocuments)
             .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-            .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key)))
+            .where(and(
+              eq(issueDocuments.companyId, issue.companyId),
+              eq(issueDocuments.issueId, issue.id),
+              eq(issueDocuments.key, key),
+            ))
             .then((rows) => rows[0] ?? null);
 
           await assertAgentInteraction(tx, {
@@ -416,7 +435,7 @@ export function documentService(db: Db) {
                 const issueDocumentKeys = await tx
                   .select({ key: issueDocuments.key })
                   .from(issueDocuments)
-                  .where(eq(issueDocuments.issueId, issue.id));
+                  .where(and(eq(issueDocuments.companyId, issue.companyId), eq(issueDocuments.issueId, issue.id)));
                 const fallbackKey = nextAvailableDocumentKey(key, issueDocumentKeys.map((row) => row.key));
 
                 await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
