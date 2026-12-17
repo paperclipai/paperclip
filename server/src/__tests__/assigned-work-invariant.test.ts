@@ -111,8 +111,6 @@ describePostgres("assigned-work invariant sweep", () => {
       deps.instanceSettings.getExperimental.mockResolvedValue({
         enableAgentChat: true,
       } as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
-      // Stop at the adapter boundary. The production wake queue still chooses,
-      // writes and binds the run; no provider is started by this test.
       const queue = createHeartbeatQueue(db, deps);
       const scope = { companyId: f.companyId, issueId };
       const sweep = () => assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup, now: () => now });

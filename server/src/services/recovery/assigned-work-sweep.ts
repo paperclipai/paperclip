@@ -80,8 +80,6 @@ import {
  * durable claim two servers serialize on, and the per-task rate-limit ledger. */
 export { ASSIGNED_WORK_CONTINUED_ACTION };
 const QUEUED_RUN_NOTICE_REASON = "issue_queued_run_overdue";
-// Both stalled dependency notices and queue-head notices use the native
-// stall-wake receipt index. The queue variant has its own key shape.
 const QUEUED_RUN_NOTICE_KEY_PREFIX = "issue_blocker_stalled:queue-age:";
 const QUEUED_RUN_NOTICE_RECHECK_MS = 5 * 60_000;
 export const ASSIGNED_WORK_CONTINUATION_SOURCE = "issue.assigned_work_invariant";
@@ -618,10 +616,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         or (${issues.status} = 'blocked' and ${latestRunFailedBeforeProviderWork(at)}))`,
       sql`(${issues.status} <> 'blocked' or coalesce(${issues.blockedTransitionAt}, ${issues.updatedAt}) > ${new Date(at.getTime() - STALE_BLOCK_MS).toISOString()}::timestamptz)`,
       sql`(${issues.monitorNextCheckAt} is null or ${issues.monitorNextCheckAt} <= ${at.toISOString()}::timestamptz)`,
-      // A legacy run whose controller lease lapsed may have lost its owner;
-      // the predicate judges it with the owner proof. Other active runs are live.
-      // Load the queue head before it ages so the existing per-task deadline
-      // will wake this check even if the queue sees no further activity.
       or(sql`exists (select 1 from heartbeat_runs head
         where head.company_id = ${issues.companyId} and head.agent_id = ${issues.assigneeAgentId}
           and head.context_snapshot->>'issueId' = ${issues.id}::text

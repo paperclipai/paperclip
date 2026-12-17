@@ -16,7 +16,5 @@ export async function canReadQueuedRunNotice(db: Db, issue: NoticeSource, agentI
       assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId, status: issue.status,
     },
   });
-  // Notices copy data from a different task. Enforce that boundary even while
-  // interactive issue visibility is running in shadow mode.
   return decision.allowed && await canActorReadIssuePrivacy(db, actor, issue);
 }
