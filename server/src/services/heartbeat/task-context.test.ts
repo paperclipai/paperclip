@@ -352,6 +352,48 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       expect(onContext.paperclipCodeModeEnabled).toBe(true);
       expect(String(onContext.paperclipTaskMarkdown ?? "")).toContain("Code Mode directive:");
       expect(String(onContext.paperclipTaskMarkdown ?? "")).toContain("Code Mode (`run_paperclip_script`) is enabled.");
+      expect(String(onContext.paperclipTaskMarkdown ?? "")).toContain("batch-updating");
+
+      for (const workMode of ["planning", "ask"] as const) {
+        const readOnlyIssue = makeIssueContext({
+          ...issueContext,
+          workMode,
+        });
+        const readOnlyContext: Record<string, unknown> = { issueId: readOnlyIssue.id };
+        await prepareHeartbeatTaskContext({} as Db, {
+          run: { id: runId },
+          agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+          task: { issueRef: readOnlyIssue as never, issueContext: readOnlyIssue as never, context: readOnlyContext, taskSession: null },
+          policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
+          services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+        });
+        expect(String(readOnlyContext.paperclipTaskMarkdown ?? "")).toContain("enabled in read-only mode");
+        expect(String(readOnlyContext.paperclipTaskMarkdown ?? "")).not.toContain("batch-updating");
+      }
+
+      const museContext: Record<string, unknown> = { issueId: issueContext.id };
+      await prepareHeartbeatTaskContext({} as Db, {
+        run: { id: runId },
+        agent: { id: agentId, companyId, adapterType: "paperclip_runner", adapterConfig: { provider: "muse" } },
+        task: { issueRef: issueContext as never, issueContext: issueContext as never, context: museContext, taskSession: null },
+        policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+      });
+      expect(String(museContext.paperclipTaskMarkdown ?? "")).not.toContain("Code Mode directive:");
+
+      const reviewContext: Record<string, unknown> = {
+        issueId: issueContext.id,
+        nativeReviewInteractionId: randomUUID(),
+        nativeReviewDecisionId: randomUUID(),
+      };
+      await prepareHeartbeatTaskContext({} as Db, {
+        run: { id: runId },
+        agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+        task: { issueRef: issueContext as never, issueContext: issueContext as never, context: reviewContext, taskSession: null },
+        policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+      });
+      expect(String(reviewContext.paperclipTaskMarkdown ?? "")).not.toContain("Code Mode directive:");
     } finally {
       summarySpy.mockRestore();
       taskPlanSpy.mockRestore();

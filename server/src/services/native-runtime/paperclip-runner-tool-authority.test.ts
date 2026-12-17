@@ -3521,6 +3521,15 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(await authority.recover({ ...happyCall, callId: "other-retry-call-id" })).toEqual({ result: firstResult });
       // When Code Mode is later turned off, recover() still settles already-completed receipts
       // from an earlier enabled turn, while refusing unstarted calls with 403 Forbidden.
+      expect(await codeModeOffAuthority.execute(happyCall)).toEqual(firstResult);
+      expect(await codeModeOffAuthority.execute({ ...happyCall, callId: "other-retry-call-id" })).toEqual(firstResult);
+      await expect(
+        codeModeOffAuthority.execute({
+          tool: "run_paperclip_script",
+          callId: "code-mode-off-unstarted-execute",
+          arguments: { code: "return 1;", readOnly: true },
+        }),
+      ).rejects.toMatchObject({ status: 403 });
       expect(await codeModeOffAuthority.recover(happyCall)).toEqual({ result: firstResult });
       expect(await codeModeOffAuthority.recover({ ...happyCall, callId: "other-retry-call-id" })).toEqual({ result: firstResult });
       await expect(

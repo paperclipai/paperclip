@@ -112,6 +112,63 @@ export function nativeToolContractFingerprintForTarget(
 export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
   nativeToolContractFingerprintForTarget("local");
 
+/**
+ * Previous-release local Codex tool contract fingerprint (`v21`) retained for
+ * cleanup and stopped-session replacement verification on crashed runs whose
+ * pre-deploy `runnerProfileJson` locked `v21` while warm resume rotates to `v22`.
+ */
+export const LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT = `sha256:${createHash("sha256")
+  .update(
+    JSON.stringify({
+      schema: "paperclip.native-tool-contract.v21",
+      executionTargetKind: "local",
+      advertisementPolicy: {
+        readCurrentWakeComments: "always_advertised_binding_gated.v2",
+        historicalChatAttachments:
+          "always_advertised_conversation_binding_gated.v1",
+        registerDeliverable: "verified_local_or_remote_workspace.v2",
+        generateImage: "codex_openai_api_key_connection_server_key.v1",
+        readChatAttachment: "always_advertised_run_scope_local_staging.v2",
+        structuredHumanInput:
+          "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
+        semanticCompletion: "finish_accessible_deliverable_evidence.v4",
+        runPaperclipScript: "always_advertised_standard_planning_ask.v1",
+        connectorTools: "assigned_resources_and_pinned_skill_bundle.v1",
+        chatTaskTools: "durable_task_binding_and_accepted_origin.v1",
+        githubResponses: "bound_working_comment_progress_and_final.v1",
+        githubInstructionSkills: "trusted_configuration_native_selection.v1",
+        assignedMcpTools: "codex_server_gateway_prp_relay.v1",
+      },
+      tools: [
+        { name: "register_deliverable", version: 2 },
+        { name: "generate_image", semanticContract: "paperclip.server-openai-image-generation.v1", version: 1 },
+        {
+          name: "read_current_wake_comments",
+          semanticContract: "paperclip.server-current-wake-comments.v1",
+          version: 1,
+        },
+        {
+          name: "list_chat_attachments",
+          semanticContract: "paperclip.server-chat-attachment-reuse.v1",
+          version: 1,
+        },
+        {
+          name: "reuse_chat_attachment",
+          semanticContract: "paperclip.server-chat-attachment-reuse.v1",
+          version: 1,
+        },
+        {
+          name: "read_chat_attachment",
+          semanticContract: "paperclip.server-chat-attachment-read.v1",
+          version: 1,
+        },
+        { name: "request_human_input", version: 1 },
+        { name: "run_paperclip_script", version: 1 },
+      ],
+    }),
+  )
+  .digest("hex")}`;
+
 /** The runner proved that this run's saved provider session cannot be
  * restored by the current runner build. Its checkpoint is not resumable. */
 export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompatible";

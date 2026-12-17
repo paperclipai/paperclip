@@ -90,6 +90,9 @@ export function buildPaperclipTaskMarkdown(input: {
   // Experimental Code Mode (enableCodeMode): true renders the directive
   // instructing native Runner agents to compose multi-call workflows in run_paperclip_script.
   codeModeEnabled?: boolean;
+  // Server-resolved runtime capability: excludes profiles whose tool catalog
+  // omits run_paperclip_script (such as Muse or native completion reviews).
+  codeModeToolAvailable?: boolean;
   // Experimental routine offers (enableResponsibilities) for a task that may
   // be offered as a routine; the server still enforces every guardrail.
   routineSuggestionsEnabled?: boolean;
@@ -400,11 +403,17 @@ export function buildPaperclipTaskMarkdown(input: {
         "Implement the accepted plan on this issue. Follow any task assignments explicitly included in the approved plan. Plan acceptance alone does not require subtasks.",
       );
     }
-    if (input.nativeRunner && input.codeModeEnabled && issue.workMode !== "skill_test" && !input.onboardingGreeting) {
+    const codeModeToolAvailable =
+      input.codeModeToolAvailable ??
+      (input.nativeRunner === true && input.codeModeEnabled === true);
+    if (codeModeToolAvailable && issue.workMode !== "skill_test" && !input.onboardingGreeting) {
+      const effectiveWorkMode = issue.workMode ?? "standard";
       lines.push(
         "",
         "Code Mode directive:",
-        "Code Mode (`run_paperclip_script`) is enabled. Whenever a task involves querying, paginating, cross-referencing, filtering, or batch-updating multiple Paperclip tasks, records, or app-connector items, use `run_paperclip_script` (`await paperclip.<toolName>(...)`, `Promise.all`, loops) to compose those tool calls and reduce the output inside the sandbox in a single turn instead of making many individual tool calls.",
+        effectiveWorkMode === "standard"
+          ? "Code Mode (`run_paperclip_script`) is enabled. Whenever a task involves querying, paginating, cross-referencing, filtering, or batch-updating multiple Paperclip tasks, records, or app-connector items, use `run_paperclip_script` (`await paperclip.<toolName>(...)`, `Promise.all`, loops) to compose those tool calls and reduce the output inside the sandbox in a single turn instead of making many individual tool calls."
+          : "Code Mode (`run_paperclip_script`) is enabled in read-only mode for this work mode. Whenever a task involves querying, paginating, cross-referencing, or filtering multiple Paperclip tasks, records, or app-connector items, use `run_paperclip_script` with `readOnly: true` (`await paperclip.<toolName>(...)`, `Promise.all`, loops) to compose those read-only tool calls and reduce the output inside the sandbox in a single turn instead of making many individual tool calls.",
       );
     }
     if (rejectedPlan) {

@@ -230,4 +230,133 @@ describe("resolveNativeStagedAttachmentRecovery", () => {
       headerSpy.mockRestore();
     }
   });
+
+  it.each([
+    { label: "on->on", sourceCodeMode: true, currentCodeMode: true, passExplicit: true, expectResolved: true },
+    { label: "on->on via contextSnapshot", sourceCodeMode: true, currentCodeMode: true, passExplicit: false, expectResolved: true },
+    { label: "off->on", sourceCodeMode: false, currentCodeMode: true, passExplicit: true, expectResolved: false },
+    { label: "off->on via contextSnapshot", sourceCodeMode: false, currentCodeMode: true, passExplicit: false, expectResolved: false },
+    { label: "on->off", sourceCodeMode: true, currentCodeMode: false, passExplicit: true, expectResolved: false },
+    { label: "on->off via contextSnapshot", sourceCodeMode: true, currentCodeMode: false, passExplicit: false, expectResolved: false },
+  ])("enforces Code Mode compatibility on staged attachment rescue: $label", async ({
+    sourceCodeMode,
+    currentCodeMode,
+    passExplicit,
+    expectResolved,
+  }) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const workspaceId = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const runnerInstanceId = randomUUID();
+    const sourceRunId = randomUUID();
+    const targetRunId = randomUUID();
+    const resultId = randomUUID();
+    const sharedRuntimeContext = runtimeContextFixture("3".repeat(64));
+    const sourceExecution = executionFixture({
+      companyId,
+      agentId,
+      issueId,
+      runId: sourceRunId,
+      executionWorkspaceId: workspaceId,
+      normalizedSessionId,
+      cwd: `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-src`,
+      runtimeContext: sharedRuntimeContext,
+    });
+    const currentExecution = parseNativeExecutionInput(
+      executionFixture({
+        companyId,
+        agentId,
+        issueId,
+        runId: targetRunId,
+        executionWorkspaceId: workspaceId,
+        normalizedSessionId,
+        cwd: `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-dst`,
+        runtimeContext: sharedRuntimeContext,
+      }),
+    );
+    const sourceIdentity: DurableRecoveryIdentity = {
+      runnerInstanceId,
+      environmentLeaseId: randomUUID(),
+      runId: sourceRunId,
+      normalizedSessionId,
+      turnId: "source-turn",
+      itemId: "source-item",
+    };
+    const targetIdentity: DurableRecoveryIdentity = {
+      ...sourceIdentity,
+      runId: targetRunId,
+      turnId: "target-turn",
+      itemId: "target-item",
+    };
+    const { sourceHeader, stagedHeader } = await buildHeaders(sourceIdentity, targetIdentity);
+    const headerSpy = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue(sourceHeader);
+    try {
+      const sourceRow = {
+        run: {
+          id: sourceRunId,
+          companyId,
+          agentId,
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          runnerInstanceId,
+          runtimeMode: "native",
+          status: "succeeded",
+          finishedAt: new Date(),
+          runnerProfileJson: {
+            nativeExecutionInput: sourceExecution,
+            nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", {
+              codeModeEnabled: sourceCodeMode,
+            }),
+            sessionCheckpoint: {
+              sessionId: "provider-session-code-mode",
+              providerSessionId: "provider-session-code-mode",
+              identity: { companyId, agentId, issueId, runId: sourceRunId, sessionId: normalizedSessionId },
+            },
+          },
+        },
+        coordinator: {
+          companyId,
+          issueId,
+          runId: sourceRunId,
+          phase: "committed",
+          resultId,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+        },
+        resultId,
+        resultStatus: "accepted",
+      };
+      const currentRun = {
+        id: targetRunId,
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        runnerInstanceId,
+        runtimeMode: "native",
+        status: "running",
+        finishedAt: null,
+        contextSnapshot: passExplicit ? {} : { paperclipCodeModeEnabled: currentCodeMode },
+        runnerProfileJson: {
+          nativeExecutionInput: currentExecution,
+        },
+      };
+      const resolved = await resolveNativeStagedAttachmentRecovery({
+        db: mockSourceDb(sourceRow) as never,
+        currentRun,
+        header: stagedHeader,
+        expectedTarget: targetIdentity,
+        ...(passExplicit ? { codeModeEnabled: currentCodeMode } : {}),
+      });
+      if (expectResolved) {
+        expect(resolved?.checkpoint.providerSessionId).toBe("provider-session-code-mode");
+      } else {
+        expect(resolved).toBeNull();
+      }
+    } finally {
+      headerSpy.mockRestore();
+    }
+  });
 });
