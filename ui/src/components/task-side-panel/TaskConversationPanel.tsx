@@ -204,7 +204,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const accessDenied = denials.find(Boolean);
   const failedReads: Array<{ error: Error | null; isFetching: boolean; refetch: () => Promise<unknown> }> = [
     ...reads.flatMap(([, query], index) => query.error || denials[index] ? [query] : []),
-    ...[attachments, workProducts].filter(query => query.error),
+    ...[attachments, workProducts, linkedRuns, liveRuns, activeRun].filter(query => query.error),
   ];
   const readFailure = accessDenied ?? failedReads[0]?.error;
   const readError = readFailure ? describeError(readFailure, { action: "load task conversation" }) : null;
