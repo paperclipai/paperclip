@@ -51,8 +51,8 @@ export function acpxCapabilities(
     typedEventFamilies: providerFamilyCapabilities({
       plan: profile.plans === "semantic-only" ? "unsupported" : "available",
       tool_execution: "available",
-      // Claude Agent/Task calls and Antigravity invoke_subagent / swarm helpers map to delegation.
-      ...(agent === "claude" || agent === "antigravity" ? { delegation: "available" as const } : {}),
+      // Claude Agent/Task calls, Antigravity invoke_subagent / swarm helpers, and Grok spawn_subagent map to delegation.
+      ...(agent === "claude" || agent === "antigravity" || agent === "grok" ? { delegation: "available" as const } : {}),
       model_identity: "available",
       review: agent === "grok" ? "unsupported" : "available",
       provider_notice: agent === "grok" ? "unsupported" : "available",
