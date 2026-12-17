@@ -148,8 +148,11 @@ async function hashFile(filePath: string): Promise<string> {
 
 const isVanishedEntry = (error: unknown) => (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
 
+type OpenedDirectory = Awaited<ReturnType<typeof fs.opendir>>;
+
 async function* walkDirectory(
   root: string, exclude: readonly string[], ignored: ReturnType<typeof workspacePathMatcher>, relative = "",
+  opened?: OpenedDirectory,
 ): AsyncGenerator<[string, SnapshotEntry]> {
   const readEntry = async (nextRelative: string): Promise<[string, SnapshotEntry | null]> => {
     const fullPath = path.join(root, nextRelative);
@@ -170,12 +173,25 @@ async function* walkDirectory(
       if (result.status !== "fulfilled") continue;
       const [nextRelative, entry] = result.value;
       if (!entry) continue;
+      if (entry.kind !== "dir") {
+        yield [nextRelative, entry];
+        continue;
+      }
+      // The listing can be stale by the time a directory is reached. Removing
+      // the directory between its lstat and this open must leave nothing in
+      // the snapshot: a marker alone would be re-created by the next restore.
+      // Opening here decides the marker and the recursion against one handle.
+      const child = await fs.opendir(path.join(root, nextRelative)).catch((error: unknown) => {
+        if (isVanishedEntry(error)) return null;
+        throw error;
+      });
+      if (!child) continue;
       yield [nextRelative, entry];
-      if (entry.kind === "dir") yield* walkDirectory(root, exclude, ignored, nextRelative);
+      yield* walkDirectory(root, exclude, ignored, nextRelative, child);
     }
   };
   const current = relative ? path.join(root, relative) : root;
-  const dir = await fs.opendir(current).catch((error: unknown) => {
+  const dir = opened ?? await fs.opendir(current).catch((error: unknown) => {
     if (relative && isVanishedEntry(error)) return null;
     throw error;
   });
