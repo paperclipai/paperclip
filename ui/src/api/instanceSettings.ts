@@ -9,12 +9,12 @@ import type {
 import { api, type RequestOptions } from "./client";
 
 export const instanceSettingsApi = {
-  get: (options?: RequestOptions) =>
-    api.get<InstanceSettings>("/instance/settings", options),
+  get: () =>
+    api.get<InstanceSettings>("/instance/settings"),
   update: (patch: PatchInstanceSettings) =>
     api.patch<InstanceSettings>("/instance/settings", patch),
-  getGeneral: (options?: RequestOptions) =>
-    api.get<InstanceGeneralSettings>("/instance/settings/general", options),
+  getGeneral: () =>
+    api.get<InstanceGeneralSettings>("/instance/settings/general"),
   updateGeneral: (patch: PatchInstanceGeneralSettings) =>
     api.patch<InstanceGeneralSettings>("/instance/settings/general", patch),
   getExperimental: (options?: RequestOptions) =>

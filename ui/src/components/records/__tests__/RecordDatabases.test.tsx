@@ -1080,7 +1080,7 @@ describe("Record Databases Web UI", () => {
 
     expect(container.textContent).toContain("Competitors");
     expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
-    expect(mockRecordsApi.listDatabases.mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
+    expect(mockRecordsApi.listDatabases.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
 
     // Navigate from /records -> /records/aeo so RecordPathRoute mounts.
     await act(async () => {
@@ -1103,8 +1103,8 @@ describe("Record Databases Web UI", () => {
   it("forwards AbortSignal and aborts in-flight RecordDatabases and RecordDetail queries on unmount", async () => {
     let listSignal: AbortSignal | undefined;
     mockRecordsApi.listDatabases.mockImplementation(
-      (_companyId: string, _params?: unknown, options?: { signal?: AbortSignal }) => {
-        listSignal = options?.signal;
+      (_companyId: string, params?: { signal?: AbortSignal }) => {
+        listSignal = params?.signal;
         return new Promise(() => {});
       },
     );
@@ -1124,8 +1124,8 @@ describe("Record Databases Web UI", () => {
     let agentsSignal: AbortSignal | undefined;
     let membersSignal: AbortSignal | undefined;
     mockRecordsApi.getRecord.mockImplementation(
-      (_companyId: string, _recordId: string, _opts?: unknown, options?: { signal?: AbortSignal }) => {
-        recordSignal = options?.signal;
+      (_companyId: string, _recordId: string, opts?: { signal?: AbortSignal }) => {
+        recordSignal = opts?.signal;
         return new Promise(() => {});
       },
     );

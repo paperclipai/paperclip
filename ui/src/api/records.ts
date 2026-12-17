@@ -68,6 +68,17 @@ function buildQueryString(
   return serialized ? `?${serialized}` : "";
 }
 
+function pickRequestOptions(options?: RequestOptions): RequestOptions | undefined {
+  if (!options) return undefined;
+  const picked: RequestOptions = {};
+  if (options.fresh !== undefined) picked.fresh = options.fresh;
+  if (options.timeoutMs !== undefined) picked.timeoutMs = options.timeoutMs;
+  if (options.signal !== undefined) picked.signal = options.signal;
+  if (options.headers !== undefined) picked.headers = options.headers;
+  if (options.cache !== undefined) picked.cache = options.cache;
+  return Object.keys(picked).length > 0 ? picked : undefined;
+}
+
 /**
  * REST client for Paperclip Record Databases & Records (Web UI routes gated by `enableRecords`;
  * backend REST APIs remain active for agents even when the experimental UI toggle is off).
@@ -77,8 +88,7 @@ function buildQueryString(
 export const recordsApi = {
   listDatabases: (
     companyId: string,
-    params?: ListRecordDatabasesParams,
-    options?: RequestOptions,
+    params?: ListRecordDatabasesParams & RequestOptions,
   ) => {
     const query = buildQueryString([
       ["prefix", params?.prefix],
@@ -86,7 +96,7 @@ export const recordsApi = {
     ]);
     return api.get<ListRecordDatabasesResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases${query}`,
-      options,
+      pickRequestOptions(params),
     );
   },
 
@@ -105,15 +115,14 @@ export const recordsApi = {
   getDatabase: (
     companyId: string,
     dbRef: string,
-    params?: GetRecordDatabaseParams,
-    options?: RequestOptions,
+    params?: GetRecordDatabaseParams & RequestOptions,
   ) => {
     const query = buildQueryString([
       ["includeArchivedColumns", params?.includeArchivedColumns],
     ]);
     return api.get<RecordDatabaseDetail>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}${query}`,
-      options,
+      pickRequestOptions(params),
     );
   },
 
@@ -140,10 +149,9 @@ export const recordsApi = {
       body,
     ),
 
-  listViews: (companyId: string, dbRef: string, options?: RequestOptions) =>
+  listViews: (companyId: string, dbRef: string) =>
     api.get<{ views: RecordView[] }>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/views`,
-      options,
     ),
 
   createView: (companyId: string, dbRef: string, body: CreateRecordViewDto) =>
@@ -168,10 +176,9 @@ export const recordsApi = {
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/views/${encodeURIComponent(viewId)}`,
     ),
 
-  getPermissions: (companyId: string, dbRef: string, options?: RequestOptions) =>
+  getPermissions: (companyId: string, dbRef: string) =>
     api.get<RecordDatabasePermissionsResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/permissions`,
-      options,
     ),
 
   putPermissions: (
@@ -187,8 +194,7 @@ export const recordsApi = {
   listRecords: (
     companyId: string,
     dbRef: string,
-    params?: ListCompanyRecordsQueryDto,
-    options?: RequestOptions,
+    params?: ListCompanyRecordsQueryDto & RequestOptions,
   ) => {
     const query = buildQueryString([
       ["q", params?.q],
@@ -201,7 +207,7 @@ export const recordsApi = {
     ]);
     return api.get<QueryCompanyRecordsResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/records${query}`,
-      options,
+      pickRequestOptions(params),
     );
   },
 
@@ -234,27 +240,24 @@ export const recordsApi = {
     dbRef: string,
     recordRef: string,
     opts?: { includeArchived?: boolean },
-    options?: RequestOptions,
   ) => {
     const query = buildQueryString([["includeArchived", opts?.includeArchived]]);
     return api.get<CompanyRecordDetail>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/records/${encodeURIComponent(recordRef)}${query}`,
-      options,
     );
   },
 
   getRecord: (
     companyId: string,
     recordId: string,
-    opts?: { includeArchived?: boolean },
-    options?: RequestOptions,
+    opts?: { includeArchived?: boolean } & RequestOptions,
   ) => {
     const query = buildQueryString([
       ["includeArchived", opts?.includeArchived ?? true],
     ]);
     return api.get<CompanyRecordDetail>(
       `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}${query}`,
-      options,
+      pickRequestOptions(opts),
     );
   },
 
@@ -336,10 +339,9 @@ export const recordsApi = {
     );
   },
 
-  listForTask: (issueId: string, options?: RequestOptions) =>
+  listForTask: (issueId: string) =>
     api.get<{ records: IssueLinkedRecordSummary[] }>(
       `/issues/${encodeURIComponent(issueId)}/records`,
-      options,
     ),
 };
 

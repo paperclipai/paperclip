@@ -455,8 +455,8 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
       },
     );
     mockCompanySkillsApi.list.mockImplementation(
-      (_companyId: string, _query?: unknown, options?: { signal?: AbortSignal }) => {
-        listSignal = options?.signal;
+      (_companyId: string, query?: { signal?: AbortSignal }) => {
+        listSignal = query?.signal;
         return new Promise(() => {});
       },
     );

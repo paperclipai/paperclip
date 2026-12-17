@@ -25,6 +25,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { recordDatabaseQueryOptions } from "@/pages/records/records-queries";
 import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
 import { RecordTableView } from "./RecordTableView";
 import {
@@ -118,18 +119,12 @@ export function RecordRelationTableSection({
 
   const canAddMore = cardinality === "many" || items.length === 0;
 
-  const targetDbQuery = useQuery({
-    queryKey: queryKeys.records.database(companyId, targetDbRef),
-    queryFn: ({ signal }) => recordsApi.getDatabase(companyId, targetDbRef, undefined, { signal }),
-    enabled: Boolean(
-      companyId &&
-        targetDbRef &&
-        !hasOnlyRedactedItems &&
-        visibleItems.length > 0,
-    ),
-    staleTime: 5 * 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const targetDbQuery = useQuery(
+    recordDatabaseQueryOptions(companyId, targetDbRef, {
+      enabled: !hasOnlyRedactedItems && visibleItems.length > 0,
+      staleTime: 5 * 60_000,
+    }),
+  );
   const targetDbQueryView = useQueryView(targetDbQuery);
 
   const targetDb = targetDbQuery.data ?? null;
@@ -213,15 +208,11 @@ export function RecordRelationTableSection({
           { signal },
         );
       }
-      const list = await recordsApi.listRecords(
-        companyId,
-        targetDbRef,
-        {
-          limit: 100,
-          cursor: pageParam,
-        },
-        { signal },
-      );
+      const list = await recordsApi.listRecords(companyId, targetDbRef, {
+        limit: 100,
+        cursor: pageParam,
+        signal,
+      });
       const idSet = new Set(visibleItems.map((i) => i.id));
       return {
         ...list,
@@ -247,15 +238,11 @@ export function RecordRelationTableSection({
       picker: true,
     }),
     queryFn: ({ signal }) =>
-      recordsApi.listRecords(
-        companyId,
-        targetDbRef,
-        {
-          q: linkSearch.trim() || undefined,
-          limit: 25,
-        },
-        { signal },
-      ),
+      recordsApi.listRecords(companyId, targetDbRef, {
+        q: linkSearch.trim() || undefined,
+        limit: 25,
+        signal,
+      }),
     enabled: Boolean(linkPopoverOpen && companyId && targetDbRef),
     staleTime: 30_000,
     refetchOnWindowFocus: false,

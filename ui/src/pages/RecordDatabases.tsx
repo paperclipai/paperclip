@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -19,15 +19,12 @@ import {
   type RecordDatabaseAccessMode,
   type UpdateRecordDatabaseDto,
 } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
-import { instanceSettingsApi } from "@/api/instanceSettings";
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
-import { CompanyHomeRedirect } from "@/components/CompanyHomeRedirect";
 import { EmptyState } from "@/components/EmptyState";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
+import { RecordsExperimentalGate } from "@/components/records/RecordsExperimentalGate";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -46,7 +43,7 @@ import {
   buildMarkdownMentionOptions,
 } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
-import { Link, Navigate, Outlet, useNavigate, useParams } from "@/lib/router";
+import { Link, Navigate, useNavigate, useParams } from "@/lib/router";
 import { formatNumber, relativeTime } from "@/lib/utils";
 import {
   DatabaseShareDialog,
@@ -60,10 +57,15 @@ import {
 } from "@/components/records/RecordPrimitives";
 import { buildRecordBreadcrumbs } from "@/components/records/record-utils";
 import { RecordDatabaseDetail } from "./RecordDatabaseDetail";
+import {
+  recordAgentsDirectoryQueryOptions,
+  recordDatabaseQueryOptions,
+  recordDetailQueryOptions,
+  recordMembersDirectoryQueryOptions,
+  recordsDatabasesQueryOptions,
+} from "./records/records-queries";
 
-const RECORD_DATABASES_STALE_TIME_MS = 60_000;
-const RECORD_DETAIL_STALE_TIME_MS = 30_000;
-const EXPERIMENTAL_SETTINGS_STALE_TIME_MS = 60_000;
+export { RecordsExperimentalGate };
 
 export interface RecordDatabasesProps {
   folderPrefix?: string | null;
@@ -96,13 +98,9 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     setBreadcrumbs(breadcrumbs);
   }, [breadcrumbs, setBreadcrumbs]);
 
-  const databasesQuery = useQuery({
-    queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
-    queryFn: ({ signal }) => recordsApi.listDatabases(selectedCompanyId!, undefined, { signal }),
-    enabled: Boolean(selectedCompanyId),
-    staleTime: RECORD_DATABASES_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
+  const databasesQuery = useQuery(
+    recordsDatabasesQueryOptions(selectedCompanyId),
+  );
   const queryView = useQueryView(databasesQuery);
 
   const allDatabases = databasesQuery.data?.databases ?? [];
@@ -518,61 +516,28 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   );
 }
 
-export function RecordsExperimentalGate({ children }: { children?: ReactNode }) {
-  const { data: experimentalSettings, isFetched } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: ({ signal }) => instanceSettingsApi.getExperimental({ signal }),
-    staleTime: EXPERIMENTAL_SETTINGS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
-
-  if (!isFetched) return null;
-  if (experimentalSettings?.enableRecords !== true) {
-    return <CompanyHomeRedirect />;
-  }
-  return children !== undefined ? <>{children}</> : <Outlet />;
-}
-
 export function RecordDetail() {
   const { recordId } = useParams<{ recordId?: string }>();
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
 
-  const recordQuery = useQuery({
-    queryKey: queryKeys.records.detail(selectedCompanyId ?? "", recordId ?? ""),
-    queryFn: ({ signal }) =>
-      recordsApi.getRecord(selectedCompanyId!, recordId!, undefined, { signal }),
-    enabled: Boolean(selectedCompanyId && recordId),
-    staleTime: RECORD_DETAIL_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
+  const recordQuery = useQuery(
+    recordDetailQueryOptions(selectedCompanyId, recordId),
+  );
   const recordView = useQueryView(recordQuery);
 
   const dbRef = recordQuery.data?.databasePath ?? recordQuery.data?.databaseId ?? "";
-  const databaseQuery = useQuery({
-    queryKey: queryKeys.records.database(selectedCompanyId ?? "", dbRef),
-    queryFn: ({ signal }) =>
-      recordsApi.getDatabase(selectedCompanyId!, dbRef, undefined, { signal }),
-    enabled: Boolean(selectedCompanyId && dbRef),
-    staleTime: RECORD_DATABASES_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
+  const databaseQuery = useQuery(
+    recordDatabaseQueryOptions(selectedCompanyId, dbRef),
+  );
 
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
-    queryFn: ({ signal }) => agentsApi.list(selectedCompanyId!, { signal }),
-    enabled: Boolean(selectedCompanyId),
-    staleTime: RECORD_DATABASES_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
+  const agentsQuery = useQuery(
+    recordAgentsDirectoryQueryOptions(selectedCompanyId),
+  );
 
-  const membersQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId ?? "__none__"),
-    queryFn: ({ signal }) => accessApi.listUserDirectory(selectedCompanyId!, { signal }),
-    enabled: Boolean(selectedCompanyId),
-    staleTime: RECORD_DATABASES_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
+  const membersQuery = useQuery(
+    recordMembersDirectoryQueryOptions(selectedCompanyId),
+  );
 
   const agentLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -691,13 +656,11 @@ export function RecordPathRoute() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
 
-  const databasesQuery = useQuery({
-    queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
-    queryFn: ({ signal }) => recordsApi.listDatabases(selectedCompanyId!, undefined, { signal }),
-    enabled: Boolean(selectedCompanyId && normalizedSplat),
-    staleTime: RECORD_DATABASES_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
+  const databasesQuery = useQuery(
+    recordsDatabasesQueryOptions(selectedCompanyId, {
+      enabled: Boolean(normalizedSplat),
+    }),
+  );
   const queryView = useQueryView(databasesQuery);
 
   const resolution = useMemo(() => {

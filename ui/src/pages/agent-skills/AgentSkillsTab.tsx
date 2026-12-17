@@ -6,7 +6,7 @@ import type { Agent, AgentDesiredSkillEntry } from "@paperclipai/shared";
 import { agentsApi } from "../../api/agents";
 import { describeError, errorCodes } from "../../api/errors";
 import { companySkillsApi } from "../../api/companySkills";
-import { instanceSettingsApi } from "../../api/instanceSettings";
+import { experimentalSettingsQueryOptions } from "../records/records-queries";
 import { queryKeys } from "../../lib/queryKeys";
 import { resolveSkillSummaryText } from "../../lib/company-skill-summary";
 import { adapterLabels } from "../../components/agent-config-primitives";
@@ -100,19 +100,14 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
 
   const { data: companySkills } = useQuery({
     queryKey: queryKeys.companySkills.list(companyId ?? ""),
-    queryFn: ({ signal }) => companySkillsApi.list(companyId!, undefined, { signal }),
+    queryFn: ({ signal }) => companySkillsApi.list(companyId!, { signal }),
     enabled: Boolean(companyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
 
   // Beta skills experimental flag — gates the per-agent release picker entirely.
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: ({ signal }) => instanceSettingsApi.getExperimental({ signal }),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
   const betaSkillsEnabled = experimentalSettings?.enableBetaSkills === true;
 
   const paperclipCoreSkill = useMemo(

@@ -800,8 +800,8 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     let querySignal: AbortSignal | undefined;
 
     mockRecordsApi.getDatabase.mockImplementation(
-      (_companyId: string, _dbRef: string, _params?: unknown, options?: { signal?: AbortSignal }) => {
-        dbSignal = options?.signal;
+      (_companyId: string, _dbRef: string, params?: { signal?: AbortSignal }) => {
+        dbSignal = params?.signal;
         return Promise.resolve(WAVES_DATABASE);
       },
     );
