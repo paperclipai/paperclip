@@ -735,6 +735,23 @@ function signWebhook(
       .set(signWebhook(preCallBody, signingSecret))
       .send(preCallBody);
     expect(startedRes.status).toBe(200);
+    const waitToken = startedRes.body?.toolSecrets?.paperclip_session_token as string;
+    expect(waitToken).toBeTruthy();
+
+    // Materialize the voice session via get_updates (before caller speaks submit_request).
+    const checkToolId = `tc_wait_${randomUUID()}`;
+    const checkBody = JSON.stringify({
+      session_id: providerSessionId,
+      tool_call_id: checkToolId,
+      idempotency_key: `${providerSessionId}:${checkToolId}`,
+      tool: "get_updates",
+      args: { cursor: 0 },
+    });
+    const checkRes = await request(app)
+      .post(`/api/voice-webhooks/${publicId}/tools`)
+      .set({ ...signWebhook(checkBody, signingSecret), authorization: `Bearer ${waitToken}` })
+      .send(checkBody);
+    expect(checkRes.status).toBe(200);
 
     const [session] = await db
       .select()

@@ -76,6 +76,7 @@ export function voiceSessionService(db: Db, options: {
       // different request keys. Session history is durable ownership evidence;
       // never infer ownership from a provider caller ID or a display name.
       let issueId = input.issueId;
+      let preloadedTask: typeof issues.$inferSelect | undefined;
       if (!issueId) {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-caller:${input.companyId}:${input.endpointId}:${input.caller.id}`}, 0))`);
         if (!input.newConversation) {
@@ -88,14 +89,15 @@ export function voiceSessionService(db: Db, options: {
               inArray(chatConversations.state, ["active", "waiting"])))
             .orderBy(desc(chatVoiceSessions.createdAt), desc(chatVoiceSessions.id)).limit(20);
           for (const candidate of candidates) {
-            try { await store.authorizeTask(tx, input.companyId, candidate.issueId, input.caller); issueId = candidate.issueId; break; }
+            try { preloadedTask = await store.authorizeTask(tx, input.companyId, candidate.issueId, input.caller); issueId = candidate.issueId; break; }
             catch (error) { if (!(error instanceof HttpError && [403, 404].includes(error.status))) throw error; }
           }
         }
       }
-      const task = issueId
-        ? await tx.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId))).then((rows) => rows[0])
-        : await issueSvc.create(input.companyId, { title: "Voice conversation", status: "todo", priority: "medium", assigneeAgentId: endpoint.assignedAgentId, createdByUserId: input.caller.id, responsibleUserId: input.caller.id, originKind: "chat_channel", originId: endpoint.id, idempotencyKey: `voice:${input.caller.id}:${input.idempotencyKey}` }, tx);
+      const task = preloadedTask
+        ?? (issueId
+          ? await tx.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId))).then((rows) => rows[0])
+          : await issueSvc.create(input.companyId, { title: "Voice conversation", status: "todo", priority: "medium", assigneeAgentId: endpoint.assignedAgentId, createdByUserId: input.caller.id, responsibleUserId: input.caller.id, originKind: "chat_channel", originId: endpoint.id, idempotencyKey: `voice:${input.caller.id}:${input.idempotencyKey}` }, tx));
       if (!task) throw notFound("Task not found");
       if (task.assigneeAgentId !== endpoint.assignedAgentId) throw conflict("Choose a voice connection for this task's assigned agent");
       const existing = await tx.select().from(chatConversations).where(and(eq(chatConversations.companyId, input.companyId), eq(chatConversations.endpointId, input.endpointId), eq(chatConversations.issueId, task.id))).limit(1).then((rows) => rows[0]);
