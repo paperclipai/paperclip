@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue, IssueComment } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Issue, type IssueComment } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { activityApi } from "@/api/activity";
 import { classifyError, describeError } from "@/api/errors";
@@ -240,6 +240,20 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
       client.invalidateQueries({ queryKey: queryKeys.issues.workProducts(id) }),
     ]);
   };
+  const briefAgent = source.createdByAgentId ? agentMap.get(source.createdByAgentId) : undefined;
+  const issueBrief = !source.conversationAgentId && source.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND ? {
+    description: source.description ?? "",
+    author: source.createdByAgentId ? "agent" as const : "human" as const,
+    authorName: source.createdByAgentId ? briefAgent?.name ?? "Agent" : undefined,
+    agent: source.createdByAgentId ? briefAgent ?? { id: source.createdByAgentId } : undefined,
+    agentIcon: briefAgent?.icon,
+    createdAt: source.createdAt,
+    schemaBlocks: source.schemaBlocks,
+    onSave: async (description: string) => {
+      await issuesApi.update(id, { description });
+      await refresh();
+    },
+  } : undefined;
   const resolve = async (interactionId: string, write: Promise<unknown>) => {
     await write;
     setResponseId(interactionId);
@@ -289,6 +303,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
               liveRuns={liveRuns.data}
               activeRun={resolveIssueActiveRun(source, activeRun.data ?? null, liveRuns.data)}
               onRefreshLatestComments={() => { void comments.refetch(); }}
+              issueBrief={issueBrief}
               threadHeader={hasEarlier || historyError ? (
                 <div className="text-center text-sm">
                   {historyError && <p role="alert" className="text-destructive">{historyError.title}. {historyError.body}</p>}
