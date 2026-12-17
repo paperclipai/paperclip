@@ -4129,6 +4129,173 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       restartKind: "hard", runIds: [fixture.runId] })).toEqual([expect.objectContaining({ runId: fixture.runId, ...expected })]);
   });
 
+  // Cluster #8: a follow-up run queued with sessionIdBefore from agentTaskSessions
+  // started a fresh native session without a checkpoint after a prior run failed
+  // with native_restart_recovery_blocked, then took a graceful SIGTERM during
+  // backend_setup before native.process_start_requested or any runnerd launch.
+  it.each([
+    { label: "never launched after graceful SIGTERM", mode: "never_launched", expectedKind: "bootstrap_incomplete",
+      expectedReason: "remote_runner_never_launched" },
+    { label: "was never claimed", mode: "unclaimed", expectedKind: "bootstrap_incomplete",
+      expectedReason: "remote_execution_never_claimed" },
+    { label: "never received commands", mode: "never_received_commands", expectedKind: "bootstrap_incomplete",
+      expectedReason: "remote_runner_never_received_commands" },
+    { label: "exited before provider work", mode: "exited_before_provider", expectedKind: "bootstrap_incomplete",
+      expectedReason: "remote_runner_exited_before_provider_work" },
+    { label: "deferred restart for busy agent directory", mode: "deferred_busy", expectedKind: "bootstrap_incomplete",
+      expectedReason: "remote_bootstrap_restart_deferred_before_launch" },
+    { label: "recorded a runner process identity", mode: "identity_recorded", expectedKind: "blocked",
+      expectedReason: "ambiguous_remote_recovery_evidence" },
+    { label: "committed a runner event", mode: "runner_event", expectedKind: "blocked",
+      expectedReason: "ambiguous_remote_recovery_evidence" },
+    { label: "emitted a provider session-start event", mode: "provider_event", expectedKind: "blocked",
+      expectedReason: "ambiguous_remote_recovery_evidence" },
+    { label: "recorded a process pid", mode: "process_pid", expectedKind: "blocked",
+      expectedReason: "ambiguous_remote_recovery_evidence" },
+    { label: "recorded sessionIdAfter", mode: "session_id_after", expectedKind: "blocked",
+      expectedReason: "ambiguous_remote_recovery_evidence" },
+  ] as const)("handles an unlaunched fresh remote session carrying queue-time sessionIdBefore that $label",
+    async ({ mode, expectedKind, expectedReason }) => {
+      const priorProviderSession = "ses_d7c42404dffe2BNLenXCwr36EQ";
+      const fixture = await seedUnlaunchedRemoteClaim(`FRESH-BEFORE-${mode}`, {
+        run: {
+          sessionIdBefore: priorProviderSession,
+          ...(mode === "process_pid" ? { processPid: 443 } : {}),
+          ...(mode === "exited_before_provider" ? { processPid: 955, processStartedAt: new Date(Date.now() - 30_000) } : {}),
+          ...(mode === "session_id_after" ? { sessionIdAfter: "ses_new" } : {}),
+        },
+        ...(mode === "never_received_commands" || mode === "exited_before_provider"
+          ? { event: { eventType: "native.process_start_requested" } }
+          : mode === "identity_recorded"
+            ? { event: { eventType: "native.process_identity_recorded" } }
+            : mode === "runner_event"
+              ? { event: { eventType: "item.updated", sourceEventId: "runner-event-1" } }
+              : mode === "provider_event"
+                ? { event: { eventType: "session.started" } }
+                : {}),
+        ...(mode === "exited_before_provider" ? { bootstrapRetry: true } : {}),
+      });
+      const [seeded] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      const { sessionCheckpoint: _removedCheckpoint, ...profileWithoutCheckpoint } =
+        (seeded.runnerProfileJson ?? {}) as Record<string, unknown>;
+      await fixture.db.update(heartbeatRuns).set({
+        runnerProfileJson: {
+          ...profileWithoutCheckpoint,
+          remoteWorkspace: {
+            schema: "paperclip.remote-workspace-run.v1",
+            workspaceId: randomUUID(),
+            leaseId: randomUUID(),
+            providerLeaseId: `lease-${fixture.runId}`,
+            remoteCwd: "/home/daytona/workspace",
+            epoch: 1,
+            state: "prepared",
+            snapshotId: null,
+          },
+        },
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+
+      const drainedAt = new Date(Date.now() - 62_000);
+      if (mode === "never_launched") {
+        await fixture.db.update(nativeRunFinalizations).set({
+          leaseExpiresAt: drainedAt,
+          recoveryState: "awaiting_runner_reattach",
+          recoveryHistory: [{
+            at: drainedAt.toISOString(),
+            restartKind: "graceful",
+            disposition: "restart_suspended",
+            reason: "SIGTERM",
+            processPid: null,
+            processStartedAt: null,
+          }],
+        }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      } else if (mode === "unclaimed") {
+        await fixture.db.update(nativeRunFinalizations).set({
+          attempt: 0,
+          controllerGeneration: 0,
+          controllerBootId: null,
+          controllerPid: null,
+          controllerProcessStartedAt: null,
+          leaseOwner: null,
+          leaseExpiresAt: drainedAt,
+          recoveryState: "awaiting_runner_reattach",
+        }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      } else if (mode === "exited_before_provider") {
+        await fixture.db.insert(heartbeatRunEvents).values({
+          companyId,
+          runId: fixture.runId,
+          agentId,
+          seq: 901,
+          stream: "system",
+          level: "info",
+          eventType: "native.process_identity_recorded",
+        });
+        await fixture.db.update(nativeRunFinalizations).set({
+          failureCode: "native_runner_process_exited",
+          failureDetail: {
+            message: "runnerd exited before run.prepare",
+            recoverable: true,
+            recoveryMode: "bootstrap_retry",
+            checkpointExists: false,
+            providerEventsExist: false,
+            providerSessionEstablished: false,
+            originalFailureCode: "native_runner_process_exited",
+          },
+        }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      } else if (mode === "deferred_busy") {
+        const [initialClaim] = await claimNativeRestartRecoveries({
+          db: fixture.db,
+          controller: successor,
+          restartKind: "hard",
+          runIds: [fixture.runId],
+        });
+        if (initialClaim?.kind !== "bootstrap_incomplete") {
+          throw new Error(`Expected initial bootstrap_incomplete claim, got ${JSON.stringify(initialClaim)}`);
+        }
+        const schedule = vi.fn();
+        const deferral = await prepareWithAgentDirectoryDeferral(async () => {
+          throw new AgentDirectoryOperationBusyError();
+        }).catch((error) => error);
+        await deferRunForBusyAgentDirectory(fixture.db, {
+          run: { id: fixture.runId, companyId },
+          error: deferral,
+          restartRecovery: initialClaim,
+          schedule,
+          record: async () => undefined,
+          random: () => 0,
+        });
+        const [, retryAt] = schedule.mock.calls[0]! as [string, Date];
+        const [deferredClaim] = await claimNativeRestartRecoveries({
+          db: fixture.db,
+          controller: successor,
+          restartKind: "hard",
+          runIds: [fixture.runId],
+          now: retryAt,
+        });
+        expect(deferredClaim).toMatchObject({ kind: expectedKind, runId: fixture.runId });
+        const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+          .where(eq(nativeRunFinalizations.runId, fixture.runId));
+        expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: expectedReason });
+        return;
+      }
+
+      const [claim] = await claimNativeRestartRecoveries({
+        db: fixture.db,
+        controller: successor,
+        restartKind: "hard",
+        runIds: [fixture.runId],
+      });
+      expect(claim).toMatchObject({ kind: expectedKind, runId: fixture.runId });
+      if (expectedKind === "blocked") {
+        expect(claim).toMatchObject({ reason: expectedReason });
+        return;
+      }
+      const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: expectedReason });
+      const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect(run).toMatchObject({ status: "running", errorCode: null, finishedAt: null });
+    });
+
   // Daytona wave s9330 t02 (TM1): SIGSTOP held this same server past its
   // execution lease while the executor was starting the native process. On
   // SIGCONT the lease renewal found the lease lapsed, the executor detached for

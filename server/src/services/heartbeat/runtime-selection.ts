@@ -63,6 +63,7 @@ import {
   type NativeRestartRecoveryClaim,
   rebindNativeSessionCheckpoint,
   type resolveHeartbeatNativeRuntimeMode,
+  shouldClearStaleSessionIdBefore,
 } from "../native-runtime/index.js";
 import {
   assertAgentCoreProfileRecoveryBinding,
@@ -1177,6 +1178,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
+      let lockedHasProviderEvents = false;
       const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
         bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
           companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
@@ -1187,13 +1189,22 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           selectedSessionId: nativeSessionId,
           execution: nativeExecution!,
           restoringCheckpoint: nativeResumeCheckpoint !== null,
+          onLockedProviderEvidence: (hasProviderEvents) => {
+            lockedHasProviderEvents = hasProviderEvents;
+          },
         })),
       ]);
+      const clearStaleSessionIdBefore = shouldClearStaleSessionIdBefore({
+        run: lockedRun,
+        restoringCheckpoint: nativeResumeCheckpoint !== null,
+        hasProviderEvents: lockedHasProviderEvents,
+      });
       await Promise.all([
         measureRunPhase("runtime_selection.run_write", () => tx
           .update(heartbeatRuns)
           .set({
             runtimeMode: "native",
+            ...(clearStaleSessionIdBefore ? { sessionIdBefore: null } : {}),
             legacyProcessSettlement: null,
             controllerBootId: null,
             controllerLeaseExpiresAt: null,

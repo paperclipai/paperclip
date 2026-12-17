@@ -478,6 +478,25 @@ export function nativeSessionIdForBootstrapPersistence(input: {
   return input.selectedSessionId;
 }
 
+/**
+ * True when initial native admission starts a fresh session (no prior
+ * checkpoint, no process/provider evidence, and no `sessionIdAfter`), so any
+ * queue-time `sessionIdBefore` from `agentTaskSessions` is stale and should be
+ * cleared. Evaluated under the run row lock with locked provider evidence.
+ */
+export function shouldClearStaleSessionIdBefore(input: {
+  run: NativeSessionBootstrapState & { sessionIdAfter: string | null };
+  restoringCheckpoint: boolean;
+  hasProviderEvents: boolean;
+}): boolean {
+  return (
+    record(input.run.runnerProfileJson).nativeExecutionInput === undefined &&
+    !input.restoringCheckpoint &&
+    input.run.sessionIdAfter === null &&
+    isUnusedNativeSessionBootstrap(input.run, input.hasProviderEvents)
+  );
+}
+
 /** Caller holds the run row lock; recheck authority after waiting for that lock. */
 export async function prepareNativeSessionBootstrapPersistence(
   db: Pick<Db, "select">,
@@ -489,11 +508,13 @@ export async function prepareNativeSessionBootstrapPersistence(
     selectedSessionId: string;
     execution: NativeExecutionInput;
     restoringCheckpoint: boolean;
+    onLockedProviderEvidence?: (hasProviderEvents: boolean) => void;
   },
 ) {
   const hasProviderEvents = (
     await nativeSessionProviderEvidence(db, [input.run.id])
   ).has(input.run.id);
+  input.onLockedProviderEvidence?.(hasProviderEvents);
   const profile = record(input.run.runnerProfileJson);
   if (
     profile.nativeExecutionInput !== undefined &&
