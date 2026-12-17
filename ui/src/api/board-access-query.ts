@@ -6,6 +6,17 @@ import { queryKeys } from "../lib/queryKeys";
 export type BoardAccessCacheValue = BoardBootstrap["boardAccess"] &
   Partial<Pick<CurrentBoardAccess, "source" | "memberships">>;
 
+export function hasBoardAccessPermissions(
+  value: BoardAccessCacheValue | undefined,
+): boolean {
+  return Boolean(
+    value &&
+      (value.isInstanceAdmin ||
+        value.source === "local_implicit" ||
+        Array.isArray(value.memberships)),
+  );
+}
+
 export function boardAccessQueryOptions(
   userId: string | null,
   bootstrap: BoardBootstrap | undefined,
@@ -32,7 +43,7 @@ export function boardAccessQueryOptions(
         userId: access.userId,
         isInstanceAdmin: access.isInstanceAdmin,
         companyIds: access.companyIds,
-        ...(access.source !== undefined ? { source: access.source } : {}),
+        ...(typeof access.source === "string" ? { source: access.source } : {}),
         ...(access.memberships !== undefined ? { memberships: access.memberships } : {}),
       };
     },

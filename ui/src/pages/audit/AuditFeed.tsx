@@ -24,7 +24,11 @@ import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/compa
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
 import { accessApi, evaluateBoardAccessPermission, type CurrentBoardAccess } from "@/api/access";
-import { boardAccessQueryOptions } from "@/api/board-access-query";
+import {
+  boardAccessQueryOptions,
+  hasBoardAccessPermissions,
+  type BoardAccessCacheValue,
+} from "@/api/board-access-query";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -347,29 +351,39 @@ export function AuditFeed({
         },
       )
     : null;
+  const cachedSharedBoardAccess = sharedBoardAccess
+    ? queryClient.getQueryData<BoardAccessCacheValue>(sharedBoardAccess.queryKey)
+    : undefined;
+  const sharedBootstrapAuthoritative = hasBoardAccessPermissions(
+    cachedSharedBoardAccess ?? sharedBoardAccess?.initialData,
+  );
 
   const boardAccess = useQuery({
     queryKey: sharedBoardAccess ? sharedBoardAccess.queryKey : queryKeys.access.currentBoardAccess,
     queryFn: sharedBoardAccess ? sharedBoardAccess.queryFn : () => accessApi.getCurrentBoardAccess(),
-    initialData: sharedBoardAccess?.initialData,
-    initialDataUpdatedAt: sharedBoardAccess?.initialDataUpdatedAt,
+    initialData: sharedBootstrapAuthoritative ? sharedBoardAccess?.initialData : undefined,
+    initialDataUpdatedAt: sharedBootstrapAuthoritative ? sharedBoardAccess?.initialDataUpdatedAt : undefined,
     enabled: Boolean(companyId),
-    staleTime: 60_000,
+    staleTime: sharedBoardAccess && !sharedBootstrapAuthoritative ? 0 : 60_000,
     refetchOnWindowFocus: false,
   });
-  const boardAccessForPermission: CurrentBoardAccess | undefined = boardAccess.data
-    ? {
-        user: null,
-        keyId: null,
-        source: "session",
-        ...boardAccess.data,
-      }
-    : undefined;
+  const boardAccessAuthoritative = hasBoardAccessPermissions(boardAccess.data);
+  const boardAccessPending =
+    boardAccess.isLoading || (boardAccess.isFetching && !boardAccessAuthoritative);
+  const boardAccessForPermission: CurrentBoardAccess | undefined =
+    boardAccess.data && boardAccessAuthoritative
+      ? {
+          user: null,
+          keyId: null,
+          source: boardAccess.data.source ?? "session",
+          ...boardAccess.data,
+        }
+      : undefined;
   const lacksAgentAuditPermission =
     evaluateBoardAccessPermission(boardAccessForPermission, companyId, "audit:view_agent_actions") === "denied";
   const lockedScopePresent = Boolean(lockedAgentId || lockedRunId || lockedEntity);
   const skipLockedDirectoryReads = Boolean(
-    lockedScopePresent && (boardAccess.isLoading || lacksAgentAuditPermission),
+    lockedScopePresent && (boardAccessPending || lacksAgentAuditPermission),
   );
 
   const agents = useQuery({
@@ -434,7 +448,7 @@ export function AuditFeed({
       || filters.to !== undefined,
   );
   const requiresPrivilegedPermission = resolvedMode === "agents" || hasServerAttributionFilters;
-  const boardAccessPendingForPrivileged = boardAccess.isLoading && requiresPrivilegedPermission;
+  const boardAccessPendingForPrivileged = boardAccessPending && requiresPrivilegedPermission;
   const clientPermissionDenied = lacksAgentAuditPermission && requiresPrivilegedPermission;
 
   const feed = useInfiniteQuery({

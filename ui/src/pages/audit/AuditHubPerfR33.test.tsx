@@ -283,4 +283,87 @@ describe("AuditHub and AuditFeed board-access cache & tab-switch deduplication",
     expect(getCurrentBoardAccessMock).toHaveBeenCalledTimes(0);
     client.clear();
   });
+
+  it("hydrates /cli-auth/me once for a non-admin with minimal bootstrap so denied members fire 0 privileged audit or locked directory reads", async () => {
+    const getSpy = vi.spyOn(api, "get").mockResolvedValue({
+      items: [],
+      nextCursor: null,
+      accessTier: "basic",
+    });
+    getCurrentBoardAccessMock.mockResolvedValue({
+      userId: "member-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+      memberships: [
+        {
+          companyId: "company-1",
+          membershipRole: "operator",
+          status: "active",
+          permissionKeys: [],
+        },
+      ],
+    });
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const now = Date.now();
+    const session: BoardBootstrapSession = {
+      session: { id: "sess-member", userId: "member-1" },
+      user: { id: "member-1", email: "member@example.test", name: "Member", image: null },
+      sentryDsn: null,
+      boardBootstrap: {
+        userId: "member-1",
+        companies: [],
+        boardAccess: {
+          userId: "member-1",
+          isInstanceAdmin: false,
+          companyIds: ["company-1"],
+        },
+      },
+    };
+    client.setQueryData(queryKeys.auth.session, session, { updatedAt: now });
+    client.setQueryData([...queryKeys.access.currentBoardAccess, "member-1"], session.boardBootstrap!.boardAccess, {
+      updatedAt: now,
+    });
+
+    await act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ConnectivityProvider store={store}>
+            <AuditFeed companyId="company-1" mode="agents" lockedAgentId="agent-1" hideHeader />
+          </ConnectivityProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(getCurrentBoardAccessMock).toHaveBeenCalledTimes(1);
+    expect(getSpy).toHaveBeenCalledTimes(0);
+    expect(listAgentsMock).toHaveBeenCalledTimes(0);
+    expect(listUserDirectoryMock).toHaveBeenCalledTimes(0);
+
+    // Remounting within staleTime reuses the hydrated memberships in the shared cache without refetching /cli-auth/me.
+    await act(() => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ConnectivityProvider store={store}>
+            <AuditFeed companyId="company-1" mode="agents" lockedAgentId="agent-1" hideHeader />
+          </ConnectivityProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(getCurrentBoardAccessMock).toHaveBeenCalledTimes(1);
+    expect(getSpy).toHaveBeenCalledTimes(0);
+    expect(listAgentsMock).toHaveBeenCalledTimes(0);
+    expect(listUserDirectoryMock).toHaveBeenCalledTimes(0);
+    client.clear();
+  });
 });
