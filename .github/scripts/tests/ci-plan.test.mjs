@@ -545,8 +545,24 @@ const r=spawnSync(${JSON.stringify(gitBin)},args,{stdio:'inherit'});process.exit
     const gh = path.join(directory, "gh");
     writeFileSync(gh, `#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path');
-const endpoint = process.argv.find(arg => arg.startsWith('/repos/'));
+const args = process.argv.slice(2);
+const endpoint = args.find(arg => arg.startsWith('/repos/'));
 if (endpoint?.endsWith('/git/ref/heads/master')) console.log('a'.repeat(40));
+else if (args[0] === 'api' && args[1] === 'graphql') {
+  if (process.env.TEST_FETCH_FAILURE === 'true') process.exit(1);
+  const repo = {};
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '-F' && args[i + 1]?.includes('=')) {
+      const [key, expr] = args[i + 1].split('=');
+      const colon = expr.indexOf(':');
+      const ref = expr.slice(0, colon);
+      const file = expr.slice(colon + 1);
+      if (ref !== 'a'.repeat(40)) process.exit(2);
+      repo[key] = { text: fs.readFileSync(path.join(process.env.TEST_TRUSTED_ROOT, file), 'utf8') };
+    }
+  }
+  process.stdout.write(JSON.stringify({ data: { repository: repo } }));
+}
 else if (endpoint?.includes('/contents/')) {
   if (process.env.TEST_FETCH_FAILURE === 'true') process.exit(1);
   const [file, query] = endpoint.split('/contents/')[1].split('?');

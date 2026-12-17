@@ -93,7 +93,11 @@ export async function syncManagedAiCredentials(
     const credential = await fetchCredential();
     if (credential === null) return "no_credentials" as const;
     // A partial provider write must replay, not be acknowledged as unchanged.
-    if (!strategy.usable(credential)) throw new Error("Managed credential snapshot invalid");
+    if (!strategy.usable(credential)) {
+      throw Object.assign(new Error("Managed credential snapshot invalid"), {
+        credentialHandoffReason: "credential_snapshot_invalid" as const,
+      });
+    }
     const incoming = join(home, "incoming.json"), destination = join(home, "current.json");
     await writeFile(incoming, credential, { mode: 0o600 });
     const writeBack = () => mutate(async database => {
@@ -169,7 +173,11 @@ export async function syncManagedAntigravityCredential(
   if (credential === null) return "no_credentials" as const;
   let incoming: string;
   try { incoming = sanitizeAntigravityCredential(credential); }
-  catch { throw new Error("Managed credential snapshot invalid"); }
+  catch {
+    throw Object.assign(new Error("Managed credential snapshot invalid"), {
+      credentialHandoffReason: "credential_snapshot_invalid" as const,
+    });
+  }
   if (incoming === current.stored) return "unchanged" as const;
   if (seeded) {
     const previous = JSON.parse(current.stored);

@@ -10,6 +10,19 @@ projections, audit and applicable receipt together. `skill-execution-content.ts`
 owns disposable filesystem bindings. Do not write managed installed directories
 or infer missing content from an absent cache. Keep linked-local behavior explicit.
 
+If a referenced skill cannot be prepared, the run records its key, selected
+version and preparation error in `resultJson.configurationIncomplete`. These
+diagnostics pass through run redaction. The task notice names the skill without
+copying raw preparation errors. Its recovery action uses the same next step.
+Recorded storage outages keep their storage failure identity during skill
+preparation and use the existing bounded storage retry policy.
+Unknown configuration failures direct the operator to run details. Secret-binding
+failures name the affected setting and its scope when those fields are available.
+Personal-secret repairs follow the binding's error code: the responsible user
+supplies a missing or inactive value under Secrets → My secrets, a task without
+a responsible user needs one, and definition or declaration failures retain
+their own repair guidance.
+
 The [conversion and qualification guide](skill-ephemeral-web-servers.md) documents
 bounded eligibility/verification commands and the one-time writer maintenance
 boundary. `managed-skill-content.test.ts` covers the focused domain behavior;

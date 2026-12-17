@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "../cloud-support-session.js";
 import { isLeasedChatEndpoint } from "./runtime/receiver-policy.js";
 import { notifyChatEndpointConfiguration } from "./configuration-work-notifications.js";
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
@@ -184,6 +185,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     credentialLease: CredentialMutationLeaseGuard,
     actorUserId?: string | null,
     managementContext?: ConnectionManagementContext,
+    /** Who asked. `null` when the provider or the server itself did. */
+    requester: SupportSessionActor | null = managementContext?.actor ?? null,
   ) {
     await managementContext?.reauthorize();
     const record = await endpointRecord(endpointId);
@@ -320,6 +323,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           prepared.credentials,
           credentialLease,
           actorUserId,
+          requester,
           managementContext ? async () => managementContext.reauthorize() : undefined,
         );
       }
@@ -784,6 +788,9 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       endpoint.provider === "github" &&
       prepared.credentials.installationId !== credentials.installationId;
     credentials = prepared.credentials;
+    // Refuse before the bot identity is claimed, not when the credentials are saved.
+    if ((input.credentials && Object.keys(input.credentials).length > 0) || credentialsChangedByDiscovery)
+      assertSupportSessionMayMintCredentials(requester);
     await options.nativeBotIdentityClaimBarrier?.();
     // Claim a fresh provider identity before any newly supplied secrets are
     // persisted. The provider-global unique indexes are the multi-process
@@ -865,6 +872,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         credentials,
         credentialLease,
         actorUserId,
+        requester,
         managementContext || commitProviderConfiguration ? async tx => {
           await managementContext?.reauthorize();
           await commitProviderConfiguration?.credentialsCommitted(tx);

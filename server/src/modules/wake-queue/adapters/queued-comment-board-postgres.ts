@@ -2,7 +2,11 @@ import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
-import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
+import {
+  deliverSteeredMessage,
+  getSteerableSessionDisposition,
+  steeringDeliveryIsUncertain,
+} from "../../../services/queued-comment-steering.js";
 import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -17,7 +21,6 @@ import {
   firstTurnWakeContextFields,
   firstTurnWakePayloadFields,
 } from "../../../services/native-runtime/first-turn-queued-input.js";
-import { getNativeSessionSteeringState } from "../../../services/native-runtime/native-session-executor.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import type { QueuedCommentActor, QueuedCommentSteeringPort, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -193,19 +196,33 @@ export async function readBoardQueuedComments(input: {
     wake,
     response,
   )).filter((comment) => !claimedByFirstTurn.has(comment.id));
-  const assignedAgent = input.issue.assigneeAgentId
-    ? await input.executor
-        .select({ adapterType: agents.adapterType })
-        .from(agents)
-        .where(
-          and(
-            eq(agents.id, input.issue.assigneeAgentId),
-            eq(agents.companyId, input.issue.companyId),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null)
-    : null;
+  const hasPersistedRuntimeMode =
+    queueState?.state === "queued"
+      ? queueState.queueRun?.runtimeMode != null
+      : queueState?.state === "deferred"
+        ? input.activeRun?.runtimeMode != null
+        : false;
+  // Skip the agents lookup when there is no live queue, the thread is a
+  // conversation (steering is always unsupported), or the run already carries
+  // a persisted runtimeMode that determines the protocol without an agent read.
+  const assignedAgent =
+    input.issue.assigneeAgentId &&
+    queueState !== null &&
+    comments.length > 0 &&
+    !input.issue.conversationAgentId &&
+    !hasPersistedRuntimeMode
+      ? await input.executor
+          .select({ adapterType: agents.adapterType })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, input.issue.assigneeAgentId),
+              eq(agents.companyId, input.issue.companyId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : null;
   const steering = decideQueuedCommentQueueSteering({
     state: queueState?.state ?? null,
     queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,
@@ -217,9 +234,11 @@ export async function readBoardQueuedComments(input: {
     input.issue.conversationAgentId ? "unsupported" : steering.kind !== "probe"
       ? steering.kind
       : input.steeringDisposition
-        ?? (await getNativeSessionSteeringState(steering.steeringRunId)
-          .then((state) => state.disposition)
-          .catch(() => "temporarily_unavailable" as const));
+        ?? (await getSteerableSessionDisposition(input.executor as Db, {
+          executor: input.executor,
+          companyId: input.issue.companyId,
+          runId: steering.steeringRunId,
+        }).catch(() => "temporarily_unavailable" as const));
   const wait = queueState?.state === "deferred" ? parseObject(parseObject(wake?.payload).executionWait) : {};
   // The user's Interrupt click is delivering these messages. Its stopped run
   // settling is not something to read about under the composer; the task

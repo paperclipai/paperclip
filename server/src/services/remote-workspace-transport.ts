@@ -981,7 +981,7 @@ export async function restoreRemoteWorkspaceDirectory(input: {
     }
     if(receipt.identity===identity&&receipt.manifestDigest===digest){
      if(await stat(parked)){await allocation(parked);await fs.rm(parked,{recursive:true});}
-     await removeRetired();return;}
+     await removeRetired();if(reclaimOnly)process.stdout.write('already_restored');return;}
     if(replaceRetired!=='true')throw Error('workspace_owner_changed');
    }
    stage='inspect_root';
@@ -1027,17 +1027,24 @@ export async function restoreRemoteWorkspaceDirectory(input: {
     input.manifestDigest, input.restorationIdentity, String(input.allowEmptyRoot === true), JSON.stringify(input.allocationFiles ?? []),
     String(input.replaceRetiredRoot === true), input.restorationEpoch === undefined ? "" : String(input.restorationEpoch), phase];
   // Free what this root's earlier attempts left before anything new needs space.
-  await command(input.target, "restore", args("reclaim"));
-  const staged = await installArchiveHelper(input.target, parent, operationId).catch((error: unknown) => {
-    throw error instanceof Error && error.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? restoreDiskFull("archive_helper", "helper") : error;
-  });
-  if (staged.directory !== directory) throw new Error("remote_workspace_operation_identity_invalid");
-  await measureRunPhase("workspace.snapshot.sandbox_upload", () => stat(input.archivePath).then(source => transferArchive(input.target, "syncIn", [{ operationId,
-    files: [{ kind: "file", sourcePath: input.archivePath, targetPath: archive }],
-  }], source.size))).catch((error: unknown) => {
-    if (sandboxDiskFull(error)) throw restoreDiskFull("upload", "upload");
-    noteProviderRefusal("upload", error); throw error;
-  });
+  const reclaimOutput = await command(input.target, "restore", args("reclaim"));
+  if (reclaimOutput.trim() === "already_restored") {
+    return { operationId, stagingRoot: parent, cleanupPending: true };
+  }
+  const [helperResult, uploadResult] = await Promise.allSettled([
+    installArchiveHelper(input.target, parent, operationId).catch((error: unknown) => {
+      throw error instanceof Error && error.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? restoreDiskFull("archive_helper", "helper") : error;
+    }),
+    measureRunPhase("workspace.snapshot.sandbox_upload", () => stat(input.archivePath).then(source => transferArchive(input.target, "syncIn", [{ operationId,
+      files: [{ kind: "file", sourcePath: input.archivePath, targetPath: archive }],
+    }], source.size))).catch((error: unknown) => {
+      if (sandboxDiskFull(error)) throw restoreDiskFull("upload", "upload");
+      noteProviderRefusal("upload", error); throw error;
+    }),
+  ]);
+  if (helperResult.status === "rejected") throw helperResult.reason;
+  if (helperResult.value.directory !== directory) throw new Error("remote_workspace_operation_identity_invalid");
+  if (uploadResult.status === "rejected") throw uploadResult.reason;
   await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract")));
   // Publish the restored location before cleanup can fail, stall, or lose its
   // reply. The owner journals this receipt and then reclaims disposable staging.

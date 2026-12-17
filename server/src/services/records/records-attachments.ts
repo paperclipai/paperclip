@@ -35,6 +35,11 @@ import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import {
+  flushCoordinationUnblocksAfterRecordTx,
+  onRecordPatchedInTx,
+} from "../coordination/index.js";
+import { appendRecordChangeInTx } from "./records-history.js";
 
 type AssetSelectRow = typeof assets.$inferSelect;
 
@@ -502,7 +507,8 @@ export async function attachUploadedAssetToRecord(params: {
   const { db, companyId, recordId, assetRow, columnRef, expectedGeneration, actor } =
     params;
 
-  return db.transaction(async (rawTx) => {
+  const newlySatisfiedIds: string[] = [];
+  const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
@@ -585,6 +591,42 @@ export async function attachUploadedAssetToRecord(params: {
         });
         throw new RecordGenerationConflictError(currentDetail);
       }
+
+      await appendRecordChangeInTx({
+        tx,
+        companyId,
+        databaseId: databaseRow.id,
+        recordId: updatedInlineRow.id,
+        generation: updatedInlineRow.generation,
+        eventKind: "attachments_changed",
+        changes: [
+          {
+            field: "attachments",
+            colId: null,
+            colKey: null,
+            colName: null,
+            added: [
+              {
+                assetId: assetRow.id,
+                filename: assetRow.originalFilename ?? "attachment",
+              },
+            ],
+            removed: [],
+          },
+        ],
+        actor,
+        createdAt: now,
+      });
+
+      const inlineCoord = await onRecordPatchedInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        beforeRow: recordRow,
+        afterRow: updatedInlineRow,
+        activeColumns,
+      });
+      newlySatisfiedIds.push(...inlineCoord.newlySatisfiedRecordRequirementIds);
 
       const detail = await hydrateCompanyRecordDetailInTx({
         tx,
@@ -707,6 +749,42 @@ export async function attachUploadedAssetToRecord(params: {
       insertedBindings.find((b) => b.assetId === assetRow.id) ??
       insertedBindings[insertedBindings.length - 1]!;
 
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: databaseRow.id,
+      recordId: updatedRow.id,
+      generation: updatedRow.generation,
+      eventKind: "attachments_changed",
+      changes: [
+        {
+          field: "attachments",
+          colId: col.id,
+          colKey: col.key,
+          colName: col.name,
+          added: [
+            {
+              assetId: assetRow.id,
+              filename: assetRow.originalFilename ?? "attachment",
+            },
+          ],
+          removed: [],
+        },
+      ],
+      actor,
+      createdAt: now,
+    });
+
+    const colCoord = await onRecordPatchedInTx({
+      tx,
+      companyId,
+      database: databaseRow,
+      beforeRow: recordRow,
+      afterRow: updatedRow,
+      activeColumns,
+    });
+    newlySatisfiedIds.push(...colCoord.newlySatisfiedRecordRequirementIds);
+
     const detail = await hydrateCompanyRecordDetailInTx({
       tx,
       companyId,
@@ -726,6 +804,12 @@ export async function attachUploadedAssetToRecord(params: {
       record: detail,
     };
   });
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return res;
 }
 
 export async function removeAttachmentFromRecord(params: {
@@ -740,7 +824,8 @@ export async function removeAttachmentFromRecord(params: {
   const { db, companyId, recordId, assetId, columnRef, expectedGeneration, actor } =
     params;
 
-  return db.transaction(async (rawTx) => {
+  const newlySatisfiedIds: string[] = [];
+  const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
@@ -881,6 +966,46 @@ export async function removeAttachmentFromRecord(params: {
         throw new RecordGenerationConflictError(currentDetail);
       }
       finalRow = saved;
+      const [removedAsset] = await tx
+        .select({ originalFilename: assets.originalFilename })
+        .from(assets)
+        .where(and(eq(assets.companyId, companyId), eq(assets.id, decodedAssetId)))
+        .limit(1);
+      const removedCol = trimmedColRef ? targetFileCols[0] ?? null : null;
+      await appendRecordChangeInTx({
+        tx,
+        companyId,
+        databaseId: databaseRow.id,
+        recordId: finalRow.id,
+        generation: finalRow.generation,
+        eventKind: "attachments_changed",
+        changes: [
+          {
+            field: "attachments",
+            colId: removedCol?.id ?? null,
+            colKey: removedCol?.key ?? null,
+            colName: removedCol?.name ?? null,
+            added: [],
+            removed: [
+              {
+                assetId: decodedAssetId,
+                filename: removedAsset?.originalFilename ?? "attachment",
+              },
+            ],
+          },
+        ],
+        actor,
+        createdAt: now,
+      });
+      const removeCoord = await onRecordPatchedInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        beforeRow: recordRow,
+        afterRow: finalRow,
+        activeColumns,
+      });
+      newlySatisfiedIds.push(...removeCoord.newlySatisfiedRecordRequirementIds);
     }
 
     return hydrateCompanyRecordDetailInTx({
@@ -892,4 +1017,10 @@ export async function removeAttachmentFromRecord(params: {
       actor,
     });
   });
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return res;
 }

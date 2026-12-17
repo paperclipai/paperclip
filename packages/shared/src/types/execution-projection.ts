@@ -146,6 +146,16 @@ export interface TaskInterruptionPresentation {
   workspaceFailure?: { message: string };
   runtimeSecretFailure?: { body: string; nextAction: string };
   /**
+   * The agent's run configuration (skills, instructions, connected tools, or
+   * launch arguments) exceeded a deterministic runner or provider limit before
+   * work started (`native_run_payload_too_large`). Plain-language copy only;
+   * never raw internal IDs, file paths, or stack traces.
+   */
+  configurationLimitFailure?: {
+    message: string;
+    manageSkills?: boolean;
+  };
+  /**
    * A configured workspace setup command exited non-zero before the agent
    * started (`setup_failed`). Bounded and redacted: the step, the configured
    * command, its exit status and a short tail of its output.

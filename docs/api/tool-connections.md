@@ -20,10 +20,23 @@ The caller needs company access and `connections:read`. The `200` response retur
 
 ```
 GET /api/companies/{companyId}/tools/connections
+GET /api/companies/{companyId}/tools/connections?view=permissions
 ```
 
 The caller needs company access and `connections:read`. The `200` response has
 a `connections` array containing the connections visible to the caller.
+
+Pass `view=permissions` to request the slim projection used by Agent Detail
+Overview and Permissions views. Each returned connection includes only `id`,
+`companyId`, `applicationId`, `name`, `uid`, `connectionKind`,
+`connectionPurpose`, `ownership`, `transport`, `authKind`, `credentialSource`,
+`credentialPolicy`, `status`, `enabled`, `healthStatus`, `config` and
+`transportConfig` containing only `sourceTemplateKey` when present,
+`createdByUserId`, and `installs`. It omits `agentInstructions`,
+`externalCredential`, `credentialRefs`, `credentialSecretRefs`, `healthMessage`,
+`lastError`, `lastUsedAt`, and grant-derived annotations, while preserving
+plugin availability filtering, draft-owner visibility, agent capability checks,
+and `hiddenCount` for board readers. Any unsupported `view` value returns `400`.
 
 For board users, the response also has `hiddenCount`, a nonnegative integer
 that counts company connections omitted from the array. This includes another
@@ -36,6 +49,40 @@ unknown; callers must not treat it as zero. In particular, the session replay
 source check keeps work content masked when the count is missing or positive.
 The count and the connection list are separate queries, so concurrent changes
 can temporarily make them differ.
+
+## List Tool Policies
+
+```
+GET /api/companies/{companyId}/tools/policies
+GET /api/companies/{companyId}/tools/policies?agentId={agentId}
+```
+
+The caller needs company access and `connections:profiles`. The `200` response
+has a `policies` array of non-trust company policies visible to the caller,
+ordered by `priority` ascending and `updatedAt` descending.
+
+Pass `agentId` (a UUID) to filter the response to enabled visible policies that
+govern that agent (policies that name the agent in `selectors.agentId` or
+`selectors.agentIds`, or carry no agent/actor restriction excluding `"agent"`).
+Each returned policy includes `order`, its 1-based position in the caller's
+full visible company policy list before agent filtering. Passing a non-UUID
+`agentId` returns `400`.
+
+## Change a Connection's Address
+
+```
+PATCH /api/tool-connections/{connectionId}
+```
+
+A saved credential is only sent to the origin (scheme, host and port) it was saved for. While a connection holds a credential, a change to `config` or `transportConfig` that moves or removes its server, sign-in or token address, its region or tenant host, its app, or its connection method returns `409` with `details.code` `credential_destination_changed`. Other settings, and another path on the same origin, can still change. To use another address, add the app again as a new connection.
+
+Health checks, action refreshes and tool calls compare the address again before they use the credential. If it does not match, they send nothing and report `credential_destination_changed`. Add the app again to continue, or change the connection back to the address the credential was saved for. Reconnecting does not move a connection.
+
+The sign-in server is part of the address. If a new sign-in finds another server while the connection holds a credential, the sign-in is refused with `409` before anything is saved. Existing sign-ins keep working at their own server.
+
+A credential saved for one connection can be used by another only at the same address. Sign-in tokens cannot be shared between connections.
+
+A connection saved before origins were recorded keeps working. Its address is recorded when the server starts. A gallery app must be at an address its provider uses, including regional and tenant hosts. A custom server keeps the address it has.
 
 ## Remove a Connection
 
@@ -144,3 +191,19 @@ Otherwise the `200` response is `{ "available": false, "reason": "<reason>" }`:
 | `address_changed` | The instance address changed after this draft was saved. Saving the draft again uses the current address. A finished connection is set up for the current address instead, since reconnecting records it. |
 
 Errors: `404` when the connection does not exist or is not accessible, and `422` with code `aws_role_setup_unavailable` when the connection does not use an AWS role.
+
+## Get Effective Tool Profiles for an Agent
+
+```
+GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}
+GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=summary
+GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=connections
+```
+
+The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId` (or the compact connection-only projection when `view=connections`).
+
+`view` is optional (`full`, `summary`, or `connections`, default `full`):
+
+- `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
+- `summary` (`?view=summary`): returns compact `ToolCatalogSummaryEntry` rows (`id`, `connectionId`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`) and stripped profile `entries`/`bindings` so Permissions UI callers avoid transferring large tool schemas.
+- `connections` (`?view=connections`): skips per-tool catalog hydration and returns only four fields — `agentId`, `profileIds` (effective active profile IDs), `allowedConnectionIds` (sorted distinct connection IDs with at least one allowed active tool under the effective profile rules and install boundaries), and `installedConnections` — for surfaces such as Agent Identity widgets that do not render individual tools.
