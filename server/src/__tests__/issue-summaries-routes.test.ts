@@ -794,20 +794,41 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       throw new Error(`Unsupported param type: ${typeof param}`);
     }).join(", ");
 
-    const plan = await ctx.db.transaction(async (tx) => {
+    const planJson = await ctx.db.transaction(async (tx) => {
       await tx.execute(sql.raw("SET LOCAL plan_cache_mode = force_generic_plan"));
       await tx.execute(sql.raw(`PREPARE q_nav_never_read AS ${queryText}`));
-      const rows = await tx.execute(sql.raw(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE q_nav_never_read(${formattedParams})`));
+      const rows = await tx.execute(sql.raw(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE q_nav_never_read(${formattedParams})`));
       await tx.execute(sql.raw("DEALLOCATE q_nav_never_read"));
-      return rows.map((row) => String(Object.values(row)[0])).join("\n");
+      const raw = Object.values(rows[0] ?? {})[0];
+      return (typeof raw === "string" ? JSON.parse(raw) : raw) as Array<{ Plan: Record<string, unknown> }>;
     });
 
-    expect(plan).toContain("activity_log_company_handled_for_created_idx");
-    // Find the Index Scan line for activity_log_company_handled_for_created_idx and verify actual rows < 10 (not 600).
-    const idxLine = plan.split("\n").find((line) => line.includes("activity_log_company_handled_for_created_idx")) ?? "";
-    const actualRowsMatch = idxLine.match(/actual time=[\d.]+\.\.[\d.]+ rows=(\d+)/);
-    expect(actualRowsMatch, `plan:\n${plan}`).not.toBeNull();
-    expect(Number(actualRowsMatch![1]), `plan:\n${plan}`).toBeLessThan(10);
+    type ExplainNode = {
+      "Index Name"?: string;
+      "Index Cond"?: string;
+      "Actual Rows"?: number;
+      "Actual Loops"?: number;
+      "Rows Removed by Filter"?: number;
+      "Rows Removed by Index Recheck"?: number;
+      Plans?: ExplainNode[];
+    };
+    const findIndexScanNodes = (node: ExplainNode): ExplainNode[] => {
+      const matches = node["Index Name"] === "activity_log_company_handled_for_created_idx" ? [node] : [];
+      for (const child of node.Plans ?? []) {
+        matches.push(...findIndexScanNodes(child));
+      }
+      return matches;
+    };
+    const scanNodes = findIndexScanNodes(planJson[0]!.Plan as ExplainNode);
+    expect(scanNodes.length, JSON.stringify(planJson, null, 2)).toBeGreaterThan(0);
+    for (const scanNode of scanNodes) {
+      expect(scanNode["Index Cond"] ?? "", JSON.stringify(scanNode)).toMatch(/created_at\s*>/);
+      const loops = scanNode["Actual Loops"] ?? 1;
+      const totalReturned = (scanNode["Actual Rows"] ?? 0) * loops;
+      const totalFiltered = ((scanNode["Rows Removed by Filter"] ?? 0) + (scanNode["Rows Removed by Index Recheck"] ?? 0)) * loops;
+      expect(totalReturned, JSON.stringify(scanNode)).toBeLessThan(10);
+      expect(totalFiltered, JSON.stringify(scanNode)).toBeLessThan(10);
+    }
   });
 
   it("short-circuits plain blocked tasks in summaries while preserving exact blocker-attention parity across relations, children, approvals, interactions, and active runs/wakes", async () => {
@@ -898,30 +919,33 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       });
     }
 
-    // 2. Short-circuit: plain blocked batch (no unresolved relations or open children) skips listBlockerAttention completely.
-    const originalIssueService = issueServices.issueService;
-    const listBlockerSpy = vi.fn(() => { throw new Error("listBlockerAttention should be short-circuited for plain blocked tasks"); });
-    const svcSpy = vi.spyOn(issueServices, "issueService").mockImplementation((...args) => ({
-      ...originalIssueService(...args),
-      listBlockerAttention: listBlockerSpy,
-    }));
-    try {
-      const plainIds = [plainBlocked!.id, activeRunBlocked!.id, activeWakeBlocked!.id, staleWakeBlocked!, doneRelationBlocked!].map((x) => typeof x === "string" ? x : x.id);
-      const plainRes = await request(app(f.actor))
-        .get(url(f.companyId))
-        .query({ ids: plainIds.join(",") })
-        .expect(200);
-      expect(listBlockerSpy).not.toHaveBeenCalled();
-      const byId = new Map<string, { blockerAttention: { state: string; reason: string | null } }>(
-        plainRes.body.map((r: { id: string }) => [r.id, r]),
-      );
-      expect(byId.get(plainBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
-      expect(byId.get(activeRunBlocked!.id)?.blockerAttention).toMatchObject({ state: "covered", reason: null });
-      expect(byId.get(activeWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "covered", reason: null });
-      expect(byId.get(staleWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
-      expect(byId.get(doneRelationBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
-    } finally {
-      svcSpy.mockRestore();
-    }
+    // 2. Short-circuit: plain blocked batch (no unresolved relations or open children) resolves in 1 blocker probe query without BFS/evidence fanout.
+    const queries: string[] = [];
+    const observedDb = drizzle(ctx.db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof ctx.db;
+    const observedApp = express();
+    observedApp.use(express.json());
+    observedApp.use((req, _res, next) => { req.actor = f.actor as Express.Request["actor"]; next(); });
+    observedApp.use("/api", issueRoutes(observedDb, {} as never));
+    observedApp.use(errorHandler);
+
+    const plainIds = [plainBlocked!.id, activeRunBlocked!.id, activeWakeBlocked!.id, staleWakeBlocked!.id, doneRelationBlocked!.id];
+    const plainRes = await request(observedApp)
+      .get(url(f.companyId))
+      .query({ ids: plainIds.join(",") })
+      .expect(200);
+    const blockerQueries = queries.filter((q) => !q.includes("chat_conversations"));
+    expect(blockerQueries.filter((q) => q.includes("blocked_roots"))).toHaveLength(1);
+    expect(blockerQueries.filter((q) => q.includes("issue_relations"))).toHaveLength(1);
+    expect(blockerQueries.some((q) => q.includes("issue_thread_interactions"))).toBe(false);
+    expect(blockerQueries.some((q) => q.includes("issue_approvals"))).toBe(false);
+    expect(blockerQueries.some((q) => q.includes("issue_recovery_actions"))).toBe(false);
+    const byId = new Map<string, { blockerAttention: { state: string; reason: string | null } }>(
+      plainRes.body.map((r: { id: string }) => [r.id, r]),
+    );
+    expect(byId.get(plainBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
+    expect(byId.get(activeRunBlocked!.id)?.blockerAttention).toMatchObject({ state: "covered", reason: null });
+    expect(byId.get(activeWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "covered", reason: null });
+    expect(byId.get(staleWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
+    expect(byId.get(doneRelationBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
   });
 });

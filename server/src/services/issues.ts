@@ -78,6 +78,7 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
+import { probeBlockedRootsFastPath } from "./issue-blocker-attention-probe.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -4767,8 +4768,35 @@ async function readIssueBlockerAttentionBatch(
   const admittedRoots = roots.slice(0, BLOCKER_ATTENTION_MAX_NODES);
   for (const root of admittedRoots) nodesById.set(root.id, { ...root });
 
+  let graphRoots = admittedRoots;
+  if (!options?.preloaded && admittedRoots.length > 0) {
+    const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
+    const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
+    for (const root of admittedRoots) {
+      const probe = probeById.get(root.id);
+      if (probe && !probe.has_blocker_edge) {
+        attentionMap.set(
+          root.id,
+          probe.has_active_work
+            ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
+            : createIssueBlockerAttention({
+                state: "needs_attention",
+                reason: "attention_required",
+                terminalBlockerIssueId: root.id,
+              }),
+        );
+        continue;
+      }
+      remainingGraphRoots.push(root);
+    }
+    graphRoots = remainingGraphRoots;
+    if (graphRoots.length === 0 && deferredRootIds.size === 0) {
+      return result();
+    }
+  }
+
   type Traversal = { rootId: string; nodes: Set<string>; expanded: Set<string>; frontier: string[]; truncated: boolean };
-  const traversals = new Map<string, Traversal>(admittedRoots.map(root => [root.id, {
+  const traversals = new Map<string, Traversal>(graphRoots.map(root => [root.id, {
     rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: [root.id], truncated: false,
   }]));
   const expanded = new Set<string>();
@@ -4991,7 +5019,9 @@ async function readIssueBlockerAttentionBatch(
     if (traversal.frontier.length > 0) traversal.truncated = true;
   }
 
-  const evidenceNodes = new Map([...nodesById, ...observedNodes]);
+  const evidenceNodes = new Map<string, IssueBlockerAttentionNode>();
+  for (const root of graphRoots) evidenceNodes.set(root.id, nodesById.get(root.id) ?? root);
+  for (const [id, node] of observedNodes) evidenceNodes.set(id, node);
   const nodeIds = [...evidenceNodes.keys()];
   const activeIssueIds = new Set<string>();
   const agentIds = new Set<string>();
@@ -5615,6 +5645,7 @@ async function readIssueBlockerAttentionBatch(
   };
 
   for (const root of roots) {
+    if (attentionMap.has(root.id)) continue;
     const traversal = traversals.get(root.id)!;
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
