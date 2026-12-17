@@ -10,10 +10,6 @@ export function inputHistoryDirection(event: KeyboardEvent<HTMLElement>): InputH
   if (event.key === "Escape") return "cancel";
 }
 
-/**
- * The whole composer around `target`. Code blocks and table cells are nested
- * editors, so their own edges are not the edges of the message.
- */
 export function inputHistoryEditor(target: HTMLElement, boundary: HTMLElement): HTMLElement | null {
   let editor = target.closest<HTMLElement>('[contenteditable="true"]');
   for (let outer = editor?.parentElement?.closest<HTMLElement>('[contenteditable="true"]');
@@ -29,7 +25,6 @@ export function isAtInputHistoryEdge(editor: HTMLElement, selection: Selection, 
   let first: DOMRect | undefined;
   let last: DOMRect | undefined;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    // Skip controls such as a code block's language picker.
     if (!node.textContent || node.parentElement?.closest("[contenteditable]")?.getAttribute("contenteditable") === "false") continue;
     range.selectNodeContents(node);
     for (const line of Array.from(range.getClientRects())) {

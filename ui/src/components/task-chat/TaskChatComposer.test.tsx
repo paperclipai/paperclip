@@ -4627,8 +4627,6 @@ describe("task input history", () => {
     pressKey("ArrowUp");
     expect(editable().textContent).toBe(recalled);
 
-    // The mocked editor has no CodeMirror, so add the nested `.cm-content`
-    // that a fenced block renders, with recalled text above and below it.
     const code = document.createElement("div");
     code.className = "cm-content";
     code.setAttribute("contenteditable", "true");
