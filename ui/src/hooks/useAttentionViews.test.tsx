@@ -26,6 +26,7 @@ const fixture = vi.hoisted(() => ({
   transfer: vi.fn(),
   pushToast: vi.fn(),
   location: { pathname: "/DEMO/decisions", search: "" },
+  coordinatorWorkspaceEnabled: true,
 }));
 vi.mock("@/api/attention", () => ({
   attentionApi: {
@@ -39,7 +40,9 @@ vi.mock("@/api/attention", () => ({
 vi.mock("@/lib/router", () => ({ useLocation: () => fixture.location }));
 vi.mock("@/api/inboxDismissals", () => ({ inboxDismissalsApi: { restore: vi.fn() } }));
 vi.mock("@/context/ToastContext", () => ({ useOptionalToastActions: () => ({ pushToast: fixture.pushToast }) }));
-vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "scott" }) }));
+vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
+  useCoordinatorWorkspaceEnabled: () => ({ enabled: fixture.coordinatorWorkspaceEnabled, userId: "scott" }),
+}));
 
 const item = (id: string) => ({ id, sourceKind: "issue_thread_interaction", subject: { id, title: id }, dismissalKey: `attention:${id}` }) as unknown as AttentionItem;
 const alreadyClosed = Object.assign(new Error("Already answered"), {
@@ -66,6 +69,7 @@ beforeEach(async () => {
   fixture.transfer.mockReset();
   fixture.pushToast.mockReset();
   fixture.location = { pathname: "/DEMO/decisions", search: "" };
+  fixture.coordinatorWorkspaceEnabled = true;
   onClosed.mockReset();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -173,6 +177,7 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     }
 
     fixture.location = { pathname: "/DEMO/decisions", search: "" };
+  fixture.coordinatorWorkspaceEnabled = true;
     await act(async () => {
       root.render(<QueryClientProvider client={client}><FeedAndBadge showFeed={true} /></QueryClientProvider>);
     });
@@ -555,6 +560,7 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     try {
       // 1. Mounting Sidebar badge + Decisions together fires 1x full feed and 0x /attention/summary.
       fixture.location = { pathname: "/DEMO/decisions", search: "" };
+  fixture.coordinatorWorkspaceEnabled = true;
       await act(async () => {
         root.render(
           <QueryClientProvider client={navClient}>
@@ -617,6 +623,7 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
         viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 1 },
       }, { updatedAt: nowMs });
       fixture.location = { pathname: "/DEMO/decisions", search: "" };
+  fixture.coordinatorWorkspaceEnabled = true;
       await act(async () => {
         root.render(
           <QueryClientProvider client={navClient}>
@@ -645,7 +652,26 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
       expect(fixture.summary).toHaveBeenCalledTimes(1);
       expect(fixture.summary.mock.calls[0]?.[1]).toEqual(expect.objectContaining({ signal: expect.any(AbortSignal) }));
       expect(fixture.list).not.toHaveBeenCalled();
+
+      // 6. In the classic workspace (coordinatorWorkspaceEnabled === false), /issues?view=needs_attention
+      //    does not mount CoordinatorTasks/taskIndex, so summary stays enabled and refreshes the badge.
+      const classicTasksClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      fixture.coordinatorWorkspaceEnabled = false;
+      fixture.list.mockClear();
+      fixture.summary.mockClear();
+      fixture.location = { pathname: "/DEMO/issues", search: "?view=needs_attention" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={classicTasksClient}>
+            <SidebarAndDecisions key="classic-tasks" onDecisions={false} />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("7"));
+      expect(fixture.summary).toHaveBeenCalledTimes(1);
+      expect(fixture.list).not.toHaveBeenCalled();
     } finally {
+      fixture.coordinatorWorkspaceEnabled = true;
       dateNowSpy.mockRestore();
     }
   });
