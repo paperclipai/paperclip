@@ -1602,6 +1602,15 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     expect((await fixture.snapshot()).assets).toEqual(expect.arrayContaining([expect.objectContaining({ id: download.artifact.artifactId, companyId: fixture.companyId, createdByAgentId: fixture.agentId })]));
   });
 
+  it("stores an image uploaded from a workspace path with its image type", async () => {
+    const fixture = await server.fixture();
+    const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a0e5d1c80000000049454e44ae426082", "hex");
+    await writeFile(join(fixture.workspace, "image.png"), png);
+    const result = await fixture.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: { operationId: "POST /api/companies/{companyId}/issues/{issueId}/attachments", pathParams: { issueId: fixture.issueId }, files: [{ path: "image.png", field: "file" }] } });
+    expect(result).toMatchObject({ status: 201 });
+    expect((await fixture.snapshot()).assets).toEqual(expect.arrayContaining([expect.objectContaining({ sha256: createHash("sha256").update(png).digest("hex"), contentType: "image/png" })]));
+  });
+
   it.each(["sample.txt", "/home/agent/proof.txt"])("uploads remote task bytes at %s and fails closed without the reader", async (sourcePath) => {
     const fixture=await server.fixture();
     const bytes=Buffer.from("proof exists only on the execution host\n");
