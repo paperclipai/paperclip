@@ -4,6 +4,8 @@ import {
   INITIAL_VISIBLE_CARDS,
   useFolderLookupMap,
   useProgressiveDiscoveryBatch,
+  useStableCallback,
+  useStableOptionalCallback,
 } from "./company-skills-discovery-batching";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { SkillsNavigationTabs } from "@/components/skill-studio/SkillsNavigationTabs";
@@ -1256,6 +1258,11 @@ export function DiscoveryGrid({
   );
   const foldersById = useFolderLookupMap(folderResult?.folders);
   const selectedSkillIdSet = useMemo(() => new Set(selectedSkillIds), [selectedSkillIds]);
+  const stableOnOpenCard = useStableCallback(onOpenCard);
+  const stableOnSelectCard = useStableOptionalCallback(onSelectCard);
+  const stableOnMoveCard = useStableOptionalCallback(onMoveCard);
+  const stableOnCreateFolderAndMoveCard = useStableOptionalCallback(onCreateFolderAndMoveCard);
+  const stableOnOpenMoveCard = useStableOptionalCallback(onOpenMoveCard);
   const batchResetKey = `${collectionView ?? ""}\0${tab}\0${sourceBadgeFilter}\0${activeCategory ?? ""}\0${search}\0${sort}\0${folderSelection}`;
   const {
     visibleItems: visibleCards,
@@ -1470,11 +1477,11 @@ export function DiscoveryGrid({
                     selected={Boolean(card.skillId && selectedSkillIdSet.has(card.skillId))}
                     selectMode={selectMode}
                     showFolderBadge={Boolean(folderResult && search.trim())}
-                    onOpen={onOpenCard}
-                    onSelectChange={onSelectCard}
-                    onMove={onMoveCard}
-                    onCreateFolderAndMove={onCreateFolderAndMoveCard}
-                    onOpenMove={onOpenMoveCard}
+                    onOpen={stableOnOpenCard}
+                    onSelectChange={stableOnSelectCard}
+                    onMove={stableOnMoveCard}
+                    onCreateFolderAndMove={stableOnCreateFolderAndMoveCard}
+                    onOpenMove={stableOnOpenMoveCard}
                   />
                 ))}
               </div>

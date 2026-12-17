@@ -1,8 +1,29 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FolderListItem } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 
 export const INITIAL_VISIBLE_CARDS = 48;
+
+export function useStableCallback<Args extends unknown[], Result>(
+  fn: (...args: Args) => Result,
+): (...args: Args) => Result {
+  const ref = useRef(fn);
+  useLayoutEffect(() => {
+    ref.current = fn;
+  });
+  return useCallback((...args: Args) => ref.current(...args), []);
+}
+
+export function useStableOptionalCallback<Args extends unknown[], Result>(
+  fn: ((...args: Args) => Result) | undefined,
+): ((...args: Args) => Result) | undefined {
+  const ref = useRef(fn);
+  useLayoutEffect(() => {
+    ref.current = fn;
+  });
+  const stable = useCallback((...args: Args) => ref.current?.(...args) as Result, []);
+  return fn ? stable : undefined;
+}
 
 export function useFolderLookupMap(
   folders: readonly FolderListItem[] | undefined,
