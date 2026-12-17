@@ -17,6 +17,7 @@ import { errorHandler } from "../../../middleware/index.js";
 import { toolAccessRoutes } from "../../../routes/tool-access.js";
 import { createToolCatalogReader } from "./reader.js";
 import { createConnectionInstalls } from "../connections/installs.js";
+import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../../task-admission.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -247,34 +248,56 @@ describe("tool-access catalog SWR, lightweight installs, and parallel grants aud
       (entry) => ({ id: entry.id, toolName: entry.toolName }) as never,
     );
 
-    // First SWR read resolves immediately without waiting for firstRefresh.
+    const idleBefore = idleWorkSnapshot().active;
+
+    // First SWR read resolves immediately without waiting for firstRefresh,
+    // and registers the background refresh as active idle-tracked work.
     const firstResult = await reader.listCatalog(row.id, row.companyId, undefined, row, {
       staleWhileRevalidate: true,
     });
     expect(firstResult.map((e) => e.toolName)).toEqual(["cached_tool"]);
     expect(refreshCatalog).toHaveBeenCalledTimes(1);
+    expect(idleWorkSnapshot().active).toBe(idleBefore + 1);
 
-    // Concurrent second SWR read shares the single-flight background refresh.
+    // Concurrent second SWR read shares the single-flight background refresh and active token.
     const secondResult = await reader.listCatalog(row.id, row.companyId, undefined, row, {
       staleWhileRevalidate: true,
     });
     expect(secondResult.map((e) => e.toolName)).toEqual(["cached_tool"]);
     expect(refreshCatalog).toHaveBeenCalledTimes(1);
+    expect(idleWorkSnapshot().active).toBe(idleBefore + 1);
 
-    // Background failure must not crash or poison catalogRefreshFlights.
+    // Background failure must not crash, leak active work, or poison catalogRefreshFlights.
     firstRefresh.reject(new Error("remote MCP 503"));
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      expect(idleWorkSnapshot().active).toBe(idleBefore);
+    });
 
-    // After the failed flight settles, a subsequent SWR read triggers a fresh background refresh.
+    // While idle task drain is active, warm SWR serves cached rows without starting new background work.
+    startTaskDrain({ purpose: "idle", ttlMs: 30_000 });
+    try {
+      const drainedResult = await reader.listCatalog(row.id, row.companyId, undefined, row, {
+        staleWhileRevalidate: true,
+      });
+      expect(drainedResult.map((e) => e.toolName)).toEqual(["cached_tool"]);
+      expect(refreshCatalog).toHaveBeenCalledTimes(1);
+      expect(idleWorkSnapshot().active).toBe(idleBefore);
+    } finally {
+      stopTaskDrain();
+    }
+
+    // After the failed flight settles and drain ends, a subsequent SWR read triggers a fresh background refresh.
     const thirdResult = await reader.listCatalog(row.id, row.companyId, undefined, row, {
       staleWhileRevalidate: true,
     });
     expect(thirdResult.map((e) => e.toolName)).toEqual(["cached_tool"]);
     expect(refreshCatalog).toHaveBeenCalledTimes(2);
+    expect(idleWorkSnapshot().active).toBe(idleBefore + 1);
 
     secondRefresh.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      expect(idleWorkSnapshot().active).toBe(idleBefore);
+    });
   });
 
   it("awaits refreshCatalog synchronously on cold start (rows.length === 0) even with SWR enabled and propagates errors", async () => {

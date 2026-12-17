@@ -9,6 +9,7 @@ import { toolCatalogEntries, toolConnections } from "@paperclipai/db";
 import type { ToolCatalogEntry } from "@paperclipai/shared";
 
 import { logger } from "../../../middleware/logger.js";
+import { isIdleTaskDrainActive, trackIdleWork } from "../../task-admission.js";
 import { isConnectionAwaitingFirstSignIn } from "../connections/first-sign-in.js";
 import type { RefreshConnectionCatalog } from "./contracts.js";
 export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: number }, now: () => Date, getConnectionRow: (idOrUid: string, companyId?: string) => Promise<typeof toolConnections.$inferSelect>, refreshCatalog: RefreshConnectionCatalog, toCatalogEntryForConnection: (row: typeof toolCatalogEntries.$inferSelect, connection: typeof toolConnections.$inferSelect) => ToolCatalogEntry) {
@@ -72,10 +73,12 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
       if (cacheExpired) {
         const triggerRefresh = () =>
           singleFlight(catalogRefreshFlights, connection.id, () =>
-            refreshCatalog(connection.id, nativeRest && actor ? actor : {
-              actorType: "system",
-              actorId: "tool_catalog_cache",
-            }),
+            trackIdleWork(
+              refreshCatalog(connection.id, nativeRest && actor ? actor : {
+                actorType: "system",
+                actorId: "tool_catalog_cache",
+              }),
+            ),
           );
         const canServeStaleWhileRevalidate =
           Boolean(listOptions?.staleWhileRevalidate)
@@ -83,12 +86,14 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
           && !nativeCatalogChanged
           && !restCatalogChanged;
         if (canServeStaleWhileRevalidate) {
-          void triggerRefresh().catch((error) => {
-            logger.debug(
-              { err: error, connectionId: connection.id },
-              "Background tool catalog refresh failed; served stale catalog",
-            );
-          });
+          if (!isIdleTaskDrainActive()) {
+            void triggerRefresh().catch((error) => {
+              logger.debug(
+                { err: error, connectionId: connection.id },
+                "Background tool catalog refresh failed; served stale catalog",
+              );
+            });
+          }
         } else {
           try {
             await triggerRefresh();

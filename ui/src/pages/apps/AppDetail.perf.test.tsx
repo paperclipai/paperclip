@@ -215,7 +215,20 @@ describe("AppDetail and AppConnectionSidebar query deduplication and cache hygie
     expect(listAgentsSpy).toHaveBeenCalledTimes(1);
     expect(listUsersSpy).toHaveBeenCalledTimes(1);
 
-    // Window focus must NOT refetch any of these queries.
+    // Mark every fetched query stale (>30s old) before toggling window focus, so
+    // any query missing refetchOnWindowFocus: false would immediately refetch.
+    const staleTimestamp = Date.now() - 60_000;
+    const fetchedQueries = queryClient
+      .getQueryCache()
+      .getAll()
+      .filter((query) => query.state.status === "success");
+    expect(fetchedQueries.length).toBeGreaterThanOrEqual(11);
+    for (const query of fetchedQueries) {
+      query.setState({ ...query.state, dataUpdatedAt: staleTimestamp });
+      expect(query.isStale()).toBe(true);
+    }
+
+    // Window focus must NOT refetch any of these stale queries.
     await act(async () => {
       focusManager.setFocused(false);
       focusManager.setFocused(true);
