@@ -732,4 +732,53 @@ describe("Browse progressive render and aggregator poll stability", () => {
       expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(2);
     });
   });
+
+  it("loads connection-bound discovered Arcade apps on direct page load with an empty cache without querying unrelated gateways", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway(), activeArcadeGateway()],
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "arcade",
+      apps: [
+        {
+          provider: "arcade",
+          connectionId: "conn-arcade-1",
+          connectionName: "Work Arcade",
+          toolkit: "internal_crm",
+          appSlug: "arcade:conn-arcade-1:internal_crm",
+          appName: "Internal CRM",
+          accounts: [
+            {
+              id: "acct-crm-1",
+              alias: "crm-prod",
+              status: "active",
+              externalId: "ext-crm-1",
+              isDefault: true,
+              connectedAt: new Date(Date.now() - 60_000).toISOString(),
+            },
+          ],
+          freshness: "fresh",
+        },
+      ],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 1,
+        total: 1,
+        failed: 0,
+        lastCompletedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+        error: null,
+      },
+    } as unknown as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps/plugin/aggregator%3Aarcade%3Aconn-arcade-1%3Ainternal_crm");
+
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+      expect(host.textContent).toContain("Internal CRM");
+      expect(host.textContent).toContain("crm-prod");
+    });
+    expect(toolsApi.listAggregatorApps).toHaveBeenCalledWith("conn-arcade-1", expect.anything());
+  });
 });

@@ -218,6 +218,11 @@ describe("tool-access app detail endpoints performance and authz parity", () => 
     const withoutPreloaded = await grantsSvc.listConnectionGrants(row.id, row.companyId);
     expect(withoutPreloaded.connection).toEqual({ id: row.id, uid: row.uid });
     expect(getConnectionRow).toHaveBeenCalledTimes(1);
+
+    // Mismatched companyId or connectionId must never bypass getConnectionRow scoping.
+    await grantsSvc.listConnectionGrants(row.id, "other-company", row);
+    expect(getConnectionRow).toHaveBeenCalledTimes(2);
+    expect(getConnectionRow).toHaveBeenLastCalledWith(row.id, "other-company");
   });
 
   it("listCatalog skips getConnectionRow when an already-loaded connection row is passed and falls back when omitted", async () => {
@@ -246,6 +251,11 @@ describe("tool-access app detail endpoints performance and authz parity", () => 
     const withoutPreloaded = await reader.listCatalog(row.id, row.companyId);
     expect(withoutPreloaded).toHaveLength(1);
     expect(getConnectionRow).toHaveBeenCalledTimes(1);
+
+    // Mismatched companyId or connectionId must never bypass getConnectionRow scoping.
+    await reader.listCatalog(row.id, "other-company", undefined, row);
+    expect(getConnectionRow).toHaveBeenCalledTimes(2);
+    expect(getConnectionRow).toHaveBeenLastCalledWith(row.id, "other-company");
   });
 
   it("GET /grants loads toolConnections once, skips getConnection annotations, parallelizes grants and capabilities, and fails closed for outsiders", async () => {

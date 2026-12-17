@@ -214,6 +214,15 @@ function isAggregatorGatewayRelevantToPlugin(
     return true;
   }
   if (!provider) return false;
+  if (pluginKey.startsWith("aggregator:")) {
+    const aggregatorSlug = pluginKey.slice("aggregator:".length);
+    // Discovered non-catalog toolkits (e.g. arcade:<connectionId>:<toolkit>) bind
+    // directly to a single gateway connection rather than a static catalog identity.
+    const connectionBound = aggregatorSlug.match(/^(composio|arcade|executor):([^:]+):/);
+    if (connectionBound) {
+      return connectionBound[1] === provider && connectionBound[2] === connection.id;
+    }
+  }
   const lookupKeys = [
     pluginKey.startsWith("aggregator:") ? pluginKey.slice("aggregator:".length) : openRowSlug,
     openEntryName,
