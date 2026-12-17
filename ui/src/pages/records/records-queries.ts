@@ -58,19 +58,15 @@ export function recordsDatabasesQueryOptions(
 export function recordDatabaseQueryOptions(
   companyId: string | null | undefined,
   dbRef: string,
-  options?: { enabled?: boolean; staleTime?: number; queryClient?: QueryClient },
+  options?: { enabled?: boolean; staleTime?: number },
 ) {
   const canonicalRef = canonicalizeRecordDatabaseRef(dbRef);
   return {
     queryKey: queryKeys.records.database(companyId ?? "", canonicalRef),
-    queryFn: async ({
-      signal,
-      client,
-    }: Pick<QueryFunctionContext, "signal"> & { client?: QueryClient }) => {
+    queryFn: async ({ signal, client }: Pick<QueryFunctionContext, "signal" | "client">) => {
       const database = await recordsApi.getDatabase(companyId!, canonicalRef, { signal });
-      const cacheClient = options?.queryClient ?? client;
-      if (cacheClient && companyId && database) {
-        seedRecordDatabaseCacheAliases(cacheClient, companyId, database, canonicalRef);
+      if (companyId && database) {
+        seedRecordDatabaseCacheAliases(client, companyId, database, canonicalRef);
       }
       return database;
     },

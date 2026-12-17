@@ -112,7 +112,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   }, [search]);
 
   const databaseQuery = useQuery(
-    recordDatabaseQueryOptions(selectedCompanyId, databasePath, { queryClient }),
+    recordDatabaseQueryOptions(selectedCompanyId, databasePath),
   );
   const dbQueryView = useQueryView(databaseQuery);
 
