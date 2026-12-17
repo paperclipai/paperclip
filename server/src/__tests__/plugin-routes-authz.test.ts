@@ -25,6 +25,7 @@ const mockSecretService = vi.hoisted(() => ({
 }));
 
 const mockDecidePrincipalGrant = vi.hoisted(() => vi.fn());
+const mockResolveAgentActorTrust = vi.hoisted(() => vi.fn());
 const mockListPrincipalGrants = vi.hoisted(() => vi.fn());
 const mockIsInstanceAdmin = vi.hoisted(() => vi.fn());
 
@@ -47,6 +48,7 @@ vi.mock("../services/authorization.js", async (importOriginal) => {
     authorizationService: (db: Parameters<typeof actual.authorizationService>[0]) => ({
       ...actual.authorizationService(db),
       decidePrincipalGrant: mockDecidePrincipalGrant,
+      resolveAgentActorTrust: mockResolveAgentActorTrust,
     }),
   };
 });
@@ -185,6 +187,7 @@ function readyPlugin() {
 describe("plugin install and upgrade authz", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockResolveAgentActorTrust.mockResolvedValue("standard");
   });
 
   it("lists bundled monorepo plugin packages", async () => {
@@ -294,6 +297,30 @@ describe("plugin install and upgrade authz", () => {
 
     expect(res.status).toBe(403);
     expect(mockIsInstanceAdmin).toHaveBeenCalledWith("member-1");
+    expect(loader.installPlugin).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it.each([
+    ["low_trust_review"],
+    ["denied"],
+  ])("rejects plugin installation for an agent whose effective trust is %s", async (trust) => {
+    mockDecidePrincipalGrant.mockResolvedValue({ allowed: true, reason: "allow_explicit_grant" });
+    mockListPrincipalGrants.mockResolvedValue([{ permissionKey: "plugins:install", grantedByUserId: "admin-1" }]);
+    mockIsInstanceAdmin.mockImplementation(async (userId: string | null) => userId === "admin-1");
+    mockResolveAgentActorTrust.mockResolvedValue(trust);
+    const actor = agentActor({ keyScope: { kind: "standard" }, onBehalfOfUserId: "admin-1" });
+    const { app, loader } = await createApp(actor);
+
+    const res = await request(app)
+      .post("/api/plugins/install")
+      .send({ packageName: "paperclip-plugin-example" });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("standard trust");
+    expect(mockResolveAgentActorTrust).toHaveBeenCalledWith(expect.objectContaining({
+      companyId: companyA,
+      actor: expect.objectContaining({ agentId: agentA }),
+    }));
     expect(loader.installPlugin).not.toHaveBeenCalled();
   }, 20_000);
 

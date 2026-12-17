@@ -1781,6 +1781,31 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     });
   }
 
+  /**
+   * Effective trust for an agent acting in a company, from the agent, its run
+   * and the run's task. Use this for company-wide privileged actions that have
+   * no resource of their own, such as plugin installation.
+   */
+  async function resolveAgentActorTrust(input: {
+    actor: AuthorizationActor;
+    companyId: string;
+  }): Promise<TrustPresetResolution["kind"]> {
+    const agentId = input.actor.agentId;
+    if (!agentId) return "denied";
+    const actorAgent = await loadAgent(agentId);
+    if (!actorAgent || actorAgent.companyId !== input.companyId) return "denied";
+    const runIssueId = await loadRunIssueId(input.actor.runId, input.companyId, actorAgent.id);
+    const resolution = await resolveActorTrust({
+      actorAgent,
+      actor: input.actor,
+      companyId: input.companyId,
+      resource: runIssueId
+        ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
+        : { type: "company", companyId: input.companyId },
+    });
+    return resolution.kind;
+  }
+
   async function issueIdIsDescendantOf(issueId: string, rootIssueId: string, companyId: string) {
     const rows = await db.execute(sql`
       WITH RECURSIVE ancestors(id, parent_id, depth) AS (
@@ -3660,6 +3685,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     decideReadsForActors,
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
+    resolveAgentActorTrust,
   };
 }
 

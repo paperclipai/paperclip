@@ -1966,6 +1966,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
+              aria-label="Can install plugins"
               checked={canInstallPlugins}
               onCheckedChange={() =>
                 updatePermissions.mutate({

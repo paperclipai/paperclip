@@ -803,6 +803,12 @@ export function pluginRoutes(
       action: "plugins:install",
     });
     if (!decision.allowed) throw forbidden("Missing permission: plugins:install");
+    // Plugin code runs on the server, so only standard-trust work can install
+    // it. A low-trust agent, run or task, or a denied policy, gets 403.
+    const trust = await authorizationService(db).resolveAgentActorTrust({ actor: req.actor, companyId });
+    if (trust !== "standard") {
+      throw forbidden("Only agents with standard trust can install plugins");
+    }
     const accessSvc = accessService(db);
     const grants = await accessSvc.listPrincipalGrants(companyId, "agent", agentId);
     const grantedByUserId = grants.find((grant) => grant.permissionKey === "plugins:install")?.grantedByUserId;

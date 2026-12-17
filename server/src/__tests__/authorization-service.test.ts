@@ -3368,4 +3368,39 @@ describeEmbeddedPostgres("authorization service", () => {
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, routineRun.id));
     }
   });
+
+  it("resolves an agent actor's effective trust for company-wide privileged actions", async () => {
+    const company = await createCompany(db, "AgentActorTrust");
+    const otherCompany = await createCompany(db, "AgentActorTrustOther");
+    const project = await createProject(db, company.id, "Boundary");
+    const standardAgent = await createAgent(db, company.id);
+    const lowTrustAgent = await createAgent(db, company.id, {
+      permissions: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: LOW_TRUST_REVIEW_PRESET,
+            companyId: company.id,
+            projectIds: [project.id],
+          },
+        },
+      },
+    });
+    const authz = authorizationService(db);
+    const agentActor = (agentId: string): AuthorizationActor => ({
+      type: "agent",
+      agentId,
+      companyId: company.id,
+      source: "agent_jwt",
+    });
+
+    await expect(authz.resolveAgentActorTrust({ actor: agentActor(standardAgent.id), companyId: company.id }))
+      .resolves.toBe("standard");
+    await expect(authz.resolveAgentActorTrust({ actor: agentActor(lowTrustAgent.id), companyId: company.id }))
+      .resolves.toBe("low_trust_review");
+    await expect(authz.resolveAgentActorTrust({ actor: agentActor(standardAgent.id), companyId: otherCompany.id }))
+      .resolves.toBe("denied");
+    await expect(authz.resolveAgentActorTrust({ actor: { type: "agent", companyId: company.id, source: "agent_jwt" }, companyId: company.id }))
+      .resolves.toBe("denied");
+  });
 });
