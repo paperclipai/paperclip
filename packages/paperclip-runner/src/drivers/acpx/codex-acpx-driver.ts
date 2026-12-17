@@ -59,6 +59,7 @@ import {
   canonicalProviderEventsFromAcpxRuntimeEvent,
   claudePlanProposalEvent,
   createAcpxToolEventNormalizer,
+  createAcpxToolBoundaryMessageNormalizer,
   createGrokMessageNormalizer,
 } from "../../provider-events.js";
 import { createClaudeSubagentLineageTracker } from "../../claude-subagent-lineage.js";
@@ -1549,7 +1550,10 @@ class CodexAcpxSession implements HarnessSession {
       const piMessages = this.#agent === "pi" ? createPiMessageProjection<AcpRuntimeEvent>() : null;
       const kimiMessages = this.#agent === "kimi" ? createKimiMessageProjection<AcpRuntimeEvent>() : null;
       const normalizeMessage = piMessages ? piMessages.normalize : kimiMessages ? kimiMessages.normalize : this.#agent === "grok"
-        ? createGrokMessageNormalizer<AcpRuntimeEvent>() : (event: AcpRuntimeEvent) => event;
+        ? createGrokMessageNormalizer<AcpRuntimeEvent>()
+        : this.#agent === "antigravity"
+          ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
+          : (event: AcpRuntimeEvent) => event;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
         : (event: AcpRuntimeEvent) => event;

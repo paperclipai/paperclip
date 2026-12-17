@@ -352,6 +352,14 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
       message: "Google refused the swarm: this account has no credits left.",
     };
   }
+  if (/(?:ai\s+)?credits?\s+balance\s+is\s+too\s+low|insufficient\s+(?:ai\s+)?credits/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: "Google Antigravity account AI credits balance is too low to continue.",
+    };
+  }
   if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(warning)) {
     return {
       kind: "rate_limit",
