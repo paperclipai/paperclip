@@ -4,8 +4,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, ChevronDown, Loader2, Search, Store, X } from "lucide-react";
-import type { Agent, AgentDesiredSkillEntry } from "@paperclipai/shared";
+import type { Agent, AgentDesiredSkillEntry, CompanySkillListItem } from "@paperclipai/shared";
 import { agentsApi } from "../../api/agents";
+import { api } from "../../api/client";
 import { describeError, errorCodes } from "../../api/errors";
 import { companySkillsApi } from "../../api/companySkills";
 import { experimentalSettingsQueryOptions } from "../records/records-queries";
@@ -101,8 +102,12 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   );
 
   const { data: companySkills } = useQuery({
-    queryKey: queryKeys.companySkills.list(companyId ?? ""),
-    queryFn: ({ signal }) => companySkillsApi.list(companyId!, { signal }),
+    queryKey: [...queryKeys.companySkills.list(companyId ?? ""), "list"],
+    queryFn: ({ signal }) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(companyId!)}/skills?view=list`,
+        { signal },
+      ),
     enabled: Boolean(companyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,

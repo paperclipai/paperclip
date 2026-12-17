@@ -13,6 +13,29 @@ const OVERVIEW_ACTIVITY_BUCKET_MS = 5 * 60 * 1000;
 const OVERVIEW_QUERY_STALE_TIME_MS = 30_000;
 const OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS = 60_000;
 
+/**
+ * Bare `/agents/:agentId` routes (no `:tab` and no `:runId`) immediately
+ * `<Navigate replace />` to `/agents/:canonicalRef/overview`, switching
+ * React Router `<Route>` elements and unmounting this instance. Keep tab-level
+ * queries disabled until the canonical tab route mounts so pre-redirect
+ * requests are never started and aborted.
+ */
+export function resolveAgentDetailQueryGates(input: {
+  urlTab?: string | null;
+  urlRunId?: string | null;
+  activeView: string;
+}) {
+  const isRedirectingToDefaultTab = !input.urlRunId && !input.urlTab;
+  const needsOverviewData = !isRedirectingToDefaultTab && input.activeView === "overview";
+  const shouldLoadHeartbeats =
+    !isRedirectingToDefaultTab && (needsOverviewData || input.activeView === "run-detail");
+  return {
+    isRedirectingToDefaultTab,
+    needsOverviewData,
+    shouldLoadHeartbeats,
+  };
+}
+
 export function agentOverviewActivitySinceIso(nowMs = Date.now()): string {
   const bucketedNow = Math.floor(nowMs / OVERVIEW_ACTIVITY_BUCKET_MS) * OVERVIEW_ACTIVITY_BUCKET_MS;
   return new Date(bucketedNow - OVERVIEW_ACTIVITY_WINDOW_MS).toISOString();

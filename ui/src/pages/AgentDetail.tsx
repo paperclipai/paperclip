@@ -175,6 +175,7 @@ import {
   agentOverviewCompanySkillsCacheQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
   agentOverviewSkillsSnapshotQueryOptions,
+  resolveAgentDetailQueryGates,
   selectAgentOverviewRecentIssues,
   selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
@@ -387,8 +388,11 @@ export function AgentDetail() {
             : activeView === "runtime"
               ? "configuration"
               : activeView;
-  const needsOverviewData = activeView === "overview";
-  const shouldLoadHeartbeats = needsOverviewData || activeView === "run-detail";
+  const {
+    isRedirectingToDefaultTab,
+    needsOverviewData,
+    shouldLoadHeartbeats,
+  } = resolveAgentDetailQueryGates({ urlTab, urlRunId, activeView });
   const [configDirty, setConfigDirty] = useState(false);
   const [configSaving, setConfigSaving] = useState(false);
   const [configSaveVersion, setConfigSaveVersion] = useState(0);
@@ -421,7 +425,10 @@ export function AgentDetail() {
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);
-  const lifecycle = useAgentLifecycleStatus(agent, { initialDataUpdatedAt: agentQuery.dataUpdatedAt });
+  const lifecycle = useAgentLifecycleStatus(
+    isRedirectingToDefaultTab ? undefined : agent,
+    { initialDataUpdatedAt: agentQuery.dataUpdatedAt },
+  );
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
   const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
   const handleLegacyTabChange = useCallback((next: string) => {
@@ -433,11 +440,12 @@ export function AgentDetail() {
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: !isRedirectingToDefaultTab,
   });
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const membershipsQuery = useResourceMemberships(resolvedCompanyId);
+  const membershipsQuery = useResourceMemberships(isRedirectingToDefaultTab ? null : resolvedCompanyId);
   const membershipMutation = useResourceMembershipMutation(resolvedCompanyId);
   const agentMembershipState = resolvedAgentId
     ? resourceMembershipState(membershipsQuery.data, "agent", resolvedAgentId)
@@ -446,13 +454,13 @@ export function AgentDetail() {
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
-    enabled: !!resolvedCompanyId,
+    enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId,
   });
   const builtInAgentsEnabled = experimentalSettings?.enableBuiltInAgents === true;
   const { data: builtInStates } = useQuery({
     queryKey: queryKeys.builtInAgents.list(resolvedCompanyId!),
     queryFn: () => builtInAgentsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId && builtInAgentsEnabled,
+    enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId && builtInAgentsEnabled,
   });
   const builtInState = builtInAgentsEnabled
     ? builtInStates?.find((entry) => entry.agentId === resolvedAgentId) ?? null
@@ -601,7 +609,7 @@ export function AgentDetail() {
   );
 
   useEffect(() => {
-    if (!agent) return;
+    if (!agent || isRedirectingToDefaultTab) return;
     if (activeView === "advanced" && (configSaving || configDirty)) return;
     if (urlRunId) {
       if (routeAgentRef !== canonicalAgentRef) {
@@ -840,8 +848,8 @@ export function AgentDetail() {
     return <QueryErrorState size="page" error={error} action="load this agent" onRetry={agentView.retry} retrying={agentView.isFetching} />;
   }
   if (!agent) return null;
-  if (!urlRunId && !urlTab) {
-    return <Navigate to={agentDetailHref(canonicalAgentRef)} replace />;
+  if (isRedirectingToDefaultTab) {
+    return <Navigate to={`${agentDetailHref(canonicalAgentRef)}${location.search}`} replace />;
   }
   const currentAgent = lifecycle.data && (lifecycle.data.lifecycleVersion ?? 0) >= (agent.lifecycleVersion ?? 0)
     ? { ...agent, ...lifecycle.data } : agent;
