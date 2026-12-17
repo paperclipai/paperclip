@@ -74,6 +74,7 @@ export async function resolveNativeStagedAttachmentRecovery(input: {
   currentRun: FrozenRun;
   header: string;
   expectedTarget?: DurableRecoveryIdentity;
+  toolRefreshOnResume?: boolean;
   matchesExecution?: (previous: NativeExecutionInput, current: NativeExecutionInput) => boolean;
 }): Promise<NativeStagedAttachmentRecovery | null> {
   const proof = inspectStagedRunAttachmentHeader(input.header);
@@ -103,7 +104,17 @@ export async function resolveNativeStagedAttachmentRecovery(input: {
   if (!previous || (input.matchesExecution && !input.matchesExecution(previous, current))) return null;
   // Reuse the existing provider, tool-contract, workspace, runtime-context and
   // normalized-session compatibility owner; no second set of digest formulas.
-  const checkpoint = rebindNativeSessionCheckpoint({ previousRun: source.run, currentExecution: current, executionTargetKind: "remote" });
+  const persistedToolRefreshOnResume = record(input.currentRun.runnerProfileJson).nativeToolRefreshOnResume === true;
+  const toolRefreshOnResume =
+    input.toolRefreshOnResume === undefined
+      ? persistedToolRefreshOnResume
+      : input.toolRefreshOnResume && persistedToolRefreshOnResume;
+  const checkpoint = rebindNativeSessionCheckpoint({
+    previousRun: source.run,
+    currentExecution: current,
+    executionTargetKind: "remote",
+    toolRefreshOnResume,
+  });
   if (!checkpoint || !(typeof checkpoint.providerSessionId === "string" && checkpoint.providerSessionId.length > 0 ||
     checkpoint.providerIdentity && Object.keys(checkpoint.providerIdentity).length > 0)) return null;
   const hasTargetCheckpoint = input.currentRun.runnerProfileJson?.sessionCheckpoint != null;
