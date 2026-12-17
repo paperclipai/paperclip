@@ -416,8 +416,12 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
 
     const dedupedAssetId = randomUUID();
     const standaloneAssetId = randomUUID();
+    const issueMatchedAssetId = randomUUID();
     const dedupedAttachmentId = randomUUID();
     const standaloneAttachmentId = randomUUID();
+    const issueMatchedAttachmentId = randomUUID();
+    const wpSummaryMatchId = randomUUID();
+    const wpIssueTitleMatchId = randomUUID();
     await db.insert(assets).values([
       {
         id: dedupedAssetId,
@@ -441,6 +445,17 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
         originalFilename: "quantumflux-raw.png",
         createdByAgentId: agentId,
       },
+      {
+        id: issueMatchedAssetId,
+        companyId,
+        provider: "local_disk",
+        objectKey: "plain-capture.png",
+        contentType: "image/png",
+        byteSize: 512,
+        sha256: "sha-plain-capture",
+        originalFilename: "plain-capture.png",
+        createdByAgentId: agentId,
+      },
     ]);
     await db.insert(issueAttachments).values([
       {
@@ -456,6 +471,13 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
         issueId: baseIssueId,
         assetId: standaloneAssetId,
         updatedAt: new Date("2026-07-01T00:03:30.000Z"),
+      },
+      {
+        id: issueMatchedAttachmentId,
+        companyId,
+        issueId: issueTitleMatchId,
+        assetId: issueMatchedAssetId,
+        updatedAt: new Date("2026-07-01T00:03:20.000Z"),
       },
     ]);
     await db.insert(issueWorkProducts).values([
@@ -482,6 +504,30 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
         metadata: { attachmentId: dedupedAttachmentId, contentType: "image/png" },
         updatedAt: new Date("2026-07-01T00:04:40.000Z"),
       },
+      {
+        id: wpSummaryMatchId,
+        companyId,
+        issueId: baseIssueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Neutral artifact title",
+        summary: "Mentions quantumflux only in the summary field",
+        status: "ready",
+        updatedAt: new Date("2026-07-01T00:03:10.000Z"),
+      },
+      {
+        id: wpIssueTitleMatchId,
+        companyId,
+        issueId: issueTitleMatchId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Plain build output",
+        summary: "Matched solely via linked issue title",
+        status: "ready",
+        updatedAt: new Date("2026-07-01T00:03:05.000Z"),
+      },
     ]);
 
     await db.execute(sql.raw("VACUUM ANALYZE documents, issues, issue_documents, issue_work_products, issue_attachments, assets"));
@@ -496,15 +542,19 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
     expect(listCapture.result.artifacts).toHaveLength(3);
     expect(listCapture.result.nextCursor).not.toBeNull();
 
-    // Cursor pagination must walk all 6 matching artifacts cleanly (3 docs + 2 work products + 1 standalone attachment).
+    // Cursor pagination must walk all 9 matching artifacts cleanly
+    // (3 docs + 4 work products [title, attachment-backed, summary-only, issue-title] + 2 standalone attachments [filename, issue-title]).
     const page2 = await artifactsSvc.list(companyId, {
       q: "quantumflux",
       limit: 10,
       cursor: listCapture.result.nextCursor!,
     });
     const allIds = [...listCapture.result.artifacts, ...page2.artifacts].map((a) => a.id);
-    expect(allIds).toHaveLength(6);
-    expect(new Set(allIds).size).toBe(6);
+    expect(allIds).toHaveLength(9);
+    expect(new Set(allIds).size).toBe(9);
+    expect(allIds).toContain(`work_product:${wpSummaryMatchId}`);
+    expect(allIds).toContain(`work_product:${wpIssueTitleMatchId}`);
+    expect(allIds).toContain(`attachment:${issueMatchedAttachmentId}`);
     expect(allIds).not.toContain(`document:${otherCompanyDocId}`);
     expect(allIds).not.toContain(`attachment:${dedupedAttachmentId}`);
 
@@ -557,12 +607,12 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
       await planDb.$client.end({ timeout: 1 });
     }
 
-    // 2. Global search scope=all saturated (limit=1) must return exact artifact count=6
+    // 2. Global search scope=all saturated (limit=1) must return exact artifact count=9
     // WITHOUT running a serial second-pass SELECT count(*)::int over artifacts!
     const searchCapture = await captureClientQueries(db, () =>
       searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 1 })),
     );
-    expect(searchCapture.result.countsByType.artifact).toBe(6);
+    expect(searchCapture.result.countsByType.artifact).toBe(9);
 
     const separateArtifactCountQueries = searchCapture.queries.filter(
       (q) =>
