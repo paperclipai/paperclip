@@ -405,7 +405,34 @@ export function AiProviderSetup({
             save.mutate();
           }}
         >
-          {providerGrid && (provider || isPluginProvider) && <AccountProviderTiles source={{ id: isPluginProvider ? `plugin:${pluginKey}` : provider!, label, icon: isPluginProvider ? <Sparkles /> : provider === "gateway" ? <Network /> : provider === "local" ? <Monitor /> : <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider!)} /> }} mode={isPluginProvider || provider === "gateway" || provider === "local" ? "advanced" : "api"} onOtherModels={cancel} />}
+          {providerGrid && (provider || isPluginProvider) && (
+            <AccountProviderTiles
+              source={{
+                id: isPluginProvider ? `plugin:${pluginKey}` : provider!,
+                label,
+                icon: isPluginProvider ? (
+                  selectedPlugin?.logoUrl ? (
+                    <AppLogo
+                      name={selectedPlugin.name}
+                      brandKey={selectedPlugin.slug}
+                      logoUrl={selectedPlugin.logoUrl}
+                      darkLogoUrl={selectedPlugin.darkLogoUrl}
+                    />
+                  ) : (
+                    <Sparkles />
+                  )
+                ) : provider === "gateway" ? (
+                  <Network />
+                ) : provider === "local" ? (
+                  <Monitor />
+                ) : (
+                  <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider!)} />
+                ),
+              }}
+              mode={isPluginProvider || provider === "gateway" || provider === "local" ? "advanced" : "api"}
+              onOtherModels={cancel}
+            />
+          )}
           {isPluginProvider && (
             <div className="space-y-3 rounded-lg border border-border/70 bg-muted/30 p-4 text-sm">
               <p className="text-muted-foreground">

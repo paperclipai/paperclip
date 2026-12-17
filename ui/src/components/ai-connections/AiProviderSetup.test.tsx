@@ -103,4 +103,24 @@ it("renders plugin provider logoUrl and darkLogoUrl via AppLogo when provided an
   expect(appLogoMock).not.toHaveBeenCalledWith(expect.objectContaining({
     name: "Plain AI",
   }));
+
+  // Selecting the plugin provider keeps its logo on the connect step tile.
+  appLogoMock.mockClear();
+  const brandedButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+    button.textContent?.includes("Branded AI"),
+  );
+  expect(brandedButton).toBeDefined();
+  flushSync(() => {
+    brandedButton!.click();
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("Available models");
+  });
+  expect(appLogoMock).toHaveBeenCalledWith(expect.objectContaining({
+    name: "Branded AI",
+    brandKey: "ai-provider-branded",
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+  }));
 });
