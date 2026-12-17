@@ -142,13 +142,18 @@ describe("Pi thinking configuration", () => {
 });
 
 describe("Warm runner idle timeout default resolution", () => {
-  it("reads PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS when valid and falls back to 300_000 otherwise", () => {
+  it("reads PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS, clamps to [30_000, 1_800_000], and falls back to 300_000 when invalid", () => {
     expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({})).toBe(PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS);
     expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: "600000" })).toBe(600_000);
     expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: " 900000 " })).toBe(900_000);
+    // Clamps low and high positive integer values to [30_000, 1_800_000].
+    expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: "1" })).toBe(30_000);
+    expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: "29999" })).toBe(30_000);
+    expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: "86400000" })).toBe(1_800_000);
+    expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: String(PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS + 1) })).toBe(1_800_000);
+    // Invalid, non-integer, or zero values fall back to 300_000.
     expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: "0" })).toBe(PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS);
     expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: "-100" })).toBe(PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS);
-    expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: String(PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS + 1) })).toBe(PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS);
     expect(resolveDefaultPaperclipRunnerIdleTimeoutMs({ [PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]: "600000ms" })).toBe(PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS);
     expect(resolvePaperclipRunnerIdleTimeoutMs(undefined, 600_000)).toBe(600_000);
     expect(resolvePaperclipRunnerIdleTimeoutMs(120_000, 600_000)).toBe(120_000);

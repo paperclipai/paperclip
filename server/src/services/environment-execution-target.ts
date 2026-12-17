@@ -3,6 +3,10 @@ import type { Db } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
 import {
+  resolveDefaultPaperclipRunnerIdleTimeoutMs,
+  resolvePaperclipRunnerIdleTimeoutMs,
+} from "@paperclipai/adapter-utils";
+import {
   adapterExecutionTargetToRemoteSpec,
   type AdapterExecutionTarget,
   type SandboxLeaseAcquisition,
@@ -418,10 +422,10 @@ export async function resolveEnvironmentExecutionTarget(input: {
         parsed.config.runnerLifecycleMode === "warm"
           ? {
               mode: "warm",
-              idleTimeoutMs:
-                typeof parsed.config.runnerIdleTimeoutMs === "number"
-                  ? parsed.config.runnerIdleTimeoutMs
-                  : 300_000,
+              idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+                parsed.config.runnerIdleTimeoutMs,
+                resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+              ),
             }
           : parsed.config.runnerLifecycleMode === "per_turn"
             ? { mode: "per_turn", idleTimeoutMs: null }

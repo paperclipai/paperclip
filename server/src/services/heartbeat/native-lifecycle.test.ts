@@ -1,5 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveHeartbeatNativeLifecyclePolicy, type NativeLifecyclePolicy } from "./native-lifecycle.js";
+
+let savedWarmIdleTimeoutEnv: string | undefined;
+beforeEach(() => {
+  savedWarmIdleTimeoutEnv = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+});
+afterEach(() => {
+  if (savedWarmIdleTimeoutEnv === undefined) {
+    delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  } else {
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = savedWarmIdleTimeoutEnv;
+  }
+});
 
 type Input = Parameters<typeof resolveHeartbeatNativeLifecyclePolicy>[0];
 const warm: NativeLifecyclePolicy = { mode: "warm", idleTimeoutMs: 900_000 };

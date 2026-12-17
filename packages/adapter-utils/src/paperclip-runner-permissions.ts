@@ -192,6 +192,8 @@ export function resolvePaperclipRunnerModel(
 }
 
 export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV = "PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS";
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MIN_MS = 30_000;
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MAX_MS = 1_800_000;
 
 export function resolveDefaultPaperclipRunnerIdleTimeoutMs(
   env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {},
@@ -199,9 +201,13 @@ export function resolveDefaultPaperclipRunnerIdleTimeoutMs(
   const raw = env[PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]?.trim();
   if (!raw || !/^\d+$/.test(raw)) return PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
   const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS
-    ? parsed
-    : PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
+  }
+  return Math.min(
+    PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MAX_MS,
+    Math.max(PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MIN_MS, parsed),
+  );
 }
 
 export function resolvePaperclipRunnerIdleTimeoutMs(
