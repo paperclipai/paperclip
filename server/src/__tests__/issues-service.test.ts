@@ -4881,6 +4881,25 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     });
   });
 
+  it("reports the first requested cycle even when a later blocker is closer", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    const [root, near, far, valid] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()] as const;
+    await db.insert(issues).values([root, near, far, valid].map((id) => ({
+      id, companyId, title: id, status: "backlog", priority: "medium",
+    })));
+    await svc.update(near, { blockedByIssueIds: [root] });
+    await svc.update(far, { blockedByIssueIds: [near] });
+
+    await expect(svc.update(root, { blockedByIssueIds: [valid, far, near, far] })).rejects.toMatchObject({
+      status: 422,
+      details: { requestedBlockerIssueId: far, existingChain: [{ id: root }, { id: near }, { id: far }] },
+    });
+    expect((await svc.getRelationSummaries(root)).blockedBy).toEqual([]);
+    await svc.update(root, { blockedByIssueIds: [valid] });
+    expect((await svc.getRelationSummaries(root)).blockedBy.map(({ id }) => id)).toEqual([valid]);
+  });
+
   it("rejects blocking cycles", async () => {
     const companyId = randomUUID();
     await seedIssueCompany(db, companyId);
