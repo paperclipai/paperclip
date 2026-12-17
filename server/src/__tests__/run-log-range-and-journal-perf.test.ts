@@ -393,4 +393,55 @@ describe("object-byte-journal closed-head LRU and read concurrency", () => {
     expect(stats.maxInFlightObjectGets).toBeGreaterThan(4);
     expect(stats.maxInFlightObjectGets).toBeLessThanOrEqual(8);
   });
+
+  it("does not cache a delayed closed-head read that finishes after a local write or remove", async () => {
+    clearObjectJournalReadCache();
+    const { provider } = createJournalMemoryProvider();
+    const prefix = "logs/segments-v1/co1/ag1/run-stale-race";
+    const journal = createObjectByteJournal({ provider, prefix });
+
+    let writer = await journal.claim({ assertAuthority: async () => undefined, newRun: true });
+    writer = await journal.append(writer, Buffer.from("initial\n"));
+    await journal.close(writer);
+
+    // Hold the first head.json GET while a local remove() commits.
+    let reachedDelayedRead!: () => void;
+    let releaseDelayedRead!: () => void;
+    const delayedReadStarted = new Promise<void>((resolve) => { reachedDelayedRead = resolve; });
+    const delayedReadGate = new Promise<void>((resolve) => { releaseDelayedRead = resolve; });
+    const realGet = provider.getObject.bind(provider);
+    let intercepted = false;
+    provider.getObject = async (input) => {
+      const res = await realGet(input);
+      if (!intercepted && input.objectKey === `${prefix}/head.json`) {
+        intercepted = true;
+        // Buffer the stale closed head bytes before pausing so the stream yields
+        // the pre-remove snapshot after remove() has already committed.
+        const chunks: Buffer[] = [];
+        for await (const chunk of res.stream) chunks.push(Buffer.from(chunk));
+        const staleBytes = Buffer.concat(chunks);
+        return {
+          ...res,
+          stream: Readable.from((async function* () {
+            reachedDelayedRead();
+            await delayedReadGate;
+            yield staleBytes;
+          })()),
+        };
+      }
+      return res;
+    };
+
+    const delayedRead = journal.head();
+    await delayedReadStarted;
+    await journal.remove();
+    releaseDelayedRead();
+    const delayedSnapshot = await delayedRead;
+    expect(delayedSnapshot?.head.closed).toBe(true);
+    expect(delayedSnapshot?.head.deleted).toBe(false);
+
+    // Subsequent head() must observe the live tombstone, not the stale closed head.
+    const live = await journal.head();
+    expect(live?.head.deleted).toBe(true);
+  });
 });

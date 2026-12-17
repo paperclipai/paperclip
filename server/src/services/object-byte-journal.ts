@@ -502,6 +502,7 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     }, readPriority, signal);
   }
   async function fetchHead(signal?: AbortSignal): Promise<ObjectJournalWriter | null> {
+    const fetchToken = closedHeadCache.token();
     let result;
     try {
       result = await getBytes(headKey, 64 * 1024, signal);
@@ -530,7 +531,7 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
       throw new Error("object_journal_invalid_head");
     }
     const snapshot = { head: value, etag: result.etag };
-    if (value.closed && !value.deleted) closedHeadCache.set(headKey, snapshot);
+    if (value.closed && !value.deleted) closedHeadCache.set(headKey, snapshot, fetchToken);
     else closedHeadCache.delete(headKey);
     return snapshot;
   }

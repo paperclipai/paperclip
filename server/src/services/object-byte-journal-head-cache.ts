@@ -4,8 +4,9 @@ import type { ObjectJournalWriter } from "./object-byte-journal.js";
 export const OBJECT_JOURNAL_CLOSED_HEAD_CACHE_MAX_ENTRIES = 512;
 
 export interface ClosedHeadCache {
+  token(): string;
   get(key: string): ObjectJournalWriter | undefined;
-  set(key: string, writer: ObjectJournalWriter): void;
+  set(key: string, writer: ObjectJournalWriter, expectedToken?: string): void;
   delete(key: string): void;
   clear(): void;
 }
@@ -25,7 +26,9 @@ export function createClosedHeadCache(
   maxEntries = OBJECT_JOURNAL_CLOSED_HEAD_CACHE_MAX_ENTRIES,
 ): ClosedHeadCache {
   const entries = new Map<string, ObjectJournalWriter>();
+  let version = 0;
   return {
+    token: () => String(version),
     get(key) {
       const hit = entries.get(key);
       if (!hit) return undefined;
@@ -33,7 +36,8 @@ export function createClosedHeadCache(
       entries.set(key, hit);
       return cloneWriter(hit);
     },
-    set(key, writer) {
+    set(key, writer, expectedToken) {
+      if (expectedToken !== undefined && expectedToken !== String(version)) return;
       if (!writer.head.closed || writer.head.deleted) {
         entries.delete(key);
         return;
@@ -46,12 +50,8 @@ export function createClosedHeadCache(
         entries.delete(oldestKey);
       }
     },
-    delete(key) {
-      entries.delete(key);
-    },
-    clear() {
-      entries.clear();
-    },
+    delete(key) { version++; entries.delete(key); },
+    clear() { version++; entries.clear(); },
   };
 }
 
@@ -64,34 +64,23 @@ export function getClosedHeadCache(provider: StorageProvider): ClosedHeadCache {
     entry = { epoch: headCacheEpoch, cache: createClosedHeadCache() };
     providerHeadCaches.set(provider, entry);
   }
-  return {
-    get(key) {
-      if (entry.epoch !== headCacheEpoch) {
-        entry.cache.clear();
-        entry.epoch = headCacheEpoch;
-        return undefined;
-      }
-      return entry.cache.get(key);
-    },
-    set(key, writer) {
-      if (entry.epoch !== headCacheEpoch) {
-        entry.cache.clear();
-        entry.epoch = headCacheEpoch;
-      }
-      entry.cache.set(key, writer);
-    },
-    delete(key) {
-      if (entry.epoch !== headCacheEpoch) {
-        entry.cache.clear();
-        entry.epoch = headCacheEpoch;
-        return;
-      }
-      entry.cache.delete(key);
-    },
-    clear() {
+  const syncEpoch = () => {
+    if (entry.epoch !== headCacheEpoch) {
       entry.cache.clear();
       entry.epoch = headCacheEpoch;
+    }
+  };
+  const currentToken = () => `${headCacheEpoch}:${entry.cache.token()}`;
+  return {
+    token: () => { syncEpoch(); return currentToken(); },
+    get: (key) => { syncEpoch(); return entry.cache.get(key); },
+    set: (key, writer, expectedToken) => {
+      syncEpoch();
+      if (expectedToken !== undefined && expectedToken !== currentToken()) return;
+      entry.cache.set(key, writer);
     },
+    delete: (key) => { syncEpoch(); entry.cache.delete(key); },
+    clear: () => { entry.cache.clear(); entry.epoch = headCacheEpoch; },
   };
 }
 
