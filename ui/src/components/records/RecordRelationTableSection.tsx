@@ -486,10 +486,14 @@ export function RecordRelationTableSection({
   useEffect(() => {
     if (!onRelatedImageCandidatesChange) return;
     onRelatedImageCandidatesChange(column.id, relatedImageCandidates);
+  }, [column.id, onRelatedImageCandidatesChange, relatedImageCandidates]);
+
+  useEffect(() => {
+    if (!onRelatedImageCandidatesChange) return;
     return () => {
       onRelatedImageCandidatesChange(column.id, []);
     };
-  }, [column.id, onRelatedImageCandidatesChange, relatedImageCandidates]);
+  }, [column.id, onRelatedImageCandidatesChange]);
 
   const isTableLoading =
     visibleItems.length > 0 &&

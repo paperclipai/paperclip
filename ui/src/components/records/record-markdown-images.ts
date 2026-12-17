@@ -1,3 +1,4 @@
+import { fromMarkdown } from "mdast-util-from-markdown";
 import type {
   CompanyRecord,
   RecordHydratedAttachment,
@@ -362,84 +363,17 @@ export function resolveRelativeRecordImage(
   return matches[0]!.candidate.attachment;
 }
 
-const MARKDOWN_IMAGE_TARGET_RE = /!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\s*\)/g;
-
-/**
- * Strips fenced code blocks (backticks or tildes) and inline code spans so
- * markdown image examples inside code do not suppress real page attachments.
- */
-function stripMarkdownCode(markdown: string): string {
-  const lines = markdown.split("\n");
-  const nonFencedLines: string[] = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
-
-  for (const line of lines) {
-    const trimmedStart = line.replace(/^ {0,3}/, "");
-    if (fenceChar === null) {
-      const openMatch = /^(`{3,}|~{3,})/.exec(trimmedStart);
-      if (openMatch) {
-        const marker = openMatch[1]!;
-        const ch = marker[0] as "`" | "~";
-        // Backtick info strings cannot contain backticks per CommonMark.
-        if (ch === "~" || !trimmedStart.slice(marker.length).includes("`")) {
-          fenceChar = ch;
-          fenceLen = marker.length;
-          continue;
-        }
-      }
-      nonFencedLines.push(line);
-    } else {
-      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}[ \\t]*$`);
-      if (closeRe.test(trimmedStart)) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
-    }
-  }
-
-  const text = nonFencedLines.join("\n");
-  let out = "";
-  let i = 0;
-  while (i < text.length) {
-    if (text[i] === "`") {
-      let tickLen = 1;
-      while (i + tickLen < text.length && text[i + tickLen] === "`") {
-        tickLen += 1;
-      }
-      const closer = "`".repeat(tickLen);
-      let searchFrom = i + tickLen;
-      let closeIdx = -1;
-      while (searchFrom < text.length) {
-        const candidate = text.indexOf(closer, searchFrom);
-        if (candidate === -1) break;
-        const beforeOk = candidate === 0 || text[candidate - 1] !== "`";
-        const afterOk =
-          candidate + tickLen >= text.length || text[candidate + tickLen] !== "`";
-        if (beforeOk && afterOk) {
-          closeIdx = candidate;
-          break;
-        }
-        searchFrom = candidate + 1;
-      }
-      if (closeIdx !== -1) {
-        i = closeIdx + tickLen;
-        continue;
-      }
-      out += text.slice(i, i + tickLen);
-      i += tickLen;
-      continue;
-    }
-    out += text[i]!;
-    i += 1;
-  }
-  return out;
+interface MdastWalkNode {
+  type: string;
+  url?: string;
+  identifier?: string;
+  children?: MdastWalkNode[];
 }
 
 /**
  * Returns the set of attachment `assetId`s that are resolved inline by
- * relative markdown image syntax in `markdown`, so page-level attachments
- * rendered inline in prose are not duplicated in the attachment gallery below.
+ * relative markdown image nodes (`image` and `imageReference` + `definition`)
+ * in parsed CommonMark `markdown`, ignoring code blocks and inline code.
  */
 export function extractResolvedMarkdownImageAssetIds(
   markdown: string,
@@ -448,11 +382,39 @@ export function extractResolvedMarkdownImageAssetIds(
 ): Set<string> {
   const resolvedIds = new Set<string>();
   if (!markdown) return resolvedIds;
-  const proseOnly = stripMarkdownCode(markdown);
-  for (const match of proseOnly.matchAll(MARKDOWN_IMAGE_TARGET_RE)) {
-    const rawTarget = (match[1] ?? match[2] ?? "").trim();
-    if (!rawTarget || !isRelativeMarkdownImagePath(rawTarget)) continue;
-    const matched = resolveRelativeRecordImage(rawTarget, index, options);
+
+  const tree = fromMarkdown(markdown) as unknown as MdastWalkNode;
+  const definitions = new Map<string, string>();
+  const imageUrls: string[] = [];
+  const referenceIds: string[] = [];
+
+  const walk = (node: MdastWalkNode) => {
+    if (node.type === "definition" && node.identifier && node.url) {
+      const key = node.identifier.toLowerCase();
+      if (!definitions.has(key)) {
+        definitions.set(key, node.url);
+      }
+    } else if (node.type === "image" && node.url) {
+      imageUrls.push(node.url);
+    } else if (node.type === "imageReference" && node.identifier) {
+      referenceIds.push(node.identifier.toLowerCase());
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+      }
+    }
+  };
+
+  walk(tree);
+  for (const id of referenceIds) {
+    const url = definitions.get(id);
+    if (url) imageUrls.push(url);
+  }
+
+  for (const url of imageUrls) {
+    if (!isRelativeMarkdownImagePath(url)) continue;
+    const matched = resolveRelativeRecordImage(url, index, options);
     if (matched) {
       resolvedIds.add(matched.assetId);
     }

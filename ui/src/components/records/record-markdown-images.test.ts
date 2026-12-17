@@ -335,21 +335,31 @@ describe("extractResolvedMarkdownImageAssetIds", () => {
     expect(Array.from(ids)).toEqual(["page-hero-1"]);
   });
 
-  it("ignores image syntax inside fenced code blocks and inline code spans", () => {
+  it("ignores image syntax inside fenced, indented, and inline code while resolving reference-style images", () => {
     const codeOnly = makeAttachment({ assetId: "code-only-1", filename: "example.png", columnId: null });
     const inlineOnly = makeAttachment({ assetId: "inline-only-1", filename: "inline.png", columnId: null });
+    const indentedOnly = makeAttachment({ assetId: "indented-1", filename: "indented.png", columnId: null });
     const realImg = makeAttachment({ assetId: "real-1", filename: "real.png", columnId: null });
-    const index = buildRecordMarkdownImageIndex([codeOnly, inlineOnly, realImg]);
+    const refImg = makeAttachment({ assetId: "ref-1", filename: "ref-hero.png", columnId: null });
+    const index = buildRecordMarkdownImageIndex([codeOnly, inlineOnly, indentedOnly, realImg, refImg]);
 
     const markdown = [
       "Use `![Inline](./inline.png)` as syntax.",
+      "",
+      "    ![Indented](./indented.png)",
+      "",
       "```markdown",
       "![Example](./example.png)",
       "```",
+      "",
       "![Real](./real.png)",
+      "",
+      "![Reference][hero-ref]",
+      "",
+      "[hero-ref]: ./screenshots/light/ref-hero.png",
     ].join("\n");
 
     const ids = extractResolvedMarkdownImageAssetIds(markdown, index);
-    expect(Array.from(ids)).toEqual(["real-1"]);
+    expect(Array.from(ids)).toEqual(["real-1", "ref-1"]);
   });
 });
