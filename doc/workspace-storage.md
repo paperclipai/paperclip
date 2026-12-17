@@ -507,14 +507,17 @@ environment on unchanged. With it, the helper does three things:
 - **Lock.** Commands share one lock file for each repository, in
   `locks/repositories`. A change of the settings file or a repair uses it alone.
   After 20 seconds the caller gets `workspace_repository_busy`, and the run
-  starts again automatically. Use `ifGitFails` for a fallback value, so that a
+  starts again automatically. A full disk or a missing permission gives
+  `workspace_repository_not_writable` instead. Use `ifGitFails` for a fallback value, so that a
   repository in use never looks like an empty one.
-- **Repair.** Before a run, `prepareTaskRepository` replaces a repository that
-  Git cannot read. Commits come from the old repository first, then from the last
-  save, then from a new clone. If commits of a branch are lost, the work continues
-  on a new branch with the name `<old name>-new-<8 characters>`. The old Git folder
-  moves to `replaced-repositories`. It is removed after 30 days only if everything
-  in it was recovered.
+- **Preparation.** Before a run, `prepareTaskRepository` writes settings again
+  that Git cannot read. If a repository borrows files from outside the company but
+  is complete without them, it moves the list of borrowed files to
+  `replaced-repositories`. The list stays there.
 
-A fetch runs from a separate folder in `repository-fetches` and does not hold the
-lock.
+A fetch runs from a separate folder in `repository-fetches`. It holds the lock
+only while it writes the result.
+
+Commands start no clean-up of their own. After a restore, the server packs the
+files of a repository in the background. It removes no commits, and it stops when
+a repair needs the repository.

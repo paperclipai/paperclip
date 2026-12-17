@@ -309,7 +309,7 @@ async function deletePlannedRefs(base: string, refs: PlannedRef[]) {
 
 async function rollBack(base: string, paths: Paths, pending: NestedCloneMigrationPending) {
   if (await exists(paths.worktree)) {
-    const linked = await readLinkedNestedCheckout(paths.worktree).catch(() => null);
+    const linked = await readLinkedNestedCheckout(paths.worktree).catch(ifGitFails(() => null));
     if (!linked || linked.base !== base) throw new Error("nested_migration_recovery_conflict");
     await returnTransferItems(paths.checkout, paths.worktree, pending.moves, "nested_migration_rollback_conflict");
     await git(base, ["worktree", "remove", "--force", "--force", paths.worktree], { timeout: FETCH_TIMEOUT_MS });
@@ -353,7 +353,7 @@ function migratedRecipe(row: Workspace, name: string, contents: Awaited<ReturnTy
 async function finalize(db: Db, row: Workspace, name: string, paths: Paths, source: Source, pending: NestedCloneMigrationPending,
   hooks?: NestedCloneMigrationHooks) {
   if (pending.phase !== "cleanup") {
-    const linked = await readLinkedNestedCheckout(paths.checkout, source.candidates).catch(() => null);
+    const linked = await readLinkedNestedCheckout(paths.checkout, source.candidates).catch(ifGitFails(() => null));
     if (!linked || linked.base !== source.base || linked.checkout !== paths.checkout) throw new Error("nested_migration_recovery_conflict");
     const contents = await readManagedCheckoutContents(paths.checkout, name, source.source);
     await db.transaction(async tx => {
@@ -385,7 +385,7 @@ async function settle(db: Db, row: Workspace, name: string, paths: Paths, source
   if (pending.phase === "cleanup") return { forward: true, reclaimed: await finalize(db, row, name, paths, source, pending, hooks) };
   if (pending.phase === "swap" && await exists(paths.aside)) {
     if (!await exists(paths.checkout)) {
-      const staged = await readLinkedNestedCheckout(paths.worktree).catch(() => null);
+      const staged = await readLinkedNestedCheckout(paths.worktree).catch(ifGitFails(() => null));
       if (!staged || staged.base !== source.base) throw new Error("nested_migration_recovery_conflict");
       await moveNestedRepositoryWorktree(source.base, paths.worktree, paths.checkout);
     } else if (await exists(paths.worktree)) throw new Error("nested_migration_recovery_conflict");

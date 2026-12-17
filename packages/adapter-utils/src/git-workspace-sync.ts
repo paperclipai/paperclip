@@ -1099,6 +1099,7 @@ export async function integrateImportedGitHead(input: {
       timeout: 10_000,
       maxBuffer: 16 * 1024,
     }).catch((error: unknown) => {
+      throwIfRepositoryUnavailable(error);
       noCommonAncestor = (error as { code?: unknown } | null)?.code === 1;
       return null;
     });

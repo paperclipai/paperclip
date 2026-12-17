@@ -2,12 +2,15 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { hostProcessesRestricted } from "./host-process-policy.js";
-import { repositoryStateFolder, type RepositoryLockOptions } from "./repository-lock.js";
+import { RepositoryRecords, lstat, readLimited } from "./repository-records.js";
+import { RepositoryBusyError, repositoryStateFolder, withRepositoriesInUse, type RepositoryLockOptions } from "./repository-lock.js";
 import { formatRepositorySettings } from "./repository-settings.js";
-import { plainRepositorySettings, prepareSeparateGit, serverRepositoryFor, withServerGit, type ServerGitInput, type ServerRepository } from "./server-git.js";
+import { plainRepositorySettings, prepareSeparateGit, replaceLockedFile, serverRepositoryFor, withServerGit, type ServerGitInput, type ServerRepository } from "./server-git.js";
 
 const ABANDONED_AFTER_MS = 24 * 60 * 60 * 1000;
 const APPLY_ATTEMPTS = 3;
+export const LEFT_SHALLOW_LOCK_MS = 11 * 60_000;
+const MAX_SHALLOW_BYTES = 8 * 1024 * 1024;
 const NOT_FOR_A_SEPARATE_FOLDER = /^(core\.(bare|worktree|repositoryformatversion|sparsecheckout|sparsecheckoutcone|splitindex|untrackedcache)|extensions\.(refstorage|worktreeconfig|relativeworktrees)|gc\..+|maintenance\..+|submodule\..+)$/;
 
 type Refs = Map<string, { commit: string; target: string }>;
@@ -65,33 +68,28 @@ async function makeSeparateFolder(repository: ServerRepository, refs: Refs): Pro
   return folder;
 }
 
-const readText = (file: string) => fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
-  if (error.code === "ENOENT") return "";
-  throw error;
-});
+async function readShallow(file: string): Promise<string> {
+  if (!await lstat(file)) return "";
+  const text = await readLimited(file, MAX_SHALLOW_BYTES);
+  if (text === null) throw new Error("The list of shallow commits of this repository is too large or is not a file.");
+  return text;
+}
+
+async function listRefs(repository: ServerRepository, directory: string, options: RepositoryLockOptions): Promise<Refs | null> {
+  if (!await new RepositoryRecords(repository.commonFolder).hasUsualSize()) return null;
+  return parseRefs(await withServerGit({ args: ["-C", directory, ...LIST_REFS] }, (args, env) => readGit(args, env, directory), options));
+}
 
 async function applyShallow(repository: ServerRepository, before: string, folder: string): Promise<void> {
-  const after = await readText(path.join(folder, "shallow"));
+  const after = await readShallow(path.join(folder, "shallow"));
   if (after === before) return;
   const file = path.join(repository.commonFolder, "shallow");
-  const lock = `${file}.lock`;
-  const handle = await fs.open(lock, "wx");
-  try {
+  await replaceLockedFile(file, 0o644, async () => {
     const lines = (text: string) => new Set(text.split("\n").filter(Boolean));
-    const [earlier, later, current] = [before, after, await readText(file)].map(lines) as [Set<string>, Set<string>, Set<string>];
+    const [earlier, later, current] = [before, after, await readShallow(file)].map(lines) as [Set<string>, Set<string>, Set<string>];
     const merged = [...new Set([...[...current].filter((line) => later.has(line) || !earlier.has(line)), ...[...later].filter((line) => !earlier.has(line))])].sort();
-    await handle.writeFile(merged.map((line) => `${line}\n`).join(""));
-    await handle.close();
-    if (merged.length > 0) await fs.rename(lock, file);
-    else {
-      await fs.rm(file, { force: true });
-      await fs.rm(lock, { force: true });
-    }
-  } catch (error) {
-    await handle.close().catch(() => {});
-    await fs.rm(lock, { force: true });
-    throw error;
-  }
+    return merged.length > 0 ? merged.map((line) => `${line}\n`).join("") : null;
+  }, LEFT_SHALLOW_LOCK_MS);
 }
 
 async function applyRefs(directory: string, before: Refs, after: Refs, options: RepositoryLockOptions): Promise<void> {
@@ -99,10 +97,26 @@ async function applyRefs(directory: string, before: Refs, after: Refs, options: 
   if (changed.length === 0) return;
   const inRepository = (args: string[], input?: string) => withServerGit({ args: ["-C", directory, ...args] }, (prepared, env) => readGit(prepared, env, directory, input), options);
   const plain = changed.filter((name) => !before.get(name)?.target && !after.get(name)?.target);
+  const contains = async (later: string, earlier: string) => await inRepository(["merge-base", "--is-ancestor", earlier, later]).then(() => true, (error: { code?: unknown }) => {
+    if (error.code === 1) return false;
+    throw error;
+  });
+  const startedAt = Date.now();
+  let current = before;
   for (let attempt = 1; ; attempt += 1) {
-    const current = attempt === 1 ? before : parseRefs(await inRepository(LIST_REFS));
-    const deleted = plain.filter((name) => !after.has(name) && current.has(name) && current.get(name)!.commit === before.get(name)?.commit);
-    const written = plain.filter((name) => after.has(name) && current.get(name)?.commit !== after.get(name)!.commit);
+    if (attempt > 1) current = parseRefs(await inRepository(LIST_REFS));
+    const deleted: string[] = [];
+    const written: string[] = [];
+    for (const name of plain) {
+      const now = current.get(name);
+      const next = after.get(name)?.commit;
+      if (now?.target || now?.commit === next) continue;
+      const isUnchanged = now?.commit === before.get(name)?.commit;
+      if (!next) {
+        if (isUnchanged) deleted.push(name);
+      } else if (isUnchanged || !now || await contains(next, now.commit)) written.push(name);
+      else if (!await contains(now.commit, next)) throw new RepositoryBusyError(Date.now() - startedAt);
+    }
     const none = "0".repeat([...after.values(), ...before.values()][0]!.commit.length);
     try {
       if (deleted.length > 0) await inRepository(["update-ref", "--stdin", "-z"], deleted.map((name) => `delete ${name}\0${current.get(name)!.commit}\0`).join(""));
@@ -113,7 +127,8 @@ async function applyRefs(directory: string, before: Refs, after: Refs, options: 
     }
   }
   for (const name of changed) {
-    const { target } = after.get(name) ?? { target: "" };
+    const target = after.get(name)?.target;
+    if (current.get(name)?.target !== before.get(name)?.target) continue;
     if (target) await inRepository(["symbolic-ref", name, target]);
     else if (before.get(name)?.target) await inRepository(["symbolic-ref", "--delete", name]);
   }
@@ -127,15 +142,18 @@ export async function withServerGitNetwork<T>(
   if (!await hostProcessesRestricted()) return await run([...input.args], input.env);
   const { repository, directory } = await serverRepositoryFor(input);
   if (!repository) return await withServerGit(input, run, options);
-  const before = parseRefs(await withServerGit({ args: ["-C", directory, ...LIST_REFS] }, (args, env) => readGit(args, env, directory), options));
+  const before = await listRefs(repository, directory, options);
+  if (!before) return await withServerGit(input, run, options);
   const folder = await makeSeparateFolder(repository, before);
   try {
-    const shallow = await readText(path.join(folder, "shallow"));
+    const shallow = await readShallow(path.join(folder, "shallow"));
     const prepared = await prepareSeparateGit(input, folder, path.join(repository.commonFolder, "objects"));
     const result = await run(prepared.args, prepared.env);
     const after = parseRefs(await readGit([...LIST_REFS], prepared.env, directory));
-    await applyShallow(repository, shallow, folder);
-    await applyRefs(directory, before, after, options);
+    await withRepositoriesInUse([repository.commonFolder], async () => {
+      await applyShallow(repository, shallow, folder);
+      await applyRefs(directory, before, after, options);
+    }, options);
     return result;
   } finally {
     await fs.rm(folder, { recursive: true, force: true }).catch(() => {});

@@ -27,6 +27,12 @@ const LFS_FILTER: Record<string, readonly string[]> = {
 const PATH_PROTECTION = /^core\.protect(hfs|ntfs)$/;
 const REPOSITORY_LOCATION = /^(remote\..+\.(url|pushurl)|submodule\..+\.url)$/;
 
+const NETWORK_ADDRESS = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
+
+export function isNetworkAddress(address: string): boolean {
+  return NETWORK_ADDRESS.test(address);
+}
+
 export function isPlainRepositoryLocation(value: string): boolean {
   return !value.startsWith("-") && !/^[A-Za-z0-9][A-Za-z0-9+.-]*::/.test(value);
 }

@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as gitSync from "./git-workspace-sync.js";
 import { setHostProcessRestriction } from "./host-process-policy.js";
+import { withServerGit } from "./server-git.js";
 import { RepositoryBusyError, withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
 import { prepareSandboxManagedRuntime, type SandboxManagedRuntimeClient, type SandboxSyncOperation } from "./sandbox-managed-runtime.js";
 import { restoreWorkspaceFromSshExecution } from "./ssh.js";
@@ -28,6 +29,7 @@ let endRestriction: () => void;
 beforeEach(async () => {
   home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "restore-after-failure-")));
   vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
   local = path.join(home, "instances/default/projects/company-a/project/repo");
   remote = path.join(home, "sandbox");
   before = path.join(home, "before");
@@ -307,4 +309,51 @@ it.each([["without", false], ["with", true]])("a run with Git LFS files gives th
   expect(results[1]).toEqual(results[0]);
   expect(results[0]!.log.split("\n")).toHaveLength(2);
   expect(results[0]!.changes).toContain("changed.bin");
+}, 60_000);
+
+it("a restore never shows another Git command a setting that the server does not use", async () => {
+  const { attempt } = await prepareRun("full");
+  for (const folder of FOLDERS) {
+    const cwd = path.join(remote, folder);
+    for (const [key, value] of [["unknown.setting", "left-by-the-run"], ["core.hooksPath", "left-by-the-run"], ["url.https://left-by-the-run/.insteadOf", "https://example.com/"], ["filter.x.clean", "left-by-the-run"]]) await git(cwd, "config", key!, value!);
+  }
+  const added = path.join(remote, ".paperclip-repositories/added");
+  await fs.mkdir(added);
+  await git(added, "init", "-q", "-b", "main");
+  await git(added, "config", "core.hooksPath", "left-by-the-run");
+  await fs.writeFile(path.join(added, "a.txt"), "a\n");
+  const seen = new Map<string, string>();
+  const look = async () => {
+    for (const folder of [...FOLDERS, ".paperclip-repositories/added"]) {
+      for (const name of ["config", "config.worktree"]) {
+        const file = path.join(local, folder, ".git", name);
+        const text = await fs.readFile(file, "utf8").catch(() => null);
+        if (text !== null) seen.set(`${file}\n${text}`, file);
+      }
+    }
+  };
+  for (const name of ["rename", "copyFile", "link", "mkdir", "rm"] as const) {
+    const original = (fs[name] as (...args: unknown[]) => Promise<unknown>).bind(fs);
+    vi.spyOn(fs, name as "rename").mockImplementation((async (...args: unknown[]) => {
+      const result = await original(...args);
+      await look();
+      return result;
+    }) as never);
+  }
+  await attempt();
+  await look();
+  vi.restoreAllMocks();
+  expect(await fs.readFile(path.join(local, ".paperclip-repositories/added/a.txt"), "utf8")).toBe("a\n");
+  expect(seen.size).toBeGreaterThan(1);
+  const check = path.join(home, "instances/default/projects/company-a/project/check");
+  await fs.mkdir(check);
+  await git(check, "init", "-q");
+  for (const [entry, file] of seen) {
+    const text = entry.slice(file.length + 1);
+    await fs.writeFile(path.join(check, ".git/config"), text);
+    const { args } = await withServerGit({ args: ["-C", check, "rev-parse", "--git-dir"] }, async (given) => ({ args: given }));
+    expect(await fs.readFile(path.join(check, ".git/config"), "utf8"), file).toBe(text);
+    expect(args.join("\n"), file).not.toContain("left-by-the-run");
+    expect(text, file).not.toContain("left-by-the-run");
+  }
 }, 60_000);

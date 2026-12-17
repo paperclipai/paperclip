@@ -6,14 +6,14 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
 import { setAgentCompanyLookup, withRepositoryNotices, withServerGit } from "./server-git.js";
-import { REPLACED_REPOSITORY_DAYS, prepareServerRepository, type RestartedBranch, type ServerRepositorySource } from "./server-git-repair.js";
+import { RECORD_LIMITS } from "./repository-records.js";
+import { prepareServerRepository, type ServerRepositorySource } from "./server-git-repair.js";
 
 const run = promisify(execFile);
 let home: string;
 let origin: string;
 let project: string;
 let messages: string[];
-let restarted: RestartedBranch[];
 let endRestriction: () => void;
 
 const plainEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull };
@@ -21,11 +21,8 @@ const git = async (cwd: string, ...args: string[]) => (await run("git", ["-c", "
 const server = async (cwd: string, ...args: string[]) => (await withServerGit({ args: ["-C", cwd, ...args] }, (prepared, env) => run("git", prepared, { env }))).stdout.trim();
 const instance = () => path.join(home, "instances/default");
 const replaced = () => path.join(instance(), "replaced-repositories");
-const clone = (folder: string) => run("git", ["clone", "-q", "--no-checkout", origin, folder], { env: plainEnv }).then(() => {});
-const noClone = async () => { throw new Error("a new clone was not expected"); };
-const prepare = (cwd: string, create: (folder: string) => Promise<void> = clone, more: Partial<ServerRepositorySource> = {}) =>
-  withRepositoryNotices((message) => { messages.push(message); }, () => prepareServerRepository({ cwd, repoUrl: origin, create,
-    onBranchesRestarted: async (branches) => { restarted.push(...branches); }, ...more }));
+const prepare = (cwd: string, more: Partial<ServerRepositorySource> = {}) =>
+  withRepositoryNotices((message) => { messages.push(message); }, () => prepareServerRepository({ cwd, repoUrl: origin, ...more }));
 const commit = async (cwd: string, name: string, text = `${name}\n`) => {
   await fs.writeFile(path.join(cwd, name), text);
   await git(cwd, "add", name);
@@ -42,8 +39,8 @@ const filesOf = async (cwd: string) => {
 beforeEach(async () => {
   home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "server-git-repair-")));
   vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
   messages = [];
-  restarted = [];
   endRestriction = setHostProcessRestriction(() => true);
   origin = path.join(home, "origin");
   await fs.mkdir(origin);
@@ -68,13 +65,13 @@ describe("a repository whose settings Git cannot read", () => {
     const before = { files: await filesOf(project), status: await git(project, "status", "--porcelain") };
     await fs.writeFile(path.join(project, ".git/config"), "[core\nbroken");
     await expect(server(project, "status")).rejects.toThrow("Git cannot read its settings");
-    await prepare(project, noClone);
+    await prepare(project);
     expect(await server(project, "rev-parse", "HEAD", "other")).toBe(`${local}\n${local}`);
     expect({ files: await filesOf(project), status: await git(project, "status", "--porcelain") }).toEqual(before);
     expect(await server(project, "remote", "get-url", "origin")).toBe(origin);
     expect(await server(project, "rev-parse", "--abbrev-ref", "main@{upstream}")).toBe("origin/main");
     expect(await server(project, "config", "--get-regexp", "^branch[.]other").catch(() => "")).toBe("");
-    await server(project, "push", "-q", origin, "main:pushed");
+    await server(project, "fetch", "-q", origin, "main:fetched");
     expect(messages.join("")).toContain("wrote them again");
     const saved = await fs.readdir(path.join(instance(), "saved-repository-settings"));
     expect(await fs.readFile(path.join(instance(), "saved-repository-settings", saved[0]!), "utf8")).toBe("[core\nbroken");
@@ -84,7 +81,7 @@ describe("a repository whose settings Git cannot read", () => {
     for (const replace of [(file: string) => fs.mkdir(file), (file: string) => fs.symlink(path.join(home, "elsewhere"), file)]) {
       await fs.rm(path.join(project, ".git/config"), { recursive: true });
       await replace(path.join(project, ".git/config"));
-      await prepare(project, noClone);
+      await prepare(project);
       expect(await server(project, "remote", "get-url", "origin")).toBe(origin);
     }
     expect(await fs.access(path.join(home, "elsewhere")).then(() => true, () => false)).toBe(false);
@@ -96,79 +93,8 @@ describe("a repository whose settings Git cannot read", () => {
     await git(folder, "init", "-q", "-b", "main", "--object-format=sha256");
     const head = await commit(folder, "a.txt");
     await fs.writeFile(path.join(folder, ".git/config"), "[");
-    await prepare(folder, noClone);
+    await prepare(folder);
     expect(await server(folder, "rev-parse", "HEAD")).toBe(head);
-  });
-});
-
-describe("a repository whose format is newer than the server's Git", () => {
-  const useNewFormat = async (cwd: string) => {
-    await git(cwd, "config", "core.repositoryformatversion", "1");
-    await git(cwd, "config", "extensions.madeUpFormat", "true");
-  };
-
-  it("is made again with its local commits, branches, index and changed files, and the old one stays", async () => {
-    const local = await commit(project, "b.txt");
-    await git(project, "checkout", "-qb", "task");
-    const onTask = await commit(project, "d.txt");
-    await git(project, "config", "user.name", "Someone");
-    await fs.writeFile(path.join(project, "a.txt"), "changed\n");
-    await fs.writeFile(path.join(project, "staged.txt"), "staged\n");
-    await git(project, "add", "staged.txt");
-    const before = { files: await filesOf(project), status: await git(project, "status", "--porcelain") };
-    await useNewFormat(project);
-    await expect(server(project, "status")).rejects.toThrow("newer than Paperclip's Git");
-    await prepare(project);
-    expect({ files: await filesOf(project), status: await server(project, "status", "--porcelain") }).toEqual(before);
-    expect(await server(project, "rev-parse", "main", "task")).toBe(`${local}\n${onTask}`);
-    expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/task");
-    expect(await server(project, "config", "user.name")).toBe("Someone");
-    const [old] = await oldFolders();
-    expect(await fs.readFile(path.join(old!, "config"), "utf8")).toContain("madeUpFormat");
-    expect(messages.join("")).toContain(old);
-    expect(messages.join("")).toContain(`${REPLACED_REPOSITORY_DAYS} days`);
-  });
-
-  it("keeps the worktrees of other tasks in use", async () => {
-    const worktree = path.join(path.dirname(project), "worktree");
-    await git(project, "worktree", "add", "-q", "-b", "other-task", worktree);
-    const head = await commit(worktree, "w.txt");
-    await fs.writeFile(path.join(worktree, "w.txt"), "changed\n");
-    await useNewFormat(project);
-    await prepare(worktree);
-    expect(await server(worktree, "status", "--porcelain")).toBe("M w.txt");
-    expect(await server(worktree, "rev-parse", "HEAD")).toBe(head);
-    expect(await server(worktree, "symbolic-ref", "HEAD")).toBe("refs/heads/other-task");
-    expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/main");
-    expect((await server(project, "worktree", "list", "--porcelain")).match(/^worktree /gm)).toHaveLength(2);
-  });
-
-  it("stays as it is when no new clone can be made", async () => {
-    await useNewFormat(project);
-    await expect(prepare(project, async () => { throw new Error("network is down"); })).rejects.toThrow("network is down");
-    expect(await fs.readFile(path.join(project, ".git/config"), "utf8")).toContain("madeUpFormat");
-    expect(await oldFolders()).toEqual([]);
-  });
-
-  it.each(["before", "after"] as const)("is put in place by the next run if the server stopped %s the new one was ready to use", async (when) => {
-    const head = await commit(project, "b.txt");
-    const folder = path.join(replaced(), `${Date.now()}-stopped`);
-    await fs.mkdir(path.join(folder, "new"), { recursive: true });
-    if (when === "after") await fs.cp(path.join(project, ".git"), path.join(folder, "new/.git"), { recursive: true });
-    await fs.rename(path.join(project, ".git"), path.join(folder, "old"));
-    await fs.writeFile(path.join(folder, "state.json"), JSON.stringify({ target: path.join(project, ".git"), restarted: [] }));
-    await prepare(project, noClone);
-    expect(await server(project, "rev-parse", "HEAD")).toBe(head);
-    expect(await server(project, "status", "--porcelain")).toBe("");
-  });
-
-  it("removes an old Git folder only after its time", async () => {
-    const day = 24 * 60 * 60 * 1000;
-    const recent = path.join(replaced(), `${Date.now() - (REPLACED_REPOSITORY_DAYS - 1) * day}-a`);
-    const due = path.join(replaced(), `${Date.now() - (REPLACED_REPOSITORY_DAYS + 1) * day}-b`);
-    for (const folder of [recent, due]) await fs.mkdir(path.join(folder, "old"), { recursive: true });
-    await prepare(project, noClone);
-    expect(await fs.readdir(replaced())).toEqual([path.basename(recent)]);
   });
 });
 
@@ -187,7 +113,7 @@ describe("a repository that borrows files", () => {
     await borrowFrom(path.join(instance(), "projects/company-a/cache/repo.git"));
     await dropObjects();
     const before = await fs.readFile(path.join(project, ".git/objects/info/alternates"), "utf8");
-    await prepare(project, noClone);
+    await prepare(project);
     expect(await server(project, "status", "--porcelain")).toBe("");
     expect(await fs.readFile(path.join(project, ".git/objects/info/alternates"), "utf8")).toBe(before);
   });
@@ -196,10 +122,62 @@ describe("a repository that borrows files", () => {
     const head = await commit(project, "b.txt");
     await borrowFrom(foreign());
     await expect(server(project, "status")).rejects.toThrow("borrows files from outside");
-    await prepare(project, noClone);
+    await prepare(project);
     expect(await server(project, "rev-parse", "HEAD")).toBe(head);
     await expect(fs.access(path.join(project, ".git/objects/info/alternates"))).rejects.toThrow();
-    expect(await oldFolders()).toHaveLength(1);
+    const [old] = await oldFolders();
+    expect(await fs.readFile(old!, "utf8")).toContain("company-b");
+  });
+
+  it.each(["a commit of the history", "a history that is too long", "a list of commits that is a link"])("from outside its company stops borrowing, and the old list stays for good, with %s that cannot be checked", async (what) => {
+    const head = await git(project, "rev-parse", "HEAD");
+    const lost = await commit(project, "b.txt");
+    await git(project, "reset", "-q", "--hard", head);
+    await borrowFrom(foreign());
+    const log = path.join(project, ".git/logs/HEAD");
+    if (what === "a commit of the history") await fs.rm(path.join(project, ".git/objects", lost.slice(0, 2), lost.slice(2)));
+    else if (what.includes("too long")) await fs.truncate(log, RECORD_LIMITS.fileBytes + 1);
+    else {
+      await fs.rename(log, path.join(home, "log"));
+      await fs.symlink(path.join(home, "log"), log);
+    }
+    await prepare(project);
+    expect(await server(project, "rev-parse", "HEAD")).toBe(head);
+    expect(await server(project, "status", "--porcelain")).toBe("");
+    const [old] = await oldFolders();
+    expect(await fs.readFile(old!, "utf8")).toContain("company-b");
+    expect(await fs.readdir(path.dirname(old!))).toContain("keep");
+    expect(messages.join("")).toContain("could not be checked");
+    expect(messages.join("")).not.toContain("company-b");
+  });
+
+  it("from outside its company stays unchanged, with an error, when its branches need them", async () => {
+    await borrowFrom(foreign());
+    const list = path.join(project, ".git/objects/info/alternates");
+    const before = await fs.readFile(list, "utf8");
+    await dropObjects();
+    await expect(prepare(project)).rejects.toMatchObject({ problem: "objects" });
+    expect(await fs.readFile(list, "utf8")).toBe(before);
+    expect(await oldFolders()).toEqual([]);
+  });
+
+  it("from outside its company borrows again when a program without the lock uses such a file just before the list moves", async () => {
+    const list = path.join(project, ".git/objects/info/alternates");
+    await borrowFrom(foreign());
+    const text = await fs.readFile(list, "utf8");
+    const commitInStore = await git(project, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "only in the store");
+    const name = path.join(commitInStore.slice(0, 2), commitInStore.slice(2));
+    await fs.mkdir(path.dirname(path.join(foreign(), "objects", name)), { recursive: true });
+    await fs.rename(path.join(project, ".git/objects", name), path.join(foreign(), "objects", name));
+    const rename = fs.rename.bind(fs);
+    const spy = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (from === list) await fs.writeFile(path.join(project, ".git/refs/heads/from-another-program"), `${commitInStore}\n`);
+      await rename(from, to);
+    });
+    await expect(prepare(project)).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+    spy.mockRestore();
+    expect(await fs.readFile(list, "utf8")).toBe(text);
+    expect(await git(project, "rev-parse", "from-another-program^{commit}")).toBe(commitInStore);
   });
 
   it("from outside through a second repository of the company is found too", async () => {
@@ -209,159 +187,6 @@ describe("a repository that borrows files", () => {
     await fs.writeFile(path.join(near, "objects/info/alternates"), `${foreign()}/objects\n`);
     await expect(server(project, "status")).rejects.toThrow("borrows files from outside");
   });
-
-  it("from outside its company is made again when it needs them, without taking anything from there", async () => {
-    const upstream = await git(project, "rev-parse", "HEAD");
-    const borrowed = await commit(project, "b.txt");
-    await git(project, "branch", "lost");
-    await borrowFrom(foreign());
-    await dropObjects();
-    const before = await filesOf(project);
-    await prepare(project);
-    expect(await filesOf(project)).toEqual(before);
-    await expect(server(project, "cat-file", "-e", borrowed)).rejects.toThrow();
-    expect(await server(project, "status", "--porcelain")).toBe("?? b.txt");
-    const branch = await server(project, "symbolic-ref", "--short", "HEAD");
-    expect(branch).toMatch(/^main-new-[0-9a-f]{8}$/);
-    expect(restarted).toEqual([{ folder: project, from: "main", to: branch }]);
-    expect(await server(project, "rev-parse", "HEAD")).toBe(upstream);
-    expect(await server(project, "for-each-ref", "--format=%(refname:short)", "refs/heads/")).toBe(branch);
-    const text = messages.join("");
-    expect(text).toContain(`continues on the new branch ${branch}`);
-    expect(text).toMatch(/Not readable: lost, main/);
-    expect(text).toContain("until someone removes it");
-    expect(text).not.toContain("company-b");
-  });
-});
-
-describe("what a new repository takes over", () => {
-  const useNewFormat = async () => {
-    await git(project, "config", "core.repositoryformatversion", "1");
-    await git(project, "config", "extensions.madeUpFormat", "true");
-  };
-  const loose = (name: string, ...folder: string[]) => path.join(...folder.length > 0 ? folder : [project], ".git/objects", name.slice(0, 2), name.slice(2));
-  const isKept = async () => fs.access(path.join(path.dirname((await oldFolders())[0]!), "keep")).then(() => true, () => false);
-  const save = async (...names: string[]) => {
-    const saved = path.join(home, "save.git");
-    await run("git", ["clone", "-q", "--mirror", project, saved], { env: plainEnv });
-    for (const name of names) await git(saved, "update-ref", `refs/heads/saved-${name}`, name);
-    return async (folder: string) => { await run("git", ["-C", folder, "fetch", "-q", "--no-write-fetch-head", saved, "refs/heads/*:refs/import/*"], { env: plainEnv }); };
-  };
-
-  it("stashes and commits that only the history of a branch knows", async () => {
-    const dropped = await commit(project, "dropped.txt");
-    await git(project, "reset", "-q", "--hard", "HEAD~1");
-    for (const name of ["first", "second"]) {
-      await fs.writeFile(path.join(project, "a.txt"), `${name}\n`);
-      await git(project, "stash", "-q");
-    }
-    await useNewFormat();
-    await prepare(project);
-    expect(await server(project, "show", "stash@{0}:a.txt")).toBe("second");
-    expect(await server(project, "show", "stash@{1}:a.txt")).toBe("first");
-    expect(await server(project, "rev-parse", "HEAD@{1}").catch(() => "")).toBeTruthy();
-    expect(await server(project, "cat-file", "-t", dropped)).toBe("commit");
-    expect(await isKept()).toBe(false);
-  });
-
-  it.each(["branch", "tag", "stash", "older stash", "commit of the history", "staged file"])("the old one stays for good when a %s cannot be read", async (what) => {
-    let name = "";
-    if (what === "staged file") {
-      await fs.writeFile(path.join(project, "staged.txt"), "staged\n");
-      await git(project, "add", "staged.txt");
-      name = await git(project, "rev-parse", ":staged.txt");
-    } else if (what.includes("stash")) {
-      for (const text of ["first", "second"]) {
-        await fs.writeFile(path.join(project, "a.txt"), `${text}\n`);
-        await git(project, "stash", "-q");
-      }
-      name = await git(project, "rev-parse", what === "stash" ? "stash@{0}" : "stash@{1}");
-    } else {
-      name = await commit(project, "b.txt");
-      if (what === "branch") await git(project, "branch", "other");
-      if (what === "tag") await git(project, "tag", "v1");
-      await git(project, "reset", "-q", "--hard", "HEAD~1");
-    }
-    await fs.rm(loose(name));
-    await useNewFormat();
-    await prepare(project);
-    expect(await isKept()).toBe(true);
-    expect(messages.join("")).toContain("until someone removes it");
-    const [old] = await oldFolders();
-    const folder = path.dirname(old!);
-    await fs.rename(folder, path.join(replaced(), `1-${path.basename(folder)}`));
-    await prepare(project, noClone);
-    expect(await oldFolders()).toHaveLength(1);
-  });
-
-  it("a commit that only the save still has comes back, and its branch keeps its name", async () => {
-    const local = await commit(project, "b.txt");
-    const addSaved = await save();
-    await fs.rm(loose(local));
-    await useNewFormat();
-    await prepare(project, clone, { addSaved });
-    expect(await server(project, "rev-parse", "main")).toBe(local);
-    expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/main");
-    expect(restarted).toEqual([]);
-    expect(await isKept()).toBe(false);
-  });
-
-  it("an older save does not move a branch back", async () => {
-    await commit(project, "b.txt");
-    const broken = await commit(project, "c.txt");
-    await git(project, "branch", "other");
-    const addSaved = await save();
-    await git(project, "checkout", "-qb", "task", "HEAD~1");
-    const newer = await commit(project, "d.txt");
-    await fs.rm(loose(broken));
-    await useNewFormat();
-    await prepare(project, clone, { addSaved });
-    expect(await server(project, "rev-parse", "task", "other")).toBe(`${newer}\n${broken}`);
-  });
-
-  it("the save is not read when nothing is missing", async () => {
-    await commit(project, "b.txt");
-    await useNewFormat();
-    await prepare(project, clone, { addSaved: async () => { throw new Error("the save was read"); } });
-  });
-
-  it("a worktree whose branch cannot be read continues on a new branch, and the others stay", async () => {
-    const worktree = path.join(path.dirname(project), "worktree");
-    await git(project, "worktree", "add", "-q", "-b", "other-task", worktree);
-    const lost = await commit(worktree, "w.txt");
-    await fs.rm(loose(lost));
-    await useNewFormat();
-    await prepare(project);
-    const branch = await server(worktree, "symbolic-ref", "--short", "HEAD");
-    expect(branch).toMatch(/^other-task-new-/);
-    expect(restarted).toEqual([{ folder: worktree, from: "other-task", to: branch }]);
-    expect(await server(project, "symbolic-ref", "--short", "HEAD")).toBe("main");
-    expect(await server(worktree, "status", "--porcelain")).toBe("A  w.txt");
-  });
-
-  it("new branch names are passed on again when the server stopped before they were saved", async () => {
-    const lost = await commit(project, "b.txt");
-    await fs.rm(loose(lost));
-    await useNewFormat();
-    await expect(prepare(project, clone, { onBranchesRestarted: async () => { throw new Error("stopped"); } })).rejects.toThrow("stopped");
-    await prepare(project, noClone);
-    expect(restarted).toEqual([{ folder: project, from: "main", to: await server(project, "symbolic-ref", "--short", "HEAD") }]);
-  });
-});
-
-it("a replacement that stopped halfway is finished by a run of its own company, not by another one", async () => {
-  const lost = await commit(project, "b.txt");
-  await fs.rm(path.join(project, ".git/objects", lost.slice(0, 2), lost.slice(2)));
-  await git(project, "config", "core.repositoryformatversion", "1");
-  await git(project, "config", "extensions.madeUpFormat", "true");
-  await expect(prepare(project, clone, { onBranchesRestarted: async () => { throw new Error("stopped"); } })).rejects.toThrow("stopped");
-  const other = path.join(instance(), "projects/company-b/project/repo");
-  await fs.mkdir(path.dirname(other), { recursive: true });
-  await run("git", ["clone", "-q", origin, other], { env: plainEnv });
-  await prepare(other, noClone);
-  expect(restarted).toEqual([]);
-  await prepare(project, noClone);
-  expect(restarted).toEqual([{ folder: project, from: "main", to: await server(project, "symbolic-ref", "--short", "HEAD") }]);
 });
 
 it.each([["of the same company", "company-a"], ["of another company", "company-b"]])("a worktree in the folder of an agent %s uses the repository only when the company is the same", async (_name, company) => {
@@ -375,28 +200,64 @@ it.each([["of the same company", "company-a"], ["of another company", "company-b
   end();
 });
 
-it("a Git folder in another company is not used; the workspace gets its own", async () => {
-  const other = path.join(instance(), "projects/company-b/project/repo");
-  await fs.mkdir(path.dirname(other), { recursive: true });
-  await run("git", ["clone", "-q", origin, other], { env: plainEnv });
-  const foreign = await commit(other, "theirs.txt");
-  await fs.rm(path.join(project, ".git"), { recursive: true });
-  await fs.writeFile(path.join(project, ".git"), `gitdir: ${other}/.git\n`);
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  await prepare(project, clone, { branchName: "task" });
-  expect(warn.mock.calls.flat().join("")).toContain("company-b");
-  warn.mockRestore();
-  expect(messages.join("")).toContain("made a new one");
-  expect(messages.join("")).not.toMatch(/company-b|\//);
-  expect(restarted).toEqual([{ folder: project, from: "task", to: await server(project, "symbolic-ref", "--short", "HEAD") }]);
-  await expect(server(project, "cat-file", "-e", foreign)).rejects.toThrow();
-  expect(await server(project, "status", "--porcelain")).toBe("");
-  expect(await git(other, "rev-parse", "HEAD")).toBe(foreign);
-});
-
 it("nothing is checked or changed without the restriction", async () => {
   endRestriction();
   await fs.writeFile(path.join(project, ".git/config"), "[");
-  await prepare(project, noClone);
+  await prepare(project);
   expect(await fs.readFile(path.join(project, ".git/config"), "utf8")).toBe("[");
+});
+
+describe("two tasks that repair the same repository at once", () => {
+  it("write damaged settings only once", async () => {
+    await fs.writeFile(path.join(project, ".git/config"), "[core\nbroken");
+    await Promise.all([prepare(project), prepare(project)]);
+    expect(messages.filter((message) => message.includes("wrote them again"))).toHaveLength(1);
+  });
+
+  it("stop borrowing only once", async () => {
+    const other = path.join(instance(), "projects/company-b/project/repo.git");
+    await fs.mkdir(path.dirname(other), { recursive: true });
+    await run("git", ["clone", "-q", "--bare", project, other], { env: plainEnv });
+    const list = path.join(project, ".git/objects/info/alternates");
+    await fs.writeFile(list, `${other}/objects\n`);
+    await Promise.all([prepare(project), prepare(project)]);
+    expect(messages.filter((message) => message.includes("moved this setting"))).toHaveLength(1);
+    expect(await server(project, "status", "--porcelain")).toBe("");
+  });
+});
+
+describe("a task folder that is itself a Git folder", () => {
+  const bareAt = async (folder: string) => {
+    await fs.mkdir(path.dirname(folder), { recursive: true });
+    await run("git", ["clone", "-q", "--bare", origin, folder], { env: plainEnv });
+    return folder;
+  };
+
+  it("does not borrow files of another company", async () => {
+    const other = await bareAt(path.join(instance(), "projects/company-b/project/repo.git"));
+    const folder = await bareAt(path.join(instance(), "projects/company-a/project/bare"));
+    await fs.writeFile(path.join(folder, "objects/info/alternates"), `${other}/objects\n`);
+    await expect(server(folder, "rev-parse", "main")).rejects.toMatchObject({ problem: "objects" });
+    await prepare(folder);
+    expect(await server(folder, "rev-parse", "main")).toBe(await git(origin, "rev-parse", "main"));
+  });
+
+  it("stays usable when it is the company's own", async () => {
+    const folder = await bareAt(path.join(instance(), "projects/company-a/project/bare"));
+    await prepare(folder);
+    expect(await server(folder, "rev-parse", "main")).toBe(await git(origin, "rev-parse", "main"));
+  });
+});
+
+describe("a remote address that is a folder on the server", () => {
+  it("is replaced by the project's address before a run", async () => {
+    await prepare(project, { repoUrl: "https://example.com/team/project.git" });
+    expect(await server(project, "remote", "get-url", "origin")).toBe("https://example.com/team/project.git");
+    expect(messages.join("")).toContain("address of the project");
+    messages = [];
+    await git(project, "remote", "set-url", "origin", "git@example.com:other/fork.git");
+    await prepare(project, { repoUrl: "https://example.com/team/project.git" });
+    expect(await server(project, "remote", "get-url", "origin")).toBe("git@example.com:other/fork.git");
+    expect(messages).toEqual([]);
+  });
 });

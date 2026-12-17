@@ -1,4 +1,4 @@
-import { RepositoryBusyError } from "@paperclipai/adapter-utils/repository-lock";
+import { RepositoryBusyError, RepositoryNotWritableError } from "@paperclipai/adapter-utils/repository-lock";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { promises as fs } from "node:fs";
 import { createDurableRunLogStore } from "../run-log-store.js";
@@ -2320,15 +2320,15 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     });
 
   it.each([
-    ["itself", (error: Error) => error],
-    ["the cause of another error", (error: Error) => new Error("setup failed", { cause: error })],
-  ])("schedules a retry by itself when the task's Git repository stays in use and the error is %s", async (_name, wrap) => {
+    ["stays in use", new RepositoryBusyError(20_000), (error: Error) => error],
+    ["stays in use, and another error names that as its cause", new RepositoryBusyError(20_000), (error: Error) => new Error("setup failed", { cause: error })],
+    ["cannot be written", new RepositoryNotWritableError("the disk of the server is full", null), (error: Error) => error],
+  ])("schedules a retry by itself when the task's Git repository %s", async (_name, error, wrap) => {
     const f = await fixture();
     f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
-    const error = new RepositoryBusyError(20_000);
     await f.completion.failRunSetup(f.setup(wrap(error)));
     const failed = await read(f.run.id);
-    expect(failed).toMatchObject({ status: "failed", errorCode: "workspace_repository_busy",
+    expect(failed).toMatchObject({ status: "failed", errorCode: error.code,
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     expect(failedPreparationOwnsBoundedRetry(failed)).toBe(true);
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);

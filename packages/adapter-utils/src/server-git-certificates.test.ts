@@ -45,6 +45,7 @@ afterAll(async () => {
 beforeEach(async () => {
   received = 0;
   vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
   repository = path.join(home, "instances/default/projects/company-a/project/repo");
   await fs.mkdir(repository, { recursive: true });
   await run("git", ["init", "-q", repository], { env: plainEnv });

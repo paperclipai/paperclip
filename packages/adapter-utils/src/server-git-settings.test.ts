@@ -27,6 +27,7 @@ let endRestriction: () => void;
 beforeEach(async () => {
   home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "server-git-settings-")));
   vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
   repository = path.join(home, "instances/default/projects/company-a/project/repo");
   await fs.mkdir(repository, { recursive: true });
   await run("git", ["init", "-q", repository]);
@@ -56,6 +57,6 @@ describe.each(lists)("every setting that %s knows", (_name, read) => {
     const kept = (await readRepositorySettingsFile(file))!.map(({ key }) => key.toLowerCase());
     const open = kept.filter((key) => NAMES_A_PROGRAM_OR_PLACE.test(key) && !fixed.has(key) && !fixed.has(key.replace(/^(hook\..+)\.command$/, "$1.enabled")) && env[SET_BY_THE_ENVIRONMENT[key] ?? ""] === undefined && !READ_ONLY_OR_UNUSED.includes(key));
     expect(open).toEqual([]);
-    expect(env.GIT_ALLOW_PROTOCOL).toBe("https:http:ssh:file");
+    expect(env.GIT_ALLOW_PROTOCOL).toBe("https:http:ssh");
   });
 });

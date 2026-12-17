@@ -14,7 +14,7 @@ import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspac
 import { withServerGit, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { withServerGitNetwork } from "@paperclipai/adapter-utils/server-git-network";
 import { serverGit } from "./server-git.js";
-import { prepareTaskRepository, readPreparedBranch } from "./task-repository-preparation.js";
+import { prepareTaskRepository } from "./task-repository-preparation.js";
 import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
@@ -1063,7 +1063,7 @@ async function refreshRemoteTrackingBaseRefWithDiagnostic(
       diagnostic.remoteLookup = value.trim() ? "resolved" : "empty";
       return value.trim() || null;
     })
-    .catch(() => { diagnostic.remoteLookup = "failed"; return null; });
+    .catch(ifGitFails(() => { diagnostic.remoteLookup = "failed"; return null; }));
   if (!remoteUrl) return { warnings: [], diagnostic };
 
   const auth = resolveGitAuth ? await resolveGitAuth(remoteUrl).then((value) => {
@@ -1121,10 +1121,10 @@ async function resolveBaseRefSha(repoRoot: string, baseRef: string, diagnostic?:
       diagnostic.refResolution = proc.code === 0 ? "succeeded" : "failed";
       if (proc.code !== null) diagnostic.refExitCode = proc.code;
     },
-  } : undefined).catch(() => {
+  } : undefined).catch(ifGitFails(() => {
     if (diagnostic && !diagnostic.refResolution) diagnostic.refResolution = "spawn_failed";
     return null;
-  });
+  }));
 }
 
 function readRecordedBaseRefSha(metadata: Record<string, unknown> | null | undefined): string | null {
@@ -1449,7 +1449,7 @@ async function getGitWorktreeBranchAncestryVerdict(input: {
     command: "git",
     args: ["merge-base", "--is-ancestor", input.expectedHeadSha, input.actualHeadSha],
     cwd: input.repoRoot,
-  }).catch(() => null);
+  }).catch(ifGitFails(() => null));
   if (!proc) return "unknown";
   if (proc.code === 0) return "ancestor";
   if (proc.code === 1) return "diverged";
@@ -2033,7 +2033,7 @@ async function quarantineDirtyWorktreeBranchIncoherence(input: {
   } catch (error) {
     throwIfRepositoryUnavailable(error);
     if (rescueBranchCreated && !expectedBranchRestored) {
-      await runGit(["checkout", input.expectedBranchName], input.worktreePath).catch(() => null);
+      await runGit(["checkout", input.expectedBranchName], input.worktreePath).catch(() => undefined);
     }
     if (error instanceof WorkspaceRuntimeValidationFailure) throw error;
     input.evidence.safeRepair.succeeded = false;
@@ -2838,7 +2838,8 @@ async function readAdvertisedDefaultBranch(repoRoot: string, resolveGitAuth?: Gi
       env: { ...process.env, ...auth?.env, GIT_TERMINAL_PROMPT: "0" },
     });
     return /^ref: refs\/heads\/(.+)\tHEAD$/m.exec(output)?.[1] ?? null;
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return null;
   }
 }
@@ -2899,6 +2900,7 @@ async function listLinkedGitWorktreePaths(repoRoot: string): Promise<
   try {
     proc = await executeProcess({ command: "git", args: ["worktree", "list", "--porcelain"], cwd: repoRoot });
   } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return { diagnostic: readManagedGitInspectionDiagnostic({
       command: "worktree_list", failure: "spawn_failed", errorCode: (error as NodeJS.ErrnoException)?.code,
     })! };
@@ -3196,7 +3198,7 @@ export const worktreeCreateLimits = { timeoutMs: 10 * 60_000 };
 async function withRepositoryWorktreeLock<T>(cwd: string, work: () => Promise<T>): Promise<T> {
   const commonDir = await executeProcess({ command: "git", args: ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd })
     .then(result => result.code === 0 && result.stdout.trim() ? result.stdout.trim() : path.resolve(cwd))
-    .catch(() => path.resolve(cwd));
+    .catch(ifGitFails(() => path.resolve(cwd)));
   const key = await fs.realpath(commonDir).catch(() => commonDir);
   const previous = repositoryWorktreeLocks.get(key) ?? Promise.resolve();
   const current = previous.catch(() => undefined).then(work);
@@ -3221,7 +3223,7 @@ async function executeGitCommand(args: string[], cwd: string) {
     const startPoint = branch ? args[branchIndex + 3] : undefined;
     const baseCommit = branch && startPoint ? await executeProcess({ command: "git",
       args: ["rev-parse", "--verify", "--quiet", `${startPoint}^{commit}`], cwd }).then(result => result.code === 0 ? result.stdout.trim() : null)
-      .catch(() => null) : null;
+      .catch(ifGitFails(() => null)) : null;
     for (let attempt = 0; ; attempt += 1) {
       const result = await executeProcess({ command: "git", args, cwd, timeoutMs: worktreeCreateLimits.timeoutMs });
       if (!isGitConfigLockFailure(result)) return result;
@@ -3233,7 +3235,7 @@ async function executeGitCommand(args: string[], cwd: string) {
       // someone else meanwhile (a same-issue retry elsewhere) and is kept.
       if (branch && baseCommit) {
         const tip = await executeProcess({ command: "git", args: ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], cwd })
-          .then(found => found.code === 0 ? found.stdout.trim() : null).catch(() => null);
+          .then(found => found.code === 0 ? found.stdout.trim() : null).catch(ifGitFails(() => null));
         if (tip === baseCommit) await executeProcess({ command: "git", args: ["branch", "-D", branch], cwd }).catch(() => undefined);
       }
       const delayMs = WORKTREE_CONFIG_LOCK_RETRY_DELAYS_MS[attempt];
@@ -3538,7 +3540,7 @@ export async function realizeExecutionWorkspace(input: {
     };
   }
 
-  await prepareTaskRepository({ db: input.db, companyId: input.agent.companyId, cwd: input.base.baseCwd, repoUrl: input.base.repoUrl, resolveGitAuth: input.resolveGitAuth });
+  await prepareTaskRepository({ cwd: input.base.baseCwd, repoUrl: input.base.repoUrl });
   const repoRoot = await resolveGitOwnerRepoRoot(input.base.baseCwd);
   assertGitRefNames(requestedExistingBranch, asString(rawStrategy.baseRef, "").trim(), input.base.repoRef);
   let branchName: string;
@@ -3698,7 +3700,7 @@ export async function realizeExecutionWorkspace(input: {
       repoRoot,
       worktreePath: reusablePath,
       expectedBranchName: branchName,
-    }).catch(() => null);
+    }).catch(ifGitFails(() => null));
     if (validation && !validation.valid && validation.reasonCode === "branch_mismatch") {
       if (requestedExistingBranch) {
         // Exact-branch mode never reconciles a mismatched checkout onto
@@ -3728,7 +3730,7 @@ export async function realizeExecutionWorkspace(input: {
         repoRoot,
         worktreePath: reusablePath,
         expectedBranchName: effectiveBranchName,
-      }).catch(() => null);
+      }).catch(ifGitFails(() => null));
       return {
         validation: nextValidation,
         branchName: effectiveBranchName,
@@ -4031,17 +4033,9 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   };
   const provisionCommand = asString(input.workspace.config?.provisionCommand, "").trim();
 
-  if (permitted && await hostCommandsRestricted()) {
-    const repository = { db: input.db, companyId: input.agent.companyId, repoUrl: realized.repoUrl, resolveGitAuth: input.resolveGitAuth, storage: input.restorePointStorage };
-    if (strategy === "git_worktree" && input.base.baseCwd) await prepareTaskRepository({ ...repository, cwd: input.base.baseCwd });
-    await prepareTaskRepository({ ...repository, cwd, branchName: realized.branchName });
-    const current = input.db && input.workspace.id ? await readPreparedBranch(input.db, input.agent.companyId, input.workspace.id) : null;
-    if (current && current.branchName !== realized.branchName) {
-      realized.branchName = current.branchName;
-      input = { ...input, workspace: { ...input.workspace, branchName: current.branchName } };
-      const recipe = input.workspace.metadata?.gitCacheRestoration;
-      if (recipe) input.workspace.metadata!.gitCacheRestoration = { ...recipe, branchName: current.branchName };
-    }
+  if (permitted) {
+    if (strategy === "git_worktree" && input.base.baseCwd) await prepareTaskRepository({ cwd: input.base.baseCwd, repoUrl: realized.repoUrl });
+    await prepareTaskRepository({ cwd, repoUrl: realized.repoUrl });
   }
 
   if (strategy !== "git_worktree" || !permitted) {
@@ -4513,6 +4507,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   // cleanup begins. Destructive paths recheck immediately before removal.
   await input.assertSafeToCleanup?.();
   const nestedWorktrees = workspacePath ? await collectNestedRepositoryWorktrees(workspacePath).catch((err) => {
+    throwIfRepositoryUnavailable(err);
     warnings.push(`Could not inspect nested repository worktrees: ${err instanceof Error ? err.message : String(err)}`);
     return [];
   }) : [];

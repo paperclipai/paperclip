@@ -255,7 +255,7 @@ export async function restoreNestedRepositoryWorktree(input: {
       if (input.branchName) {
         await git(cwd, existing ? ["checkout", "--quiet", input.branchName] : ["checkout", "--quiet", "-b", input.branchName]);
         const rest = input.branchName.slice(prefix.length);
-        const { branch: upstream } = await resolveStartPoint(input.base, input.repoRef).catch(() => ({ branch: null }));
+        const { branch: upstream } = await resolveStartPoint(input.base, input.repoRef).catch(ifGitFails(() => ({ branch: null })));
         if (upstream && (rest === upstream || rest.replace(/^r\d+\//, "") === upstream)) {
           await git(cwd, ["branch", "--quiet", `--set-upstream-to=origin/${upstream}`, input.branchName]);
         }
@@ -296,7 +296,7 @@ export async function collectNestedRepositoryWorktrees(taskCwd: string): Promise
     const rootEntry = await fs.lstat(root).catch(() => null);
     if (!rootEntry?.isDirectory() || rootEntry.isSymbolicLink()) continue;
     for (const name of await fs.readdir(root)) {
-      const linked = await readLinkedNestedCheckout(path.join(root, name)).catch(() => null);
+      const linked = await readLinkedNestedCheckout(path.join(root, name)).catch(ifGitFails(() => null));
       if (!linked) continue;
       const head = (await git(linked.checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(ifGitFails(() => ""))).trim();
       found.push(isNestedWorktreeBranchName(head) ? { ...linked, branchPrefix: head.split("/").slice(0, 2).join("/") + "/" } : linked);

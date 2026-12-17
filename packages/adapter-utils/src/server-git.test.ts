@@ -8,7 +8,8 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
 import { withRepositoriesInUse } from "./repository-lock.js";
-import { withRepositoryNotices, withServerGit } from "./server-git.js";
+import { LEFT_SETTINGS_LOCK_MS, tidyServerRepositories, withRepositoryNotices, withServerGit } from "./server-git.js";
+import { withServerGitNetwork } from "./server-git-network.js";
 
 const run = promisify(execFile);
 let home: string;
@@ -36,6 +37,7 @@ async function makeRepository(folder: string) {
 beforeEach(async () => {
   home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "server-git-")));
   vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
   company = path.join(home, "instances/default/projects/company-a");
   repository = path.join(company, "project/repo");
   marker = path.join(home, "started");
@@ -63,7 +65,49 @@ describe("Git commands of the server without a restriction", () => {
   });
 });
 
+describe.each([
+  ["of the server image", "paperclip", "default"], ["of the server image behind a link", "link", "default"], ["without an instance name", "paperclip", undefined], ["with another instance name", "paperclip", "vt-1-1"],
+])("the folders %s", (_name, folder, instanceId) => {
+  it("belong to Paperclip, so that its settings are cleaned and the command continues", async () => {
+    await fs.mkdir(path.join(home, "paperclip"));
+    await fs.symlink(path.join(home, "paperclip"), path.join(home, "link"));
+    vi.stubEnv("PAPERCLIP_HOME", path.join(home, folder));
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", instanceId);
+    const instance = path.join(home, folder, "instances", instanceId ?? "default");
+    for (const place of ["projects/company-a/project-a/repo", "workspaces/agent-a", "projects/company-a/project-a/_default"]) {
+      const cwd = path.join(instance, place);
+      await makeRepository(cwd);
+      await git(cwd, "config", "unknown.setting", "1");
+      await server(cwd, "status");
+      expect(await settingsOf(cwd)).not.toContain("unknown");
+    }
+    expect((await fs.readdir(instance)).sort()).toEqual(["locks", "projects", "saved-repository-settings", "workspaces"]);
+  });
+});
+
 describe("Git commands of the server with a restriction", () => {
+  it("do not change the settings of a repository inside Paperclip's folders through a folder outside", async () => {
+    const outside = path.join(home, "outside");
+    await fs.mkdir(outside);
+    await fs.writeFile(path.join(outside, ".git"), `gitdir: ${repository}/.git\n`);
+    await git(repository, "config", "unknown.setting", "1");
+    await expect(server(outside, "status")).rejects.toMatchObject({ problem: "folder" });
+    expect(await settingsOf(repository)).toContain("unknown");
+  });
+
+  it("write the settings although a stopped process left its lock file behind, which is old enough because Git writes settings within milliseconds", async () => {
+    const lock = path.join(repository, ".git/config.lock");
+    await fs.writeFile(lock, "");
+    const old = new Date(Date.now() - LEFT_SETTINGS_LOCK_MS - 1_000);
+    await fs.utimes(lock, old, old);
+    await git(repository, "config", "--file", path.join(home, "other"), "a.b", "c");
+    await fs.appendFile(path.join(repository, ".git/config"), "[unknown]\n\tsetting = 1\n");
+    await server(repository, "status");
+    expect(await settingsOf(repository)).not.toContain("unknown");
+    expect((await fs.readdir(path.join(home, "instances/default/saved-repository-settings"))).filter((name) => name.startsWith("config.lock-"))).toHaveLength(1);
+    expect((await fs.readdir(path.join(repository, ".git"))).filter((name) => name.includes(".lock"))).toEqual([]);
+  });
+
   it.each([
     ["core.fsmonitor", ["status"]],
     ["filter.x.clean", ["add", "b.txt"]],
@@ -147,6 +191,60 @@ describe("Git commands of the server with a restriction", () => {
     await git(repository, "config", "protocol.ext.allow", "always");
     await expect(server(repository, "fetch", "origin")).rejects.toThrow("not allowed");
     expect(await has(marker)).toBe(false);
+  });
+
+  it.each(["a path", "a file address"])("do not read a folder on the server because the repository has %s as its remote address", async (kind) => {
+    const other = path.join(home, "instances/default/projects/company-b/project/repo");
+    await makeRepository(other);
+    await git(other, "commit", "-q", "--allow-empty", "-m", "theirs");
+    const theirs = await git(other, "rev-parse", "HEAD");
+    const address = kind === "a path" ? other : `file://${other}`;
+    await git(repository, "remote", "add", "origin", address);
+    await git(repository, "config", "protocol.file.allow", "always");
+    const network = (...args: string[]) => withServerGitNetwork({ args: ["-C", repository, ...args] }, (prepared, env) => run("git", prepared, { env }));
+    await expect(server(repository, "fetch", "origin")).rejects.toThrow("'file' not allowed");
+    await expect(network("fetch", "origin")).rejects.toThrow("'file' not allowed");
+    await expect(network("ls-remote", "--symref", "origin", "HEAD")).rejects.toThrow("'file' not allowed");
+    await expect(network("remote", "set-head", "origin", "--auto")).rejects.toThrow("'file' not allowed");
+    await git(repository, "config", "extensions.partialClone", "origin");
+    await git(repository, "config", "core.repositoryformatversion", "1");
+    await git(repository, "config", "remote.origin.promisor", "true");
+    await expect(server(repository, "cat-file", "-p", theirs)).rejects.toThrow();
+    const bundle = path.join(home, "some.bundle");
+    const own = await git(repository, "rev-parse", "HEAD");
+    await git(other, "bundle", "create", "-q", bundle, "main");
+    await server(repository, "fetch", "--no-tags", bundle, "main:refs/heads/from-bundle");
+    expect(await server(repository, "rev-parse", "from-bundle")).toBe(`${theirs}\n`);
+    await git(repository, "update-ref", "-d", "refs/heads/from-bundle");
+    const copy = path.join(company, "project/copy");
+    await server(repository, "clone", "-q", "--no-hardlinks", "--", repository, copy);
+    expect(await git(copy, "rev-parse", "HEAD")).toBe(own);
+  });
+
+  it("give the access for the project's address to no other server that the repository names", async () => {
+    const seen: string[] = [];
+    const asked = createServer((request, response) => {
+      seen.push(JSON.stringify(request.headers));
+      response.writeHead(401, { "www-authenticate": "Basic realm=x" }).end();
+    });
+    await new Promise<void>((resolve) => asked.listen(0, "127.0.0.1", resolve));
+    const address = `http://127.0.0.1:${(asked.address() as { port: number }).port}`;
+    await git(repository, "remote", "add", "origin", `${address}/repo.git`);
+    const helper = "!printf 'username=made-up\\npassword=made-up-token\\n'";
+    const args = ["-c", "credential.helper=", "-c", `credential.https://github.com.helper=${helper}`, "-C", repository, "fetch", "origin"];
+    const env = { ...plainEnv, GIT_TERMINAL_PROMPT: "0", GH_TOKEN: "made-up-token" };
+    await withServerGitNetwork({ args, env }, (prepared, environment) => run("git", prepared, { env: environment })).catch(() => {});
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.join("")).not.toMatch(/authorization|made-up/);
+    await new Promise((resolve) => asked.close(resolve));
+  });
+
+  it("do not clean up in the background after the command has ended", async () => {
+    await git(repository, "config", "gc.auto", "1");
+    await git(repository, "config", "gc.autoDetach", "true");
+    const trace = path.join(home, "trace");
+    await withServerGit({ args: ["-C", repository, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "two"], env: { ...plainEnv, GIT_TRACE: trace } }, (prepared, env) => run("git", prepared, { env }));
+    expect(await fs.readFile(trace, "utf8")).not.toMatch(/ (gc|repack|prune|pack-objects) /);
   });
 
   it("do not run hooks, also not from a folder that the repository names", async () => {
@@ -245,14 +343,14 @@ describe("Git commands of the server with a restriction", () => {
   });
 
   it.each([
-    ["another Git process holds its settings file", async () => fs.writeFile(path.join(repository, ".git/config.lock"), "")],
-    ["the folder for saved copies cannot be used", async () => fs.writeFile(path.join(home, "instances/default/saved-repository-settings"), "a file")],
-  ])("change nothing and can be tried again when %s", async (_name, block) => {
+    ["another Git process holds its settings file", "workspace_repository_busy", async () => fs.writeFile(path.join(repository, ".git/config.lock"), "")],
+    ["the folder for saved copies cannot be used", "workspace_repository_not_writable", async () => fs.writeFile(path.join(home, "instances/default/saved-repository-settings"), "a file")],
+  ])("change nothing and can be tried again when %s", async (_name, code, block) => {
     await git(repository, "config", "unknown.setting", "1");
     const before = await settingsOf(repository);
     await fs.mkdir(path.join(home, "instances/default"), { recursive: true });
     await block();
-    await expect(server(repository, "status")).rejects.toMatchObject({ code: "workspace_repository_busy" });
+    await expect(server(repository, "status")).rejects.toMatchObject({ code });
     expect(await settingsOf(repository)).toBe(before);
     await fs.rm(path.join(repository, ".git/config.lock"), { force: true });
     await fs.rm(path.join(home, "instances/default/saved-repository-settings"), { recursive: true, force: true });
@@ -271,6 +369,57 @@ describe("Git commands of the server with a restriction", () => {
     await fs.mkdir(folder);
     await fs.writeFile(path.join(folder, ".git"), `gitdir: ${other}/.git\n`);
     await expect(server(folder, "status")).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+  });
+
+  it.each([
+    ["core.repositoryformatversion", "7", "1"], ["extensions.objectformat", "made-up", "sha1"], ["extensions.refstorage", "made-up", "files"], ["extensions.madeupformat", "true", null],
+  ])("say that the format is too new for %s = %s, also after another repository with a known value was used", async (key, value, known) => {
+    await git(repository, "config", "core.repositoryformatversion", "1");
+    if (known) await git(repository, "config", key, known);
+    await server(repository, "status");
+    await git(repository, "config", key, value);
+    await expect(server(repository, "status")).rejects.toMatchObject({ problem: "format" });
+  });
+
+  it("pack many files in the background without losing a commit that no branch uses", async () => {
+    const tree = await git(repository, "rev-parse", "HEAD^{tree}");
+    const unused = await git(repository, "commit-tree", "-m", "unused", tree);
+    const old = new Date(Date.now() - 400 * 24 * 60 * 60 * 1000);
+    await fs.utimes(path.join(repository, ".git/objects", unused.slice(0, 2), unused.slice(2)), old, old);
+    await git(repository, "config", "gc.auto", "0");
+    const packs = path.join(repository, ".git/objects/pack");
+    for (let index = 0; index < 52; index += 1) {
+      await fs.writeFile(path.join(repository, "many.txt"), `${index}\n`);
+      await git(repository, "add", "many.txt");
+      await git(repository, "commit", "-qm", String(index));
+      await git(repository, "repack", "-dq");
+    }
+    const count = async () => (await fs.readdir(packs)).filter((name) => name.endsWith(".pack")).length;
+    expect(await count()).toBeGreaterThan(50);
+    await tidyServerRepositories([repository]);
+    expect(await count()).toBeLessThan(5);
+    expect(await git(repository, "cat-file", "-t", unused)).toBe("commit");
+    expect(await git(repository, "rev-list", "--count", "HEAD")).toBe("53");
+  }, 60_000);
+
+  it("wait for a lock file that is old but still changes", async () => {
+    const lock = path.join(repository, ".git/config.lock");
+    await fs.writeFile(lock, "");
+    await fs.appendFile(path.join(repository, ".git/config"), "[unknown]\n\tsetting = 1\n");
+    const old = (seconds: number) => new Date(Date.now() - LEFT_SETTINGS_LOCK_MS - seconds * 1_000);
+    await fs.utimes(lock, old(1), old(1));
+    const changing = setTimeout(() => { void fs.utimes(lock, old(2), old(2)); }, 800);
+    await expect(server(repository, "status")).rejects.toMatchObject({ code: "workspace_repository_busy" });
+    clearTimeout(changing);
+    expect(await has(lock)).toBe(true);
+  }, 15_000);
+
+  it("do not follow a submodule to the Git folder of another company", async () => {
+    const other = path.join(home, "instances/default/projects/company-b/project/repo");
+    await makeRepository(other);
+    await git(repository, "-c", "protocol.file.allow=always", "submodule", "add", "-q", other, "sub");
+    await fs.writeFile(path.join(repository, "sub/.git"), `gitdir: ${other}/.git\n`);
+    await expect(server(repository, "status")).rejects.toMatchObject({ problem: "folder" });
   });
 
   it("do not look for a repository above the folder that was checked", async () => {

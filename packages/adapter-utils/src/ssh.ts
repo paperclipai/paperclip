@@ -21,7 +21,7 @@ import {
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
-import { withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
+import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 import {
   createRuntimeProgressReporter,
@@ -704,7 +704,8 @@ async function readLocalGitWorkspaceSnapshot(localDir: string): Promise<LocalGit
         .map((entry) => entry.trim())
         .filter(Boolean),
     };
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return null;
   }
 }
@@ -1338,6 +1339,7 @@ async function integrateImportedGitHead(input: {
       timeout: 10_000,
       maxBuffer: 16 * 1024,
     }).catch((error: unknown) => {
+      throwIfRepositoryUnavailable(error);
       noCommonAncestor = (error as { code?: unknown } | null)?.code === 1;
       return null;
     });
@@ -1478,7 +1480,8 @@ async function isLocalGitRepositoryRoot(localDir: string): Promise<boolean> {
       fs.realpath(toplevel.stdout.trim()),
     ]);
     return directory === repository;
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return false;
   }
 }

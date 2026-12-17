@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { setAgentCompanyLookup } from "@paperclipai/adapter-utils/server-git";
+import { isNetworkAddress } from "@paperclipai/adapter-utils/repository-settings";
 import { forbidden, unprocessable } from "../errors.js";
 import { resolveDefaultAgentWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -173,10 +174,8 @@ export async function permittedWorkingFolderConfig(
   return permitted ? { ...rest, cwd: permitted } : rest;
 }
 
-const NETWORK_REPOSITORY_URL = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
-
 export async function repositorySourceAllowed(repoUrl: string): Promise<boolean> {
-  return NETWORK_REPOSITORY_URL.test(repoUrl) || !(await hostCommandsRestricted());
+  return isNetworkAddress(repoUrl) || !(await hostCommandsRestricted());
 }
 
 export async function assertRepositorySourceAllowed(repoUrl: string): Promise<void> {

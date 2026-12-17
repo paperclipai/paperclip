@@ -1,13 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs, type BigIntStats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hostProcessesRestricted } from "./host-process-policy.js";
-import { RepositoryBusyError, isRepositoryInUseHere, repositoryStateFolder, withRepositoriesInUse, withRepositoryToItself, type RepositoryLockOptions } from "./repository-lock.js";
+import { RepositoryBusyError, RepositoryNotWritableError, asRepositoryError, isRepositoryInUseHere, repositoryStateFolder, whenWantedAlone, withRepositoriesInUse, withRepositoryToItself, type RepositoryLockOptions } from "./repository-lock.js";
 import { formatRepositorySettings, isPlainRepositorySetting, isRepositorySettingsFileDamaged, readRepositorySettingsFile, type RepositorySetting } from "./repository-settings.js";
-import { resolvePaperclipInstanceRootForAdapter } from "./server-utils.js";
+import { resolvePaperclipInstanceRootForAdapter } from "./instance-root.js";
 
 export const REPOSITORY_UNREADABLE_CODE = "workspace_repository_unreadable";
 export const SAVED_SETTINGS_DAYS = 30;
@@ -31,7 +31,7 @@ export class RepositoryUnreadableError extends Error {
 }
 
 export function throwIfRepositoryUnavailable(error: unknown): void {
-  if (error instanceof RepositoryBusyError || error instanceof RepositoryUnreadableError) throw error;
+  if (error instanceof RepositoryBusyError || error instanceof RepositoryNotWritableError || error instanceof RepositoryUnreadableError) throw error;
 }
 
 export function ifGitFails<T>(fallback: () => T): (error: unknown) => T {
@@ -49,17 +49,23 @@ type Notice = (message: string) => void | Promise<void>;
 const notices = new AsyncLocalStorage<Notice>();
 const OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"]);
 const NO_REPOSITORY_COMMANDS = new Set(["clone", "init", "check-ref-format", "version", ""]);
+const READS_A_SOURCE = new Set(["clone", "fetch", "ls-remote"]);
 const LOOKS_INTO_SUBMODULES = new Set(["status", "diff", "diff-files", "diff-index", "add", "commit", "stash", "checkout", "switch", "restore", "reset", "read-tree", "worktree", "submodule", "describe"]);
 const TEXT_MERGE = "git merge-file --marker-size=%L -L %X -L %S -L %Y %A %O %B";
-const ALWAYS_KNOWN_EXTENSIONS = /^extensions\.(noop|noop-v1|preciousobjects|partialclone|worktreeconfig|objectformat)$/;
+const KNOWN_EXTENSIONS: ReadonlyArray<readonly [RegExp, RegExp]> = [
+  [/^extensions\.(noop|noop-v1|partialclone)$/, /^/],
+  [/^extensions\.(preciousobjects|worktreeconfig)$/, /^(true|false|yes|no|on|off|1|0)$/i],
+  [/^extensions\.objectformat$/, /^sha(1|256)$/],
+];
 const MAX_SUBMODULES = 500;
+const MAX_INDEX_RECORD_BYTES = 64 * 1024;
 const MAX_REMEMBERED = 2_000;
 const CLEANING_ATTEMPTS = 3;
 
 const FIXED_OVERRIDES: readonly Override[] = [
   ["core.fsmonitor", "false"], ["core.hooksPath", os.devNull], ["commit.gpgSign", "false"], ["tag.gpgSign", "false"], ["push.gpgSign", "false"],
   ["log.showSignature", "false"], ["merge.verifySignatures", "false"], ["submodule.recurse", "false"], ["fetch.recurseSubmodules", "false"],
-  ["credential.helper", ""],
+  ["credential.helper", ""], ["gc.auto", "0"], ["maintenance.auto", "false"],
   ["filter.lfs.clean", ""], ["filter.lfs.smudge", ""], ["filter.lfs.process", ""], ["filter.lfs.required", "false"],
 ];
 
@@ -184,23 +190,25 @@ export async function companyOfFolder(folder: string): Promise<string | null> {
 }
 
 async function assertOwnGitFolder(repository: ServerRepository): Promise<void> {
-  if (!repository.top) return;
+  const place = repository.top ?? repository.gitFolder;
   const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
-  if (!root || !contains(root, repository.top)) return;
-  const company = await companyOfFolder(repository.top);
+  if (!root) return;
+  const company = contains(root, place) ? await companyOfFolder(place) : null;
   for (const folder of [repository.gitFolder, repository.commonFolder]) {
-    if (contains(repository.top, folder)) continue;
-    if (!contains(root, folder) || await companyOfFolder(folder) !== company) throw new RepositoryUnreadableError(repository, "folder");
+    if (contains(place, folder)) continue;
+    const isOwn = company === null ? !contains(root, folder) : contains(root, folder) && await companyOfFolder(folder) === company;
+    if (!isOwn) throw new RepositoryUnreadableError(repository, "folder");
   }
 }
 
 const MAX_STORE_LIST_BYTES = 64 * 1024;
+const MAX_STORES = 100;
 
 export async function borrowedStores(repository: ServerRepository): Promise<string[]> {
-  if (!repository.top) return [];
+  const place = repository.top ?? repository.gitFolder;
   const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
-  if (!root || !contains(root, repository.top)) return [];
-  const company = await companyOfFolder(repository.top);
+  if (!root || !contains(root, place)) return [];
+  const company = await companyOfFolder(place);
   const outside: string[] = [];
   const stores = [path.join(repository.commonFolder, "objects")];
   for (const store of stores) {
@@ -216,6 +224,7 @@ export async function borrowedStores(repository: ServerRepository): Promise<stri
       const folder = line.startsWith('"') ? null : await fs.realpath(path.resolve(store, line)).catch(() => undefined);
       if (folder === undefined) continue;
       if (folder === null || !contains(root, folder) || await companyOfFolder(folder) !== company) outside.push(line);
+      else if (stores.length >= MAX_STORES) outside.push(line);
       else if (!stores.includes(folder)) stores.push(folder);
     }
   }
@@ -287,36 +296,63 @@ export async function saveFirstCopy(file: string): Promise<void> {
   });
 }
 
-export async function writeSettings(file: string, text: string, mode: number): Promise<void> {
+export const LEFT_SETTINGS_LOCK_MS = 2 * 60_000;
+const LOCK_FILE_WAIT_MS = 3_000;
+
+const stampLockFile = (lock: string) => fs.lstat(lock, { bigint: true }).then(stampOf, () => null);
+
+async function moveLeftLockFile(lock: string, stamp: string | null, leftAfterMs: number): Promise<void> {
+  const found = await fs.lstat(lock).catch(() => null);
+  if (!found || !stamp || Date.now() - found.mtimeMs < leftAfterMs || await stampLockFile(lock) !== stamp) return;
+  const root = repositoryStateFolder("saved-repository-settings");
+  await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  const aside = path.join(root, `${path.basename(lock)}-${randomUUID()}`);
+  await fs.rename(lock, aside).catch(() => {});
+  if ((await fs.lstat(aside).catch(() => null))?.ino !== found.ino) await fs.link(aside, lock).catch(() => {});
+}
+
+export async function replaceLockedFile(file: string, mode: number, readNext: () => Promise<string | null>, leftAfterMs: number): Promise<void> {
   const lock = `${file}.lock`;
   const startedAt = Date.now();
+  let firstStamp: string | null = null;
   for (;;) {
-    const handle = await fs.open(lock, "wx", mode & 0o777).catch((error: NodeJS.ErrnoException) => {
+    const open = () => fs.open(lock, "wx", mode & 0o777).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "EEXIST") return null;
-      throw error;
+      throw asRepositoryError(error);
     });
+    let handle = await open();
     if (!handle) {
-      if (Date.now() - startedAt > 3_000) throw new RepositoryBusyError(Date.now() - startedAt);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      continue;
+      firstStamp ??= await stampLockFile(lock);
+      if (Date.now() - startedAt <= LOCK_FILE_WAIT_MS) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        continue;
+      }
+      await moveLeftLockFile(lock, firstStamp, leftAfterMs);
+      handle = await open();
+      if (!handle) throw new RepositoryBusyError(Date.now() - startedAt);
     }
     try {
-      await handle.writeFile(text);
+      const text = await readNext();
+      if (text !== null) await handle.writeFile(text);
       await handle.close();
-      await fs.rename(lock, file);
-      return;
+      if (text !== null) return await fs.rename(lock, file);
+      await fs.rm(file, { force: true });
+      return await fs.rm(lock, { force: true });
     } catch (error) {
       await handle.close().catch(() => {});
       await fs.rm(lock, { force: true });
-      throw error;
+      throw asRepositoryError(error);
     }
   }
 }
+
+export const writeSettings = (file: string, text: string, mode: number) => replaceLockedFile(file, mode, async () => text, LEFT_SETTINGS_LOCK_MS);
 
 async function cleanRepository(repository: ServerRepository, options: RepositoryLockOptions): Promise<void> {
   if (isRepositoryInUseHere(repository.commonFolder)) throw new RepositoryBusyError(0);
   const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
   if (!root || !contains(root, repository.commonFolder)) throw new RepositoryUnreadableError(repository, "location");
+  await assertOwnGitFolder(repository);
   const names = await withRepositoryToItself(repository.commonFolder, async () => {
     const changed: string[] = [];
     for (const file of settingsFiles(repository)) {
@@ -328,8 +364,7 @@ async function cleanRepository(repository: ServerRepository, options: Repository
         await saveFirstCopy(file);
         await writeSettings(file, formatRepositorySettings(settings.filter((setting) => !removed.includes(setting))), (await fs.lstat(file)).mode);
       } catch (error) {
-        if (error instanceof RepositoryBusyError) throw error;
-        throw Object.assign(new RepositoryBusyError(0), { cause: error });
+        throw asRepositoryError(error);
       }
       changed.push(...removed.map(({ key }) => maskRepositorySetting(key)));
     }
@@ -359,11 +394,19 @@ function withOverrides(overrides: readonly Override[], args: readonly string[], 
   return { args: [...args], env: { ...env, ...Object.fromEntries(settings), GIT_CONFIG_COUNT: String(overrides.length + count) } };
 }
 
-async function serverEnvironment(given: NodeJS.ProcessEnv | undefined, repository: ServerRepository | null, directory: string): Promise<NodeJS.ProcessEnv> {
+function readsLocalSource(args: readonly string[], command: string): boolean {
+  if (!READS_A_SOURCE.has(command)) return false;
+  const rest = args.slice(splitArguments(args, "/").index + 1);
+  const source = rest.includes("--") ? rest[rest.indexOf("--") + 1] : rest.find((arg) => !arg.startsWith("-"));
+  return source !== undefined && (path.isAbsolute(source) || /^file:/i.test(source));
+}
+
+async function serverEnvironment(given: NodeJS.ProcessEnv | undefined, repository: ServerRepository | null, directory: string, hasLocalSource = false): Promise<NodeJS.ProcessEnv> {
   const env = { ...given ?? process.env };
   for (const name of ["GIT_CONFIG_SYSTEM", "GIT_EXTERNAL_DIFF", "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH"]) delete env[name];
   return Object.assign(env, {
-    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: "https:http:ssh:file",
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: hasLocalSource ? "https:http:ssh:file" : "https:http:ssh",
+    ...hasLocalSource ? { GIT_NO_LAZY_FETCH: "1" } : {},
     GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GIT_EDITOR: ":", GIT_SEQUENCE_EDITOR: ":", GIT_PAGER: "cat",
     GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || "ssh",
     GIT_CEILING_DIRECTORIES: path.dirname(repository?.top ?? repository?.gitFolder ?? await fs.realpath(directory).catch(() => path.resolve(directory))),
@@ -381,7 +424,7 @@ function splitArguments(args: readonly string[], cwd: string) {
     else if (option === "--git-dir" && value !== undefined) gitFolder = value;
     else if (option.startsWith("--git-dir=")) gitFolder = option.slice("--git-dir=".length);
   }
-  return { command: args[index] ?? "", directory, gitFolder: gitFolder === null ? null : path.resolve(directory, gitFolder) };
+  return { command: args[index] ?? "", index, directory, gitFolder: gitFolder === null ? null : path.resolve(directory, gitFolder) };
 }
 
 async function listSubmodules(repository: ServerRepository, env: NodeJS.ProcessEnv, overrides: readonly string[]): Promise<string[]> {
@@ -392,28 +435,44 @@ async function listSubmodules(repository: ServerRepository, env: NodeJS.ProcessE
   const stamp = stampOf(stats);
   const known = rememberedSubmodules.get(index);
   if (known?.stamp === stamp) return known.value;
-  const output = await new Promise<string>((resolve, reject) => {
-    execFile("git", [...overrides, "ls-files", "--stage", "-z"], { cwd: repository.top!, env, timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 512 * 1024 * 1024 }, (error, stdout) => error ? reject(error) : resolve(stdout));
-  }).catch(() => null);
-  if (output === null) return [];
-  const folders = output.split("\0").filter((record) => record.startsWith("160000 ")).map((record) => path.join(repository.top!, record.slice(record.indexOf("\t") + 1)));
-  return remember(rememberedSubmodules, index, { stamp, value: folders });
+  const names = await listSubmoduleNames(repository.top, env, overrides);
+  return remember(rememberedSubmodules, index, { stamp, value: names.map((name) => path.join(repository.top!, name)) });
 }
 
-const formatIsKnown = new Map<string, boolean>();
+function listSubmoduleNames(top: string, env: NodeJS.ProcessEnv, overrides: readonly string[]): Promise<string[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", [...overrides, "ls-files", "--stage", "-z"], { cwd: top, env, timeout: 60_000, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] });
+    const names = new Set<string>();
+    let rest: Buffer = Buffer.alloc(0);
+    child.stdout.on("data", (chunk: Buffer) => {
+      let start = 0;
+      for (let end = chunk.indexOf(0); end >= 0; end = chunk.indexOf(0, start)) {
+        const record = rest.length > 0 ? Buffer.concat([rest, chunk.subarray(start, end)]) : chunk.subarray(start, end);
+        if (record.subarray(0, 7).toString("latin1") === "160000 ") names.add(record.subarray(record.indexOf(9) + 1).toString("utf8"));
+        rest = Buffer.alloc(0);
+        start = end + 1;
+      }
+      rest = Buffer.concat([rest, chunk.subarray(start)]);
+      if (rest.length > MAX_INDEX_RECORD_BYTES) child.kill("SIGKILL");
+    });
+    child.on("error", reject);
+    child.on("close", (_code, signal) => signal ? reject(new RepositoryBusyError(60_000)) : resolve([...names]));
+  });
+}
+
+const knownFormats = new Map<string, Remembered<boolean>>();
 
 async function assertKnownFormat(repository: ServerRepository, settings: readonly RepositorySetting[]): Promise<void> {
-  const extensions = settings.filter(({ key }) => key.startsWith("extensions.") && !ALWAYS_KNOWN_EXTENSIONS.test(key)).map(({ key }) => key).sort().join(" ");
-  if (!extensions) return;
-  let isKnown = formatIsKnown.get(extensions);
-  if (isKnown === undefined) {
-    isKnown = await new Promise<boolean>((resolve) => {
-      execFile("git", ["rev-parse", "--git-dir"], { cwd: repository.top ?? repository.gitFolder, timeout: 30_000, killSignal: "SIGKILL", env: {
-        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_DIR: repository.gitFolder, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, LC_ALL: "C",
-      } }, (error, _stdout, stderr) => resolve(!error || !/unknown repository extension|repo version/i.test(stderr)));
-    });
-    formatIsKnown.set(extensions, isKnown);
-  }
+  const format = settings.filter(({ key }) => key === "core.repositoryformatversion" || key.startsWith("extensions."));
+  const isOrdinary = format.every(({ key, value }) => key === "core.repositoryformatversion" ? /^[01]$/.test(value)
+    : KNOWN_EXTENSIONS.some(([name, values]) => name.test(key) && values.test(value)));
+  if (isOrdinary) return;
+  const name = format.map(({ key, value }) => `${key}=${value}`).join("\n");
+  const isKnown = knownFormats.get(name)?.value ?? remember(knownFormats, name, { stamp: "", value: await new Promise<boolean>((resolve) => {
+    execFile("git", ["rev-parse", "--git-dir"], { cwd: repository.top ?? repository.gitFolder, timeout: 30_000, killSignal: "SIGKILL", env: {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_DIR: repository.gitFolder, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, LC_ALL: "C",
+    } }, (error, _stdout, stderr) => resolve(!error || !/extension|repo version|repositoryformatversion/i.test(stderr)));
+  }) });
   if (!isKnown) throw new RepositoryUnreadableError(repository, "format");
 }
 
@@ -431,6 +490,7 @@ async function settingsOverrides(repository: ServerRepository) {
 }
 
 async function withSubmodules(repository: ServerRepository, env: NodeJS.ProcessEnv): Promise<ServerRepository[]> {
+  await assertOwnGitFolder(repository);
   const found = new Map([[repository.gitFolder, repository]]);
   for (const current of found.values()) {
     const { overrides } = await settingsOverrides(current);
@@ -438,6 +498,7 @@ async function withSubmodules(repository: ServerRepository, env: NodeJS.ProcessE
       const actual = await fs.realpath(folder).catch(() => null);
       const nested = actual ? await findServerRepository(actual) : null;
       if (!nested || nested.top !== actual) continue;
+      await assertOwnGitFolder(nested);
       if (found.size >= MAX_SUBMODULES) throw new RepositoryUnreadableError(repository, "submodules");
       found.set(nested.gitFolder, nested);
     }
@@ -445,14 +506,18 @@ async function withSubmodules(repository: ServerRepository, env: NodeJS.ProcessE
   return [...found.values()];
 }
 
+export async function checkServerRepository(repository: ServerRepository, options: RepositoryLockOptions = {}): Promise<void> {
+  await assertOwnGitFolder(repository);
+  await assertOwnObjects(repository);
+  if ((await settingsOverrides(repository)).mustClean) await cleanRepository(repository, options);
+}
+
 export async function cleanServerRepositories(folders: readonly string[], options: RepositoryLockOptions = {}): Promise<string[]> {
   const commonFolders: string[] = [];
   for (const folder of folders) {
     const repository = await findServerRepository(folder);
     if (!repository) continue;
-    await assertOwnGitFolder(repository);
-    await assertOwnObjects(repository);
-    if ((await settingsOverrides(repository)).mustClean) await cleanRepository(repository, options);
+    await checkServerRepository(repository, options);
     commonFolders.push(repository.commonFolder);
   }
   return commonFolders;
@@ -465,7 +530,6 @@ async function holdServerRepositories<T>(folders: readonly string[], work: () =>
   for (const folder of folders) {
     const repository = await findServerRepository(folder);
     if (!repository) continue;
-    await assertOwnGitFolder(repository);
     for (const current of await withSubmodules(repository, await serverEnvironment(undefined, repository, folder))) repositories.set(current.gitFolder, current);
   }
   const isClean = async (repository: ServerRepository) => {
@@ -497,13 +561,52 @@ export async function withServerRepositoriesHeld<T>(
         isWorking = true;
         return work();
       }, { onWait: say, ...options });
-      if (outcome) return outcome.value;
+      if (outcome) {
+        void tidyServerRepositories(folders).catch(() => {});
+        return outcome.value;
+      }
       throw new RepositoryBusyError(0);
     } catch (error) {
       if (isWorking || !(error instanceof RepositoryBusyError) || attempt >= delays.length) throw error;
       await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
     }
   }
+}
+
+const TIDY_SETTINGS = [
+  "gc.auto=6700", "gc.autoPackLimit=50", "gc.autoDetach=false", "gc.pruneExpire=never", "gc.worktreePruneExpire=never",
+  "gc.reflogExpire=never", "gc.reflogExpireUnreachable=never", "pack.threads=1",
+].flatMap((setting) => ["-c", setting]);
+const TIDY_TIMEOUT_MS = 30 * 60_000;
+let lastTidying: Promise<void> = Promise.resolve();
+
+async function needsTidying(objects: string): Promise<boolean> {
+  const count = async (folder: string, name: RegExp) => (await fs.readdir(path.join(objects, folder)).catch(() => [])).filter((entry) => name.test(entry)).length;
+  return await count("17", /^[0-9a-f]{38,62}$/) > 27 || await count("pack", /\.pack$/) > 50;
+}
+
+export function tidyServerRepositories(folders: readonly string[]): Promise<void> {
+  const tidying = lastTidying.then(async () => {
+    const seen = new Set<string>();
+    for (const folder of folders) {
+      const repository = await findServerRepository(folder);
+      if (!repository || seen.has(repository.commonFolder)) continue;
+      seen.add(repository.commonFolder);
+      if (!await needsTidying(path.join(repository.commonFolder, "objects"))) continue;
+      await withServerGit({ args: ["-C", folder, ...TIDY_SETTINGS, "gc", "--auto", "--quiet"] }, (args, env) => new Promise<void>((resolve) => {
+        const child = spawn("git", args, { env, stdio: "ignore", timeout: TIDY_TIMEOUT_MS });
+        const endWatch = whenWantedAlone(repository.commonFolder, () => { child.kill("SIGTERM"); });
+        const end = () => {
+          endWatch();
+          resolve();
+        };
+        child.on("error", end);
+        child.on("close", end);
+      }));
+    }
+  });
+  lastTidying = tidying.catch(() => {});
+  return tidying;
 }
 
 export type ServerGitInput = { args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv };
@@ -516,7 +619,7 @@ export async function withServerGit<T>(
   if (!await hostProcessesRestricted()) return await run([...input.args], input.env);
   const { command, directory, gitFolder } = splitArguments(input.args, input.cwd ?? process.cwd());
   const repository = NO_REPOSITORY_COMMANDS.has(command) ? null : gitFolder ? await repositoryAt(gitFolder, null) : await findServerRepository(directory);
-  const env = await serverEnvironment(input.env, repository, directory);
+  const env = await serverEnvironment(input.env, repository, directory, readsLocalSource(input.args, command));
   const start = (overrides: readonly Override[]) => {
     const prepared = withOverrides(overrides, input.args, env);
     return run(prepared.args, prepared.env);
@@ -559,6 +662,6 @@ export async function plainRepositorySettings(repository: ServerRepository): Pro
 }
 
 export async function prepareSeparateGit(input: ServerGitInput, folder: string, objects: string): Promise<{ args: string[]; env: NodeJS.ProcessEnv }> {
-  const env = await serverEnvironment(input.env, null, folder);
-  return withOverrides([...FIXED_OVERRIDES, ["gc.auto", "0"], ["maintenance.auto", "false"]], input.args, { ...env, GIT_DIR: folder, GIT_OBJECT_DIRECTORY: objects });
+  const env = await serverEnvironment(input.env, null, folder, readsLocalSource(input.args, splitArguments(input.args, folder).command));
+  return withOverrides(FIXED_OVERRIDES, input.args, { ...env, GIT_DIR: folder, GIT_OBJECT_DIRECTORY: objects });
 }

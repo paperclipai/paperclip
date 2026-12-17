@@ -76,12 +76,14 @@ const AUTOMATIC_RETRY_SENTENCE = "Paperclip tries again automatically.";
 const MANUAL_RETRY_SENTENCE = "Press Retry to start it again.";
 
 const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed",
-  "managed_project_auth_check_unavailable", "workspace_repository_busy"]);
+  "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable"]);
 
 const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string }> = {
   workspace_git_scan_timeout: { title: "Workspace scan timed out", nextAction: "Reading the task's files took too long, so no agent work started. Press Retry to start it again." },
   remote_workspace_prepare_timeout: { title: "Workspace setup timed out", nextAction: TEMPORARY_SETUP_NEXT_ACTION },
   workspace_repository_busy: { title: "Task files were in use", nextAction: "Another operation was still using the task's Git repository, so no agent work started. "
+    + "Paperclip tries again automatically." },
+  workspace_repository_not_writable: { title: "Task files could not be prepared", nextAction: "The server could not write the task's Git repository, so no agent work started. "
     + "Paperclip tries again automatically." },
   managed_project_auth_check_unavailable: { title: "Environment check did not finish", nextAction: "Paperclip could not reach the environment "
     + "to check its project authentication settings, so no agent work started. Paperclip tries again automatically." },

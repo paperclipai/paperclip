@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
-import { withServerGitNetwork } from "./server-git-network.js";
+import { LEFT_SHALLOW_LOCK_MS, withServerGitNetwork } from "./server-git-network.js";
 
 const run = promisify(execFile);
 const TOKEN = "made-up-token";
@@ -81,6 +81,7 @@ const separateFolders = () => fs.readdir(path.join(home, "instances/default/repo
 beforeEach(async () => {
   home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "server-git-network-")));
   vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
   servers = [];
   sent = 0;
   endRestriction = setHostProcessRestriction(() => true);
@@ -189,6 +190,106 @@ describe("network commands of the server", { timeout: 60_000 }, () => {
     await commit(origin, "new");
     await fetchAs();
     expect(await git(repository, "cat-file", "-t", lost)).toBe("commit");
+  });
+
+  it("change the shallow data twice at the same time", async () => {
+    await prepare("sha1", ["--depth=3"]);
+    await Promise.all([fetchAs(["fetch", "--depth=6", "origin", "main"]), fetchAs(["fetch", "--depth=9", "origin", "main"])]);
+    const count = Number(await git(repository, "rev-list", "--count", "origin/main"));
+    expect(count).toBeGreaterThanOrEqual(6);
+    await git(repository, "fsck", "--connectivity-only");
+    expect(await fs.access(path.join(repository, ".git/shallow.lock")).then(() => true, () => false)).toBe(false);
+  });
+
+  it.each(["the deeper one first", "the deeper one last"])("keep what the other one found when two end at the same time with another depth and another commit: %s", async (order) => {
+    await prepare("sha1", ["--depth=3"]);
+    const start = await git(repository, "rev-parse", "origin/main");
+    const releases: Array<() => void> = [];
+    const fetchAndHold = async (depth: number) => {
+      const args = ["fetch", `--depth=${depth}`, "origin", "+refs/heads/main:refs/remotes/origin/main"];
+      let fetched = () => {};
+      const isFetched = new Promise<void>((resolve) => { fetched = resolve; });
+      const released = new Promise<void>((resolve) => { releases.push(resolve); });
+      const done = withServerGitNetwork({ args: [...auth.args, ...args], cwd: repository, env: auth.env }, async (prepared, env) => {
+        await run("git", prepared, { cwd: repository, env });
+        fetched();
+        await released;
+      });
+      await isFetched;
+      return { done, found: await git(origin, "rev-parse", "main") };
+    };
+    const earlier = await fetchAndHold(order === "the deeper one first" ? 5 : 9);
+    await commit(origin, "later");
+    const later = await fetchAndHold(order === "the deeper one first" ? 9 : 5);
+    expect(new Set([start, earlier.found, later.found]).size).toBe(2);
+    await git(repository, "update-ref", "refs/remotes/origin/main", start);
+    releases[1]!();
+    await later.done;
+    releases[0]!();
+    await earlier.done;
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(later.found);
+    await git(repository, "fsck", "--connectivity-only");
+    expect(Number(await git(repository, "rev-list", "--count", "origin/main"))).toBeGreaterThanOrEqual(5);
+  });
+
+  it("keep the newer commit also when the fetch that found the older one ends first, and ask for another try when the two do not follow each other", async () => {
+    await prepare();
+    const hold = async (change: () => Promise<unknown>) => await withServerGitNetwork({ args: [...auth.args, ...fetchArgs], cwd: repository, env: auth.env }, async (prepared, env) => {
+      await run("git", prepared, { cwd: repository, env });
+      await change();
+    });
+    await commit(origin, "older");
+    const older = await git(origin, "rev-parse", "main");
+    await commit(origin, "newer");
+    const newer = await git(origin, "rev-parse", "main");
+    await hold(async () => { await git(repository, "fetch", "-q", origin, "main"); await git(repository, "update-ref", "refs/remotes/origin/main", older); });
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(newer);
+    await commit(origin, "newest");
+    await git(repository, "checkout", "-q", "--detach", older);
+    await commit(repository, "another direction");
+    const other = await git(repository, "rev-parse", "HEAD");
+    await expect(hold(() => git(repository, "update-ref", "refs/remotes/origin/main", other))).rejects.toMatchObject({ code: "workspace_repository_busy" });
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(other);
+  });
+
+  it("leave a usable repository when they stop after the shallow data and before the branches, and the next one completes it", async () => {
+    await prepare("sha1", ["--depth=3"]);
+    await commit(origin, "later");
+    const before = await git(repository, "rev-parse", "origin/main");
+    const lock = path.join(repository, ".git/packed-refs.lock");
+    const refLock = path.join(repository, ".git/refs/remotes/origin/main.lock");
+    for (const file of [lock, refLock]) await fs.writeFile(file, "");
+    await expect(fetchAs(["fetch", "--depth=9", "origin", "main:refs/remotes/origin/main"])).rejects.toThrow();
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(before);
+    await git(repository, "fsck", "--connectivity-only");
+    for (const file of [lock, refLock]) await fs.rm(file);
+    await fetchAs(["fetch", "--depth=9", "origin", "main:refs/remotes/origin/main"]);
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
+    await git(repository, "fsck", "--connectivity-only");
+  });
+
+  it("can be tried again while another process changes the shallow data, and go on after one that stopped, because no fetch may take longer than 10 minutes", async () => {
+    await prepare("sha1", ["--depth=3"]);
+    const lock = path.join(repository, ".git/shallow.lock");
+    await fs.writeFile(lock, "");
+    await expect(fetchAs(["fetch", "--depth=6", "origin", "main"])).rejects.toMatchObject({ code: "workspace_repository_busy" });
+    const old = new Date(Date.now() - LEFT_SHALLOW_LOCK_MS - 1_000);
+    await fs.utimes(lock, old, old);
+    await fetchAs(["fetch", "--depth=6", "origin", "main"]);
+    expect(Number(await git(repository, "rev-list", "--count", "origin/main"))).toBeGreaterThanOrEqual(6);
+  });
+
+  it.each(["shallow data", "references"])("also work, without reading all of it, when a run left very much %s", async (what) => {
+    await prepare("sha1", ["--depth=3"]);
+    const file = path.join(repository, ".git", what === "references" ? "packed-refs" : "shallow");
+    const text = await fs.readFile(file, "utf8");
+    await fs.writeFile(file, what === "references" ? text + Array.from({ length: 330_000 }, (_, index) => `${text.match(/^[0-9a-f]{40}/m)![0]} refs/zz/${"x".repeat(40)}${String(index).padStart(8, "0")}\n`).join("") : text.repeat(Math.ceil(9 * 1024 * 1024 / text.length)));
+    await commit(origin, "later");
+    const read = vi.spyOn(fs, "readFile");
+    await fetchAs();
+    expect(read.mock.calls.filter(([name]) => name === file)).toEqual([]);
+    read.mockRestore();
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
   });
 
   it("work twice at the same time, and while the same branch changes", async () => {

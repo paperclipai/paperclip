@@ -261,6 +261,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
       await reuse(base.input, workspace);
       const next = prepareHeartbeatWorkspace(db, base.input);
       if (kind === "a link" && workspace !== base.workspace) await expect(next).rejects.toThrow("workspace_git_source_unproven");
+      else if (kind === "a file" && workspace !== base.workspace) await expect(next).rejects.toThrow("Paperclip cannot use this task's Git repository");
       else expect((await next).executionWorkspace.cwd).toBe(cwd);
     }
     if (before !== null) expect((await lstat(dotGit)).ino).toBe(before);

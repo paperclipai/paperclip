@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RepositoryBusyError, withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
+import { asRepositoryError, RepositoryBusyError, withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 let home: string;
@@ -11,6 +11,7 @@ let home: string;
 beforeEach(async () => {
   home = await fs.mkdtemp(path.join(os.tmpdir(), "repository-lock-"));
   vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
 });
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -53,6 +54,58 @@ describe("repository lock", () => {
     await withRepositoriesInUse(["/a"], async () => { order.push("used again"); });
     await clean;
     expect(order).toEqual(["used", "cleaning", "cleaned", "used again"]);
+  });
+
+  it("gives a cleaner its turn while other operations keep coming", async () => {
+    let isCleaned = false;
+    const operations: Array<Promise<void>> = [];
+    const end = Date.now() + 900;
+    const keepComing = (async () => {
+      while (Date.now() < end && !isCleaned) {
+        operations.push(withRepositoriesInUse(["/a"], () => wait(60).then(() => {})));
+        await wait(20);
+      }
+    })();
+    await wait(30);
+    await withRepositoryToItself("/a", async () => { isCleaned = true; }, { waitMs: 600 });
+    await keepComing;
+    await Promise.all(operations);
+    expect(isCleaned).toBe(true);
+  });
+
+  it("lets an operation go on that the waiting cleaner would block for good", async () => {
+    const operation = withRepositoriesInUse(["/a"], async () => {
+      await wait(60);
+      return await new Promise<string>((resolve, reject) => { setImmediate(() => withRepositoriesInUse(["/a", "/b"], async () => "done", { waitMs: 400 }).then(resolve, reject)); });
+    });
+    await wait(20);
+    const clean = withRepositoryToItself("/a", async () => "cleaned", { waitMs: 900 });
+    expect(await operation).toBe("done");
+    expect(await clean).toBe("cleaned");
+  });
+
+  it("ends the wait of each operation at its own limit, and the longer one goes on", async () => {
+    await withRepositoriesInUse(["/a"], async () => {});
+    const { child, ended } = await holdInOtherProcess("BEGIN EXCLUSIVE;");
+    const long = withRepositoriesInUse(["/a"], async () => "long", { waitMs: 5_000 });
+    await wait(20);
+    const startedAt = Date.now();
+    await expect(withRepositoriesInUse(["/a"], async () => "short", { waitMs: 100 })).rejects.toBeInstanceOf(RepositoryBusyError);
+    expect(Date.now() - startedAt).toBeLessThan(600);
+    child.kill("SIGKILL");
+    await ended;
+    expect(await long).toBe("long");
+  });
+
+  it("goes on for a longer wait when the operation that came first gives up", async () => {
+    await withRepositoriesInUse(["/a"], async () => {});
+    const { child, ended } = await holdInOtherProcess("BEGIN EXCLUSIVE;");
+    const short = withRepositoriesInUse(["/a"], async () => "short", { waitMs: 80 });
+    const long = withRepositoriesInUse(["/a"], async () => "long", { waitMs: 5_000 });
+    await expect(short).rejects.toBeInstanceOf(RepositoryBusyError);
+    child.kill("SIGKILL");
+    await ended;
+    expect(await long).toBe("long");
   });
 
   it("does not wait for itself inside an operation that already uses the repository", async () => {
@@ -106,5 +159,25 @@ describe("repository lock", () => {
     const folder = path.join(home, "instances/default/locks/repositories");
     const [name] = await fs.readdir(folder);
     expect([(await fs.stat(folder)).mode & 0o777, (await fs.stat(path.join(folder, name!))).mode & 0o777]).toEqual([0o700, 0o600]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("says that the server may not write there, and does not call that a repository in use", async () => {
+    const folder = path.join(home, "instances/default/locks");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.chmod(folder, 0o500);
+    for (const use of [() => withRepositoriesInUse(["/a"], async () => {}), () => withRepositoryToItself("/a", async () => {})]) {
+      await expect(use()).rejects.toMatchObject({ code: "workspace_repository_not_writable", reason: "the server has no permission to write there" });
+    }
+    await fs.chmod(folder, 0o700);
+    await withRepositoryToItself("/a", async () => {});
+  });
+
+  it.each([
+    [{ code: "ENOSPC" }, "the disk of the server is full"], [{ code: "EDQUOT" }, "the disk of the server is full"], [{ errcode: 13 }, "the disk of the server is full"],
+    [{ code: "EROFS" }, "the server has no permission to write there"], [{ errcode: 8 }, "the server has no permission to write there"],
+    [{ code: "EIO" }, "writing to the disk of the server failed"],
+  ])("names the reason of the write error %j", (problem, reason) => {
+    const error = Object.assign(new Error("original"), problem);
+    expect(asRepositoryError(error)).toMatchObject({ code: "workspace_repository_not_writable", reason, cause: error });
   });
 });

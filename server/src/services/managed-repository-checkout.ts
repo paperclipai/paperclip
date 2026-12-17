@@ -1,10 +1,10 @@
-import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
+import { ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
 import { isGitMountBoundaryMessage } from "./git-mount-boundary-message.js";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { RepositoryBusyError } from "@paperclipai/adapter-utils/repository-lock";
+import { findTemporaryRepositoryError } from "./repository-busy-error.js";
 import { serverGit } from "./server-git.js";
 import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, replaceFileWithinFolder } from "@paperclipai/adapter-utils/folder-files";
 import { PROJECT_REPOSITORIES_DIR, readGitWorkspaceSnapshot, disposeGitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
@@ -75,7 +75,10 @@ async function isMissingRef(cloneCwd: string, ref: string, checkoutError: unknow
   if (!/did not match any file\(s\) known to git|invalid reference/.test(stderr)) return false;
   for (const candidate of [`${ref}^{commit}`, `refs/remotes/origin/${ref}^{commit}`]) {
     const exitCode = await serverGit(["-C", cloneCwd, "rev-parse", "--verify", "--quiet", "--end-of-options", candidate], { timeout: 30_000 })
-      .then(() => 0, (error: { code?: unknown }) => error.code);
+      .then(() => 0, (error: { code?: unknown }) => {
+        throwIfRepositoryUnavailable(error);
+        return error.code;
+      });
     if (exitCode !== 1) return false;
   }
   return true;
@@ -252,7 +255,7 @@ export async function materializeManagedProjectWorkspace(
     const message = scrubGitCredentialText(
       `Failed to prepare managed checkout for "${input.repoUrl}" at "${cwd}": ${reason}${authNote ? ` ${authNote}` : ""}`,
     );
-    if (error instanceof RepositoryBusyError) throw error;
+    if (findTemporaryRepositoryError(error)) throw error;
     if (isWorkspaceGitScanError(error)) throw new WorkspaceGitScanError(error.code, message);
     if (error instanceof RepositoryRefNotFoundError) throw new RepositoryRefNotFoundError(message, error.requestedRef);
     const connectionFailure = readGitConnectionFailure(error);
