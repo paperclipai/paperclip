@@ -101,3 +101,90 @@ it("clearly notifies the user that sign-in is required and never claims automati
   expect(preconfiguredHtml).not.toContain("Sign in to AI account");
   expect(preconfiguredHtml).toContain("Retry");
 });
+
+it("renders a calm info notice instead of a danger banner while a transient provider failure is retrying automatically", () => {
+  const overloaded: ProviderFailure = {
+    schema: "paperclip.provider-failure.v1",
+    provider: "anthropic",
+    phase: "turn",
+    category: "overloaded",
+    message: "Claude is temporarily overloaded.",
+    requestId: "req_transient_123",
+    retryability: "transient",
+  };
+  const scheduledHtml = renderBlocker({
+    intentId: null,
+    responsibility: "system",
+    state: "retry_scheduled",
+    userAction: null,
+    canRetry: false,
+    nextRetryAt: new Date(Date.now() + 15_000).toISOString(),
+    providerFailure: overloaded,
+    sourceRunIds: ["run-overload-1"],
+    observedRunId: "run-overload-1",
+  });
+  expect(scheduledHtml).toContain("Claude: Provider at capacity");
+  expect(scheduledHtml).toContain("Paperclip will retry automatically.");
+  expect(scheduledHtml).not.toContain("Failed during work");
+  expect(scheduledHtml).not.toContain("req_transient_123");
+  expect(scheduledHtml).not.toContain("destructive");
+
+  const exhaustedHtml = renderBlocker({
+    intentId: null,
+    responsibility: "system",
+    state: "failed",
+    userAction: null,
+    canRetry: true,
+    nextRetryAt: null,
+    providerFailure: overloaded,
+    sourceRunIds: ["run-overload-1"],
+    observedRunId: "run-overload-1",
+  });
+  expect(exhaustedHtml).toContain("Claude: Provider at capacity");
+  expect(exhaustedHtml).toContain("Failed during work");
+  expect(exhaustedHtml).toContain("req_transient_123");
+  expect(exhaustedHtml).toContain("destructive");
+});
+
+it("renders plain-language skill/configuration limit guidance with a Manage agent skills link", () => {
+  const presentation: TaskInterruptionPresentation = {
+    intentId: null,
+    responsibility: "system",
+    state: "failed",
+    userAction: null,
+    canRetry: true,
+    nextRetryAt: null,
+    configurationLimitFailure: {
+      message: "This agent has too many pinned skills for AWS AgentCore (maximum 49). Unpin skills this agent does not need every run, then press Retry.",
+      manageSkills: true,
+    },
+    sourceRunIds: ["run-skill-limit-1"],
+    observedRunId: "run-skill-limit-1",
+  };
+
+  const withHref = renderBlocker(presentation, { agentConfigHref: "/agents/codie/runtime" });
+  expect(withHref).toContain("AWS AgentCore (maximum 49)");
+  expect(withHref).toContain("Manage agent skills");
+  expect(withHref).toContain("/agents/codie/skills");
+  expect(withHref).toContain("Retry");
+  expect(withHref).not.toContain("Couldn’t finish this attempt. Your message is saved.");
+
+  const withoutHref = renderBlocker(presentation);
+  expect(withoutHref).toContain("AWS AgentCore (maximum 49)");
+  expect(withoutHref).not.toContain("Manage agent skills");
+  expect(withoutHref).toContain("Retry");
+
+  const instructionsOnly = renderBlocker(
+    {
+      ...presentation,
+      configurationLimitFailure: {
+        message: "This agent's instructions exceed the 1 MiB provider limit. Shorten the agent's instructions, then press Retry.",
+        manageSkills: false,
+      },
+    },
+    { agentConfigHref: "/agents/codie/runtime" },
+  );
+  expect(instructionsOnly).toContain("1 MiB provider limit");
+  expect(instructionsOnly).not.toContain("Manage agent skills");
+  expect(instructionsOnly).toContain("Retry");
+});

@@ -7,7 +7,7 @@ import { skillPackageStore, type StoredSkillVersion } from "./skill-package-stor
 import { assertSkillPackageFileSize, packageSha256, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR, repositorySkillProjection } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
-import { ensureSkillCacheDirectory } from "./skill-version-cache.js";
+import { ensureSkillCacheDirectory, publishSkillDirectoryAtomically } from "./skill-version-cache.js";
 
 type ProjectedFile = SkillPackageFile & { sourcePath?: string; generated?: Buffer };
 // Only the wrapper/policy bytes and file metadata are retained, never a decoded repository.
@@ -107,9 +107,9 @@ export function skillPackageRuntime(db: Db) {
           await fs.chmod(target, file.executable ? 0o555 : 0o444);
         }
         if (!await verifySkillPackageDirectory(staging, files)) throw new Error("Prepared skill version failed integrity verification");
-        await fs.rm(directory, { recursive: true, force: true });
-        await fs.rename(staging, directory);
-        relocateSkillPackageVerification(staging, directory, files);
+        if (await publishSkillDirectoryAtomically(db, staging, directory, () => verifySkillPackageDirectory(directory, files))) {
+          relocateSkillPackageVerification(staging, directory, files);
+        }
         return directory;
       } finally { await fs.rm(staging, { recursive: true, force: true }); }
     });

@@ -79,6 +79,7 @@
       "description": "Create or reassign delegated work and maintain dependency edges.",
       "operationIds": [
         "create_task",
+        "create_coordinated_tasks",
         "reassign_task",
         "set_dependencies",
         "hire_agent"
@@ -125,7 +126,10 @@
         "get_record",
         "upsert_record",
         "update_record",
-        "attach_record_file"
+        "attach_record_file",
+        "upsert_requirement",
+        "set_record_requirements",
+        "inspect_work_frontier"
       ]
     },
     {
@@ -315,7 +319,8 @@
         "list_record_databases",
         "get_record_database",
         "query_records",
-        "get_record"
+        "get_record",
+        "inspect_work_frontier"
       ],
       "controlPlaneOperationIds": [],
       "realSurface": "company issue search, agent/project/goal list/get routes, and responsibility list/detail/lookup routes",
@@ -337,6 +342,7 @@
       "owner": "optional delegation tools",
       "operationIds": [
         "create_task",
+        "create_coordinated_tasks",
         "reassign_task",
         "hire_agent"
       ],
@@ -557,7 +563,9 @@
         "update_record_database",
         "upsert_record",
         "update_record",
-        "attach_record_file"
+        "attach_record_file",
+        "upsert_requirement",
+        "set_record_requirements"
       ],
       "controlPlaneOperationIds": [
         "append_audit_record"

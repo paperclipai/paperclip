@@ -27,10 +27,12 @@ import {
 import { errorHandler } from "../middleware/error-handler.js";
 import { voiceSessionRoutes, voiceWebhookRoutes } from "../routes/voice-sessions.js";
 import { chatChannelService } from "../services/chat-channels.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../services/heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../services/chat-run-publications.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService, resolveChatOriginPublicationBindings } from "../services/issues.js";
+import { awaitingFirstUserInputSql } from "../services/recovery/onboarding-first-task-wait.js";
 import { createSpekoProvider } from "../services/voice/speko-provider.js";
 import { voiceSessionService } from "../services/voice/voice-session-service.js";
 import type { InternalSetupState } from "../services/chat-channels/runtime-types.js";
@@ -609,5 +611,176 @@ function signWebhook(
       .from(chatPublications)
       .where(and(eq(chatPublications.companyId, companyId), eq(chatPublications.commentId, comment.id)));
     expect(publications).toHaveLength(0);
+  });
+
+  it("does not prematurely dispatch a voice conversation issue before the caller speaks", async () => {
+    const companyId = randomUUID();
+    const endpointId = randomUUID();
+    const publicId = randomBytes(32).toString("base64url");
+    const agentId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const callerId = randomUUID();
+    const signingSecret = makeSigningSecret();
+    const providerAgentId = `agent_${randomUUID().slice(0, 8)}`;
+    const providerAccountId = `org_${randomUUID().slice(0, 8)}`;
+    const currentSeq = ++seq;
+    const providerNumberId = `pn_idle_${currentSeq}_${randomUUID().slice(0, 6)}`;
+    const phoneNumber = `+1201555${String(3000 + currentSeq).slice(-4)}`;
+    const callerPhone = `+1661607${String(9000 + currentSeq).slice(-4)}`;
+    const providerSessionId = `call_${randomUUID()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Voice Wait Co",
+      issuePrefix: `VW${currentSeq.toString(36).padStart(2, "0")}${companyId.slice(0, 4)}`.toUpperCase(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: callerId,
+      status: "active",
+      membershipRole: "member",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Speko Idle Agent",
+      role: "operator",
+      status: "idle",
+      adapterType: "paperclip_runner",
+    });
+    await db.insert(toolApplications).values({
+      id: applicationId,
+      companyId,
+      applicationKey: `chat:speko:${endpointId}`,
+      name: "Speko",
+      type: "chat",
+      status: "active",
+    });
+    await db.insert(toolConnections).values({
+      id: connectionId,
+      companyId,
+      applicationId,
+      name: "Speko Wait",
+      uid: endpointId,
+      connectionPurpose: "channel",
+      transport: "voice",
+      config: { provider: "speko" },
+      status: "active",
+      enabled: true,
+    });
+    await db.insert(chatEndpoints).values({
+      id: endpointId,
+      companyId,
+      connectionId,
+      provider: "speko",
+      providerAccountId,
+      publicId,
+      assignedAgentId: agentId,
+      status: "active",
+      setup: { step: "complete", runtimeGeneration: 1 } as InternalSetupState,
+    });
+    await db.insert(chatVoicePhoneLines).values({
+      companyId,
+      endpointId,
+      providerNumberId,
+      phoneNumber,
+      enabled: true,
+      guestIntake: false,
+      callerAllowlistEnabled: true,
+      allowedCallerNumbers: [callerPhone],
+      configuredByUserId: callerId,
+      configuredByAuthority: "member",
+    });
+
+    const voiceService = voiceSessionService(db, {
+      allowLocalBoard: false,
+      credentials: async () => ({
+        apiKey: "sk_wait_test",
+        agentId: providerAgentId,
+        signingSecret,
+      }),
+      provider: () => ({
+        sendCallMessage: vi.fn(async () => ({ messageId: `msg_${randomUUID()}` })),
+      }) as unknown as ReturnType<typeof createSpekoProvider>,
+      onQuestionAnswered: vi.fn(),
+    });
+
+    const app = express();
+    app.use(express.json({
+      limit: "256kb",
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    }));
+    app.use(voiceWebhookRoutes(db, voiceService));
+    app.use(errorHandler);
+
+    // 1. Inbound allowlisted call connects -> creates "Voice conversation" issue (status: "todo"),
+    //    but the caller has NOT spoken or called submit_request yet.
+    const preCallBody = JSON.stringify({
+      type: "call.pre_call",
+      call_id: providerSessionId,
+      session_id: providerSessionId,
+      organization_id: providerAccountId,
+      agent_id: providerAgentId,
+      direction: "inbound",
+      phone_number_id: providerNumberId,
+      dialed_number: phoneNumber,
+      caller_number: callerPhone,
+    });
+    const startedRes = await request(app)
+      .post(`/api/voice-webhooks/${publicId}/events`)
+      .set(signWebhook(preCallBody, signingSecret))
+      .send(preCallBody);
+    expect(startedRes.status).toBe(200);
+
+    const [session] = await db
+      .select()
+      .from(chatVoiceSessions)
+      .where(and(eq(chatVoiceSessions.companyId, companyId), eq(chatVoiceSessions.providerSessionId, providerSessionId)));
+    expect(session?.issueId).toBeTruthy();
+
+    // 2. Recovery liveness sweep runs BEFORE submit_request arrives.
+    //    It must NOT dispatch an empty issue_assigned run that would steal the
+    //    conversation, drop chat:speko publication origin, and queue the caller's first turn.
+    //    Also verify awaitingFirstUserInputSql stays company-scoped inside Drizzle and().
+    const crossCompanyMatches = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, randomUUID()),
+          awaitingFirstUserInputSql(issues.companyId, issues.id, issues.originKind),
+        ),
+      );
+    expect(crossCompanyMatches).toHaveLength(0);
+
+    const heartbeat = heartbeatService(db);
+    const sweepBeforeSpeech = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(sweepBeforeSpeech.issueIds).not.toContain(session!.issueId);
+
+    const runsBeforeSpeech = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+    expect(runsBeforeSpeech).toHaveLength(0);
+
+    // 3. Guest-intake voice tasks (whose spoken request lands as a system comment)
+    //    must NOT be exempted from recovery.
+    await db
+      .update(chatVoiceSessions)
+      .set({ callerAuthority: "guest_intake" })
+      .where(eq(chatVoiceSessions.id, session!.id));
+    const sweepForGuest = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(sweepForGuest.issueIds).toContain(session!.issueId);
+    const guestRuns = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+    for (const run of guestRuns) {
+      await heartbeat.cancelRun(run.id).catch(() => {});
+    }
   });
 });

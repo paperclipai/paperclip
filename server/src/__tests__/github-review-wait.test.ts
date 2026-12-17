@@ -8,7 +8,11 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { captureReviewWaitQueries, seedGitHubReviewWait, setGitHubReviewAssessment,
   type CapturedReviewWaitQuery } from "./helpers/github-review-wait.js";
 import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
-import { readInheritedGitHubReviewWait, readInheritedGitHubReviewWaits } from "../services/chat-channels/github/review-wait.js";
+import {
+  hasPublishedGitHubReview,
+  readInheritedGitHubReviewWait,
+  readInheritedGitHubReviewWaits,
+} from "../services/chat-channels/github/review-wait.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
 import { HttpError } from "../errors.js";
 
@@ -791,5 +795,171 @@ describe("inherited GitHub review wait projection", () => {
       status: 403,
       message: "Chat source provenance could not be verified",
     });
+  });
+
+  it("materializes endpoints and resources once and skips revoked probes under force_generic_plan", async () => {
+    const first = await seedGitHubReviewWait(db);
+    await db.$client.unsafe(
+      `with apps as (
+         select g, gen_random_uuid() as app_id, gen_random_uuid() as conn_id
+         from generate_series(1, 80) g
+       ),
+       ins_apps as (
+         insert into tool_applications (id, company_id, name, type)
+         select app_id, $1::uuid, 'App ' || g, 'chat' from apps
+       ),
+       ins_conns as (
+         insert into tool_connections (id, company_id, application_id, name, uid, transport, connection_purpose, enabled, status)
+         select conn_id, $1::uuid, app_id, 'Conn ' || g, conn_id::text, 'chat_sdk', 'channel', true, 'active' from apps
+       )
+       insert into chat_endpoint_resources (company_id, endpoint_id, type, provider_resource_id, label, metadata)
+       select $1::uuid, $2::uuid, 'repository', 'org/repo-' || g, 'org/repo-' || g, jsonb_build_object('providerRepositoryId', g::text)
+       from generate_series(1, 120) g`,
+      [first.companyId, first.endpointId],
+    );
+    await db.$client.unsafe(
+      `with batch as (
+         select g, gen_random_uuid() as issue_id, gen_random_uuid() as conv_id,
+           gen_random_uuid() as comment_id, gen_random_uuid() as run_id,
+           gen_random_uuid() as ctx_id, gen_random_uuid() as review_id
+         from generate_series(1, 200) g
+       ),
+       ins_issues as (
+         insert into issues (id, company_id, title, assignee_agent_id)
+         select issue_id, $1::uuid, 'Batch ' || g, $2::uuid from batch
+       ),
+       ins_comments as (
+         insert into issue_comments (id, company_id, issue_id, author_type, author_user_id, body)
+         select comment_id, $1::uuid, issue_id, 'user', 'operator', 'Body ' || g from batch
+       ),
+       ins_convs as (
+         insert into chat_conversations (id, company_id, endpoint_id, resource_id, issue_id, external_conversation_id, external_thread_id, external_label)
+         select conv_id, $1::uuid, $3::uuid, $4::uuid, issue_id, 'synthetic/repository', 'github:synthetic/repository:' || (500 + g), 'Batch' from batch
+       ),
+       ins_runs as (
+         insert into heartbeat_runs (id, company_id, agent_id, native_issue_id, responsible_user_id, active_identity_context_id, status)
+         select run_id, $1::uuid, $2::uuid, issue_id, 'operator', ctx_id, 'succeeded' from batch
+       ),
+       ins_ctxs as (
+         insert into run_identity_contexts (id, company_id, run_id, revision, responsible_user_id, message_id, cause, correlation_id, status)
+         select ctx_id, $1::uuid, run_id, 1, 'operator', comment_id, 'chat', 'batch-' || g, 'accepted' from batch
+       ),
+       ins_reviews as (
+         insert into chat_github_reviews (id, company_id, endpoint_id, issue_id, run_id, repository_id, repository, pull_number, head_sha, delivery_id, configuration_revision, state, policy_snapshot, event, assessment, created_at)
+         select
+           case when r = 2 then review_id else gen_random_uuid() end,
+           $1::uuid, $3::uuid, issue_id, run_id, '42', 'synthetic/repository', 500 + g,
+           repeat('b', 40), 'batch-del-' || g || '-' || r, 1,
+           case when r = 2 and (g % 2 = 0) then 'queued' else 'completed' end,
+           '{}'::jsonb, '{}'::jsonb,
+           jsonb_build_object('reviewedCommit', repeat('b', 40), 'summary', repeat('x', 800)),
+           now() + (r * interval '1 minute')
+         from batch cross join generate_series(1, 2) r
+       ),
+       ins_links_in as (
+         insert into chat_message_links (company_id, endpoint_id, conversation_id, comment_id, provider_message_id, direction)
+         select $1::uuid, $3::uuid, conv_id, comment_id, 'batch-in-' || g, 'inbound' from batch
+       ),
+       ins_links_out as (
+         insert into chat_message_links (company_id, endpoint_id, conversation_id, comment_id, provider_message_id, direction)
+         select $1::uuid, $3::uuid, conv_id, null, 'batch-out-' || g || '-' || m, 'outbound'
+         from batch cross join generate_series(1, 15) m
+       )
+       insert into chat_actions (company_id, endpoint_id, kind, provider_action_id, status)
+       select $1::uuid, $3::uuid, 'github_review_publication',
+         'github_publication:' || issue_id::text || ':assessment:' || encode(sha256(('"' || review_id::text || '"')::bytea), 'hex'),
+         'processed'
+       from batch`,
+      [first.companyId, first.agentId, first.endpointId, first.resourceId],
+    );
+    await db.$client.unsafe(
+      "analyze chat_endpoints, chat_endpoint_resources, chat_conversations, chat_message_links, chat_github_reviews, heartbeat_runs, tool_connections, chat_actions, run_identity_contexts",
+    );
+
+    const sampleRuns = await db.$client.unsafe(
+      `select id, company_id as "companyId", agent_id as "agentId",
+         responsible_user_id as "responsibleUserId",
+         active_identity_context_id as "activeIdentityContextId",
+         native_issue_id as "nativeIssueId",
+         issue_id as "issueId",
+         context_snapshot as "contextSnapshot"
+       from heartbeat_runs
+       where company_id = $1::uuid and active_identity_context_id is not null and id <> $2::uuid
+       order by id
+       limit 40`,
+      [first.companyId, first.run.id],
+    ) as unknown as Array<typeof first.run>;
+
+    const expected = [];
+    for (const run of sampleRuns) expected.push(await readInheritedGitHubReviewWait(db, run));
+    const publishedCount = expected.filter(item => item?.kind === "published").length;
+    const revokedCount = expected.filter(item => item?.kind === "revoked").length;
+    expect(publishedCount).toBeGreaterThan(0);
+    expect(revokedCount).toBeGreaterThan(0);
+
+    const planConnectionString = process.env.PAPERCLIP_TEST_DATABASE_URL ?? temporary.connectionString;
+    const planDb = createDb(planConnectionString, { maxConnections: 1 });
+    try {
+      const captured = await captureClientQueries(planDb, () => readInheritedGitHubReviewWaits(planDb, sampleRuns));
+      expect(captured.result).toEqual(expected);
+      const reviewQ = captured.queries.find((q) => /inherited_github_endpoints/i.test(q.query));
+      expect(reviewQ).toBeDefined();
+      const tree = await explainGenericPlanTree(planDb, reviewQ!);
+
+      const nodes: Array<{
+        type: string;
+        relation?: string;
+        index?: string;
+        loops: number;
+        searches: number;
+      }> = [];
+      const walk = (node: Record<string, unknown>) => {
+        nodes.push({
+          type: String(node["Node Type"] ?? ""),
+          relation: typeof node["Relation Name"] === "string" ? node["Relation Name"] : undefined,
+          index: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
+          loops: Number(node["Actual Loops"] ?? 0),
+          searches: Number(node["Index Searches"] ?? 0),
+        });
+        for (const child of (node.Plans as Array<Record<string, unknown>> | undefined) ?? []) walk(child);
+      };
+      walk(tree);
+
+      const toolConnNodes = nodes.filter(n => n.relation === "tool_connections");
+      expect(toolConnNodes.length).toBeGreaterThan(0);
+      for (const n of toolConnNodes) expect(n.loops).toBe(1);
+
+      const resourceNodes = nodes.filter(n => n.relation === "chat_endpoint_resources");
+      expect(resourceNodes.length).toBeGreaterThan(0);
+      for (const n of resourceNodes) expect(n.loops).toBe(1);
+
+      const linkNodes = nodes.filter(n => n.relation === "chat_message_links");
+      expect(linkNodes.length).toBeGreaterThan(0);
+      for (const n of linkNodes) expect(n.index).toBe("chat_message_links_company_comment_idx");
+
+      const actionNodes = nodes.filter(n => n.relation === "chat_actions");
+      expect(actionNodes.length).toBeGreaterThan(0);
+      for (const n of actionNodes) expect(n.loops).toBe(publishedCount);
+
+      const hasPublished = await captureClientQueries(planDb, () =>
+        hasPublishedGitHubReview(planDb, {
+          companyId: first.companyId,
+          issueId: first.issueId,
+          runId: first.reviewRunId,
+        }));
+      expect(hasPublished.result).toBe(true);
+      expect(hasPublished.queries).toHaveLength(1);
+
+      const missingPublished = await captureClientQueries(planDb, () =>
+        hasPublishedGitHubReview(planDb, {
+          companyId: first.companyId,
+          issueId: first.issueId,
+          runId: randomUUID(),
+        }));
+      expect(missingPublished.result).toBe(false);
+      expect(missingPublished.queries).toHaveLength(1);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
   });
 });

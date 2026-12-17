@@ -1453,18 +1453,20 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         }
         const contextIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
 
-        // Lock the context issue (if any) and every issue that still references this
-        // run, in id order, so two concurrent finalizations can never deadlock on
-        // each other's row-lock acquisition order.
-        await tx.execute(
+        const lockedRows = await tx.execute<{ id: string }>(
           contextIssueId
             ? sql`
                 select id from issues
                 where company_id = ${input.companyId}
-                  and (
-                    id = ${contextIssueId}
-                    or execution_run_id = ${run.id}
-                    or checkout_run_id = ${run.id}
+                  and id in (
+                    select id from issues
+                    where company_id = ${input.companyId} and id = ${contextIssueId}
+                    union
+                    select id from issues
+                    where company_id = ${input.companyId} and execution_run_id = ${run.id}
+                    union
+                    select id from issues
+                    where company_id = ${input.companyId} and checkout_run_id = ${run.id}
                   )
                 order by id
                 for update
@@ -1472,11 +1474,18 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             : sql`
                 select id from issues
                 where company_id = ${input.companyId}
-                  and (execution_run_id = ${run.id} or checkout_run_id = ${run.id})
+                  and id in (
+                    select id from issues
+                    where company_id = ${input.companyId} and execution_run_id = ${run.id}
+                    union
+                    select id from issues
+                    where company_id = ${input.companyId} and checkout_run_id = ${run.id}
+                  )
                 order by id
                 for update
               `,
         );
+        const lockedIssueIds = Array.from(lockedRows, (row) => String(row.id));
 
         // A run the fresh-continuation fallback replaced is settled for good: its
         // finalization may stay terminal_failure (restart recovery ended it), and
@@ -1503,18 +1512,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
-        const candidateIssues = await tx
-          .select()
-          .from(issues)
-          .where(
-            and(
-              eq(issues.companyId, input.companyId),
-              contextIssueId
-                ? or(eq(issues.id, contextIssueId), eq(issues.executionRunId, run.id), eq(issues.checkoutRunId, run.id))
-                : or(eq(issues.executionRunId, run.id), eq(issues.checkoutRunId, run.id)),
-            ),
-          )
-          .orderBy(asc(issues.id));
+        const candidateIssues = lockedIssueIds.length === 0
+          ? []
+          : await tx
+              .select()
+              .from(issues)
+              .where(and(eq(issues.companyId, input.companyId), inArray(issues.id, lockedIssueIds)))
+              .orderBy(asc(issues.id));
 
         for (const issue of candidateIssues) {
           if (issue.executionRunId === run.id || issue.checkoutRunId === run.id) {
@@ -1523,16 +1527,24 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             await notifyNativeStatusReassessment(tx, { companyId: input.companyId, issueId: issue.id });
           }
         }
-        // Two separate updates: a retry can move `executionRunId` to a new run
-        // while `checkoutRunId` still points at this one finishing.
-        await tx
-          .update(issues)
-          .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: input.now })
-          .where(and(eq(issues.companyId, input.companyId), eq(issues.executionRunId, run.id)));
-        await tx
-          .update(issues)
-          .set({ checkoutRunId: null, updatedAt: input.now })
-          .where(and(eq(issues.companyId, input.companyId), eq(issues.checkoutRunId, run.id)));
+        const executionReleaseIds = candidateIssues
+          .filter((issue) => issue.executionRunId === run.id)
+          .map((issue) => issue.id);
+        if (executionReleaseIds.length > 0) {
+          await tx
+            .update(issues)
+            .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: input.now })
+            .where(and(eq(issues.companyId, input.companyId), inArray(issues.id, executionReleaseIds), eq(issues.executionRunId, run.id)));
+        }
+        const checkoutReleaseIds = candidateIssues
+          .filter((issue) => issue.checkoutRunId === run.id)
+          .map((issue) => issue.id);
+        if (checkoutReleaseIds.length > 0) {
+          await tx
+            .update(issues)
+            .set({ checkoutRunId: null, updatedAt: input.now })
+            .where(and(eq(issues.companyId, input.companyId), inArray(issues.id, checkoutReleaseIds), eq(issues.checkoutRunId, run.id)));
+        }
 
         const issueRow =
           (contextIssueId ? candidateIssues.find((candidate) => candidate.id === contextIssueId) : candidateIssues[0]) ?? null;

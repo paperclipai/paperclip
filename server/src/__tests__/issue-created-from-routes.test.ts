@@ -175,4 +175,83 @@ describePostgres("tasks created from an issue", () => {
     const matches = await issueService(db).list(companyId, { createdFromIssueId: sourceId });
     expect(matches.map((row) => row.id)).toContain(created.issue.id);
   });
+
+  it("exits in 1 ID-only candidate query on 0 matches even with sortField=id and probes heartbeat_runs_company_origin_issue_idx under force_generic_plan", async () => {
+    const emptySourceId = randomUUID();
+    await db.insert(issues).values({
+      id: emptySourceId,
+      companyId,
+      title: "Source with zero created tasks",
+      identifier: "ORG-999",
+      issueNumber: 999,
+    });
+    await db.insert(heartbeatRuns).values(
+      Array.from({ length: 150 }, () => ({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        contextSnapshot: { issueId: otherSourceId },
+      })),
+    );
+    await db.$client.unsafe("VACUUM ANALYZE issues, heartbeat_runs, activity_log");
+
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      queries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const rows = await issueService(db).list(companyId, {
+        createdFromIssueId: emptySourceId,
+        sortField: "id",
+        sortDir: "asc",
+        limit: 500,
+        listProjection: "index",
+      });
+      expect(rows).toEqual([]);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(queries).toHaveLength(1);
+    const candidateQuery = queries[0]!;
+    // Must be the ID-only candidate query, not the full single-phase pageQuery with externalConversationStateSql.
+    expect(candidateQuery.sql).not.toContain("chat_publications");
+    const literal = (value: unknown) => `'${String(value).replaceAll("'", "''")}'`;
+    const genericPlanNodes = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE created_from_candidates_plan AS ${candidateQuery.sql}`);
+      const plan = await tx.unsafe(
+        `EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE created_from_candidates_plan(${candidateQuery.params.map(literal).join(", ")})`,
+      );
+      await tx.unsafe("DEALLOCATE created_from_candidates_plan");
+      const out: Array<Record<string, unknown>> = [];
+      const walk = (node: unknown) => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          node.forEach(walk);
+          return;
+        }
+        const rec = node as Record<string, unknown>;
+        if (typeof rec["Node Type"] === "string") out.push(rec);
+        for (const v of Object.values(rec)) walk(v);
+      };
+      walk(plan);
+      return out;
+    });
+    const originRunScans = genericPlanNodes.filter(
+      (n) => n["Index Name"] === "heartbeat_runs_company_origin_issue_idx",
+    );
+    expect(originRunScans.length).toBeGreaterThan(0);
+    for (const scan of originRunScans) {
+      expect(Number(scan["Actual Rows"] ?? 0) * Number(scan["Actual Loops"] ?? 1)).toBe(0);
+      expect(Number(scan["Rows Removed by Filter"] ?? 0)).toBe(0);
+    }
+    expect(genericPlanNodes.some((n) => n["Index Name"] === "issues_company_origin_issue_idx")).toBe(true);
+  });
 });

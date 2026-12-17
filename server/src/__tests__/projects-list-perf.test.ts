@@ -1,0 +1,361 @@
+import express from "express";
+import request from "supertest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  pluginManagedResources,
+  projectGoals,
+  projects,
+  projectWorkspaces,
+} from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
+
+const mocks = vi.hoisted(() => ({
+  listProjects: vi.fn(),
+  decide: vi.fn(),
+  decideReads: vi.fn(),
+  listProjectWorkspaceProviders: vi.fn(),
+  listCurrentRuntimeServicesForProjectWorkspaces: vi.fn(),
+}));
+
+vi.mock("../services/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/index.js")>();
+  return {
+    ...actual,
+    projectService: () => ({
+      list: mocks.listProjects,
+    }),
+    accessService: () => ({
+      decide: mocks.decide,
+      decideReads: mocks.decideReads,
+    }),
+    logActivity: vi.fn(),
+    workspaceOperationService: () => ({}),
+  };
+});
+
+vi.mock("../services/project-workspace-provider.js", () => ({
+  listProjectWorkspaceProviders: (...args: unknown[]) => mocks.listProjectWorkspaceProviders(...args),
+  resolveProjectWorkspaceProvider: vi.fn(() => null),
+}));
+
+vi.mock("../services/workspace-runtime-read-model.js", () => ({
+  listCurrentRuntimeServicesForProjectWorkspaces: (...args: unknown[]) =>
+    mocks.listCurrentRuntimeServicesForProjectWorkspaces(...args),
+}));
+
+import { errorHandler } from "../middleware/index.js";
+import { projectRoutes } from "../routes/projects.js";
+import { projectService } from "../services/projects.js";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createRouteApp(actor: Express.Request["actor"]) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = actor;
+    next();
+  });
+  app.use("/api", projectRoutes({} as Db));
+  app.use(errorHandler);
+  return app;
+}
+
+describe("projects list performance and fail-closed authorization", () => {
+  const companyId = "11111111-1111-4111-8111-111111111111";
+  const otherCompanyId = "22222222-2222-4222-8222-222222222222";
+  const projectAId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const projectBId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+  beforeEach(() => {
+    mocks.listProjects.mockReset();
+    mocks.decide.mockReset();
+    mocks.decideReads.mockReset();
+    mocks.listProjectWorkspaceProviders.mockReset().mockResolvedValue(null);
+    mocks.listCurrentRuntimeServicesForProjectWorkspaces.mockReset().mockResolvedValue(new Map());
+  });
+
+  it("parallelizes company-wide project:read ACL with svc.list for board actors and skips decideReads when all projects are open", async () => {
+    const listDeferred = deferred<Array<{ id: string; companyId: string; name: string; visibility: string }>>();
+    const decideDeferred = deferred<{ allowed: boolean; reason: string; action: string; explanation: string }>();
+    mocks.listProjects.mockReturnValue(listDeferred.promise);
+    mocks.decide.mockReturnValue(decideDeferred.promise);
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "member", status: "active" }],
+    });
+
+    const pending = request(app)
+      .get(`/api/companies/${companyId}/projects`)
+      .then((res) => res);
+
+    await vi.waitFor(() => {
+      expect(mocks.listProjects).toHaveBeenCalledTimes(1);
+      expect(mocks.decide).toHaveBeenCalledTimes(1);
+    });
+
+    expect(mocks.decide).toHaveBeenCalledWith({
+      actor: expect.objectContaining({ type: "board", userId: "user-1" }),
+      action: "project:read",
+      resource: { type: "company", companyId },
+    });
+
+    listDeferred.resolve([
+      { id: projectAId, companyId, name: "Open A", visibility: "open" },
+      { id: projectBId, companyId, name: "Open B", visibility: "open" },
+    ]);
+    decideDeferred.resolve({
+      allowed: true,
+      reason: "allow_simple_company_member",
+      action: "project:read",
+      explanation: "Allowed",
+    });
+
+    const res = await pending;
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId, projectBId]);
+    expect(mocks.decideReads).not.toHaveBeenCalled();
+  });
+
+  it("falls back to per-project filterProjectsForActor when a non-admin board actor sees a private project", async () => {
+    mocks.listProjects.mockResolvedValue([
+      { id: projectAId, companyId, name: "Open A", visibility: "open" },
+      { id: projectBId, companyId, name: "Private B", visibility: "private" },
+    ]);
+    mocks.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_simple_company_member",
+      action: "project:read",
+      explanation: "Allowed",
+    });
+    mocks.decideReads.mockResolvedValue([
+      { allowed: true },
+      { allowed: false },
+    ]);
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "member", status: "active" }],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects`);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId]);
+    expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips decideReads for instance-admin board actors even when private projects are present", async () => {
+    mocks.listProjects.mockResolvedValue([
+      { id: projectAId, companyId, name: "Open A", visibility: "open" },
+      { id: projectBId, companyId, name: "Private B", visibility: "private" },
+    ]);
+    mocks.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_instance_admin",
+      action: "project:read",
+      explanation: "Instance admin",
+    });
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "admin-1",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects`);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId, projectBId]);
+    expect(mocks.decideReads).not.toHaveBeenCalled();
+  });
+
+  it("falls back to per-project filtering when a returned row spans another company", async () => {
+    mocks.listProjects.mockResolvedValue([
+      { id: projectAId, companyId, name: "Open A", visibility: "open" },
+      { id: projectBId, companyId: otherCompanyId, name: "Foreign B", visibility: "open" },
+    ]);
+    mocks.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_instance_admin",
+      action: "project:read",
+      explanation: "Instance admin",
+    });
+    mocks.decideReads.mockResolvedValue([
+      { allowed: true },
+      { allowed: false },
+    ]);
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "admin-1",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects`);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId]);
+    expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to per-project filtering when company-wide project:read is denied even if all projects are open and in-company", async () => {
+    mocks.listProjects.mockResolvedValue([
+      { id: projectAId, companyId, name: "Open A", visibility: "open" },
+      { id: projectBId, companyId, name: "Open B", visibility: "open" },
+    ]);
+    mocks.decide.mockResolvedValue({
+      allowed: false,
+      reason: "deny_missing_membership",
+      action: "project:read",
+      explanation: "Denied",
+    });
+    mocks.decideReads.mockResolvedValue([
+      { allowed: false },
+      { allowed: true },
+    ]);
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects`);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectBId]);
+    expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves fail-closed per-project filtering for restricted agent actors", async () => {
+    mocks.listProjects.mockResolvedValue([
+      { id: projectAId, companyId, name: "Allowed A", visibility: "open" },
+      { id: projectBId, companyId, name: "Restricted B", visibility: "open" },
+    ]);
+    mocks.decideReads.mockResolvedValue([
+      { allowed: true },
+      { allowed: false },
+    ]);
+
+    const app = createRouteApp({
+      type: "agent",
+      agentId: "agent-1",
+      companyId,
+      runId: "run-1",
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects`);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId]);
+    expect(mocks.decide).not.toHaveBeenCalled();
+    expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs attachGoals and loadProjectWorkspaceAttachments concurrently in projectService.listByIds", async () => {
+    const goalsDeferred = deferred<Array<{ projectId: string; goalId: string; goalTitle: string }>>();
+    const workspacesDeferred = deferred<Array<Record<string, unknown>>>();
+    const managedDeferred = deferred<Array<Record<string, unknown>>>();
+
+    let goalsStarted = false;
+    let workspacesStarted = false;
+
+    const projectRow = {
+      id: projectAId,
+      companyId,
+      goalId: null,
+      name: "Project Alpha",
+      description: null,
+      status: "in_progress",
+      leadAgentId: null,
+      decisionOwnerUserId: null,
+      targetDate: null,
+      color: null,
+      pauseReason: null,
+      pausedAt: null,
+      executionWorkspacePolicy: null,
+      legacyEnvironmentId: null,
+      visibility: "open",
+      privacyOwnerUserId: null,
+      personalOwnerUserId: null,
+      archivedAt: null,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    };
+
+    const fakeDb = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === projects) {
+            return { where: () => Promise.resolve([projectRow]) };
+          }
+          if (table === projectGoals) {
+            return {
+              innerJoin: () => ({
+                where: () => {
+                  goalsStarted = true;
+                  return goalsDeferred.promise;
+                },
+              }),
+            };
+          }
+          if (table === projectWorkspaces) {
+            return {
+              where: () => ({
+                orderBy: () => {
+                  workspacesStarted = true;
+                  return workspacesDeferred.promise;
+                },
+              }),
+            };
+          }
+          if (table === pluginManagedResources) {
+            return {
+              innerJoin: () => ({
+                where: () => managedDeferred.promise,
+              }),
+            };
+          }
+          throw new Error("Unexpected table queried in listByIds");
+        },
+      }),
+    } as unknown as Db;
+
+    const svc = projectService(fakeDb);
+    const pending = svc.listByIds(companyId, [projectAId]);
+
+    await vi.waitFor(() => {
+      expect(goalsStarted).toBe(true);
+      expect(workspacesStarted).toBe(true);
+    });
+
+    goalsDeferred.resolve([{ projectId: projectAId, goalId: "g-1", goalTitle: "Ship fast" }]);
+    workspacesDeferred.resolve([]);
+    managedDeferred.resolve([]);
+
+    const result = await pending;
+    expect(result).toHaveLength(1);
+    expect(result[0]?.id).toBe(projectAId);
+    expect(result[0]?.goals).toEqual([{ id: "g-1", title: "Ship fast" }]);
+    expect(result[0]?.workspaces).toEqual([]);
+  });
+});

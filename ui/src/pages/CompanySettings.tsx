@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ChangeEvent, type ReactNode, useEffect, useId, useState } from "react";
 import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
@@ -12,6 +13,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
 import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
 import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
@@ -51,6 +53,8 @@ export function CompanySettings() {
   const navigate = useNavigate();
   const toastActions = useOptionalToastActions();
   const cloud = useCloudInstance();
+  const lifecycleAccess = useCompanyLifecycleAccess();
+  const canArchive = lifecycleAccess.accessFor(selectedCompanyId).canArchive;
   // Managed instances derive the task ID prefix from the company name, so a
   // rename here also renumbers the existing task IDs.
   const isCloudManaged = Boolean(cloud);
@@ -117,13 +121,15 @@ export function CompanySettings() {
     queryKey: ["companies", selectedCompanyId, "stop-status"],
     queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: (query) =>
+      query.state.data?.emergencyStopped && !query.state.data.verifiedStopped ? 0 : 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const emergencyStopMutation = useMutation({
     mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
-      queryClient.invalidateQueries({ queryKey: ["companies", selectedCompanyId, "stop-status"] });
     },
   });
 
@@ -131,7 +137,6 @@ export function CompanySettings() {
     mutationFn: () => companiesApi.emergencyResume(selectedCompanyId!),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
-      queryClient.invalidateQueries({ queryKey: ["companies", selectedCompanyId, "stop-status"] });
     },
   });
 
@@ -144,6 +149,8 @@ export function CompanySettings() {
     queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
     queryFn: () => accessApi.listMembers(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   // Each owner saves on change with only its own field, so neither belongs to
@@ -311,7 +318,8 @@ export function CompanySettings() {
         <div className="space-y-3">
           <Field label="Organization name" hint="The display name for your organization.">
             <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+              aria-label={uiRefresh ? "Organization name" : undefined}
+              className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
               type="text"
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
@@ -328,7 +336,8 @@ export function CompanySettings() {
             hint="Optional description shown in the organization profile."
           >
             <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+              aria-label={uiRefresh ? "Description" : undefined}
+              className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
               type="text"
               value={description}
               placeholder="Optional organization description"
@@ -362,7 +371,8 @@ export function CompanySettings() {
                     type="file"
                     accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
                     onChange={handleLogoFileChange}
-                    className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none file:mr-4 file:rounded-md file:border-0 file:bg-muted file:px-2.5 file:py-1 file:text-xs"
+                    aria-label={uiRefresh ? "Logo" : undefined}
+                    className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm file:mr-4 file:rounded-md file:border-0 file:bg-muted file:px-2.5 file:py-1 file:text-xs`}
                   />
                   {logoUrl && (
                     <div className="flex items-center gap-2">
@@ -526,11 +536,17 @@ export function CompanySettings() {
             Archive this organization to hide it from the sidebar. This persists in
             the database.
           </p>
+          {lifecycleAccess.isKnown && !canArchive && (
+            <p className="text-sm text-muted-foreground">
+              Only an organization owner or admin can archive this organization.
+            </p>
+          )}
           <div className="flex items-center gap-2">
             <Button
               size="sm"
               variant="destructive"
               disabled={
+                !canArchive ||
                 archiveMutation.isPending ||
                 selectedCompany.status === "archived"
               }

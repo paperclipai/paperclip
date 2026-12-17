@@ -91,12 +91,14 @@ describe("additive project access", () => {
     await db.update(heartbeatRuns).set({ errorCode: "project_access_denied", error: null,
       resultJson: { projectAccessDenied: { projectId: f.selected[1]!.id } } }).where(eq(heartbeatRuns.id, f.runId));
     const moved = await issueService(db).update(f.issue.id, { projectId: f.selected[0]!.id });
+    let pendingBindingRevision: number | null = null;
     if (repair === "applied") {
       await issueService(db).update(f.issue.id, { projectWorkspaceId: source!.id, workspaceSelectionActor: board });
     } else {
-      await executionWorkspaceService(db).selectTaskWorkspace({ companyId: f.companyId, issueId: f.issue.id, actor: board,
+      const scheduled = await executionWorkspaceService(db).selectTaskWorkspace({ companyId: f.companyId, issueId: f.issue.id, actor: board,
         selection: { kind: "configured_source", projectWorkspaceId: source!.id, mode: "managed_isolated" },
-        expectedBindingRevision: 0, requestKey: randomUUID() });
+        expectedBindingRevision: moved!.workspaceBindingRevision, requestKey: randomUUID() });
+      pendingBindingRevision = scheduled.bindingRevision;
     }
     expect(await taskInterruptionPresentation(db, moved!)).toMatchObject({ canRetry: true, projectAccess: { ready: true } });
     // The original denied source was not granted, and presentation creates no execution.
@@ -104,7 +106,7 @@ describe("additive project access", () => {
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
     if (repair === "pending") {
-      await db.update(issues).set({ workspaceBindingRevision: 2 }).where(eq(issues.id, f.issue.id));
+      await db.update(issues).set({ workspaceBindingRevision: pendingBindingRevision! + 1 }).where(eq(issues.id, f.issue.id));
       const stale = await taskInterruptionPresentation(db, moved!);
       expect(stale).toMatchObject({ state: "failed", canRetry: false, userAction: null });
       expect(stale).not.toHaveProperty("projectAccess");
