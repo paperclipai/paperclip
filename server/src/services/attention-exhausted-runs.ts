@@ -17,26 +17,22 @@ export type ListAttentionExhaustedRunsOptions = {
 };
 
 /**
- * Resolve a run's issue id with the exact precedence of
- * `boundTaskId ?? readRunIssueId(contextSnapshot)` so SQL pre-filtering matches
- * the JS fallback on every JSONB value shape.
+ * Extract a legacy run's issue id from `context_snapshot` with the exact
+ * precedence of `readRunIssueId(contextSnapshot)` only when both native UUID
+ * columns (`issue_id`, `native_issue_id`) are null.
  */
-function resolvedRunIssueTextSql() {
+function legacyContextIssueTextSql() {
   return sql<string | null>`case
-    when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}::text
-    when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}::text
-    else case
-      when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'issueId') = 'string'
-        then nullif(${heartbeatRuns.contextSnapshot} ->> 'issueId', '')
-      when ${heartbeatRuns.contextSnapshot} -> 'issueId' is null
-        or jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'issueId') = 'null'
-        then case
-          when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'taskId') = 'string'
-            then nullif(${heartbeatRuns.contextSnapshot} ->> 'taskId', '')
-          else null
-        end
-      else null
-    end
+    when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'issueId') = 'string'
+      then nullif(${heartbeatRuns.contextSnapshot} ->> 'issueId', '')
+    when ${heartbeatRuns.contextSnapshot} -> 'issueId' is null
+      or jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'issueId') = 'null'
+      then case
+        when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'taskId') = 'string'
+          then nullif(${heartbeatRuns.contextSnapshot} ->> 'taskId', '')
+        else null
+      end
+    else null
   end`;
 }
 
@@ -66,8 +62,15 @@ export function listAttentionExhaustedRuns(
     .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
     .as("latest_exhaustion");
 
-  const resolvedIssueText = resolvedRunIssueTextSql();
-  const resolvedIssueUuid = sql<string | null>`case when ${resolvedIssueText} ~* ${UUID_PATTERN} then (${resolvedIssueText})::uuid else null end`;
+  const legacyIssueText = legacyContextIssueTextSql();
+  const resolvedIssueUuid = sql<string | null>`case
+    when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}
+    when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}
+    else case
+      when ${legacyIssueText} ~* ${UUID_PATTERN} then (${legacyIssueText})::uuid
+      else null
+    end
+  end`;
 
   const baseQuery = db
     .select({
@@ -93,11 +96,16 @@ export function listAttentionExhaustedRuns(
           )
         else null
       end`,
-      settledProviderHold: sql<boolean>`${heartbeatRuns.errorCode} = 'native_provider_usage_limit' and exists(
-        select 1 from ${issueRecoveryActions} hold where hold.company_id = ${heartbeatRuns.companyId}
-          and hold.source_issue_id = coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})
-          and hold.evidence->>'runId' = ${heartbeatRuns.id}::text and hold.cause = 'native_provider_usage_limit'
-          and hold.status in ('resolved','cancelled'))`,
+      settledProviderHold: sql<boolean>`case
+        when ${heartbeatRuns.errorCode} = 'native_provider_usage_limit'
+          and coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) is not null
+        then exists(
+          select 1 from ${issueRecoveryActions} hold where hold.company_id = ${heartbeatRuns.companyId}
+            and hold.source_issue_id = coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})
+            and hold.evidence->>'runId' = ${heartbeatRuns.id}::text and hold.cause = 'native_provider_usage_limit'
+            and hold.status in ('resolved','cancelled'))
+        else false
+      end`,
       boundTaskId: sql<string | null>`coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})`,
       // Preserve JSON types and issueId/taskId fallback semantics while avoiding
       // `context_snapshot` detoast on attention lane reads (`compact` or
@@ -143,7 +151,11 @@ export function listAttentionExhaustedRuns(
       sql`${heartbeatRuns.status} in ('failed', 'timed_out')`,
       options.excludeClosedIssues
         ? or(
-            sql`${resolvedIssueText} is null`,
+            and(
+              isNull(heartbeatRuns.issueId),
+              isNull(heartbeatRuns.nativeIssueId),
+              sql`${legacyIssueText} is null`,
+            ),
             and(
               sql`${issues.id} is not null`,
               sql`${issues.status} not in ('done', 'cancelled')`,

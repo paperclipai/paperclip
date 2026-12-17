@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 
 export const HUMAN_RECOVERY_OWNER_TYPES = ["user", "board"] as const;
 const OPEN_RECOVERY_ATTENTION_STATUSES = ["active", "escalated"] as const;
@@ -85,7 +86,7 @@ export async function loadNewestSettledConfirmationAt(db: Db, companyId: string,
     createdAt: sql<string>`max(${issueThreadInteractions.createdAt})::text`,
   }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId),
-    inArray(issueThreadInteractions.issueId, ids),
+    inUuidArray(issueThreadInteractions.issueId, ids),
     eq(issueThreadInteractions.kind, "request_confirmation"),
     inArray(issueThreadInteractions.status, [...SETTLED_CONFIRMATION_STATUSES]),
     sql`jsonb_typeof(${issueThreadInteractions.payload}->'qualityReview') is distinct from 'object'`,

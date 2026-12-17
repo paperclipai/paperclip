@@ -499,10 +499,10 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions) {
     ]);
     const scheduledByRun = new Map(scheduled.map((run) => [run.id, run.limit]));
     const failedRows = [...exhausted, ...scheduled];
-    const newerRunProbes = failedRows.flatMap((row) => {
+    const newerRunProbes = exhausted.flatMap((row) => {
       if (scheduledByRun.has(row.id)) return [];
-      if ("providerResumed" in row && row.providerLimited && row.providerResumed) return [];
-      if ("settledProviderHold" in row && row.settledProviderHold) return [];
+      if (row.providerLimited && row.providerResumed) return [];
+      if (row.settledProviderHold) return [];
       return [{
         id: row.id,
         agentId: row.agentId,
@@ -616,12 +616,9 @@ async function loadReviewAndInteractionPreLane(
       || (!summaryOnly && canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"),
     ) || hasAgentParticipantReview;
 
-    const hasUnaddressedConfirmation = interactionRows.some(
-      (row) => row.kind === "request_confirmation" && row.addresseeAgentId === null,
-    );
-    const hasAgentAddressedConfirmation = interactionRows.some(
-      (row) => row.kind === "request_confirmation" && row.addresseeAgentId !== null,
-    );
+    const confirmationIssueIds = interactionRows
+      .filter((row) => row.kind === "request_confirmation")
+      .map((row) => row.issueId);
     const holdRunIds = recoveryRows.flatMap((row) =>
       row.cause === "native_provider_usage_limit"
       && typeof row.evidence?.runId === "string"
@@ -630,7 +627,7 @@ async function loadReviewAndInteractionPreLane(
         : [],
     );
 
-    const [companyAgentRows, initialSettledConfirmations, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
+    const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
       needsCompanyAgents
         ? readDb
             .select({
@@ -644,12 +641,8 @@ async function loadReviewAndInteractionPreLane(
             .from(agents)
             .where(eq(agents.companyId, companyId))
         : Promise.resolve([]),
-      hasUnaddressedConfirmation
-        ? loadNewestSettledConfirmationAt(
-            readDb,
-            companyId,
-            interactionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId),
-          )
+      confirmationIssueIds.length > 0
+        ? loadNewestSettledConfirmationAt(readDb, companyId, confirmationIssueIds)
         : Promise.resolve(new Map<string, Date>()),
       hasReviewsOrBlockedRoots
         ? readDb
@@ -670,6 +663,9 @@ async function loadReviewAndInteractionPreLane(
             .where(and(
               eq(approvals.companyId, companyId),
               sql`${approvals.status} IN ('pending', 'revision_requested')`,
+              fastBlockedRoots.length === 0
+                ? inUuidArray(issueApprovals.issueId, reviewIssueIds)
+                : undefined,
             ))
             .orderBy(asc(approvals.createdAt), asc(approvals.id))
         : Promise.resolve([] as Array<{ issueId: string; approvalId: string; status: string; createdAt: Date }>),
@@ -691,19 +687,6 @@ async function loadReviewAndInteractionPreLane(
     const boardInteractionRows = interactionRows.filter((row) =>
       row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId),
     );
-    let newestSettledConfirmationAt = initialSettledConfirmations;
-    if (!hasUnaddressedConfirmation && hasAgentAddressedConfirmation) {
-      const survivingConfirmationIssueIds = boardInteractionRows
-        .filter((row) => row.kind === "request_confirmation")
-        .map((row) => row.issueId);
-      if (survivingConfirmationIssueIds.length > 0) {
-        newestSettledConfirmationAt = await loadNewestSettledConfirmationAt(
-          readDb,
-          companyId,
-          survivingConfirmationIssueIds,
-        );
-      }
-    }
     const visibleInteractionRows = collapsePendingConfirmationsToNewest(
       boardInteractionRows,
       newestSettledConfirmationAt,

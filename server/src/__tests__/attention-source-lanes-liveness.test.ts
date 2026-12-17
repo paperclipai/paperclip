@@ -385,4 +385,87 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
 
     expect(mocks.loadSharedAttentionLivenessFacts).not.toHaveBeenCalled();
   });
+
+  it("overlaps loadNewestSettledConfirmationAt with companyAgentRows for agent-addressed confirmations", async () => {
+    const agentsGate = deferred<Array<Record<string, unknown>>>();
+    const agentAddressedConfirmation = {
+      id: "interaction-1",
+      issueId: "issue-confirm-1",
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: "blocking",
+      sourceRunId: null,
+      title: "Confirm",
+      summary: "Confirm action",
+      changeContent: "",
+      payload: { version: 1, prompt: "Approve?" },
+      addresseeAgentId: "agent-paused-1",
+      addresseeUserId: null,
+      createdByAgentId: null,
+      createdByUserId: null,
+      requestedResolverPolicy: null,
+      effectiveResolverPolicy: null,
+      resolverPolicyProvenance: null,
+      effectiveResolverPolicySource: null,
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
+      active: true,
+      required: true,
+      isDashboardIssue: false,
+    };
+
+    const readDb = {
+      select: (fields?: Record<string, unknown>) => {
+        const promise = fields && "isDashboardIssue" in fields
+          ? Promise.resolve([agentAddressedConfirmation])
+          : fields && "reportsTo" in fields
+            ? agentsGate.promise
+            : Promise.resolve([]);
+        const builder: Record<string, unknown> = {
+          from: () => builder,
+          innerJoin: () => builder,
+          leftJoin: () => builder,
+          where: () => builder,
+          orderBy: () => builder,
+          limit: () => builder,
+          then: promise.then.bind(promise),
+          catch: promise.catch.bind(promise),
+          finally: promise.finally.bind(promise),
+        };
+        return builder;
+      },
+      selectDistinct: () => createFakeReadDb().selectDistinct(),
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    const runPromise = loadAttentionSourceLanes({
+      readDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: false,
+      includeAllSources: false,
+      includeJoins: false,
+      openDecisionLimit: 50,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Must start in parallel with companyAgentRows rather than waiting for agents to resolve.
+    expect(mocks.loadNewestSettledConfirmationAt).toHaveBeenCalledTimes(1);
+    expect(mocks.loadNewestSettledConfirmationAt).toHaveBeenCalledWith(
+      readDb,
+      "company-1",
+      ["issue-confirm-1"],
+    );
+
+    agentsGate.resolve([
+      { id: "agent-paused-1", companyId: "company-1", name: "Paused", role: "engineer", reportsTo: null, status: "paused" },
+    ]);
+    await runPromise;
+    expect(mocks.loadNewestSettledConfirmationAt).toHaveBeenCalledTimes(1);
+  });
 });
