@@ -2,6 +2,7 @@ import { dehydrate, hashKey, hydrate, type DehydratedState, type Query, type Que
 import { classifyError, isTransientError } from "@/api/errors";
 import { detachInflightGets } from "@/api/client";
 import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./cached-session";
+import { isLiveReconciledQuery, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
 import { queryKeys } from "./queryKeys";
 import { createUuid } from "./uuid";
 
@@ -446,14 +447,22 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (typeof at === "number" && fresh(at) && at > (visits.get(hash) ?? -Infinity)) visits.set(hash, at);
     }
   };
+  const isFreshLiveEventFree = (query: SavedQuery) => {
+    const ageMs = now() - query.state.dataUpdatedAt;
+    return !isLiveReconciledQuery(query) && ageMs >= 0 && ageMs < LIVE_EVENT_FREE_STALE_TIME_MS;
+  };
   const restoreState = (entry: Envelope, companyIds: string[]) => {
     const queries = savedQueries(entry, companyIds).filter(allowedIssue)
       .map(query => ({ queryKey: query.queryKey, queryHash: hashKey(query.queryKey), state: {
         data: queryDisplayData(query.queryKey, query.state.data, deniedIssues), dataUpdatedAt: query.state.dataUpdatedAt, dataUpdateCount: 1,
         error: null, errorUpdateCount: 0, errorUpdatedAt: 0, fetchFailureCount: 0, fetchFailureReason: null,
-        // Optional link enrichment stays demand-driven. Keep its original read
-        // time so a fresh hover reuses it and a stale hover refreshes it.
-        fetchMeta: null, isInvalidated: query.queryKey[0] !== "link-preview", status: "success" as const, fetchStatus: "idle" as const,
+        // Optional link enrichment stays demand-driven, and live-event-free
+        // instance/preference reads keep their original read time so a warm
+        // reload reuses them while fresh (< LIVE_EVENT_FREE_STALE_TIME_MS) and
+        // still revalidates once stale.
+        fetchMeta: null,
+        isInvalidated: query.queryKey[0] !== "link-preview" && !isFreshLiveEventFree(query),
+        status: "success" as const, fetchStatus: "idle" as const,
       } }));
     hydrate(client, { mutations: [], queries });
     rememberVisits(entry);

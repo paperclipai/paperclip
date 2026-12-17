@@ -6,6 +6,7 @@ import { sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
 import { bindAccount } from "./account-scope";
 import { hasUnverifiedSession, markCachedSession } from "./cached-session";
 import { queryKeys } from "./queryKeys";
+import { applyLiveEventFreeQueryDefaults, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
 import { mineRevealSourcesQueryKey } from "./inbox-mine-reveal-sources";
 import { readComposerRunSettings } from "../components/task-chat/composer-run-settings";
 import { agentConnection, agentDefaultModel } from "./bulk-agent-settings";
@@ -53,6 +54,60 @@ describe("persisted read cache", () => {
     expect(restored.client.getQueryData(key)).toEqual(result);
     expect(restored.client.getQueryData(absentKey)).toEqual({ preview: null, maxAgeMs: 60_000 });
     expect(restored.client.getQueryState(key)).toMatchObject({ dataUpdatedAt: updatedAt, isInvalidated: false });
+  });
+
+  it("keeps fresh live-event-free reads valid on warm restore while invalidating stale and live-domain reads", async () => {
+    vi.useFakeTimers();
+    let now = Date.now();
+    const first = setup(undefined, () => now);
+    seed(first.client);
+    const liveEventFreeEntries: Array<[readonly unknown[], unknown]> = [
+      [queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true }],
+      [queryKeys.instance.generalSettings, { censorUsernameInLogs: false }],
+      [queryKeys.plugins.uiContributions, [{ pluginId: "p1", displayName: "Ext" }]],
+      [queryKeys.workspacePreferences.mine("alice"), { userId: "alice", coordinatorWorkspaceEnabled: true }],
+      [queryKeys.sidebarPreferences.companyOrder("alice"), ["company-one"]],
+    ];
+    for (const [key, value] of liveEventFreeEntries) {
+      first.client.setQueryData(key, value, { updatedAt: now });
+    }
+    first.handle.flush();
+
+    // Warm reload 30s later (< LIVE_EVENT_FREE_STALE_TIME_MS): live-event-free reads stay valid (isInvalidated: false).
+    now += 30_000;
+    const warmClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyLiveEventFreeQueryDefaults(warmClient);
+    setup(first.storage, () => now, warmClient);
+
+    for (const [key] of liveEventFreeEntries) {
+      expect(warmClient.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(false);
+    }
+    // Live-domain reads remain invalidated on warm restore so they revalidate.
+    expect(warmClient.getQueryState(queryKeys.auth.session)?.isInvalidated).toBe(true);
+    expect(warmClient.getQueryState(queryKeys.companies.list("alice"))?.isInvalidated).toBe(true);
+    expect(warmClient.getQueryState([...queryKeys.issues.detail("task-one"), "core"])?.isInvalidated).toBe(true);
+
+    const fetchExperimental = vi.fn().mockResolvedValue({ enableIsolatedWorkspaces: false });
+    const observer = new QueryObserver(warmClient, {
+      queryKey: queryKeys.instance.experimentalSettings,
+      queryFn: fetchExperimental,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await Promise.resolve();
+      expect(fetchExperimental).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+
+    // Stale reload (>= LIVE_EVENT_FREE_STALE_TIME_MS): live-event-free reads are invalidated so they refresh.
+    now += LIVE_EVENT_FREE_STALE_TIME_MS;
+    const staleClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyLiveEventFreeQueryDefaults(staleClient);
+    setup(first.storage, () => now, staleClient);
+    for (const [key] of liveEventFreeEntries) {
+      expect(staleClient.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(true);
+    }
   });
 
   it("persists PR reads only for the active viewer and an accessible company", () => {

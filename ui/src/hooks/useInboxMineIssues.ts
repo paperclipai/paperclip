@@ -1,5 +1,5 @@
 import { useCallback, useContext, useMemo } from "react";
-import { QueryClientContext, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { hashKey, QueryClientContext, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   INBOX_MINE_ISSUE_STATUS_FILTER,
   type BoardBootstrapSession,
@@ -16,6 +16,7 @@ import { isTransientError } from "@/api/errors";
 import { inboxDismissalsApi } from "@/api/inboxDismissals";
 import { issuesApi } from "@/api/issues";
 import { EARLY_MINE_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
+import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import { resolveStoredBareIssuesView } from "@/lib/task-views";
 import { resolveCombinedInboxTasksEnabled } from "./useCombinedInboxTasksEnabled";
@@ -25,6 +26,20 @@ import { useIssueListPages } from "./useIssueListPages";
 export const INBOX_MINE_STALE_TIME_MS = 30_000;
 const EARLY_MINE_BOOTSTRAP_FRESH_MS = 15_000;
 const INBOX_OPTIONAL_READ_TIMEOUT_MS = 10_000;
+const fetchedMineKeys = new WeakMap<QueryClient, Set<string>>();
+
+function markMineFetchedInSession(client: QueryClient, queryKey: readonly unknown[]) {
+  let keys = fetchedMineKeys.get(client);
+  if (!keys) {
+    keys = new Set();
+    fetchedMineKeys.set(client, keys);
+  }
+  keys.add(hashKey(queryKey));
+}
+
+function hasMineFetchedInSession(client: QueryClient, queryKey: readonly unknown[]) {
+  return fetchedMineKeys.get(client)?.has(hashKey(queryKey)) ?? false;
+}
 
 type EarlyMineBootstrap = {
   prefix?: string;
@@ -94,6 +109,7 @@ export async function fetchInboxMineIssues(
     throw new ApiError("Your account changed. Refresh the inbox.", 409, { error: "account_changed" });
   }
   client.setQueryData(inboxMineContextKey(companyId, userId), next);
+  markMineFetchedInSession(client, queryKeys.issues.listMineByMeIndex(companyId, userId));
   return next.issues as Issue[];
 }
 
@@ -256,9 +272,21 @@ export function useInboxMineIssues({ companyId, userId, enabled }: {
     queryKey,
     queryFn: ({ signal }) => fetchInboxMineIssues(client, companyId!, userId!, signal),
     enabled: active,
-    refetchOnMount: snapshot ? undefined : "always",
+    refetchOnMount: (currentQuery) => {
+      if (currentQuery.state.fetchStatus === "fetching") return false;
+      if (client.getQueryData(contextKey) !== undefined) return true;
+      if (isRestoredSavedRead(client, queryKey)) return "always";
+      if (
+        currentQuery.state.dataUpdatedAt > 0
+        && !currentQuery.state.isInvalidated
+        && hasMineFetchedInSession(client, queryKey)
+      ) {
+        return true;
+      }
+      return "always";
+    },
     refetchOnWindowFocus: false,
-    staleTime: snapshot ? INBOX_MINE_STALE_TIME_MS : 0,
+    staleTime: INBOX_MINE_STALE_TIME_MS,
     refetchInterval: () => {
       const current = client.getQueryData<InboxMineSnapshot>(contextKey);
       return [current?.failureError, current?.contextError].some(error =>
