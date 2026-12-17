@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { WebSocket } from "ws";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceUserRoles, type Db,
+  agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, companySkills, createDb, instanceUserRoles, type Db,
 } from "@paperclipai/db";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { publishLiveEvent } from "../services/live-events.js";
@@ -144,6 +144,24 @@ describe("live-events websocket with board API keys", () => {
     invalidateInstanceAdminReadCache(db, userId);
 
     expect(await received(companyId, messages)).toBe(false);
+  });
+
+  it("delivers skill notices to an instance admin without company membership", async () => {
+    const companyId = await seedCompany();
+    const userId = await seedUser([]);
+    await db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
+    const [skill] = await db.insert(companySkills).values({
+      companyId, key: `skill-${randomUUID()}`, slug: "skill", name: "Skill", markdown: "# Skill",
+    }).returning();
+    const { token } = await seedBoardKey(userId);
+    const { messages, outcome } = connect(companyId, token);
+    expect(await outcome).toEqual({ opened: true });
+
+    publishLiveEvent({ companyId, type: "activity.logged", payload: {
+      action: "company_skill.updated", entityType: "company_skill", entityId: skill.id,
+    } });
+
+    await expect.poll(() => messages.some(message => message.payload.entityId === skill.id), { timeout: 2_000 }).toBe(true);
   });
 
   it("refuses a revoked board key", async () => {

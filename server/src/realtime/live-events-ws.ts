@@ -682,7 +682,16 @@ export function setupLiveEventsWebSocketServer(
         )).every(Boolean)))) return null;
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {
-          const skills = skillAccessService(db, context!.actor);
+          const actor = context!.actor;
+          const liveAdmin = actor.type === "board"
+            && actor.source !== "cloud_tenant"
+            && actor.source !== "local_implicit"
+            && !actor.ignoreInstanceAdmin
+            && !actor.isInstanceAdmin
+            && Array.isArray(actor.companyIds)
+            && !actor.companyIds.includes(event.companyId)
+            && await sharedDeliveryRead(reads, "instance-admin", () => readInstanceAdmin(db, context!.actorId));
+          const skills = skillAccessService(db, liveAdmin ? { ...actor, isInstanceAdmin: true } : actor);
           if (payload.entityType === "company_skill") await skills.assertSkill(event.companyId, payload.entityId);
           else await skills.assertSource(event.companyId, payload.entityId);
         } catch { return null; }
