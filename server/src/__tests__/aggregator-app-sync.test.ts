@@ -390,10 +390,13 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
 
     // 1. Cold sync must NOT block POST /aggregator/apps/sync on the MCP initialize handshake.
     initGate = new Promise<void>((resolve) => { releaseInit = resolve; });
+    let guardTimer: ReturnType<typeof setTimeout> | undefined;
     const coldResult = await Promise.race([
       access.syncAggregatorApps(connection.id, false, actor),
-      new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 1500)),
-    ]);
+      new Promise<"timed_out">((resolve) => { guardTimer = setTimeout(() => resolve("timed_out"), 750); }),
+    ]).finally(() => {
+      if (guardTimer) clearTimeout(guardTimer);
+    });
     expect(coldResult).not.toBe("timed_out");
     if (coldResult === "timed_out") throw new Error("syncAggregatorApps blocked on openComposioGateway");
     expect(coldResult.sync.status).toBe("syncing");
