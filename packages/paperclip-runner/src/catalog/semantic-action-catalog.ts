@@ -31,6 +31,7 @@ import type {
 import { createSkillAction } from "../protocol-actions/create-skill.js";
 import { searchApiAction } from "../protocol-actions/search-api.js";
 import { callApiAction } from "../protocol-actions/call-api.js";
+import { finishTaskAction } from "../protocol-actions/finish-task.js";
 import { getTaskContextAction } from "../protocol-actions/get-task-context.js";
 import { projectIconSchema, projectRepositoryUrlSchema } from "../protocol-actions/create-project.js";
 import {
@@ -354,13 +355,10 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "finish_task",
     title: "Finish active task",
-    description: "Finish the active task with a durable summary.",
+    description: finishTaskAction.live.descriptor.description,
     effect: "write",
     allowedModes: STANDARD_MODE,
-    inputSchema: object(
-      { ...idempotency, summary: text("Completion summary.") },
-      ["idempotencyKey", "summary"],
-    ),
+    inputSchema: finishTaskAction.live.descriptor.inputSchema,
     outputSchema: operationReceipt,
   }),
   descriptor({

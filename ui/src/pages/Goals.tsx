@@ -12,6 +12,8 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Target, Plus } from "lucide-react";
 
+const GOALS_STALE_TIME_MS = 60_000;
+
 export function Goals() {
   const { selectedCompanyId } = useCompany();
   const { openNewGoal } = useDialogActions();
@@ -24,6 +26,8 @@ export function Goals() {
   const goalsQuery = useQuery({
     queryKey: queryKeys.goals.list(selectedCompanyId!),
     queryFn: () => goalsApi.list(selectedCompanyId!),
+    staleTime: GOALS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     enabled: !!selectedCompanyId,
   });
   const { data: goals, isLoading } = goalsQuery;
