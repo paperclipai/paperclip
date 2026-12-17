@@ -41,7 +41,7 @@ import type {
   CompanySkillVersionSummary,
   CompanySkillVersionCreateRequest,
 } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 import { ApiError } from "./api-error";
 
 const SKILL_FILE_LINK_CODES = ["skill_file_outside_project", "skill_file_is_link"];
@@ -57,7 +57,7 @@ export interface CatalogListQuery {
 }
 
 export const companySkillsApi = {
-  list: (companyId: string, query: CompanySkillListQuery = {}) => {
+  list: (companyId: string, query: CompanySkillListQuery = {}, options?: RequestOptions) => {
     const params = new URLSearchParams();
     if (query.q) params.set("q", query.q);
     if (query.sort) params.set("sort", query.sort);
@@ -65,21 +65,30 @@ export const companySkillsApi = {
     for (const category of query.categories ?? []) params.append("categories[]", category);
     for (const include of query.include ?? []) params.append("include[]", include);
     const search = params.toString();
-    return api.get<CompanySkillListItem[]>(`/companies/${encodeURIComponent(companyId)}/skills${search ? `?${search}` : ""}`);
+    return api.get<CompanySkillListItem[]>(
+      `/companies/${encodeURIComponent(companyId)}/skills${search ? `?${search}` : ""}`,
+      options,
+    );
   },
-  categories: (companyId: string) =>
-    api.get<CompanySkillCategoryCount[]>(`/companies/${encodeURIComponent(companyId)}/skills/categories`),
-  detail: (companyId: string, skillId: string) =>
+  categories: (companyId: string, options?: RequestOptions) =>
+    api.get<CompanySkillCategoryCount[]>(
+      `/companies/${encodeURIComponent(companyId)}/skills/categories`,
+      options,
+    ),
+  detail: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}`,
+      options,
     ),
-  versions: (companyId: string, skillId: string) =>
+  versions: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillVersionSummary[]>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/versions`,
+      options,
     ),
-  version: (companyId: string, skillId: string, versionId: string) =>
+  version: (companyId: string, skillId: string, versionId: string, options?: RequestOptions) =>
     api.get<CompanySkillVersion>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/versions/${encodeURIComponent(versionId)}`,
+      options,
     ),
   createVersion: (companyId: string, skillId: string, payload: CompanySkillVersionCreateRequest = {}) =>
     api.post<CompanySkillVersion>(
@@ -87,9 +96,10 @@ export const companySkillsApi = {
       payload,
     ),
   // --- Skill Studio test inputs (PAP-12960 P1 API) ---
-  testInputs: (companyId: string, skillId: string) =>
+  testInputs: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillTestInput[]>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/test-inputs`,
+      options,
     ),
   createTestInput: (companyId: string, skillId: string, payload: CompanySkillTestInputCreateRequest) =>
     api.post<CompanySkillTestInput>(
@@ -111,9 +121,10 @@ export const companySkillsApi = {
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/test-inputs/${encodeURIComponent(inputId)}`,
     ),
   // --- Skill Studio cross-skill run templates ---
-  testRunTemplates: (companyId: string) =>
+  testRunTemplates: (companyId: string, options?: RequestOptions) =>
     api.get<CompanySkillTestRunTemplate[]>(
       `/companies/${encodeURIComponent(companyId)}/skill-test-run-templates`,
+      options,
     ),
   createTestRunTemplate: (companyId: string, payload: CompanySkillTestRunTemplateCreateRequest) =>
     api.post<CompanySkillTestRunTemplate>(
@@ -130,17 +141,24 @@ export const companySkillsApi = {
       `/companies/${encodeURIComponent(companyId)}/skill-test-run-templates/${encodeURIComponent(templateId)}`,
     ),
   // --- Skill Studio test runs ---
-  testRuns: (companyId: string, skillId: string, query: CompanySkillTestRunListQuery = {}) => {
+  testRuns: (
+    companyId: string,
+    skillId: string,
+    query: CompanySkillTestRunListQuery = {},
+    options?: RequestOptions,
+  ) => {
     const params = new URLSearchParams();
     if (query.inputId) params.set("inputId", query.inputId);
     const search = params.toString();
     return api.get<CompanySkillTestRun[]>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/test-runs${search ? `?${search}` : ""}`,
+      options,
     );
   },
-  testRunDetail: (companyId: string, skillId: string, runId: string) =>
+  testRunDetail: (companyId: string, skillId: string, runId: string, options?: RequestOptions) =>
     api.get<CompanySkillTestRunDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/test-runs/${encodeURIComponent(runId)}`,
+      options,
     ),
   createTestRun: (companyId: string, skillId: string, payload: CompanySkillTestRunCreateRequest) =>
     api.post<CompanySkillTestRun>(
@@ -170,13 +188,15 @@ export const companySkillsApi = {
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/fork`,
       payload,
     ),
-  forkPrecheck: (companyId: string, skillId: string) =>
+  forkPrecheck: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillForkPrecheckResult>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/fork-precheck`,
+      options,
     ),
-  comments: (companyId: string, skillId: string) =>
+  comments: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillComment[]>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/comments`,
+      options,
     ),
   createComment: (companyId: string, skillId: string, payload: CompanySkillCommentCreateRequest) =>
     api.post<CompanySkillComment>(
@@ -192,13 +212,15 @@ export const companySkillsApi = {
     api.delete<CompanySkillComment>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/comments/${encodeURIComponent(commentId)}`,
     ),
-  updateStatus: (companyId: string, skillId: string) =>
+  updateStatus: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillUpdateStatus>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/update-status`,
+      options,
     ),
-  file: (companyId: string, skillId: string, relativePath: string) =>
+  file: (companyId: string, skillId: string, relativePath: string, options?: RequestOptions) =>
     api.get<CompanySkillFileDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/files?path=${encodeURIComponent(relativePath)}`,
+      options,
     ),
   updateFile: (companyId: string, skillId: string, path: string, content: string, format: Pick<CompanySkillFileDetail, "encoding" | "executable"> & { expectedVersionId?: string | null } = {}) =>
     api.patch<CompanySkillFileDetail>(
@@ -244,19 +266,20 @@ export const companySkillsApi = {
     api.delete<CompanySkill>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}`,
     ),
-  catalogList: (query: CatalogListQuery = {}) => {
+  catalogList: (query: CatalogListQuery = {}, options?: RequestOptions) => {
     const params = new URLSearchParams();
     if (query.kind) params.set("kind", query.kind);
     if (query.category) params.set("category", query.category);
     if (query.q) params.set("q", query.q);
     const search = params.toString();
-    return api.get<CatalogSkill[]>(`/skills/catalog${search ? `?${search}` : ""}`);
+    return api.get<CatalogSkill[]>(`/skills/catalog${search ? `?${search}` : ""}`, options);
   },
-  catalogDetail: (catalogRef: string) =>
-    api.get<CatalogSkill>(`/skills/catalog/${encodeURIComponent(catalogRef)}`),
-  catalogFile: (catalogRef: string, relativePath: string = "SKILL.md") =>
+  catalogDetail: (catalogRef: string, options?: RequestOptions) =>
+    api.get<CatalogSkill>(`/skills/catalog/${encodeURIComponent(catalogRef)}`, options),
+  catalogFile: (catalogRef: string, relativePath: string = "SKILL.md", options?: RequestOptions) =>
     api.get<CatalogSkillFileDetail>(
       `/skills/catalog/${encodeURIComponent(catalogRef)}/files?path=${encodeURIComponent(relativePath)}`,
+      options,
     ),
   installCatalog: (companyId: string, payload: CompanySkillInstallCatalogRequest) =>
     api.post<CompanySkillInstallCatalogResult>(

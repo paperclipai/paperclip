@@ -114,7 +114,10 @@ export function agentOverviewSkillsSnapshotQueryOptions(input: {
   const getAgentSkills = input.getAgentSkills ?? agentsApi.skills;
   return {
     queryKey: queryKeys.agents.skills(input.agentId ?? "__none__"),
-    queryFn: () => getAgentSkills(input.agentId!, input.companyId ?? undefined),
+    queryFn: (context?: { signal?: AbortSignal }) =>
+      context?.signal
+        ? getAgentSkills(input.agentId!, input.companyId ?? undefined, { signal: context.signal })
+        : getAgentSkills(input.agentId!, input.companyId ?? undefined),
     enabled: Boolean(input.companyId && input.agentId && input.enabled),
     staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
@@ -128,7 +131,10 @@ export function agentOverviewCompanySkillsCacheQueryOptions(input: {
   const listCompanySkills = input.listCompanySkills ?? companySkillsApi.list;
   return {
     queryKey: queryKeys.companySkills.list(input.companyId ?? "__none__"),
-    queryFn: () => listCompanySkills(input.companyId!),
+    queryFn: (context?: { signal?: AbortSignal }) =>
+      context?.signal
+        ? listCompanySkills(input.companyId!, undefined, { signal: context.signal })
+        : listCompanySkills(input.companyId!),
     enabled: false as const,
     staleTime: OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,

@@ -120,7 +120,7 @@ export function RecordRelationTableSection({
 
   const targetDbQuery = useQuery({
     queryKey: queryKeys.records.database(companyId, targetDbRef),
-    queryFn: () => recordsApi.getDatabase(companyId, targetDbRef),
+    queryFn: ({ signal }) => recordsApi.getDatabase(companyId, targetDbRef, undefined, { signal }),
     enabled: Boolean(
       companyId &&
         targetDbRef &&
@@ -193,25 +193,35 @@ export function RecordRelationTableSection({
       sorts: effectiveSorts,
     }),
     initialPageParam: undefined as string | undefined,
-    queryFn: async ({ pageParam }) => {
+    queryFn: async ({ pageParam, signal }) => {
       if (pairedFilterField) {
-        return recordsApi.queryRecords(companyId, targetDbRef, {
-          filters: [
-            {
-              field: pairedFilterField,
-              operator: "contains",
-              value: record.id,
-            },
-          ],
-          sorts: effectiveSorts,
+        return recordsApi.queryRecords(
+          companyId,
+          targetDbRef,
+          {
+            filters: [
+              {
+                field: pairedFilterField,
+                operator: "contains",
+                value: record.id,
+              },
+            ],
+            sorts: effectiveSorts,
+            limit: 100,
+            cursor: pageParam,
+          },
+          { signal },
+        );
+      }
+      const list = await recordsApi.listRecords(
+        companyId,
+        targetDbRef,
+        {
           limit: 100,
           cursor: pageParam,
-        });
-      }
-      const list = await recordsApi.listRecords(companyId, targetDbRef, {
-        limit: 100,
-        cursor: pageParam,
-      });
+        },
+        { signal },
+      );
       const idSet = new Set(visibleItems.map((i) => i.id));
       return {
         ...list,
@@ -236,12 +246,19 @@ export function RecordRelationTableSection({
       q: linkSearch.trim(),
       picker: true,
     }),
-    queryFn: () =>
-      recordsApi.listRecords(companyId, targetDbRef, {
-        q: linkSearch.trim() || undefined,
-        limit: 25,
-      }),
+    queryFn: ({ signal }) =>
+      recordsApi.listRecords(
+        companyId,
+        targetDbRef,
+        {
+          q: linkSearch.trim() || undefined,
+          limit: 25,
+        },
+        { signal },
+      ),
     enabled: Boolean(linkPopoverOpen && companyId && targetDbRef),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const candidates = useMemo(

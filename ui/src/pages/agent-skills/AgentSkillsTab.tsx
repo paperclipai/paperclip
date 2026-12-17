@@ -100,7 +100,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
 
   const { data: companySkills } = useQuery({
     queryKey: queryKeys.companySkills.list(companyId ?? ""),
-    queryFn: () => companySkillsApi.list(companyId!),
+    queryFn: ({ signal }) => companySkillsApi.list(companyId!, undefined, { signal }),
     enabled: Boolean(companyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
@@ -109,7 +109,9 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   // Beta skills experimental flag — gates the per-agent release picker entirely.
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
+    queryFn: ({ signal }) => instanceSettingsApi.getExperimental({ signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const betaSkillsEnabled = experimentalSettings?.enableBetaSkills === true;
 
@@ -122,8 +124,11 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   // fetched when the flag is on and the skill is present in the library.
   const { data: paperclipVersions } = useQuery({
     queryKey: queryKeys.companySkills.versions(companyId ?? "", paperclipCoreSkill?.id ?? ""),
-    queryFn: () => companySkillsApi.versions(companyId!, paperclipCoreSkill!.id),
+    queryFn: ({ signal }) =>
+      companySkillsApi.versions(companyId!, paperclipCoreSkill!.id, { signal }),
     enabled: Boolean(companyId && betaSkillsEnabled && paperclipCoreSkill?.id),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const paperclipReleases = useMemo(
     () => (paperclipVersions ?? []).filter((version) => version.releaseId != null),

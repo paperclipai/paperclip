@@ -61,6 +61,10 @@ import {
 import { buildRecordBreadcrumbs } from "@/components/records/record-utils";
 import { RecordDatabaseDetail } from "./RecordDatabaseDetail";
 
+const RECORD_DATABASES_STALE_TIME_MS = 60_000;
+const RECORD_DETAIL_STALE_TIME_MS = 30_000;
+const EXPERIMENTAL_SETTINGS_STALE_TIME_MS = 60_000;
+
 export interface RecordDatabasesProps {
   folderPrefix?: string | null;
 }
@@ -94,8 +98,10 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
 
   const databasesQuery = useQuery({
     queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
-    queryFn: () => recordsApi.listDatabases(selectedCompanyId!),
+    queryFn: ({ signal }) => recordsApi.listDatabases(selectedCompanyId!, undefined, { signal }),
     enabled: Boolean(selectedCompanyId),
+    staleTime: RECORD_DATABASES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const queryView = useQueryView(databasesQuery);
 
@@ -515,7 +521,9 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
 export function RecordsExperimentalGate({ children }: { children?: ReactNode }) {
   const { data: experimentalSettings, isFetched } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
+    queryFn: ({ signal }) => instanceSettingsApi.getExperimental({ signal }),
+    staleTime: EXPERIMENTAL_SETTINGS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   if (!isFetched) return null;
@@ -532,28 +540,38 @@ export function RecordDetail() {
 
   const recordQuery = useQuery({
     queryKey: queryKeys.records.detail(selectedCompanyId ?? "", recordId ?? ""),
-    queryFn: () => recordsApi.getRecord(selectedCompanyId!, recordId!),
+    queryFn: ({ signal }) =>
+      recordsApi.getRecord(selectedCompanyId!, recordId!, undefined, { signal }),
     enabled: Boolean(selectedCompanyId && recordId),
+    staleTime: RECORD_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const recordView = useQueryView(recordQuery);
 
   const dbRef = recordQuery.data?.databasePath ?? recordQuery.data?.databaseId ?? "";
   const databaseQuery = useQuery({
     queryKey: queryKeys.records.database(selectedCompanyId ?? "", dbRef),
-    queryFn: () => recordsApi.getDatabase(selectedCompanyId!, dbRef),
+    queryFn: ({ signal }) =>
+      recordsApi.getDatabase(selectedCompanyId!, dbRef, undefined, { signal }),
     enabled: Boolean(selectedCompanyId && dbRef),
+    staleTime: RECORD_DATABASES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    queryFn: ({ signal }) => agentsApi.list(selectedCompanyId!, { signal }),
     enabled: Boolean(selectedCompanyId),
+    staleTime: RECORD_DATABASES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const membersQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId ?? "__none__"),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(selectedCompanyId!, { signal }),
     enabled: Boolean(selectedCompanyId),
+    staleTime: RECORD_DATABASES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const agentLabels = useMemo(() => {
@@ -675,8 +693,10 @@ export function RecordPathRoute() {
 
   const databasesQuery = useQuery({
     queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
-    queryFn: () => recordsApi.listDatabases(selectedCompanyId!),
+    queryFn: ({ signal }) => recordsApi.listDatabases(selectedCompanyId!, undefined, { signal }),
     enabled: Boolean(selectedCompanyId && normalizedSplat),
+    staleTime: RECORD_DATABASES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const queryView = useQueryView(databasesQuery);
 
