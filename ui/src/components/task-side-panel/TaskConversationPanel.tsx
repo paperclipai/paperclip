@@ -112,7 +112,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     queryFn: () => issuesApi.listAttachments(id),
     refetchInterval: conversationRefetchInterval,
   });
-  const workProducts = useIssueWorkProducts(id);
+  const workProducts = useIssueWorkProducts(id, { refetchInterval: conversationRefetchInterval });
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
