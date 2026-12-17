@@ -147,6 +147,7 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
+import { recordUnsavedFilesBeforeStart } from "../native-runtime/unsaved-workspace-files.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -4407,6 +4408,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
           };
           const explicitContinuationRunId = randomUUID();
+          if (!executionReconciliationWake)
+            await recordUnsavedFilesBeforeStart(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
           const recovery = await prepareRecovery({
             agentId, actorType: taskRetryActorId ? "user" : opts.requestedByActorType, actorId: taskRetryActorId ?? opts.requestedByActorId,
             requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId,

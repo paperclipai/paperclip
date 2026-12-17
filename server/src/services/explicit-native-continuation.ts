@@ -13,6 +13,7 @@ import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
+import { SAVING_FILES_NEXT_ACTION, recordUnsavedWorkspaceFiles } from "./native-runtime/unsaved-workspace-files.js";
 import { createHash } from "node:crypto";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { canContinueCancelledRun, readRunCancellation, userStopBoundaryAt } from "./run-cancellation.js";
@@ -539,6 +540,12 @@ export async function admitExplicitNativeContinuation(input: {
           run.status === "cancelled" && !coordinator.leaseOwner
             ? "The cancelled run still needs verified cleanup. Your message is saved. Inspect the run and its environment for details."
             : "Waiting for the previous run to finish recovery. Your message will start automatically.");
+    const unsaved = await recordUnsavedWorkspaceFiles(db, run, issueId, new Date());
+    if (unsaved.kind === "waiting" || unsaved.kind === "overdue") return blocked("workspace_repair_required",
+      unsaved.kind === "waiting" ? `${SAVING_FILES_NEXT_ACTION} Your message is saved.`
+        : "The latest files could not be saved yet. Paperclip tries again automatically, and your message is saved.");
+    if (unsaved.kind === "recorded") return blocked("workspace_repair_required",
+      "Paperclip is recovering saved work before continuing. Your message is saved.");
     const preserved = hasRequiredWorkspaceRecovery(run.resultJson) ? null
       : await preserveNativeFailedWorkspace(db, run);
     if (preserved && hasRequiredWorkspaceRecovery(preserved.resultJson)) return blocked("workspace_repair_required",

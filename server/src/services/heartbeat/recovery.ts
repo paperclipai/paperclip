@@ -32,6 +32,7 @@ import { listExpiredNativeRunnerAuthorities } from "../native-runtime/native-run
 import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
+import { UNSAVED_FILES_RECHECK_MS } from "../native-runtime/unsaved-workspace-files.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
 import { stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
@@ -1761,6 +1762,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       else orphanRunLeaseCursors.set(cursorKey, scoped[scoped.length - 1]!.lease.id);
     }
     const LOCAL_EXECUTION_LEASE_RETRY_MS = 5_000;
+    const unsavedLeases = new Set<string>();
     for (const { lease } of scoped) {
       if (lease.heartbeatRunId && localRuns.has(lease.heartbeatRunId)) {
         // The run is already terminal, but this process's executor is still
@@ -1769,15 +1771,23 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         opts.onDeferredDeadline?.(Date.now() + LOCAL_EXECUTION_LEASE_RETRY_MS);
         continue;
       }
-      if (lease.heartbeatRunId
-        && await nativeWorkspaceExportPendingForLease(db, lease)
-        && await preserveOrphanedNativeWorkspace(db, lease, { onDeferredDeadline: opts.onDeferredDeadline })) recovered += 1;
+      try {
+        if (lease.heartbeatRunId
+          && await nativeWorkspaceExportPendingForLease(db, lease)
+          && await preserveOrphanedNativeWorkspace(db, lease, { onDeferredDeadline: opts.onDeferredDeadline })) recovered += 1;
+      } catch (error) {
+        unsavedLeases.add(lease.id);
+        opts.onDeferredDeadline?.(Date.now() + UNSAVED_FILES_RECHECK_MS);
+        logger.warn({ err: error, companyId: lease.companyId, leaseId: lease.id, runId: lease.heartbeatRunId },
+          "The files of an ended run could not be recorded; its sandbox is kept");
+      }
     }
-    for (const { lease } of scoped) {
+    const settleable = scoped.filter(({ lease }) => !unsavedLeases.has(lease.id));
+    for (const { lease } of settleable) {
       if (await retryTerminalRunLeaseRelease(lease, localRuns, opts.onDeferredDeadline)) recovered += 1;
     }
 
-    const runIds = [...new Set(scoped.flatMap(({ lease }) => lease.heartbeatRunId ? [lease.heartbeatRunId] : []))];
+    const runIds = [...new Set(settleable.flatMap(({ lease }) => lease.heartbeatRunId ? [lease.heartbeatRunId] : []))];
     if (runIds.length > 0) {
       const settled = await settleOwnableKind(db, "environment_run_lease_active", {
         runIds, skipRunIds: localRuns, currentProcessIdle: true,

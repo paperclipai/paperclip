@@ -18,6 +18,7 @@ import { notifyChatActionWork } from "./chat-work-notifications.js";
 import { authorizationService } from "./authorization.js";
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "./native-runtime/native-workspace-finalization-ownership.js";
+import { recordUnsavedWorkspaceFiles } from "./native-runtime/unsaved-workspace-files.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
@@ -379,12 +380,15 @@ function admitTaskRetry(input: TaskRetryRequest) {
     }
     const busy = ["queued", "running", "scheduled_retry"].includes(latest.status);
     if (!busy) {
-      await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);
-      // Historical deadline failures can predate their preservation record.
-      // Register the exact prepared source; this proves neither a stopped
-      // executor nor permission to replay its work.
-      try { await preserveNativeFailedWorkspace(db, latest); }
-      catch (error) { if (!(error instanceof NativeWorkspaceFinalizationBusyError)) throw error; }
+      const unsaved = await recordUnsavedWorkspaceFiles(db, latest, issue.id, new Date());
+      if (unsaved.kind === "none") {
+        await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);
+        // Historical deadline failures can predate their preservation record.
+        // Register the exact prepared source; this proves neither a stopped
+        // executor nor permission to replay its work.
+        try { await preserveNativeFailedWorkspace(db, latest); }
+        catch (error) { if (!(error instanceof NativeWorkspaceFinalizationBusyError)) throw error; }
+      }
     }
     const retrySources = !busy ? await taskRetryRunAncestry({ db, companyId: issue.companyId,
       issueId: issue.id, agentId: issue.assigneeAgentId, sourceRunId: latest.id }) : null;

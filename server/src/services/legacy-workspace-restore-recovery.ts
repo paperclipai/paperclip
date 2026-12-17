@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, environments, heartbeatRuns, type Db } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, WORKSPACE_RESTORE_FAILURE_CODES } from "@paperclipai/shared";
-import { hasConfirmedSandboxStopAndRetain, prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
+import { hasConfirmedSandboxStopAndRetain, holdPendingSandboxForWorkspaceRecovery, prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
 import { preparedRemoteWorkspaceSource } from "./remote-workspace-lifecycle.js";
 
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
@@ -24,8 +24,13 @@ function leaseScope(run: Run, source?: LegacyWorkspaceRestoreSource) {
     or(eq(environmentLeases.status, "active"), and(
       sql`${environmentLeases.metadata}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
       sql`${environmentLeases.metadata}->'workspaceRestoreRecovery'->>'runId' = ${run.id}`),
-      source ? and(eq(environmentLeases.id, source.id), eq(environmentLeases.status, "released")) : undefined),
-    isNotNull(environmentLeases.providerLeaseId),
+      source ? and(eq(environmentLeases.id, source.id), inArray(environmentLeases.status,
+        run.runtimeMode === "native" ? ["released", "pending_cleanup"] : ["released"])) : undefined),
+    sandboxSourceCondition());
+}
+
+export function sandboxSourceCondition() {
+  return and(isNotNull(environmentLeases.providerLeaseId),
     isNotNull(environmentLeases.provider), ne(environmentLeases.provider, "local"),
     or(eq(environments.driver, "sandbox"), sql`${environmentLeases.metadata}->>'driver' = 'sandbox'`,
       sql`${environmentLeases.metadata}->>'sandboxProviderPlugin' = 'true'`));
@@ -77,6 +82,14 @@ export async function preserveLegacyWorkspaceRestoreSources(db: Db, run: Run, so
       const recovery = lease.metadata?.workspaceRestoreRecovery as Record<string, unknown> | undefined;
       if (recovery?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA && recovery.runId === run.id) {
         retained.push(lease.id); continue;
+      }
+      if (source && run.runtimeMode === "native" && lease.status === "pending_cleanup") {
+        const held = await holdPendingSandboxForWorkspaceRecovery(db, lease, { leasePolicy: "retain_on_failure",
+          metadata: { workspaceRestoreRecovery: {
+            schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, runId: run.id, originalLeasePolicy: lease.leasePolicy,
+          } } });
+        if (held) retained.push(lease.id);
+        continue;
       }
       if (source && run.runtimeMode === "native" && hasConfirmedSandboxStopAndRetain(lease)
         && ["reuse_by_environment", "reuse_by_execution_workspace"].includes(lease.leasePolicy)

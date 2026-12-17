@@ -80,7 +80,7 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
     and exists (select 1 from ${issueRecoveryActions} saved where saved.company_id = source.company_id
       and saved.source_issue_id = ${input.issueId}
       and (saved.evidence->>'runId' = source.id::text or (saved.evidence->>'runId' is null and saved.evidence->>'sourceRunId' = source.id::text))
-      and saved.evidence ?| array['workspaceRestoreRecovery', 'workspaceRestoreFailure', 'systemRecovery']
+      and saved.evidence ?| array['workspaceRestoreRecovery', 'workspaceRestoreFailure', 'systemRecovery', 'unsavedWorkspaceFiles']
       and coalesce(saved.evidence#>>'{systemRecovery,state}', '') <> 'exhausted'))`;
   const recent = source(sql`(${continuesAutomaticallySql("source")} or ${systemRetriedSource}
       or (${continuationCauseIsSystemOwnedSql("source")} and (${savedFilesLost} or ${setupFailedAfterWork})))

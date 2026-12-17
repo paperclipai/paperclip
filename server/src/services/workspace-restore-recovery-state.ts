@@ -44,3 +44,5 @@ export function preserveWorkspaceRestoreRecoveryMetadata(
     workspaceRestoreRecovery: current!.workspaceRestoreRecovery,
   } : incoming;
 }
+
+export const RETRY_WAITS_FOR_FILES_KEY = "retryWaitsForLatestFiles";

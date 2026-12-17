@@ -106,6 +106,23 @@ export async function prepareSandboxStopAndRetain(db: Db, lease: Lease, recovery
   return prepareStopAndRetain(db, lease, "active", recovery, retention);
 }
 
+export async function holdPendingSandboxForWorkspaceRecovery(db: Db, lease: typeof environmentLeases.$inferSelect,
+  retention: { leasePolicy: string; metadata: Record<string, unknown> }) {
+  if (lease.status !== "pending_cleanup" || !lease.heartbeatRunId || !lease.provider || lease.provider === "local"
+    || !lease.providerLeaseId || lease.metadata?.pendingCleanupInFlight === true || hasNativeWorkspaceExportResume(lease)
+    || (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "destroyed") return null;
+  if (!hasStopOnlyCleanup(lease)) return prepareStopAndRetain(db, lease, "pending_cleanup", {}, retention);
+  if (!readStopOnlyCleanup(lease)) return null;
+  const [held] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+    leasePolicy: retention.leasePolicy, updatedAt: new Date(),
+    metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(retention.metadata)}::jsonb`,
+  }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId),
+    eq(environmentLeases.status, "pending_cleanup"),
+    sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,
+  )).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId });
+  return held ?? null;
+}
+
 /** Historical release rows can lack a stop receipt. Re-inspect the exact
  * recorded allocation using stop-only dispatch; never infer that it stopped.
  * The preservation owner verifies source eligibility and exclusive allocation
