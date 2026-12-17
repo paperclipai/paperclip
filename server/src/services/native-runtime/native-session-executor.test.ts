@@ -29536,6 +29536,11 @@ describe("runnerd provider runtime wiring", () => {
     { left: "nothing", claimed: true, backup: "missing", restores: false },
     { left: "nothing", claimed: true, backup: "stalled download", restores: false },
     { left: "a launch marker", claimed: true, backup: "stored remotely", restores: false },
+    { left: "a linked launch marker", claimed: true, backup: "matching", restores: false },
+    { left: "a newer provider state", claimed: true, backup: "matching", restores: false },
+    { left: "a newer provider state, with the saved Runner state", claimed: true, backup: "matching", restores: false },
+    { left: "a cut-off provider state", claimed: true, backup: "matching", restores: true },
+    { left: "nothing", claimed: true, backup: "damaged", restores: true },
   ] as const)("restores the saved session after a restart cut the same run's start (left: $left, claimed: $claimed, backup: $backup)", async ({ left, claimed, backup, restores }) => {
     const remoteCwd = join(isolatedStateDirectory, "remote");
     const current: NativeExecutionInputV1 = { ...execution,
@@ -29560,6 +29565,7 @@ describe("runnerd provider runtime wiring", () => {
     };
     if (left === "staged files") await writeFile(join(remoteSession, "runtime-context.json"), "{}");
     if (left === "a launch marker") await writeFile(join(remoteSession, "runner/runner-process.identity"), "4242");
+    if (left === "a linked launch marker") await symlink(join(isolatedStateDirectory, "elsewhere"), join(remoteSession, "runner/runner-process.identity"));
     if (left === "a Runner state") await writeFile(join(remoteSession, "runner/runner-state.json"), "{}");
     const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
       if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
@@ -29568,7 +29574,7 @@ describe("runnerd provider runtime wiring", () => {
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
       }) };
       if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
-      if (command.args?.[1]?.includes("base64") || ["paperclip-runner-unlaunched-bootstrap", "paperclip-runner-claim-unstarted-session",
+      if (command.args?.[1]?.includes("base64") || ["paperclip-runner-authority-archive", "paperclip-runner-unlaunched-bootstrap", "paperclip-runner-claim-unstarted-session",
         "paperclip-runner-bootstrap-restart", "paperclip-runner-interrupted-restore", "paperclip-runner-missing-state"].includes(command.args?.[2] ?? "")) {
         const label = command.args!.findIndex(argument => argument.startsWith("paperclip-runner-"));
         if (label > 0) for (const argument of command.args!.slice(label + 1)) if (argument.startsWith("/")) confined(argument);
@@ -29608,7 +29614,8 @@ describe("runnerd provider runtime wiring", () => {
       } as never,
     });
     state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
-    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
+    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void>;
+      archiveExternalRunnerState: (archive: { archiveKey: string }) => Promise<Record<string, unknown>> };
     const backupRoot = join(options.stateDirectory!, "failover-backups/current");
     for (const directory of resolveNativeHarnessPersistenceProfile(current).directories)
       await mkdir(join(backupRoot, directory.name), { recursive: true });
@@ -29629,7 +29636,11 @@ describe("runnerd provider runtime wiring", () => {
     })));
     const storedBackup = join(isolatedStateDirectory, "stored-backup");
     const durableRestore = vi.spyOn(harnessStorage, "restoreDurableNativeHarnessBackup").mockImplementation(async request => {
-      if (backup === "stored remotely") {
+      if (backup === "damaged") {
+        expect(request).toMatchObject({ replaceLocal: true });
+        await rm(join(request.backupRoot, "current"), { recursive: true });
+      }
+      if (backup === "stored remotely" || backup === "damaged") {
         await mkdir(request.backupRoot, { recursive: true });
         await cp(storedBackup, join(request.backupRoot, "current"), { recursive: true });
         return true;
@@ -29640,7 +29651,12 @@ describe("runnerd provider runtime wiring", () => {
     });
     const storage = vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
     onTestFinished(() => { durableRestore.mockRestore(); storage.mockRestore(); });
-    const providerHome = join(remoteSession, "filesystem/codex-home");
+    const providerHome = join(remoteSession, "filesystem/codex-home"), providerState = join(remoteSession, "runner/codex-provider-state.json");
+    if (left === "a newer provider state, with the saved Runner state")
+      await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(runnerState));
+    if (left.startsWith("a newer provider state")) await writeFile(providerState, JSON.stringify({ threadId: "newer-thread" }));
+    if (left === "a cut-off provider state")
+      await writeFile(providerState, (await readFile(join(backupRoot, "runner/codex-provider-state.json"), "utf8")).slice(0, 30));
     if (left === "a cut-off Runner state") await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(runnerState).slice(0, 40));
     if (left === "only the Runner directory" || left === "half the provider directory")
       await cp(join(backupRoot, "runner"), join(remoteSession, "runner"), { recursive: true });
@@ -29649,24 +29665,35 @@ describe("runnerd provider runtime wiring", () => {
       await writeFile(join(providerHome, "sessions/first.jsonl"), "fi");
     }
     if (left === "a started launcher") await mkdir(join(remoteSession, "diagnostics"));
-    if (left.startsWith("a newer")) {
+    if (left === "a newer session" || left === "a newer cut-off session") {
       await cp(join(backupRoot, "runner"), join(remoteSession, "runner"), { recursive: true });
       await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify({ ...runnerState, runId: "newer-turn-run" }));
       await mkdir(join(providerHome, "sessions"), { recursive: true });
       await writeFile(join(providerHome, "sessions/first.jsonl"), "first and newer");
       if (left === "a newer cut-off session") await rm(join(remoteSession, "runner/codex-provider-state.json"));
     }
+    if (backup === "damaged") {
+      await cp(backupRoot, storedBackup, { recursive: true });
+      await rm(join(backupRoot, "codex-home/sessions/second.jsonl"));
+    }
     if (["stored remotely", "missing", "stalled download"].includes(backup)) await rename(backupRoot, storedBackup);
     if (restores) {
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
-      expect(durableRestore).toHaveBeenCalledTimes(backup === "stored remotely" ? 1 : 0);
+      expect(durableRestore).toHaveBeenCalledTimes(["stored remotely", "damaged"].includes(backup) ? 1 : 0);
       expect(syncIn.mock.calls.flatMap(([operations]) => operations).at(-1)?.files[0]?.targetPath).toBe(join(remoteSession, "runner"));
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
       for (const file of ["first", "second"]) expect(await readFile(join(providerHome, "sessions", `${file}.jsonl`), "utf8")).toBe(file);
       expect(existsSync(join(remoteSession, "runtime-context.json"))).toBe(false);
+      await expect(options.archiveExternalRunnerState({ archiveKey: "a".repeat(24) })).resolves.toEqual(runnerState);
+      expect(existsSync(join(remoteSession, "runner/runner-state.json"))).toBe(false);
       expect(updates.filter(update => update.table === environmentLeases)).toEqual([expect.objectContaining({
         values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
           sourceProviderLeaseId: "sandbox-previous", authorizedProviderLeaseId: "sandbox-own" }) } }) })]);
+    } else if (left.startsWith("a newer provider state")) {
+      await expect(options.prepareExternalRunnerState()).rejects.toThrow("runner_harness_state_mismatch");
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(providerState, "utf8")).threadId).toBe("newer-thread");
+      expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining("differ from the backup; keeping them"));
     } else if (left.startsWith("a newer")) {
       const start = options.prepareExternalRunnerState();
       if (left === "a newer session") await expect(start).resolves.toBeUndefined();
@@ -29678,7 +29705,7 @@ describe("runnerd provider runtime wiring", () => {
     } else {
       await expect(options.prepareExternalRunnerState()).rejects.toThrow(/runner_harness_state_mismatch|runner_harness_backup_unavailable/);
       expect(syncIn).not.toHaveBeenCalled();
-      if (left === "a garbled check result") return;
+      if (left === "a garbled check result" || left === "a linked launch marker") return;
       if (backup === "stalled download") {
         expect(durableRestore).toHaveBeenCalledTimes(1);
         expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining("could not be loaded in time"));

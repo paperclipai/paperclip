@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
-import { nativeRunnerCheckpointNeverOpened } from "./native-runner-checkpoint.js";
+import { hasNativeRunnerCheckpoint, nativeRunnerCheckpointNeverOpened, nativeRunnerCheckpointRemoteBootstrapEvidence } from "./native-runner-checkpoint.js";
 
 type Reader = Pick<Db, "select">;
 
@@ -69,4 +69,12 @@ export async function nativeRunNeverOpened(db: Reader, input: {
   if (await inspectPriorRemoteSandboxLeases(db, input) !== "ended") return false;
   return nativeRunnerCheckpointNeverOpened(db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId },
     { runnerInstanceId: prior.run.runnerInstanceId, normalizedSessionId: input.normalizedSessionId });
+}
+
+export async function nativeRunStartNeverReachedRunner(db: Reader, binding: { companyId: string; issueId: string; runId: string },
+  normalizedSessionId: string): Promise<boolean> {
+  if (!await hasNativeRunnerCheckpoint(db, binding)) return true;
+  const saved = await nativeRunnerCheckpointRemoteBootstrapEvidence(db, binding, normalizedSessionId);
+  return saved !== null
+    && nativeRunnerCheckpointNeverOpened(db, binding, { runnerInstanceId: saved.runnerInstanceId, normalizedSessionId });
 }

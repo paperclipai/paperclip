@@ -10,13 +10,19 @@ import { executeEnvironmentTask } from "../environment-task-runtime.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 
-const provider = vi.hoisted(() => ({ execute: vi.fn() }));
+const provider = vi.hoisted(() => ({ execute: vi.fn(), backend: vi.fn(), transport: vi.fn((_options: Record<string, any>) => ({ transport: {} })) }));
 vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>()),
-  executeNativeSession: provider.execute,
+  executeNativeSession: provider.execute, createNativeSessionBackend: provider.backend, createRunnerdCodexTransport: provider.transport,
 }));
 
-import { executePaperclipNativeSession } from "./native-session-executor.js";
+vi.mock("../../runtime-api.js", async importOriginal => ({ ...(await importOriginal<typeof import("../../runtime-api.js")>()),
+  resolveLocalRuntimeApiUrl: () => "http://127.0.0.1:3100" }));
+
+vi.mock("./native-codex-runner.js", async importOriginal => ({ ...(await importOriginal<typeof import("./native-codex-runner.js")>()),
+  resolveRemotePaperclipRunnerBinary: async () => process.execPath, resolvePaperclipRunnerBinaryAsync: async () => process.execPath,
+  verifiedBundledRemoteRunnerBinary: async () => process.execPath }));
+import { createRunnerdBackend, executePaperclipNativeSession } from "./native-session-executor.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { heartbeatService } from "../heartbeat.js";
@@ -44,7 +50,7 @@ describe("native run whose environment refuses to resume its saved session", () 
 
   async function refuseAdmission(input: { reason: Reason; resumedFrom: string | null; scheduledRetryReason?: string;
     scheduledRetryAttempt?: number; resultJson?: Record<string, unknown>; attachFailure?: Record<string, unknown>; priorTurn?: boolean;
-    interruptedStart?: { reusableLeaseConfigured: boolean } }) {
+    interruptedStart?: { reusableLeaseConfigured: boolean }; sandboxRunner?: "absent" | "started" }) {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Write the brief", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId, createdByUserId: "board-user", responsibleUserId: "board-user" });
@@ -88,13 +94,32 @@ describe("native run whose environment refuses to resume its saved session", () 
       ? `PRP command run.attach failed: ${JSON.stringify({ commandType: "run.attach", status: "failed",
           result: { code: "command_execution_failed", ...input.attachFailure } })}`
       : `runner_task_admission_rejected: ${input.reason}`;
-    provider.execute.mockReset().mockRejectedValue(new Error(message));
-    await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId,
-      ...(input.interruptedStart ? { leaseOwner: claim.leaseOwner, restartRecovery: { ...claim, kind: "bootstrap_incomplete" as const, runId,
+    const checked: string[] = [];
+    const remote = input.interruptedStart ? { leaseOwner: claim.leaseOwner, restartRecovery: { ...claim, kind: "bootstrap_incomplete" as const, runId,
         providerAttempt: 1, restartKind: "hard" as const, recoveryRequestId: null },
-        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona",
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", effectiveCapabilities: { runnerWebSocketIngress: true }, providerKey: "daytona",
           ...input.interruptedStart, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
-          runner: { execute: async () => ({ exitCode: 1, timedOut: false, stdout: "", stderr: "" }) } } as never } : {}), backend: {
+          runner: { execute: async (command: { args?: string[] }) => {
+            if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+              schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd", packageName: "@paperclipai/paperclip-runner",
+              binaryContractVersion: 2, durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"] }) };
+            if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
+            if (input.sandboxRunner === "started" && command.args?.[1]?.includes("base64 <")) return { exitCode: 0, timedOut: false, stderr: "",
+              stdout: Buffer.from(JSON.stringify({ runId, runnerInstanceId: native.runnerInstanceId, normalizedSessionId: native.normalizedSessionId,
+                lifecycle: "ready" })).toString("base64") };
+            const inspects = command.args?.some(argument => argument.startsWith("paperclip-runner-") || argument.includes("base64 <"));
+            return { exitCode: inspects ? 1 : 0, timedOut: false, stdout: "", stderr: "" };
+          } } } as never } : {};
+    provider.execute.mockReset().mockRejectedValue(new Error(message));
+    if (input.sandboxRunner) provider.execute.mockImplementation(async () => {
+      await createRunnerdBackend({ db, execution, runnerInstanceId: native.runnerInstanceId, runnerIngressAuthorized: true, ...remote } as never);
+      provider.backend.mock.calls.at(-1)![1].codexTransportFactory();
+      await provider.transport.mock.calls.at(-1)![0].prepareExternalRunnerState().catch((error: Error) => {
+        checked.push(error.message);
+        throw error;
+      });
+    });
+    await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, ...remote, backend: {
       descriptor: async () => { throw new Error("Unexpected provider call"); },
       openSession: async () => { throw new Error("Unexpected provider call"); },
     } }).catch(() => undefined);
@@ -102,7 +127,7 @@ describe("native run whose environment refuses to resume its saved session", () 
     const retries = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return { issueId, runId, normalizedSessionId: native.normalizedSessionId, coordinator, retries, holds, issue: updatedIssue! };
+    return { issueId, runId, normalizedSessionId: native.normalizedSessionId, coordinator, retries, holds, checked, issue: updatedIssue! };
   }
 
   function expectPermanentRefusal(refused: Awaited<ReturnType<typeof refuseAdmission>>) {
@@ -186,8 +211,23 @@ describe("native run whose environment refuses to resume its saved session", () 
     await heartbeat.drainActiveRunExecutions();
     const successors = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, refused.runId)));
-    expect(successors).toEqual([{ context: expect.objectContaining({ issueId: refused.issueId, previousRunId: refused.runId }) }]);
+    expect(successors).toEqual([{ context: expect.objectContaining({ issueId: refused.issueId, previousRunId: refused.runId,
+      forceFreshSession: true }) }]);
   }, 120_000);
+
+  it.each([["absent", "unavailable"], ["started", "not_suspended"]] as const)(
+    "continues in a new run when the sandbox check itself refuses the interrupted start (Runner: %s)", async (sandboxRunner, reason) => {
+      const refused = await refuseAdmission({ reason: "session_state_unavailable", resumedFrom: null,
+        interruptedStart: { reusableLeaseConfigured: false }, sandboxRunner });
+      expect(refused.checked).toEqual([`runner_harness_state_mismatch: resumed_${reason}`]);
+      expect(refused.coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "runner_harness_state_mismatch", nextAttemptAt: null });
+      const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+      await settleUnrecoverableExecutions(db);
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      await heartbeat.drainActiveRunExecutions();
+      expect(await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, refused.runId)))
+        .toEqual([{ context: expect.objectContaining({ issueId: refused.issueId, forceFreshSession: true }) }]);
+    }, 120_000);
 
   it("keeps the same-run retry when the environment reuses its sandbox", async () => {
     const refused = await refuseAdmission({ reason: "session_state_unavailable", resumedFrom: null,

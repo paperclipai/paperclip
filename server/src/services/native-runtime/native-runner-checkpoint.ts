@@ -8,8 +8,7 @@ import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheck
 import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { assertNativeSourceCheckpointConsumer, lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
-import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap, runnerdStateIsNeverOpenedBootstrap,
-  type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
+import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
@@ -544,9 +543,10 @@ export async function nativeRunnerCheckpointNeverOpened(
   db: Pick<Db, "select">, binding: Binding, expected: { runnerInstanceId: string; normalizedSessionId: string },
 ): Promise<boolean> {
   const saved = await readBootstrapControllerState(db, binding, expected.normalizedSessionId);
-  if (!saved || saved.runnerInstanceId !== expected.runnerInstanceId) return false;
-  return runnerdStateIsNeverOpenedBootstrap(saved.state,
-    { ...(saved.state.identity as UnconnectedAuthorityIdentity), ...expected, runId: binding.runId });
+  const deliveries = saved?.state.commandDeliveryCounts;
+  return saved !== null && (saved.state.commands as unknown[]).length === 2
+    && typeof deliveries === "object" && deliveries !== null && Object.keys(deliveries).length === 0
+    && await nativeRunnerNeverAuthenticated(db, binding, { runId: binding.runId, ...expected });
 }
 
 async function readBootstrapControllerState(

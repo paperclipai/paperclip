@@ -151,6 +151,8 @@ start, the same run starts again and gets its own sandbox back.
   place and the run log says so.
 - The Runner folder is restored last, and an old Runner state moves aside first. A
   restore that was cut off thus has no Runner state and never looks complete.
+- The run also restores the controller record of the saved session, as each ordinary
+  follow-up does. Without it, the Runner would start an empty session.
 - If the local disk has no verified backup, the run loads it from remote storage. The
   load ends after 60 seconds without progress or 13 minutes in total. The server log
   line `Native harness backup downloaded` has the size and the time of each step.
@@ -160,7 +162,8 @@ start, the same run starts again and gets its own sandbox back.
 A run that ends this way can leave its two start commands open. A later follow-up
 skips that run only when `native-never-opened-run.ts` proves that no Runner received
 the commands. If a part of the proof is missing or cannot be read, the follow-up is
-refused. The skipped state moves to `continuity-breaks/`.
+refused. The skipped state moves to `continuity-breaks/`. The session backup stays in
+its place, so a server stop during the move loses nothing.
 
 ### Recovering a deploy blocked by missing process metadata
 

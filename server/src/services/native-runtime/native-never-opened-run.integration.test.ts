@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { agents, companies, completionContracts, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues,
   nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults } from "@paperclipai/db";
@@ -11,9 +11,9 @@ import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { captureLegacyDurablePrpCheckpoint, DurablePrpControlPlane, parseNativeExecutionInput,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
+import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { ensureNativeCompletionContract } from "./completion-contracts.js";
-import { createNativeControllerRecovery } from "./native-controller-recovery.js";
+import * as nativeControllerRecovery from "./native-controller-recovery.js";
 import * as harnessStorage from "./native-harness-backup-storage.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
@@ -62,7 +62,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     return { bytes, checkpoint: captureLegacyDurablePrpCheckpoint(bytes, identity as never, artifact) };
   }
 
-  async function history(failures: 1 | 2 | 3, opened?: Opened) {
+  async function history(failures: 0 | 1 | 2 | 3, opened?: Opened, own?: Opened | "never opened") {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "61".repeat(32));
     const base = await realpath(await mkdtemp(join(tmpdir(), "native-never-opened-")));
     roots.push(base);
@@ -96,7 +96,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     await db.insert(heartbeatRuns).values({ id: sourceId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId,
       runtimeMode: "native", status: "succeeded", createdAt: at(0), finishedAt: at(5), completionContractId: completion.row.id,
       completionContractSha256: completion.row.canonicalSha256, runnerProfileJson: { nativeExecutionInput: execution(sourceId),
-        sessionCheckpoint: snapshot(sourceId, "2"), nativeControllerRecovery: createNativeControllerRecovery(snapshot(sourceId, "2") as never,
+        sessionCheckpoint: snapshot(sourceId, "2"), nativeControllerRecovery: nativeControllerRecovery.createNativeControllerRecovery(snapshot(sourceId, "2") as never,
           { configDigest: `sha256:${"b".repeat(64)}`, processConfigDigest: null }, { runId: sourceId, runnerInstanceId, normalizedSessionId: sessionId }) } });
     const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: sourceId, completionContractId: completion.row.id,
       serverFingerprint: "fixture", schemaStatus: "accepted", resultJson: {}, canonicalSha256: "a".repeat(64) }).returning();
@@ -111,13 +111,19 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
         runnerProfileJson: { nativeExecutionInput: execution(runId), sessionCheckpoint: snapshot(runId, null) } });
       await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure", recoveryState: "blocked", failureCode });
       await db.insert(environmentLeases).values(lease(runId));
+      return runId;
     };
-    await refused(cutId, 10, "runner_harness_state_mismatch");
     const cut = await controllerState(identity(cutId), "never opened", opened);
-    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: cutId }, cut.checkpoint));
-    for (let index = 1; index < failures; index++) await refused(randomUUID(), 10 + index * 10, "native_continuation_requires_reconciliation");
+    if (failures > 0) {
+      await refused(cutId, 10, "runner_harness_state_mismatch");
+      await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: cutId }, cut.checkpoint));
+    }
+    let lastRefusedId = cutId;
+    for (let index = 1; index < failures; index++) lastRefusedId = await refused(randomUUID(), 10 + index * 10, "native_continuation_requires_reconciliation");
     await db.insert(heartbeatRuns).values({ id: currentId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId,
-      runtimeMode: "native", status: "running", createdAt: at(50), runnerProfileJson: {} });
+      runtimeMode: "native", status: "running", createdAt: at(50), runnerProfileJson: {}, runnerInstanceId });
+    const ownState = own ? await controllerState(identity(currentId), "never opened", own === "never opened" ? undefined : own) : null;
+    if (ownState) await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: currentId }, ownState.checkpoint));
 
     const current = execution(currentId), root = scopedRunnerdStateRoot(current);
     const writeBackup = async (backupsRoot: string) => {
@@ -142,14 +148,21 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       if (!existsSync(join(request.backupRoot, "current"))) await writeBackup(request.backupRoot);
       return true;
     });
-    const follow = () => migrateRunnerdStateRootForExecution({ db, execution: current, allowVerifiedBackup: true, allowLocalRecovery: false,
+    const writeOwnState = async () => {
+      await mkdir(join(root, "control-plane"), { recursive: true, mode: 0o700 });
+      await writeFile(join(root, "control-plane/control-plane-state.json"), ownState!.bytes, { mode: 0o600 });
+    };
+    const claim = { kind: "bootstrap_incomplete" as const, runId: currentId, leaseOwner: "controller", controllerGeneration: 2,
+      providerAttempt: 1, restartKind: "hard" as const, recoveryRequestId: null };
+    const follow = (restarted = false) => migrateRunnerdStateRootForExecution({ db, ...(restarted ? { restartRecovery: claim } : {}), execution: current, allowVerifiedBackup: true, allowLocalRecovery: false,
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment", leaseId: `lease-${currentId}`,
         providerKey: "daytona", reusableLeaseConfigured: false, runner: { execute: vi.fn(async () => ({ exitCode: 1, timedOut: false, stdout: "", stderr: "" })) },
-        sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: `sandbox-${currentId}` } } as never });
+        sandboxLeaseAcquisition: { outcome: restarted ? "resumed" : "created", providerLeaseId: `sandbox-${currentId}` } } as never });
     const selected = () => findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId: sessionId, currentRunId: currentId,
       beforeCreatedAt: at(50) });
+    const connectedCheckpoint = async (runId: string) => (await controllerState(identity(runId), "never opened", "connected")).checkpoint;
     const owner = async () => JSON.parse(await readFile(join(root, "control-plane/control-plane-state.json"), "utf8")).identity.runId;
-    return { companyId, agentId, issueId, sessionId, sourceId, cutId, currentId, root, follow, selected, owner, download, at };
+    return { companyId, agentId, issueId, sessionId, sourceId, cutId, currentId, root, follow, selected, owner, download, at, writeOwnState, lastRefusedId, connectedCheckpoint };
   }
 
   const archives = async (root: string) => existsSync(join(root, "continuity-breaks")) ? readdir(join(root, "continuity-breaks")) : [];
@@ -164,6 +177,43 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     expect(kept).toHaveLength(failures === 1 ? 1 : 0);
     if (kept[0]) expect(JSON.parse(await readFile(join(f.root, "continuity-breaks", kept[0], "control-plane/control-plane-state.json"), "utf8")).identity.runId)
       .toBe(f.cutId);
+  });
+
+  it("continues the saved session when the server stops right after the refused state moved aside", async () => {
+    const f = await history(1);
+    vi.spyOn(nativeControllerRecovery, "resolveNativeControllerRecovery").mockRejectedValueOnce(new Error("server stopped"));
+    await expect(f.follow()).rejects.toThrow("server stopped");
+    expect(await archives(f.root)).toHaveLength(1);
+    expect(existsSync(join(f.root, "control-plane/control-plane-state.json"))).toBe(false);
+    await f.follow(true);
+    expect(await f.owner()).toBe(f.sourceId);
+  });
+
+  it.each([
+    { failures: 0, own: undefined, local: false },
+    { failures: 2, own: undefined, local: false },
+    { failures: 0, own: "never opened", local: false },
+    { failures: 0, own: "never opened", local: true },
+    { failures: 2, own: "never opened", local: false },
+  ] as const)("continues the saved session when the same run starts again ($failures refused runs, own start record: $own, on the same disk: $local)",
+    async ({ failures, own, local }) => {
+      const f = await history(failures, undefined, own);
+      if (local) await f.writeOwnState();
+      await f.follow(true);
+      expect(await f.owner()).toBe(f.sourceId);
+    });
+
+  it.each(["refused", "own"] as const)("keeps the only copy of the backup when the server stops after the %s state moved aside", async moved => {
+    const f = await history(1, undefined, "never opened");
+    vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue(null);
+    if (moved === "own") await f.writeOwnState();
+    vi.spyOn(nativeControllerRecovery, "resolveNativeControllerRecovery").mockRejectedValueOnce(new Error("server stopped"));
+    await expect(f.follow(true)).rejects.toThrow("server stopped");
+    expect(existsSync(join(f.root, "failover-backups/current/manifest.json"))).toBe(true);
+    await f.follow(true);
+    expect(await f.owner()).toBe(f.sourceId);
+    expect(existsSync(join(f.root, "failover-backups/current/manifest.json"))).toBe(true);
+    expect(f.download).not.toHaveBeenCalled();
   });
 
   it("continues the saved session when an automatic run in a new session came first", async () => {
@@ -219,6 +269,56 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
         expect(await archives(f.root)).toEqual([]);
       } finally { Object.assign(priorLeaseReleaseWait, wait); }
     });
+
+  it.each(["turn", "process start requested", "process id", "controller record", "open turn", "result", "owner"] as const)(
+    "never skips a refused run that may have started a turn: %s", async evidence => {
+      const f = await history(2);
+      expect((await f.selected())?.id).toBe(f.sourceId);
+      const runId = f.lastRefusedId, run = eq(heartbeatRuns.id, runId);
+      const event = { companyId: f.companyId, runId, agentId: f.agentId, seq: 1, stream: "system", level: "info" };
+      if (evidence === "turn") await db.insert(heartbeatRunEvents).values({ ...event, eventType: "turn.started", sourceEventId: randomUUID() });
+      if (evidence === "process start requested") await db.insert(heartbeatRunEvents).values({ ...event, eventType: PROCESS_START_REQUESTED });
+      if (evidence === "process id") await db.update(heartbeatRuns).set({ processPid: 4242 }).where(run);
+      if (evidence === "controller record") await db.transaction(async tx => insertMigratedNativeRunnerCheckpoint(tx,
+        { companyId: f.companyId, issueId: f.issueId, runId }, await f.connectedCheckpoint(runId)));
+      if (evidence === "open turn") await db.update(heartbeatRuns).set({ runnerProfileJson:
+        sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,activeTurnId}', '"turn"')` }).where(run);
+      if (evidence === "result") {
+        const [contract] = await db.select({ id: completionContracts.id }).from(completionContracts).where(eq(completionContracts.companyId, f.companyId));
+        await db.insert(nativeRunResults).values({ companyId: f.companyId, issueId: f.issueId, runId, completionContractId: contract!.id,
+          serverFingerprint: "fixture", schemaStatus: "accepted", resultJson: {}, canonicalSha256: "d".repeat(64) });
+      }
+      if (evidence === "owner") await db.update(nativeRunFinalizations).set({ leaseOwner: randomUUID() }).where(eq(nativeRunFinalizations.runId, runId));
+      expect((await f.selected())?.id).toBe(runId);
+    });
+
+  it.each(["connected", "command delivered", "ticket used", "session opened", "third command"] as const)(
+    "starts no second copy of the saved session when the run's own start may have reached its Runner: %s", async opened => {
+      const f = await history(0, undefined, opened);
+      await f.follow(true);
+      expect(existsSync(join(f.root, "control-plane/control-plane-state.json"))).toBe(false);
+    });
+
+  it("ends the restarted run when the saved session cannot be loaded in time", async () => {
+    const f = await history(2);
+    f.download.mockRejectedValue(new Error("native_harness_storage_download_stalled"));
+    await expect(f.follow(true)).rejects.toThrow("runner_harness_state_mismatch: resumed_unavailable");
+    expect(f.download).toHaveBeenCalledWith(expect.objectContaining({ downloadIdleTimeoutMs: 60_000, restoreMaxMs: 13 * 60_000 }));
+  });
+
+  it("ends the restarted run when the controller record of the saved session is gone", async () => {
+    const f = await history(2);
+    await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, f.sourceId));
+    await expect(f.follow(true)).rejects.toThrow("runner_harness_state_mismatch: resumed_unavailable");
+  });
+
+  it("starts a task's first run again when the restart cut its start", async () => {
+    const f = await history(0);
+    await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, f.sourceId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { sessionCheckpoint: { providerSessionId: null } } }).where(eq(heartbeatRuns.id, f.currentId));
+    f.download.mockResolvedValue(false);
+    await expect(f.follow(true)).resolves.toMatchObject({ priorOwnerRetired: false });
+  });
 
   it("never continues the session of another task or agent", async () => {
     const f = await history(1);
