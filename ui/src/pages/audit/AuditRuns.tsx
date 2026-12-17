@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   HEARTBEAT_RUN_LIST_MAX_LIMIT,
@@ -149,10 +149,15 @@ export function AuditRuns({
   hideHeader?: boolean;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [routineLimit, setRoutineLimit] = useState(RUN_PAGE_SIZE);
-  useEffect(() => {
-    setRoutineLimit(RUN_PAGE_SIZE);
-  }, [routineId]);
+  const [routineLimitState, setRoutineLimitState] = useState<{
+    routineId: string | undefined;
+    limit: number;
+  }>({
+    routineId,
+    limit: RUN_PAGE_SIZE,
+  });
+  const routineLimit =
+    routineLimitState.routineId === routineId ? routineLimitState.limit : RUN_PAGE_SIZE;
 
   const agentId = lockedAgentId ?? searchParams.get("agentId") ?? ALL;
   const status = searchParams.get("runStatus") ?? ALL;
@@ -178,7 +183,8 @@ export function AuditRuns({
       return nextOffset < HEARTBEAT_RUN_LIST_MAX_LIMIT ? nextOffset : undefined;
     },
     staleTime: RUNS_STALE_TIME_MS,
-    refetchInterval: 15_000,
+    refetchInterval: (query) =>
+      (query.state.data?.pages.length ?? 0) <= 1 ? 15_000 : false,
     refetchOnWindowFocus: false,
     enabled: !routineId,
   });
@@ -254,7 +260,15 @@ export function AuditRuns({
         view={routineRunsView}
         canLoadMore={routineRunItems.length >= routineLimit && routineLimit < ROUTINE_RUN_MAX_LIMIT}
         loadingMore={routineRuns.isFetching && routineRuns.isPlaceholderData}
-        onLoadMore={() => setRoutineLimit((current) => Math.min(ROUTINE_RUN_MAX_LIMIT, current + RUN_PAGE_SIZE))}
+        onLoadMore={() =>
+          setRoutineLimitState((current) => ({
+            routineId,
+            limit: Math.min(
+              ROUTINE_RUN_MAX_LIMIT,
+              (current.routineId === routineId ? current.limit : RUN_PAGE_SIZE) + RUN_PAGE_SIZE,
+            ),
+          }))
+        }
       />
     );
   }

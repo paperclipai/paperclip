@@ -296,10 +296,12 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     expect(lastBatchSizes.every((size) => size <= 100)).toBe(true);
   });
 
-  it("forwards signal for routine runs and clears previous routine rows when routineId changes", async () => {
+  it("forwards signal for routine runs, resets routine limit immediately on switch, and clears previous routine rows", async () => {
     let resolveRoutineTwo: ((rows: RoutineRunSummary[]) => void) | undefined;
-    vi.mocked(routinesApi.listRuns).mockImplementation(async (routineId) => {
-      if (routineId === "routine-1") return [makeRoutineRun(0, "Alpha")];
+    vi.mocked(routinesApi.listRuns).mockImplementation(async (routineId, limit) => {
+      if (routineId === "routine-1") {
+        return Array.from({ length: limit ?? 50 }, (_, idx) => makeRoutineRun(idx, "Alpha"));
+      }
       return new Promise<RoutineRunSummary[]>((resolve) => {
         resolveRoutineTwo = resolve;
       });
@@ -307,7 +309,7 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
 
     const { container, render } = await renderAuditRuns({ routineId: "routine-1" });
     await vi.waitFor(() => {
-      expect(container.textContent).toContain("Alpha 0");
+      expect(container.querySelectorAll('ul[aria-label="Routine runs"] li')).toHaveLength(50);
     });
     expect(routinesApi.listRuns).toHaveBeenCalledWith(
       "routine-1",
@@ -315,12 +317,30 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
 
-    // Switching routineId without unmounting must NOT keep routine-1's rows visible while routine-2 loads.
+    // Expand routine-1 to limit=100.
+    const loadMoreRoutine = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Load more"),
+    );
+    expect(loadMoreRoutine).toBeDefined();
+    await act(async () => {
+      loadMoreRoutine!.click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('ul[aria-label="Routine runs"] li')).toHaveLength(100);
+    });
+
+    // Switching routineId without unmounting must immediately request limit=50 (never 100)
+    // and clear routine-1's rows while routine-2 loads.
     await render({ routineId: "routine-2" });
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Loading routine runs…");
     });
     expect(container.textContent).not.toContain("Alpha 0");
+    expect(routinesApi.listRuns).toHaveBeenLastCalledWith(
+      "routine-2",
+      50,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
 
     await act(async () => {
       resolveRoutineTwo?.([makeRoutineRun(0, "Beta")]);

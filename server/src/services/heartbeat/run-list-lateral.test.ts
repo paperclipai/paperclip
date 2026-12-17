@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import type { Db } from "@paperclipai/db";
 import {
   agents,
   companies,
@@ -6,7 +7,9 @@ import {
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -213,5 +216,58 @@ describe.skipIf(!support.supported)("heartbeat run list lateral detoast", () => 
     expect(latestFailuresSql.toLowerCase()).toContain("left join lateral");
     expect((latestFailuresSql.match(/"heartbeat_runs"\."result_json"/g) ?? []).length).toBeLessThanOrEqual(2);
     expect((latestFailuresSql.match(/"heartbeat_runs"\."context_snapshot"/g) ?? []).length).toBeLessThanOrEqual(2);
+  });
+});
+
+describe("heartbeat run list lateral SQL_ASCII safety", () => {
+  function sqlAsciiDatabase() {
+    const leftJoins: SQL[] = [];
+    const projections: Record<string, unknown>[] = [];
+    const execute = vi.fn(async () => [{ server_encoding: "SQL_ASCII" }]);
+    const select = vi.fn((projection: Record<string, unknown> = {}) => {
+      projections.push(projection);
+      const query = {
+        from: () => query,
+        innerJoin: () => query,
+        leftJoin: (tableOrSubquery: unknown) => {
+          if (tableOrSubquery && typeof tableOrSubquery === "object" && "queryChunks" in (tableOrSubquery as object)) {
+            leftJoins.push(tableOrSubquery as SQL);
+          }
+          return query;
+        },
+        orderBy: () => query,
+        then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([]).then(resolve),
+      };
+      return query;
+    });
+    const withCte = () => ({ select });
+    const declareCte = () => ({ as: (subquery: unknown) => subquery });
+    return {
+      db: { execute, select, with: withCte, $with: declareCte } as unknown as Db,
+      leftJoins,
+      projections,
+    };
+  }
+
+  it("omits unsafe text and secret-redaction extractions from lateral joins on SQL_ASCII", async () => {
+    const stub = sqlAsciiDatabase();
+    const state = createHeartbeatRunState(stub.db);
+    await state.listRuns("company-ascii", undefined, 50, { summary: true });
+    await state.listRuns("company-ascii", undefined, 50, { summary: false });
+
+    expect(stub.leftJoins).toHaveLength(4);
+    const dialect = new PgDialect();
+    const joinSqls = stub.leftJoins.map((join) => dialect.sqlToQuery(join).sql);
+    // Both summary and non-summary SQL_ASCII runs attach cs + rj lateral joins without paperclipSecretRedactions or summary text extraction.
+    for (const sqlText of joinSqls) {
+      expect(sqlText.toLowerCase()).toContain("lateral");
+      expect(sqlText).not.toContain("paperclipSecretRedactions");
+      expect(sqlText).not.toContain("'summary'");
+      expect(sqlText).not.toContain("'result'");
+    }
+    expect(stub.projections[0]).not.toHaveProperty("summaryResultSummary");
+    expect(stub.projections[0]).not.toHaveProperty("contextSecretRedactions");
+    expect(stub.projections[1]).not.toHaveProperty("resultSummary");
+    expect(stub.projections[1]).not.toHaveProperty("contextSecretRedactions");
   });
 });
