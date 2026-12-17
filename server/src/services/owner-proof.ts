@@ -45,6 +45,18 @@ export type LocalOwnerStamp = {
   /** Start time of the process group's leader (PID = `processGroupId`). When
    * the owner leads its own group this is `processStartedAt`. */
   processGroupStartedAt?: string | null;
+  /**
+   * True when the owner ran inside an isolated container/PID namespace whose
+   * teardown destroys every child process group inside it.
+   *
+   * Defaults to absent/false (fail-closed) so bare-metal/shared-host records
+   * with `processGroupId` never rely on cross-space controller-instance proofs.
+   * Even when true, a cross-space `processGroupId` stamp only accepts
+   * `controller_stopped`/`controller_fenced` when either the stamped owner was
+   * PID 1 of that isolated PID namespace (so its exit destroys the namespace)
+   * or `probe.processSpaceStopped` proves the entire PID namespace stopped.
+   */
+  isolatedPidNamespace?: boolean | null;
   /** The platform deployment that ran the owner, when the platform names one. */
   worker?: WorkspaceWorker | null;
   /** The platform volume mounted by that deployment, when the stamp recorded one. */
@@ -147,6 +159,13 @@ export type ProcessProbe = {
   deployment?: { worker: WorkspaceWorker; exclusiveVolume: boolean; volumeId?: string | null } | null;
   /** The lease state of another server boot (controller_instances), when this server can read it. */
   controllerInstance?: (bootId: string, touchedAt: Date | null) => Promise<ControllerInstanceState | null>;
+  /**
+   * Positive proof that an entire isolated PID namespace (container) has stopped,
+   * destroying every sibling process and detached child process group inside it
+   * (for example, a verified platform `WorkspaceWorkerStopProof` or container
+   * teardown receipt). Required for non-PID-1 stamps that carry `processGroupId`.
+   */
+  processSpaceStopped?: (processSpace: string, stamp: LocalOwnerStamp) => Promise<boolean>;
   /** Report without changing any lease row (a read-only reconciliation pass). */
   readOnly?: boolean;
 };
@@ -249,11 +268,35 @@ export async function proveOwnerGone(
 
 async function proveLocalOwnerGone(stamp: LocalOwnerStamp, probe: ProcessProbe): Promise<OwnerProof> {
   const proof = await proveLocalProcessGone(stamp, probe);
-  if (proof.verdict !== "unprovable" || (!CROSS_SPACE_REASONS.has(proof.reason) && !(stamp.requireRecordedProcessSpace && proof.reason === "process_space_unrecorded")) || !stamp.bootId || !probe.controllerInstance
-    || validPid(stamp.processGroupId ?? null)) return proof;
-  // Another host or PID space: the owner's server boot answers through its lease. Only a record the
-  // server process itself held qualifies; agent processes in a recorded group may outlive it.
-  const instance = await probe.controllerInstance(stamp.bootId, stamp.touchedAt ? new Date(stamp.touchedAt) : null);
+  if (proof.verdict !== "unprovable" || !stamp.bootId || !probe.controllerInstance) return proof;
+  const hasProcessGroup = validPid(stamp.processGroupId ?? null);
+  if (hasProcessGroup) {
+    if (stamp.isolatedPidNamespace !== true || !CONFIRMED_CROSS_SPACE_REASONS.has(proof.reason) || !stamp.processSpace) {
+      return proof;
+    }
+    // A per-worker stop or fence inside a multi-worker container (pid > 1) does not
+    // tear down the container's PID namespace, so detached child groups can survive
+    // alongside sibling workers. Require either PID 1 exit (kernel tears down the
+    // isolated PID namespace atomically) or explicit namespace-stop proof.
+    let namespaceStopped = stamp.pid === 1;
+    if (!namespaceStopped && probe.processSpaceStopped) {
+      try {
+        namespaceStopped = (await probe.processSpaceStopped(stamp.processSpace, stamp)) === true;
+      } catch {
+        namespaceStopped = false;
+      }
+    }
+    if (!namespaceStopped) return proof;
+  } else if (
+    !CROSS_SPACE_REASONS.has(proof.reason)
+    && !(stamp.requireRecordedProcessSpace === true && proof.reason === "process_space_unrecorded")
+  ) {
+    return proof;
+  }
+  // Another host or PID space: the owner's server boot answers through its lease.
+  const touchedAtMs = stamp.touchedAt ? Date.parse(stamp.touchedAt) : Number.NaN;
+  const touchedAt = Number.isFinite(touchedAtMs) ? new Date(touchedAtMs) : null;
+  const instance = await probe.controllerInstance(stamp.bootId, touchedAt);
   if (instance === "stopped") return { verdict: "gone", reason: "controller_stopped" };
   if (instance === "fenced") return { verdict: "gone", reason: "controller_fenced" };
   if (instance === "live") return { verdict: "alive", reason: "controller_lease_held" };
@@ -262,7 +305,8 @@ async function proveLocalOwnerGone(stamp: LocalOwnerStamp, probe: ProcessProbe):
   return proof;
 }
 
-const CROSS_SPACE_REASONS = new Set<OwnerProofReason>(["different_process_space", "different_host", "unknown_process_space"]);
+const CONFIRMED_CROSS_SPACE_REASONS = new Set<OwnerProofReason>(["different_process_space", "different_host"]);
+const CROSS_SPACE_REASONS = new Set<OwnerProofReason>([...CONFIRMED_CROSS_SPACE_REASONS, "unknown_process_space"]);
 
 async function proveLocalProcessGone(stamp: LocalOwnerStamp, probe: ProcessProbe): Promise<OwnerProof> {
   if (stamp.bootId && stamp.bootId === probe.bootId) return { verdict: "alive", reason: "current_process" };

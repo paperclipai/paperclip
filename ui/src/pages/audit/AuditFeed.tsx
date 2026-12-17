@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
@@ -22,7 +23,7 @@ import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } 
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
-import { accessApi } from "@/api/access";
+import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -261,7 +262,7 @@ function AuditRow({
                 View run
               </Link>
             ) : null}
-            <span className="font-mono text-(length:--text-micro) opacity-70">{record.action}</span>
+            <span className={uiStyle("font-mono text-(length:--text-micro) opacity-70", "font-mono text-(length:--text-micro) text-muted-foreground")}>{record.action}</span>
           </div>
         </div>
         <time
@@ -331,13 +332,33 @@ export function AuditFeed({
   const [exporting, setExporting] = useState(false);
   const [downgradeRecoveryAttempted, setDowngradeRecoveryAttempted] = useState(false);
 
+  const boardAccess = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: Boolean(companyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const lacksAgentAuditPermission =
+    evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
+  const lockedScopePresent = Boolean(lockedAgentId || lockedRunId || lockedEntity);
+  const skipLockedDirectoryReads = Boolean(
+    lockedScopePresent && (boardAccess.isLoading || lacksAgentAuditPermission),
+  );
+
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
+    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
+    enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
-    queryFn: () => accessApi.listUserDirectory(companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId, { signal }),
+    enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const agentMap = useMemo(
@@ -353,7 +374,7 @@ export function AuditFeed({
   // carries an attribution filter and must not silently downgrade to the basic
   // tier. Everywhere else the mode picks the scope, defaulting to all actors.
   const resolvedMode: AuditFeedMode = lockedAgentId || lockedRunId ? "agents" : mode ?? "all";
-  const hasLockedScope = Boolean(lockedAgentId || lockedRunId || lockedEntity);
+  const hasLockedScope = lockedScopePresent;
 
   const filters: AuditActionFilters = {
     actorScope: resolvedMode,
@@ -375,9 +396,20 @@ export function AuditFeed({
       || dateFrom
       || dateTo,
   );
-  const hasPrivilegedFilters = Boolean(
-    !hasLockedScope && (agent !== ALL || responsibleUser !== ALL),
+  const hasPrivilegedFilters = Boolean(!hasLockedScope && hasActiveFilters);
+  const hasServerAttributionFilters = Boolean(
+    filters.agentId !== undefined
+      || filters.runId !== undefined
+      || filters.responsibleUserId !== undefined
+      || filters.action !== undefined
+      || filters.entityType !== undefined
+      || filters.entityId !== undefined
+      || filters.from !== undefined
+      || filters.to !== undefined,
   );
+  const requiresPrivilegedPermission = resolvedMode === "agents" || hasServerAttributionFilters;
+  const boardAccessPendingForPrivileged = boardAccess.isLoading && requiresPrivilegedPermission;
+  const clientPermissionDenied = lacksAgentAuditPermission && requiresPrivilegedPermission;
 
   const feed = useInfiniteQuery({
     queryKey: queryKeys.audit.agentActions(companyId, {
@@ -391,16 +423,24 @@ export function AuditFeed({
       from: filters.from,
       to: filters.to,
     }),
-    queryFn: ({ pageParam }) =>
-      auditApi.listAgentActions(companyId, { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined }),
+    queryFn: ({ pageParam, signal }) =>
+      auditApi.listAgentActions(
+        companyId,
+        { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined },
+        { signal },
+      ),
+    enabled: Boolean(companyId) && !boardAccessPendingForPrivileged && !clientPermissionDenied,
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     // The shared retry policy already covers this: a 403 never retries, a
     // transient failure pauses across an outage and retries with backoff.
   });
 
   const feedView = useQueryView(feed);
-  const permissionDenied = feed.error instanceof ApiError && feed.error.status === 403;
+  const permissionDenied =
+    clientPermissionDenied || (feed.error instanceof ApiError && feed.error.status === 403);
   const hasBasicPage = feed.data?.pages.some((page) => page.accessTier === "basic") ?? false;
   const hasFullPage = feed.data?.pages.some((page) => page.accessTier === "full") ?? false;
 
@@ -415,11 +455,12 @@ export function AuditFeed({
   }, [feed.data, hasBasicPage]);
   // Access may be revoked between cursor requests. Treat the least-privileged
   // page as authoritative until every cached page has been fetched again.
-  const accessTier = hasBasicPage ? "basic" : feed.data?.pages[0]?.accessTier;
+  const accessTier =
+    hasBasicPage || lacksAgentAuditPermission ? "basic" : feed.data?.pages[0]?.accessTier;
   const hasMixedAccessTiers = hasBasicPage && hasFullPage;
   const canUseAdvancedControls = lockedAgentId || lockedRunId
-    ? true
-    : accessTier === "full";
+    ? !lacksAgentAuditPermission
+    : !lacksAgentAuditPermission && accessTier === "full";
   // The recovery refetch below gets one shot. If it does not clear the mixed
   // pages — it errored, or it somehow came back mixed again — the cache keeps
   // them, so `hasMixedAccessTiers` would stay true forever. Only call the feed
@@ -458,8 +499,29 @@ export function AuditFeed({
     if (!hasLockedScope && (accessTier === "basic" || recoveringFromAccessDowngrade)) {
       setAgent(ALL);
       setResponsibleUser(ALL);
+      setLocalActionDomain(ALL);
+      setLocalEntityType(ALL);
+      setDateFrom("");
+      setDateTo("");
+      if (controlledActionDomain && controlledActionDomain !== ALL) {
+        if (onClearFilters) onClearFilters();
+        else onActionDomainChange?.(ALL);
+      }
+      if (controlledEntityType && controlledEntityType !== ALL) {
+        if (onClearFilters) onClearFilters();
+        else onEntityTypeChange?.(ALL);
+      }
     }
-  }, [accessTier, hasLockedScope, recoveringFromAccessDowngrade]);
+  }, [
+    accessTier,
+    controlledActionDomain,
+    controlledEntityType,
+    hasLockedScope,
+    onActionDomainChange,
+    onClearFilters,
+    onEntityTypeChange,
+    recoveringFromAccessDowngrade,
+  ]);
 
   // Recover from a mid-pagination downgrade with exactly one refetch. `feed`
   // gets a new identity on every render, so an unguarded refetch here re-fires
@@ -573,7 +635,7 @@ export function AuditFeed({
         </div>
       ) : null}
 
-      <div data-canonical-toolbar="audit-activity" role="toolbar" aria-label="Audit filters" className="flex flex-wrap items-end gap-3 border-y border-border py-3">
+      {canUseAdvancedControls ? <div data-canonical-toolbar="audit-activity" role="toolbar" aria-label="Audit filters" className="flex flex-wrap items-end gap-3 border-y border-border py-3">
         {canUseAdvancedControls && !lockedAgentId && !lockedRunId ? (
           <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
             <span>Agent</span>
@@ -682,7 +744,7 @@ export function AuditFeed({
             {exporting ? "Exporting…" : "Export CSV"}
           </Button>
         ) : null}
-      </div>
+      </div> : null}
 
       {recoveringFromAccessDowngrade || fallingBackToAllActivity ? (
         <Card>
@@ -744,8 +806,11 @@ export function AuditFeed({
           <Button
             variant="outline"
             size="sm"
-            onClick={() => feed.fetchNextPage()}
-            disabled={feed.isFetchingNextPage}
+            onClick={() => {
+              if (feed.isFetching) return;
+              void feed.fetchNextPage();
+            }}
+            disabled={feed.isFetching}
           >
             {feed.isFetchingNextPage ? "Loading…" : "Load more"}
           </Button>

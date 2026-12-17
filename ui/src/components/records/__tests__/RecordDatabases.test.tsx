@@ -2,7 +2,7 @@
 import { act, forwardRef, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   CompanyRecord,
@@ -23,7 +23,13 @@ import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordDocumentSection } from "@/components/records/RecordDocumentSection";
 import { RecordPropertyCell } from "@/components/records/RecordPropertyCell";
 import { RecordFilesCell, RecordTableView } from "@/components/records/RecordTableView";
-import { RecordDatabases, RecordsExperimentalGate } from "@/pages/RecordDatabases";
+import {
+  RecordDatabases,
+  RecordDetail,
+  RecordPathRoute,
+  RecordsExperimentalGate,
+} from "@/pages/RecordDatabases";
+import { queryKeys } from "@/lib/queryKeys";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -37,6 +43,8 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 
 const mockRecordsApi = vi.hoisted(() => ({
   listDatabases: vi.fn(),
+  getDatabase: vi.fn(),
+  getRecord: vi.fn(),
   createDatabase: vi.fn(),
   renameFolder: vi.fn(),
   updateDatabase: vi.fn(),
@@ -59,6 +67,26 @@ const mockInstanceSettingsApi = vi.hoisted(() => ({
 
 vi.mock("@/api/records", () => ({
   recordsApi: mockRecordsApi,
+  useRecordDetailMutations: () => ({
+    pending: false,
+    uploadingFiles: false,
+    error: null,
+    conflictError: false,
+    reloadConflict: vi.fn(),
+    updateTitle: vi.fn(),
+    updateRecordKey: vi.fn(),
+    updateProperty: vi.fn(),
+    uploadPropertyFiles: vi.fn(),
+    removePropertyAttachment: vi.fn(),
+    uploadInlineAttachment: vi.fn(),
+    removeInlineAttachment: vi.fn(),
+    linkRelation: vi.fn(),
+    unlinkRelation: vi.fn(),
+    linkTask: vi.fn(),
+    unlinkTask: vi.fn(),
+    saveDocumentBody: vi.fn(),
+    toggleArchive: vi.fn(),
+  }),
 }));
 
 vi.mock("@/api/access", () => ({
@@ -760,14 +788,16 @@ describe("Record Databases Web UI", () => {
     expect(container.textContent).not.toContain("key:langgraph");
     expect(container.textContent).not.toContain("(agent-orchestration)");
 
-    // Unlink existing relation chip
-    const unlinkRelationBtn = container.querySelector(
-      'button[aria-label="Unlink AI agent orchestration from Target Queries"]',
-    ) as HTMLButtonElement;
-    await act(async () => {
-      unlinkRelationBtn.click();
-    });
-    expect(onUnlinkRelation).toHaveBeenCalledWith("target_queries", "rec-q1");
+    // Linked relation renders in its own table section above the document (without row-level unlink X buttons)
+    const relatedSection = container.querySelector('section[aria-label="Related records"]');
+    expect(relatedSection).not.toBeNull();
+    expect(relatedSection?.textContent).toContain("Target Queries");
+    expect(relatedSection?.textContent).toContain("AI agent orchestration");
+    expect(
+      container.querySelector(
+        'button[aria-label="Unlink AI agent orchestration from Target Queries"]',
+      ),
+    ).toBeNull();
 
     // Open inline task link disclosure and link PAP-145
     const openLinkTaskBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
@@ -1013,6 +1043,125 @@ describe("Record Databases Web UI", () => {
         path: "growth/competitors",
       }),
     );
+  });
+
+  it("reuses fresh listDatabases cache across RecordDatabases -> RecordPathRoute navigation and refreshes on mutation invalidation", async () => {
+    const response: ListRecordDatabasesResponse = {
+      databases: [
+        makeDatabase({
+          id: "db-competitors",
+          path: "aeo/competitors",
+          name: "Competitors",
+          recordCount: 12,
+          columnCount: 5,
+        }),
+      ],
+      folders: [],
+    };
+    mockRecordsApi.listDatabases.mockResolvedValue(response);
+
+    let navigateTo: ((to: string) => void) | null = null;
+    function NavHarness() {
+      const navigate = useNavigate();
+      navigateTo = navigate;
+      return null;
+    }
+
+    await renderWithProviders(
+      <>
+        <NavHarness />
+        <Routes>
+          <Route path="/records" element={<RecordDatabases />} />
+          <Route path="/records/*" element={<RecordPathRoute />} />
+        </Routes>
+      </>,
+      "/records",
+    );
+
+    expect(container.textContent).toContain("Competitors");
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.listDatabases.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+
+    // Navigate from /records -> /records/aeo so RecordPathRoute mounts.
+    await act(async () => {
+      navigateTo!("/records/aeo");
+    });
+    await flushAsync();
+
+    // RecordPathRoute + nested RecordDatabases reuse the fresh cache with 0 extra fetches.
+    expect(container.querySelector("h1")?.textContent).toBe("aeo");
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
+
+    // Mutation invalidation on queryKeys.records.all immediately triggers a fresh refetch.
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.records.all("company-1") });
+    });
+    await flushAsync();
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(2);
+  });
+
+  it("forwards AbortSignal and aborts in-flight RecordDatabases and RecordDetail queries on unmount", async () => {
+    let listSignal: AbortSignal | undefined;
+    mockRecordsApi.listDatabases.mockImplementation(
+      (_companyId: string, params?: { signal?: AbortSignal }) => {
+        listSignal = params?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    await renderWithProviders(<RecordDatabases />, "/records");
+    expect(listSignal).toBeInstanceOf(AbortSignal);
+    expect(listSignal?.aborted).toBe(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(listSignal?.aborted).toBe(true);
+
+    // Now mount RecordDetail with pending read queries and verify unmount aborts them.
+    root = createRoot(container);
+    let recordSignal: AbortSignal | undefined;
+    let agentsSignal: AbortSignal | undefined;
+    let membersSignal: AbortSignal | undefined;
+    mockRecordsApi.getRecord.mockImplementation(
+      (_companyId: string, _recordId: string, opts?: { signal?: AbortSignal }) => {
+        recordSignal = opts?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockAgentsApi.list.mockImplementation(
+      (_companyId: string, options?: { signal?: AbortSignal }) => {
+        agentsSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockAccessApi.listUserDirectory.mockImplementation(
+      (_companyId: string, options?: { signal?: AbortSignal }) => {
+        membersSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    await renderWithProviders(
+      <Routes>
+        <Route path="/records/item/:recordId" element={<RecordDetail />} />
+      </Routes>,
+      "/records/item/rec-1",
+    );
+
+    expect(recordSignal).toBeInstanceOf(AbortSignal);
+    expect(agentsSignal).toBeInstanceOf(AbortSignal);
+    expect(membersSignal).toBeInstanceOf(AbortSignal);
+    expect(recordSignal?.aborted).toBe(false);
+    expect(agentsSignal?.aborted).toBe(false);
+    expect(membersSignal?.aborted).toBe(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(recordSignal?.aborted).toBe(true);
+    expect(agentsSignal?.aborted).toBe(true);
+    expect(membersSignal?.aborted).toBe(true);
   });
 });
 

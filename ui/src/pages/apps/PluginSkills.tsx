@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Package } from "lucide-react";
+import { api } from "@/api/client";
 import { companySkillsApi } from "@/api/companySkills";
 import { mcpSkillsApi } from "@/api/mcpSkills";
 import { Button } from "@/components/ui/button";
@@ -22,6 +23,15 @@ const CATALOG_SKILL_IDS: Record<string, string[]> = {
 };
 
 const CATALOG_QUERY_KEY = ["company-skills", "catalog", "plugin-bundles"] as const;
+const INSTALLED_SKILLS_STALE_TIME_MS = 5 * 60_000;
+
+interface SkillAutocompleteItem {
+  id: string;
+  key: string;
+  name: string;
+  slug: string;
+  description: string | null;
+}
 
 const ROW = "flex min-h-14 items-center gap-3 px-4 py-2.5";
 
@@ -68,9 +78,14 @@ export function PluginSkills({
     enabled: catalogIds.length > 0,
   });
   const installedQuery = useQuery({
-    queryKey: queryKeys.companySkills.list(companyId),
-    queryFn: () => companySkillsApi.list(companyId),
+    queryKey: [...queryKeys.companySkills.list(companyId), "autocomplete"],
+    queryFn: () =>
+      api.get<SkillAutocompleteItem[]>(
+        `/companies/${encodeURIComponent(companyId)}/skills?view=autocomplete`,
+      ),
     enabled: catalogIds.length > 0,
+    staleTime: INSTALLED_SKILLS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const install = useMutation({
     mutationFn: (catalogSkillId: string) => companySkillsApi.installCatalog(companyId, { catalogSkillId }),
@@ -94,7 +109,7 @@ export function PluginSkills({
   return (
     <section aria-labelledby="plugin-skills-title" className="flex flex-col gap-2">
       <h2 id="plugin-skills-title" className="flex items-baseline gap-2 px-4 text-sm text-muted-foreground">
-        Skills {count > 0 ? <span className="tabular-nums">{count}</span> : null}
+        Skills {count > 0 ? <span className="count-badge tabular-nums">{count}</span> : null}
       </h2>
       {failed.length > 0 ? (
         <QueryErrorState

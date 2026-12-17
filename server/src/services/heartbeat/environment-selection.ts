@@ -1,9 +1,11 @@
+import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
+import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { readGitCacheExpiration } from "../git-workspace-restoration.js";
-import { readRemoteWorkspaceAuthority, type ExecutionWorkspace, type InstanceSettings, type IssueExecutionWorkspaceSettings, type ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, type Environment, type ExecutionWorkspace, type InstanceSettings, type IssueExecutionWorkspaceSettings, type ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -117,7 +119,73 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+export function applyConcurrentWorkspaceNoteToContext(
+  context: Record<string, unknown>,
+  concurrentWorkspaceNote: string | null | undefined,
+): void {
+  if (!concurrentWorkspaceNote) return;
+  const appendConcurrentWorkspaceNote = (value: unknown) => {
+    const existing = typeof value === "string" ? value.trimEnd() : "";
+    return existing
+      ? `${existing}\n${concurrentWorkspaceNote}`
+      : concurrentWorkspaceNote;
+  };
+  context.paperclipTaskMarkdown = appendConcurrentWorkspaceNote(
+    context.paperclipTaskMarkdown,
+  );
+  context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
+    context.paperclipTaskMarkdownAssignment,
+  );
+  if (typeof context.paperclipTaskMarkdownCompact === "string") {
+    context.paperclipTaskMarkdownCompact = appendConcurrentWorkspaceNote(
+      context.paperclipTaskMarkdownCompact,
+    );
+  }
+  if (typeof context.paperclipTaskMarkdownAssignmentCompact === "string") {
+    context.paperclipTaskMarkdownAssignmentCompact = appendConcurrentWorkspaceNote(
+      context.paperclipTaskMarkdownAssignmentCompact,
+    );
+  }
+}
+
+export async function executeParallelTaskAndEnvironmentPreparation<
+  TTaskContext,
+  TLedgerScope,
+  TWorkspaceSelection extends { concurrentWorkspaceNote?: string | null },
+>(input: {
+  context: Record<string, unknown>;
+  prepareTaskContext: () => Promise<TTaskContext>;
+  persistLedgerScope: () => Promise<TLedgerScope>;
+  selectWorkspace: () => Promise<TWorkspaceSelection>;
+}): Promise<{
+  taskContext: TTaskContext;
+  ledgerScope: TLedgerScope;
+  workspaceSelection: TWorkspaceSelection;
+}> {
+  const [taskContextRes, ledgerScopeRes, workspaceSelectionRes] =
+    await Promise.allSettled([
+      input.prepareTaskContext(),
+      input.persistLedgerScope(),
+      input.selectWorkspace(),
+    ]);
+  if (taskContextRes.status === "rejected") throw taskContextRes.reason;
+  if (ledgerScopeRes.status === "rejected") throw ledgerScopeRes.reason;
+  if (workspaceSelectionRes.status === "rejected") {
+    throw workspaceSelectionRes.reason;
+  }
+  applyConcurrentWorkspaceNoteToContext(
+    input.context,
+    workspaceSelectionRes.value.concurrentWorkspaceNote,
+  );
+  return {
+    taskContext: taskContextRes.value,
+    ledgerScope: ledgerScopeRes.value,
+    workspaceSelection: workspaceSelectionRes.value,
+  };
+}
+
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
+  let concurrentWorkspaceNote: string | null = null;
   const { run, agent } = input;
   const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace, hasSelectedWorkspaceSource, responsibleUserId } = input.task;
   let taskWorkspaceIntent = input.task.taskWorkspaceIntent;
@@ -149,13 +217,38 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   let requestedExecutionWorkspaceId = controllerOnly ? null :
     persistedNativeExecutionWorkspaceId ??
     readNonEmptyString(issueRef?.executionWorkspaceId);
-  let existingExecutionWorkspace = requestedExecutionWorkspaceId
-    ? await executionWorkspacesSvc.getStoredById(agent.companyId, requestedExecutionWorkspaceId)
-    : null;
-  const localEnvironment = await environmentsSvc.ensureLocalEnvironment(
-    agent.companyId,
+  const lowTrustIssueEnvironmentId = lowTrustIssueEnvironmentIdForResolution(
+    trustPreset.kind,
+    issueContext?.executionWorkspaceSettings,
   );
-  const resolvedInstanceSettings = await instanceSettings.get();
+  const savedEnvironment = parseObject(parseObject(run.contextSnapshot).paperclipEnvironment);
+  const admittedLeaseId = persistedNativeExecutionInput && !controllerOnly
+    ? readNonEmptyString(savedEnvironment.leaseId) ?? readNativeWorkspaceSyncReference(persistedRunnerProfile.nativeWorkspaceSync)?.leaseId
+    : null;
+  const candidateEnvironmentId = !providerApiPlacement && !admittedLeaseId
+    ? (lowTrustIssueEnvironmentId || agent.defaultEnvironmentId || null)
+    : null;
+  const [
+    existingExecutionWorkspaceResult,
+    localEnvironmentResult,
+    resolvedInstanceSettingsResult,
+    admittedLeaseResult,
+    prefetchedCandidateEnvironmentResult,
+  ] = await Promise.allSettled([
+    requestedExecutionWorkspaceId
+      ? executionWorkspacesSvc.getStoredById(agent.companyId, requestedExecutionWorkspaceId)
+      : Promise.resolve(null),
+    environmentsSvc.ensureLocalEnvironment(agent.companyId),
+    instanceSettings.get(),
+    admittedLeaseId ? environmentsSvc.getLeaseById(admittedLeaseId) : Promise.resolve(null),
+    candidateEnvironmentId ? environmentsSvc.getById(candidateEnvironmentId) : Promise.resolve(null),
+  ]);
+  if (existingExecutionWorkspaceResult.status === "rejected") throw existingExecutionWorkspaceResult.reason;
+  if (localEnvironmentResult.status === "rejected") throw localEnvironmentResult.reason;
+  if (resolvedInstanceSettingsResult.status === "rejected") throw resolvedInstanceSettingsResult.reason;
+  let existingExecutionWorkspace = existingExecutionWorkspaceResult.value;
+  const localEnvironment = localEnvironmentResult.value;
+  const resolvedInstanceSettings = resolvedInstanceSettingsResult.value;
   // Managed-sandbox-only policy: a run that would land on the local
   // environment is redirected onto the platform-managed sandbox row, and
   // with no active managed row the resolution fails closed
@@ -163,16 +256,10 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // kubernetes execution mode below, which takes precedence when both
   // regimes are active.
   const managedSandboxOnly =
-    (await instanceSettings.getExperimental()).enableManagedSandboxOnly ===
-    true;
-  const managedSandboxEnvironment = managedSandboxOnly && !providerApiPlacement
-    ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
-    : null;
-  const savedEnvironment = parseObject(parseObject(run.contextSnapshot).paperclipEnvironment);
-  const admittedLeaseId = persistedNativeExecutionInput && !controllerOnly
-    ? readNonEmptyString(savedEnvironment.leaseId) ?? readNativeWorkspaceSyncReference(persistedRunnerProfile.nativeWorkspaceSync)?.leaseId
-    : null;
-  const admittedLease = admittedLeaseId ? await environmentsSvc.getLeaseById(admittedLeaseId) : null;
+    managedSandboxRequired(resolvedInstanceSettings.experimental);
+  const startsNoHostProcess = adapterStartsNoHostProcess(agent.adapterType);
+  if (admittedLeaseResult.status === "rejected") throw admittedLeaseResult.reason;
+  const admittedLease = admittedLeaseResult.value;
   if (admittedLeaseId && (!admittedLease?.environmentId || admittedLease.companyId !== agent.companyId
     || admittedLease.heartbeatRunId !== run.id || admittedLease.issueId !== issueId || admittedLease.metadata?.agentId !== agent.id
     || (typeof savedEnvironment.id === "string" && savedEnvironment.id !== admittedLease.environmentId))) {
@@ -180,21 +267,37 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       configurationIncomplete: { reason: "native_recovery_environment_binding_mismatch" },
     });
   }
-  const environmentResolution = providerApiPlacement
+  const baseEnvironmentResolution = providerApiPlacement
     ? { environmentId: null, source: "default" as const }
-    : admittedLease?.environmentId ? { environmentId: admittedLease.environmentId, source: "run" as const }
-    : resolveExecutionWorkspaceEnvironmentId({
-    lowTrustIssueEnvironmentId: lowTrustIssueEnvironmentIdForResolution(
-      trustPreset.kind,
-      issueContext?.executionWorkspaceSettings,
-    ),
-    agentDefaultEnvironmentId: agent.defaultEnvironmentId,
-    instanceDefaultEnvironmentId:
-      resolvedInstanceSettings.defaultEnvironmentId ?? null,
-    localDefaultEnvironmentId: localEnvironment.id,
-    managedSandboxOnly,
-    managedSandboxEnvironmentId: managedSandboxEnvironment?.id ?? null,
-  });
+    : admittedLease?.environmentId
+      ? { environmentId: admittedLease.environmentId, source: "run" as const }
+      : resolveExecutionWorkspaceEnvironmentId({
+          lowTrustIssueEnvironmentId,
+          agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+          instanceDefaultEnvironmentId:
+            resolvedInstanceSettings.defaultEnvironmentId ?? null,
+          localDefaultEnvironmentId: localEnvironment.id,
+        });
+  const needsManagedSandboxRedirect =
+    managedSandboxOnly &&
+    !providerApiPlacement &&
+    !startsNoHostProcess &&
+    !admittedLease?.environmentId &&
+    baseEnvironmentResolution.environmentId === localEnvironment.id;
+  const managedSandboxEnvironment = needsManagedSandboxRedirect
+    ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
+    : null;
+  const environmentResolution = needsManagedSandboxRedirect
+    ? resolveExecutionWorkspaceEnvironmentId({
+        lowTrustIssueEnvironmentId,
+        agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+        instanceDefaultEnvironmentId:
+          resolvedInstanceSettings.defaultEnvironmentId ?? null,
+        localDefaultEnvironmentId: localEnvironment.id,
+        managedSandboxOnly,
+        managedSandboxEnvironmentId: managedSandboxEnvironment?.id ?? null,
+      })
+    : baseEnvironmentResolution;
   let effectiveExecutionWorkspaceMode: ReturnType<
     typeof resolveExecutionWorkspaceMode
   > = requestedExecutionWorkspaceMode;
@@ -211,8 +314,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     isExecutionForcedToKubernetes(executionPolicy);
   if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
   let selectedEnvironmentId = environmentResolution.environmentId;
-  if (executionForcedToKubernetes && !providerApiPlacement) {
-    let kubernetesEnvironment =
+  let kubernetesEnvironment: Awaited<ReturnType<typeof environmentsSvc.findKubernetesEnvironment>> = null;
+  if (executionForcedToKubernetes && !providerApiPlacement && !startsNoHostProcess) {
+    kubernetesEnvironment =
       await environmentsSvc.findKubernetesEnvironment(agent.companyId);
     if (!kubernetesEnvironment) {
       // Lazy recovery for companies created after the startup bootstrap ran
@@ -278,12 +382,24 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     }
     selectedEnvironmentId = kubernetesEnvironment.id;
   }
-  const selectedEnvironmentForConfig =
-    selectedEnvironmentId === localEnvironment.id
-      ? localEnvironment
-      : selectedEnvironmentId
-        ? await environmentsSvc.getById(selectedEnvironmentId)
-        : null;
+  const knownEnvironments = new Map<string, Environment>();
+  if (prefetchedCandidateEnvironmentResult.status === "fulfilled" && prefetchedCandidateEnvironmentResult.value) {
+    knownEnvironments.set(prefetchedCandidateEnvironmentResult.value.id, prefetchedCandidateEnvironmentResult.value);
+  }
+  knownEnvironments.set(localEnvironment.id, localEnvironment);
+  if (managedSandboxEnvironment) knownEnvironments.set(managedSandboxEnvironment.id, managedSandboxEnvironment);
+  if (kubernetesEnvironment) knownEnvironments.set(kubernetesEnvironment.id, kubernetesEnvironment);
+  let selectedEnvironmentForConfig: Environment | null = null;
+  if (selectedEnvironmentId) {
+    const known = knownEnvironments.get(selectedEnvironmentId);
+    if (known) {
+      selectedEnvironmentForConfig = known;
+    } else if (selectedEnvironmentId === candidateEnvironmentId && prefetchedCandidateEnvironmentResult.status === "rejected") {
+      throw prefetchedCandidateEnvironmentResult.reason;
+    } else {
+      selectedEnvironmentForConfig = await environmentsSvc.getById(selectedEnvironmentId);
+    }
+  }
   const isNativeCompletionReview =
     !controllerOnly && readNativeReviewAssignmentContext(context) !== null;
   let detachedCrossStorageReview = false;
@@ -558,33 +674,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
 
       const holderIssueLabel =
         workspaceHolder.issueIdentifier ?? workspaceHolder.issueId;
-      const concurrentWorkspaceNote =
+      concurrentWorkspaceNote =
         `shared workspace is concurrently held by run ${workspaceHolder.runId} (issue ${holderIssueLabel}); ` +
         "expect concurrent mutations, coordinate via commits";
-      const appendConcurrentWorkspaceNote = (value: unknown) => {
-        const existing = typeof value === "string" ? value.trimEnd() : "";
-        return existing
-          ? `${existing}\n${concurrentWorkspaceNote}`
-          : concurrentWorkspaceNote;
-      };
-      context.paperclipTaskMarkdown = appendConcurrentWorkspaceNote(
-        context.paperclipTaskMarkdown,
-      );
-      context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
-        context.paperclipTaskMarkdownAssignment,
-      );
-      if (typeof context.paperclipTaskMarkdownCompact === "string") {
-        context.paperclipTaskMarkdownCompact =
-          appendConcurrentWorkspaceNote(
-            context.paperclipTaskMarkdownCompact,
-          );
-      }
-      if (typeof context.paperclipTaskMarkdownAssignmentCompact === "string") {
-        context.paperclipTaskMarkdownAssignmentCompact =
-          appendConcurrentWorkspaceNote(
-            context.paperclipTaskMarkdownAssignmentCompact,
-          );
-      }
       logger.info(
         {
           event: "shared_workspace_concurrent_dispatch",
@@ -678,5 +770,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     explicitTaskDirectory,
     useIsolatedTaskDirectory,
     detachedCrossStorageReview,
+    concurrentWorkspaceNote,
   };
 }

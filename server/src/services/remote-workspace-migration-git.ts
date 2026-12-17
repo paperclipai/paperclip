@@ -1,3 +1,4 @@
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -243,6 +244,7 @@ export async function inspectArchivedGitMigrationSource(db: Pick<Db, "select">, 
         && await physicalPath(sourcePath) === sourcePath) sourcePath = original;
     }
   }
+  if (originalLocalSource(workspace, sourcePath)) await assertRepositorySourceAllowed(workspace.repoUrl!);
   if (originalLocalSource(workspace, sourcePath) && (!projectWorkspace || projectWorkspace.repoUrl !== workspace.repoUrl
     || !originalDeletionReceipt(workspace, operation))) throw unavailable();
   await verifiedReceiptObjectSource(workspace, sourcePath, projectWorkspace?.cwd);

@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
 import { releaseProviderRecoveryTransfers } from "./provider-fresh-workspace.js";
-import { retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
+import { disambiguatePluginWorkspaceBranchName, replaceCollidingPluginWorkspaceReservation, retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
 import { randomUUID, createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import {
@@ -66,13 +66,6 @@ export async function pluginWorkspaceSupportsMergeAncestry(db: Db, workers: Work
   return selected.manifestJson.workspaceProvider?.supportsMergeAncestry !== false;
 }
 
-function disambiguatePluginWorkspaceBranchName(base: string, workspaceId: string): string {
-  const suffix = `-${workspaceId.slice(0, 8)}`;
-  const maxBaseLength = Math.max(1, 120 - suffix.length);
-  const trimmed = base.slice(0, maxBaseLength).replace(/[-/.]+$/, "") || "paperclip-work";
-  return `${trimmed}${suffix}`;
-}
-
 export async function preparePluginWorkspace(
   db: Db,
   workers: WorkspaceWorkers | undefined,
@@ -118,7 +111,7 @@ export async function preparePluginWorkspace(
     eq(executionWorkspaces.sourceIssueId, input.issueId!),
     sql`${executionWorkspaces.metadata}#>>'{workspaceProviderFresh,attemptId}' = ${input.fresh.attemptId}`,
   )).limit(1) : [];
-  const existing = input.fresh ? reservation : previous;
+  let existing = input.fresh ? reservation : previous;
   if (input.verifyExisting && (!existing || existing.metadata?.workspaceProviderRemoved === true ||
     existing.metadata?.workspaceProviderRestoration)) return null;
   const prior = existing ?? previous;
@@ -249,6 +242,12 @@ export async function preparePluginWorkspace(
       ),
     );
   if (!source) throw conflict("Workspace repository source is unavailable");
+  if (existing && !input.fresh && !input.verifyExisting && input.bindIssueWorkspace !== false
+    && existing.projectId === project.id && existing.projectWorkspaceId === source.id) {
+    existing = await replaceCollidingPluginWorkspaceReservation(db, existing, {
+      issueId: input.issueId, runId: input.runId, agentId: input.agentId, assertOwned: input.assertOwned,
+    });
+  }
   const sourceInput = (prior?.metadata?.workspaceProviderSource as
     | Extract<PluginWorkspaceOperation, { kind: "prepare" }>["source"]
     | undefined) ?? {

@@ -19,6 +19,8 @@ import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
+import { MarkdownRecordLink } from "./MarkdownRecordLink";
+import { parseRecordLinkHref } from "../lib/record-link";
 import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
@@ -908,6 +910,19 @@ function MarkdownBodyImpl({
         );
       }
 
+      const recordRef = parseRecordLinkHref(href);
+      if (recordRef) {
+        return (
+          <MarkdownRecordLink
+            parsed={recordRef}
+            title={anchorProps.title}
+            style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}
+          >
+            {linkChildren}
+          </MarkdownRecordLink>
+        );
+      }
+
       const parsed = href ? parseMentionChipHref(href) : null;
       if (parsed) {
         if (parsed.kind === "agent") {
@@ -976,7 +991,7 @@ function MarkdownBodyImpl({
         </span>
       );
     } else if (resolveImageSrc || onImageClick) {
-      map.img = ({ node: _node, src, alt, ...imgProps }) => {
+      map.img = ({ node: _node, src, alt, loading, decoding, ...imgProps }) => {
         const resolved = resolveImageSrc && src ? resolveImageSrc(src) : null;
         const finalSrc = resolved ?? src;
         const clickSrc = onImageClick ? safeNavigableUrl(finalSrc) : null;
@@ -985,6 +1000,9 @@ function MarkdownBodyImpl({
             {...imgProps}
             src={finalSrc}
             alt={alt ?? ""}
+            loading={loading ?? "lazy"}
+            decoding={decoding ?? "async"}
+            data-markdown-image="true"
             role={clickSrc ? "button" : undefined}
             tabIndex={clickSrc ? 0 : undefined}
             aria-label={clickSrc ? `Open image: ${alt || "Untitled image"}` : undefined}
