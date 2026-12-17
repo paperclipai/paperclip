@@ -267,5 +267,34 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=list", () =>
     expect((fullCatalog!.fileInventory as unknown[]).length).toBe(40);
     expect(fullCatalog!.description).toBe(longDescription);
     expect(fullCatalog!.attachedAgentCount).toBe(1);
+
+    // Server search on view=list&q=... matches words beyond the 280-char display truncation
+    // while still returning slim items (empty fileInventory + <= 280-char preview)
+    const tailNeedle = "needle-beyond-truncation-boundary";
+    const tailSkillId = randomUUID();
+    await ctx.db.insert(companySkills).values({
+      id: tailSkillId,
+      companyId: company.companyId,
+      key: `company/${company.companyId}/tail-search-skill`,
+      slug: "tail-search-skill",
+      name: "Tail Search Skill",
+      description: `${"Summary padding text ".repeat(25)} ${tailNeedle}`,
+      markdown: "# Tail",
+      sourceType: "managed",
+      trustLevel: "markdown_only",
+      compatibility: "compatible",
+      fileInventory: heavyInventory,
+      metadata: { sourceKind: "managed_local" },
+    });
+
+    const searchRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=list&q=${encodeURIComponent(tailNeedle)}`)
+      .expect(200);
+    const searchItems = searchRes.body as Array<Record<string, unknown>>;
+    expect(searchItems.map((item) => item.id)).toEqual([tailSkillId]);
+    expect(searchItems[0]!.fileInventory).toEqual([]);
+    expect(Array.from(searchItems[0]!.description as string).length).toBeLessThanOrEqual(
+      SKILL_LIST_DESCRIPTION_MAX_CHARS,
+    );
   }, 60_000);
 });

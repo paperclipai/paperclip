@@ -4020,6 +4020,16 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     error: string | null;
   }>({ open: false, catalogSkill: null, conflict: null, defaultSlug: null, defaultForce: false, defaultAction: "install", error: null });
   const [discoverySearch, setDiscoverySearch] = useState("");
+  const [debouncedDiscoverySearch, setDebouncedDiscoverySearch] = useState("");
+  useEffect(() => {
+    const trimmed = discoverySearch.trim();
+    if (!trimmed) {
+      setDebouncedDiscoverySearch("");
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedDiscoverySearch(trimmed), 200);
+    return () => clearTimeout(timer);
+  }, [discoverySearch]);
   const [discoverySort, setDiscoverySort] = useState<DiscoverySort>(collectionView === "authored" ? "recent" : "agents");
   const [createError, setCreateError] = useState<string | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
@@ -4230,6 +4240,26 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+  const skillsSearchQuery = useQuery({
+    queryKey: [
+      ...queryKeys.companySkills.list(selectedCompanyId ?? ""),
+      "list",
+      "search",
+      debouncedDiscoverySearch,
+    ],
+    queryFn: ({ signal }) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=list&q=${encodeURIComponent(debouncedDiscoverySearch)}`,
+        { signal },
+      ),
+    enabled: Boolean(selectedCompanyId && isDiscovery && debouncedDiscoverySearch),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const serverMatchedSkillIds = useMemo(
+    () => new Set((skillsSearchQuery.data ?? []).map((skill) => skill.id)),
+    [skillsSearchQuery.data],
+  );
   const skillFoldersQuery = useQuery({
     queryKey: queryKeys.folders.list(selectedCompanyId ?? "", "skill"),
     queryFn: () => foldersApi.list(selectedCompanyId!, "skill"),
@@ -4656,7 +4686,20 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       .map(([slug, count]) => ({ slug, count }))
       .sort((a, b) => b.count - a.count || a.slug.localeCompare(b.slug));
   }, [discoveryTabCards]);
-  const discoverySearchActive = discoverySearch.trim().length > 0;
+  const trimmedDiscoverySearch = discoverySearch.trim();
+  const discoverySearchActive = trimmedDiscoverySearch.length > 0;
+  const matchesDiscoveryCardSearch = useCallback(
+    (card: DiscoveryCard) => {
+      if (!discoverySearchActive) return true;
+      if (discoveryMatchesSearch(card, trimmedDiscoverySearch)) return true;
+      return Boolean(
+        card.skillId
+          && debouncedDiscoverySearch === trimmedDiscoverySearch
+          && serverMatchedSkillIds.has(card.skillId),
+      );
+    },
+    [debouncedDiscoverySearch, discoverySearchActive, serverMatchedSkillIds, trimmedDiscoverySearch],
+  );
   // Selecting a folder shows its whole subtree (folder + descendants), matching
   // the folder-browser model. `null` means no subtree constraint (All/Unfiled).
   const folderSubtreeIds = useMemo(() => {
@@ -4674,10 +4717,10 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         if (visibleFolderSelection === "unfiled" && card.folderId) return false;
         if (folderSubtreeIds && (!card.folderId || !folderSubtreeIds.has(card.folderId))) return false;
       }
-      return discoveryMatchesSearch(card, discoverySearch.trim());
+      return matchesDiscoveryCardSearch(card);
     });
     return sortDiscoveryCards(filtered, discoverySort, effectiveDiscoveryTab === "discover");
-  }, [discoverySearch, discoverySearchActive, discoverySort, discoveryTabCards, effectiveDiscoveryTab, folderSubtreeIds, visibleDiscoveryCategory, visibleFolderSelection]);
+  }, [discoverySearchActive, discoverySort, discoveryTabCards, effectiveDiscoveryTab, folderSubtreeIds, matchesDiscoveryCardSearch, visibleDiscoveryCategory, visibleFolderSelection]);
 
   const selectedCatalogSkill = catalogDetailQuery.data
     ?? (catalogListQuery.data ?? []).find((entry) => entry.id === selectedCatalogRef || entry.key === selectedCatalogRef)
@@ -5152,7 +5195,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     if (!skillFolderResult || effectiveDiscoveryTab !== "installed") return skillFolderResult;
     const scoped = discoveryTabCards.filter((card) => {
       if (visibleDiscoveryCategory && !card.categories.includes(visibleDiscoveryCategory)) return false;
-      return discoveryMatchesSearch(card, discoverySearch.trim());
+      return matchesDiscoveryCardSearch(card);
     });
     const direct = new Map<string, number>();
     let unfiled = 0;
@@ -5173,7 +5216,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         return { ...folder, itemCount };
       }),
     };
-  }, [discoverySearch, discoveryTabCards, effectiveDiscoveryTab, skillFolderResult, visibleDiscoveryCategory]);
+  }, [discoveryTabCards, effectiveDiscoveryTab, matchesDiscoveryCardSearch, skillFolderResult, visibleDiscoveryCategory]);
   const activeSkillFolderDisplayPath = useMemo(
     () => skillFolderDisplayPath(treeFromResult(skillFolderResult), activeDetail?.folderId),
     [skillFolderResult, activeDetail?.folderId],

@@ -781,7 +781,9 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
       const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
-        svc.list(companyId, parsedQuery, { slim: view === "list" }),
+        view === "list"
+          ? svc.list(companyId, parsedQuery, { slim: true })
+          : svc.list(companyId, parsedQuery),
       );
       if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
         emitSkillSearched({
