@@ -23,7 +23,7 @@ import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } 
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
-import { accessApi, evaluateBoardAccessPermission, type CurrentBoardAccess } from "@/api/access";
+import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
 import {
   boardAccessQueryOptions,
   hasBoardAccessPermissions,
@@ -370,17 +370,12 @@ export function AuditFeed({
   const boardAccessAuthoritative = hasBoardAccessPermissions(boardAccess.data);
   const boardAccessPending =
     boardAccess.isLoading || (boardAccess.isFetching && !boardAccessAuthoritative);
-  const boardAccessForPermission: CurrentBoardAccess | undefined =
-    boardAccess.data && boardAccessAuthoritative
-      ? {
-          user: null,
-          keyId: null,
-          source: boardAccess.data.source ?? "session",
-          ...boardAccess.data,
-        }
-      : undefined;
   const lacksAgentAuditPermission =
-    evaluateBoardAccessPermission(boardAccessForPermission, companyId, "audit:view_agent_actions") === "denied";
+    evaluateBoardAccessPermission(
+      boardAccessAuthoritative ? boardAccess.data : undefined,
+      companyId,
+      "audit:view_agent_actions",
+    ) === "denied";
   const lockedScopePresent = Boolean(lockedAgentId || lockedRunId || lockedEntity);
   const skipLockedDirectoryReads = Boolean(
     lockedScopePresent && (boardAccessPending || lacksAgentAuditPermission),
