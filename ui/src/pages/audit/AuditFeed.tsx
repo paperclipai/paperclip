@@ -806,10 +806,10 @@ export function AuditFeed({
             variant="outline"
             size="sm"
             onClick={() => {
-              if (feed.isFetching || feed.isFetchingNextPage) return;
+              if (feed.isFetching) return;
               void feed.fetchNextPage();
             }}
-            disabled={feed.isFetching || feed.isFetchingNextPage}
+            disabled={feed.isFetching}
           >
             {feed.isFetchingNextPage ? "Loading…" : "Load more"}
           </Button>

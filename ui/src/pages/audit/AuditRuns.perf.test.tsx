@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, CompactIssue, HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -371,7 +371,7 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     });
   });
 
-  it("disables background polling and guards Load more while runs are actively refetching", async () => {
+  it("does not poll in background when unfocused and guards Load more while runs are actively refetching", async () => {
     const allRuns = Array.from({ length: 100 }, (_, idx) => makeRun(idx));
     let resolveRefetch: ((rows: HeartbeatRun[]) => void) | undefined;
     let callCount = 0;
@@ -398,6 +398,18 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       (runsQuery?.options as { refetchIntervalInBackground?: boolean } | undefined)
         ?.refetchIntervalInBackground,
     ).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        focusManager.setFocused(false);
+        await vi.advanceTimersByTimeAsync(16_000);
+      });
+      expect(heartbeatsApi.list).toHaveBeenCalledTimes(1);
+    } finally {
+      focusManager.setFocused(true);
+      vi.useRealTimers();
+    }
 
     const findLoadMore = () =>
       Array.from(container.querySelectorAll("button")).find((btn) =>
@@ -465,6 +477,18 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       (routineRunsQuery?.options as { refetchIntervalInBackground?: boolean } | undefined)
         ?.refetchIntervalInBackground,
     ).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        focusManager.setFocused(false);
+        await vi.advanceTimersByTimeAsync(16_000);
+      });
+      expect(routinesApi.listRuns).toHaveBeenCalledTimes(1);
+    } finally {
+      focusManager.setFocused(true);
+      vi.useRealTimers();
+    }
 
     const findLoadMore = () =>
       Array.from(container.querySelectorAll("button")).find((btn) =>

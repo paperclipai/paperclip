@@ -130,7 +130,7 @@ function RoutineScopedRuns({
             variant="outline"
             size="sm"
             onClick={onLoadMore}
-            disabled={loadingMore || disableLoadMore}
+            disabled={disableLoadMore}
           >
             {loadingMore ? "Loading more…" : "Load more"}
           </Button>
