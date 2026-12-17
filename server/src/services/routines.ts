@@ -256,6 +256,17 @@ function getZonedMinuteParts(date: Date, timeZone: string) {
   };
 }
 
+function canMatchLocalDate(cron: ReturnType<typeof parseCron>, cursor: Date) {
+  const day = new Date(cursor);
+  for (const offset of [0, -1, 1]) {
+    day.setTime(cursor.getTime() + offset * 86_400_000);
+    if (cron.months.includes(day.getUTCMonth() + 1)
+      && cron.daysOfMonth.includes(day.getUTCDate())
+      && cron.daysOfWeek.includes(day.getUTCDay())) return true;
+  }
+  return false;
+}
+
 function matchesCronMinute(cron: ReturnType<typeof parseCron>, timeZone: string, date: Date) {
   if (timeZone === "UTC" && Number.isFinite(date.getTime()) && (
     !cron.minutes.includes(date.getUTCMinutes())
@@ -286,11 +297,19 @@ export function nextCronTickInTimeZone(expression: string, timeZone: string, aft
   const cursor = floorToMinute(after);
   cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
   const limit = 366 * 24 * 60 * 5;
-  for (let i = 0; i < limit; i += 1) {
+  for (let i = 0; i < limit;) {
+    if (timeZone !== "UTC" && (i === 0 || (cursor.getUTCHours() === 0 && cursor.getUTCMinutes() === 0))
+      && Number.isFinite(cursor.getTime()) && !canMatchLocalDate(cron, cursor)) {
+      const minutesLeft = 1440 - cursor.getUTCHours() * 60 - cursor.getUTCMinutes();
+      cursor.setUTCHours(24, 0, 0, 0);
+      i += minutesLeft;
+      continue;
+    }
     if (matchesCronMinute(cron, timeZone, cursor)) {
       return new Date(cursor.getTime());
     }
     cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+    i += 1;
   }
   return null;
 }

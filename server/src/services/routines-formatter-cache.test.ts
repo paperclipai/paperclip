@@ -7,6 +7,31 @@ describe("nextCronTickInTimeZone formatter caching", () => {
     vi.restoreAllMocks();
   });
 
+  it("bounds local formatting for an annual schedule outside UTC", () => {
+    const format = Intl.DateTimeFormat.prototype.formatToParts;
+    let calls = 0;
+    vi.spyOn(Intl.DateTimeFormat.prototype, "formatToParts").mockImplementation(function(this: Intl.DateTimeFormat, date) {
+      if (++calls > 3 * 1440) throw new Error("Formatted more than three candidate days");
+      return format.call(this, date);
+    });
+    const next = nextCronTickInTimeZone("0 12 1 1 *", "America/New_York", new Date("2026-01-04T12:00Z"));
+    expect(next?.toISOString()).toBe("2027-01-01T17:00:00.000Z");
+  });
+
+  it("ends an impossible local schedule at the search limit", () => {
+    expect(nextCronTickInTimeZone("0 12 31 2 *", "Asia/Tokyo", new Date("2026-01-01T12:34Z"))).toBeNull();
+  });
+
+  it.each([
+    ["Pacific/Kiritimati", "0 0 1 1 *", "2026-12-29T09:00Z", "2026-12-31T10:00:00.000Z"],
+    ["Pacific/Pago_Pago", "59 23 31 12 *", "2026-12-28T00:00Z", "2027-01-01T10:59:00.000Z"],
+    ["Asia/Kathmandu", "0 0 29 2 2", "2028-02-21T00:00Z", "2028-02-28T18:15:00.000Z"],
+    ["America/New_York", "30 1 * * 0", "2026-11-01T05:30Z", "2026-11-01T06:30:00.000Z"],
+    ["America/New_York", "30 2 * * 0", "2026-03-08T06:59Z", "2026-03-15T06:30:00.000Z"],
+  ])("keeps the next wall-clock match in %s for %s", (zone, expression, after, expected) => {
+    expect(nextCronTickInTimeZone(expression, zone, new Date(after))?.toISOString()).toBe(expected);
+  });
+
   it("parses a sparse schedule once instead of once per searched minute", () => {
     const parse = cron.parseCron;
     let parses = 0;
