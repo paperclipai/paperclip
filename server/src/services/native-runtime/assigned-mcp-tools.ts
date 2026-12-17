@@ -711,14 +711,18 @@ export async function createAssignedMcpTools(input: {
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
       const page: ToolDefinition[] = [];
       let nextOffset = offset;
-      // Authorize matches in windows rather than every match after the offset:
-      // a broad query over a large catalog would otherwise reauthorize hundreds
-      // of tools to return one page. Each window rechecks fresh grants, and at
-      // least one authorization runs so a revoked token still fails the search.
-      const windowSize = Math.max(SEARCH_AUTHORIZATION_WINDOW, limit * 2);
+      // Authorize a bounded first window rather than every match after the
+      // offset: a broad query over a large catalog would otherwise reauthorize
+      // hundreds of tools to return one page. If revocations leave the page
+      // short, authorize the whole remainder at once, so a search makes at most
+      // two gateway listings. At least one listing runs, so a revoked token
+      // still fails the search.
+      const firstWindowSize = Math.max(SEARCH_AUTHORIZATION_WINDOW, limit * 2);
       let pageClosed = false;
+      let firstWindow = true;
       do {
-        const window = matches.slice(nextOffset, nextOffset + windowSize);
+        const window = matches.slice(nextOffset, firstWindow ? nextOffset + firstWindowSize : matches.length);
+        firstWindow = false;
         const authorized = await authorizedTools(currentWorkMode, window.map(([, { tool }]) => tool));
         const authorizedNames = new Set(authorized.map(([name]) => name));
         for (const [name, entry] of window) {

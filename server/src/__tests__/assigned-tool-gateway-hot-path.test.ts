@@ -15,7 +15,9 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 
 type Db = ReturnType<typeof createDb>;
 
-const healthyRow = (checkedAgoMs: number, now: Date) => ({
+type HealthRow = Parameters<typeof isUnchangedRecentHealthyState>[0];
+
+const healthyRow = (checkedAgoMs: number, now: Date): HealthRow => ({
   healthStatus: "ok", healthMessage: "Remote MCP server responded to tools/call.", lastError: null,
   healthCheckedAt: new Date(now.getTime() - checkedAgoMs),
 });

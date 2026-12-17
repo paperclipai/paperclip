@@ -503,7 +503,7 @@ describe("assigned MCP runner tools", () => {
     expect(page.nextOffset).toBe(5);
     expect(candidateCounts()).toEqual([20]);
 
-    // Revoke the whole first window: the search keeps reading windows until the page fills.
+    // Revoke the whole first window: the search authorizes the remainder in one more listing.
     f.listToolsForNamedGateway.mockClear();
     f.listToolsForNamedGateway.mockResolvedValue(descriptors.slice(30));
     const later = await assigned.execute({ tool: searchName, arguments: { query: "action", limit: 5 } }) as { tools: Array<{ description: string }>; nextOffset: number };
@@ -511,7 +511,13 @@ describe("assigned MCP runner tools", () => {
     expect(later.tools[0]!.description).toContain("app.action_030");
     expect(later.nextOffset).toBe(35);
     expect(f.listToolsForNamedGateway.mock.calls.map(([input]) =>
-      (input as { candidateToolNames?: readonly string[] }).candidateToolNames?.length)).toEqual([20, 20]);
+      (input as { candidateToolNames?: readonly string[] }).candidateToolNames?.length)).toEqual([20, 280]);
+
+    // Losing every match still costs at most two listings.
+    f.listToolsForNamedGateway.mockClear();
+    f.listToolsForNamedGateway.mockResolvedValue([]);
+    await expect(assigned.execute({ tool: searchName, arguments: { query: "action", limit: 5 } })).resolves.toEqual({ tools: [], nextOffset: null });
+    expect(f.listToolsForNamedGateway).toHaveBeenCalledTimes(2);
 
     // A query without matches still reauthorizes once, so a revoked token fails the search.
     f.listToolsForNamedGateway.mockClear();
