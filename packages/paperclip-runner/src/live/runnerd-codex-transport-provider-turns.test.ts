@@ -235,22 +235,24 @@ it("ends a stopped turn once and before the next turn in every order of start, s
   const coreSpy = vi.spyOn(durableControlPlane, "DurablePrpControlPlane").mockImplementation(function (options) { return core = new OriginalCore(options); });
   const bundle = createCapabilityRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex, codexArgs: fakeCodexArgs(stateDirectory), stateDirectory });
   const delivered: Array<{ method: string; params: Record<string, any> }> = [];
+  let failure: unknown = null;
   try {
     await bundle.transport.request("thread/start", { cwd: tmpdir() });
     const reader = bundle.transport.notifications()[Symbol.asyncIterator]();
-    void (async () => { for (let next = await reader.next(); !next.done; next = await reader.next()) delivered.push(next.value); })().catch(() => undefined);
+    void (async () => { for (let next = await reader.next(); !next.done; next = await reader.next()) delivered.push(next.value); })().catch(error => { failure = error; });
     await new Promise(done => setTimeout(done, 100));
     const transport = bundle.transport as unknown as { options: Record<string, unknown> };
     transport.options = { ...transport.options, ...optedInClaude };
-    const { state } = core.store, window = () => core.store.state.committedEvents;
-    const commands = () => core.store.state.commands as unknown as Array<Record<string, unknown>>;
-    const changed = () => (core.store as unknown as { onChange: (() => void) | null }).onChange?.();
+    const liveStore = core.store as unknown as { onChange: (() => void) | null };
+    const state = structuredClone(core.store.state), window = state.committedEvents;
+    Object.defineProperty(core, "store", { configurable: true, value: { state } });
+    const commands = state.commands as unknown as Array<Record<string, unknown>>;
+    const changed = () => liveStore.onChange?.();
     const stored = (eventType: string, payload: Record<string, unknown>) =>
       ({ eventType, envelope: { runId: state.identity.runId, turnId: state.identity.turnId, payload: { eventType, turnId: state.identity.turnId, payload } } });
     const commit = (eventType: string, payload: Record<string, unknown>) => {
-      const sourceSeq = window().at(-1)!.sourceSeq + 1;
-      window().push({ ...stored(eventType, payload), sourceSeq, sourceEventId: `stopped-turn-${sourceSeq}`, priority: 1, deliveryCount: 1, logicalEffectCount: 1 });
-      core.store.state.ackedSourceSeq = sourceSeq;
+      const sourceSeq = window.at(-1)!.sourceSeq + 1;
+      window.push({ ...stored(eventType, payload), sourceSeq, sourceEventId: `stopped-turn-${sourceSeq}`, priority: 1, deliveryCount: 1, logicalEffectCount: 1 });
       changed();
     };
     const deliverAll = async (marker: string) => {
@@ -267,12 +269,12 @@ it("ends a stopped turn once and before the next turn in every order of start, s
       const events: Record<string, [string, Record<string, unknown>]> = { "turn start": ["turn.started", providerTurnStart(stopped)], resumed: ["session.resumed", {}], "next turn start": ["turn.started", providerTurnStart(next)] };
       const stop: Record<string, unknown> = { commandId: `stop-${index}`, controllerSeq: restoredStop ? 0 : 1_000_000, type: "turn.stop", payload: {}, status: "pending", result: null };
       const apply = (step: string) => {
-        if (step === "stop requested") restoredStop ? commands().unshift(stop) : commands().push(stop);
+        if (step === "stop requested") restoredStop ? commands.unshift(stop) : commands.push(stop);
         if (step === "stop confirmed") Object.assign(stop, { status: "completed", result: { result: { providerTurnId: stopped, status: "stopped", providerExitConfirmed: true } } });
       };
       const before = steps.slice(0, crashAt), from = delivered.length;
       const acknowledgedEvents = acknowledged ? before.filter(step => step in events) : [];
-      acknowledgedEvents.forEach((step, at) => Object.assign(window().at(at - acknowledgedEvents.length)!, stored(...events[step]!)));
+      acknowledgedEvents.forEach((step, at) => Object.assign(window.at(at - acknowledgedEvents.length)!, stored(...events[step]!)));
       before.forEach(apply);
       if (!acknowledged) for (const step of before) if (step in events) commit(...events[step]!);
       for (const step of steps.slice(crashAt + 1)) {
@@ -283,7 +285,7 @@ it("ends a stopped turn once and before the next turn in every order of start, s
       const endedEarlier = acknowledged && before.includes("next turn start");
       if (!endedEarlier) await vi.waitFor(() => expect(delivered.slice(from).map(({ method, params }) => `${method} ${params.turnId}`), steps.join(", ")).toContain(`turn/started ${next}`), { timeout: 5_000, interval: 2 });
       await deliverAll(`after-${index}`);
-      commands().splice(commands().indexOf(stop), 1);
+      commands.splice(commands.indexOf(stop), 1);
       const order = `${steps.join(", ")} (${acknowledged ? "acknowledged" : "not acknowledged"}, ${together ? "together" : "one at a time"})`;
       const turns = delivered.slice(from).filter(({ method }) => method === "turn/started" || method === "turn/completed").map(({ method, params }) => `${method} ${params.turnId}`);
       const ends = restoredStop && !endedEarlier;
@@ -292,7 +294,9 @@ it("ends a stopped turn once and before the next turn in every order of start, s
     }
     expect(Object.keys(actual)).toHaveLength(44);
     expect(actual).toEqual(expected);
+    expect(failure).toBeNull();
   } finally {
+    Reflect.deleteProperty(core, "store");
     coreSpy.mockRestore();
     await bundle.transport.close().catch(() => undefined);
     await rm(stateDirectory, { recursive: true, force: true });
