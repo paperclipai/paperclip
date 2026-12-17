@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   documentAnnotationCommentReactions,
@@ -18,7 +18,6 @@ import {
 import { notFound } from "../errors.js";
 
 export type ReactionViewer = { actorType: "agent" | "user"; actorId: string } | null | undefined;
-
 export type ListThreadOptions = {
   status?: "open" | "resolved" | "all";
   includeComments?: boolean;
@@ -56,6 +55,7 @@ type ReactionRow = {
   actorType: "agent" | "user";
   actorId: string;
 };
+type AggregatedReactionRow = Omit<ReactionRow, "commentId">;
 
 export function groupReactionSummaries(
   rows: ReactionRow[],
@@ -79,10 +79,7 @@ export function groupReactionSummaries(
     }
   }
   for (const [commentId, perComment] of grouped) {
-    byComment.set(
-      commentId,
-      DOCUMENT_ANNOTATION_COMMENT_REACTIONS.flatMap((reaction) => perComment.get(reaction) ?? []),
-    );
+    byComment.set(commentId, DOCUMENT_ANNOTATION_COMMENT_REACTIONS.flatMap((r) => perComment.get(r) ?? []));
   }
   return byComment;
 }
@@ -97,35 +94,35 @@ export async function loadCommentsWithReactionsForThreads(
   const r = documentAnnotationCommentReactions;
   const rows: Array<{
     comment: DocumentAnnotationComment;
-    reaction: { id: string; reaction: DocumentAnnotationCommentReactionName; actorType: "agent" | "user"; actorId: string } | null;
+    reactionRows: AggregatedReactionRow[] | string | null;
   }> = await dbOrTx
     .select({
       comment: commentSelect,
-      reaction: { id: r.id, reaction: r.reaction, actorType: r.actorType, actorId: r.actorId },
+      reactionRows: sql<AggregatedReactionRow[]>`coalesce((
+        select jsonb_agg(
+          jsonb_build_object('reaction', r.reaction, 'actorType', r.actor_type, 'actorId', r.actor_id)
+          order by r.created_at asc, r.id asc
+        )
+        from ${r} r
+        where r.comment_id = ${c}."id" and r.company_id = ${c}."company_id" and r.removed_at is null
+      ), '[]'::jsonb)`.as("reaction_rows"),
     })
     .from(c)
-    .leftJoin(r, and(eq(r.commentId, c.id), eq(r.companyId, c.companyId), isNull(r.removedAt)))
     .where(and(eq(c.companyId, companyId), inArray(c.threadId, threadIds)))
-    .orderBy(asc(c.createdAt), asc(c.id), asc(r.createdAt), asc(r.id));
+    .orderBy(asc(c.createdAt), asc(c.id));
 
-  const commentsById = new Map<string, DocumentAnnotationComment>();
   const reactionRows: ReactionRow[] = [];
   for (const row of rows) {
-    if (!commentsById.has(row.comment.id)) commentsById.set(row.comment.id, row.comment);
-    if (row.reaction?.id) {
-      reactionRows.push({
-        commentId: row.comment.id,
-        reaction: row.reaction.reaction,
-        actorType: row.reaction.actorType,
-        actorId: row.reaction.actorId,
-      });
+    const parsed: AggregatedReactionRow[] =
+      typeof row.reactionRows === "string"
+        ? (JSON.parse(row.reactionRows) as AggregatedReactionRow[])
+        : (row.reactionRows ?? []);
+    for (const entry of parsed) {
+      reactionRows.push({ commentId: row.comment.id, ...entry });
     }
   }
   const reactionsByComment = groupReactionSummaries(reactionRows, viewer);
-  return Array.from(commentsById.values(), (comment) => ({
-    ...comment,
-    reactions: reactionsByComment.get(comment.id) ?? [],
-  }));
+  return rows.map((row) => ({ ...row.comment, reactions: reactionsByComment.get(row.comment.id) ?? [] }));
 }
 
 async function finalizeThreadList(
@@ -148,10 +145,7 @@ async function finalizeThreadList(
     existing.push(comment);
     commentsByThread.set(comment.threadId, existing);
   }
-  return threads.map((thread) => ({
-    ...thread,
-    comments: commentsByThread.get(thread.id) ?? [],
-  }));
+  return threads.map((thread) => ({ ...thread, comments: commentsByThread.get(thread.id) ?? [] }));
 }
 
 export async function listThreadsForIssueDocumentRead(
