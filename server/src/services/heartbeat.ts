@@ -2248,6 +2248,7 @@ export function heartbeatService(
           await preserveNativeFailedWorkspace(db, failureRun, {
             allowPreterminal: true,
             restartRecovery: runOptions.nativeRestartRecovery,
+            resumeLeaseOwner: runOptions.nativeLeaseOwner,
           });
         } catch (recoveryError) {
           if (recoveryError instanceof NativeWorkspaceFinalizationBusyError) nativeOwnershipHeld = true;
@@ -4305,6 +4306,10 @@ export function heartbeatService(
               identityRedactor, readFailureReportSecrets,
             });
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
+          } else {
+            logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),
+              stack: outerErr instanceof Error ? outerErr.stack : undefined }), nativeOwnershipHeld },
+            "native run setup failure left to the owner that holds the run");
           }
         }
         // A failed re-preparation must not keep its recovery claim open.

@@ -26,6 +26,13 @@ export function sameRunResumeClaimEntry(input: {
   };
 }
 
+export function isUnstartedSameRunResume(coordinator: {
+  attempt: number; recoveryHistory: ReadonlyArray<Record<string, unknown>> | null;
+}): boolean {
+  const last = coordinator.recoveryHistory?.at(-1);
+  return last?.disposition === SAME_RUN_RESUME_DISPOSITION && last.providerAttempt === coordinator.attempt;
+}
+
 export type ScheduledResumeContinuationRefusal =
   | "restart_recovery_claim"
   | "remote_target"
