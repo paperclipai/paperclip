@@ -54,6 +54,7 @@ import {
 import { RecordTableView } from "@/components/records/RecordTableView";
 import { RecordViewSettingsPopover } from "@/components/records/RecordViewSettingsPopover";
 import {
+  RECORD_URL_FILTER_OVERRIDE_PARAM,
   RECORD_URL_FILTER_PARAM,
   buildRecordBreadcrumbs,
   getRecordRelationItems,
@@ -188,12 +189,17 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const savedViews = database?.views ?? [];
 
   const syncViewInUrl = useCallback(
-    (viewToken: string, replace: boolean) => {
+    (viewToken: string, replace: boolean, clearFilterOverride = false) => {
       setSearchParams(
         (prev) => {
-          if (prev.get("view") === viewToken) return prev;
+          const hasOverrideToClear =
+            clearFilterOverride && prev.has(RECORD_URL_FILTER_OVERRIDE_PARAM);
+          if (prev.get("view") === viewToken && !hasOverrideToClear) return prev;
           const next = new URLSearchParams(prev);
           next.set("view", viewToken);
+          if (clearFilterOverride) {
+            next.delete(RECORD_URL_FILTER_OVERRIDE_PARAM);
+          }
           return next;
         },
         { replace },
@@ -215,7 +221,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         setPendingUrlView(null);
       }
       persistLastRecordDatabaseView(databaseId, viewToken);
-      syncViewInUrl(viewToken, options?.replaceUrl ?? false);
+      syncViewInUrl(viewToken, options?.replaceUrl ?? false, true);
     },
     [syncViewInUrl, urlViewParam],
   );
@@ -293,6 +299,8 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [activeOverrides?.filters, activeSavedView?.filters],
   );
 
+  const urlFilterOverride = searchParams.get(RECORD_URL_FILTER_OVERRIDE_PARAM) === "1";
+
   const urlFilters = useMemo(
     () =>
       parseRecordFiltersFromSearchParams(
@@ -303,12 +311,20 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   );
 
   const filters = useMemo(
-    () => mergeRecordFilterClauses(baseFilters, urlFilters, activeColumns),
-    [activeColumns, baseFilters, urlFilters],
+    () =>
+      urlFilterOverride
+        ? urlFilters
+        : mergeRecordFilterClauses(baseFilters, urlFilters, activeColumns),
+    [activeColumns, baseFilters, urlFilterOverride, urlFilters],
   );
 
   const syncFiltersInUrl = useCallback(
-    (nextUrlFilters: readonly RecordFilterClause[], replace = false) => {
+    (
+      nextUrlFilters: readonly RecordFilterClause[],
+      options?: { replace?: boolean; overrideBaseFilters?: boolean },
+    ) => {
+      const replace = options?.replace ?? false;
+      const overrideBaseFilters = options?.overrideBaseFilters ?? false;
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
@@ -318,6 +334,11 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
               RECORD_URL_FILTER_PARAM,
               serializeRecordFilterClause(clause),
             );
+          }
+          if (overrideBaseFilters) {
+            next.set(RECORD_URL_FILTER_OVERRIDE_PARAM, "1");
+          } else {
+            next.delete(RECORD_URL_FILTER_OVERRIDE_PARAM);
           }
           return next.toString() === prev.toString() ? prev : next;
         },
@@ -498,26 +519,32 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [hydratedRelationLabels, relationFilterIds],
   );
 
-  const relationRecordQueries = useQueries({
+  const fetchedRelationLabelSignature = useQueries({
     queries: unresolvedRelationIds.map((id) => ({
       queryKey: queryKeys.records.detail(selectedCompanyId ?? "", id),
       queryFn: ({ signal }: { signal: AbortSignal }) =>
         recordsApi.getRecord(selectedCompanyId!, id, { signal }),
       enabled: Boolean(selectedCompanyId && isViewReady && !recordsQuery.isLoading),
       staleTime: 5 * 60_000,
-      retry: false,
     })),
+    combine: (results) => {
+      const pairs: [string, string][] = [];
+      for (let i = 0; i < unresolvedRelationIds.length; i += 1) {
+        const title = results[i]?.data?.title;
+        if (title) pairs.push([unresolvedRelationIds[i]!, title]);
+      }
+      return pairs.length === 0 ? "" : JSON.stringify(pairs);
+    },
   });
 
   const relationFilterLabels = useMemo(() => {
-    if (relationRecordQueries.length === 0) return hydratedRelationLabels;
+    if (!fetchedRelationLabelSignature) return hydratedRelationLabels;
     const map = new Map(hydratedRelationLabels);
-    unresolvedRelationIds.forEach((id, idx) => {
-      const title = relationRecordQueries[idx]?.data?.title;
-      if (title) map.set(id, title);
-    });
+    for (const [id, title] of JSON.parse(fetchedRelationLabelSignature) as [string, string][]) {
+      map.set(id, title);
+    }
     return map;
-  }, [hydratedRelationLabels, relationRecordQueries, unresolvedRelationIds]);
+  }, [fetchedRelationLabelSignature, hydratedRelationLabels]);
 
   const breadcrumbs = useMemo(
     () =>
@@ -783,26 +810,24 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const handleFiltersChange = useCallback(
     (nextFilters: RecordFilterClause[]) => {
-      if (urlFilters.length > 0) {
+      if (urlFilters.length > 0 || urlFilterOverride) {
         const nextKeys = new Set(
           nextFilters.map((clause) => recordFilterClauseKey(clause, activeColumns)),
         );
-        const remainingBaseFilters = baseFilters.filter((clause) =>
+        const allBasePresent = baseFilters.every((clause) =>
           nextKeys.has(recordFilterClauseKey(clause, activeColumns)),
         );
-        const remainingBaseKeys = new Set(
-          remainingBaseFilters.map((clause) =>
-            recordFilterClauseKey(clause, activeColumns),
-          ),
+        if (!allBasePresent && baseFilters.length > 0) {
+          syncFiltersInUrl(nextFilters, { overrideBaseFilters: true });
+          return;
+        }
+        const baseKeys = new Set(
+          baseFilters.map((clause) => recordFilterClauseKey(clause, activeColumns)),
         );
         const nextUrlFilters = nextFilters.filter(
-          (clause) =>
-            !remainingBaseKeys.has(recordFilterClauseKey(clause, activeColumns)),
+          (clause) => !baseKeys.has(recordFilterClauseKey(clause, activeColumns)),
         );
-        syncFiltersInUrl(nextUrlFilters, false);
-        if (remainingBaseFilters.length !== baseFilters.length) {
-          patchLocalOverrides({ filters: remainingBaseFilters });
-        }
+        syncFiltersInUrl(nextUrlFilters, { overrideBaseFilters: false });
         return;
       }
 
@@ -822,6 +847,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       patchLocalOverrides,
       syncFiltersInUrl,
       updateViewMutation,
+      urlFilterOverride,
       urlFilters.length,
     ],
   );

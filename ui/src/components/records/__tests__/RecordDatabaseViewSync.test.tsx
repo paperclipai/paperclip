@@ -262,6 +262,24 @@ describe("URL record filter serialization and parsing", () => {
       config: {},
       position: 3,
     },
+    {
+      ...SAMPLE_DATABASE.columns[0]!,
+      id: "col-due-date",
+      key: "dueDate",
+      name: "Due Date",
+      kind: "date" as const,
+      config: {},
+      position: 4,
+    },
+    {
+      ...SAMPLE_DATABASE.columns[0]!,
+      id: "col-campaign",
+      key: "campaign",
+      name: "Campaign",
+      kind: "relation" as const,
+      config: { cardinality: "one" as const },
+      position: 5,
+    },
   ];
 
   it("round-trips scalar, colon-containing, unary, and array filter clauses", () => {
@@ -271,6 +289,8 @@ describe("URL record filter serialization and parsing", () => {
       { field: "score", operator: "gte" as const, value: 42 },
       { field: "published", operator: "eq" as const, value: true },
       { field: "hasLinkedTasks", operator: "eq" as const, value: false },
+      { field: "createdAt", operator: "gte" as const, value: "2026-12-01T00:00:00Z" },
+      { field: "dueDate", operator: "contains" as const, value: "2026-12" },
       { field: "status", operator: "is_not_empty" as const },
       { field: "status", operator: "in" as const, value: ["ready", "draft"] },
     ];
@@ -286,12 +306,19 @@ describe("URL record filter serialization and parsing", () => {
     expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columns)).toEqual(clauses);
   });
 
-  it("ignores malformed or unknown-column filter params and deduplicates merged filters", () => {
+  it("ignores malformed, unsupported-operator, invalid-date, or unknown-column filter params and deduplicates merged filters", () => {
     expect(parseRecordFilterParam("bad", columns)).toBeNull();
     expect(parseRecordFilterParam("status:unknown_op:ready", columns)).toBeNull();
     expect(parseRecordFilterParam("nonexistent:eq:foo", columns)).toBeNull();
     expect(parseRecordFilterParam("score:gt:not-a-number", columns)).toBeNull();
     expect(parseRecordFilterParam("status:eq:", columns)).toBeNull();
+    expect(parseRecordFilterParam("hasLinkedTasks:contains:true", columns)).toBeNull();
+    expect(parseRecordFilterParam("published:gt:true", columns)).toBeNull();
+    expect(parseRecordFilterParam("score:contains:42", columns)).toBeNull();
+    expect(parseRecordFilterParam("campaign:gt:rec-1", columns)).toBeNull();
+    expect(parseRecordFilterParam("createdAt:eq:not-a-date", columns)).toBeNull();
+    expect(parseRecordFilterParam("createdAt:contains:2026", columns)).toBeNull();
+    expect(parseRecordFilterParam("dueDate:gte:not-a-date", columns)).toBeNull();
 
     const merged = mergeRecordFilterClauses(
       [{ field: "col-status", operator: "eq", value: "ready" }],
@@ -1255,5 +1282,117 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     expect(mockRecordsApi.getRecord).toHaveBeenCalledWith("company-1", campaignId, {
       signal: expect.any(AbortSignal),
     });
+  });
+
+  it("persists removal of a saved-view base filter in the URL via filterOverride so reloads keep the same rows", async () => {
+    const campaignId = "cbe28d5d-a122-41d3-b04d-1381c3cfee15";
+    const readyView: RecordView = {
+      ...TABLE_VIEW,
+      id: "view-assets-ready",
+      databaseId: "db-assets",
+      filters: [{ field: "status", operator: "eq", value: "ready" }],
+    };
+    const assetsDb: RecordDatabaseDetailDto = {
+      ...SAMPLE_DATABASE,
+      id: "db-assets",
+      path: "marketing/assets",
+      name: "Assets",
+      singularName: "Asset",
+      columns: [
+        ...SAMPLE_DATABASE.columns,
+        {
+          id: "col-asset-campaign",
+          companyId: "company-1",
+          databaseId: "db-assets",
+          key: "campaign",
+          name: "Campaign",
+          description: null,
+          kind: "relation",
+          config: { cardinality: "one" },
+          required: false,
+          position: 1,
+          relationTargetDatabaseId: "db-campaigns",
+          relationTargetDatabasePath: "marketing/campaigns",
+          relationTargetDatabaseName: "Campaigns",
+          pairedColumnId: "col-camp-assets",
+          pairedColumnKey: "assets",
+          isCanonicalEdgeOwner: false,
+          archivedAt: null,
+          createdAt: "2026-12-10T00:00:00.000Z",
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+      ],
+      views: [readyView],
+    };
+
+    mockRecordsApi.getDatabase.mockResolvedValue(assetsDb);
+    mockRecordsApi.queryRecords.mockResolvedValue({ records: [], nextCursor: null });
+    mockRecordsApi.getRecord.mockResolvedValue({
+      id: campaignId,
+      companyId: "company-1",
+      databaseId: "db-campaigns",
+      title: "Slack Launch Campaign",
+      properties: {},
+      generation: 1,
+    });
+    mockRecordsApi.updateView.mockClear();
+
+    const mountAt = async (entry: string) => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[entry]}>
+              <LocationObserver />
+              <Routes>
+                <Route
+                  path="/records/*"
+                  element={<RecordDatabaseDetail databasePath="marketing/assets" />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+      await flushTicks();
+    };
+
+    await mountAt(
+      `/records/marketing/assets?view=${readyView.id}&filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
+    );
+
+    // Remove the saved-view "Status" filter while the campaign URL filter is active
+    const removeStatusBtn = container.querySelector(
+      'button[aria-label="Remove filter on Status"]',
+    ) as HTMLButtonElement | null;
+    expect(removeStatusBtn).not.toBeNull();
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      removeStatusBtn!.click();
+    });
+    await flushTicks();
+
+    const updatedParams = new URLSearchParams(latestSearch);
+    expect(updatedParams.get("filterOverride")).toBe("1");
+    expect(updatedParams.getAll("filter")).toEqual([`campaign:eq:${campaignId}`]);
+    expect(mockRecordsApi.updateView).not.toHaveBeenCalled();
+
+    // Remount (simulate reload/share of the updated URL): Status filter stays removed
+    const sharedUrl = `/records/marketing/assets${latestSearch}`;
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    mockRecordsApi.queryRecords.mockClear();
+    await mountAt(sharedUrl);
+
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "marketing/assets",
+      expect.objectContaining({
+        filters: [{ field: "campaign", operator: "eq", value: campaignId }],
+      }),
+      { signal: expect.any(AbortSignal) },
+    );
   });
 });
