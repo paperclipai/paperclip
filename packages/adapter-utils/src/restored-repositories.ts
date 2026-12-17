@@ -331,6 +331,7 @@ type PlanInput = {
   isRemoved: (relative: string) => boolean;
   limits?: Partial<RestoredSettingsLimits>;
   runDir?: string;
+  publishedDir?: string;
 };
 
 export async function planRestoredRepositories(input: PlanInput): Promise<RestoredRepositoryPlan> {
@@ -700,7 +701,7 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
         const { relative, entry } = back;
         const target = entry.kind === "file" ? inWorkspace((await readPointer(entry)).target ?? "", entry) : null;
         const place = target === null ? null : await view.locate(directory, target);
-        if (place?.inside) rewritten.set(relative, `${path.join(root, place.inside)}\n`);
+        if (place?.inside) rewritten.set(relative, `${path.join(input.publishedDir ?? root, place.inside)}\n`);
       }
       if (common !== null && ((await named(common, "objects")).length === 0 || (await named(common, "refs")).length === 0)) return;
       const roots: Array<{ directory: string; name: string }> = [];

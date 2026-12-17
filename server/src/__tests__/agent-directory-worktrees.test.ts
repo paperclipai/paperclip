@@ -86,7 +86,7 @@ describe.skipIf(!support.supported)("Git worktrees in the folder of an agent", (
     await fs.rm(home, { recursive: true, force: true });
   });
 
-  async function start(transport: "sandbox" | "ssh") {
+  async function start(transport: "sandbox" | "ssh", failNotices = false) {
     const environmentId = randomUUID(), leaseId = randomUUID(), runId = randomUUID();
     const remoteCwd = path.join(home, `remote-${runId}`);
     await fs.mkdir(remoteCwd, { recursive: true });
@@ -98,7 +98,7 @@ describe.skipIf(!support.supported)("Git worktrees in the folder of an agent", (
         remoteWorkspacePath: remoteCwd, privateKey: null, knownHosts: null, strictHostKeyChecking: false } };
     const notices: string[] = [];
     const copies = agentInstructionWorkingCopyService(db);
-    const copy = (await copies.prepare({ companyId, agentId, runId, cwd: home, target, onNotice: async (message) => { notices.push(message); } }))!;
+    const copy = (await copies.prepare({ companyId, agentId, runId, cwd: home, target, onNotice: async (message) => { notices.push(message); if (failNotices) throw new Error("no log"); } }))!;
     expect(copy.state).toBe("prepared");
     const save = async () => expect((await copies.collectStopped({ companyId, runId, target }))).toMatchObject({ state: "saved", errorCode: null });
     return { directory: copy.executionRoot, remoteCwd, notices, save };
@@ -122,6 +122,18 @@ describe.skipIf(!support.supported)("Git worktrees in the folder of an agent", (
     expect(await prune(second.directory)).toBe("first in tree");
     await fs.rename(`${root}-away`, root);
     expect(second.notices).toEqual([]);
+  }, 60_000);
+
+  it.each((["sandbox", "ssh"] as const).flatMap((transport) => [false, true].map((failNotices) => ({ transport, failNotices }))))("keep the local hooks, and the run says which changes stay out ($transport, the log fails: $failNotices)", async ({ transport, failNotices }) => {
+    const run = await start(transport, failNotices);
+    await git("init", "-q", "--template=", path.join(run.directory, "project"));
+    await fs.mkdir(path.join(run.directory, "project/.git/hooks"));
+    await fs.writeFile(path.join(run.directory, "project/.git/hooks/pre-commit"), "example");
+    await fs.writeFile(path.join(run.directory, "project/notes.txt"), "notes");
+    await run.save();
+    expect(await fs.readFile(path.join(root, "project/notes.txt"), "utf8")).toBe("notes");
+    await expect(fs.lstat(path.join(root, "project/.git/hooks"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(run.notices).toEqual([expect.stringContaining('"project/.git/hooks"')]);
   }, 60_000);
 
   it.each((["sandbox", "ssh"] as const).flatMap((transport) => (["file", "folder"] as const).map((kind) => ({ transport, kind }))))("do not stop a start when a path $kind is read-only ($transport)", async ({ transport, kind }) => {

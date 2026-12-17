@@ -50,7 +50,6 @@ import {
   type StartupTracer,
 } from "./acpx-engine/startup-timing.js";
 import type { RunProcessResult } from "./server-utils.js";
-import { worktreePathCommands } from "./worktree-run-paths.js";
 
 function toArrayBuffer(bytes: Buffer): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
@@ -659,7 +658,6 @@ describe("sandbox managed runtime", () => {
     const server = path.join(rootDir, "server"), previous = path.join(rootDir, "previous");
     await rename(remote, previous);
     const fresh = await prepare(false);
-    for (const command of await worktreePathCommands({ localDir: local, runDir: remote, entries: fresh.workspaceSyncSnapshot!.baseline.entries })) await execFile("sh", ["-c", command]);
     await rename(local, server);
     await git(path.join(remote, "project"), ["worktree", "prune"]);
     expect(await git(path.join(remote, "project"), ["worktree", "list", "--porcelain"])).toContain(`worktree ${path.join(remote, "tree")}`);

@@ -15,7 +15,7 @@ import {
 } from "./sandbox-managed-runtime.js";
 import { captureDirectorySnapshot, type DirectorySnapshot } from "./workspace-restore-merge.js";
 import type { RuntimeProgressSink } from "./runtime-progress.js";
-import { WORKTREE_PATHS_FAILED, WORKTREE_PATHS_FAILED_MESSAGE, worktreePathCommands } from "./worktree-run-paths.js";
+import { pointWorktreesToRun } from "./worktree-run-paths.js";
 
 // The fixed heavy-directory excludes every referenced project drops,
 // regardless of its ignore resolution. A `git`-resolved project additionally
@@ -184,12 +184,8 @@ export async function prepareRemoteManagedRuntime(input: {
       })
     : null;
   if (baselineSnapshot && !preparedWorkspace?.gitBacked) {
-    for (const command of await worktreePathCommands({ localDir: input.workspaceLocalDir, runDir: workspaceRemoteDir, entries: baselineSnapshot.entries })) {
-      await runSshCommand(input.spec, command, { timeoutMs: 15_000 }).catch(async (error: { code?: unknown }) => {
-        if (error.code !== WORKTREE_PATHS_FAILED) throw error;
-        await input.onProgress?.(`[paperclip] ${WORKTREE_PATHS_FAILED_MESSAGE}\n`);
-      });
-    }
+    await pointWorktreesToRun({ localDir: input.workspaceLocalDir, runDir: workspaceRemoteDir, entries: baselineSnapshot.entries, onNotice: input.onProgress,
+      run: (command) => runSshCommand(input.spec, command, { timeoutMs: 15_000 }) });
   }
   const repositoryBaselines: Array<{ path: string; baselineSnapshot: DirectorySnapshot }> = [];
   for (const repository of projectRepositories) {

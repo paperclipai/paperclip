@@ -800,6 +800,7 @@ export async function mergeDirectoryWithBaseline(input: {
   snapshots?: { source: DirectorySnapshot; current?: DirectorySnapshot };
   checkRepositories: boolean;
   runDir?: string;
+  publishedDir?: string;
   repositoryLimits?: Partial<RestoredSettingsLimits>;
   onRepositoryFilesLeftOut?: (message: string, changes: RestoredRepositoryChanges) => void | Promise<void>;
 }): Promise<void> {
@@ -823,7 +824,7 @@ export async function mergeDirectoryWithBaseline(input: {
           if (conflicts.length) throw new DirectoryMergeConflict(conflicts);
         }
         const plan = input.checkRepositories ? await planRestoredRepositories({
-          sourceDir: input.sourceDir, targetDir: canonicalTargetDir, source: source.entries, local: current.entries, limits: input.repositoryLimits, runDir: input.runDir,
+          sourceDir: input.sourceDir, targetDir: canonicalTargetDir, source: source.entries, local: current.entries, limits: input.repositoryLimits, runDir: input.runDir, publishedDir: input.publishedDir,
           isChanged: (relative) => !entriesMatch(input.baseline.entries.get(relative), source.entries.get(relative)),
           isRemoved: (relative) => !source.entries.has(relative) && entriesMatch(current.entries.get(relative), input.baseline.entries.get(relative)),
         }) : null;

@@ -38,7 +38,20 @@ describe("worktree paths for a run", () => {
       await put(`workspace/project/.git/worktrees/${name(index)}/gitdir`, `${index % 3 ? localDir : "/earlier/folder"}/${name(index)}/.git\n`);
     }
     expect((await prepare()).length).toBeGreaterThan(1);
+    for (let index = 0; index < 60; index += 1) expect(await read(`${name(index)}/.git`)).toBe(`gitdir: ../project/.git/worktrees/${name(index)}\n`);
     for (let index = 0; index < 60; index += 1) expect(await read(`project/.git/worktrees/${name(index)}/gitdir`)).toBe(`${runDir}/${name(index)}/.git\n`);
+  });
+
+  it("let Git use a worktree in the run when the workspace has only absolute paths and is not there", async () => {
+    const git = async (...args: string[]) => (await promisify(execFile)("git", ["-c", "user.name=Example", "-c", "user.email=example@example.test", ...args])).stdout.trim();
+    await git("init", "-q", path.join(localDir, "project"));
+    await git("-C", path.join(localDir, "project"), "commit", "-q", "--allow-empty", "-m", "first");
+    await git("-C", path.join(localDir, "project"), "worktree", "add", "-q", "-b", "other", path.join(localDir, "nested/tree"));
+    await fs.writeFile(path.join(localDir, "nested/tree/.git"), `gitdir: ${localDir}/project/.git/worktrees/tree\n`);
+    await prepare();
+    await fs.rename(localDir, path.join(root, "away"));
+    await git("-C", path.join(runDir, "project"), "worktree", "prune");
+    expect(await git("-C", path.join(runDir, "nested/tree"), "log", "-1", "--format=%s")).toBe("first");
   });
 
   it("stay as they are when the worktree is elsewhere, a link, too large or not a worktree", async () => {

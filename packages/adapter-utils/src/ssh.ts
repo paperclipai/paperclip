@@ -2099,6 +2099,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
   baselineSnapshot?: DirectorySnapshot;
   restoreGitHistory?: boolean;
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   repositories?: Array<{ path: string; baselineSnapshot?: DirectorySnapshot }>;
 }): Promise<void> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
@@ -2129,6 +2130,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
       baselineSnapshot: repository.baselineSnapshot,
       restoreGitHistory: input.restoreGitHistory,
       onProgress: input.onProgress,
+      onNotice: input.onNotice,
       progressLabel: repository.path,
     });
   }
@@ -2139,6 +2141,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
     baselineSnapshot: input.baselineSnapshot,
     restoreGitHistory: input.restoreGitHistory,
     onProgress: input.onProgress,
+    onNotice: input.onNotice,
     progressLabel: "workspace",
     hasProjectRepositories: repositories.length > 0,
   });
@@ -2151,6 +2154,7 @@ async function restoreWorkspaceRootFromSsh(input: {
   baselineSnapshot?: DirectorySnapshot;
   restoreGitHistory?: boolean;
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   progressLabel: string;
   hasProjectRepositories?: boolean;
 }): Promise<void> {
@@ -2185,7 +2189,7 @@ async function restoreWorkspaceRootFromSsh(input: {
         targetDir: input.localDir,
         checkRepositories: true,
         runDir: remoteDir,
-        onRepositoryFilesLeftOut: (message) => input.onProgress?.(message),
+        onRepositoryFilesLeftOut: (message) => (input.onNotice ?? input.onProgress)?.(message),
         // Git history advances via integrateImportedGitHead; the working tree
         // still comes from the remote file snapshot so dirty remote edits win.
         beforeApply: importedHead
@@ -2244,7 +2248,7 @@ async function restoreWorkspaceRootFromSsh(input: {
       targetDir: input.localDir,
       checkRepositories: true,
       runDir: remoteDir,
-      onRepositoryFilesLeftOut: (message) => input.onProgress?.(message),
+      onRepositoryFilesLeftOut: (message) => (input.onNotice ?? input.onProgress)?.(message),
     });
   } finally {
     await disposeDirectorySnapshot(baseline);

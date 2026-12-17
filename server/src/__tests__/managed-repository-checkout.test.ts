@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
-import { cp, mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, symlink } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rename, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +21,19 @@ async function fixture() {
   return { root, source, target: path.join(root, "target") };
 }
 describe("atomic managed repository publication", () => {
+  it("keeps a worktree of a nested repository in use after the checkout is in place", async () => {
+    const { root, source, target } = await fixture();
+    const folder = await realpath(source);
+    const git = async (...args: string[]) => (await execFile("git", ["-c", "user.name=Example", "-c", "user.email=example@example.test", ...args])).stdout.trim();
+    await git("init", "-q", path.join(folder, "nested"));
+    await git("-C", path.join(folder, "nested"), "commit", "-q", "--allow-empty", "-m", "first");
+    await git("-C", path.join(folder, "nested"), "worktree", "add", "-q", "-b", "other", path.join(folder, "tree"));
+    await materializeManagedProjectWorkspace(target, { repoUrl: "https://example.test/repo.git", localSource: folder });
+    await rename(source, path.join(root, "away"));
+    await git("-C", path.join(target, "nested"), "worktree", "prune");
+    expect(await readFile(path.join(target, "nested/.git/worktrees/tree/gitdir"), "utf8")).toBe(`${target}/tree/.git\n`);
+    expect(await git("-C", path.join(target, "tree"), "log", "-1", "--format=%s")).toBe("first");
+  });
   it("keeps managed repositories separate without requiring Git or touching an ancestor", async () => {
     const { source, target } = await fixture();
     await mkdir(target);

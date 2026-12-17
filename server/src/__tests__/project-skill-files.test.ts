@@ -530,7 +530,7 @@ describe.skipIf(!support.supported)("project skill files", () => {
       await fs.rm(incoming(), { recursive: true, force: true });
       await fs.cp(taskWorkspace, incoming(), { recursive: true, verbatimSymlinks: true });
       await replace(path.join(incoming(), "alias"), target);
-      await mergeDirectoryWithBaseline({ baseline, sourceDir: incoming(), targetDir: taskWorkspace });
+      await mergeDirectoryWithBaseline({ baseline, sourceDir: incoming(), targetDir: taskWorkspace, checkRepositories: true });
       expect(await fs.readlink(path.join(taskWorkspace, "alias"))).toBe(target);
     };
     const importFrom = async (source: string) => {
