@@ -79,7 +79,7 @@ export async function loadActiveColumnsForDatabase(
     .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt));
 }
 
-async function loadHydratedRelationsForRecords(params: {
+export async function loadHydratedRelationsForRecords(params: {
   tx: DbOrTx;
   companyId: string;
   recordIds: readonly string[];
@@ -297,7 +297,7 @@ async function loadHydratedRelationsForRecords(params: {
   return result;
 }
 
-async function buildVisibleLinkedIssueJoinCondition(
+export async function buildVisibleLinkedIssueJoinCondition(
   tx: DbOrTx,
   companyId: string,
   actor?: RecordServiceActor,
@@ -312,7 +312,7 @@ async function buildVisibleLinkedIssueJoinCondition(
   );
 }
 
-function projectHydratedCompanyRecord(params: {
+export function projectHydratedCompanyRecord(params: {
   row: CompanyRecordRow;
   databasePath: string;
   activeColumns: readonly RecordColumnRow[];

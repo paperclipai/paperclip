@@ -19,6 +19,7 @@ import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import {
   clearDeclaredAgentSlotActivationsCache,
   DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+  preloadDeclaredAgentSlotActivations,
   readIssuePluginChatEmbeds,
 } from "../services/plugin-task-panels.js";
 import { externalObjectService } from "../services/external-objects.js";
@@ -70,7 +71,7 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     const { observed, queries } = createObservedDb();
     const cacheTtlMs = DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS;
 
-    expect(cacheTtlMs).toBeGreaterThan(0);
+    expect(cacheTtlMs).toBeGreaterThanOrEqual(60_000);
 
     // Cold read with 0 chatEmbed plugins: 1 lean plugins query projecting only ->'ui'->'slots'
     queries.length = 0;
@@ -177,12 +178,30 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     expect(queries).toHaveLength(2);
     expect(queries[1]).toMatch(/^with "matching_runs" as/i);
 
-    // Warm read with active plugin: only the single CTE query (1 DB round-trip total)
+    // Warm read with active plugin: only the single MATERIALIZED CTE query (1 DB round-trip total)
     queries.length = 0;
     const warmPopulated = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
     expect(warmPopulated).toHaveLength(2);
     expect(queries).toHaveLength(1);
-    expect(queries[0]).toMatch(/^with "matching_runs" as/i);
+    expect(queries[0]).toMatch(/^with "matching_runs" as materialized/i);
+
+    // Preload coalesces with concurrent readIssuePluginChatEmbeds (1 plugins query, not 2)
+    clearDeclaredAgentSlotActivationsCache(observed);
+    queries.length = 0;
+    const [_, coalescedPopulated] = await Promise.all([
+      preloadDeclaredAgentSlotActivations(observed, "chatEmbed", cacheTtlMs),
+      readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs }),
+    ]);
+    expect(coalescedPopulated).toHaveLength(2);
+    expect(queries.filter((q) => q.includes("->'ui'->'slots'"))).toHaveLength(1);
+
+    // Issue with 0 runs returns [] in 1 CTE query
+    const emptyIssueId = randomUUID();
+    await db.insert(issues).values({ id: emptyIssueId, companyId, title: "Zero-run issue" });
+    queries.length = 0;
+    expect(await readIssuePluginChatEmbeds(observed, companyId, emptyIssueId, { cacheTtlMs })).toEqual([]);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toMatch(/^with "matching_runs" as materialized/i);
 
     // TTL expiry: uninstall plugin WITHOUT manual cache clear, verify cache expires after cacheTtlMs
     const baseNow = Date.now();

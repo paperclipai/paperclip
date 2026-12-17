@@ -795,3 +795,18 @@ export interface ListRecordHistoryResponse {
   entries: RecordHistoryEntry[];
   nextCursor: string | null;
 }
+
+export interface BatchHydrateCompanyRecordsDto {
+  recordIds?: string[];
+  databaseIds?: string[];
+  includeArchived?: boolean;
+}
+
+export interface BatchHydrateCompanyRecordsResponse {
+  records: CompanyRecordDetail[];
+  redactedRecordIds: string[];
+  missingRecordIds: string[];
+  databases: RecordDatabaseDetail[];
+  redactedDatabaseIds: string[];
+  missingDatabaseIds: string[];
+}

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   authUsers,
@@ -19,8 +21,11 @@ import {
 } from "@paperclipai/db";
 import { queryRecords } from "../services/records/records-query.js";
 import { hydrateCompanyRecordDetailInTx } from "../services/records/records-hydrate.js";
+import { batchHydrateRecords } from "../services/records/records-batch-hydrate.js";
 import { listRecordRequirements } from "../services/coordination/record-requirements.js";
 import type { RecordServiceActor } from "../services/records/common.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { recordRoutes } from "../routes/records.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -715,5 +720,162 @@ describeEmbeddedPostgres("records-query SQL fast path", () => {
     await expect(
       listRecordRequirements(db, companyId, targetOneId, restrictedActor),
     ).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("batchHydrateRecords hydrates records and databases in batched queries with exact 403/404/archived/cross-company parity", async () => {
+    const missingRecordId = randomUUID();
+    const missingDbId = randomUUID();
+
+    // 1) Owner reads active + archived records across 2 databases in one batched call.
+    const { result: ownerBatch, queries: ownerQueries } = await captureClientQueries(db, () =>
+      batchHydrateRecords(
+        db,
+        companyId,
+        {
+          recordIds: [alphaRecordRow.id, betaRecordId, targetOneId, targetArchivedId, missingRecordId],
+          databaseIds: [databaseId, missingDbId],
+          includeArchived: true,
+        },
+        actor,
+      ),
+    );
+
+    expect(ownerBatch.records.map((r) => r.id)).toEqual([
+      alphaRecordRow.id,
+      betaRecordId,
+      targetOneId,
+      targetArchivedId,
+    ]);
+    expect(ownerBatch.redactedRecordIds).toEqual([]);
+    expect(ownerBatch.missingRecordIds).toEqual([missingRecordId]);
+    expect(ownerBatch.databases.map((d) => d.id).sort()).toEqual(
+      [databaseId, targetsDatabaseId].sort(),
+    );
+    expect(ownerBatch.redactedDatabaseIds).toEqual([]);
+    expect(ownerBatch.missingDatabaseIds).toEqual([missingDbId]);
+
+    const alphaHydrated = ownerBatch.records.find((r) => r.id === alphaRecordRow.id)!;
+    expect(alphaHydrated.hasBody).toBe(true);
+    expect(alphaHydrated.body).toBe("Contains secret needle keyword inside document body");
+    expect(alphaHydrated.linkedIssueCount).toBe(1);
+    expect(alphaHydrated.linkedIssues).toHaveLength(1);
+    expect(alphaHydrated.relationsByColumnId?.[relationColId]).toEqual([
+      expect.objectContaining({ id: targetOneId, title: "Target One" }),
+    ]);
+
+    // Ensure records & databases were queried in bulk, not N+1 per record.
+    const recordSelectQueries = ownerQueries.filter((q) =>
+      /\bfrom\s+"records"\b/i.test(q.query) && !/\bcount\(\*\)/i.test(q.query),
+    );
+    expect(recordSelectQueries.length).toBeLessThanOrEqual(2);
+
+    // 2) includeArchived: false omits archived records as missing (matching GET /records/:id 404).
+    const activeOnly = await batchHydrateRecords(
+      db,
+      companyId,
+      {
+        recordIds: [alphaRecordRow.id, targetArchivedId],
+        databaseIds: [],
+        includeArchived: false,
+      },
+      actor,
+    );
+    expect(activeOnly.records.map((r) => r.id)).toEqual([alphaRecordRow.id]);
+    expect(activeOnly.missingRecordIds).toEqual([targetArchivedId]);
+
+    // 3) Restricted actor sees open records, gets restricted records in redactedRecordIds,
+    //    and NEVER leaks the restricted database when not explicitly requested.
+    const restrictedBatch = await batchHydrateRecords(
+      db,
+      companyId,
+      {
+        recordIds: [alphaRecordRow.id, targetOneId, missingRecordId],
+        databaseIds: [databaseId],
+        includeArchived: true,
+      },
+      restrictedActor,
+    );
+    expect(restrictedBatch.records.map((r) => r.id)).toEqual([alphaRecordRow.id]);
+    expect(restrictedBatch.redactedRecordIds).toEqual([targetOneId]);
+    expect(restrictedBatch.missingRecordIds).toEqual([missingRecordId]);
+    expect(restrictedBatch.databases.map((d) => d.id)).toEqual([databaseId]);
+    expect(restrictedBatch.redactedDatabaseIds).toEqual([]);
+    expect(restrictedBatch.records[0]!.relationsByColumnId?.[relationColId]).toEqual([
+      expect.objectContaining({
+        id: targetOneId,
+        title: "Private record",
+        redacted: true,
+      }),
+    ]);
+
+    // Explicitly requesting the restricted database reports it in redactedDatabaseIds.
+    const restrictedExplicitDb = await batchHydrateRecords(
+      db,
+      companyId,
+      {
+        recordIds: [],
+        databaseIds: [targetsDatabaseId],
+        includeArchived: true,
+      },
+      restrictedActor,
+    );
+    expect(restrictedExplicitDb.databases).toEqual([]);
+    expect(restrictedExplicitDb.redactedDatabaseIds).toEqual([targetsDatabaseId]);
+  });
+
+  it("POST /companies/:companyId/records/batch-hydrate enforces company access, validation bounds, and returns batched payload", async () => {
+    const otherCompanyId = randomUUID();
+    const createApp = (actorObj: express.Request["actor"]) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = actorObj;
+        next();
+      });
+      app.use("/api", recordRoutes(db));
+      app.use(errorHandler);
+      return app;
+    };
+
+    const ownerApp = createApp({
+      type: "board",
+      userId: ownerUserId,
+      companyIds: [companyId],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+
+    // Happy path
+    const okRes = await request(ownerApp)
+      .post(`/api/companies/${companyId}/records/batch-hydrate`)
+      .send({
+        recordIds: [alphaRecordRow.id, betaRecordId],
+        databaseIds: [databaseId],
+        includeArchived: true,
+      })
+      .expect(200);
+    expect(okRes.body.records.map((r: { id: string }) => r.id)).toEqual([
+      alphaRecordRow.id,
+      betaRecordId,
+    ]);
+    expect(okRes.body.databases.map((d: { id: string }) => d.id)).toEqual([databaseId]);
+
+    // Cross-company denial (403)
+    await request(ownerApp)
+      .post(`/api/companies/${otherCompanyId}/records/batch-hydrate`)
+      .send({ recordIds: [alphaRecordRow.id] })
+      .expect(403);
+
+    // Validation: >50 UUIDs rejected (400)
+    await request(ownerApp)
+      .post(`/api/companies/${companyId}/records/batch-hydrate`)
+      .send({ recordIds: Array.from({ length: 51 }, () => randomUUID()) })
+      .expect(400);
+
+    // Validation: non-UUID rejected (400)
+    await request(ownerApp)
+      .post(`/api/companies/${companyId}/records/batch-hydrate`)
+      .send({ recordIds: ["not-a-uuid"] })
+      .expect(400);
   });
 });
