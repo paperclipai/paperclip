@@ -1627,6 +1627,12 @@ export async function createApp(
   // since a plugin connection is healthy only while its worker runs.
   void bundledPluginsStartup.then(() => completeLegacyPluginToolAccess(db))
     .catch((error) => logger.warn({ err: error }, "Could not keep legacy plugin tool access"));
+  void bundledPluginsStartup
+    .then(async () => {
+      const { aiProviderPluginService } = await import("./services/ai-provider-plugin.js");
+      await aiProviderPluginService(db, workerManager).ensureManagedConnectionsForAllCompanies();
+    })
+    .catch((error) => logger.warn({ err: error }, "Could not auto-enable managed AI provider connections"));
   // The shutdown hook runs at most once. It caches the in-flight promise, so a
   // second caller (for example the `exit` handler) awaits the same completion
   // instead of starting a second teardown.

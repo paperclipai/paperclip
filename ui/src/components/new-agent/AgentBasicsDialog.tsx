@@ -15,6 +15,7 @@ import { getUIAdapter } from "@/adapters";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
 import { adaptersApi } from "@/api/adapters";
 import { agentsApi } from "@/api/agents";
+import { aiConnectionsApi } from "@/api/ai-connections";
 import { environmentsApi } from "@/api/environments";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useCompany } from "@/context/CompanyContext";
@@ -38,6 +39,12 @@ import { AdapterMark } from "../AdapterMark";
 import { AgentCharacter } from "../AgentCharacter";
 import { defaultCreateValues } from "../agent-config-defaults";
 import { AiConnectionField } from "../ai-connections/AiConnectionField";
+import {
+  buildManagedAiHarnessAdapterConfig,
+  listManagedAiHarnesses,
+  managedAiHarnessBinding,
+} from "../ai-connections/managed-harness";
+import { AppLogo } from "@/pages/apps/AppLogo";
 import {
   isCoreProviderAdapter,
   isSameHarnessSetupDraft,
@@ -148,6 +155,13 @@ export function AgentBasicsDialog({
     queryFn: () => adaptersApi.list({ companyId: companyId! }),
     enabled: open && Boolean(companyId),
   });
+  const aiConnectionsQuery = useQuery({
+    queryKey: ["ai-connections", companyId],
+    queryFn: () => aiConnectionsApi.list(companyId!),
+    enabled: open && Boolean(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
   const adaptersView = useQueryView(adaptersQuery);
   const adapters = adaptersView.data;
   const nativeRunner = adapters?.find(
@@ -201,7 +215,15 @@ export function AgentBasicsDialog({
     ],
     [adapters, antigravityAvailable, cloud, copilotAvailable, experimental.data?.enableNativeRunner, harnessPolicy, kimiAvailable, nativeRunner],
   );
-  const validAdapter = choices.some((adapter) => adapter.type === adapterType);
+  const managedHarnesses = useMemo(() => {
+    const allowedBaseHarnesses = new Set(choices.map((adapter) => adapter.type));
+    return listManagedAiHarnesses(aiConnectionsQuery.data?.pluginProviders, allowedBaseHarnesses);
+  }, [aiConnectionsQuery.data?.pluginProviders, choices]);
+  const selectedManagedHarness = useMemo(
+    () => managedHarnesses.find((item) => item.choiceId === adapterType) ?? null,
+    [adapterType, managedHarnesses],
+  );
+  const validAdapter = Boolean(selectedManagedHarness) || choices.some((adapter) => adapter.type === adapterType);
   const availableCoreAdapterTypes = useMemo(
     () => new Set(choices.map((c) => c.type).filter(isCoreProviderAdapter)),
     [choices],
@@ -507,6 +529,43 @@ export function AgentBasicsDialog({
         cache.setQueryData(queryKeys.agents.detail(agent.id), agent);
         void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
         if (active.current) setStep("adapter");
+        return;
+      }
+
+      if (selectedManagedHarness) {
+        const managedRuntimeConfig = {
+          ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
+          aiConnection: managedAiHarnessBinding(selectedManagedHarness),
+        };
+        const managedAdapterConfig = buildManagedAiHarnessAdapterConfig(selectedManagedHarness);
+        const hired = await agentsApi.hire(companyId, {
+          setupAgentId: agent.id,
+          name: name.trim() || agent.name,
+          appearance: appearanceDraft.appearance,
+          role: agent.role,
+          ...(agent.reportsTo ? { reportsTo: agent.reportsTo } : {}),
+          adapterType: selectedManagedHarness.baseHarness,
+          adapterConfig: managedAdapterConfig,
+          runtimeConfig: managedRuntimeConfig,
+        });
+        const hiredAgent = hired.agent;
+        saved.current = hiredAgent;
+        cache.setQueryData(queryKeys.agents.detail(hiredAgent.id), hiredAgent);
+        void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+        void cache.invalidateQueries({ queryKey: queryKeys.approvals.list(companyId) });
+        appearanceDraft.clear();
+        if (!active.current) return;
+        if (onComplete) {
+          onComplete(hiredAgent);
+        } else if (onContinue) {
+          onContinue({
+            name: hiredAgent.name,
+            adapterType: selectedManagedHarness.baseHarness,
+            runnerProvider: "codex",
+            runner: "auto",
+            setupAgentId: hiredAgent.id,
+          });
+        }
         return;
       }
 
@@ -856,9 +915,43 @@ export function AgentBasicsDialog({
                   <div
                     className={cn(
                       "grid grid-cols-2 gap-3",
-                      choices.length !== 4 && "sm:grid-cols-3",
+                      managedHarnesses.length + choices.length !== 4 && "sm:grid-cols-3",
                     )}
                   >
+                    {managedHarnesses.map((managed) => (
+                      <label key={managed.choiceId} className="relative cursor-pointer">
+                        <input
+                          type="radio"
+                          disabled={saving}
+                          name="new-agent-adapter"
+                          value={managed.choiceId}
+                          checked={adapterType === managed.choiceId}
+                          onChange={() => setAdapterType(managed.choiceId)}
+                          className="peer sr-only"
+                        />
+                        <span
+                          className={cn(
+                            "flex h-full flex-col items-center gap-2 rounded-lg border px-3 py-4 text-center peer-focus-visible:ring-2 peer-focus-visible:ring-ring hover:bg-accent/40",
+                            adapterType === managed.choiceId
+                              ? "border-foreground/40 bg-accent"
+                              : "border-border bg-card",
+                          )}
+                        >
+                          <AppLogo
+                            name={managed.label}
+                            brandKey={managed.slug}
+                            logoUrl={managed.logoUrl}
+                            darkLogoUrl={managed.darkLogoUrl}
+                            size={24}
+                            compact
+                          />
+                          <span className="text-sm font-medium">{managed.label}</span>
+                          {adapterType === managed.choiceId && (
+                            <Check className="absolute right-2 top-2 size-3.5" />
+                          )}
+                        </span>
+                      </label>
+                    ))}
                     {choices.map((adapter) => {
                       const display = getAdapterDisplay(adapter.type);
                       return (
@@ -927,9 +1020,11 @@ export function AgentBasicsDialog({
                   ? "Saving…"
                   : step === "name"
                     ? "Choose adapter"
-                    : isCoreProviderAdapter(adapterType)
-                      ? "Next"
-                      : "Configure agent"}
+                    : selectedManagedHarness
+                      ? "Create agent"
+                      : isCoreProviderAdapter(adapterType)
+                        ? "Next"
+                        : "Configure agent"}
                 <ArrowRight className="size-4" />
               </Button>
             </div>

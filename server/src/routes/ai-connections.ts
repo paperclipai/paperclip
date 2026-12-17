@@ -264,7 +264,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
               operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
             }, { mutation: false, readContext: context }).then(decision => decision.allowed)
         : Promise.resolve(undefined),
-      pluginProviders.listProviders(),
+      pluginProviders.listProviders({ companyId }),
       canManageAiConnections(db, req, companyId),
     ]);
     const connections = accounts.map(account => ({
