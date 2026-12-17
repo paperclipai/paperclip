@@ -33,6 +33,12 @@ const BASE_URL_ENV: Record<IssueExecutionMonitorForge, string> = {
   forgejo: "PAPERCLIP_MONITOR_FORGEJO_BASE_URL",
 };
 
+const REPOS_ENV: Record<IssueExecutionMonitorForge, string> = {
+  github: "PAPERCLIP_MONITOR_GITHUB_REPOS",
+  gitlab: "PAPERCLIP_MONITOR_GITLAB_REPOS",
+  forgejo: "PAPERCLIP_MONITOR_FORGEJO_REPOS",
+};
+
 const FAILING_CI_STATES = new Set(["failure", "error", "cancelled", "timed_out", "action_required"]);
 const PENDING_CI_STATES = new Set(["pending", "running", "in_progress", "queued", "waiting", "created"]);
 
@@ -74,6 +80,19 @@ function configuredBaseUrl(env: Record<string, string | undefined>, forge: Issue
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
 }
 
+function configuredRepos(env: Record<string, string | undefined>, forge: IssueExecutionMonitorForge): string[] {
+  return (env[REPOS_ENV[forge]] ?? "")
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+}
+
+function repoAllowed(allowed: string[], repo: string): boolean {
+  const wanted = repo.toLowerCase();
+  return allowed.some((entry) =>
+    entry.endsWith("/*") ? wanted.startsWith(entry.slice(0, -1)) : entry === wanted);
+}
+
 function encodePath(ref: string) {
   return ref.split("/").map(encodeURIComponent).join("/");
 }
@@ -101,6 +120,10 @@ export function createForgePullRequestReader(
       }
     }),
   ) as Record<IssueExecutionMonitorForge, { url?: string | null; error?: string }>;
+
+  const allowedRepos = Object.fromEntries(
+    (Object.keys(DEFAULT_BASE_URLS) as IssueExecutionMonitorForge[]).map((forge) => [forge, configuredRepos(env, forge)]),
+  ) as Record<IssueExecutionMonitorForge, string[]>;
 
   function baseUrlFor(forge: IssueExecutionMonitorForge): string {
     const configured = baseUrls[forge];
@@ -255,6 +278,9 @@ export function createForgePullRequestReader(
         || target.pr < 1
       ) {
         throw new Error(`invalid ${target.forge} target ${target.repo}#${target.pr}`);
+      }
+      if (!repoAllowed(allowedRepos[target.forge], target.repo)) {
+        throw new Error(`${target.forge} target ${target.repo} is not listed in ${REPOS_ENV[target.forge]} on the server`);
       }
       if (target.forge === "forgejo") return forgejo(target, options?.signal);
       if (target.forge === "github") return github(target, options?.signal);
