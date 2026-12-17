@@ -229,7 +229,6 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
     expect(emptyRoutine.result).toEqual([]);
     expect(emptyRoutine.queries).toHaveLength(1);
 
-    // Create resolved threads and verify status="open" returns [] (NOT 404) in 1 DB query.
     const issueThread = await annotations.createThread(
       issueId,
       "plan",
@@ -323,7 +322,6 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
       { actorType: "user", actorId: "user-2", userId: "user-2" },
     );
 
-    // Add reactions in non-canonical order + remove one to confirm removedAt filtering & canonical order.
     await annotations.setCommentReaction({
       target: { kind: "issue", issueId, key: "plan" },
       threadId: t1.id,
@@ -396,7 +394,6 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
     ]);
     expect(loadedT1.comments[1]!.reactions).toEqual([]);
 
-    // Without includeComments: 1 DB query.
     const issueThreadsOnly = await measureQueries(() =>
       annotations.listThreadsForIssueDocument(issueId, "plan", {
         status: "all",
@@ -406,7 +403,6 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
     expect(issueThreadsOnly.queries).toHaveLength(1);
     expect(issueThreadsOnly.result.map((t) => t.id)).toEqual([t2.id, t1.id]);
 
-    // Routine thread + comments + reactions: 2 DB queries.
     const rt = await annotations.createRoutineThread(
       routineId,
       "description",
@@ -446,7 +442,6 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
       },
     ]);
 
-    // Single-thread get endpoints: 1 query on miss, 2 queries on hit.
     const routineMiss = await measureQueries(() =>
       annotations.getThreadForRoutineDocument(routineId, "description", randomUUID()),
     );
