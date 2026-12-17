@@ -515,6 +515,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
               objective: "Complete the supplied task.",
             }),
           conversationMode: this.#options.conversationMode,
+          completionTools: this.#options.completionTools ?? true,
           systemInstructions:
             this.#options.systemInstructions ??
             CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -559,6 +560,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #runnerInstanceId: string;
   readonly #model: string;
   #taskEnvelope: CodexTaskEnvelope;
+  readonly #completionTools: boolean;
   readonly #systemInstructions: string;
   readonly #dynamicToolHandler?: DynamicToolHandler;
   readonly #completionFeedback?: OpenCodeCompletionFeedback;
@@ -654,6 +656,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     model: string;
     conversationMode?: "task" | "prepared";
     taskEnvelope: CodexTaskEnvelope;
+    completionTools: boolean;
     systemInstructions: string;
     dynamicToolHandler?: DynamicToolHandler;
     completionFeedback?: OpenCodeCompletionFeedback;
@@ -681,6 +684,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#model = input.model;
     this.#conversationMode = input.conversationMode ?? "task";
     this.#taskEnvelope = input.taskEnvelope;
+    this.#completionTools = input.completionTools;
     this.#systemInstructions = input.systemInstructions;
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
@@ -1005,7 +1009,10 @@ class OpenCodeHarnessSession implements HarnessSession {
         : this.#lastControlTokenReplySourceSeq > this.#turnStartSourceSeq
           ? "Your previous response contained raw model control tokens instead of an answer, so it was discarded."
           : "Your response ended without a user-visible final answer or an accepted completion report.";
-    const prompt = attempt === 1
+    // Never ask for a completion call that this session does not offer.
+    const prompt = !this.#completionTools
+      ? `${opening} Answer this same request again in plain text only. Do not repeat completed actions.`
+      : attempt === 1
       ? `${opening} Continue this same request from the work already done. Give the user a concise final answer and submit paperclip_finish (or paperclip_block when blocked) with the current completion contract. Do not repeat completed actions.`
       : "Your last response was empty again. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, submit paperclip_finish (or paperclip_block when blocked) with the current completion contract. Do not repeat completed actions.";
     void this.#submitPrompt(prompt, "disabled")
