@@ -215,11 +215,17 @@ function buildScheduledMonitorState(
   previous: IssueExecutionMonitorState | null,
   monitor: IssueExecutionMonitorPolicy,
 ): IssueExecutionMonitorState {
+  // maxAttempts bounds unattended consecutive triggers, not the lifetime of an
+  // agent-driven monitor. Scheduling onto a consumed (triggered) or cleared
+  // monitor is an explicit re-arm: it starts a fresh attempt budget. Moving
+  // nextCheckAt while the monitor is still scheduled never consumed an
+  // attempt, so the running count is kept.
+  const attemptCount = previous?.status === "scheduled" ? previous.attemptCount : 0;
   return {
     status: "scheduled",
     nextCheckAt: monitor.nextCheckAt,
     lastTriggeredAt: previous?.lastTriggeredAt ?? null,
-    attemptCount: previous?.attemptCount ?? 0,
+    attemptCount,
     notes: monitor.notes ?? null,
     scheduledBy: monitor.scheduledBy,
     ...monitorMetadataFromPolicy(monitor),
@@ -1157,9 +1163,13 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
         clearedAt: new Date(),
       });
     } else {
+      // Exhaustion is evaluated against the state this scheduling produces:
+      // re-arming a consumed monitor starts a fresh attempt budget, so an
+      // explicit re-arm succeeds even when the previous budget was spent.
+      const nextMonitorState = buildScheduledMonitorState(currentMonitorState, input.policy.monitor);
       const exhaustedReason = exhaustedMonitorClearReason({
         monitor: input.policy.monitor,
-        attemptCount: currentMonitorState?.attemptCount ?? 0,
+        attemptCount: nextMonitorState.attemptCount,
         now: new Date(),
       });
       if (exhaustedReason) {
@@ -1179,7 +1189,12 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
         patch.monitorWakeRequestedAt = null;
         patch.monitorNotes = input.policy.monitor.notes ?? null;
         patch.monitorScheduledBy = input.policy.monitor.scheduledBy;
-        targetMonitorState = buildScheduledMonitorState(currentMonitorState, input.policy.monitor);
+        // The row column is the scheduler's source of truth; keep it in sync
+        // with the persisted monitor state on every (re)schedule.
+        if (currentMonitorState?.attemptCount !== nextMonitorState.attemptCount) {
+          patch.monitorAttemptCount = nextMonitorState.attemptCount;
+        }
+        targetMonitorState = nextMonitorState;
       }
     }
   } else if (previousPolicy?.monitor) {
