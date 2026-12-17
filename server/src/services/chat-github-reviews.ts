@@ -25,6 +25,7 @@ import {
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
 import { githubResponseCommentService, writeGitHubResponseComment } from "./chat-github-response-comments.js";
+import { GITHUB_RESPONSE_HANDLED_BODY } from "./chat-channels/github/response-execution.js";
 import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -1728,11 +1729,18 @@ export function githubChatReviewService(
                   }
                 });
               }
-            if (!source.policy.publishSummary && firstInlineReceipt) {
-              await githubResponseCommentService(db, fetchImpl).finishRun({
-                companyId: session.companyId, issueId: source.issue.id, runId: source.run.id,
-                endpointId: source.endpoint.id, closePrimary: true,
-              }, source, firstInlineReceipt, api, lease, async () => { await currentHead(review.headSha); });
+            if (!source.policy.publishSummary) {
+              if (firstInlineReceipt) {
+                await githubResponseCommentService(db, fetchImpl).finishRun({
+                  companyId: session.companyId, issueId: source.issue.id, runId: source.run.id,
+                  endpointId: source.endpoint.id, closePrimary: true, reviewedAt: action.createdAt,
+                }, source, firstInlineReceipt, api, lease, async () => { await currentHead(review.headSha); });
+              } else {
+                await writeGitHubResponseComment(db, source, api, lease, {
+                  body: GITHUB_RESPONSE_HANDLED_BODY, final: true, status: true,
+                  versionAt: action.createdAt, closeStoppedNotice: true,
+                }, async () => { await currentHead(review.headSha); });
+              }
             }
             await currentHead(review.headSha);
             const checkName = resolveGitHubReviewCheckName(

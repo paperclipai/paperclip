@@ -17,8 +17,11 @@ export type GitHubResponseExecutionInput = {
   threadId: string;
 };
 
+export const GITHUB_RESPONSE_HANDLED_BODY = "This request has been handled. See the response in this conversation.";
+export type GitHubResponseNoticeCode = "run_stopped" | "run_cancelled";
+
 const STATUS_TEXT = {
-  handled: "This request has been handled. See the response in this conversation.",
+  handled: GITHUB_RESPONSE_HANDLED_BODY,
   paused: "Work is paused. Your request is saved. See the Paperclip task for details.",
   publish_failed: "This turn's reply could not be published. See the Paperclip task for details.",
   ended: "This turn ended without publishing a final response. See the Paperclip task for details.",
@@ -91,10 +94,13 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     : awaitingContinuation || (run.passiveResponseWait && !isMainPullThread(input.threadId) && !taskFinished) ? "waiting"
     : run.responsePublicationFailed ? "publish_failed"
     : run.status === "succeeded" ? "ended" : "stopped";
+  const noticeCode: GitHubResponseNoticeCode | undefined = outcome === "stopped"
+    ? (run?.status === "cancelled" ? "run_cancelled" : "run_stopped") : undefined;
   const body = outcome === null || outcome === "waiting" ? undefined
     : outcome === "link" ? latestResponse! : STATUS_TEXT[outcome];
   return {
     body, outcome, paused, reply, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
+    noticeCode,
     continuationDeadline: outcome === "waiting" && awaitingContinuation && latestRun ? latestRun.updatedAt.getTime() + GITHUB_CONTINUATION_WAIT_MS : undefined,
     versionAt: run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
       : paused ? input.deliveryCreatedAt : undefined,
