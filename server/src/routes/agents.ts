@@ -325,6 +325,7 @@ import {
   canActorReadWorkspaceOperation,
   filterReadableWorkspaceOperations,
   redactHeartbeatRunListRow,
+  type HeartbeatRunReadOptions,
 } from "../services/heartbeat-run-privacy.js";
 import {
   PaperclipRunnerProviderProfileError,
@@ -875,7 +876,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   async function actorCanReadRun(
     req: Request,
     run: RunReadBinding,
-    options?: { verifiedCompanyScopeReadId?: string },
+    options?: HeartbeatRunReadOptions,
   ) {
     return canActorReadHeartbeatRun(db, access, req.actor, run, options);
   }
@@ -885,7 +886,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     res: Response,
     run: RunReadBinding,
     notFoundMessage = "Heartbeat run not found",
-    options?: { verifiedCompanyScopeReadId?: string },
+    options?: HeartbeatRunReadOptions,
   ) {
     if (await actorCanReadRun(req, run, options)) return true;
     res.status(404).json({ error: notFoundMessage });
@@ -905,7 +906,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     res: Response,
     runId: string,
     run: RunReadBinding & { companyId: string },
-    options?: { verifiedCompanyScopeReadId?: string },
+    options?: HeartbeatRunReadOptions,
   ) {
     const [canReadResult, contentResult] = await Promise.allSettled([
       actorCanReadRun(req, run, options),
