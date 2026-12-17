@@ -281,4 +281,98 @@ describe("connected account quotas", () => {
       Array.from({ length: 9 }, (_, i) => `parallel-${i}`),
     );
   });
+
+  it("caches successful quota for 180s fresh, serves stale-while-revalidate up to 300s with coalesced refresh, and blocks after 300s", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T00:00:00.000Z"));
+    mocks.accounts.mockResolvedValue([account("swr-codex")]);
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.25, resetsAt: null, valueLabel: null },
+    ]);
+
+    const initial = await fetchCompanyQuotaWindows(db, "swr-company", "swr-user");
+    expect(initial[0].ok).toBe(true);
+    expect(initial[0].windows[0]?.usedPercent).toBe(0.25);
+    expect(mocks.codex).toHaveBeenCalledTimes(1);
+
+    // Still fresh at 179s: no provider call.
+    await vi.advanceTimersByTimeAsync(179_000);
+    const fresh = await fetchCompanyQuotaWindows(db, "swr-company", "swr-user");
+    expect(fresh[0].windows[0]?.usedPercent).toBe(0.25);
+    expect(mocks.codex).toHaveBeenCalledTimes(1);
+
+    // Between 180s and 300s: return stale immediately and coalesce a single background refresh.
+    let resolveRefresh!: (windows: Array<{ label: string; usedPercent: number; resetsAt: null; valueLabel: null }>) => void;
+    mocks.codex.mockImplementationOnce(() => new Promise((resolve) => { resolveRefresh = resolve; }));
+    await vi.advanceTimersByTimeAsync(2_000); // 181s total
+    const [staleA, staleB] = await Promise.all([
+      fetchCompanyQuotaWindows(db, "swr-company", "swr-user"),
+      fetchCompanyQuotaWindows(db, "swr-company", "swr-user"),
+    ]);
+    expect(staleA[0].windows[0]?.usedPercent).toBe(0.25);
+    expect(staleB[0].windows[0]?.usedPercent).toBe(0.25);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+
+    resolveRefresh([{ label: "5h", usedPercent: 0.6, resetsAt: null, valueLabel: null }]);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const refreshed = await fetchCompanyQuotaWindows(db, "swr-company", "swr-user");
+    expect(refreshed[0].windows[0]?.usedPercent).toBe(0.6);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+
+    // After 300s from the refreshed snapshot: blocks synchronously for a fresh read.
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.85, resetsAt: null, valueLabel: null },
+    ]);
+    await vi.advanceTimersByTimeAsync(301_000);
+    const afterExpiry = await fetchCompanyQuotaWindows(db, "swr-company", "swr-user");
+    expect(afterExpiry[0].windows[0]?.usedPercent).toBe(0.85);
+    expect(mocks.codex).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps failed quota cache TTL at 30s without stale-while-revalidate", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T01:00:00.000Z"));
+    mocks.accounts.mockResolvedValue([account("err-ttl-codex")]);
+    mocks.codex.mockRejectedValueOnce(new Error("provider outage"));
+
+    const failed = await fetchCompanyQuotaWindows(db, "err-ttl-company", "err-ttl-user");
+    expect(failed[0].ok).toBe(false);
+    expect(mocks.codex).toHaveBeenCalledTimes(1);
+
+    // Within 30s: cached error is reused.
+    await vi.advanceTimersByTimeAsync(29_000);
+    const stillFailed = await fetchCompanyQuotaWindows(db, "err-ttl-company", "err-ttl-user");
+    expect(stillFailed[0].ok).toBe(false);
+    expect(mocks.codex).toHaveBeenCalledTimes(1);
+
+    // Past 30s: blocks synchronously and retries provider.
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null },
+    ]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const recovered = await fetchCompanyQuotaWindows(db, "err-ttl-company", "err-ttl-user");
+    expect(recovered[0].ok).toBe(true);
+    expect(recovered[0].windows[0]?.usedPercent).toBe(0.1);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+  });
+
+  it("invalidates cached quota immediately on credential revision change inside the 180s fresh window", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T02:00:00.000Z"));
+    mocks.accounts.mockResolvedValue([account("rot-codex")]);
+    mocks.codex
+      .mockResolvedValueOnce([{ label: "5h", usedPercent: 0.2, resetsAt: null, valueLabel: null }])
+      .mockResolvedValueOnce([{ label: "5h", usedPercent: 0.7, resetsAt: null, valueLabel: null }]);
+
+    const first = await fetchCompanyQuotaWindows(db, "rot-company", "rot-user");
+    expect(first[0].windows[0]?.usedPercent).toBe(0.2);
+
+    await vi.advanceTimersByTimeAsync(60_000); // Well inside 180s fresh window.
+    revision++;
+    const rotated = await fetchCompanyQuotaWindows(db, "rot-company", "rot-user");
+    expect(rotated[0].accountKey).not.toBe(first[0].accountKey);
+    expect(rotated[0].windows[0]?.usedPercent).toBe(0.7);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+  });
 });

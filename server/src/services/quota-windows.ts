@@ -10,8 +10,28 @@ import { fetchClaudeQuota } from "@paperclipai/adapter-claude-local/server";
 import { aiConnectionService } from "./ai-connections.js";
 import { trackIdleWork } from "./task-admission.js";
 
-const accountRequests = new Map<string, { expires: number; result: Promise<ProviderQuotaResult> }>();
+const QUOTA_SUCCESS_FRESH_TTL_MS = 180_000;
+const QUOTA_SUCCESS_STALE_TTL_MS = 300_000;
+const QUOTA_ERROR_TTL_MS = 30_000;
+const MAX_ACCOUNT_CACHE_ENTRIES = 500;
+
+type AccountQuotaCacheEntry = {
+  result: Promise<ProviderQuotaResult>;
+  settled: ProviderQuotaResult | null;
+  freshUntil: number;
+  staleUntil: number;
+  revalidating: Promise<ProviderQuotaResult> | null;
+};
+
+const accountRequests = new Map<string, AccountQuotaCacheEntry>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
+
+function setAccountCacheEntry(cacheKey: string, entry: AccountQuotaCacheEntry) {
+  if (!accountRequests.has(cacheKey) && accountRequests.size >= MAX_ACCOUNT_CACHE_ENTRIES) {
+    accountRequests.delete(accountRequests.keys().next().value!);
+  }
+  accountRequests.set(cacheKey, entry);
+}
 
 /** Managed connections use their own credentials regardless of where agents run.
  * Never silently substitute the control-plane host's login for a remote account. */
@@ -49,8 +69,8 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
     const key = `${userId}:${accountKey}`;
-    let pending = accountRequests.get(key);
-    if (!pending || pending.expires <= Date.now()) {
+    const startAccountProbe = (targetEntry: AccountQuotaCacheEntry): Promise<ProviderQuotaResult> => {
+      let probeBase = base;
       const controller = new AbortController();
       // The HTTP deadline can expire while an OAuth exchange still needs to
       // save its consumed token. Track the actual work, not its timeout wrapper.
@@ -61,12 +81,12 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           controller.signal.throwIfAborted();
           credentialResolved = true;
           let windows;
-          if (base.provider === "openai") {
+          if (probeBase.provider === "openai") {
             let auth;
             try { auth = JSON.parse(value); } catch { throw new Error("credentials_unavailable"); }
             const token = auth.tokens?.access_token ?? auth.accessToken;
             if (typeof token !== "string" || !token) {
-              return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
+              return { ...probeBase, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
             }
             const read = (auth: { tokens?: { access_token?: string; account_id?: string | null }; accessToken?: string; accountId?: string | null }) =>
               fetchCodexQuota(auth.tokens?.access_token ?? auth.accessToken!, auth.tokens?.account_id ?? auth.accountId ?? null, controller.signal);
@@ -79,7 +99,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
               const refreshed = (await service.quotaAccounts(companyId, userId)).find(candidate =>
                 candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
               if (!refreshed || refreshed.summary.status !== "connected") throw new Error("credentials_unavailable");
-              base = identity(refreshed, await readRevisions(refreshed.grant.credentialSecretRefs.map(ref => ref.secretId)));
+              probeBase = identity(refreshed, await readRevisions(refreshed.grant.credentialSecretRefs.map(ref => ref.secretId)));
               // A reconnect can race the completed refresh. Bind the value and
               // cache identity to one revision, rather than label old quota with
               // a newer account's key. A concurrent change defers this poll.
@@ -88,7 +108,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
                 candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
               if (!verified || verified.summary.status !== "connected") throw new Error("credentials_unavailable");
               const verifiedIdentity = identity(verified, await readRevisions(verified.grant.credentialSecretRefs.map(ref => ref.secretId)));
-              if (verifiedIdentity.accountKey !== base.accountKey) throw new Error("provider_unavailable");
+              if (verifiedIdentity.accountKey !== probeBase.accountKey) throw new Error("provider_unavailable");
               auth = JSON.parse(refreshedValue);
               controller.signal.throwIfAborted();
               windows = await read(auth);
@@ -96,32 +116,68 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           } else {
             windows = await fetchClaudeQuota(value, controller.signal);
           }
-          return { ...base, ok: true, windows, capturedAt: new Date().toISOString() };
+          return { ...probeBase, ok: true, windows, capturedAt: new Date().toISOString() };
         } catch (error) {
           const message = error instanceof Error ? error.message : "Quota unavailable";
           const missing = message === "credentials_unavailable";
           const invalid = message === "authentication_required" || (credentialResolved && /\b401\b|refresh_token_(?:reused|expired|invalidated)/i.test(message));
           const errorFamily = missing ? "credentials_unavailable" : invalid ? "authentication_required"
             : credentialResolved && /\b403\b/.test(message) ? "permission_denied" : "provider_unavailable";
-          logger.warn({ companyId, accountKey, provider: base.provider, authenticationFailed: invalid }, "Connected account quota unavailable");
-          return { ...base, ok: false, windows: [], error: publicError,
+          logger.warn({ companyId, accountKey, provider: probeBase.provider, authenticationFailed: invalid }, "Connected account quota unavailable");
+          return { ...probeBase, ok: false, windows: [], error: publicError,
             errorFamily };
         }
       })());
-      const bounded: Promise<ProviderQuotaResult> = withQuotaTimeout(base.provider, result, () => controller.abort()).then(quota => {
-        const observation = { ...base, ...quota, ...(quota.ok ? {} : { error: publicError }) };
+      return withQuotaTimeout(probeBase.provider, result, () => controller.abort()).then(quota => {
+        const observation = { ...probeBase, ...quota, ...(quota.ok ? {} : { error: publicError }) };
+        const completedAt = Date.now();
         if (observation.ok && observation.accountKey !== accountKey) {
-          if (accountRequests.get(key)?.result === bounded) accountRequests.delete(key);
-          if (accountRequests.size >= 500) accountRequests.delete(accountRequests.keys().next().value!);
-          accountRequests.set(`${userId}:${observation.accountKey}`, { result: Promise.resolve(observation), expires: Date.now() + 30_000 });
+          if (accountRequests.get(key) === targetEntry) accountRequests.delete(key);
+          setAccountCacheEntry(`${userId}:${observation.accountKey}`, {
+            result: Promise.resolve(observation),
+            settled: observation,
+            freshUntil: completedAt + QUOTA_SUCCESS_FRESH_TTL_MS,
+            staleUntil: completedAt + QUOTA_SUCCESS_STALE_TTL_MS,
+            revalidating: null,
+          });
+        } else if (accountRequests.get(key) === targetEntry) {
+          targetEntry.settled = observation;
+          targetEntry.result = Promise.resolve(observation);
+          targetEntry.revalidating = null;
+          targetEntry.freshUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_FRESH_TTL_MS : QUOTA_ERROR_TTL_MS);
+          targetEntry.staleUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_STALE_TTL_MS : QUOTA_ERROR_TTL_MS);
         }
         return observation;
       });
-      pending = { result: bounded, expires: Date.now() + 30_000 };
-      if (accountRequests.size >= 500) accountRequests.delete(accountRequests.keys().next().value!);
-      accountRequests.set(key, pending);
+    };
+
+    const now = Date.now();
+    const existing = accountRequests.get(key);
+    if (existing && now < existing.freshUntil) {
+      return existing.result;
     }
-    return pending.result;
+    if (existing && existing.settled?.ok && now < existing.staleUntil) {
+      if (!existing.revalidating) {
+        const refreshPromise = startAccountProbe(existing);
+        existing.revalidating = refreshPromise;
+        void refreshPromise.catch(() => {});
+      }
+      return existing.result;
+    }
+    if (existing?.revalidating) {
+      return existing.revalidating;
+    }
+
+    const entry: AccountQuotaCacheEntry = {
+      result: null!,
+      settled: null,
+      freshUntil: now + QUOTA_ERROR_TTL_MS,
+      staleUntil: now + QUOTA_ERROR_TTL_MS,
+      revalidating: null,
+    };
+    entry.result = startAccountProbe(entry);
+    setAccountCacheEntry(key, entry);
+    return entry.result;
   }
   const results: ProviderQuotaResult[] = new Array(accounts.length);
   let next = 0;
