@@ -47,7 +47,7 @@ describe("issue-chat-history-queries", () => {
     queryClient.clear();
   });
 
-  it("retains full recent runs in knownRuns while keeping display runs sliced to the latest run", () => {
+  it("stores only omitted recent runs without duplicating window.runs", () => {
     const latest = makeRun("run-2", "succeeded");
     const earlier = makeRun("run-1", "failed");
 
@@ -55,7 +55,7 @@ describe("issue-chat-history-queries", () => {
 
     expect(window).toEqual({
       runs: [latest],
-      knownRuns: [latest, earlier],
+      omittedRecentRuns: [earlier],
       hasEarlierRuns: true,
       earlierRun: { runId: earlier.runId, status: earlier.status, resultJson: null },
     });
@@ -68,13 +68,13 @@ describe("issue-chat-history-queries", () => {
     expect(knownRecentIssueRuns(undefined)).toEqual([]);
   });
 
-  it("preserves knownRuns through TanStack Query fetchQuery structural sharing across refreshes", async () => {
+  it("preserves omittedRecentRuns through TanStack Query fetchQuery structural sharing across refreshes", async () => {
     const run1 = makeRun("run-1", "succeeded");
     const run2 = makeRun("run-2", "succeeded");
     const run3 = makeRun("run-3", "succeeded");
     const key = recentIssueRunWindowQueryKey("issue-1");
 
-    // Initial cold fetch through queryClient.fetchQuery (populates runs=[run2], knownRuns=[run2, run1]).
+    // Initial cold fetch through queryClient.fetchQuery (populates runs=[run2], omittedRecentRuns=[run1]).
     vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([run2, run1]);
     await queryClient.fetchQuery({
       queryKey: key,
@@ -91,7 +91,7 @@ describe("issue-chat-history-queries", () => {
     });
     expect(knownRecentIssueRuns(queryClient.getQueryData(key)).map((run) => run.runId)).toEqual(["run-2", "run-1"]);
 
-    // Third fetch with a newer run (carries forward run-1 alongside run-2 and run-3 in cache).
+    // Third fetch with a newer run (carries forward run-1 in omittedRecentRuns without duplicating run-2/run-3).
     vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([run3, run2]);
     await queryClient.fetchQuery({
       queryKey: key,
@@ -100,6 +100,54 @@ describe("issue-chat-history-queries", () => {
     });
     const cached = queryClient.getQueryData<ReturnType<typeof buildRecentIssueRunWindow>>(key);
     expect(cached?.runs.map((run) => run.runId)).toEqual(["run-2", "run-3"]);
-    expect(knownRecentIssueRuns(cached).map((run) => run.runId)).toEqual(["run-2", "run-1", "run-3"]);
+    expect(cached?.omittedRecentRuns?.map((run) => run.runId)).toEqual(["run-1"]);
+    expect(knownRecentIssueRuns(cached).map((run) => run.runId)).toEqual(["run-2", "run-3", "run-1"]);
+  });
+
+  it("caps omittedRecentRuns across many refreshes and preserves omitted runs during conversation-mode reconnect reconciliation", async () => {
+    const key = recentIssueRunWindowQueryKey("issue-2");
+
+    // Seed with a running visible run (run-2) and an omitted run (run-1).
+    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([makeRun("run-2", "running"), makeRun("run-1", "succeeded")]);
+    await queryClient.fetchQuery({
+      queryKey: key,
+      queryFn: () => fetchRecentIssueRunWindow(queryClient, "issue-2", { conversationMode: true }),
+    });
+
+    // Reconnect: latest window jumped to [run-5, run-4] while run-2 was running -> reconciles only [run-2, run-5, run-4].
+    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([makeRun("run-5", "succeeded"), makeRun("run-4", "succeeded")]);
+    vi.mocked(activityApi.runsByIdsForIssue).mockResolvedValueOnce([
+      makeRun("run-5", "succeeded"),
+      makeRun("run-4", "succeeded"),
+      makeRun("run-2", "succeeded"),
+    ]);
+    await queryClient.fetchQuery({
+      queryKey: key,
+      queryFn: () => fetchRecentIssueRunWindow(queryClient, "issue-2", { conversationMode: true }),
+      staleTime: 0,
+    });
+    const reconciled = queryClient.getQueryData<ReturnType<typeof buildRecentIssueRunWindow>>(key);
+    // run-1 was not queried during conversation-mode reconciliation, so it must remain retained.
+    expect(reconciled?.omittedRecentRuns?.map((run) => run.runId)).toEqual(["run-4", "run-1"]);
+
+    // Subsequent refreshes with several new omitted runs stay capped at 4 entries and never duplicate `runs`.
+    for (const [latestId, omittedId] of [
+      ["run-7", "run-6"],
+      ["run-9", "run-8"],
+      ["run-11", "run-10"],
+      ["run-13", "run-12"],
+    ] as const) {
+      vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([makeRun(latestId), makeRun(omittedId)]);
+      await queryClient.fetchQuery({
+        queryKey: key,
+        queryFn: () => fetchRecentIssueRunWindow(queryClient, "issue-2", { conversationMode: true }),
+        staleTime: 0,
+      });
+    }
+    const finalWindow = queryClient.getQueryData<ReturnType<typeof buildRecentIssueRunWindow>>(key);
+    expect(finalWindow?.omittedRecentRuns).toHaveLength(4);
+    expect(finalWindow?.omittedRecentRuns?.map((run) => run.runId)).toEqual(["run-12", "run-10", "run-8", "run-6"]);
+    const visibleIds = new Set(finalWindow?.runs.map((run) => run.runId));
+    expect(finalWindow?.omittedRecentRuns?.some((run) => visibleIds.has(run.runId))).toBe(false);
   });
 });

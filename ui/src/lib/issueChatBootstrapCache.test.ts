@@ -65,10 +65,10 @@ describe("seedIssueChatBootstrap", () => {
       expect(qc.getQueryData(commentsKey(ref))).toBe(entry.recentComments);
       // The activity key holds the de-duplicated recent answer.
       expect(qc.getQueryData(recentIssueActivityQueryKey(ref))).toEqual([event("a1"), event("a2")]);
-      // A cold open shows the latest run and discloses the earlier one, while retaining both in knownRuns.
+      // A cold open shows the latest run and discloses the earlier one, while retaining the omitted run without duplicating `runs`.
       expect(qc.getQueryData(recentIssueRunWindowQueryKey(ref))).toEqual({
         runs: [run("r2")],
-        knownRuns: [run("r2"), run("r1")],
+        omittedRecentRuns: [run("r1")],
         hasEarlierRuns: true,
         earlierRun: { runId: "r1", status: "succeeded" },
       });

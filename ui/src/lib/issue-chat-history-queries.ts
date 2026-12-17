@@ -13,15 +13,17 @@ import { queryKeys } from "@/lib/queryKeys";
 // (see `initialHistoryPending` in IssueDetail). The page and navigation prefetch
 // both build them here, so a prefetch fills exactly the keys the page reads.
 
+const MAX_OMITTED_RECENT_RUNS = 4;
+
 export interface RecentIssueRunWindow {
   runs: RunForIssue[];
   /**
-   * All full `RunForIssue` records already returned by `/runs?view=recent` or
-   * `chat-bootstrap` when any recent run is omitted from `runs` for the
-   * disclosure UI. Stored directly on the cached window so TanStack Query
-   * structural sharing and persistence preserve it across refreshes.
+   * Bounded list of full `RunForIssue` records returned by `/runs?view=recent`
+   * or `chat-bootstrap` that are omitted from `runs` for the disclosure UI.
+   * Stored without duplicating `runs` so TanStack Query structural sharing
+   * preserves them without bloating persisted query storage.
    */
-  knownRuns?: RunForIssue[];
+  omittedRecentRuns?: RunForIssue[];
   hasEarlierRuns: boolean;
   earlierRun?: Pick<RunForIssue, "runId" | "status" | "resultJson"> | null;
 }
@@ -34,7 +36,9 @@ export interface RecentIssueRunWindow {
  */
 export function knownRecentIssueRuns(window: RecentIssueRunWindow | undefined): readonly RunForIssue[] {
   if (!window) return [];
-  return window.knownRuns ?? window.runs;
+  return window.omittedRecentRuns?.length
+    ? [...window.runs, ...window.omittedRecentRuns]
+    : window.runs;
 }
 
 export function recentIssueActivityQueryKey(issueRef: string) {
@@ -137,7 +141,7 @@ export async function fetchRecentIssueRunWindow(
         requestOptions,
       );
   let previous = previousWindow?.runs ?? [];
-  let previousKnown = previousWindow ? knownRecentIssueRuns(previousWindow) : [];
+  let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
   let reconciledFullHistory = false;
   if (previous.some((run) =>
     (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
@@ -152,14 +156,18 @@ export async function fetchRecentIssueRunWindow(
     reconciledFullHistory = true;
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
-    previousKnown = previousKnown.filter((run) => existingRunIds.has(run.runId));
+    // Only drop omitted runs when we fetched the full authoritative run list;
+    // conversation-mode reconciliation queries only `previous` + `recent` ids.
+    if (!options.conversationMode) {
+      previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));
+    }
   }
   return buildRecentIssueRunWindow(
     recent,
     previous,
     reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true,
     reconciledFullHistory ? null : previousWindow?.earlierRun,
-    previousKnown,
+    previousOmitted,
   );
 }
 
@@ -172,7 +180,7 @@ export function buildRecentIssueRunWindow(
   previous: RunForIssue[] = [],
   previouslyHadEarlierRuns = false,
   previousEarlierRun?: RecentIssueRunWindow["earlierRun"],
-  previousKnown: readonly RunForIssue[] = previous,
+  previousOmitted: readonly RunForIssue[] = [],
 ): RecentIssueRunWindow {
   // The second row refreshes a just-finished predecessor. Start with only
   // the latest run, then keep every run observed while this task is open.
@@ -180,12 +188,17 @@ export function buildRecentIssueRunWindow(
   const omitted = recent.find((run) => !visible.has(run.runId));
   const retained = recent.length >= 2 && previouslyHadEarlierRuns;
   const runs = [...new Map([...previous, ...recent].filter((run) => visible.has(run.runId)).map((run) => [run.runId, run])).values()];
-  const allKnownRuns = [
-    ...new Map([...previousKnown, ...previous, ...recent].map((run) => [run.runId, run])).values(),
-  ];
+  const omittedById = new Map<string, RunForIssue>();
+  for (const run of recent) {
+    if (!visible.has(run.runId) && !omittedById.has(run.runId)) omittedById.set(run.runId, run);
+  }
+  for (const run of previousOmitted) {
+    if (!visible.has(run.runId) && !omittedById.has(run.runId)) omittedById.set(run.runId, run);
+  }
+  const omittedRecentRuns = [...omittedById.values()].slice(0, MAX_OMITTED_RECENT_RUNS);
   const window: RecentIssueRunWindow = {
     runs,
-    ...(allKnownRuns.length > runs.length ? { knownRuns: allKnownRuns } : {}),
+    ...(omittedRecentRuns.length > 0 ? { omittedRecentRuns } : {}),
     // A first run is already visible. The disclosure needs evidence of an
     // omitted run, and must retain that evidence as later turns arrive.
     hasEarlierRuns: !!omitted || retained,
