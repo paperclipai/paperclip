@@ -24,7 +24,6 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ErrorInfo,
   type ReactNode,
@@ -47,6 +46,7 @@ import { rememberPluginModuleUrl } from "@/lib/plugin-module-origins";
 import { cn } from "@/lib/utils";
 import { PluginBridgeContext } from "./bridge";
 import { slotContextToHostContext, type PluginSlotContext } from "./slotContext";
+import { PluginWebComponentMount } from "./webComponentMount";
 
 export type { PluginSlotContext };
 
@@ -760,55 +760,6 @@ class PluginSlotErrorBoundary extends Component<PluginSlotErrorBoundaryProps, Pl
     }
     return this.props.children;
   }
-}
-
-function PluginWebComponentMount({
-  tagName,
-  slot,
-  context,
-  componentProps,
-  className,
-}: {
-  tagName: string;
-  slot: ResolvedPluginSlot;
-  context: PluginSlotContext;
-  componentProps?: Record<string, unknown>;
-  className?: string;
-}) {
-  const ref = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (!ref.current) return;
-    // Bridge manifest slot/context metadata and host-specific props onto the custom element instance.
-    const el = ref.current as HTMLElement & {
-      pluginSlot?: ResolvedPluginSlot;
-      pluginContext?: PluginSlotContext;
-      pluginComponentProps?: Record<string, unknown>;
-      [key: string]: unknown;
-    };
-    el.pluginSlot = slot;
-    el.pluginContext = context;
-    el.pluginComponentProps = componentProps;
-    if (componentProps) {
-      for (const [key, value] of Object.entries(componentProps)) {
-        if (
-          key === "slot"
-          || key === "context"
-          || key === "pluginSlot"
-          || key === "pluginContext"
-          || key === "pluginComponentProps"
-          || key === "__proto__"
-          || key === "constructor"
-          || key === "prototype"
-        ) {
-          continue;
-        }
-        el[key] = value;
-      }
-    }
-  }, [componentProps, context, slot]);
-
-  return createElement(tagName, { ref, className });
 }
 
 type PluginSlotMountProps = {
