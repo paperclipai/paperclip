@@ -11,6 +11,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { activityService } from "../services/activity.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -328,5 +329,26 @@ describe.skipIf(!support.supported)("activityService.issuesForRun and run redact
     expect(fromPrepared).toEqual(fromDirect);
     expect(JSON.stringify(fromPrepared)).not.toContain(secret);
     expect("paperclipSecretRedactions" in fromPrepared).toBe(false);
+  });
+
+  it("getRunReadAccess and getRunLogAccess project status for terminal-run redaction overlap", async () => {
+    const f = await seedFixture();
+    const heartbeat = heartbeatService(db);
+
+    const readAccess = await heartbeat.getRunReadAccess(f.runId);
+    const logAccess = await heartbeat.getRunLogAccess(f.runId);
+
+    expect(readAccess).toEqual({
+      id: f.runId,
+      companyId: f.companyId,
+      scopeKind: "issue",
+      issueId: f.issueHighId,
+      status: "succeeded",
+    });
+    expect(logAccess).toEqual(expect.objectContaining({
+      id: f.runId,
+      companyId: f.companyId,
+      status: "succeeded",
+    }));
   });
 });
