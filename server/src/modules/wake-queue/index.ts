@@ -48,6 +48,7 @@ export {
   ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
   QUEUED_MESSAGE_DISCARD_REASON,
   TASK_RETRY_WAKE_REASON,
+  isErroredAgentRecoveryWakeup,
   isPersonRecoveryWakeup,
 } from "./domain/values.js";
 export type {

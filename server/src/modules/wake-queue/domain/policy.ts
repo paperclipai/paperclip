@@ -161,6 +161,7 @@ export type DeferredWakeOutcomeFacts = {
   agent: DeferredWakeAgentFacts;
   wake?: {
     personRequestedRecovery?: boolean;
+    personRequested?: boolean;
   };
   pauseHold: DeferredWakePauseHoldFacts;
 };
@@ -170,6 +171,7 @@ export type DeferredWakeOutcomeDecision =
   | { kind: "defer_agent_pause" }
   | { kind: "defer_agent_error" }
   | { kind: "cancel_pause_hold" }
+  | { kind: "queue_parked" }
   | { kind: "promote" };
 
 /** Decides what to do with a deferred wake's queued comment ids. On "normalize", the caller rewrites the ids and then calls `decideWakeOutcome` directly; the rewrite cannot change the agent or pause-hold facts. */
@@ -208,6 +210,9 @@ export function decideWakeOutcome(facts: DeferredWakeOutcomeFacts): DeferredWake
       !(pauseHold.activePauseHold && !pauseHold.treeHoldInteractionWake)
     ) {
       return { kind: "promote" };
+    }
+    if (facts.wake?.personRequested === true) {
+      return { kind: "queue_parked" };
     }
     return { kind: "defer_agent_error" };
   }

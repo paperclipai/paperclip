@@ -17,6 +17,7 @@ export type RunSnapshot = {
   runtimeMode: string | null;
   errorCode: string | null;
   responsibleUserId: string | null;
+  retryOfRunId: string | null;
   /** The run's own context snapshot, kept as plain JSON so ports carry no drizzle types. */
   contextSnapshot: Record<string, unknown>;
   /** `resultJson.configurationIncomplete`, already parsed; non-null only on a configuration-incomplete failed run. */

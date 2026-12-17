@@ -221,7 +221,7 @@ import { classifyRunAttemptTrigger, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
-import { hasRetainedExternalChatRetry, isPersonRecoveryWakeup, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
+import { hasRetainedExternalChatRetry, isErroredAgentRecoveryWakeup, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 
@@ -1238,12 +1238,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId)))
           .then(rows => rows[0] ?? null))
         : null;
-      const personRequestedRecovery = recoveryWake ? isPersonRecoveryWakeup({
+      const personRequestedRecovery = recoveryWake ? isErroredAgentRecoveryWakeup({
         requestedByActorType: recoveryWake.actor,
         reason: recoveryWake.reason,
         payload: recoveryWake.payload,
       }) : false;
-      const runInvokability = personRequestedRecovery
+      const runInvokability = personRequestedRecovery || run.retryOfRunId
         ? (companyAgents
           ? evaluateErroredAgentRecoveryInvokability(toAgentOrgRow(agent), companyAgents)
           : await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent))
@@ -2851,9 +2851,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.companyId, agent.companyId), inArray(agentWakeupRequests.id, requestIds),
               eq(agentWakeupRequests.requestedByActorType, "user"))))
-            .filter(row => isPersonRecoveryWakeup(row)).map(row => row.id))
+            .filter(row => isErroredAgentRecoveryWakeup(row)).map(row => row.id))
           : new Set<string>();
-        queuedRuns = queuedRuns.filter(run => Boolean(run.wakeupRequestId && personRequestIds.has(run.wakeupRequestId)));
+        queuedRuns = queuedRuns.filter(run => Boolean(
+          run.retryOfRunId || (run.wakeupRequestId && personRequestIds.has(run.wakeupRequestId)),
+        ));
       }
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
@@ -3785,7 +3787,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     payload = { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } };
     if (!invokability.invokable && !(invokability.reason === "error"
-      && isPersonRecoveryWakeup({ requestedByActorType: opts.requestedByActorType, reason, payload })
+      && (opts.requestedByActorType === "user"
+        || isErroredAgentRecoveryWakeup({ requestedByActorType: opts.requestedByActorType, reason, payload }))
       && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable)) {
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.

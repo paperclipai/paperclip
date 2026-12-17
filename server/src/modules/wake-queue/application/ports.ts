@@ -108,6 +108,7 @@ export type PromoteDeferredWakeInput = {
   sessionBefore: string | null;
   /** Only a proven failed-chat retry may retain its original retry lineage. */
   authorizedFailedChatRetry?: boolean;
+  claimIssueLock?: boolean;
   now: Date;
 };
 

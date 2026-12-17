@@ -29,7 +29,8 @@ import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-contex
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
-import { isPersonRecoveryWakeup } from "../../lib/wake-reasons.js";
+import { isErroredAgentRecoveryWakeup } from "../../lib/wake-reasons.js";
+import { FRESH_CONTINUATION_SCHEMA } from "../fresh-continuation-fallback.js";
 import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
@@ -1177,7 +1178,24 @@ export function recoveryService(
           notInArray(heartbeatRuns.status, [...TERMINAL_HEARTBEAT_RUN_STATUSES]),
         ),
       );
-    return rows.some((row) => isPersonRecoveryWakeup(row));
+    return rows.some((row) => isErroredAgentRecoveryWakeup(row));
+  }
+
+  async function hasPendingContinuationDelivery(companyId: string, issueId: string) {
+    const rows = await db
+      .select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.sourceIssueId, issueId),
+          eq(issueRecoveryActions.status, "resolved"),
+          sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+          sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
   }
 
   async function getLatestIssueRun(
@@ -5202,7 +5220,7 @@ export function recoveryService(
         continue;
       }
       if (
-        agent?.status === "paused" &&
+        (agent?.status === "paused" || agent?.status === "error") &&
         agent.companyId === issue.companyId &&
         (await hasCurrentNativePassiveWait(issue, latestRun))
       ) {
@@ -5234,6 +5252,11 @@ export function recoveryService(
       }
       if (issue.status !== "in_review" && !agentInvokable) {
         if (await hasInFlightPersonRecoveryRun(issue.companyId, issue.id)) {
+          result.skipped += 1;
+          continue;
+        }
+        if (agent?.status === "error" && agent.companyId === issue.companyId
+          && await hasPendingContinuationDelivery(issue.companyId, issue.id)) {
           result.skipped += 1;
           continue;
         }
