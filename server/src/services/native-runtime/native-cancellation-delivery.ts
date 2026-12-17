@@ -10,6 +10,7 @@ const object = (value: unknown): Record<string, unknown> => value && typeof valu
 export const notifyNativeCancellation = (tx: object) => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeCancellation);
 // Mirrors HEARTBEAT_RUN_TERMINAL_STATUSES without loading heartbeat recovery.
 const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
+const FINAL_CHECK_LEAD_MS = 2_000;
 
 /** Called only when this process has neither an active handle nor a startup.
  * Expiry/release authorizes recovery, not a no-op acknowledgement: the remote
@@ -34,7 +35,7 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
     let settled = false, reading = false, dirty = false;
     const finish = (error?: unknown, result?: Acknowledgement) => {
       if (settled) return;
-      settled = true; clearTimeout(timeout); unsubscribe();
+      settled = true; clearTimeout(timeout); clearTimeout(finalCheck); unsubscribe();
       if (error) reject(error); else resolve(result!);
     };
     const read = async (): Promise<Acknowledgement | null> => {
@@ -68,12 +69,11 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
       finally { reading = false; }
     };
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeCancellation, event => { if (event === "settled") void check(); });
-    // Run completion does not notify this queue. Read once more before the
-    // timeout, so a run that finished during the wait is reported as finished.
-    const timeout = setTimeout(() => void read().then(
-      acknowledged => finish(acknowledged ? undefined : new Error("native_cancellation_pending_recovery"), acknowledged ?? undefined),
-      error => finish(error),
-    ), timeoutMs);
+    // Run completion does not notify this queue, so read once more shortly
+    // before the deadline to report a run that finished during the wait. The
+    // deadline never waits on that read: a stalled database still answers on time.
+    const finalCheck = setTimeout(() => void check(), timeoutMs - Math.min(FINAL_CHECK_LEAD_MS, timeoutMs / 2));
+    const timeout = setTimeout(() => finish(new Error("native_cancellation_pending_recovery")), timeoutMs);
     void check();
   });
 }

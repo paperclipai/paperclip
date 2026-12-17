@@ -109,10 +109,25 @@ it("reports a run that finished after the waiter first read the pending Stop", a
   // No schema: the live delivery worker skips this intent, so only completion can settle the wait.
   await b.update(heartbeatRuns).set({ status: "running", resultJson: { nativeCancellation: { intentId, dispatchState: "pending" } } })
     .where(eq(heartbeatRuns.id, runId));
-  const waiting = waitForNativeCancellation(b, { companyId, runId, intentId }, 400);
+  const waiting = waitForNativeCancellation(b, { companyId, runId, intentId }, 1_000);
   await new Promise(resolve => setTimeout(resolve, 150));
   // Completion commits without a nativeCancellation notification.
   await b.update(heartbeatRuns).set({ status: "succeeded", resultJson: { summary: "finished" } }).where(eq(heartbeatRuns.id, runId));
   await expect(waiting).rejects.toThrow("native_cancellation_run_settled");
   expect(provider.stop).not.toHaveBeenCalled();
+});
+it("answers Stop as pending at its deadline even when the final read cannot finish", async () => {
+  await b.update(heartbeatRuns).set({ status: "running", resultJson: { nativeCancellation: { intentId, dispatchState: "pending" } } })
+    .where(eq(heartbeatRuns.id, runId));
+  const select = b.select.bind(b);
+  let reads = 0;
+  // The first read is real; every later read stalls like an exhausted pool.
+  const stalled = vi.spyOn(b, "select").mockImplementation(((...args: Parameters<typeof select>) => reads++ === 0 ? select(...args)
+    : { from: () => ({ where: () => ({ limit: () => new Promise(() => {}) }) }) }) as never);
+  try {
+    const waiting = waitForNativeCancellation(b, { companyId, runId, intentId }, 200);
+    const hung = new Promise(resolve => setTimeout(() => resolve("still waiting"), 2_000));
+    await expect(Promise.race([waiting, hung])).rejects.toThrow("native_cancellation_pending_recovery");
+    expect(reads).toBe(2);
+  } finally { stalled.mockRestore(); }
 });
