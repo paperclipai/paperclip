@@ -9722,8 +9722,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onPromptOpenChange={setFileViewerPromptOpen}
               useSidePanel={
                 taskChatShellEnabled ||
-                // Classic issues with a side-panel plugin open files in the
-                // panel while it is showing; otherwise the sheet opens them.
                 (hasManualTaskPlugin &&
                   (isMobile ? mobilePropsOpen : panelVisible && !suppressPanelUntilPlan))
               }
