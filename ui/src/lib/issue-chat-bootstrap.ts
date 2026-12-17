@@ -1,5 +1,5 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
+import { isUuidLike, ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
@@ -552,37 +552,115 @@ function startSingle(queryClient: QueryClient, ref: string, refs: readonly strin
   }, () => undefined));
 }
 
+type CachedIssueAlias = { id?: unknown; identifier?: unknown };
+type IndexedIssueAlias = { id: string | null; identifier: string | null };
+
+const agentChatsAliasIndex = new WeakMap<readonly unknown[], Map<string, IndexedIssueAlias>>();
+
+function getAgentChatsAliasIndex(items: readonly unknown[]): Map<string, IndexedIssueAlias> {
+  let index = agentChatsAliasIndex.get(items);
+  if (index) return index;
+  index = new Map();
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as CachedIssueAlias;
+    const rawId = candidate.id;
+    const rawIdentifier = candidate.identifier;
+    const id = typeof rawId === "string" && rawId ? rawId : null;
+    const identifier = typeof rawIdentifier === "string" && rawIdentifier ? rawIdentifier : null;
+    if (!id && !identifier) continue;
+    const pair: IndexedIssueAlias = { id, identifier };
+    if (id) index.set(refKey(id), pair);
+    if (identifier) index.set(refKey(identifier), pair);
+  }
+  agentChatsAliasIndex.set(items, index);
+  return index;
+}
+
 function collectKnownBootstrapAliases(
   queryClient: QueryClient,
   ref: string,
   aliases: readonly (string | null | undefined)[],
 ): string[] {
-  const known = new Set<string>([ref]);
-  for (const alias of aliases) {
-    if (typeof alias === "string" && alias.trim()) known.add(alias.trim());
-  }
-  const addCachedAliases = (cached: { id?: unknown; identifier?: unknown } | undefined) => {
-    if (typeof cached?.id === "string" && cached.id) known.add(cached.id);
-    if (typeof cached?.identifier === "string" && cached.identifier) known.add(cached.identifier);
+  const known: string[] = [];
+  const seenKeys = new Set<string>();
+  const addRef = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const normalized = refKey(trimmed);
+    if (seenKeys.has(normalized)) return;
+    seenKeys.add(normalized);
+    known.push(trimmed);
+  };
+  addRef(ref);
+  for (const alias of aliases) addRef(alias);
+
+  const addCachedAliases = (cached: CachedIssueAlias | undefined) => {
+    addRef(cached?.id);
+    addRef(cached?.identifier);
   };
   for (const key of [queryKeys.issues.detail(ref), [...queryKeys.issues.detail(ref), "core"]]) {
-    addCachedAliases(queryClient.getQueryData<{ id?: unknown; identifier?: unknown }>(key));
+    addCachedAliases(queryClient.getQueryData<CachedIssueAlias>(key));
   }
-  if (known.size === 1) {
+  if (known.length === 1) {
     const targetKey = refKey(ref);
-    for (const [, cached] of queryClient.getQueriesData<{ id?: unknown; identifier?: unknown }>({
-      queryKey: ["issues", "detail"],
-    })) {
-      if (!cached || typeof cached !== "object") continue;
+    const matchesTarget = (cached: CachedIssueAlias | undefined): boolean => {
+      if (!cached || typeof cached !== "object") return false;
       const matchesId = typeof cached.id === "string" && refKey(cached.id) === targetKey;
       const matchesIdentifier = typeof cached.identifier === "string" && refKey(cached.identifier) === targetKey;
-      if (matchesId || matchesIdentifier) {
+      return matchesId || matchesIdentifier;
+    };
+    for (const [, cached] of queryClient.getQueriesData<CachedIssueAlias>({
+      queryKey: ["issues", "detail"],
+    })) {
+      if (matchesTarget(cached)) {
         addCachedAliases(cached);
         break;
       }
     }
+    if (known.length === 1) {
+      for (const [, cached] of queryClient.getQueriesData<CachedIssueAlias>({
+        queryKey: ["agent-chat"],
+      })) {
+        if (matchesTarget(cached)) {
+          addCachedAliases(cached);
+          break;
+        }
+      }
+    }
+    if (known.length === 1) {
+      for (const [, cached] of queryClient.getQueriesData<unknown>({
+        queryKey: ["agent-chats"],
+      })) {
+        if (!Array.isArray(cached)) continue;
+        const match = getAgentChatsAliasIndex(cached).get(targetKey);
+        if (match) {
+          addCachedAliases(match);
+          break;
+        }
+      }
+    }
   }
-  return [...known];
+  return known;
+}
+
+/**
+ * Resolve an issue reference (such as an identifier like "ACME-12") to its
+ * canonical UUID when known in the React Query cache (`issues.detail`,
+ * `agent-chat`, or `agent-chats`), returning `ref` unchanged when already a
+ * UUID or unknown.
+ */
+export function resolveCanonicalIssueId(
+  queryClient: QueryClient,
+  ref: string | null | undefined,
+): string | null {
+  if (!ref) return null;
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  if (isUuidLike(trimmed)) return trimmed;
+  const aliases = collectKnownBootstrapAliases(queryClient, trimmed, []);
+  return aliases.find((candidate) => isUuidLike(candidate)) ?? trimmed;
 }
 
 /**
@@ -880,7 +958,13 @@ export async function readFromIssueChatBootstrap<T>(
   if (queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key)) {
     return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
   }
-  const entry = currentEntry(queryClient, ref);
+  let entry = currentEntry(queryClient, ref);
+  if (!entry) {
+    for (const candidate of collectKnownBootstrapAliases(queryClient, ref, [])) {
+      entry = currentEntry(queryClient, candidate);
+      if (entry) break;
+    }
+  }
   // Only share an answer that is still loading or a moment old.
   if (entry && (entry.settledAt === undefined || Date.now() - entry.settledAt < SHARE_WINDOW_MS)) {
     const answer = await awaitBootstrapEntry(entry.promise, options?.signal);
