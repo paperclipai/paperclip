@@ -17,7 +17,7 @@ import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-pol
 import { isRestoredSavedRead, startPersistedQueryCache } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import type { IssueNavigationPrefetchHandlers } from "./useIssueNavigationPrefetch";
-import { inboxMineContextKey, prefetchInboxMineIssues, useInboxMineIssues, useInboxMinePrefetchHandlers } from "./useInboxMineIssues";
+import { inboxMineContextKey, INBOX_MINE_STALE_TIME_MS, prefetchInboxMineIssues, useInboxMineIssues, useInboxMinePrefetchHandlers } from "./useInboxMineIssues";
 
 describe("prefetchInboxMineIssues", () => {
   afterEach(() => {
@@ -412,7 +412,6 @@ describe("useInboxMineIssues deduplication and persisted-cache revalidation", ()
     expect(spy).toHaveBeenCalledTimes(1);
 
     firstMount.unmount();
-    client.removeQueries({ queryKey: inboxMineContextKey("company-1", "user-1"), exact: true });
     const secondMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
     try {
       await Promise.resolve();
@@ -432,6 +431,26 @@ describe("useInboxMineIssues deduplication and persisted-cache revalidation", ()
       expect(spy).toHaveBeenCalledTimes(2);
     } finally {
       secondMount.unmount();
+    }
+
+    spy.mockResolvedValueOnce(snapshot as never);
+    client.removeQueries({ queryKey: inboxMineContextKey("company-1", "user-1"), exact: true });
+    const missingContextMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(3));
+      expect(client.getQueryData(inboxMineContextKey("company-1", "user-1"))).toEqual(snapshot);
+    } finally {
+      missingContextMount.unmount();
+    }
+
+    const mineKey = queryKeys.issues.listMineByMeIndex("company-1", "user-1");
+    client.setQueryData(mineKey, snapshot.issues, { updatedAt: Date.now() - INBOX_MINE_STALE_TIME_MS - 1_000 });
+    spy.mockResolvedValueOnce(snapshot as never);
+    const staleMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(4));
+    } finally {
+      staleMount.unmount();
     }
   });
 
