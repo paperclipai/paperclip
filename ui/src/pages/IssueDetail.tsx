@@ -1248,6 +1248,7 @@ type IssueDetailChatTabProps = {
   queryIssueId?: string;
   replySuggestionRef?: string;
   classicMobileSuggestions?: boolean;
+  replySuggestionsEnabled?: boolean;
   hasLiveConnection: boolean;
   browsers?: import("@paperclipai/shared").TaskBrowser[];
   onOpenBrowser?: (browserId: string) => void;
@@ -1421,6 +1422,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   queryIssueId,
   replySuggestionRef,
   classicMobileSuggestions = false,
+  replySuggestionsEnabled = false,
   hasLiveConnection,
   browsers,
   onOpenBrowser,
@@ -1725,15 +1727,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
-  const classicRecentRunsKey = recentIssueRunWindowQueryKey(issueQueryRef);
+  const recentRunsKey = recentIssueRunWindowQueryKey(issueQueryRef);
+  const keepRecentSuggestionReads = historyExpanded &&
+    (classicMobileSuggestions || (replySuggestionsEnabled && queuedCommentQueueEnabled));
   useQuery({
-    queryKey: classicRecentRunsKey,
+    queryKey: recentRunsKey,
     queryFn: () => fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
-    enabled: classicMobileSuggestions && historyExpanded,
+    enabled: keepRecentSuggestionReads,
   });
   useQuery({
     ...getIssueRecentCommentsQueryOptions(queryClient, replySuggestionRef ?? ""),
-    enabled: classicMobileSuggestions && historyExpanded && !!replySuggestionRef,
+    enabled: keepRecentSuggestionReads && !!replySuggestionRef,
   });
   const observedRunIds = useMemo(() => [...new Set([
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
@@ -2835,15 +2839,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               issueId, companyId, interactionIssueRef: replySuggestionRef,
               detailKey: queryKeys.issues.detail(replySuggestionRef),
               commentKey: [...queryKeys.issues.comments(replySuggestionRef), "recent"],
-              runsKey: classicRecentRunsKey,
+              runsKey: recentRunsKey,
               liveKey: queryKeys.issues.liveRuns(issueQueryRef),
               activeKey: activeRunQueryEnabled ? queryKeys.issues.activeRun(issueQueryRef) : undefined,
             } : undefined}
-            replySuggestionReads={replySuggestionRef && !historyExpanded && queuedCommentQueueEnabled ? {
+            replySuggestionReads={replySuggestionRef && queuedCommentQueueEnabled ? {
               issueId, companyId, interactionIssueRef: replySuggestionRef,
               detailKey: queryKeys.issues.detail(replySuggestionRef),
               commentKey: [...queryKeys.issues.comments(replySuggestionRef), "recent"],
-              runsKey: linkedRunsKey,
+              runsKey: recentRunsKey,
               liveKey: queryKeys.issues.liveRuns(issueQueryRef),
               activeKey: activeRunQueryEnabled ? queryKeys.issues.activeRun(issueQueryRef) : undefined,
             } : undefined}
@@ -9154,6 +9158,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   retryPreparing={taskRetry.optimistic}
                   queryIssueId={issueId ?? issue.id}
                   classicMobileSuggestions={isMobile && classicTaskInterfaceEnabled && instanceExperimentalSettings?.enableReplySuggestions === true}
+                  replySuggestionsEnabled={instanceExperimentalSettings?.enableReplySuggestions === true}
                   replySuggestionRef={issueId}
                   hasLiveConnection={hasLiveConnection}
                   emailThreadEnabled={!emailChannelDisabled}
