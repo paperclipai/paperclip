@@ -25,6 +25,7 @@ type PendingSlugInvalidation = {
 };
 
 const inFlightAgentDetailFetches = new WeakMap<QueryClient, Map<string, Promise<AgentDetail>>>();
+const inFlightDetailGen = new WeakMap<Promise<AgentDetail>, number>();
 const inFlightLifecycleFetches = new WeakMap<
   QueryClient,
   Map<string, { promise: Promise<AgentDetail>; generation: number }>
@@ -383,13 +384,14 @@ export function fetchAgentDetailWithAliases(
     seedDetailCache ? key : undefined,
     options?.urlKey,
   );
-  if (coalesced) {
+  const currentUuidGen = getUuidInvalidationGen(queryClient, agentRef);
+  if (coalesced && (seedDetailCache || (inFlightDetailGen.get(coalesced) ?? 0) >= currentUuidGen)) {
     return coalesced;
   }
 
   if (!seedDetailCache) {
     const lifecycleMap = getInFlightLifecycleMap(queryClient);
-    const generation = getUuidInvalidationGen(queryClient, agentRef);
+    const generation = currentUuidGen;
     let trackedLifecycle!: Promise<AgentDetail>;
     const lifecycleRequest = agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
       if (data.id && data.urlKey) {
@@ -448,6 +450,18 @@ export function fetchAgentDetailWithAliases(
       inFlightMap.delete(key);
     }
   });
+  let detailGen = matchedPending?.generation ?? getUuidInvalidationGen(queryClient, agentRef);
+  if (detailGen === 0) {
+    const aliasMap = agentSlugAliases.get(queryClient);
+    if (aliasMap) {
+      for (const [knownId, entry] of aliasMap.entries()) {
+        if (!entry.slugs.has(agentRef)) continue;
+        if (companyId && entry.companyId && entry.companyId !== companyId) continue;
+        detailGen = Math.max(detailGen, getUuidInvalidationGen(queryClient, knownId));
+      }
+    }
+  }
+  inFlightDetailGen.set(tracked, detailGen);
   inFlightMap.set(key, tracked);
   return tracked;
 }

@@ -590,4 +590,81 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
     expect(mockAgentsApi.get).toHaveBeenNthCalledWith(3, AGENT_ID, COMPANY_ID);
     expect(container.textContent).toContain("Codie Retried");
   });
+
+  it("does not coalesce a post-invalidation lifecycle refetch onto a slow pre-invalidation slug fetch", async () => {
+    const initial = makeAgent({ name: "Codie", urlKey: "codie", lifecycleVersion: 1 });
+    const slowStale = makeAgent({ name: "Codie Stale", urlKey: "codie", lifecycleVersion: 1 });
+    const freshLive = makeAgent({ name: "Codie Fresh", urlKey: "codie", lifecycleVersion: 3 });
+    let resolveSlow!: (value: Agent) => void;
+    let resolveFresh!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveSlow = resolve; }))
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveFresh = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function SlugAndLifecycleHarness() {
+      const detail = useQuery({
+        queryKey: agentDetailQueryKey(initial.urlKey, COMPANY_ID),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, initial.urlKey, COMPANY_ID),
+        staleTime: AGENT_DETAIL_STALE_TIME_MS,
+        refetchOnWindowFocus: false,
+      });
+      const lifecycle = useAgentLifecycleStatus(detail.data, {
+        initialDataUpdatedAt: detail.dataUpdatedAt,
+      });
+      return (
+        <div
+          data-name={detail.data?.name ?? ""}
+          data-version={lifecycle.data?.lifecycleVersion ?? ""}
+        />
+      );
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <SlugAndLifecycleHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    // Start slow pre-invalidation slug refetch
+    await act(async () => {
+      void queryClient.refetchQueries({ queryKey: agentDetailQueryKey(initial.urlKey, COMPANY_ID) });
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+
+    // Fire UUID invalidation while slow slug refetch is still in flight ->
+    // lifecycle must NOT coalesce onto slowStale; lifecycle + slug share 1 fresh fetch (call #3)
+    await act(async () => {
+      void queryClient.invalidateQueries({ queryKey: ["agents", "detail", AGENT_ID] });
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(3);
+
+    // Resolve fresh first and slow last -> both detail and lifecycle keep fresh data
+    await act(async () => {
+      resolveFresh(freshLive);
+    });
+    await flushReact();
+    await act(async () => {
+      resolveSlow(slowStale);
+    });
+    await flushReact();
+
+    expect(container.querySelector("[data-name]")?.getAttribute("data-name")).toBe("Codie Fresh");
+    expect(container.querySelector("[data-version]")?.getAttribute("data-version")).toBe("3");
+  });
 });
