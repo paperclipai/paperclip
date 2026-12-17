@@ -704,7 +704,7 @@ export function agentInstructionsService(db?: Db) {
     if (state.rootPath) await assertInstructionPathSafe(state.rootPath, state.entryFile);
     return { rootPath: state.rootPath, entryFile: state.entryFile };
   }
-  async function getBundle(agent: AgentLike, connection?: Pick<Db, "select">): Promise<AgentInstructionsBundle> {
+  async function getBundle(agent: AgentLike, connection?: Pick<Db, "select">, prefetchedHead?: DurableAgentFileHead): Promise<AgentInstructionsBundle> {
     const state = await resolveBundleState(agent);
     if (!state.rootPath) return toBundle(agent, state, []);
     await assertInstructionPathSafe(state.rootPath, state.entryFile);
@@ -717,11 +717,13 @@ export function agentInstructionsService(db?: Db) {
     }
     const [files, durableHead] = await Promise.all([
       listFilesRecursive(state.rootPath, { legacyExcludes: state.mode === "external" }),
-      connection && state.mode === "managed"
-        ? connection.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
-          .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)))
-          .then((rows) => rows[0] ?? null)
-        : Promise.resolve(null),
+      prefetchedHead
+        ? Promise.resolve(prefetchedHead)
+        : connection && state.mode === "managed"
+          ? connection.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
+            .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)))
+            .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
     ]);
     const durableByPath = new Map((durableHead?.entries ?? []).flatMap((e) => (e.kind === "file" ? [[e.path, { size: e.size, sha256: e.sha256 }] as const] : [])));
     const summaries: AgentInstructionsFileSummary[] = [];
@@ -1096,14 +1098,18 @@ export function agentInstructionsService(db?: Db) {
     });
   }
 
-  // Public managed reads use `FOR SHARE` when the local projection is current so
-  // concurrent page reads run in parallel while staying mutually exclusive with writers.
+  // Public managed reads use `FOR SHARE` when a local projection exists on disk
+  // so concurrent page reads run in parallel while staying mutually exclusive with
+  // writers. When no local projection exists and `durableRead` is supplied,
+  // `withSharedAgentFileProjectionRead` reads directly from the immutable
+  // `agent_file_roots` snapshot without an extra `FOR SHARE` transaction.
   async function withProjection<T>(
     agent: AgentLike,
     write: boolean,
-    operation: (current: AgentLike, connection?: Pick<Db, "select">) => Promise<T>,
+    operation: (current: AgentLike, connection?: Pick<Db, "select">, head?: DurableAgentFileHead) => Promise<T>,
     managedDestination = false,
     durableRead?: (current: AgentLike, connection: Pick<Db, "select">, head: DurableAgentFileHead) => Promise<(() => Promise<T>) | null>,
+    prefetchHeadForWarmRead = false,
   ) {
     if (!db) return operation(agent);
     const runExclusive = () => withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
@@ -1122,9 +1128,15 @@ export function agentInstructionsService(db?: Db) {
       db,
       { companyId: agent.companyId, id: agent.id },
       (current) => (agentInstructionsBundleMode(current) !== "external" ? resolveManagedInstructionsRoot(current) : null),
-      (tx, current) => operation(current, tx),
+      (tx, current, _root, head) => operation(current, tx, head),
       runExclusive,
-      durableRead ? (tx, current, _root, head) => durableRead(current, tx, head) : undefined,
+      durableRead ? (connection, current, _root, head) => durableRead(current, connection, head) : undefined,
+      durableRead
+        ? {
+          coldRoot: resolveManagedInstructionsRoot(agent),
+          prefetchHeadForWarmRead,
+        }
+        : undefined,
     );
   }
 
@@ -1141,7 +1153,7 @@ export function agentInstructionsService(db?: Db) {
   async function readDurableFile(
     current: AgentLike,
     relativePath: string,
-    connection: Pick<Db, "select">,
+    _connection: Pick<Db, "select">,
     head: DurableAgentFileHead,
   ) {
     const state = await resolveDurableBundleState(current, head.entries);
@@ -1167,13 +1179,16 @@ export function agentInstructionsService(db?: Db) {
     });
     if (!resolved) throw notFound("Instructions file not found");
     const { normalizedPath, entry } = resolved;
-    const dates = await lookupManagedFileDates(current, normalizedPath, entry.sha256, connection);
     return async (): Promise<AgentInstructionsFileDetail> => {
       if (entry.size > MAX_INSTRUCTION_BYTES) {
+        const dates = await lookupManagedFileDates(current, normalizedPath, entry.sha256, db!);
         const summary = summarizeFile(relativePath, state.entryFile, entry.size, null, entry.sha256);
         return { ...summary, ...dates, content: "" };
       }
-      const bytes = await readDurableAgentFileBytes(current, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+      const [bytes, dates] = await Promise.all([
+        readDurableAgentFileBytes(current, entry, { maxBytes: MAX_INSTRUCTION_BYTES }),
+        lookupManagedFileDates(current, normalizedPath, entry.sha256, db!),
+      ]);
       const summary = summarizeFile(relativePath, state.entryFile, bytes.length, bytes, entry.sha256);
       return { ...summary, ...dates, content: summary.binary ? "" : bytes.toString("utf8") };
     };
@@ -1183,7 +1198,7 @@ export function agentInstructionsService(db?: Db) {
     getManagedEntryFingerprint,
     getFileDates: (agent: AgentLike, relativePath: string, hash?: string) => getFileDates(agent, relativePath, hash, db),
     getBundleLocation: (agent: AgentLike) => withProjection(agent, false, getBundleLocation),
-    getBundle: (agent: AgentLike) => withProjection(agent, false, getBundle, false, readDurableBundle),
+    getBundle: (agent: AgentLike) => withProjection(agent, false, (current, connection, head) => getBundle(current, connection, head), false, readDurableBundle, true),
     readFile: (agent: AgentLike, relativePath: string) => withProjection(
       agent,
       false,
