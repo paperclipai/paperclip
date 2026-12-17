@@ -19431,7 +19431,7 @@ async function createRunnerdBackendWithinSessionClaim(
     ? createNativeRecoveryUsageDelivery({
         db: input.db, execution: input.execution, sourceIdentity: { ...recoveryUsageIdentity },
         matchesExecution: previous => stagedRecovery
-          ? matchesStagedAttachmentExecution(previous, input.execution, input.toolRefreshOnResume)
+          ? matchesStagedAttachmentExecution(previous, input.execution, stagedRecovery.toolRefreshOnResume)
           : input.remoteWarmRecovery
           ? matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume)
           : nativeSessionScopeKey(previous) === nativeSessionScopeKey(input.execution) &&

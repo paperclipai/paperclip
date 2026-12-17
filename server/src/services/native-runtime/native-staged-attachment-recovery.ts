@@ -30,6 +30,7 @@ export type NativeStagedAttachmentRecovery = Omit<StagedRunAttachment, "runAttac
   targetCheckpoint: PersistedNativeSession | null;
   runnerVersion: string;
   runnerDigest: string;
+  toolRefreshOnResume: boolean;
 };
 
 function record(value: unknown): Record<string, unknown> {
@@ -131,5 +132,5 @@ export async function resolveNativeStagedAttachmentRecovery(input: {
   return { ...attachment, sourceRun: source.run, sourceExecution: previous, currentExecution: current,
     checkpoint, hasTargetCheckpoint, targetCheckpoint,
     protocolIdentity: proof.protocolIdentity, phase: proof.phase, receipt: proof.receipt,
-    runnerVersion: proof.runnerVersion, runnerDigest: proof.runnerDigest };
+    runnerVersion: proof.runnerVersion, runnerDigest: proof.runnerDigest, toolRefreshOnResume };
 }
