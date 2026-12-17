@@ -1226,7 +1226,7 @@ function AccountIssueDocumentsSection({
       existing.body !== draft.body ||
       (existing.title ?? "") !== draft.title;
     if (!hasChanges) {
-      if (autosaveStateRef.current !== "saved") {
+      if (autosaveStateRef.current !== "saved" && saveFlight.current?.key !== draft.key) {
         resetAutosaveState();
       }
       return;
