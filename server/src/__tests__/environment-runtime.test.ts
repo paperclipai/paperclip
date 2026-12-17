@@ -8,7 +8,7 @@ import { remoteTerminationReceipt } from "../services/remote-execution-terminati
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -2207,6 +2207,57 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environment.id)))
       .toHaveLength(0);
   });
+
+  // Staging run 4e4e5067: the SSH user could not create
+  // the configured remote workspace path, so every retry repeats the refusal.
+  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)(
+    "stops an SSH workspace path the SSH user cannot create as an owner configuration gap", async () => {
+      // A stand-in `ssh` runs the real workspace probe in a local shell.
+      const fixtureDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-workspace-path-"));
+      const locked = path.join(fixtureDir, "locked");
+      const originalPath = process.env.PATH;
+      try {
+        await writeFile(path.join(fixtureDir, "ssh"), "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n");
+        await chmod(path.join(fixtureDir, "ssh"), 0o755);
+        await mkdir(locked);
+        await chmod(locked, 0o555);
+        process.env.PATH = `${fixtureDir}${path.delimiter}${originalPath ?? ""}`;
+        const remoteWorkspacePath = path.join(locked, "coder", "Paperclip");
+        const { companyId, agentId, environment, runId } = await seedEnvironment({
+          driver: "ssh",
+          name: "Operator SSH host",
+          config: {
+            host: "127.0.0.1",
+            port: 22,
+            username: "paperclip",
+            remoteWorkspacePath,
+            privateKey: null,
+            knownHosts: null,
+            strictHostKeyChecking: false,
+          },
+        });
+        const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+        const error = await orchestrator.acquireLease({ companyId, environment, issueId: null, agentId,
+          heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, adapterType: null })
+          .then(() => { throw new Error("expected the SSH workspace path to be refused"); }, (err: unknown) => err);
+
+        expect(error).toMatchObject({
+          code: "configuration_incomplete",
+          resultJson: { configurationIncomplete: { reason: "ssh_workspace_path_unavailable", companyId, agentId,
+            environmentId: environment.id, environmentDriver: "ssh" } },
+        });
+        expect((error as Error).message).toContain(remoteWorkspacePath);
+        expect((error as Error).message).toMatch(/mkdir: .*Permission denied/);
+        expect((error as Error).message).not.toContain("paperclip:ssh-workspace-path-unavailable");
+        expect(findEnvironmentProviderUnavailableError(error)).toBeNull();
+        expect(await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environment.id)))
+          .toHaveLength(0);
+      } finally {
+        process.env.PATH = originalPath;
+        await chmod(locked, 0o755).catch(() => undefined);
+        await rm(fixtureDir, { recursive: true, force: true });
+      }
+    });
 
   it("acquires and releases a fake sandbox run lease through the runtime seam", async () => {
     const { companyId, environment, runId } = await seedEnvironment({

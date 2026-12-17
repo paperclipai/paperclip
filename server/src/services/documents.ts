@@ -16,6 +16,7 @@ import {
   resolveDocumentRestoreSourceTrust,
   resolveDocumentWriteSourceTrust,
 } from "./document-source-trust.js";
+import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -279,7 +280,9 @@ export function documentService(db: Db) {
         id: documentRevisions.id, companyId: documentRevisions.companyId,
         documentId: documentRevisions.documentId, issueId: issueDocuments.issueId, key: issueDocuments.key,
         revisionNumber: documentRevisions.revisionNumber, title: documentRevisions.title,
-        format: documentRevisions.format, body: documentRevisions.body, changeSummary: documentRevisions.changeSummary,
+        format: documentRevisions.format, body: documentRevisions.body,
+        storageMode: documentRevisions.storageMode, baseRevisionNumber: documentRevisions.baseRevisionNumber,
+        changeSummary: documentRevisions.changeSummary,
         createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
         createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
         latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
@@ -287,7 +290,10 @@ export function documentService(db: Db) {
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .innerJoin(documentRevisions, and(eq(documentRevisions.documentId, documents.id), eq(documentRevisions.companyId, documents.companyId)))
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key), eq(documentRevisions.id, revisionId))).limit(1);
-      return revision ? { ...revision, isLatest: revision.latestRevisionId === revision.id } : null;
+      if (!revision) return null;
+      const bodies = await reconstructDocumentRevisionBodiesInTx(db, revision.documentId, [revision]);
+      const { storageMode: _sm, baseRevisionNumber: _brn, ...rest } = revision;
+      return { ...rest, body: bodies.get(revision.id) ?? revision.body, isLatest: revision.latestRevisionId === revision.id };
     },
 
     listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number } = {}) => {
@@ -303,6 +309,8 @@ export function documentService(db: Db) {
           title: documentRevisions.title,
           format: documentRevisions.format,
           body: documentRevisions.body,
+          storageMode: documentRevisions.storageMode,
+          baseRevisionNumber: documentRevisions.baseRevisionNumber,
           changeSummary: documentRevisions.changeSummary,
           createdByAgentId: documentRevisions.createdByAgentId,
           createdByUserId: documentRevisions.createdByUserId,
@@ -315,7 +323,13 @@ export function documentService(db: Db) {
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
         .orderBy(desc(documentRevisions.revisionNumber));
       // Newest first, so a limit keeps the most recent revisions.
-      return options.limit === undefined ? query : query.limit(options.limit);
+      const rows = await (options.limit === undefined ? query : query.limit(options.limit));
+      if (rows.length === 0) return [];
+      const bodies = await reconstructDocumentRevisionBodiesInTx(db, rows[0]!.documentId, rows);
+      return rows.map(({ storageMode: _sm, baseRevisionNumber: _brn, ...row }) => ({
+        ...row,
+        body: bodies.get(row.id) ?? row.body,
+      }));
     },
 
     upsertIssueDocument: async (input: {
@@ -816,7 +830,7 @@ export function documentService(db: Db) {
           });
         }
 
-        const revision = await tx
+        const revisionRow = await tx
           .select({
             id: documentRevisions.id,
             companyId: documentRevisions.companyId,
@@ -825,6 +839,8 @@ export function documentService(db: Db) {
             title: documentRevisions.title,
             format: documentRevisions.format,
             body: documentRevisions.body,
+            storageMode: documentRevisions.storageMode,
+            baseRevisionNumber: documentRevisions.baseRevisionNumber,
             createdByAgentId: documentRevisions.createdByAgentId,
             createdByRunId: documentRevisions.createdByRunId,
           })
@@ -832,7 +848,16 @@ export function documentService(db: Db) {
           .where(and(eq(documentRevisions.id, input.revisionId), eq(documentRevisions.documentId, existing.id)))
           .then((rows) => rows[0] ?? null);
 
-        if (!revision) throw notFound("Document revision not found");
+        if (!revisionRow) throw notFound("Document revision not found");
+        const reconstructedBodies = await reconstructDocumentRevisionBodiesInTx(
+          tx as unknown as Db,
+          existing.id,
+          [revisionRow],
+        );
+        const revision = {
+          ...revisionRow,
+          body: reconstructedBodies.get(revisionRow.id) ?? revisionRow.body,
+        };
         await assertAgentInteraction(tx, {
           companyId: existing.companyId, actorAgentId: input.createdByAgentId,
           operation: "edit", issueId: input.issueId, texts: [revision.body, revision.title ?? ""], lock: true,

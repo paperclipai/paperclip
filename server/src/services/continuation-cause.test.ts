@@ -33,6 +33,19 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     expect(continuesAutomatically(exhaustedRetryRun)).toBe(false);
   });
 
+  it("continues a first run that a previous release ended with a refused saved session", () => {
+    expect(continuesAutomatically({
+      status: "failed",
+      errorCode: "runner_harness_state_mismatch",
+      error: "runner_ingress_unavailable: runnerd process failed: runner_harness_state_mismatch: resumed_unavailable",
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "External chat message received" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "opencode" } } },
+      resultJson: null,
+    })).toBe(true);
+  });
+
   it("still continues restart-class, pre-provider setup, and ordinary recovery runs automatically", () => {
     expect(continuesAutomatically({
       status: "failed",
