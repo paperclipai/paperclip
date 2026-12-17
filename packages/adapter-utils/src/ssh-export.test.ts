@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createWriteStream, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -41,6 +41,7 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 import { readGitWorkspaceSnapshot } from "./git-workspace-sync.js";
+import { prepareRemoteManagedRuntime } from "./remote-managed-runtime.js";
 import { prepareWorkspaceForSshExecution, restoreWorkspaceFromSshExecution } from "./ssh.js";
 import { captureDirectorySnapshot } from "./workspace-restore-merge.js";
 
@@ -296,4 +297,77 @@ describe("Git data in files restored over SSH", () => {
     expect(await read("unused.txt")).toBeNull();
     expect(await read("gone.txt")).toBeNull();
   }, 15_000);
+
+  it.each(["file", "folder"])("prepares a run and says so when the %s of a worktree path is read-only", async (kind) => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "ssh-worktree-")));
+    roots.push(root);
+    const localDir = path.join(root, "local"), target = path.join(root, "target");
+    await mkdir(target);
+    const pathOf = (directory: string, name: string) => path.join(directory, `project/.git/worktrees/${name}/gitdir`);
+    for (const name of ["first", "second"]) {
+      await mkdir(path.dirname(pathOf(localDir, name)), { recursive: true });
+      await writeFile(pathOf(localDir, name), `${localDir}/${name}/.git\n`);
+      await mkdir(path.join(localDir, name));
+      await writeFile(path.join(localDir, name, ".git"), `gitdir: ../project/.git/worktrees/${name}\n`);
+    }
+    const locked = (directory: string) => kind === "file" ? pathOf(directory, "first") : path.dirname(pathOf(directory, "first"));
+    await chmod(pathOf(localDir, "first"), 0o444);
+    await chmod(locked(localDir), kind === "file" ? 0o444 : 0o555);
+    const lines: string[] = [];
+    const prepared = await prepareRemoteManagedRuntime({
+      spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: target, remoteWorkspacePath: target, privateKey: null, knownHosts: null, strictHostKeyChecking: false },
+      runId: "run", adapterKey: "test", workspaceLocalDir: localDir, onProgress: (line) => { lines.push(line); },
+    });
+    const runDir = prepared.workspaceRemoteDir;
+    expect(await readFile(pathOf(runDir, "first"), "utf8")).toBe(`${localDir}/first/.git\n`);
+    expect(await readFile(pathOf(runDir, "second"), "utf8")).toBe(`${runDir}/second/.git\n`);
+    expect(lines.filter((line) => line.includes("path of a Git worktree"))).toHaveLength(1);
+    expect(lines.join("")).not.toContain(root);
+    if (kind === "folder") {
+      for (const directory of [localDir, runDir]) await chmod(path.dirname(pathOf(directory, "first")), 0o755);
+      return;
+    }
+    await chmod(pathOf(runDir, "first"), 0o644);
+    await writeFile(pathOf(runDir, "first"), "changed\n");
+    await chmod(pathOf(localDir, "first"), 0o444);
+    await prepared.restoreWorkspace();
+    expect(await readFile(pathOf(localDir, "first"), "utf8")).toBe("changed\n");
+  }, 15_000);
+
+  it("keeps a worktree in use on both sides when Git removes the worktrees that it cannot find", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "ssh-worktree-")));
+    roots.push(root);
+    const localDir = path.join(root, "local"), target = path.join(root, "target"), away = path.join(root, "away");
+    await mkdir(localDir);
+    await mkdir(target);
+    await writeFile(path.join(localDir, "notes.txt"), "notes");
+    const git = (...args: string[]) => new Promise<string>((resolve, reject) => {
+      execFile("git", ["-c", "user.name=Example", "-c", "user.email=example@example.test", ...args], (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
+    });
+    const spec = { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: target, remoteWorkspacePath: target,
+      privateKey: null, knownHosts: null, strictHostKeyChecking: false };
+    const prepare = (runId: string) => prepareRemoteManagedRuntime({ spec, runId, adapterKey: "test", workspaceLocalDir: localDir });
+    const prune = async (directory: string, hidden: string) => {
+      await rename(hidden, away);
+      await git("-C", path.join(directory, "project"), "worktree", "prune");
+      expect(await git("-C", path.join(directory, "project"), "worktree", "list")).toContain(path.join(directory, "tree"));
+      const subject = await git("-C", path.join(directory, "tree"), "log", "-1", "--format=%s");
+      await rename(away, hidden);
+      return subject;
+    };
+    const first = await prepare("first");
+    const firstDir = first.workspaceRemoteDir;
+    await git("init", "-q", "-b", "main", path.join(firstDir, "project"));
+    await git("-C", path.join(firstDir, "project"), "commit", "-q", "--allow-empty", "-m", "first");
+    await git("-C", path.join(firstDir, "project"), "worktree", "add", "-q", "-b", "other", path.join(firstDir, "tree"));
+    await git("-C", path.join(firstDir, "tree"), "commit", "-q", "--allow-empty", "-m", "first in tree");
+    await first.restoreWorkspace();
+    expect(await prune(localDir, target)).toBe("first in tree");
+    const second = await prepare("second");
+    expect(second.workspaceRemoteDir).not.toBe(firstDir);
+    expect(await prune(second.workspaceRemoteDir, localDir)).toBe("first in tree");
+    await git("-C", path.join(second.workspaceRemoteDir, "tree"), "commit", "-q", "--allow-empty", "-m", "second in tree");
+    await second.restoreWorkspace();
+    expect(await prune(localDir, target)).toBe("second in tree");
+  }, 30_000);
 });

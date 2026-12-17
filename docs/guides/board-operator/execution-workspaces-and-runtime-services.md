@@ -143,15 +143,20 @@ Code state moves between runs through the local execution-workspace cwd alone â€
 - The restore compares two states of the workspace: the files as they are now, and the files as they will be after the restore. If Git does not open a folder as a repository in the second state, Paperclip restores all its files.
 - If Git opens the folder as a repository, these rules apply:
   - Ordinary settings come back: remotes, branches, user name and email, Git LFS, and common `core` settings.
-  - New or changed hooks, and settings that Paperclip does not recognize, do not come back. If the settings file is new, its ordinary settings come back. If the workspace already has the file, the local version stays. A settings file of more than 1 MB does not come back.
-  - A `.git` file, a `commondir` file and a `core.worktree` setting must point to a place in the workspace. Paperclip follows symbolic links to find that place.
-  - If a run deletes a settings file or a hook, and the repository stays, the local file stays. If a run deletes the repository, Paperclip deletes it too.
+  - The hooks folder stays as it is in the workspace, whatever the run did with it. If the workspace has no hooks folder for the repository, a hooks folder comes back only if it has nothing but `*.sample` files. If the local hooks folder is a link to a folder in the workspace, that folder stays as it is too.
+  - Settings that Paperclip does not recognize do not come back. If the settings file is new, its ordinary settings come back. If the workspace already has the file, the local version stays. A settings file of more than 1 MB does not come back.
+  - A `.git` file, a `commondir` file, a `core.worktree` setting and each link in the Git folder must point to a place in the workspace. Paperclip follows symbolic links to find that place.
+  - Each line of `objects/info/alternates` must also point to a place in the workspace. Paperclip removes only the lines that do not.
+  - If one of these paths is an absolute path in the folder of the run, Paperclip changes it to the same place in the workspace. Thus a worktree or a shared clone that an agent makes in a run also works in the workspace and in the next run.
+  - If a run deletes a settings file, and the repository stays, the local file stays. If a run deletes the repository, Paperclip deletes it too.
+- A sandbox run does not copy files and folders with the name `.git` for a task workspace, in either direction. These rules apply to repository files without a `.git` folder there, and to all repositories in an SSH workspace that is not a Git repository itself, in the folder of an agent, and in a managed checkout from a local folder.
 - Paperclip then checks the result. A repository can have only ordinary settings, and the settings, hooks and links that the same repository already had in the workspace. If this is not so, Paperclip leaves out all Git changes and all changed symbolic links of that restore. For example, this happens when a run completes a repository around unrecognized settings from an earlier run.
-- When Paperclip leaves out a change, the local version stays. If the change replaces a local folder, the whole local folder stays. The run log names each file or folder that stays or does not come back.
+- When Paperclip leaves out a change, the local version stays. If the change replaces a local folder, the whole local folder stays. The run log names the files and folders that stay or do not come back: a maximum of 100 in each list, with Git settings, hooks and `.git` files first, and then the number of the others.
 - One restore checks a maximum of 1,000 new settings files with a total of 64 MB, for a maximum of 30 seconds. Above this limit, the other settings files do not come back.
-- Paperclip follows a maximum of 100 include entries for one repository, and paths of a maximum of 256 parts. If a folder has more than 100 hooks, it stays or comes back as one unit.
+- Paperclip follows all include entries of the settings that are already in the workspace, up to 10,000 for one repository. It checks the files that they name, also outside the Git folder. It follows paths of a maximum of 256 parts.
 - If a local settings file is larger than 16 MB, or has too many include entries, Paperclip leaves out all changes in that Git folder.
-- The run log names what Paperclip left out. All other files are restored.
+- If Paperclip cannot follow all include entries, it also checks the other changed files. A file stays out only if Git can read it as settings and it contains a setting that Paperclip does not recognize, or if there is no time to check it. A changed link to a folder, to such a file or to a place outside the workspace also stays out. All other files come back, and the run log says so.
+- All other files are restored.
 - If the workspace changes during the check, Paperclip starts the check again, up to three times. If it still cannot confirm the result, the restore stops before it changes a file.
 - Adapters must never `git push` from runtime code, and must never assume a remote exists.
 - A failed restore is a run-level error and records `workspace_finalize=failed` on the execution workspace, which gates dependent issue wakes until the next successful finalize.

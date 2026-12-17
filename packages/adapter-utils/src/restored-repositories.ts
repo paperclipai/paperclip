@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
-import { formatRepositorySettings, isPlainRepositorySetting, readRepositorySettingsFile } from "./repository-settings.js";
+import { formatRepositorySettings, hasOnlyPlainSettings, isPlainRepositorySetting, mayBeSettingsFile, readRepositoryIncludes, readRepositorySettingsFile } from "./repository-settings.js";
 
 type Entries = {
   has(relative: string): boolean;
@@ -11,38 +11,55 @@ type Entries = {
 export type RestoredRepositoryPlan = {
   withheld: ReadonlySet<string>;
   kept: ReadonlySet<string>;
+  unreported: ReadonlySet<string>;
   ordinarySettings: ReadonlyMap<string, string>;
+  rewritten: ReadonlyMap<string, string>;
+  shortened: ReadonlySet<string>;
   overLimit: boolean;
   unchecked: boolean;
+  hasUnknownIncludes: boolean;
   allGitChanges: boolean;
+  links: ReadonlySet<string>;
   staysLocal: (relative: string) => boolean;
 };
 
-export type RestoredSettingsLimits = { files: number; bytes: number; timeMs: number };
-export const RESTORED_SETTINGS_LIMITS: RestoredSettingsLimits = { files: 1_000, bytes: 64 * 1024 * 1024, timeMs: 30_000 };
+export type RestoredRepositoryChanges = { leftOut: string[]; stays: string[] };
+
+export type RestoredSettingsLimits = {
+  files: number; bytes: number; timeMs: number; includes: number; includeDepth: number;
+  newFileBytes: number; localFileBytes: number; listedSettings: number; listedLength: number; otherFilesTimeMs: number;
+};
+export const RESTORED_SETTINGS_LIMITS: RestoredSettingsLimits = {
+  files: 1_000, bytes: 64 * 1024 * 1024, timeMs: 30_000, includes: 10_000, includeDepth: 10,
+  newFileBytes: 1024 * 1024, localFileBytes: 16 * 1024 * 1024, listedSettings: 200, listedLength: 64 * 1024, otherFilesTimeMs: 30_000,
+};
 
 const SETTINGS_FILES = ["config", "config.worktree"];
 const REPOSITORY_NAMES = [".git", "HEAD", "objects", "refs", "commondir", "hooks", ...SETTINGS_FILES];
+const HOOK_NAMES = new Set(["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit",
+  "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive", "post-update", "reference-transaction", "push-to-checkout",
+  "pre-auto-gc", "post-rewrite", "sendemail-validate", "fsmonitor-watchman", "post-index-change", "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit"]);
 const MAX_LINKS = 40;
-const MAX_INCLUDES = 10;
-const MAX_INCLUDE_ENTRIES = 100;
-const MAX_HOOKS = 100;
-const MAX_LISTED_SETTINGS = 200;
-const MAX_LISTED_LENGTH = 64 * 1024;
 const MAX_ATTEMPTS = 3;
-const MAX_NEW_SETTINGS_BYTES = 1024 * 1024;
-const MAX_LOCAL_SETTINGS_BYTES = 16 * 1024 * 1024;
+const MAX_ROUNDS = 3;
 const MAX_TARGET_LENGTH = 4096;
 const MAX_TARGET_PARTS = 256;
+const MAX_POINTER_BYTES = MAX_TARGET_LENGTH + 64;
+const MAX_STORES = 32;
+const MAX_STORE_LINES = 256;
+const MAX_STORES_BYTES = 64 * 1024;
 const PARALLEL = 8;
+const MAX_NAMED = 100;
+const MAX_NAMED_BYTES = 7_000;
+const MAX_NAME_LENGTH = 400;
 
 type Kind = "file" | "dir" | "symlink" | "other";
 type Entry = { kind: Kind; file: string; isLocal: boolean; size: number; version: string };
-type Place = { inside: string | null; outside: string };
-type Input = { paths: string[]; same: string | null; settings?: Entry; effects: () => Promise<string[]> };
-type Inputs = Map<string, Input[]>;
+type Place = { inside: string | null; outside: string; links: string[] };
+type Input = { paths: string[]; links?: string[]; same: string | null; settings?: Entry; line?: { file: string; text: string }; effects: () => Promise<string[]> };
+type Inputs = { byOwner: Map<string, Input[]>; repositories: Set<string>; hasUnknownIncludes: boolean };
 type SettingsText = { hash: string; hasInclude: boolean; hasWorktree: boolean };
-type Settings = { effects: string[]; worktrees: string[]; includes: string[] };
+type Settings = { effects: string[]; worktrees: string[]; includes: string[]; ordinary: string | null };
 
 const at = (directory: string, name: string) => directory ? `${directory}/${name}` : name;
 const parentOf = (relative: string) => relative.slice(0, Math.max(0, relative.lastIndexOf("/")));
@@ -53,6 +70,9 @@ function once<T>(work: () => Promise<T>): () => Promise<T> {
   let result: Promise<T> | undefined;
   return () => result ??= work();
 }
+
+const isSample = (name: string) => name.toLowerCase().endsWith(".sample");
+const holds = (folder: string, relative: string) => folder === "" || relative.startsWith(`${folder}/`);
 
 function* ancestorsOf(relative: string): Generator<string> {
   for (let current = parentOf(relative); current; current = parentOf(current)) yield current;
@@ -67,12 +87,6 @@ async function readEntry(file: string, isLocal: boolean): Promise<Entry | null> 
 }
 
 const isUnchanged = async (entry: Entry) => (await readEntry(entry.file, entry.isLocal))?.version === entry.version;
-
-async function contentHash(entry: Entry): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(entry.file)) hash.update(chunk as Buffer);
-  return await isUnchanged(entry) ? `${((await fs.stat(entry.file)).mode & 0o111) !== 0}:${hash.digest("hex")}` : entry.version;
-}
 
 async function isRepositoryHead(entry: Entry): Promise<boolean> {
   if (entry.kind === "symlink") return (await fs.readlink(entry.file)).startsWith("refs/");
@@ -124,8 +138,11 @@ class SettingsReader {
   private readonly started = Date.now();
   private files = 0;
   private bytes = 0;
+  private ordinaryFiles = 0;
+  private ordinaryBytes = 0;
   private readonly texts = new Map<string, Promise<SettingsText | null>>();
   private readonly parsed = new Map<string, Promise<Settings | null>>();
+  private readonly included = new Map<string, Promise<string[] | null>>();
   constructor(private readonly limits: RestoredSettingsLimits) {}
 
   text(entry: Entry): Promise<SettingsText | null> {
@@ -136,18 +153,39 @@ class SettingsReader {
   }
 
   settings(entry: Entry, { hash }: SettingsText): Promise<Settings | null> {
-    let result = this.parsed.get(hash);
-    if (!result) this.parsed.set(hash, result = this.parse(entry));
+    const id = `${entry.isLocal} ${hash}`;
+    let result = this.parsed.get(id);
+    if (!result) this.parsed.set(id, result = this.parse(entry));
     return result;
   }
 
-  private remaining() {
+  async ordinary(entry: Entry): Promise<string | null> {
+    const text = await this.text(entry);
+    const ordinary = text && (await this.settings(entry, text))?.ordinary;
+    if (typeof ordinary !== "string") return null;
+    if (this.ordinaryFiles >= this.limits.files || this.ordinaryBytes + ordinary.length > this.limits.bytes) {
+      this.overLimit = true;
+      return null;
+    }
+    this.ordinaryFiles += 1;
+    this.ordinaryBytes += ordinary.length;
+    return ordinary;
+  }
+
+  async includes(entry: Entry): Promise<string[] | null> {
+    const id = JSON.stringify([entry.file, entry.version]);
+    let result = this.included.get(id);
+    if (!result) this.included.set(id, result = this.remaining() <= 0 ? Promise.resolve(null) : readRepositoryIncludes(entry.file, Math.min(10_000, this.remaining())));
+    return (await result)?.filter((value) => !value.startsWith("~")) ?? null;
+  }
+
+  remaining() {
     return this.started + this.limits.timeMs - Date.now();
   }
 
   private allows(entry: Entry): boolean {
-    if (entry.isLocal) return entry.size <= MAX_LOCAL_SETTINGS_BYTES;
-    if (entry.size > MAX_NEW_SETTINGS_BYTES) return false;
+    if (entry.isLocal) return entry.size <= this.limits.localFileBytes;
+    if (entry.size > this.limits.newFileBytes) return false;
     if (this.files >= this.limits.files || this.bytes + entry.size > this.limits.bytes || this.remaining() <= 0) {
       this.overLimit = true;
       return false;
@@ -164,7 +202,7 @@ class SettingsReader {
 
   private async parse(entry: Entry): Promise<Settings | null> {
     if (this.remaining() <= 0) return null;
-    const settings = await readRepositorySettingsFile(entry.file, Math.min(10_000, this.remaining()), MAX_LOCAL_SETTINGS_BYTES);
+    const settings = await readRepositorySettingsFile(entry.file, Math.min(10_000, this.remaining()), this.limits.localFileBytes);
     if (!settings || !await isUnchanged(entry)) return null;
     const worktrees = new Set<string>();
     const effects = new Set<string>();
@@ -174,12 +212,13 @@ class SettingsReader {
       else if (!isPlainRepositorySetting(setting)) effects.add(`setting ${setting.key}=${setting.value}`);
     }
     for (const value of [...effects, ...worktrees]) length += value.length;
-    const isLong = effects.size + worktrees.size > MAX_LISTED_SETTINGS || length > MAX_LISTED_LENGTH;
+    const isLong = effects.size + worktrees.size > this.limits.listedSettings || length > this.limits.listedLength;
     const includes = new Set<string>();
     for (const { key, value } of settings) {
-      if (/^include(if\..*)?\.path$/.test(key) && !value.startsWith("~") && includes.size <= MAX_INCLUDE_ENTRIES) includes.add(value);
+      if (/^include(if\..*)?\.path$/.test(key) && !value.startsWith("~") && includes.size <= this.limits.includes) includes.add(value);
     }
-    return { effects: isLong ? [`settings ${(await this.text(entry))!.hash}`] : [...effects], worktrees: isLong ? [] : [...worktrees], includes: [...includes] };
+    const ordinary = entry.isLocal ? null : formatRepositorySettings(settings.filter((setting) => setting.key !== "core.worktree" && isPlainRepositorySetting(setting)));
+    return { ordinary, effects: isLong ? [`settings ${(await this.text(entry))!.hash}`] : [...effects], worktrees: isLong ? [] : [...worktrees], includes: [...includes] };
   }
 }
 
@@ -187,6 +226,7 @@ abstract class WorkspaceView {
   readonly touched = new Set<string>();
   readonly listed = new Set<string>();
   private readonly entries = new Map<string, Promise<Entry | null>>();
+  private readonly followed = new Map<string, Place>();
   constructor(private readonly root: string) {}
 
   protected abstract read(relative: string): Promise<Entry | null>;
@@ -215,51 +255,70 @@ abstract class WorkspaceView {
     return { relative, entry: null };
   }
 
-  async locate(directory: string, target: string): Promise<Place> {
+  async locate(directory: string, target: string, chain: readonly string[] = []): Promise<Place> {
+    const links: string[] = [];
     let position = directory ? directory.split("/") : [];
     let missing = false;
     let parts = 0;
     let pending: string[] = [];
-    const tooLong = { inside: null, outside: `${directory} ${sha256(target)} is too long` };
+    const tooLong = { inside: null, outside: `${directory} ${sha256(target)} is too long`, links };
     const add = (text: string): boolean => {
       if (text.length > MAX_TARGET_LENGTH) return false;
-      const names = text.split(/[\\/]+/).filter((name) => name && name !== ".");
+      const names = text.slice(path.isAbsolute(text) ? path.parse(text).root.length : 0).split(/[\\/]+/).filter((name) => name && name !== ".");
       parts += names.length;
       pending.push(...names.reverse());
       return parts <= MAX_TARGET_PARTS;
     };
-    const leave = (next: string): Place | null => {
-      const absolute = path.resolve(this.root, ...position, next, ...[...pending].reverse());
-      const relative = path.relative(this.root, absolute);
-      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return { inside: null, outside: `${absolute} ${missing}` };
+    const isAbove = (folder: string) => this.root === folder || this.root.startsWith(folder.endsWith(path.sep) ? folder : `${folder}${path.sep}`);
+    const returnFrom = (start: string): Place | null => {
+      const outside = { inside: null, outside: `${path.resolve(start, ...[...pending].reverse())} ${missing}`, links };
+      for (let current = start; current !== this.root;) {
+        const name = pending.pop();
+        if (name === undefined) return outside;
+        current = path.join(current, name);
+        if (!isAbove(current)) return outside;
+      }
       position = [];
-      pending = [];
-      return add(relative) ? null : tooLong;
+      return null;
     };
     const follow = (text: string): Place | null => {
-      if (path.isAbsolute(text)) return text.length > MAX_TARGET_LENGTH ? tooLong : leave(text);
-      return add(text) ? null : tooLong;
+      if (!add(text)) return tooLong;
+      return path.isAbsolute(text) ? returnFrom(path.parse(text).root) : null;
     };
     let stop = follow(target);
-    for (let links = 0; !stop && pending.length > 0;) {
+    while (!stop && pending.length > 0) {
       const name = pending.pop()!;
       if (name === "..") {
         if (position.length > 0) position.pop();
-        else stop = leave("..");
+        else stop = returnFrom(path.dirname(this.root));
         continue;
       }
       const found = await this.find([...position, name].join("/"));
-      if (!found) return { inside: null, outside: `${[...position, name].join("/")} has two spellings` };
+      if (!found) return { inside: null, outside: `${[...position, name].join("/")} has two spellings`, links };
       if (found.entry?.kind !== "symlink") {
         position = found.relative.split("/");
         missing ||= !found.entry;
-      } else if ((links += 1) > MAX_LINKS) return { inside: null, outside: `${found.relative} loops` };
-      else {
-        position = found.relative.split("/").slice(0, -1);
-        stop = follow(await fs.readlink(found.entry.file));
+        continue;
       }
+      const place = await this.follow(found.relative, found.entry, chain);
+      links.push(...place.links);
+      if (links.length > MAX_LINKS) return { inside: null, outside: "too many links", links: links.slice(0, MAX_LINKS) };
+      if (place.inside === null) return { ...place, links };
+      position = place.inside ? place.inside.split("/") : [];
     }
-    return stop ?? { inside: position.join("/"), outside: "" };
+    return stop ?? { inside: position.join("/"), outside: "", links };
+  }
+
+  private async follow(relative: string, entry: Entry, chain: readonly string[]): Promise<Place> {
+    if (chain.includes(relative) || chain.length >= MAX_LINKS) return { inside: null, outside: "too many links", links: [relative] };
+    let place = this.followed.get(relative);
+    if (!place) {
+      await pause();
+      place = await this.locate(parentOf(relative), await fs.readlink(entry.file), [...chain, relative]);
+      place = { ...place, links: [relative, ...place.links] };
+      this.followed.set(relative, place);
+    }
+    return place;
   }
 }
 
@@ -270,7 +329,8 @@ type PlanInput = {
   local: Entries;
   isChanged: (relative: string) => boolean | Promise<boolean>;
   isRemoved: (relative: string) => boolean;
-  limits?: RestoredSettingsLimits;
+  limits?: Partial<RestoredSettingsLimits>;
+  runDir?: string;
 };
 
 export async function planRestoredRepositories(input: PlanInput): Promise<RestoredRepositoryPlan> {
@@ -284,11 +344,16 @@ export async function planRestoredRepositories(input: PlanInput): Promise<Restor
 
 async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<RestoredRepositoryPlan | null> {
   const { sourceDir, targetDir, source } = input;
-  const reader = new SettingsReader(input.limits ?? RESTORED_SETTINGS_LIMITS);
+  const limits = { ...RESTORED_SETTINGS_LIMITS, ...input.limits };
+  const reader = new SettingsReader(limits);
   const withheld = new Set<string>();
   const withheldIds = new Set<string>();
   const kept = new Set<string>();
+  const unreported = new Set<string>();
   const ordinarySettings = new Map<string, string>();
+  const rewritten = new Map<string, string>();
+  const dropped = new Map<string, Set<string>>();
+  const runDir = input.runDir && path.posix.isAbsolute(input.runDir) ? input.runDir.replace(/\/+$/, "") : null;
 
   const idOf = (relative: string) => isCaseSensitive ? relative : relative.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
   const isNamed = (relative: string, name: string) => idOf(baseName(relative)) === idOf(name);
@@ -438,8 +503,10 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
   }
 
   const uncheckedFolders = new Set<string>();
-  const collectInputs = async (view: WorkspaceView): Promise<Inputs> => {
-    const inputs: Inputs = new Map();
+  const collectInputs = async (view: WorkspaceView, earlier: Iterable<string> = []): Promise<Inputs> => {
+    let hasUnknownIncludes = false;
+    const inputs = new Map<string, Input[]>();
+    const repositories = new Set<string>();
     const named = async (directory: string, name: string): Promise<string[]> => {
       const found: string[] = [];
       for (const candidate of folders.get(idOf(directory)) ?? []) if (isNamed(candidate, name) && await view.entry(candidate)) found.push(candidate);
@@ -448,13 +515,53 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
     const readPointer = async (entry: Entry | null, prefix = ""): Promise<{ target: string | null; isPointer: boolean; id: string }> => {
       if (entry?.kind === "symlink") return { target: await fs.readlink(entry.file), isPointer: true, id: "" };
       if (entry?.kind !== "file") return { target: null, isPointer: true, id: entry?.kind ?? "" };
-      if (entry.size > MAX_NEW_SETTINGS_BYTES) return { target: null, isPointer: true, id: entry.version };
+      if (entry.size > MAX_POINTER_BYTES) return { target: null, isPointer: true, id: entry.version };
       const text = await fs.readFile(entry.file, "utf8");
       return { target: text.slice(prefix.length).replace(/[\r\n]+$/, ""), isPointer: text.startsWith(prefix), id: "" };
     };
-    const describePointer = async (relative: string, directory: string, { target, id }: { target: string | null; id: string }): Promise<{ place: Place | null; input: Input }> => {
-      const place = target === null ? null : await view.locate(directory, target);
-      return { place, input: { paths: [relative], same: null, effects: async () => place?.inside != null ? [] : [`pointer ${place?.outside ?? `unreadable ${id}`}`] } };
+    const inWorkspace = (target: string, entry: Entry | null) => runDir && entry?.kind === "file" && !entry.isLocal && (target === runDir || target.startsWith(`${runDir}/`)) ? `${root}${target.slice(runDir.length)}` : null;
+    const pathFrom = (directory: string, inside: string) => path.posix.relative(`/${directory}`, `/${inside}`) || ".";
+    const describePointer = async (relative: string, directory: string, { target, id }: { target: string | null; id: string }, entry: Entry | null, prefix = ""): Promise<{ place: Place | null; input: Input }> => {
+      const translated = target === null ? null : inWorkspace(target, entry);
+      const place = target === null ? null : await view.locate(directory, translated ?? target);
+      if (translated !== null && place?.inside != null) rewritten.set(relative, `${prefix}${pathFrom(directory, place.inside)}\n`);
+      return { place, input: { paths: [relative], links: place?.links, same: null, effects: async () => place?.inside != null ? [] : [`pointer ${place?.outside ?? `unreadable ${id}`}`] } };
+    };
+
+    const addObjectStores = async (found: Input[], directory: string) => {
+      const first = await view.locate(directory, "objects");
+      const stores = new Set(first.inside === null ? [] : [first.inside]);
+      for (const store of stores) {
+        const file = await view.locate(store, "info/alternates");
+        const entry = file.inside === null ? null : await view.entry(file.inside);
+        if (file.inside !== null && (!entry || entry.kind === "dir")) continue;
+        const paths = [at(store, "info/alternates"), file.inside ?? at(store, "info")];
+        const text = entry?.kind === "file" && entry.size <= MAX_STORES_BYTES ? await fs.readFile(entry.file, "utf8").catch(() => null) : null;
+        const lines = text?.split("\n") ?? [];
+        if (!file.inside || !entry || text === null || lines.length > MAX_STORE_LINES) {
+          found.push({ paths, links: file.links, same: null, effects: async () => [`objects ${file.outside || entry?.version}`] });
+          continue;
+        }
+        const name = file.inside;
+        const result: string[] = [];
+        for (const line of lines) {
+          if (!line || line.startsWith("#")) {
+            result.push(line);
+            continue;
+          }
+          if (!entry.isLocal && dropped.get(name)?.has(line)) continue;
+          const translated = file.links.length === 0 ? inWorkspace(line, entry) : null;
+          const place = line.startsWith('"') ? { inside: null, outside: line, links: [] } : await view.locate(store, translated ?? line);
+          if (place.inside !== null && (stores.has(place.inside) || stores.size < MAX_STORES)) {
+            stores.add(place.inside);
+            result.push(translated === null ? line : pathFrom(store, place.inside));
+            continue;
+          }
+          result.push(line);
+          found.push({ paths, links: [...file.links, ...place.links], same: null, line: entry.isLocal ? undefined : { file: name, text: line }, effects: async () => [`objects ${place.outside || place.inside}`] });
+        }
+        if (!entry.isLocal && result.join("\n") !== text) rewritten.set(name, result.join("\n"));
+      }
     };
 
     const files = new Map<string, Promise<{ place: Place; entry: Entry | null; text: SettingsText | null }>>();
@@ -469,20 +576,22 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
       return result;
     };
     const addSettings = async (found: Input[], owner: string, roots: Array<{ directory: string; name: string }>) => {
-      const pending = roots.map((file) => ({ ...file, depth: 0 }));
+      const pending = roots.map((file) => ({ ...file, depth: 0, passed: [] as string[] }));
       const seen = new Set(roots.map(({ directory, name }) => JSON.stringify([directory, name])));
       const followed = new Set<string>();
       const contents: string[] = [];
       let includes = 0;
       let isUnchecked = false;
-      for (const { directory, name, depth } of pending) {
+      for (const { directory, name, depth, passed: earlier } of pending) {
         await pause();
         const { place, entry, text } = await openSettings(directory, name);
         if (place.inside !== null && !entry) continue;
         const content = text?.hash ?? entry?.version ?? place.outside;
         if (depth === 0) contents.push(content);
+        const links = [...earlier, ...place.links];
         found.push({
           paths: [at(directory, name), ...place.inside === null ? [] : [place.inside]],
+          links,
           same: text && !text.hasInclude && !text.hasWorktree ? `settings ${entry!.file} ${text.hash}` : null,
           settings: entry ?? undefined,
           effects: once(async () => {
@@ -491,27 +600,42 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
             const effects = [...settings.effects];
             for (const folder of new Set([owner, directory])) {
               for (const worktree of settings.worktrees) {
-                const { inside, outside } = await view.locate(folder, worktree);
-                if (inside === null) effects.push(`setting core.worktree=${outside}`);
+                const { inside, outside, links: passed } = await view.locate(folder, worktree);
+                if (inside !== null) continue;
+                effects.push(`setting core.worktree=${outside}`);
+                links.push(...passed);
               }
             }
             return effects;
           }),
         });
-        if (place.inside === null || entry?.kind !== "file" || depth >= MAX_INCLUDES || text && !text.hasInclude || followed.has(idOf(place.inside))) continue;
-        followed.add(idOf(place.inside));
+        if (place.inside === null || entry?.kind !== "file" || text && !text.hasInclude) continue;
+        const folder = await view.locate(directory, path.posix.dirname(name));
+        const step = JSON.stringify([folder.inside ?? [directory, path.posix.dirname(name)], idOf(place.inside)]);
+        if (followed.has(step)) continue;
+        if (depth >= limits.includeDepth) {
+          hasUnknownIncludes = true;
+          continue;
+        }
+        followed.add(step);
         const settings = text && await reader.settings(entry, text);
         if (!settings && entry.isLocal) isUnchecked = true;
-        for (const include of settings?.includes ?? []) {
-          const next = { directory: parentOf(place.inside), name: include, depth: depth + 1 };
+        const following = settings?.includes ?? (entry.isLocal ? await reader.includes(entry) : []);
+        if (!following || reader.remaining() <= 0) hasUnknownIncludes = true;
+        for (const include of following ?? []) {
+          if (includes > limits.includes) break;
+          const next = { depth: depth + 1, passed: [...new Set([...earlier, ...folder.links])],
+            ...folder.inside !== null || path.isAbsolute(include) ? { directory: folder.inside ?? directory, name: include }
+              : { directory, name: `${path.posix.dirname(name)}/${include}` } };
           const id = JSON.stringify([next.directory, next.name]);
           if (seen.has(id)) continue;
           seen.add(id);
-          if ((includes += 1) <= MAX_INCLUDE_ENTRIES) pending.push(next);
+          if ((includes += 1) <= limits.includes) pending.push(next);
         }
       }
-      if (includes > MAX_INCLUDE_ENTRIES) {
+      if (includes > limits.includes) {
         isUnchecked = true;
+        hasUnknownIncludes = true;
         found.push({ paths: roots.map(({ directory, name }) => at(directory, name)), same: null, effects: async () => [`settings with many includes ${contents.join(" ")}`] });
       }
       if (isUnchecked && view instanceof BeforeView) for (const { directory } of roots) uncheckedFolders.add(directory);
@@ -519,27 +643,28 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
 
     const hookFolders = new Map<string, Promise<Input[]>>();
     const readHooks = async (hooks: string): Promise<Input[]> => {
-      const folder = await view.locate(parentOf(hooks), baseName(hooks));
-      if (folder.inside === null) return [{ paths: [hooks], same: null, effects: async () => [`hooks ${folder.outside}`] }];
-      const inside = folder.inside;
-      const found: Array<{ name: string; input: Input }> = [];
-      const names = (await view.entry(inside))?.kind === "dir" ? await view.list(inside) : [];
-      await inParallel(names, async (name) => {
+      const place = await view.locate(parentOf(hooks), baseName(hooks));
+      if (place.inside === null) return [{ paths: [hooks], links: place.links, same: null, effects: async () => [`hooks ${place.outside}`] }];
+      const { inside } = place;
+      if ((await view.entry(inside))?.kind !== "dir") return [];
+      const found: Input[] = [];
+      let isUsed = false;
+      let isLocal = true;
+      await inParallel(await view.list(inside), async (name) => {
         const hook = at(inside, name);
-        if (name.toLowerCase().endsWith(".sample") || !await view.entry(hook)) return;
-        const place = await view.locate(inside, name);
-        const entry = place.inside === null ? null : await view.entry(place.inside);
-        found.push({ name, input: {
-          paths: [...inside === hooks ? [] : [hooks], hook, ...place.inside === null ? [] : [place.inside]],
-          same: entry && `hook ${name} ${entry.file} ${entry.version}`,
-          effects: once(async () => [`hook ${name} ${place.outside || (entry?.kind === "file" ? await contentHash(entry) : entry?.kind)}`]),
-        } });
+        if (isSample(name) || holds(inside, hooks) && !HOOK_NAMES.has(name.toLowerCase())) return;
+        const entry = await view.entry(hook);
+        if (!entry || entry.kind === "dir") return;
+        isUsed = true;
+        isLocal &&= entry.isLocal;
+        if (entry.kind !== "symlink") return;
+        const target = await view.locate(inside, name);
+        const program = target.inside === null ? null : await view.entry(target.inside);
+        if (program?.kind === "dir") return;
+        found.push({ paths: [hook, ...target.inside === null ? [] : [target.inside]], links: target.links, same: null, effects: async () => [`hook ${name} ${target.outside || `${target.inside} ${program?.version}`}`] });
       });
-      if (found.length <= MAX_HOOKS) return found.map((hook) => hook.input);
-      const content = createHash("sha256");
-      for (const { name, input: { same } } of found.sort((left, right) => left.name < right.name ? -1 : 1)) content.update(JSON.stringify([name, same]));
-      const id = `hooks ${content.digest("hex")}`;
-      return [{ paths: [hooks, inside], same: id, effects: async () => [id] }];
+      if (isUsed) found.push({ paths: [hooks], links: place.links, same: null, effects: async () => [`hooks ${inside} ${isLocal}`] });
+      return found;
     };
     const addHooks = async (found: Input[], hooks: string) => {
       let result = hookFolders.get(hooks);
@@ -556,7 +681,7 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
         const entry = await view.entry(pointer);
         if (!entry || entry.kind === "dir") continue;
         const content = await readPointer(entry, entry.kind === "file" ? "gitdir: " : "");
-        if (content.isPointer) inputs.set(idOf(pointer), [...inputs.get(idOf(pointer)) ?? [], (await describePointer(pointer, directory, content)).input]);
+        if (content.isPointer) inputs.set(idOf(pointer), [...inputs.get(idOf(pointer)) ?? [], (await describePointer(pointer, directory, content, entry, "gitdir: ")).input]);
       }
       let opens = false;
       for (const head of await named(directory, "HEAD")) opens ||= await isRepositoryHead((await view.entry(head))!);
@@ -566,28 +691,44 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
       for (const pointer of await named(directory, "commondir")) {
         const file = await view.locate(parentOf(pointer), baseName(pointer));
         const entry = file.inside === null ? null : await view.entry(file.inside);
-        const { place, input: described } = await describePointer(pointer, directory, entry?.kind === "file" ? await readPointer(entry) : { target: null, id: file.outside || (entry?.kind ?? "") });
+        const { place, input: described } = await describePointer(pointer, directory, entry?.kind === "file" ? await readPointer(entry) : { target: null, id: file.outside || (entry?.kind ?? "") }, file.links.length === 0 ? entry : null);
         found.push(described);
         common = place?.inside ?? null;
+      }
+      const back = common === directory ? null : await view.find(at(directory, "gitdir"));
+      if (back?.entry) {
+        const { relative, entry } = back;
+        const target = entry.kind === "file" ? inWorkspace((await readPointer(entry)).target ?? "", entry) : null;
+        const place = target === null ? null : await view.locate(directory, target);
+        if (place?.inside) rewritten.set(relative, `${path.join(root, place.inside)}\n`);
       }
       if (common !== null && ((await named(common, "objects")).length === 0 || (await named(common, "refs")).length === 0)) return;
       const roots: Array<{ directory: string; name: string }> = [];
       for (const folder of new Set([directory, common ?? directory])) {
+        repositories.add(folder);
         for (const name of SETTINGS_FILES) for (const file of await named(folder, name)) roots.push({ directory: parentOf(file), name: baseName(file) });
         for (const hooks of await named(folder, "hooks")) await addHooks(found, hooks);
       }
+      await addObjectStores(found, common ?? directory);
       await addSettings(found, directory, roots);
       inputs.set(id, found);
     });
-    return inputs;
+
+    const repositoryIds = new Set([...repositories, ...earlier].map(idOf));
+    await inParallel(links, async (relative) => {
+      if (![...ancestorsOf(relative), ""].some((folder) => repositoryIds.has(idOf(folder))) || (await view.entry(relative))?.kind !== "symlink") return;
+      const place = await view.locate(parentOf(relative), baseName(relative));
+      if (place.inside === null) inputs.set(`link ${idOf(relative)}`, [{ paths: [relative], links: place.links, same: null, effects: async () => [`link ${place.outside}`] }]);
+    });
+    return { byOwner: inputs, repositories, hasUnknownIncludes };
   };
 
   const before = new BeforeView(root);
   const inputsBefore = await collectInputs(before);
   const findNewEffects = async (inputsAfter: Inputs): Promise<Set<Input>> => {
     const found = new Set<Input>();
-    await inParallel(inputsAfter, async ([owner, inputs]) => {
-      const earlier = inputsBefore.get(owner) ?? [];
+    await inParallel(inputsAfter.byOwner, async ([owner, inputs]) => {
+      const earlier = inputsBefore.byOwner.get(owner) ?? [];
       const unchanged = new Set(earlier.map(({ same }) => same).filter((same) => same !== null));
       let known: Set<string> | undefined;
       for (const candidate of inputs) {
@@ -601,7 +742,56 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
     });
     return found;
   };
-  const readAfter = () => collectInputs(new AfterView(root));
+  const readAfter = () => {
+    rewritten.clear();
+    return collectInputs(new AfterView(root), inputsBefore.repositories);
+  };
+
+  const isPlainSample = async (folder: string, name: string) => isSample(name) && (await readEntry(path.join(sourceDir, folder, name), false))?.kind === "file";
+  const findDifference = async (folder: string, isTop = true): Promise<"arrives" | "removed" | null> => {
+    if (!sourceFolders.has(folder) && await arrives(folder)) return "arrives";
+    const isFolder = (await localEntry(folder))?.kind === "dir";
+    if (!isFolder && isRemoved(folder)) return "removed";
+    let difference: "removed" | null = null;
+    for (const name of new Set([...await childrenInSource(folder), ...isFolder ? await localChildren(folder) : []])) {
+      if (isTop && isSample(name)) continue;
+      await pause();
+      const below = await findDifference(at(folder, name), false);
+      if (below === "arrives") return below;
+      difference ??= below;
+    }
+    return difference;
+  };
+  const holdLocally = async (relative: string) => {
+    if (isWithheld(relative)) return;
+    const obstacles = await arrivingObstacles(relative);
+    const difference = await findDifference(relative);
+    for (const obstacle of obstacles) withhold(obstacle);
+    if (isWithheld(relative)) return;
+    withhold(relative);
+    if (difference === "removed") kept.add(relative);
+    else if (!difference) unreported.add(relative);
+  };
+  const keepHooksAsTheyAre = async (repositories: Iterable<string>): Promise<void> => {
+    for (const repository of repositories) {
+      for (const hooks of [...folders.get(idOf(repository)) ?? []].filter((candidate) => isNamed(candidate, "hooks"))) {
+        const local = await localEntry(hooks);
+        if (!local) {
+          if (isWithheld(hooks)) continue;
+          const names = await childrenInSource(hooks);
+          let hasOnlySamples = sourceFolders.has(hooks);
+          for (const name of names) hasOnlySamples &&= await isPlainSample(hooks, name);
+          if (!hasOnlySamples && (await arrives(hooks) || names.length > 0)) withhold(hooks);
+          continue;
+        }
+        const place = local.kind === "symlink" ? await before.locate(repository, baseName(hooks)) : null;
+        await holdLocally(hooks);
+        if (!place || place.inside === null) continue;
+        if (!holds(place.inside, hooks)) await holdLocally(place.inside);
+        else for (const name of HOOK_NAMES) if (await localEntry(at(place.inside, name)) || source.has(at(place.inside, name))) await holdLocally(at(place.inside, name));
+      }
+    }
+  };
 
   for (const names of folders.values()) {
     for (const relative of names) {
@@ -624,21 +814,60 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
     unchecked = changed.size > 0;
   }
 
-  const inputsAfter = await readAfter();
-  for (const { paths, settings } of await findNewEffects(inputsAfter)) {
-    for (const relative of paths) {
-      if (!await arrives(relative)) continue;
-      withhold(relative);
-      const text = settings && !await localEntry(relative) ? await reader.text(settings) : null;
-      const ordinary = text && await readRepositorySettingsFile(settings!.file);
-      if (ordinary) ordinarySettings.set(relative, formatRepositorySettings(ordinary.filter((setting) => setting.key !== "core.worktree" && isPlainRepositorySetting(setting))));
+  let inputsAfter = await readAfter();
+  for (let round = 0; round < MAX_ROUNDS; round += 1) {
+    const count = withheld.size;
+    let isShortened = false;
+    const latest = new Set<string>();
+    await keepHooksAsTheyAre(inputsAfter.repositories);
+    for (const { paths, links: passed = [], settings, line } of await findNewEffects(inputsAfter)) {
+      if (line && await arrives(line.file)) {
+        dropped.set(line.file, (dropped.get(line.file) ?? new Set()).add(line.text));
+        isShortened = true;
+        continue;
+      }
+      const arriving: string[] = [];
+      for (const relative of paths) if (await arrives(relative)) arriving.push(relative);
+      if (arriving.length === 0 && !paths.some((relative) => [relative, ...ancestorsOf(relative)].some((name) => latest.has(name)))) for (const relative of passed) if (await arrives(relative)) arriving.push(relative);
+      for (const relative of arriving) {
+        withhold(relative);
+        latest.add(relative);
+        const ordinary = settings && !await localEntry(relative) ? await reader.ordinary(settings) : null;
+        if (ordinary !== null) ordinarySettings.set(relative, ordinary);
+      }
     }
+    if (withheld.size === count && !isShortened) break;
+    inputsAfter = await readAfter();
   }
-  for (const [owner, inputs] of inputsBefore) {
-    if (!inputsAfter.has(owner)) continue;
+  const hasUnknownIncludes = inputsBefore.hasUnknownIncludes || inputsAfter.hasUnknownIncludes;
+  if (hasUnknownIncludes) {
+    const deadline = Date.now() + limits.otherFilesTimeMs;
+    const checked = new Map<string, Promise<boolean>>();
+    const isPlainFile = (file: string) => {
+      let result = checked.get(file);
+      if (!result) checked.set(file, result = (async () => !await mayBeSettingsFile(file, limits.localFileBytes) || await hasOnlyPlainSettings(file, Math.min(10_000, deadline - Date.now()), limits.newFileBytes))());
+      return result;
+    };
+    const after = new AfterView(root);
+    const alreadyChecked = new Set([...inputsAfter.byOwner.values()].flat().flatMap(({ paths, settings }) => settings ? paths : []));
+    const unknown: string[] = [];
+    await inParallel(source, async ([relative, { kind }]) => {
+      if (kind !== "file" && kind !== "symlink" || alreadyChecked.has(relative) || !await arrives(relative)) return;
+      let file: string | null = path.join(sourceDir, relative);
+      if (kind === "symlink") {
+        const { inside } = await after.locate(parentOf(relative), baseName(relative));
+        const target = inside === null ? null : await after.entry(inside);
+        if (inside !== null && !target) return;
+        file = target?.kind === "file" ? target.file : null;
+      }
+      if (file === null || !await isPlainFile(file)) unknown.push(relative);
+    });
+    for (const relative of unknown) withhold(relative);
+  }
+  for (const [owner, inputs] of inputsBefore.byOwner) {
+    if (!inputsAfter.byOwner.has(owner)) continue;
     for (const relative of new Set(inputs.flatMap(({ paths }) => paths))) {
-      const isSettingOrHook = SETTINGS_FILES.some((name) => isNamed(relative, name)) || isNamed(parentOf(relative), "hooks");
-      if (isSettingOrHook && isRemoved(relative) && (await arrivingObstacles(relative)).length === 0) kept.add(relative);
+      if (SETTINGS_FILES.some((name) => isNamed(relative, name)) && isRemoved(relative) && (await arrivingObstacles(relative)).length === 0) kept.add(relative);
     }
   }
 
@@ -646,19 +875,27 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
   if ((await findNewEffects(await readAfter())).size > 0) {
     allGitChanges = true;
     ordinarySettings.clear();
+    const repositoryIds = new Set([...inputsBefore.repositories].map(idOf));
     const protect = async (relative: string) => {
       for (const spelling of spellingsOf(relative)) if (await arrives(spelling)) withhold(spelling);
-      if (!await localEntry(relative)) return;
-      if (isRemoved(relative)) kept.add(relative);
+      const local = await localEntry(relative);
+      if (!local) return;
+      if (isRemoved(relative)) {
+        kept.add(relative);
+        if (local.kind === "dir" && (repositoryIds.has(idOf(relative)) || repositoryIds.has(idOf(parentOf(relative))) && repositoryNames.has(idOf(baseName(relative))))) withhold(relative);
+      }
       for (const obstacle of await arrivingObstacles(relative)) withhold(obstacle);
     };
     for (const relative of [...links, ...before.touched]) await protect(relative);
     for (const names of folders.values()) for (const relative of names) await protect(relative);
-    for (const directory of before.listed) for (const name of new Set([...await childrenInSource(directory), ...await localChildren(directory)])) await protect(at(directory, name));
+    for (const directory of before.listed) {
+      const hasRepository = [...repositoryIds].some((repository) => repository === idOf(directory) || holds(idOf(directory), repository));
+      for (const name of new Set([...await childrenInSource(directory), ...await localChildren(directory)])) if (!hasRepository || HOOK_NAMES.has(name.toLowerCase())) await protect(at(directory, name));
+    }
     if ((await findNewEffects(await readAfter())).size > 0) return null;
   }
   return {
-    withheld, kept, ordinarySettings, overLimit: reader.overLimit, unchecked, allGitChanges,
+    withheld, kept, unreported, ordinarySettings, rewritten, shortened: new Set(dropped.keys()), overLimit: reader.overLimit, unchecked, hasUnknownIncludes, allGitChanges, links,
     staysLocal: (relative) => kept.has(relative) || isWithheld(relative),
   };
 }
@@ -675,20 +912,51 @@ export async function writeOrdinarySettings(plan: RestoredRepositoryPlan, direct
   }
 }
 
-function list(entries: ReadonlySet<string>, staysLocal: (relative: string) => boolean = () => false): string {
-  return [...entries].filter((relative) => !parentOf(relative) || !staysLocal(parentOf(relative))).sort().map((relative) => JSON.stringify(relative)).join(", ");
+function isPlainLink(plan: RestoredRepositoryPlan, relative: string): boolean {
+  return plan.links.has(relative) && baseName(parentOf(relative)).toLowerCase() !== "hooks"
+    && !REPOSITORY_NAMES.some((name) => name.toLowerCase() === baseName(relative).toLowerCase());
 }
 
-export function describeRestoredRepositories(plan: RestoredRepositoryPlan): string | null {
-  const sentences: string[] = [];
+export function listRestoredRepositoryChanges(plan: RestoredRepositoryPlan): RestoredRepositoryChanges {
   const isLeftOut = (relative: string) => !plan.kept.has(relative) && plan.staysLocal(relative);
-  if (plan.withheld.size > 0) {
-    sentences.push(plan.allGitChanges
-      ? `Paperclip could not check the Git changes of this run as a whole, so it left out all of them, and all changed links: ${list(plan.withheld, isLeftOut)}. It copied all other files.`
-      : `Paperclip did not copy back some Git settings, hooks or links that it does not recognize: ${list(plan.withheld, isLeftOut)}. It kept the ordinary settings and copied all other files.`);
+  const inOrder = (entries: string[]) => {
+    const plainLinks = new Set(entries.filter((relative) => isPlainLink(plan, relative)));
+    return [...entries.filter((relative) => !plainLinks.has(relative)).sort(), ...[...plainLinks].sort()];
+  };
+  return {
+    leftOut: inOrder([...new Set([...plan.withheld, ...plan.shortened])].filter((relative) => !plan.kept.has(relative) && !plan.unreported.has(relative) && (!parentOf(relative) || !isLeftOut(parentOf(relative))))),
+    stays: inOrder([...plan.kept].filter((relative) => ![...ancestorsOf(relative)].some((folder) => plan.withheld.has(folder)))),
+  };
+}
+
+function shorten(relative: string): string {
+  if (relative.length <= MAX_NAME_LENGTH) return relative;
+  return `${relative.slice(0, MAX_NAME_LENGTH / 2)}...${relative.slice(-MAX_NAME_LENGTH / 2)}`;
+}
+
+function nameSome(entries: string[]): string {
+  const named: string[] = [];
+  let bytes = 0;
+  for (const relative of entries.slice(0, MAX_NAMED)) {
+    const text = JSON.stringify(shorten(relative));
+    bytes += Buffer.byteLength(text) + 2;
+    if (bytes > MAX_NAMED_BYTES) break;
+    named.push(text);
   }
-  if (plan.kept.size > 0) sentences.push(`The run deleted some Git data, but the local files stay: ${list(plan.kept)}.`);
+  const more = entries.length - named.length;
+  return `${named.join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
+export function describeRestoredRepositories(plan: RestoredRepositoryPlan, changes: RestoredRepositoryChanges): string | null {
+  const sentences: string[] = [];
+  if (changes.leftOut.length > 0) {
+    sentences.push(plan.allGitChanges
+      ? `Paperclip could not check the Git changes of this run as a whole, so it left out all of them, and all changed links: ${nameSome(changes.leftOut)}. It copied all other files.`
+      : `Paperclip did not copy back some Git settings, hooks or links that it does not recognize: ${nameSome(changes.leftOut)}. It kept the ordinary settings and copied all other files.`);
+  }
+  if (changes.stays.length > 0) sentences.push(`The run deleted some Git data, but the local files stay: ${nameSome(changes.stays)}.`);
   if (plan.overLimit) sentences.push("There were too many Git settings files to check, so Paperclip left out the others.");
   if (plan.unchecked) sentences.push("A local Git settings file is too large to check, so Paperclip left out all changes in its Git folder.");
+  if (plan.hasUnknownIncludes) sentences.push("Paperclip could not follow all include entries of the Git settings in the workspace, so it also left out changed files that Git can read as settings, if it does not recognize a setting in them.");
   return sentences.length > 0 ? `[paperclip] ${sentences.join(" ")}\n` : null;
 }

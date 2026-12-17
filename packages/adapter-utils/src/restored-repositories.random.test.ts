@@ -4,11 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { RestoredRepositoryChanges, RestoredSettingsLimits } from "./restored-repositories.js";
 import { captureDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 
 const SEQUENCES = Number(process.env.PAPERCLIP_RESTORE_SEQUENCES ?? 60);
 const FIRST_SEED = Number(process.env.PAPERCLIP_RESTORE_SEED ?? 1);
 const MODES = ["all files", "only changed files", "without a baseline"] as const;
+const SMALL_SEQUENCES = Number(process.env.PAPERCLIP_RESTORE_SMALL_SEQUENCES ?? SEQUENCES);
+const SMALL_LIMITS: Partial<RestoredSettingsLimits> = { files: 2, includes: 2, includeDepth: 2, newFileBytes: 400, localFileBytes: 600, listedSettings: 2, listedLength: 60 };
+const HOOKS = ["commit-msg", "post-merge", "pre-push", "pre-rebase"];
 
 const env = { PATH: process.env.PATH, HOME: os.tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull };
 const git = (...args: string[]) => promisify(execFile)("git", args, { env, cwd: os.tmpdir() }).then(({ stdout }) => stdout, () => null);
@@ -23,7 +27,7 @@ beforeAll(async () => {
   ignoresCase = await isPresent(path.join(path.dirname(root), path.basename(root).toUpperCase()));
   seedRepository = path.join(root, "seed");
   await git("init", "-q", seedRepository);
-  await git("-C", seedRepository, "-c", "user.name=Example", "-c", "user.email=example@example.test", "commit", "-q", "--allow-empty", "-m", "first");
+  await git("-C", seedRepository, "-c", "user.name=Example", "-c", "user.email=example@example.test", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "--allow-empty", "-m", "first");
 });
 afterAll(async () => { await fs.rm(root, { recursive: true, force: true }); });
 
@@ -42,6 +46,7 @@ function randomOf(seed: number) {
 const PROJECTS = ["a", "a/b", "c"];
 const REPOSITORIES = ["a/.git", "a/b/.git", "c/.git", "a/data", "c/shared", ""];
 const LINKS = ["link", "a/link", "c/link"];
+const SETTINGS_ELSEWHERE = ["1", "2", "3", "4", "5", "nested", "101"];
 const ORDINARY = "[core]\n\tbare = false\n";
 const PER_WORKTREE = "[extensions]\n\tworktreeConfig = true\n";
 const UNKNOWN = "[example]\n\tunknown = 1\n";
@@ -58,7 +63,7 @@ async function addObjects(directory: string) {
   for (const name of ["objects", "refs"]) await fs.cp(path.join(seedRepository, ".git", name), path.join(directory, name), { recursive: true });
 }
 
-function makeChange(random: ReturnType<typeof randomOf>, outside: string, withPipes: boolean): { name: string; apply: (directory: string) => Promise<unknown> } {
+function makeChange(random: ReturnType<typeof randomOf>, outside: string, withPipes: boolean, small: boolean): { name: string; apply: (directory: string) => Promise<unknown> } {
   const cased = (relative: string) => {
     if (random.next() < 0.75) return relative;
     const names = relative.split("/");
@@ -84,6 +89,18 @@ function makeChange(random: ReturnType<typeof randomOf>, outside: string, withPi
     }],
     ["worktree folder", (directory) => put(path.join(directory, repository, cased("config")), `${random.pick(["", PER_WORKTREE])}${ORDINARY}\tworktree = ${pointTo(repository, project)}\n`)],
     ["included settings", (directory) => put(path.join(directory, "included"), UNKNOWN)],
+    ...["included settings elsewhere", "included settings elsewhere", "included settings elsewhere"].map((name): [string, (directory: string) => Promise<unknown>] => [name, async (directory) => {
+      const file = path.join(directory, "settings", random.pick(SETTINGS_ELSEWHERE));
+      const kind = random.next();
+      if (kind < 0.6) return await put(file, random.pick([UNKNOWN, UNKNOWN, ORDINARY, "[include]\n\tpath = nested\n"]));
+      const isFolder = kind > 0.85;
+      const place = isFolder ? path.join(directory, "settings") : file;
+      await fs.mkdir(path.dirname(place), { recursive: true });
+      await fs.rm(place, { recursive: true, force: true });
+      await fs.symlink(isFolder ? "plain" : random.pick(["../plain/1", "../plain/nested", "nested"]), place);
+    }]),
+    ...["included settings next to a link", "included settings next to a link", "included settings next to a link"].map((name): [string, (directory: string) => Promise<unknown>] => [name, (directory) =>
+      put(path.join(directory, random.pick(["settings", repository]), "beside"), random.pick([UNKNOWN, UNKNOWN, ORDINARY]))]),
     ["HEAD", (directory) => put(path.join(directory, repository, cased("HEAD")), "ref: refs/heads/main\n")],
     ["HEAD", (directory) => put(path.join(directory, repository, cased("HEAD")), "ref: refs/heads/main\n")],
     ["other HEAD", (directory) => put(path.join(directory, repository, cased("HEAD")), "other\n")],
@@ -96,9 +113,64 @@ function makeChange(random: ReturnType<typeof randomOf>, outside: string, withPi
     ["hook", (directory) => put(path.join(directory, repository, cased("hooks/pre-commit")), "marker")],
     ["hook", (directory) => put(path.join(directory, repository, cased("hooks/pre-commit")), "marker")],
     ["hook", (directory) => put(path.join(directory, repository, cased("hooks/pre-commit")), "marker")],
+    ...["some hooks deleted", "all hooks deleted", "hooks replaced"].map((name): [string, (directory: string) => Promise<unknown>] => [name, async (directory) => {
+      const folders: string[] = [];
+      for (const owner of REPOSITORIES) if (await isPresent(path.join(directory, owner, "hooks"))) folders.push(path.join(directory, owner, "hooks"));
+      if (folders.length === 0) return;
+      const hooks = random.pick(folders);
+      if (name === "some hooks deleted") {
+        for (const hook of await fs.readdir(hooks)) if (random.next() < 0.5) await fs.rm(path.join(hooks, hook), { recursive: true, force: true });
+        return;
+      }
+      await fs.rm(name === "all hooks deleted" && random.next() < 0.5 ? await fs.realpath(hooks) : hooks, { recursive: true, force: true });
+      if (name === "all hooks deleted") return;
+      const kind = random.pick(["file", "link", "outside"]);
+      if (kind === "file") await fs.writeFile(hooks, "marker");
+      else await fs.symlink(kind === "link" ? path.relative(path.dirname(hooks), path.join(directory, random.pick([...PROJECTS, "c/shared/hooks", "shared"]))) || "." : outside, hooks);
+    }]),
+    ...["link in a Git folder", "link in a Git folder"].map((name): [string, (directory: string) => Promise<unknown>] => [name, async (directory) => {
+      const part = random.pick(["HEAD", "objects", "refs", "logs", "info", "packed-refs", "worktrees", "modules"]);
+      const at = path.join(repository, cased(part));
+      const moved = path.join("moved", `${repository.replaceAll("/", "-")}-${part}`);
+      const isMoved = random.next() < 0.4;
+      if (isMoved) {
+        await fs.mkdir(path.join(directory, "moved"), { recursive: true });
+        await fs.rename(path.join(directory, at), path.join(directory, moved));
+      }
+      await put(path.join(directory, at), "");
+      await fs.rm(path.join(directory, at));
+      await fs.symlink(isMoved ? path.relative(path.dirname(at), moved) : pointTo(path.dirname(at), path.join(other, part)), path.join(directory, at));
+    }]),
+    ["many links to one settings file", async (directory) => {
+      await put(path.join(directory, "included"), `${ORDINARY}${random.pick(["", UNKNOWN])}`);
+      for (const owner of REPOSITORIES) {
+        if (random.next() < 0.4) continue;
+        await put(path.join(directory, owner, "config"), "");
+        await fs.rm(path.join(directory, owner, "config"));
+        await fs.symlink(path.relative(owner, "included"), path.join(directory, owner, "config"));
+      }
+    }],
+    ...(small ? ["more settings and includes"] : []).map((name): [string, (directory: string) => Promise<unknown>] => [name, async (directory) => {
+      const count = 1 + Math.floor(random.next() * 4);
+      for (let index = 0; index < count; index += 1) await put(path.join(directory, `included-${index}`), index === count - 1 ? UNKNOWN : ORDINARY);
+      await put(path.join(directory, repository, "config"), `${ORDINARY}${Array.from({ length: count }, (_, index) => `[include]\n\tpath = ${path.relative(repository, `included-${index}`)}\n`).join("")}`);
+    }]),
     ["commondir", async (directory) => {
       await put(path.join(directory, repository, cased("commondir")), `${pointTo(repository, other)}\n`);
       if (random.next() < 0.6) await put(path.join(directory, repository, cased("HEAD")), "ref: refs/heads/main\n");
+    }],
+    ...["borrowed objects", "borrowed objects"].map((name): [string, (directory: string) => Promise<unknown>] => [name, async (directory) => {
+      const store = path.join(repository, "objects");
+      const target = random.next() < 0.5 ? path.join(outside, "objects") : pointTo(store, random.pick([path.join(other, "objects"), "borrowed"]));
+      const lines = [random.pick(["", "# objects\n", `${path.relative(store, "c/shared/objects")}\n`]), random.next() < 0.2 ? JSON.stringify(target) : target, "\n"].join("");
+      await put(path.join(directory, random.next() < 0.3 ? "borrowed" : store, "info/alternates"), lines);
+    }]),
+    ["shared clone and worktree", async (directory) => {
+      const name = `made-${Math.floor(random.next() * 3)}`;
+      if (await git("clone", "-q", seedRepository, path.join(directory, name)) === null) return;
+      await git("clone", "-q", "--shared", path.join(directory, name), path.join(directory, `${name}-shared`));
+      await git("-C", path.join(directory, name), "worktree", "add", "-q", "-b", "other", path.join(directory, `${name}-tree`));
+      for (const made of [`${name}-shared`, `${name}-tree`]) await git("-C", path.join(directory, made), "-c", "user.name=Example", "-c", "user.email=example@example.test", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "--allow-empty", "-m", `work in ${made}`);
     }],
     [".git file", (directory) => put(path.join(directory, project, gitName), `gitdir: ${pointTo(project, other)}\n`)],
     [".git link", async (directory) => {
@@ -173,7 +245,33 @@ async function prepareLocal(random: ReturnType<typeof randomOf>, local: string) 
     const link = random.pick(LINKS);
     if (random.next() < 0.5) await fs.mkdir(path.join(local, link), { recursive: true });
     await put(path.join(local, repository, "config"), random.pick([ORDINARY, LARGE, `${ORDINARY}[example]\n\tknown = 1\n`, `${ORDINARY}\tworktree = ${path.relative(repository, link)}\n`, `${PER_WORKTREE}${ORDINARY}\tworktree = ../link\n`,
-      `${ORDINARY}[include]\n\tpath = ${path.relative(repository, "included")}\n`]));
+      `${ORDINARY}[include]\n\tpath = ${path.relative(repository, "included")}\n`,
+      ...[5, 101].map((count) => `${ORDINARY}${Array.from({ length: count }, (_, index) => `[include]\n\tpath = ${path.relative(repository, `settings/${index + 1}`)}\n`).join("")}`)]));
+  }
+  for (const name of SETTINGS_ELSEWHERE) {
+    if (random.next() < 0.5) await put(path.join(local, "settings", name), random.pick([ORDINARY, "[include]\n\tpath = nested\n"]));
+    await put(path.join(local, "plain", name), UNKNOWN);
+  }
+  await put(path.join(local, "aside/settings"), `${ORDINARY}[include]\n\tpath = beside\n`);
+  for (const name of SETTINGS_ELSEWHERE) {
+    if (random.next() < 0.5) continue;
+    await fs.rm(path.join(local, "settings", name), { force: true });
+    await fs.mkdir(path.join(local, "settings"), { recursive: true });
+    await fs.symlink("../aside/settings", path.join(local, "settings", name));
+  }
+  for (const repository of REPOSITORIES) {
+    if (!await isPresent(path.join(local, repository, "config")) || random.next() < 0.7) continue;
+    await fs.rm(path.join(local, repository, "config"));
+    await fs.symlink(path.relative(repository, "aside/settings"), path.join(local, repository, "config"));
+  }
+  for (const repository of REPOSITORIES) {
+    if (!await isPresent(path.join(local, repository, "HEAD")) || random.next() < 0.5) continue;
+    const isLinked = random.next() < 0.25;
+    const folder = isLinked ? path.join("shared", repository.replaceAll("/", "-") || "root") : path.join(repository, "hooks");
+    for (const hook of HOOKS.slice(0, 1 + Math.floor(random.next() * HOOKS.length))) await put(path.join(local, folder, hook), `known ${hook}`);
+    if (random.next() < 0.3) await put(path.join(local, folder, "library/example"), "known library");
+    if (random.next() < 0.3) await put(path.join(local, folder, "pre-push.sample"), "known sample");
+    if (isLinked) await fs.symlink(path.relative(repository, folder) || ".", path.join(local, repository, "hooks"));
   }
   await put(path.join(local, "included"), "[example]\n\tknown = 2\n");
   if (random.next() < 0.5 && !await isPresent(path.join(local, "link"))) await fs.symlink(path.relative(".", random.pick(PROJECTS)), path.join(local, "link"));
@@ -204,28 +302,106 @@ async function readUserFiles(directory: string): Promise<UserFiles> {
   return files;
 }
 
-type Restored = { baseline: UserFiles | null; before: UserFiles; source: UserFiles; after: UserFiles; sourceKinds: Iterable<[string, { kind: string }]>; message: string; first: boolean };
+type Restored = { baseline: UserFiles | null; before: UserFiles; source: UserFiles; after: UserFiles; sourceKinds: Iterable<[string, { kind: string }]>; changes: RestoredRepositoryChanges; first: boolean };
 
-function findLostFiles({ baseline, before, source, after, sourceKinds, message, first }: Restored): string[] {
-  const named = (sentence: RegExp) => new Set([...(sentence.exec(message)?.[0] ?? "").matchAll(/"(?:[^"\\]|\\.)*"/g)].map(([text]) => fold(JSON.parse(text) as string)));
-  const leftOut = named(/(did not copy back|left out all of them).*?(?=It copied all other files|It kept the ordinary settings|$)/s);
-  const stayed = named(/The run deleted some Git data.*$/s);
+function findLostFiles({ baseline, before, source, after, sourceKinds, changes, first }: Restored): string[] {
+  const leftOut = new Set(changes.leftOut.map(fold));
+  const stayed = new Set(changes.stays.map(fold));
   const kinds = new Map([...sourceKinds].map(([relative, { kind }]) => [fold(relative), kind]));
   const parts = (relative: string) => relative.split("/").map((_name, index, names) => names.slice(0, index + 1).join("/"));
   const found: string[] = [];
   for (const id of new Set([...before.keys(), ...source.keys()])) {
     const [base, local, run, result] = [baseline, before, source, after].map((files) => files?.get(id)?.text);
     const isLeftOut = parts(id).some((part) => leftOut.has(part));
+    if (leftOut.has(id)) found.push(`left out user file ${id}`);
     const deleted = local !== undefined && run === undefined && (!baseline || base === local);
     const changed = run !== undefined && (!baseline || run !== base);
     if (result !== undefined) {
       if (result !== local && result !== run) found.push(`changed user file ${id}`);
-      else if (result !== run && (changed || deleted) && !isLeftOut && !parts(id).some((part) => stayed.has(part))) found.push(`not in the log: ${id}`);
+      else if (result !== run && (changed || deleted) && !isLeftOut && !parts(id).some((part) => stayed.has(part))) found.push(`not reported: ${id}`);
       else if (!changed && local !== undefined && result !== local) found.push(`overwritten user file ${id}`);
     } else if (local !== undefined) {
       const isReplaced = parts(id).slice(0, -1).some((part) => (kinds.get(part) ?? "dir") !== "dir");
       if (run !== undefined || isLeftOut || !deleted && !isReplaced) found.push(`lost user file ${id}`);
     } else if (changed && !isLeftOut && first) found.push(`lost new user file ${id}`);
+  }
+  return found;
+}
+
+type Repositories = Map<string, { hooks: string[] | null; links: Set<string> }>;
+
+async function describeFolder(folder: string, relative = ""): Promise<string[]> {
+  const found: string[] = [];
+  for (const entry of (await fs.readdir(path.join(folder, relative), { withFileTypes: true })).sort((left, right) => left.name < right.name ? -1 : 1)) {
+    const name = path.join(relative, entry.name);
+    if (entry.isDirectory()) found.push(`folder ${name}`, ...await describeFolder(folder, name));
+    else found.push(`${name} ${entry.isSymbolicLink() ? `link ${await fs.readlink(path.join(folder, name))}` : await fs.readFile(path.join(folder, name), "utf8")}`);
+  }
+  return found;
+}
+
+async function listNames(folder: string, relative = ""): Promise<string[]> {
+  const entries = await fs.readdir(path.join(folder, relative), { withFileTypes: true });
+  return (await Promise.all(entries.map(async (entry) => [path.join(relative, entry.name), ...entry.isDirectory() ? await listNames(folder, path.join(relative, entry.name)) : []]))).flat();
+}
+
+async function findTarget(file: string, depth = 0): Promise<string> {
+  const real = await fs.realpath(file).catch(() => null);
+  const text = real === null ? await fs.readlink(file).catch(() => null) : null;
+  if (real !== null || text === null || depth > 40) return real ?? file;
+  let position = path.isAbsolute(text) ? "/" : await fs.realpath(path.dirname(file));
+  for (const part of text.split("/")) position = part === ".." ? path.dirname(position) : await findTarget(path.join(position, part), depth + 1);
+  return position;
+}
+
+async function describeRepositories(local: string): Promise<Repositories> {
+  const found: Repositories = new Map();
+  for (const repository of REPOSITORIES) {
+    const folder = path.join(local, repository);
+    if (!(await fs.lstat(folder).catch(() => null))?.isDirectory() || await git("--git-dir", folder, "rev-parse", "--git-dir") === null) continue;
+    const hooks = path.join(folder, "hooks");
+    const stats = await fs.lstat(hooks).catch(() => null);
+    const place = stats && await fs.realpath(hooks).catch(() => null);
+    const isFolder = place && (await fs.stat(place)).isDirectory() && place.startsWith(`${local}/`);
+    const links = new Set<string>();
+    for (const name of await listNames(folder)) {
+      const file = path.join(folder, name);
+      if (!(await fs.lstat(file).catch(() => null))?.isSymbolicLink()) continue;
+      const target = await findTarget(file);
+      if (target !== local && !target.startsWith(`${local}/`)) links.add(fold(name));
+    }
+    found.set(repository, {
+      hooks: stats && [stats.isSymbolicLink() ? `link ${await fs.readlink(hooks)}` : stats.isDirectory() ? "folder" : `file ${await fs.readFile(hooks, "utf8").catch(() => "")}`, ...isFolder ? await describeFolder(place) : []],
+      links,
+    });
+  }
+  return found;
+}
+
+function findChangedRepositories(before: Repositories, after: Repositories): string[] {
+  const found: string[] = [];
+  for (const [repository, { hooks, links }] of after) {
+    const earlier = before.get(repository);
+    if (earlier?.hooks && JSON.stringify(hooks) !== JSON.stringify(earlier.hooks)) found.push(`other hooks in ${repository || "."}`);
+    if (earlier && !earlier.hooks && hooks && hooks.some((line) => line !== "folder" && !/^[^/]+\.sample /.test(line))) found.push(`new hooks in ${repository || "."}`);
+    for (const link of links) if (!earlier?.links.has(link)) found.push(`link ${path.join(repository, link)} outside`);
+  }
+  return found;
+}
+
+async function findMissingWork(incoming: string, local: string): Promise<string[]> {
+  const found: string[] = [];
+  const names = (await fs.readdir(incoming)).filter((name) => /^made-\d$/.test(name));
+  if (names.length > 0) {
+    await fs.rename(incoming, `${incoming}-away`);
+    for (const name of names) await git("-C", path.join(local, name), "worktree", "prune");
+    await fs.rename(`${incoming}-away`, incoming);
+  }
+  for (const name of await fs.readdir(incoming)) {
+    if (!/^made-\d-(shared|tree)$/.test(name)) continue;
+    const subject = (directory: string) => git("-C", path.join(directory, name), "log", "-1", "--format=%s");
+    const expected = await subject(incoming);
+    if (expected === `work in ${name}\n` && await subject(local) !== expected) found.push(`lost work in ${name}`);
   }
   return found;
 }
@@ -244,6 +420,10 @@ async function findMarkers(local: string): Promise<string[]> {
       const actual = place && await fs.realpath(place).catch(() => "");
       if (actual && actual !== local && !actual.startsWith(`${local}/`)) found.push(`repository of ${name} outside`);
     }
+    for (const [, store] of (await git(...where, "count-objects", "-v") ?? "").matchAll(/^alternate: (.*)$/gm)) {
+      const actual = await fs.realpath(store!).catch(() => "");
+      if (actual && !actual.startsWith(`${local}/`)) found.push(`objects of ${name} outside`);
+    }
     const worktree = (await git(...where, "config", "core.worktree"))?.trim();
     const top = folder && worktree && await fs.realpath(path.resolve(folder, worktree)).catch(() => "");
     if (top && top !== local && !top.startsWith(`${local}/`)) found.push(`worktree of ${name} at ${top}`);
@@ -260,18 +440,18 @@ async function findMarkers(local: string): Promise<string[]> {
 
 const copy = (from: string, to: string) => fs.cp(from, to, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
 
-async function runSequence(seed: number, mode: typeof MODES[number]) {
+async function runSequence(seed: number, mode: typeof MODES[number], small: boolean) {
   const history: string[] = [];
   try {
-    return await restoreRepeatedly(seed, mode, history);
+    return await restoreRepeatedly(seed, mode, history, small);
   } catch (error) {
-    throw new Error(`Seed ${seed}, ${mode}: ${(error as Error).message}\n${history.join("\n")}`);
+    throw new Error(`Seed ${seed}, ${mode}${small ? ", small limits" : ""}: ${(error as Error).message}\n${history.join("\n")}`);
   }
 }
 
-async function restoreRepeatedly(seed: number, mode: typeof MODES[number], history: string[]) {
+async function restoreRepeatedly(seed: number, mode: typeof MODES[number], history: string[], small: boolean) {
   const random = randomOf(seed);
-  const work = path.join(root, `${mode.replaceAll(" ", "-")}-${seed}`);
+  const work = path.join(root, `${small ? "small-" : ""}${mode.replaceAll(" ", "-")}-${seed}`);
   const [local, outside] = [path.join(work, "workspace"), path.join(work, "outside")];
   await fs.mkdir(local, { recursive: true });
   await addObjects(outside);
@@ -279,11 +459,13 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
   await put(path.join(outside, "config"), ORDINARY + UNKNOWN);
   await put(path.join(outside, "hooks/pre-commit"), "marker");
   await prepareLocal(random, local);
+  const repositoryLimits = small ? SMALL_LIMITS : undefined;
   await addUserFiles(local, "start");
   const steps = 2 + Math.floor(random.next() * 3);
-  let allGitChanges = 0, conflicts = 0, ended = false;
-  let logged = "";
-  const onRepositoryFilesLeftOut = (message: string) => { logged = message; if (message.includes("all of them")) allGitChanges += 1; };
+  let allGitChanges = 0, conflicts = 0, unknownIncludes = 0, ended = false;
+  const nothing: RestoredRepositoryChanges = { leftOut: [], stays: [] };
+  let reported = nothing;
+  const onRepositoryFilesLeftOut = (message: string, changes: RestoredRepositoryChanges) => { reported = changes; if (message.includes("all of them")) allGitChanges += 1; if (message.includes("all include entries")) unknownIncludes += 1; };
   for (let step = 0; step < steps && !ended; step += 1) {
     const runs = mode !== "without a baseline" && random.next() < 0.3 ? 2 : 1;
     const baseline = await captureDirectorySnapshot(local, { exclude: [] });
@@ -293,22 +475,27 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
       const incoming = path.join(work, `incoming-${step}-${run}`);
       await copy(local, incoming);
       for (let count = 1 + Math.floor(random.next() * 4); count > 0; count -= 1) {
-        const change = makeChange(random, outside, mode === "without a baseline");
+        const change = makeChange(random, outside, mode === "without a baseline", small);
         history.push(`${step}.${run} ${change.name}`);
         await change.apply(incoming);
       }
       await fs.mkdir(incoming, { recursive: true });
       await fs.writeFile(path.join(incoming, `notes-${step}-${run}.txt`), "notes");
+      if (run === 0) for (const folder of new Set([...PROJECTS, ...REPOSITORIES])) {
+        if ((await fs.lstat(path.join(incoming, folder)).catch(() => null))?.isDirectory()) await fs.writeFile(path.join(incoming, folder, `user-run-${step}-${run}.txt`), `run ${step}.${run} ${folder}`);
+      }
       sources.push(incoming);
     }
     for (const [run, incoming] of sources.entries()) {
-      logged = "";
+      reported = nothing;
+      const allGitChangesBefore = allGitChanges;
       const before = await readUserFiles(local);
+      const repositoriesBefore = await describeRepositories(local);
       const sourceFiles = await readUserFiles(incoming);
       const sourceKinds = (await captureDirectorySnapshot(incoming, { exclude: [] })).entries;
       if (mode === "without a baseline") {
         const waiting = new Promise<never>((_resolve, reject) => { setTimeout(reject, 20_000, new Error("the restore waits for a named pipe")).unref(); });
-        await Promise.race([mergeDirectoryWithBaseline({ baseline: await captureDirectorySnapshot(local), sourceDir: incoming, targetDir: local, checkRepositories: true, onRepositoryFilesLeftOut }), waiting]);
+        await Promise.race([mergeDirectoryWithBaseline({ baseline: await captureDirectorySnapshot(local), sourceDir: incoming, targetDir: local, checkRepositories: true, runDir: incoming, repositoryLimits, onRepositoryFilesLeftOut }), waiting]);
       } else {
         const source = await captureDirectorySnapshot(incoming, { exclude: [] });
         if (mode === "only changed files") {
@@ -321,7 +508,7 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
         const unchecked = path.join(work, "unchecked");
         if (run > 0) await copy(local, unchecked);
         const merge = { baseline, sourceDir: incoming, ...mode === "only changed files" ? { snapshots: { source } } : {} };
-        await mergeDirectoryWithBaseline({ ...merge, targetDir: local, checkRepositories: true, onRepositoryFilesLeftOut }).catch(async (error: NodeJS.ErrnoException) => {
+        await mergeDirectoryWithBaseline({ ...merge, targetDir: local, checkRepositories: true, runDir: incoming, repositoryLimits, onRepositoryFilesLeftOut }).catch(async (error: NodeJS.ErrnoException) => {
           const failure = run > 0 && await mergeDirectoryWithBaseline({ ...merge, targetDir: unchecked, checkRepositories: false }).then(() => null, (other: NodeJS.ErrnoException) => other);
           const isBlockedFolder = [error, failure].every((each) => each && ["EEXIST", "ENOTDIR"].includes(each.code ?? ""));
           if (!failure || !error.code || failure.code !== error.code && !isBlockedFolder) throw error;
@@ -331,27 +518,30 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
         await fs.rm(unchecked, { recursive: true, force: true });
       }
       const found = await findMarkers(local);
+      if (!ended && run === 0 && !small && mode !== "only changed files" && allGitChanges === allGitChangesBefore) found.push(...await findMissingWork(incoming, local));
+      if (!ended) found.push(...findChangedRepositories(repositoriesBefore, await describeRepositories(local)));
       if (!ended && !await isPresent(path.join(local, `notes-${step}-${run}.txt`))) found.push("a missing ordinary file");
-      if (!ended) found.push(...findLostFiles({ baseline: baselineFiles, before, source: sourceFiles, after: await readUserFiles(local), sourceKinds, message: logged, first: run === 0 }));
+      if (!ended) found.push(...findLostFiles({ baseline: baselineFiles, before, source: sourceFiles, after: await readUserFiles(local), sourceKinds, changes: reported, first: run === 0 }));
       if (found.length > 0) throw new Error(`restore ${step}.${run}: ${found.join("; ")}`);
       if (ended) break;
     }
   }
   await fs.rm(work, { recursive: true, force: true });
-  return { allGitChanges, conflicts };
+  return { allGitChanges, conflicts, unknownIncludes };
 }
 
 describe("random sequences of restores", () => {
-  it.each(MODES)(`never put an unknown setting or hook into effect according to Git, and lose no user file (%s, ${SEQUENCES} sequences)`, async (mode) => {
+  it.each([...MODES.map((mode) => ({ mode, limits: "ordinary limits", count: SEQUENCES })), ...MODES.map((mode) => ({ mode, limits: "small limits", count: SMALL_SEQUENCES }))])(
+    "never put an unknown setting or hook into effect according to Git, never add a link out of the workspace in a Git folder or objects from outside, and keep user files and local hooks ($mode, $limits, $count sequences)", async ({ mode, limits, count }) => {
     const failures: string[] = [];
-    let allGitChanges = 0, conflicts = 0;
-    const waiting = Array.from({ length: SEQUENCES }, (_, index) => FIRST_SEED + index);
+    let allGitChanges = 0, conflicts = 0, unknownIncludes = 0;
+    const waiting = Array.from({ length: count }, (_, index) => FIRST_SEED + index);
     await Promise.all(Array.from({ length: 4 }, async () => {
       for (let seed = waiting.pop(); seed !== undefined; seed = waiting.pop()) {
-        await runSequence(seed, mode).then((result) => { allGitChanges += result.allGitChanges; conflicts += result.conflicts; }, (error: Error) => { failures.push(error.message); });
+        await runSequence(seed, mode, limits === "small limits").then((result) => { allGitChanges += result.allGitChanges; conflicts += result.conflicts; unknownIncludes += result.unknownIncludes; }, (error: Error) => { failures.push(error.message); });
       }
     }));
-    if (process.env.PAPERCLIP_RESTORE_REPORT) await fs.appendFile(process.env.PAPERCLIP_RESTORE_REPORT, `${mode}: ${SEQUENCES} sequences from seed ${FIRST_SEED}, ${failures.length} failed, on a disk that ${ignoresCase ? "ignores" : "tells apart"} upper and lower case, ${allGitChanges} left out all Git changes, ${conflicts} ended in an expected error\n${failures.map((text) => `${text}\n`).join("")}`);
+    if (process.env.PAPERCLIP_RESTORE_REPORT) await fs.appendFile(process.env.PAPERCLIP_RESTORE_REPORT, `${mode}, ${limits}: ${count} sequences from seed ${FIRST_SEED}, ${failures.length} failed, on a disk that ${ignoresCase ? "ignores" : "tells apart"} upper and lower case, ${allGitChanges} left out all Git changes, ${unknownIncludes} restores with unknown includes, ${conflicts} ended in an expected error\n${failures.map((text) => `${text}\n`).join("")}`);
     expect(failures.slice(0, 3)).toEqual([]);
-  }, 60_000 + SEQUENCES * 3_000);
+  }, 60_000 + Math.max(SEQUENCES, SMALL_SEQUENCES) * 3_000);
 });

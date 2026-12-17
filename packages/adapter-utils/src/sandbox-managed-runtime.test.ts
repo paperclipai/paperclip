@@ -2,7 +2,7 @@ import { readGitWorkspaceSnapshot } from "./git-workspace-sync.js";
 import * as restoredRepositories from "./restored-repositories.js";
 import { randomBytes } from "node:crypto";
 import { promises as fsPromises } from "node:fs";
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFile as execFileCallback, spawn } from "node:child_process";
@@ -50,6 +50,7 @@ import {
   type StartupTracer,
 } from "./acpx-engine/startup-timing.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { worktreePathCommands } from "./worktree-run-paths.js";
 
 function toArrayBuffer(bytes: Buffer): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
@@ -610,6 +611,98 @@ describe("sandbox managed runtime", () => {
     expect(await readFile(path.join(local, "common/config"), "utf8")).toBe(settings);
     expect(await readFile(path.join(local, "added.txt"), "utf8")).toBe("added");
     expect(lines.filter((line) => line.includes('"common/config"'))).toHaveLength(1);
+  }, 30_000);
+
+  it.each([
+    ["sparse", "deletes"], ["sparse", "changes"], ["full", "deletes"], ["full", "changes"],
+  ] as const)("keeps the workspace in step in a %s restore when a later run in the same sandbox %s what an earlier run made", async (mode, action) => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-same-sandbox-")));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote");
+    const commit = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m"];
+    await mkdir(local);
+    await writeFile(path.join(local, "notes.txt"), "notes");
+    const lines: string[] = [];
+    const prepare = (adopt: boolean) => prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(sandboxSpec("same-sandbox", remote), "test-adapter", makeCheckpointClient(), local),
+      workspaceFileMode: "all", workspaceCheckpoint: mode === "sparse", workspaceInboundMode: adopt ? "adopt_remote" : "host_current",
+      onProgress: (line: string) => { lines.push(line); },
+    });
+    const first = await prepare(false);
+    await git(remote, ["init", "-q", "-b", "main", "project"]);
+    await git(path.join(remote, "project"), [...commit, "first"]);
+    await git(remote, ["clone", "-q", "--shared", path.join(remote, "project"), path.join(remote, "clone")]);
+    await git(path.join(remote, "project"), ["worktree", "add", "-q", "-b", "other", path.join(remote, "tree")]);
+    for (const name of ["clone", "tree"]) await git(path.join(remote, name), [...commit, `first in ${name}`]);
+    await git(path.join(remote, "project"), ["config", "core.abbrev", "20"]);
+    await git(path.join(remote, "project"), ["config", "example.unknown", "1"]);
+    await first.restoreWorkspace();
+    expect(lines.filter((line) => line.includes("did not copy back"))).toHaveLength(1);
+    const pointer = path.join(local, "tree/.git"), settings = path.join(local, "project/.git/config");
+    expect(await readFile(pointer, "utf8")).toBe("gitdir: ../project/.git/worktrees/tree\n");
+    expect(await readFile(path.join(remote, "tree/.git"), "utf8")).toContain(remote);
+    for (const name of ["clone", "tree"]) expect(await git(path.join(local, name), ["log", "-1", "--format=%s"])).toBe(`first in ${name}`);
+
+    const elsewhere = path.join(rootDir, "elsewhere");
+    const onServer = async (check: () => Promise<void>) => {
+      await rename(remote, elsewhere);
+      await check().finally(() => rename(elsewhere, remote));
+    };
+    const worktrees = () => git(path.join(local, "project"), ["worktree", "list", "--porcelain"]);
+    await onServer(async () => {
+      await git(path.join(local, "project"), ["worktree", "prune"]);
+      expect(await worktrees()).toContain(`worktree ${path.join(local, "tree")}`);
+      expect(await worktrees()).not.toContain("prunable");
+      expect(await git(path.join(local, "tree"), ["log", "-1", "--format=%s"])).toBe("first in tree");
+    });
+    const kept = { clone: await git(path.join(local, "clone"), ["rev-parse", "HEAD"]), tree: await git(path.join(local, "tree"), ["rev-parse", "HEAD"]) };
+    const server = path.join(rootDir, "server"), previous = path.join(rootDir, "previous");
+    await rename(remote, previous);
+    const fresh = await prepare(false);
+    for (const command of await worktreePathCommands({ localDir: local, runDir: remote, entries: fresh.workspaceSyncSnapshot!.baseline.entries })) await execFile("sh", ["-c", command]);
+    await rename(local, server);
+    await git(path.join(remote, "project"), ["worktree", "prune"]);
+    expect(await git(path.join(remote, "project"), ["worktree", "list", "--porcelain"])).toContain(`worktree ${path.join(remote, "tree")}`);
+    await git(path.join(remote, "tree"), ["log", "-1"]);
+    await rename(server, local);
+    await fresh.restoreWorkspace();
+    await onServer(async () => {
+      for (const name of ["clone", "tree"] as const) expect(await git(path.join(local, name), ["rev-parse", "HEAD"])).toBe(kept[name]);
+      expect(await worktrees()).not.toContain("prunable");
+    });
+    await rm(remote, { recursive: true });
+    await rename(previous, remote);
+    const unchanged = await prepare(true);
+    await unchanged.restoreWorkspace();
+    expect(await readFile(settings, "utf8")).toContain("abbrev = \"20\"");
+    expect(await readFile(settings, "utf8")).not.toContain("unknown");
+    expect(await readFile(pointer, "utf8")).toBe("gitdir: ../project/.git/worktrees/tree\n");
+    expect(await readFile(path.join(local, "project/.git/worktrees/tree/gitdir"), "utf8")).toBe(`${path.join(local, "tree/.git")}\n`);
+    expect(await readFile(path.join(local, "clone/.git/objects/info/alternates"), "utf8")).toBe("../../../project/.git/objects\n");
+
+    const second = await prepare(true);
+    const project = path.join(remote, "project");
+    if (action === "deletes") {
+      for (const name of ["clone", "tree", "project"]) await rm(path.join(remote, name), { recursive: true });
+    } else {
+      await git(project, ["worktree", "move", path.join(remote, "tree"), path.join(remote, "moved")]);
+      for (const name of ["clone", "moved"]) await git(path.join(remote, name), [...commit, `second in ${name}`]);
+      await git(project, ["config", "core.abbrev", "30"]);
+      await git(project, ["config", "--unset", "example.unknown"]);
+    }
+    await second.restoreWorkspace();
+    const expected = action === "deletes" ? ["notes.txt"] : ["clone", "moved", "notes.txt", "project"];
+    const check = async () => {
+      expect((await readdir(local)).sort()).toEqual(expected);
+      if (action === "deletes") return;
+      expect(await readFile(settings, "utf8")).toContain("abbrev = 30");
+      await git(path.join(local, "project"), ["worktree", "prune"]);
+      expect(await worktrees()).toContain(`worktree ${path.join(local, "moved")}`);
+      for (const name of ["clone", "moved"]) expect(await git(path.join(local, name), ["log", "-1", "--format=%s"])).toBe(`second in ${name}`);
+    };
+    await onServer(check);
+    await (await prepare(true)).restoreWorkspace();
+    await onServer(check);
   }, 30_000);
 
   it.each(["sparse", "full"])("keeps the local link in a %s restore when the new link leads to unknown settings", async (mode) => {
