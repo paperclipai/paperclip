@@ -260,7 +260,16 @@ describeDatabase("tool-access permissions view & agent-scoped policies", () => {
       isInstanceAdmin: false,
     };
 
-    const [p1OtherAgent, p2DisabledForA, p3AgentA, p4UserOnly, p5CompanyWide, p6AgentIdsList] = await db
+    const [
+      p1OtherAgent,
+      p2DisabledForA,
+      p3AgentA,
+      p4UserOnly,
+      p5CompanyWide,
+      p6AgentIdsList,
+      p7SingularPluralMismatch,
+      p8ConditionActorOtherAgent,
+    ] = await db
       .insert(toolPolicies)
       .values([
         {
@@ -311,10 +320,27 @@ describeDatabase("tool-access permissions view & agent-scoped policies", () => {
           enabled: true,
           selectors: { agentIds: [f.agentB.id, f.agentA.id] },
         },
+        {
+          companyId: f.company.id,
+          name: "Singular + Plural Mismatch",
+          policyType: "allow",
+          priority: 700,
+          enabled: true,
+          selectors: { agentId: f.agentA.id, agentIds: [f.agentB.id] },
+        },
+        {
+          companyId: f.company.id,
+          name: "Condition Actor Agent B",
+          policyType: "allow",
+          priority: 800,
+          enabled: true,
+          selectors: {},
+          conditions: { actor: { agentId: f.agentB.id } },
+        },
       ])
       .returning();
 
-    // Unfiltered default returns all 6 policies unchanged
+    // Unfiltered default returns all 8 policies unchanged
     const allRes = await fetch(`${serverUrl}/api/companies/${f.company.id}/tools/policies`);
     expect(allRes.status).toBe(200);
     const allBody = (await allRes.json()) as { policies: Array<{ id: string; order?: number }> };
@@ -325,6 +351,8 @@ describeDatabase("tool-access permissions view & agent-scoped policies", () => {
       p4UserOnly.id,
       p5CompanyWide.id,
       p6AgentIdsList.id,
+      p7SingularPluralMismatch.id,
+      p8ConditionActorOtherAgent.id,
     ]);
     expect(allBody.policies[0]!.order).toBeUndefined();
 
@@ -337,6 +365,23 @@ describeDatabase("tool-access permissions view & agent-scoped policies", () => {
       { id: p5CompanyWide.id, order: 5 },
       { id: p6AgentIdsList.id, order: 6 },
     ]);
+
+    // Uppercase UUID normalizes identically; whitespace-padded UUID is rejected with 400
+    const upperRes = await fetch(
+      `${serverUrl}/api/companies/${f.company.id}/tools/policies?agentId=${f.agentA.id.toUpperCase()}`,
+    );
+    expect(upperRes.status).toBe(200);
+    const upperBody = (await upperRes.json()) as { policies: Array<{ id: string; order: number }> };
+    expect(upperBody.policies.map((p) => ({ id: p.id, order: p.order }))).toEqual([
+      { id: p3AgentA.id, order: 3 },
+      { id: p5CompanyWide.id, order: 5 },
+      { id: p6AgentIdsList.id, order: 6 },
+    ]);
+
+    const paddedRes = await fetch(
+      `${serverUrl}/api/companies/${f.company.id}/tools/policies?agentId=${encodeURIComponent(` ${f.agentA.id} `)}`,
+    );
+    expect(paddedRes.status).toBe(400);
 
     // Invalid agentId returns 400
     const badRes = await fetch(`${serverUrl}/api/companies/${f.company.id}/tools/policies?agentId=not-a-uuid`);

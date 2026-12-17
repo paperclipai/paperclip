@@ -218,6 +218,14 @@ export interface ToolConnection {
 }
 
 /**
+ * Narrow `config`/`transportConfig` projection returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export interface ToolConnectionPermissionsViewConfig {
+  sourceTemplateKey?: string;
+}
+
+/**
  * Narrow projection of `ToolConnection` returned by
  * `GET /api/companies/:companyId/tools/connections?view=permissions`.
  */
@@ -238,11 +246,12 @@ export type ToolConnectionPermissionsView = Pick<
   | "status"
   | "enabled"
   | "healthStatus"
-  | "config"
-  | "transportConfig"
   | "createdByUserId"
   | "installs"
->;
+> & {
+  config?: ToolConnectionPermissionsViewConfig;
+  transportConfig: ToolConnectionPermissionsViewConfig;
+};
 
 export interface ConnectionGrant {
   id: string;

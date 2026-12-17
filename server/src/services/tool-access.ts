@@ -22,7 +22,12 @@ import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from ".
 export { classifyRisk, isGmailToolPermanentlyBlocked, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
 import { toCatalogEntry } from "./tool-access/catalog/projection.js";
 import { toConnection, toConnectionInstall } from "./tool-access/connections/projection.js";
-import { listConnectionsPermissionsSnapshot, type ToolConnectionPermissionsView } from "./tool-access/connections/permissions-view.js";
+import {
+  listConnectionsPermissionsSnapshot,
+  loadCompanyConnectionInstalls,
+  loadVisibleCompanyConnectionRows,
+  type ToolConnectionPermissionsView,
+} from "./tool-access/connections/permissions-view.js";
 import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
@@ -4408,14 +4413,13 @@ export function toolAccessService(
     companyId: string,
     viewerUserId?: string,
   ): Promise<{ connections: ToolConnection[]; total: number }> {
-    const allRows = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.companyId, companyId))
-      .orderBy(desc(toolConnections.updatedAt));
-    const total = allRows.length;
-    const pluginApps = await pluginAppCatalogFor(db, allRows);
-    const rows = allRows.filter((row) => pluginApps.isAvailable(connectionSourceSlug(row)));
+    const { rows, total } = await loadVisibleCompanyConnectionRows(db, () =>
+      db
+        .select()
+        .from(toolConnections)
+        .where(eq(toolConnections.companyId, companyId))
+        .orderBy(desc(toolConnections.updatedAt)),
+    );
     const connections = rows.map(toConnection);
     if (connections.length === 0) return { connections, total };
     const toolCallConnectionIds = connections
@@ -4424,15 +4428,8 @@ export function toolAccessService(
     // Enrich with installs, "last used" tool-call timestamp (O(K) top-leaf LATERAL
     // probes on tool_call_events_company_connection_created_idx), and a single shared
     // connection_grants read across all grant annotators to avoid pool saturation.
-    const [installRows, lastUsedRows, annotationGrants] = await Promise.all([
-      db
-        .select()
-        .from(toolConnectionInstalls)
-        .where(eq(toolConnectionInstalls.companyId, companyId))
-        .orderBy(
-          asc(toolConnectionInstalls.targetType),
-          asc(toolConnectionInstalls.targetId),
-        ),
+    const [installsByConnection, lastUsedRows, annotationGrants] = await Promise.all([
+      loadCompanyConnectionInstalls(db, companyId),
       toolCallConnectionIds.length > 0
         ? db
             .select({
@@ -4464,12 +4461,6 @@ export function toolAccessService(
         annotationGrants,
       ),
     ]);
-    const installsByConnection = new Map<string, ToolConnectionInstall[]>();
-    for (const row of installRows) {
-      const installs = installsByConnection.get(row.connectionId) ?? [];
-      installs.push(toConnectionInstall(row));
-      installsByConnection.set(row.connectionId, installs);
-    }
     const lastUsedByConnection = new Map<string, Date | null>(
       lastUsedRows.map((row) => [
         row.connectionId,

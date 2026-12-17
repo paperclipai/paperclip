@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { HelpCircle, PackageCheck } from "lucide-react";
-import type {
-  AgentDetail as AgentDetailRecord,
-  ConnectionGrant,
-  ToolCatalogEntry,
-  ToolConnectionPermissionsView,
-  ToolPolicy,
+import {
+  policyGovernsAgent,
+  type AgentDetail as AgentDetailRecord,
+  type ConnectionGrant,
+  type ToolCatalogEntry,
+  type ToolConnectionPermissionsView,
 } from "@paperclipai/shared";
+
+export { policyGovernsAgent };
 import { Link } from "@/lib/router";
 import { queryKeys } from "../lib/queryKeys";
 import { toolsApi } from "../api/tools";
@@ -133,35 +135,6 @@ function GitHubIdentitySection({
       </div>
     </section>
   );
-}
-
-/** Normalize a selector value (string or string[]) into a flat string list. */
-function selectorStringList(value: unknown): string[] {
-  if (typeof value === "string") return value.trim() ? [value.trim()] : [];
-  if (Array.isArray(value)) {
-    return value.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
-  }
-  return [];
-}
-
-/**
- * A policy governs this agent's allow list when it either explicitly names the
- * agent, or carries no agent/actor restriction that would exclude agents. This
- * mirrors how the tool gateway evaluates selectors server-side.
- */
-export function policyGovernsAgent(policy: ToolPolicy, agentId: string): boolean {
-  const selectors = (policy.selectors ?? {}) as Record<string, unknown>;
-  const agentIds = [
-    ...selectorStringList(selectors.agentId),
-    ...selectorStringList(selectors.agentIds),
-  ];
-  if (agentIds.length > 0) return agentIds.includes(agentId);
-  const actorTypes = [
-    ...selectorStringList(selectors.actorType),
-    ...selectorStringList(selectors.actorTypes),
-  ];
-  if (actorTypes.length > 0 && !actorTypes.includes("agent")) return false;
-  return true;
 }
 
 export function mergeInstallDraft(

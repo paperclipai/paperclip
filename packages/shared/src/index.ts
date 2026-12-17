@@ -365,6 +365,7 @@ export {
   resolveConnectionMethodServerUrl,
   setPluginAppDefinitions,
 } from "./app-definitions.js";
+export { policyGovernsAgent } from "./tool-policy-audience.js";
 export {
   connectionSourceSlug,
   isPluginAppSlug,
@@ -1772,6 +1773,7 @@ export type {
   ToolApplication,
   ToolConnection,
   ToolConnectionPermissionsView,
+  ToolConnectionPermissionsViewConfig,
   ToolCatalogEntry,
   ProviderToolIconEntry,
   ProviderToolIconsResponse,

@@ -605,6 +605,7 @@ export type {
   StartConnectionAuthorizationResponse,
   ToolConnection,
   ToolConnectionPermissionsView,
+  ToolConnectionPermissionsViewConfig,
   ToolConnectionHealthStatus,
   ToolConnectionAuthKind,
   ToolConnectionCredentialSource,

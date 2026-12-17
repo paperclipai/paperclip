@@ -26,6 +26,7 @@ import {
   toolProfiles,
   toolRateLimitCounters,
 } from "@paperclipai/db";
+import { policyGovernsAgent } from "@paperclipai/shared";
 import type {
   ToolAccessDecision,
   ToolAccessDecisionInput,
@@ -1459,43 +1460,18 @@ function scopeAllowsTool(scope: Record<string, unknown> | null, ctx: ToolAccessC
   return selectorMatches(selectors, ctx);
 }
 
-function policySelectorStringList(value: unknown): string[] {
-  if (typeof value === "string") return value.trim() ? [value.trim()] : [];
-  if (Array.isArray(value)) {
-    return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
-  }
-  return [];
-}
-
-/**
- * Mirrors `AgentToolsTab`'s `policyGovernsAgent` selector check: a policy
- * governs an agent when it explicitly names the agent, or carries no
- * agent/actor restriction excluding agents.
- */
-export function policyGovernsAgent(
-  policy: { selectors?: Record<string, unknown> | null },
-  agentId: string,
-): boolean {
-  const selectors = (policy.selectors ?? {}) as Record<string, unknown>;
-  const agentIds = [
-    ...policySelectorStringList(selectors.agentId),
-    ...policySelectorStringList(selectors.agentIds),
-  ];
-  if (agentIds.length > 0) return agentIds.includes(agentId);
-  const actorTypes = [
-    ...policySelectorStringList(selectors.actorType),
-    ...policySelectorStringList(selectors.actorTypes),
-  ];
-  if (actorTypes.length > 0 && !actorTypes.includes("agent")) return false;
-  return true;
-}
+export { policyGovernsAgent };
 
 /**
  * Filters a company's ordered visible policy list to enabled policies governing
  * `agentId`, preserving each policy's 1-based company-wide priority `order`.
  */
 export function filterPoliciesForAgent<
-  T extends { enabled: boolean; selectors?: Record<string, unknown> | null },
+  T extends {
+    enabled: boolean;
+    selectors?: Record<string, unknown> | null;
+    conditions?: Record<string, unknown> | null;
+  },
 >(policies: T[], agentId: string): Array<T & { order: number }> {
   const result: Array<T & { order: number }> = [];
   for (let index = 0; index < policies.length; index += 1) {
