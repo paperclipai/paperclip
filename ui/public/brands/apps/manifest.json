@@ -1109,6 +1109,12 @@
       "localAsset": "/brands/apps/loops.png"
     },
     {
+      "slug": "lovable",
+      "provider": "Lovable",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/lovable.svg"
+    },
+    {
       "slug": "lusha",
       "provider": "Lusha",
       "catalogVisible": true,

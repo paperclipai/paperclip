@@ -265,6 +265,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "crossref",
   "opencage",
   "marketstack",
+  "lovable",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>

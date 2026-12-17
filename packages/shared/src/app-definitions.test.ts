@@ -970,7 +970,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(314);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(315);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6052,5 +6052,38 @@ it("exposes Marketstack in the app store with API-key read-only REST and Allowed
     "marketstack_list_tickers",
   ]);
   expect(app!.agentInstructions?.id).toBe("marketstack-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer fallback) and agent instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "lovable");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/lovable.svg");
+  expect(app!.docsUrl).toBe("https://docs.lovable.dev/integrations/lovable-mcp-server");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr", "customer"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://mcp.lovable.dev",
+      discoveryUrl: "https://mcp.lovable.dev/.well-known/oauth-protected-resource",
+      scopesHint: [
+        "offline",
+        "projects:read",
+        "projects:write",
+        "workspaces:read",
+        "workspaces:write",
+        "lovable:mcp",
+      ],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("lovable-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
