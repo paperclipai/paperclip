@@ -391,4 +391,54 @@ describe("CommandPalette query bounds and search debouncing", () => {
     expect(api.listLabels).toHaveBeenCalledTimes(1);
     expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
   });
+
+  it("aborts superseded in-flight quick-search requests when the query changes or the palette closes", async () => {
+    vi.useFakeTimers();
+
+    const signalsByQuery = new Map<string, AbortSignal>();
+    const resolversByQuery = new Map<string, (value: ReturnType<typeof makeCompactTask>[]) => void>();
+    api.listCompactIssues.mockImplementation(
+      (_companyId: string, params: { q?: string }, options?: { signal?: AbortSignal }) => {
+        if (!params.q) {
+          return Promise.resolve([makeCompactTask("issue-1", "ACME-1", "Recent task")]);
+        }
+        if (options?.signal) signalsByQuery.set(params.q, options.signal);
+        return new Promise<ReturnType<typeof makeCompactTask>[]>((resolve) => {
+          resolversByQuery.set(params.q!, resolve);
+        });
+      },
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPaletteWithShortcut();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    await setPaletteQuery("slack");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(signalsByQuery.get("slack")?.aborted).toBe(false);
+
+    await setPaletteQuery("deadlock");
+    expect(signalsByQuery.get("slack")?.aborted).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(signalsByQuery.get("deadlock")?.aborted).toBe(false);
+
+    await act(async () => {
+      commandHarness.onOpenChange?.(false);
+    });
+    expect(signalsByQuery.get("deadlock")?.aborted).toBe(true);
+  });
 });

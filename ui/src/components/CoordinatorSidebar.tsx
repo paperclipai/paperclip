@@ -104,16 +104,32 @@ function RecentTaskPinRow({ task, pins }: { task: RecentTaskLink; pins: PinContr
   </RecentPinRow>;
 }
 
-function RecentNavigationList({ children }: { children: ReactNode }) {
+function RecentNavigationList({
+  children,
+  hasMore,
+  onLoadMore,
+}: {
+  children: ReactNode;
+  hasMore?: boolean;
+  onLoadMore?: () => void;
+}) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const handleScroll = useScrollbarWhileScrolling();
+  const loadMoreRef = useRef(onLoadMore);
+  loadMoreRef.current = onLoadMore;
+  const hasMoreRef = useRef(hasMore);
+  hasMoreRef.current = hasMore;
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (!viewport) return;
     const measure = () => {
+      const remaining = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
       viewport.dataset.overflowTop = String(viewport.scrollTop > 1);
-      viewport.dataset.overflowBottom = String(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop > 1);
+      viewport.dataset.overflowBottom = String(remaining > 1);
+      if (hasMoreRef.current && viewport.scrollHeight > viewport.clientHeight && remaining <= 48) {
+        loadMoreRef.current?.();
+      }
     };
     measure();
     viewport.addEventListener("scroll", measure, { passive: true });
@@ -123,7 +139,18 @@ function RecentNavigationList({ children }: { children: ReactNode }) {
     return () => { viewport.removeEventListener("scroll", measure); observer?.disconnect(); };
   }, []);
   return <div ref={scrollRef} className="design-sidebar-recent-list scrollbar-while-scrolling" onScroll={handleScroll} role="region" aria-label="Recents" tabIndex={0}>
-    <div ref={contentRef} className="design-sidebar-recent-content">{children}</div>
+    <div ref={contentRef} className="design-sidebar-recent-content">
+      {children}
+      {hasMore && onLoadMore ? (
+        <button
+          type="button"
+          onClick={onLoadMore}
+          className="design-sidebar-item w-full text-left text-xs text-muted-foreground hover:text-foreground"
+        >
+          Show more
+        </button>
+      ) : null}
+    </div>
   </div>;
 }
 
@@ -162,7 +189,12 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
-  const { entries: recentTasks, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  const {
+    entries: recentTasks,
+    pinnedTasks,
+    hasMore: hasMoreRecentTasks,
+    loadMore: loadMoreRecentTasks,
+  } = useRecentTasks({ companyId, userId, pinnedTaskIds });
   const { isMobile, setSidebarOpen } = useSidebar();
   // Warm opens only while the Recents list is on screen. Switching between
   // agent chat threads keeps a stable navigation key so it does not tear down
@@ -247,7 +279,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       </div>
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
-        <RecentNavigationList>
+        <RecentNavigationList hasMore={hasMoreRecentTasks} onLoadMore={loadMoreRecentTasks}>
         {recents.map(item => item.kind === "task"
           ? <RecentTaskPinRow key={`${scope}:${item.id}`} task={item.task} pins={pinnedNavigation} />
           : item.kind === "chat"

@@ -78,8 +78,20 @@ describe("recent task synchronization", () => {
   let clients: QueryClient[];
   let renders: number;
 
-  function RecentTasks({ name, companyId = "company-1", userId = "user-1", pinnedTaskIds }: { name: string; companyId?: string; userId?: string; pinnedTaskIds?: string[] }) {
-    const { entries, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  function RecentTasks({
+    name,
+    companyId = "company-1",
+    userId = "user-1",
+    pinnedTaskIds,
+    maxHydratedIds,
+  }: {
+    name: string;
+    companyId?: string;
+    userId?: string;
+    pinnedTaskIds?: string[];
+    maxHydratedIds?: number;
+  }) {
+    const { entries, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds, maxHydratedIds });
     renders += 1;
     // Fail promptly if a regression restores the cross-cache render loop.
     if (renders > 100) throw new Error("Recent Tasks did not settle");
@@ -429,7 +441,7 @@ describe("recent task synchronization", () => {
       if (fails && call === 2) throw new ApiError("Unavailable", 500, null);
       return tasks.filter(issue => ids.includes(issue.id)).map(issue => ({ ...issue, title: `Refreshed ${issue.title}`, updatedAt: new Date(10_000) }));
     });
-    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="long-history" /></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="long-history" maxHydratedIds={Infinity} /></QueryClientProvider>));
     await flush();
     expect(summaries).toHaveBeenCalledTimes(3);
     expect(pending).toHaveLength(3);
@@ -451,7 +463,7 @@ describe("recent task synchronization", () => {
       await new Promise<void>(resolve => pending.push(resolve));
       return tasks.filter(issue => ids.includes(issue.id));
     });
-    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="many" /></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="many" maxHydratedIds={Infinity} /></QueryClientProvider>));
     await flush();
     expect(summaries).toHaveBeenCalledTimes(RECENT_TASK_SUMMARY_CONCURRENCY);
     while (pending.length) {
@@ -603,5 +615,47 @@ describe("recent task synchronization", () => {
     expect(summaries).toHaveBeenCalledTimes(1);
     expect(summaries.mock.calls[0]?.[1]).toEqual([cached.id]);
     expect(container.textContent).toBe("Cached task:todo");
+  });
+
+  it("caps initial summary hydration to one batch of pinned tasks plus newest recents and loads overflow on demand", async () => {
+    const count = ISSUE_SUMMARIES_MAX_IDS * 4;
+    const tasks = Array.from({ length: count }, (_, i) => ({
+      ...task(i + 1, `Task ${i}`),
+      id: `issue-${String(i).padStart(3, "0")}`,
+    }));
+    tasks.forEach((issue, index) => recordRecentTask(issue, "user-1", index + 1));
+    const pinnedTaskIds = ["pinned-external-1", "issue-000"];
+    const pinnedExternal = { ...task(500, "Pinned external"), id: "pinned-external-1", isParticipantForMe: false };
+    const byId = new Map([...tasks, pinnedExternal].map((issue) => [issue.id, issue]));
+    summaries.mockImplementation(async (_companyId: string, requestedIds: string[]) =>
+      requestedIds.flatMap((id) => {
+        const match = byId.get(id);
+        return match ? [match] : [];
+      }),
+    );
+
+    let state!: ReturnType<typeof useRecentTasks>;
+    function Harness() {
+      state = useRecentTasks({ companyId: "company-1", userId: "user-1", pinnedTaskIds });
+      return null;
+    }
+
+    await act(async () => root.render(<QueryClientProvider client={client()}><Harness /></QueryClientProvider>));
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(1);
+    const initialIds = summaries.mock.calls[0]?.[1] as string[];
+    expect(initialIds).toHaveLength(ISSUE_SUMMARIES_MAX_IDS);
+    expect(initialIds).toContain("pinned-external-1");
+    expect(initialIds).toContain("issue-000");
+    expect(initialIds).toContain(`issue-${String(count - 1).padStart(3, "0")}`);
+    expect(state.pinnedTasks.map((issue) => issue.id)).toEqual(pinnedTaskIds);
+    expect(state.hasMore).toBe(true);
+
+    await act(async () => {
+      state.loadMore();
+    });
+    await flush();
+    expect(state.entries.length).toBeGreaterThan(ISSUE_SUMMARIES_MAX_IDS);
   });
 });

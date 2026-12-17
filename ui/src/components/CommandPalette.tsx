@@ -3,7 +3,7 @@ import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabl
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useState, useEffect, useMemo } from "react";
 import { useLocation, useNavigate } from "@/lib/router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useSidebar } from "../context/SidebarContext";
@@ -102,6 +102,7 @@ export function CommandPalette() {
   const navigate = useNavigate();
   const location = useLocation();
   const { selectedCompanyId } = useCompany();
+  const queryClient = useQueryClient();
   const { openNewIssue, openNewAgent } = useDialogActions();
   const { isMobile, setSidebarOpen } = useSidebar();
   const searchQuery = query.trim();
@@ -198,6 +199,26 @@ export function CommandPalette() {
     staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
+  const quickSearchActive =
+    !!selectedCompanyId
+    && open
+    && !waitingForLabels
+    && debouncedQuickSearchQuery.length > 0
+    && debouncedQuickSearchQuery === quickSearchQuery;
+
+  useEffect(() => {
+    if (!quickSearchActive || !selectedCompanyId) return;
+    const activeKey = queryKeys.issues.search(
+      selectedCompanyId,
+      debouncedQuickSearchQuery,
+      undefined,
+      TASK_LIMIT,
+    );
+    return () => {
+      void queryClient.cancelQueries({ queryKey: activeKey, exact: true });
+    };
+  }, [queryClient, quickSearchActive, selectedCompanyId, debouncedQuickSearchQuery]);
+
   const { data: searchedIssues = [] } = useQuery({
     queryKey: queryKeys.issues.search(selectedCompanyId!, debouncedQuickSearchQuery, undefined, TASK_LIMIT),
     queryFn: ({ signal }) =>
@@ -211,7 +232,7 @@ export function CommandPalette() {
         },
         { signal },
       ),
-    enabled: !!selectedCompanyId && open && !waitingForLabels && debouncedQuickSearchQuery.length > 0,
+    enabled: quickSearchActive,
     staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 

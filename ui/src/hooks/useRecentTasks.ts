@@ -28,6 +28,7 @@ const NO_PINNED_TASK_IDS: readonly string[] = [];
 const NO_PINNED_TASKS: readonly IssueSummary[] = [];
 /** Summary chunks in flight at once for a history longer than one request. */
 export const RECENT_TASK_SUMMARY_CONCURRENCY = 3;
+export const RECENT_TASK_INITIAL_HYDRATION_LIMIT = ISSUE_SUMMARIES_MAX_IDS;
 
 /** Recents admits participation, tasks the viewer opened, and manual routine runs they started. */
 function recentEligibility(issue: IssueSummary) {
@@ -38,10 +39,12 @@ export function useRecentTasks({
   companyId,
   userId,
   pinnedTaskIds = NO_PINNED_TASK_IDS,
+  maxHydratedIds = RECENT_TASK_INITIAL_HYDRATION_LIMIT,
 }: {
   companyId: string | null | undefined;
   userId: string | null | undefined;
   pinnedTaskIds?: readonly string[];
+  maxHydratedIds?: number;
 }) {
   const storageKey = useMemo(
     () => companyId ? getRecentTasksStorageKey(companyId, userId) : null,
@@ -110,8 +113,46 @@ export function useRecentTasks({
     || listQuery.isError
     || (listQuery.isFetched && (!serverList || (appliedServerList.storageKey === storageKey && appliedServerList.serverList === serverList)));
 
-  const recentIds = useMemo(() => entries.map((entry) => entry.id).sort(), [entries]);
-  const queryIds = useMemo(() => pinnedTaskIds.length ? [...new Set([...recentIds, ...pinnedTaskIds])].sort() : recentIds, [recentIds, pinnedTaskIds]);
+  const [hydrationExpansion, setHydrationExpansion] = useState<{ storageKey: string | null; extra: number }>({
+    storageKey,
+    extra: 0,
+  });
+  const effectiveHydrationLimit =
+    maxHydratedIds + (hydrationExpansion.storageKey === storageKey ? hydrationExpansion.extra : 0);
+
+  const uniquePinnedIds = useMemo(() => [...new Set(pinnedTaskIds)], [pinnedTaskIds]);
+  const { hydratedEntries, queryIds, hasMore } = useMemo(() => {
+    const pinnedSet = new Set(uniquePinnedIds);
+    const recentBudget = Number.isFinite(effectiveHydrationLimit)
+      ? Math.max(0, effectiveHydrationLimit - uniquePinnedIds.length)
+      : entries.length;
+    const selectedEntries: RecentTaskEntry[] = [];
+    const recentOverflowIds: string[] = [];
+    for (const entry of entries) {
+      if (pinnedSet.has(entry.id)) {
+        selectedEntries.push(entry);
+      } else if (recentOverflowIds.length < recentBudget) {
+        selectedEntries.push(entry);
+        recentOverflowIds.push(entry.id);
+      }
+    }
+    const ids = uniquePinnedIds.length > 0
+      ? [...uniquePinnedIds, ...recentOverflowIds].sort()
+      : recentOverflowIds.sort();
+    return {
+      hydratedEntries: selectedEntries,
+      queryIds: ids,
+      hasMore: selectedEntries.length < entries.length,
+    };
+  }, [entries, uniquePinnedIds, effectiveHydrationLimit]);
+
+  const loadMore = () => {
+    if (!hasMore || summaryQuery.isFetching) return;
+    setHydrationExpansion((previous) => ({
+      storageKey,
+      extra: (previous.storageKey === storageKey ? previous.extra : 0) + ISSUE_SUMMARIES_MAX_IDS,
+    }));
+  };
   const summaryKey = queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, queryIds);
   const summaryQuery = useQuery({
     queryKey: summaryKey,
@@ -177,10 +218,10 @@ export function useRecentTasks({
   const lastActivity = useRef<{ storageKey: string | null; recordedAt: Map<string, number> }>({ storageKey, recordedAt: new Map() });
   useEffect(() => {
     const previous = lastActivity.current.storageKey === storageKey ? lastActivity.current.recordedAt : new Map<string, number>();
-    lastActivity.current = { storageKey, recordedAt: new Map(entries.map((entry) => [entry.id, entry.recordedAt])) };
+    lastActivity.current = { storageKey, recordedAt: new Map(hydratedEntries.map((entry) => [entry.id, entry.recordedAt])) };
     if (previous.size === 0 || !summaries || summaryQuery.isPlaceholderData || summaryQuery.isFetching) return;
     const loaded = new Map(summaries.map((issue) => [issue.id, issue]));
-    const needsFreshBatch = entries.some((entry) => {
+    const needsFreshBatch = hydratedEntries.some((entry) => {
       const before = previous.get(entry.id);
       if (before !== undefined && before >= entry.recordedAt) return false;
       const issue = loaded.get(entry.id);
@@ -188,7 +229,7 @@ export function useRecentTasks({
     });
     if (needsFreshBatch) void summaryQuery.refetch({ cancelRefetch: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entries, storageKey]);
+  }, [hydratedEntries, storageKey]);
 
   useEffect(() => {
     if (!storageKey || !companyId || !summaries) return;
@@ -240,5 +281,7 @@ export function useRecentTasks({
     entries: orderedEntries,
     pinnedTasks,
     storageKey,
+    hasMore,
+    loadMore,
   };
 }
