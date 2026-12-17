@@ -645,12 +645,14 @@ export async function heldConversationComments(
   issue: { id: string; companyId: string; conversationAgentId?: string | null },
 ) {
   if (!issue.conversationAgentId) return null;
-  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
-  if (comments.length === 0) return null;
   const [agent] = await db.select().from(agents).where(and(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
   ));
   if (!agent) return null;
+  const policy = parseHeartbeatPolicy(agent);
+  if (policy.maxDailyRuns === null && policy.maxDailyCostCents === null) return null;
+  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
+  if (comments.length === 0) return null;
   const hold = await conversationDeliveryHold(db, agent);
   if (!hold) return null;
   return { hold, comments };

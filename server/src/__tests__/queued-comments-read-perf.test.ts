@@ -274,66 +274,7 @@ describe("heldConversationComments fast-path", () => {
     expect(queriedTables).toEqual([]);
   });
 
-  it("checks undeliveredConversationComments first and skips agents and daily-cap scans when empty", async () => {
-    const { db, queriedTables } = createTrackingDb((table) => {
-      if (table === "issue_comments") return [];
-      if (table === "agents") {
-        return [{
-          id: "agent-1",
-          companyId: "company-1",
-          name: "Assistant",
-          runtimeConfig: { heartbeat: { maxDailyRuns: 1 } },
-        }];
-      }
-      if (table === "heartbeat_runs") return [{ total: 5 }];
-      return [];
-    });
-
-    const held = await heldConversationComments(db, {
-      id: "issue-1",
-      companyId: "company-1",
-      conversationAgentId: "agent-1",
-    });
-
-    expect(held).toBeNull();
-    expect(queriedTables).toEqual(["issue_comments"]);
-    expect(queriedTables).not.toContain("agents");
-    expect(queriedTables).not.toContain("heartbeat_runs");
-    expect(queriedTables).not.toContain("cost_events");
-  });
-
-  it("returns the hold and undelivered comments when both exist", async () => {
-    const comment = makeComment("comment-held-1");
-    const { db, queriedTables } = createTrackingDb((table) => {
-      if (table === "issue_comments") return [comment];
-      if (table === "agents") {
-        return [{
-          id: "agent-1",
-          companyId: "company-1",
-          name: "Assistant",
-          runtimeConfig: { heartbeat: { maxDailyRuns: 1 } },
-        }];
-      }
-      if (table === "heartbeat_runs") return [{ total: 1 }];
-      return [];
-    });
-
-    const held = await heldConversationComments(db, {
-      id: "issue-1",
-      companyId: "company-1",
-      conversationAgentId: "agent-1",
-    });
-
-    expect(queriedTables).toEqual(["issue_comments", "agents", "heartbeat_runs"]);
-    expect(held).not.toBeNull();
-    expect(held?.hold).toMatchObject({
-      reason: "heartbeat.daily_run_limit",
-    });
-    expect(held?.hold.message).toContain("Assistant reached its daily run limit.");
-    expect(held?.comments).toEqual([comment]);
-  });
-
-  it("returns null when undelivered comments exist but the agent has no daily cap hold", async () => {
+  it("skips undelivered-comment and daily-cap queries for uncapped agents", async () => {
     const comment = makeComment("comment-pending-1");
     const { db, queriedTables } = createTrackingDb((table) => {
       if (table === "issue_comments") return [comment];
@@ -355,6 +296,93 @@ describe("heldConversationComments fast-path", () => {
     });
 
     expect(held).toBeNull();
-    expect(queriedTables).toEqual(["issue_comments", "agents"]);
+    expect(queriedTables).toEqual(["agents"]);
+    expect(queriedTables).not.toContain("issue_comments");
+    expect(queriedTables).not.toContain("heartbeat_runs");
+    expect(queriedTables).not.toContain("cost_events");
+  });
+
+  it("checks undeliveredConversationComments before daily-cap scans for capped agents and skips cap scans when empty", async () => {
+    const { db, queriedTables } = createTrackingDb((table) => {
+      if (table === "issue_comments") return [];
+      if (table === "agents") {
+        return [{
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Assistant",
+          runtimeConfig: { heartbeat: { maxDailyRuns: 1 } },
+        }];
+      }
+      if (table === "heartbeat_runs") return [{ total: 5 }];
+      return [];
+    });
+
+    const held = await heldConversationComments(db, {
+      id: "issue-1",
+      companyId: "company-1",
+      conversationAgentId: "agent-1",
+    });
+
+    expect(held).toBeNull();
+    expect(queriedTables).toEqual(["agents", "issue_comments"]);
+    expect(queriedTables).not.toContain("heartbeat_runs");
+    expect(queriedTables).not.toContain("cost_events");
+  });
+
+  it("returns the hold and undelivered comments when a capped agent has undelivered messages and hits its cap", async () => {
+    const comment = makeComment("comment-held-1");
+    const { db, queriedTables } = createTrackingDb((table) => {
+      if (table === "issue_comments") return [comment];
+      if (table === "agents") {
+        return [{
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Assistant",
+          runtimeConfig: { heartbeat: { maxDailyRuns: 1 } },
+        }];
+      }
+      if (table === "heartbeat_runs") return [{ total: 1 }];
+      return [];
+    });
+
+    const held = await heldConversationComments(db, {
+      id: "issue-1",
+      companyId: "company-1",
+      conversationAgentId: "agent-1",
+    });
+
+    expect(queriedTables).toEqual(["agents", "issue_comments", "heartbeat_runs"]);
+    expect(held).not.toBeNull();
+    expect(held?.hold).toMatchObject({
+      reason: "heartbeat.daily_run_limit",
+    });
+    expect(held?.hold.message).toContain("Assistant reached its daily run limit.");
+    expect(held?.comments).toEqual([comment]);
+  });
+
+  it("returns null when a capped agent has undelivered comments but has not reached its daily cap", async () => {
+    const comment = makeComment("comment-pending-1");
+    const { db, queriedTables } = createTrackingDb((table) => {
+      if (table === "issue_comments") return [comment];
+      if (table === "agents") {
+        return [{
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Assistant",
+          runtimeConfig: { heartbeat: { maxDailyRuns: 5 } },
+        }];
+      }
+      if (table === "heartbeat_runs") return [{ total: 1 }];
+      return [];
+    });
+
+    const held = await heldConversationComments(db, {
+      id: "issue-1",
+      companyId: "company-1",
+      conversationAgentId: "agent-1",
+    });
+
+    expect(held).toBeNull();
+    expect(queriedTables).toEqual(["agents", "issue_comments", "heartbeat_runs"]);
   });
 });
