@@ -6,7 +6,7 @@
  * Direction C (PAP-12422): dense rows, mini-map brush, custom inline SVG.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import { Bot, Clock3, Coins, GanttChartSquare, Minus, Plus, RotateCcw, type LucideIcon } from "lucide-react";
 import type { WorkTimelineResult } from "@paperclipai/shared";
 import { workTimelineApi, type WorkTimelineParams } from "@/api/workTimeline";
@@ -34,6 +34,7 @@ import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 
 type RangePreset = "today" | "7d" | "30d" | "custom";
 const TIMELINE_PAGE_LIMIT = 500;
+const TIMELINE_INITIAL_PAGE_LIMIT = 200;
 
 interface DateRangeState {
   fromDate: string;
@@ -48,19 +49,52 @@ function timelineEdgeKey(edge: WorkTimelineResult["edges"][number]) {
   return `${edge.fromActorId}\0${edge.toActorId}\0${edge.issueId}\0${edge.at}\0${edge.kind}`;
 }
 
+export function mergeTimelinePages(pages: WorkTimelineResult[]): WorkTimelineResult | undefined {
+  const firstPage = pages[0];
+  if (!firstPage) return undefined;
+
+  const actors = new Map<string, WorkTimelineResult["actors"][number]>();
+  const spans = new Map<string, WorkTimelineResult["spans"][number]>();
+  const events = new Map<string, WorkTimelineResult["events"][number]>();
+  const edges = new Map<string, WorkTimelineResult["edges"][number]>();
+  let totalIssues = 0;
+  let capped = false;
+
+  for (const page of pages) {
+    totalIssues = Math.max(totalIssues, page.pagination.totalIssues);
+    capped ||= page.window.capped;
+    for (const actor of page.actors) actors.set(actor.id, actor);
+    for (const span of page.spans) spans.set(span.runId, span);
+    for (const event of page.events) events.set(timelineEventKey(event), event);
+    for (const edge of page.edges) edges.set(timelineEdgeKey(edge), edge);
+  }
+
+  const lastPage = pages[pages.length - 1]!;
+  return {
+    actors: Array.from(actors.values()),
+    spans: Array.from(spans.values()),
+    events: Array.from(events.values()),
+    edges: Array.from(edges.values()),
+    pagination: {
+      limit: lastPage.pagination.limit,
+      offset: lastPage.pagination.offset,
+      totalIssues,
+      hasMore: lastPage.pagination.hasMore,
+    },
+    window: {
+      ...firstPage.window,
+      capped,
+    },
+  };
+}
+
 export async function loadTimelineWindow(
   companyId: string,
   params: WorkTimelineParams,
   signal?: AbortSignal,
 ): Promise<WorkTimelineResult> {
-  const actors = new Map<string, WorkTimelineResult["actors"][number]>();
-  const spans = new Map<string, WorkTimelineResult["spans"][number]>();
-  const events = new Map<string, WorkTimelineResult["events"][number]>();
-  const edges = new Map<string, WorkTimelineResult["edges"][number]>();
+  const pages: WorkTimelineResult[] = [];
   let offset = 0;
-  let firstPage: WorkTimelineResult | null = null;
-  let totalIssues = 0;
-  let capped = false;
 
   while (true) {
     const page = await workTimelineApi.get(companyId, {
@@ -68,14 +102,7 @@ export async function loadTimelineWindow(
       limit: TIMELINE_PAGE_LIMIT,
       offset,
     }, { signal });
-    firstPage ??= page;
-    totalIssues = Math.max(totalIssues, page.pagination.totalIssues);
-    capped ||= page.window.capped;
-
-    for (const actor of page.actors) actors.set(actor.id, actor);
-    for (const span of page.spans) spans.set(span.runId, span);
-    for (const event of page.events) events.set(timelineEventKey(event), event);
-    for (const edge of page.edges) edges.set(timelineEdgeKey(edge), edge);
+    pages.push(page);
 
     if (!page.pagination.hasMore) break;
     const nextOffset = page.pagination.offset + page.pagination.limit;
@@ -83,21 +110,15 @@ export async function loadTimelineWindow(
     offset = nextOffset;
   }
 
-  if (!firstPage) throw new Error("Timeline response was empty");
+  const merged = mergeTimelinePages(pages);
+  if (!merged) throw new Error("Timeline response was empty");
   return {
-    actors: Array.from(actors.values()),
-    spans: Array.from(spans.values()),
-    events: Array.from(events.values()),
-    edges: Array.from(edges.values()),
+    ...merged,
     pagination: {
       limit: TIMELINE_PAGE_LIMIT,
       offset: 0,
-      totalIssues,
+      totalIssues: merged.pagination.totalIssues,
       hasMore: false,
-    },
-    window: {
-      ...firstPage.window,
-      capped,
     },
   };
 }
@@ -332,11 +353,46 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
     return scopedProjectId ? { ...window, projectId: scopedProjectId } : window;
   }, [dateRange, scopedProjectId]);
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: [...queryKeys.workTimeline(selectedCompanyId ?? ""), dateRange.fromDate, dateRange.toDate, scopedProjectId ?? null],
-    queryFn: ({ signal }) => loadTimelineWindow(selectedCompanyId!, params!, signal),
+  const {
+    data: timelinePages,
+    isLoading,
+    error,
+    hasNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    fetchNextPage,
+  } = useInfiniteQuery({
+    queryKey: [
+      ...queryKeys.workTimeline(selectedCompanyId ?? ""),
+      dateRange.fromDate,
+      dateRange.toDate,
+      scopedProjectId ?? null,
+    ],
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) =>
+      workTimelineApi.get(
+        selectedCompanyId!,
+        {
+          ...params!,
+          limit: TIMELINE_INITIAL_PAGE_LIMIT,
+          offset: pageParam,
+        },
+        { signal },
+      ),
+    getNextPageParam: (lastPage) => {
+      if (!lastPage.pagination.hasMore) return undefined;
+      const nextOffset = lastPage.pagination.offset + lastPage.pagination.limit;
+      return nextOffset > lastPage.pagination.offset ? nextOffset : undefined;
+    },
     enabled: !!selectedCompanyId && !!params,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
+
+  const data = useMemo(
+    () => (timelinePages ? mergeTimelinePages(timelinePages.pages) : undefined),
+    [timelinePages],
+  );
 
   useEffect(() => {
     if (!data || zoomTouched.current) return;
@@ -392,6 +448,25 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
   };
 
   const summary = data ? timelineSummary(data, visibleWindow ?? dataWindow(data)) : null;
+  const loadedIssuesCount = data
+    ? Math.min(data.pagination.totalIssues, data.pagination.offset + data.pagination.limit)
+    : 0;
+
+  const loadMoreButton = hasNextPage && data ? (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      disabled={isFetchingNextPage}
+      onClick={() => void fetchNextPage()}
+    >
+      {isFetchingNextPage
+        ? "Loading older..."
+        : isFetchNextPageError
+          ? `Retry loading older (${formatInteger(loadedIssuesCount)} of ${formatInteger(data.pagination.totalIssues)} tasks)`
+          : `Load older (${formatInteger(loadedIssuesCount)} of ${formatInteger(data.pagination.totalIssues)} tasks)`}
+    </Button>
+  ) : null;
 
   const rangeControls = (
     <label data-canonical-toolbar="timeline-range" className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -490,7 +565,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
         </div>
       )}
 
-      {error && (
+      {error && !data && (
         <EmptyState
           icon={GanttChartSquare}
           message="Couldn't load the timeline. The aggregation endpoint may be unavailable."
@@ -505,6 +580,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
               message={scopedProjectId ? "No project activity in this window." : "No activity in this window."}
             />
             <div className="flex flex-wrap items-center justify-end gap-3">
+              {loadMoreButton}
               {rangeControls}
             </div>
           </div>
@@ -525,11 +601,14 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
               />
             </Card>
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-xs text-muted-foreground">
-                {data.spans.length} run{data.spans.length === 1 ? "" : "s"} ·{" "}
-                {new Date(data.window.from).toLocaleString()} to {new Date(data.window.to).toLocaleString()}
-                {data.window.capped ? " · window capped" : ""}
-              </p>
+              <div className="flex flex-wrap items-center gap-3">
+                <p className="text-xs text-muted-foreground">
+                  {data.spans.length} run{data.spans.length === 1 ? "" : "s"} ·{" "}
+                  {new Date(data.window.from).toLocaleString()} to {new Date(data.window.to).toLocaleString()}
+                  {data.window.capped ? " · window capped" : ""}
+                </p>
+                {loadMoreButton}
+              </div>
               {rangeControls}
             </div>
           </div>

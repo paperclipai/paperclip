@@ -518,4 +518,219 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(candidateDiscoveryQueries).toEqual([]);
     expect(queries.length).toBeLessThanOrEqual(8);
   });
+
+  it("uses 3-arm indexed unionAll for contextRunRows and activityRunRows with exact parity", async () => {
+    const { companyId, agentAId } = await seedBase();
+    const issueId = randomUUID();
+    const finishedContextRunId = randomUUID();
+    const liveContextRunId = randomUUID();
+    const unfinishedOtherContextRunId = randomUUID();
+    const finishedActivityRunId = randomUUID();
+    const liveActivityRunId = randomUUID();
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Busy issue with historical runs",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: agentAId,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-03-01T12:00:00Z"),
+    });
+
+    const historicalRunIds = Array.from({ length: 1200 }, () => randomUUID());
+    const historicalRuns = historicalRunIds.map((id, index) => {
+      const ts = new Date(Date.parse("2026-01-01T00:00:00Z") + index * 60_000);
+      return {
+        id,
+        companyId,
+        agentId: agentAId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: ts,
+        finishedAt: new Date(ts.getTime() + 30_000),
+        createdAt: ts,
+        updatedAt: ts,
+        contextSnapshot: { issueId },
+      };
+    });
+
+    await db.insert(heartbeatRuns).values([
+      ...historicalRuns,
+      {
+        id: finishedContextRunId,
+        companyId,
+        agentId: agentAId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-02-28T23:00:00Z"),
+        finishedAt: new Date("2026-03-01T01:00:00Z"),
+        createdAt: new Date("2026-02-28T23:00:00Z"),
+        updatedAt: new Date("2026-03-01T01:00:00Z"),
+        contextSnapshot: { issueId },
+      },
+      {
+        id: liveContextRunId,
+        companyId,
+        agentId: agentAId,
+        status: "running",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-01T10:00:00Z"),
+        finishedAt: null,
+        createdAt: new Date("2026-03-01T10:00:00Z"),
+        updatedAt: new Date("2026-03-01T10:00:00Z"),
+        contextSnapshot: { issueId },
+      },
+      {
+        id: unfinishedOtherContextRunId,
+        companyId,
+        agentId: agentAId,
+        status: "failed",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-01T11:00:00Z"),
+        finishedAt: null,
+        createdAt: new Date("2026-03-01T11:00:00Z"),
+        updatedAt: new Date("2026-03-01T11:00:00Z"),
+        contextSnapshot: { issueId },
+      },
+      // Activity-linked runs without contextSnapshot.issueId
+      {
+        id: finishedActivityRunId,
+        companyId,
+        agentId: agentAId,
+        status: "succeeded",
+        invocationSource: "on_demand",
+        startedAt: new Date("2026-02-20T00:00:00Z"),
+        finishedAt: new Date("2026-03-01T02:00:00Z"),
+        createdAt: new Date("2026-02-20T00:00:00Z"),
+        updatedAt: new Date("2026-03-01T02:00:00Z"),
+        contextSnapshot: {},
+      },
+      {
+        id: liveActivityRunId,
+        companyId,
+        agentId: agentAId,
+        status: "queued",
+        invocationSource: "on_demand",
+        startedAt: null,
+        finishedAt: null,
+        createdAt: new Date("2026-03-01T14:00:00Z"),
+        updatedAt: new Date("2026-03-01T14:00:00Z"),
+        contextSnapshot: {},
+      },
+    ]);
+
+    await db.insert(activityLog).values([
+      ...historicalRunIds.map((runId, index) => ({
+        companyId,
+        actorType: "agent",
+        actorId: agentAId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        agentId: agentAId,
+        runId,
+        createdAt: new Date(Date.parse("2026-01-01T00:00:10Z") + index * 60_000),
+      })),
+      // Historical activity row with null runId
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentAId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        agentId: agentAId,
+        runId: null,
+        createdAt: new Date("2026-01-15T00:00:00Z"),
+      },
+      // Activity row written before window start for a long-running run finishing inside [from, to]
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentAId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        agentId: agentAId,
+        runId: finishedActivityRunId,
+        createdAt: new Date("2026-02-20T00:05:00Z"),
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentAId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        agentId: agentAId,
+        runId: liveActivityRunId,
+        createdAt: new Date("2026-03-01T14:01:00Z"),
+      },
+    ]);
+    await db.execute(sql`analyze heartbeat_runs`);
+    await db.execute(sql`analyze activity_log`);
+
+    const queries: Array<{ query: string; parameters: unknown[] }> = [];
+    const previousDebug = db.$client.options.debug;
+    db.$client.options.debug = (_connection, query, parameters) => queries.push({ query, parameters });
+    let result;
+    try {
+      result = await workTimelineService(db).getTimeline({
+        companyId,
+        issueId,
+        from: new Date("2026-03-01T00:00:00Z"),
+        to: new Date("2026-03-02T00:00:00Z"),
+      });
+    } finally {
+      db.$client.options.debug = previousDebug;
+    }
+
+    expect(new Set(result.spans.map((span) => span.runId))).toEqual(
+      new Set([
+        finishedContextRunId,
+        liveContextRunId,
+        unfinishedOtherContextRunId,
+        finishedActivityRunId,
+        liveActivityRunId,
+      ]),
+    );
+
+    const contextRunsQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"heartbeat_runs"')
+        && !entry.query.includes('"activity_log"')
+        && entry.query.includes("retry_of_run_id"),
+    );
+    const activityRunsQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"heartbeat_runs"')
+        && entry.query.includes('"activity_log"')
+        && entry.query.includes("retry_of_run_id"),
+    );
+    expect(contextRunsQuery).toBeDefined();
+    expect(activityRunsQuery).toBeDefined();
+    expect(contextRunsQuery!.query).toMatch(/union all/i);
+    expect(contextRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    expect(activityRunsQuery!.query).toMatch(/union all/i);
+    expect(activityRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    expect(activityRunsQuery!.query).toMatch(/"activity_log"\."run_id" is not null/i);
+
+    const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
+    for (const captured of [contextRunsQuery!, activityRunsQuery!]) {
+      const explain = await db.$client.unsafe(
+        `explain (analyze, format json) ${captured.query}`,
+        captured.parameters as any[],
+      );
+      const runScans = collectNodes(explain[0]!["QUERY PLAN"][0].Plan).filter(
+        (node) => node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "activity_log",
+      );
+      const totalScannedRows = runScans.reduce(
+        (sum, node) => sum + (node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0),
+        0,
+      );
+      expect(totalScannedRows).toBeLessThan(100);
+    }
+  });
 });
