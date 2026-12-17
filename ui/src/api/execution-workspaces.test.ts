@@ -134,6 +134,15 @@ describe("executionWorkspacesApi.listSummariesByIds", () => {
       { signal: controller.signal },
     );
   });
+
+  it("forwards RequestOptions signal through list when provided", async () => {
+    const controller = new AbortController();
+    await executionWorkspacesApi.list("company-1", { projectId: "project-1" }, { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/execution-workspaces?projectId=project-1",
+      { signal: controller.signal },
+    );
+  });
 });
 
 describe("executionWorkspacesApi.reconcile", () => {

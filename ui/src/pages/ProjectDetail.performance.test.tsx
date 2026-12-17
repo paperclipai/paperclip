@@ -456,7 +456,11 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Workspaces");
     });
-    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(COMPANY_ID, { projectId: PROJECT_ID });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
     expect(api.listAllIssues).not.toHaveBeenCalled();
@@ -856,14 +860,18 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.textContent).toContain("Workspaces");
     });
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(COMPANY_ID, { projectId: PROJECT_ID });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
 
     const summaryKey = [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary"];
     const summaryQuery = client.getQueryCache().find({ queryKey: summaryKey });
     expect(summaryQuery).toBeDefined();
     expect(summaryQuery?.observers[0]?.options.staleTime).toBe(30_000);
-    expect(summaryQuery?.observers[0]?.options.refetchOnWindowFocus).not.toBe(false);
+    expect(summaryQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
 
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
@@ -877,7 +885,11 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-summary-1");
     });
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(COMPANY_ID, { projectId: PROJECT_ID });
+    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
 
     api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
