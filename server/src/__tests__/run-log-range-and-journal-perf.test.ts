@@ -444,4 +444,55 @@ describe("object-byte-journal closed-head LRU and read concurrency", () => {
     const live = await journal.head();
     expect(live?.head.deleted).toBe(true);
   });
+
+  it("allows unrelated closed-head reads to warm the cache while another run is actively publishing", async () => {
+    clearObjectJournalReadCache();
+    const { provider, stats } = createJournalMemoryProvider();
+    const closedJournal = createObjectByteJournal({ provider, prefix: "logs/segments-v1/co1/ag1/run-hist" });
+    const activeJournal = createObjectByteJournal({ provider, prefix: "logs/segments-v1/co1/ag1/run-live" });
+
+    let histWriter = await closedJournal.claim({ assertAuthority: async () => undefined, newRun: true });
+    histWriter = await closedJournal.append(histWriter, Buffer.from("done\n"));
+    await closedJournal.close(histWriter);
+
+    let liveWriter = await activeJournal.claim({ assertAuthority: async () => undefined, newRun: true });
+
+    // Hold closedJournal's head.json read while activeJournal appends (invalidating only its own key).
+    let reachedHistRead!: () => void;
+    let releaseHistRead!: () => void;
+    const histReadStarted = new Promise<void>((resolve) => { reachedHistRead = resolve; });
+    const histReadGate = new Promise<void>((resolve) => { releaseHistRead = resolve; });
+    const realGet = provider.getObject.bind(provider);
+    let intercepted = false;
+    provider.getObject = async (input) => {
+      const res = await realGet(input);
+      if (!intercepted && input.objectKey === "logs/segments-v1/co1/ag1/run-hist/head.json") {
+        intercepted = true;
+        const chunks: Buffer[] = [];
+        for await (const chunk of res.stream) chunks.push(Buffer.from(chunk));
+        const bytes = Buffer.concat(chunks);
+        return {
+          ...res,
+          stream: Readable.from((async function* () {
+            reachedHistRead();
+            await histReadGate;
+            yield bytes;
+          })()),
+        };
+      }
+      return res;
+    };
+
+    stats.headGets = 0;
+    const pendingHist = closedJournal.head();
+    await histReadStarted;
+    await activeJournal.append(liveWriter, Buffer.from("live chunk\n"));
+    releaseHistRead();
+    expect((await pendingHist)?.head.closed).toBe(true);
+    expect(stats.headGets).toBe(1);
+
+    // closedJournal's head must now be cached (0 extra head GETs).
+    expect((await closedJournal.head())?.head.closed).toBe(true);
+    expect(stats.headGets).toBe(1);
+  });
 });

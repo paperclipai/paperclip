@@ -3,10 +3,17 @@ import type { ObjectJournalWriter } from "./object-byte-journal.js";
 
 export const OBJECT_JOURNAL_CLOSED_HEAD_CACHE_MAX_ENTRIES = 512;
 
+export interface ClosedHeadFetchToken {
+  readonly key: string;
+  readonly epoch: number;
+  invalidated: boolean;
+  release(): void;
+}
+
 export interface ClosedHeadCache {
-  token(): string;
+  beginFetch(key: string): ClosedHeadFetchToken;
   get(key: string): ObjectJournalWriter | undefined;
-  set(key: string, writer: ObjectJournalWriter, expectedToken?: string): void;
+  set(key: string, writer: ObjectJournalWriter, token?: ClosedHeadFetchToken): void;
   delete(key: string): void;
   clear(): void;
 }
@@ -26,9 +33,31 @@ export function createClosedHeadCache(
   maxEntries = OBJECT_JOURNAL_CLOSED_HEAD_CACHE_MAX_ENTRIES,
 ): ClosedHeadCache {
   const entries = new Map<string, ObjectJournalWriter>();
-  let version = 0;
+  const inFlight = new Map<string, Set<ClosedHeadFetchToken>>();
+  let clearEpoch = 0;
+
   return {
-    token: () => String(version),
+    beginFetch(key) {
+      let bucket = inFlight.get(key);
+      if (!bucket) {
+        bucket = new Set();
+        inFlight.set(key, bucket);
+      }
+      let released = false;
+      const token: ClosedHeadFetchToken = {
+        key,
+        epoch: clearEpoch,
+        invalidated: false,
+        release() {
+          if (released) return;
+          released = true;
+          bucket.delete(token);
+          if (bucket.size === 0) inFlight.delete(key);
+        },
+      };
+      bucket.add(token);
+      return token;
+    },
     get(key) {
       const hit = entries.get(key);
       if (!hit) return undefined;
@@ -36,8 +65,8 @@ export function createClosedHeadCache(
       entries.set(key, hit);
       return cloneWriter(hit);
     },
-    set(key, writer, expectedToken) {
-      if (expectedToken !== undefined && expectedToken !== String(version)) return;
+    set(key, writer, token) {
+      if (token && (token.invalidated || token.epoch !== clearEpoch || token.key !== key)) return;
       if (!writer.head.closed || writer.head.deleted) {
         entries.delete(key);
         return;
@@ -50,8 +79,15 @@ export function createClosedHeadCache(
         entries.delete(oldestKey);
       }
     },
-    delete(key) { version++; entries.delete(key); },
-    clear() { version++; entries.clear(); },
+    delete(key) {
+      entries.delete(key);
+      const bucket = inFlight.get(key);
+      if (bucket) for (const token of bucket) token.invalidated = true;
+    },
+    clear() {
+      clearEpoch++;
+      entries.clear();
+    },
   };
 }
 
@@ -70,15 +106,10 @@ export function getClosedHeadCache(provider: StorageProvider): ClosedHeadCache {
       entry.epoch = headCacheEpoch;
     }
   };
-  const currentToken = () => `${headCacheEpoch}:${entry.cache.token()}`;
   return {
-    token: () => { syncEpoch(); return currentToken(); },
+    beginFetch: (key) => { syncEpoch(); return entry.cache.beginFetch(key); },
     get: (key) => { syncEpoch(); return entry.cache.get(key); },
-    set: (key, writer, expectedToken) => {
-      syncEpoch();
-      if (expectedToken !== undefined && expectedToken !== currentToken()) return;
-      entry.cache.set(key, writer);
-    },
+    set: (key, writer, token) => { syncEpoch(); entry.cache.set(key, writer, token); },
     delete: (key) => { syncEpoch(); entry.cache.delete(key); },
     clear: () => { entry.cache.clear(); entry.epoch = headCacheEpoch; },
   };

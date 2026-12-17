@@ -502,38 +502,42 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     }, readPriority, signal);
   }
   async function fetchHead(signal?: AbortSignal): Promise<ObjectJournalWriter | null> {
-    const fetchToken = closedHeadCache.token();
-    let result;
+    const fetchToken = closedHeadCache.beginFetch(headKey);
     try {
-      result = await getBytes(headKey, 64 * 1024, signal);
-    } catch (error) {
-      if (isMissing(error)) {
-        closedHeadCache.delete(headKey);
-        return null;
+      let result;
+      try {
+        result = await getBytes(headKey, 64 * 1024, signal);
+      } catch (error) {
+        if (isMissing(error)) {
+          closedHeadCache.delete(headKey);
+          return null;
+        }
+        throw error;
       }
-      throw error;
-    }
-    if (!result.etag) throw new Error("object_journal_missing_etag");
-    const value = headSchema.parse(JSON.parse(result.bytes.toString("utf8")));
-    if (value.roots) {
-      let end = 0,
-        level = MAX_INDEX_LEVEL + 1;
-      if (value.root) throw new Error("object_journal_invalid_head");
-      for (const root of value.roots) {
-        validateReference(root);
-        if (root.start !== end || root.level >= level)
-          throw new Error("object_journal_invalid_head");
-        end = root.end;
-        level = root.level;
+      if (!result.etag) throw new Error("object_journal_missing_etag");
+      const value = headSchema.parse(JSON.parse(result.bytes.toString("utf8")));
+      if (value.roots) {
+        let end = 0,
+          level = MAX_INDEX_LEVEL + 1;
+        if (value.root) throw new Error("object_journal_invalid_head");
+        for (const root of value.roots) {
+          validateReference(root);
+          if (root.start !== end || root.level >= level)
+            throw new Error("object_journal_invalid_head");
+          end = root.end;
+          level = root.level;
+        }
+        if (end !== value.end) throw new Error("object_journal_invalid_head");
+      } else if ((value.root?.end ?? 0) !== value.end || (value.root && value.root.start !== 0)) {
+        throw new Error("object_journal_invalid_head");
       }
-      if (end !== value.end) throw new Error("object_journal_invalid_head");
-    } else if ((value.root?.end ?? 0) !== value.end || (value.root && value.root.start !== 0)) {
-      throw new Error("object_journal_invalid_head");
+      const snapshot = { head: value, etag: result.etag };
+      if (value.closed && !value.deleted) closedHeadCache.set(headKey, snapshot, fetchToken);
+      else closedHeadCache.delete(headKey);
+      return snapshot;
+    } finally {
+      fetchToken.release();
     }
-    const snapshot = { head: value, etag: result.etag };
-    if (value.closed && !value.deleted) closedHeadCache.set(headKey, snapshot, fetchToken);
-    else closedHeadCache.delete(headKey);
-    return snapshot;
   }
   async function head(signal?: AbortSignal): Promise<ObjectJournalWriter | null> {
     signal?.throwIfAborted();
