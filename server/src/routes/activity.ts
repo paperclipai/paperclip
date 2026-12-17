@@ -279,20 +279,14 @@ export function activityRoutes(db: Db) {
       skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
-    const listed = await svc.list(filters);
+    const listed = await svc.listWithActorNames(filters);
+    if (listed.length === 0) {
+      res.json([]);
+      return;
+    }
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
-    const [sanitized, named] = await Promise.all([
-      redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle),
-      svc.withActorNames(listed),
-    ]);
-    res.json(
-      sanitized === listed
-        ? named
-        : sanitized.map((row, index) => ({
-            ...row,
-            actorName: named[index]?.actorName ?? row.actorId,
-          })),
-    );
+    const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
+    res.json(sanitized);
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
