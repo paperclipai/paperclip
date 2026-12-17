@@ -11,6 +11,7 @@ import { usePageVisibility } from "../../lib/page-visibility";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
+import { isTerminalRunStatus, runEventsQueryKey } from "../../lib/agent-detail-query";
 import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { ApiError } from "../../api/api-error";
@@ -42,13 +43,6 @@ import {
   redactPathText,
 } from "./RunDetails";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-
-const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
-  "succeeded",
-  "failed",
-  "cancelled",
-  "timed_out",
-]);
 
 const TERMINAL_RUN_EVENTS_GC_TIME_MS = 10 * 60_000;
 
@@ -84,7 +78,7 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     distanceFromBottom: Number.POSITIVE_INFINITY,
   });
   const isLive = run.status === "running" || run.status === "queued";
-  const isTerminalRun = TERMINAL_RUN_STATUSES.has(run.status);
+  const isTerminalRun = isTerminalRunStatus(run.status);
   const shouldPollShellLog = shouldPollRunShellLog(run.status);
   const { data: workspaceOperations = [] } = useQuery({
     queryKey: queryKeys.runWorkspaceOperations(run.id),
@@ -180,7 +174,19 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   useEffect(() => {
     setLogUnavailableWithoutRef(false);
   }, [run.id, run.logRef, run.status]);
-  useEffect(() => { if (isLive) wasLiveRef.current = true; }, [isLive]);
+  const prevLiveForInvalidationRef = useRef(isLive);
+  useEffect(() => {
+    if (isLive) {
+      wasLiveRef.current = true;
+      prevLiveForInvalidationRef.current = true;
+      return;
+    }
+    if (isTerminalRun && prevLiveForInvalidationRef.current) {
+      prevLiveForInvalidationRef.current = false;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runWorkspaceOperations(run.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tools.runDecisions(run.companyId, run.id) });
+    }
+  }, [isLive, isTerminalRun, queryClient, run.companyId, run.id]);
 
   function appendEvents(rows: HeartbeatRunEvent[], retainHistory = false) {
     if (retainHistory) retainedEventHistoryThroughRef.current = Math.max(
@@ -255,7 +261,7 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
         const initializesHistory = eventsReadCursorRef.current === 0;
         let rows: HeartbeatRunEvent[];
         if (isTerminalRun) {
-          const eventsKey = ["heartbeat-run", run.id, "events", cursor, 1000] as const;
+          const eventsKey = runEventsQueryKey(run.id, cursor, 1000);
           const onAbort = () => {
             void queryClient.cancelQueries({ queryKey: eventsKey, exact: true });
           };

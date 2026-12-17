@@ -10,7 +10,7 @@ import type { Agent, HeartbeatRun, HeartbeatRunEvent } from "@paperclipai/shared
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { ToastProvider } from "@/context/ToastContext";
 import { PanelProvider } from "@/context/PanelContext";
-import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
+import { agentDetailQueryKey, fetchAgentDetailWithAliases, isTerminalRunStatus } from "@/lib/agent-detail-query";
 import { useAgentLifecycleStatus } from "@/components/AgentLifecycleStatus";
 import { LogViewer } from "@/components/run-log/LogViewer";
 import { RunDetail } from "@/pages/AgentDetail";
@@ -238,7 +238,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     });
     container.remove();
     store.dispose();
-    vi.clearAllMocks();
+    vi.resetAllMocks();
   });
 
   function renderTree(node: ReactNode) {
@@ -257,49 +257,100 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     });
   }
 
-  it("routes useAgentLifecycleStatus through fetchAgentDetailWithAliases, seeds alias keys, and skips window-focus refetch", async () => {
+  it("keeps lifecycle polls isolated from editable detail cache, does not coalesce detail invalidation onto in-flight lifecycle polls, and skips window-focus refetch", async () => {
     const companyId = "00000000-0000-4000-8000-000000000099";
-    const agent = makeAgent({ companyId });
-    let resolveAgent!: (value: Agent) => void;
-    mockAgentsApi.get.mockImplementationOnce(
-      () => new Promise<Agent>((resolve) => { resolveAgent = resolve; }),
-    );
+    const initialAgent = makeAgent({ companyId, name: "Original Editable Name" });
+    let resolveLifecycle!: (value: Agent) => void;
+    let resolveDetail!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveLifecycle = resolve; }))
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveDetail = resolve; }));
+
+    // Seed detail cache as if user is editing a form, then mount standalone lifecycle hook without fresh seed.
+    queryClient.setQueryData(agentDetailQueryKey(initialAgent.urlKey, companyId), initialAgent);
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: agentDetailQueryKey(initialAgent.urlKey, companyId),
+        refetchType: "none",
+      });
+    });
 
     function LifecycleHarness() {
-      const lifecycle = useAgentLifecycleStatus(agent);
+      const lifecycle = useAgentLifecycleStatus(initialAgent);
       return <div data-state={lifecycle.data?.lifecycleState ?? ""} />;
     }
 
     await renderTree(<LifecycleHarness />);
-    // Concurrent detail fetch by slug must coalesce with the in-flight lifecycle fetch.
-    const coalescedDetail = fetchAgentDetailWithAliases(queryClient, agent.urlKey, companyId);
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
 
+    // A detail invalidation/refetch while a lifecycle poll is in flight must start a fresh
+    // detail fetch rather than coalescing onto the pre-invalidation lifecycle poll.
+    const freshDetailPromise = fetchAgentDetailWithAliases(queryClient, initialAgent.urlKey, companyId);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+
+    // Resolving the lifecycle poll must NOT overwrite the detail cache (protecting editable forms).
     await act(async () => {
-      resolveAgent({ ...agent, name: "Refreshed Agent" });
+      resolveLifecycle({ ...initialAgent, name: "Stale Lifecycle Snapshot", lifecycleState: "preparing" });
     });
-    await expect(coalescedDetail).resolves.toMatchObject({ name: "Refreshed Agent" });
+    await flushReact();
+    expect(queryClient.getQueryData(agentDetailQueryKey(initialAgent.urlKey, companyId))).toMatchObject({
+      name: "Original Editable Name",
+    });
+
+    await act(async () => {
+      resolveDetail({ ...initialAgent, name: "Fresh Saved Agent" });
+    });
+    await expect(freshDetailPromise).resolves.toMatchObject({ name: "Fresh Saved Agent" });
     await flushReact();
 
-    // Alias keys (both UUID and slug) must be seeded by the lifecycle fetch.
-    expect(queryClient.getQueryData(agentDetailQueryKey(agent.id, companyId))).toMatchObject({
-      name: "Refreshed Agent",
-    });
-    expect(queryClient.getQueryData(agentDetailQueryKey(agent.urlKey, companyId))).toMatchObject({
-      name: "Refreshed Agent",
-    });
-
-    // Window focus must not trigger an extra /api/agents/:id burst even if stale.
+    // Window focus must not trigger an extra /api/agents/:id burst even if lifecycle is stale.
     await act(async () => {
       await queryClient.invalidateQueries({
-        queryKey: [...agentDetailQueryKey(agent.id, companyId).slice(0, 3), "lifecycle"],
+        queryKey: [...agentDetailQueryKey(initialAgent.id, companyId).slice(0, 3), "lifecycle"],
         refetchType: "none",
       });
       focusManager.setFocused(false);
       focusManager.setFocused(true);
     });
     await flushReact();
-    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats interrupted runs as terminal and refreshes capturing provider trace metadata on live-to-terminal transition", async () => {
+    expect(isTerminalRunStatus("succeeded")).toBe(true);
+    expect(isTerminalRunStatus("failed")).toBe(true);
+    expect(isTerminalRunStatus("cancelled")).toBe(true);
+    expect(isTerminalRunStatus("timed_out")).toBe(true);
+    expect(isTerminalRunStatus("interrupted")).toBe(true);
+    expect(isTerminalRunStatus("running")).toBe(false);
+    expect(isTerminalRunStatus("queued")).toBe(false);
+
+    const runningRun = makeRun({ id: "run-live-to-done", status: "running", finishedAt: null });
+    const finishedRun = makeRun({ id: "run-live-to-done", status: "succeeded" });
+
+    mockHeartbeatsApi.get.mockResolvedValueOnce(runningRun);
+    mockHeartbeatsApi.providerTraceMetadata
+      .mockResolvedValueOnce([{ runId: "run-live-to-done", status: "capturing", frameCount: 1 }])
+      .mockResolvedValueOnce([{ runId: "run-live-to-done", status: "ready", frameCount: 4 }]);
+
+    await renderTree(
+      <RunDetail key={runningRun.id} run={runningRun} agentRouteId="run-agent" adapterType="process" adapterConfig={{}} />,
+    );
+    await flushReact();
+    expect(mockHeartbeatsApi.providerTraceMetadata).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.getRunDecisionLookup).toHaveBeenCalledTimes(1);
+
+    // Run transitions from running -> succeeded while mounted: must refresh capturing trace and tool decisions.
+    await renderTree(
+      <RunDetail key={finishedRun.id} run={finishedRun} agentRouteId="run-agent" adapterType="process" adapterConfig={{}} />,
+    );
+    await act(async () => {
+      queryClient.setQueryData(["heartbeat-run", finishedRun.id], finishedRun);
+    });
+    await flushReact();
+
+    expect(mockHeartbeatsApi.providerTraceMetadata).toHaveBeenCalledTimes(2);
+    expect(mockToolsApi.getRunDecisionLookup).toHaveBeenCalledTimes(2);
   });
 
   it("forwards AbortSignal options on heartbeatsApi.get, workspaceOperations, and providerTraceMetadata", async () => {

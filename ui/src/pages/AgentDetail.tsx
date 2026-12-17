@@ -38,7 +38,12 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
-import { AGENT_DETAIL_STALE_TIME_MS, agentDetailQueryKey, fetchAgentDetailWithAliases } from "../lib/agent-detail-query";
+import {
+  AGENT_DETAIL_STALE_TIME_MS,
+  agentDetailQueryKey,
+  fetchAgentDetailWithAliases,
+  isTerminalRunStatus,
+} from "../lib/agent-detail-query";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
@@ -3371,17 +3376,6 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
   );
 }
 
-const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
-  "succeeded",
-  "failed",
-  "cancelled",
-  "timed_out",
-]);
-
-function isTerminalRunStatus(status: HeartbeatRun["status"] | string | undefined): boolean {
-  return Boolean(status && TERMINAL_RUN_STATUSES.has(status));
-}
-
 export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -3398,6 +3392,19 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   });
   const run = hydratedRun ?? initialRun;
   const isTerminalRun = isTerminalRunStatus(run.status);
+  const wasNonTerminalRef = useRef(!isTerminalRun);
+  useEffect(() => {
+    if (!isTerminalRun) {
+      wasNonTerminalRef.current = true;
+      return;
+    }
+    if (wasNonTerminalRef.current) {
+      wasNonTerminalRef.current = false;
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
+      });
+    }
+  }, [isTerminalRun, queryClient, run.companyId, run.id]);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
@@ -3430,10 +3437,18 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
     queryFn: ({ signal }) => heartbeatsApi.providerTraceMetadata(run.companyId, [run.id], { signal }),
     enabled: canUseProviderTrace,
-    staleTime: isTerminalRun ? Infinity : 0,
+    staleTime: (query) => {
+      if (!isTerminalRun) return 0;
+      const trace = query.state.data?.[0];
+      return trace?.status === "capturing" ? 0 : Infinity;
+    },
     refetchOnWindowFocus: false,
-    refetchInterval:
-      run.status === "running" || run.status === "queued" ? 3000 : false,
+    refetchInterval: (query) =>
+      run.status === "running"
+      || run.status === "queued"
+      || query.state.data?.[0]?.status === "capturing"
+        ? 3000
+        : false,
   });
   const providerTraceMetadata = providerTraceRows?.[0] ?? null;
   const metrics = runMetrics(run);
@@ -3559,7 +3574,7 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const { data: touchedIssues } = useQuery({
     queryKey: queryKeys.runIssues(run.id),
     queryFn: ({ signal }) => activityApi.issuesForRun(run.id, { signal }),
-    staleTime: isTerminalRun ? Infinity : 0,
+    staleTime: isTerminalRun ? 60_000 : 0,
     refetchOnWindowFocus: false,
   });
   const touchedIssueIds = useMemo(

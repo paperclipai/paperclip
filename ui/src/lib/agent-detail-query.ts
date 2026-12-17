@@ -5,6 +5,22 @@ import { queryKeys } from "./queryKeys";
 
 export const AGENT_DETAIL_STALE_TIME_MS = 30_000;
 
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "succeeded",
+  "failed",
+  "cancelled",
+  "timed_out",
+  "interrupted",
+]);
+
+export function isTerminalRunStatus(status: string | undefined): boolean {
+  return Boolean(status && TERMINAL_RUN_STATUSES.has(status));
+}
+
+export function runEventsQueryKey(runId: string, afterSeq: number, limit: number) {
+  return ["heartbeat-run", runId, "events", afterSeq, limit] as const;
+}
+
 export function agentDetailQueryKey(agentRef: string, companyId?: string | null) {
   return [...queryKeys.agents.detail(agentRef), companyId ?? null] as const;
 }
@@ -186,15 +202,9 @@ export function fetchAgentDetailWithAliases(
   queryClient: QueryClient,
   agentRef: string,
   companyId?: string | null,
-  options?: { caller?: "detail" | "lifecycle"; urlKey?: string | null },
 ): Promise<AgentDetail> {
   const inFlightMap = getInFlightMap(queryClient);
   const key = inFlightKey(agentRef, companyId);
-  const caller = options?.caller ?? "detail";
-
-  if (options?.urlKey && isUuidLike(agentRef)) {
-    registerAgentSlugAlias(queryClient, agentRef, options.urlKey, companyId ?? null);
-  }
 
   const coalesced = findAlternateInFlightAgentDetailFetch(queryClient, agentRef, companyId, key);
   if (coalesced) {
@@ -216,11 +226,11 @@ export function fetchAgentDetailWithAliases(
     const seedRefs = [data.id, data.urlKey].filter((ref): ref is string => Boolean(ref));
     for (const ref of seedRefs) {
       for (const cKey of seedCompanyKeys) {
-        if (caller === "detail" && ref === agentRef && cKey === requestedCompanyKey) continue;
+        if (ref === agentRef && cKey === requestedCompanyKey) continue;
         queryClient.setQueryData(agentDetailQueryKey(ref, cKey), data);
       }
     }
-    if (data.id && caller !== "lifecycle") {
+    if (data.id) {
       queryClient.setQueryData(agentLifecycleQueryKey(data.id, data.companyId), data);
     }
     return data;
