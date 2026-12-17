@@ -122,4 +122,26 @@ describe("projectGitAuthorizationService.read parallelism", () => {
       message: "Active project not found",
     });
   });
+
+  it("bypasses the public repository discovery cache in requiresAuthorization", async () => {
+    const db = {
+      select: () => ({
+        from: (table: unknown) => ({
+          where: async () => {
+            if (table === projects) {
+              return [{ id: "project-1", companyId: "company-1", archivedAt: null, gitAuthorizationGrantId: null, gitAuthorizedByUserId: null }];
+            }
+            if (table === projectWorkspaces) {
+              return [{ id: "ws-1", repoUrl: "https://github.com/acme/flipped-private", metadata: null }];
+            }
+            return [];
+          },
+        }),
+      }),
+    } as unknown as Db;
+    mocks.loadProjectRepositoryVisibility.mockResolvedValue(async () => true);
+
+    expect(await projectGitAuthorizationService(db).requiresAuthorization("company-1", "project-1")).toBe(true);
+    expect(mocks.loadProjectRepositoryVisibility).toHaveBeenCalledWith(db, "company-1", { bypassDiscoveryCache: true });
+  });
 });

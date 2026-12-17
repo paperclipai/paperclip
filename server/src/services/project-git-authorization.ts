@@ -178,7 +178,7 @@ export function projectGitAuthorizationService(db: Db) {
     if (selected) {
       const sources = await db.select().from(projectWorkspaces)
         .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
-      const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId);
+      const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId, { bypassDiscoveryCache: true });
       const names = new Set(selected.grant.providerTenant?.github?.repositories?.map(repo => repo.fullName.toLowerCase()));
       for (const source of sources) {
         if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl) || !await isPrivateRepository(source)) continue;
@@ -201,7 +201,7 @@ export function projectGitAuthorizationService(db: Db) {
       ? (await eligible(companyId, row.gitAuthorizedByUserId)).find(({ grant }) => grant.id === row.gitAuthorizationGrantId) : null;
     const sources = await db.select().from(projectWorkspaces)
       .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
-    const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId);
+    const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId, { bypassDiscoveryCache: true });
     const names = new Set(selected?.grant.providerTenant?.github?.repositories?.map(repo => repo.fullName.toLowerCase()));
     for (const source of sources) {
       if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl) || !await isPrivateRepository(source)) continue;
