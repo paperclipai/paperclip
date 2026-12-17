@@ -123,9 +123,7 @@ export function PluginChatEmbedProvider({
   const savedTask = enabled && Boolean(issue && !issue.id.startsWith("chat:"));
   const companyId = issue?.companyId ?? null;
   const issueId = savedTask ? resolveCanonicalIssueId(queryClient, issue!.id) : null;
-  const liveRunsQueryRef = savedTask
-    ? (resolveCanonicalIssueId(queryClient, issueQueryRef || issue!.id) ?? issueId ?? issue!.id)
-    : "pending";
+  const liveRunsQueryRef = savedTask ? (issueQueryRef || issueId || issue!.id) : "pending";
   const projectId = issue?.projectId ?? null;
 
   const { slots: declaredSlots, errorMessage } = usePluginSlots({

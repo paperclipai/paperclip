@@ -177,13 +177,12 @@ function resolvePlanIssueId(
  * UUID while detail is cached only under the issue identifier (or via
  * `agent-chat` / `agent-chats`), the shared O(1) alias index resolves the pair.
  */
-function collectIssueRefs(queryClient: QueryClient, issueId: string): { refs: Set<string>; hasDirectDetail: boolean } {
+function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string> {
   const refs = new Set<string>([issueId]);
   const cachedAlias = knownIssueAliasesByClient.get(queryClient)?.get(issueId);
   if (cachedAlias) refs.add(cachedAlias);
 
   let hasDirectMatch = Boolean(cachedAlias);
-  let hasDirectDetail = false;
   for (const ref of Array.from(refs)) {
     for (const key of [
       queryKeys.issues.detail(ref),
@@ -191,7 +190,6 @@ function collectIssueRefs(queryClient: QueryClient, issueId: string): { refs: Se
     ]) {
       const state = queryClient.getQueryState(key);
       if (!state) continue;
-      hasDirectDetail = true;
       if (state.fetchStatus === "fetching") hasDirectMatch = true;
       const parsed = readIssueRefs(state.data);
       if (!parsed) continue;
@@ -213,14 +211,50 @@ function collectIssueRefs(queryClient: QueryClient, issueId: string): { refs: Se
       if (alias !== issueId) recordIssueAlias(queryClient, issueId, alias);
     }
   }
-  return { refs, hasDirectDetail };
+  return refs;
+}
+
+function isFreshLiveQuery(queryClient: QueryClient, key: readonly unknown[], now: number): boolean {
+  const state = queryClient.getQueryState(key);
+  return Boolean(
+    state &&
+    state.data !== undefined &&
+    !state.isInvalidated &&
+    !isRestoredSavedRead(queryClient, key) &&
+    now - state.dataUpdatedAt < PLAN_DOCUMENT_STALE_TIME_MS,
+  );
+}
+
+function hasFreshDirectPlanMetadata(queryClient: QueryClient, refs: Iterable<string>, now: number): boolean {
+  for (const ref of refs) {
+    for (const docsKey of [
+      queryKeys.issues.documents(ref),
+      [...queryKeys.issues.documents(ref), "list"],
+    ]) {
+      if (!isFreshLiveQuery(queryClient, docsKey, now)) continue;
+      const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
+      if (Array.isArray(docs)) return true;
+    }
+    for (const detailKey of [
+      queryKeys.issues.detail(ref),
+      [...queryKeys.issues.detail(ref), "core"],
+    ]) {
+      if (!isFreshLiveQuery(queryClient, detailKey, now)) continue;
+      const status = checkCachedIssuePlanAbsence(
+        queryClient.getQueryData<Pick<Issue, "documentSummaries" | "planDocument">>(detailKey),
+        false,
+      );
+      if (status !== "unknown") return true;
+    }
+  }
+  return false;
 }
 
 function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): boolean {
   const isFetching = (key: readonly unknown[]) =>
     queryClient.getQueryState(key)?.fetchStatus === "fetching";
 
-  const { refs, hasDirectDetail } = collectIssueRefs(queryClient, issueId);
+  const refs = collectIssueRefs(queryClient, issueId);
   for (const ref of refs) {
     if (
       isFetching(queryKeys.issues.detail(ref)) ||
@@ -232,7 +266,11 @@ function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): bo
     }
   }
 
-  if (!hasDirectDetail || agentChatIndexes.has(queryClient)) {
+  // If a fresh direct detail/documents entry already answers plan presence or
+  // absence, avoid lazily scanning the full query cache for agent-chat entries.
+  // When direct detail is absent, stale, or lacks plan metadata (e.g. a list
+  // snapshot), always inspect matching agent-chat queries.
+  if (!hasFreshDirectPlanMetadata(queryClient, refs, Date.now())) {
     for (const query of getAgentChatQueriesForRefs(queryClient, refs)) {
       if (query.state.fetchStatus === "fetching") return true;
     }
@@ -269,26 +307,15 @@ function hasLiveKnownMissingPlan(
   if (planState?.data !== undefined && !isRestoredSavedRead(queryClient, planKey)) return false;
 
   const now = Date.now();
-  const isFreshLiveRead = (key: readonly unknown[]) => {
-    const state = queryClient.getQueryState(key);
-    return Boolean(
-      state &&
-      state.data !== undefined &&
-      !state.isInvalidated &&
-      !isRestoredSavedRead(queryClient, key) &&
-      now - state.dataUpdatedAt < PLAN_DOCUMENT_STALE_TIME_MS,
-    );
-  };
-
   let sawFreshAbsence = false;
-  const { refs, hasDirectDetail } = collectIssueRefs(queryClient, issueId);
+  const refs = collectIssueRefs(queryClient, issueId);
 
   for (const ref of refs) {
     for (const docsKey of [
       queryKeys.issues.documents(ref),
       [...queryKeys.issues.documents(ref), "list"],
     ]) {
-      if (!isFreshLiveRead(docsKey)) continue;
+      if (!isFreshLiveQuery(queryClient, docsKey, now)) continue;
       const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
       if (!Array.isArray(docs)) continue;
       if (docs.some((doc) => doc.key === "plan")) return false;
@@ -299,7 +326,7 @@ function hasLiveKnownMissingPlan(
       queryKeys.issues.detail(ref),
       [...queryKeys.issues.detail(ref), "core"],
     ]) {
-      if (!isFreshLiveRead(detailKey)) continue;
+      if (!isFreshLiveQuery(queryClient, detailKey, now)) continue;
       const status = checkCachedIssuePlanAbsence(
         queryClient.getQueryData<Pick<Issue, "documentSummaries" | "planDocument">>(detailKey),
         false,
@@ -309,16 +336,16 @@ function hasLiveKnownMissingPlan(
     }
   }
 
-  if (!hasDirectDetail || agentChatIndexes.has(queryClient)) {
-    for (const query of getAgentChatQueriesForRefs(queryClient, refs)) {
-      if (!isFreshLiveRead(query.queryKey)) continue;
-      const status = checkCachedIssuePlanAbsence(
-        query.state.data as Pick<Issue, "documentSummaries" | "planDocument"> | undefined,
-        true,
-      );
-      if (status === "has_plan") return false;
-      if (status === "known_absent") sawFreshAbsence = true;
-    }
+  if (sawFreshAbsence) return true;
+
+  for (const query of getAgentChatQueriesForRefs(queryClient, refs)) {
+    if (!isFreshLiveQuery(queryClient, query.queryKey, now)) continue;
+    const status = checkCachedIssuePlanAbsence(
+      query.state.data as Pick<Issue, "documentSummaries" | "planDocument"> | undefined,
+      true,
+    );
+    if (status === "has_plan") return false;
+    if (status === "known_absent") sawFreshAbsence = true;
   }
 
   return sawFreshAbsence;

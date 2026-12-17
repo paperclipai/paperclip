@@ -106,7 +106,6 @@ describe("PluginChatEmbedProvider & RunnerGoalWidget canonicalization", () => {
         <QueryClientProvider client={queryClient}>
           <PluginChatEmbedProvider
             issue={makeIssue(IDENTIFIER, IDENTIFIER)}
-            issueQueryRef={IDENTIFIER}
           >
             <div />
           </PluginChatEmbedProvider>
@@ -127,7 +126,6 @@ describe("PluginChatEmbedProvider & RunnerGoalWidget canonicalization", () => {
         <QueryClientProvider client={queryClient}>
           <PluginChatEmbedProvider
             issue={makeIssue(CANONICAL_UUID, IDENTIFIER)}
-            issueQueryRef={CANONICAL_UUID}
           >
             <div />
           </PluginChatEmbedProvider>

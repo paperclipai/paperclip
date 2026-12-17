@@ -544,3 +544,22 @@ it("disables refetchOnWindowFocus so window focus does not fire 404 /documents/p
   });
   expect(query?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
 });
+
+it("uses fresh or refreshing agent-chat metadata even when a metadata-less direct issues.detail entry already exists", async () => {
+  const uuid = "55555555-5555-4555-8555-555555555555";
+  const staleSnapshot = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-45",
+  } as Issue;
+  // Direct detail exists without documentSummaries or planDocument.
+  client.setQueryData(queryKeys.issues.detail(uuid), staleSnapshot);
+  const chatKey = queryKeys.agentChats.detail("company-id", "user-1", "agent-1");
+  client.setQueryData(chatKey, { ...staleSnapshot, planDocument: null });
+
+  await mount(uuid);
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
