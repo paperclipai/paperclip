@@ -28,6 +28,7 @@ import type {
   ReplayControlPlaneEventsInput,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  nativeRunnerCheckpointError,
   normalizePrpResultSignals,
   validatePrpEvent,
   validatePrpStructuredRunResult,
@@ -385,9 +386,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         .then((rows) => rows[0] ?? null);
       const run = selected?.run;
       this.#assertActive(options);
-      if (owner && !selected) {
-        throw Object.assign(new Error("native_runner_checkpoint_owner_lost"), { code: "native_runner_checkpoint_owner_lost" });
-      }
+      if (owner && !selected) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       if (!run || !this.#matchesPersistedBinding(run)) {
         throw new Error("native_session_checkpoint_binding_mismatch");
       }

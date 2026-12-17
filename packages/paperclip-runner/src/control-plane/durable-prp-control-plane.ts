@@ -1,4 +1,5 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
+import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
 import { spawn } from "node:child_process";
@@ -93,10 +94,6 @@ class CommandJournalLimitError extends Error {
 const maxCommittedEventWindow = 4_096;
 const EVENT_DELIVERY_STALL_FAILURES = 20;
 const EVENT_DELIVERY_STALL_MS = 45_000;
-const CHECKPOINT_OWNERSHIP_LOSS_CODES = new Set([
-  "native_runner_checkpoint_owner_lost",
-  "native_runner_checkpoint_retired",
-]);
 const maxStateBytes = 256 * 1024 * 1024;
 const authChallengeTtlMs = 5_000;
 const stableIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,239}$/;
@@ -834,9 +831,7 @@ export function captureLegacyDurablePrpCheckpoint(contents: string, expected: {
     || value.identity.normalizedSessionId !== expected.normalizedSessionId
     || checkpointRunId(value) !== expected.runId || value.warmTransition
     || value.stagedRunAttachment && !stagedTargetActivated(value)) {
-    throw Object.assign(new Error("native_runner_checkpoint_binding_mismatch"), {
-      code: "native_runner_checkpoint_binding_mismatch",
-    });
+    throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
   }
   const artifacts: Array<{ runnerVersion: string; runnerDigest: string }> = value.completedWarmTransition
     ? [value.completedWarmTransition.receipt]
@@ -5715,7 +5710,7 @@ export class DurablePrpControlPlane {
 
   #checkpointFlushFailed(connection: AuthorityConnection, error: unknown, sourceSeq?: number): void {
     const cause = safeErrorCauseCode(error);
-    if (CHECKPOINT_OWNERSHIP_LOSS_CODES.has(cause)) {
+    if (isNativeRunnerCheckpointOwnershipLossCode(cause)) {
       // Losing checkpoint ownership or hitting a retired checkpoint is a
       // controller fence change, not a runner event replay conflict. Close
       // the connection without tripping terminal protocol integrity so

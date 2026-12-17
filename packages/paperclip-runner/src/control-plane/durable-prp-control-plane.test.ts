@@ -2400,6 +2400,77 @@ it.each([
   }
 });
 
+it.each([
+  { code: "native_runner_checkpoint_owner_lost" as const },
+  { code: "native_runner_checkpoint_retired" as const },
+])("closes the connection without counting $code toward event commit stall during post-commit event flush", async ({ code }) => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-event-checkpoint-owner-lost-"));
+  const onProtocolIntegrityError = vi.fn();
+  const commits = vi.fn(async () => undefined);
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commits, onProtocolIntegrityError });
+  let mode: "ok" | "ownership_lost" | "storage_error" = "ok";
+  let ownershipLostHits = 0;
+  core.setCheckpointPersistence(async () => {
+    if (mode === "ownership_lost") {
+      ownershipLostHits += 1;
+      throw Object.assign(new Error(code), { code });
+    }
+    if (mode === "storage_error") {
+      throw Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" });
+    }
+  });
+  const envelope = semanticInputEvent(1);
+  const event = envelope.payload as Record<string, unknown>;
+  event.sourceEventId = `event-flush-${code}-1`;
+  event.eventType = "auth.credentials.updated";
+  event.payload = { schema: "paperclip.auth.credentials.updated.v1", provider: "codex",
+    bindingId: "harness-auth", revision: 1, detection: "credential_store" };
+  const now = vi.spyOn(Date, "now");
+  let clock = 1_000_000;
+  now.mockImplementation(() => clock);
+  try {
+    await core.start();
+    const tickets = Array.from({ length: 21 }, () => core.issueBootstrapTicket(60_000));
+    await core.flushCheckpoint();
+
+    // Authenticate cleanly, then fail the post-commit event checkpoint flush with ownership loss.
+    const firstClient = (await authenticate(core, tickets[0]!))!;
+    expect(firstClient).not.toBeNull();
+    mode = "ownership_lost";
+    sendSecure(firstClient, envelope);
+    await vi.waitFor(() => expect(ownershipLostHits).toBe(1));
+    await vi.waitFor(() => expect(core.activeRunnerConnectionCount()).toBe(0));
+    firstClient.socket.destroy();
+    expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+
+    // 19 subsequent storage errors across >45s must not trip the 20-failure threshold,
+    // proving the post-commit event flush ownership loss was not counted toward stall.
+    mode = "storage_error";
+    for (let attempt = 1; attempt <= 19; attempt += 1) {
+      clock += 2_600;
+      const client = await authenticate(core, tickets[attempt]!);
+      await vi.waitFor(() => expect(core.activeRunnerConnectionCount()).toBe(0));
+      client?.socket.destroy();
+    }
+    expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+
+    // The 20th storage error trips the stall threshold with its bounded cause.
+    clock += 2_600;
+    const finalClient = await authenticate(core, tickets[20]!);
+    finalClient?.socket.destroy();
+    await vi.waitFor(() => expect(onProtocolIntegrityError).toHaveBeenCalledOnce());
+    expect(onProtocolIntegrityError.mock.calls[0]![0]).toMatchObject({
+      reason: "runner_event_commit_stalled",
+      detail: "checkpoint_flush_failed:ECONNREFUSED at source seq 2",
+    });
+  } finally {
+    now.mockRestore();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("still fails closed with bounded cause code on repeated native_runner_checkpoint_binding_mismatch", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-binding-mismatch-"));
   const onProtocolIntegrityError = vi.fn();
