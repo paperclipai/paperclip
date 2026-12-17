@@ -1,10 +1,10 @@
 import type { McpAppCallToolResult, McpAppModelContext, McpAppViewDetail, McpAppViewSummary, ToolCallProgressSnapshot } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 /** MCP Apps views recorded for a task's tool calls. */
 export const mcpAppsApi = {
-  list: (issueId: string) =>
-    api.get<McpAppViewSummary[]>(`/issues/${issueId}/mcp-app-views`, { cache: "no-store" }),
+  list: (issueId: string, options?: RequestOptions) =>
+    api.get<McpAppViewSummary[]>(`/issues/${issueId}/mcp-app-views`, { cache: "no-store", ...options }),
   detail: (issueId: string, viewId: string, signal?: AbortSignal) =>
     api.get<McpAppViewDetail>(`/issues/${issueId}/mcp-app-views/${viewId}`, { cache: "no-store", signal }),
   callTool: (issueId: string, viewId: string, name: string, args: Record<string, unknown>) =>
@@ -18,6 +18,6 @@ export const mcpAppsApi = {
   messageSent: (issueId: string, viewId: string, clientRequestId: string) =>
     api.post<{ commentId: string }>(`/issues/${issueId}/mcp-app-views/${viewId}/messages`, { clientRequestId }),
   /** The latest progress of the task's running app tool calls (for a reload mid-call). */
-  toolCallProgress: (issueId: string) =>
-    api.get<ToolCallProgressSnapshot[]>(`/issues/${issueId}/tool-call-progress`, { cache: "no-store" }),
+  toolCallProgress: (issueId: string, options?: RequestOptions) =>
+    api.get<ToolCallProgressSnapshot[]>(`/issues/${issueId}/tool-call-progress`, { cache: "no-store", ...options }),
 };

@@ -66,4 +66,45 @@ describe("bounded hierarchy reads", () => {
     expect(result.issues).toHaveLength(30);
     expect(result.hasMore).toBe(false);
   });
+
+  it("halts BFS frontiers and forwards signal when aborted", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let calls = 0;
+    await expect(
+      loadIssueHierarchyChildren(
+        "company",
+        [task("root")],
+        [],
+        10,
+        async () => {
+          calls += 1;
+          return [];
+        },
+        { signal: preAborted.signal },
+      ),
+    ).rejects.toThrow();
+    expect(calls).toBe(0);
+
+    const midFlight = new AbortController();
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    let wave = 0;
+    await expect(
+      loadIssueHierarchyChildren(
+        "company",
+        [task("root")],
+        [],
+        10,
+        async (ids, _limit, _offset, _oneChildPerParent, options) => {
+          wave += 1;
+          seenSignals.push(options?.signal);
+          midFlight.abort();
+          return [task(`child-${wave}`, ids[0])];
+        },
+        { signal: midFlight.signal },
+      ),
+    ).rejects.toThrow();
+    expect(wave).toBe(1);
+    expect(seenSignals).toEqual([midFlight.signal]);
+  });
 });

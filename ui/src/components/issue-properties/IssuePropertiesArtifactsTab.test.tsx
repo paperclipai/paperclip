@@ -152,7 +152,9 @@ describe("IssuePropertiesArtifactsTab run loading", () => {
     });
 
     expect(activityApi.runsForIssue).not.toHaveBeenCalled();
-    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [runA, runB]);
+    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [runA, runB], {
+      signal: expect.any(AbortSignal),
+    });
     expect(container.textContent).toContain("Builder Bot");
   });
 
@@ -210,8 +212,48 @@ describe("IssuePropertiesArtifactsTab run loading", () => {
     });
 
     expect(activityApi.runsForIssue).not.toHaveBeenCalled();
-    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [...distinctRunIds].sort());
+    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [...distinctRunIds].sort(), {
+      signal: expect.any(AbortSignal),
+    });
     expect(runIdReads).toBeGreaterThanOrEqual(rowCount);
     expect(runIdReads).toBeLessThanOrEqual(maxLinearReads);
+  });
+
+  it("forwards AbortSignal to runsByIdsForIssue and aborts when switching issues", async () => {
+    const runA = "10000000-0000-4000-8000-000000000001";
+    let capturedSignal: AbortSignal | undefined;
+    vi.mocked(issuesApi.listWorkProducts).mockResolvedValue([
+      makeWorkProduct("wp-1", { createdByRunId: runA }),
+    ]);
+    vi.mocked(activityApi.runsByIdsForIssue).mockImplementation((_issueId, _runIds, options) => {
+      capturedSignal = options?.signal;
+      return new Promise(() => {});
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <IssuePropertiesArtifactsTab issue={makeIssue({ id: "issue-1" })} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    });
+    const firstSignal = capturedSignal!;
+    expect(firstSignal.aborted).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <IssuePropertiesArtifactsTab issue={makeIssue({ id: "issue-2" })} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(firstSignal.aborted).toBe(true);
+    });
   });
 });

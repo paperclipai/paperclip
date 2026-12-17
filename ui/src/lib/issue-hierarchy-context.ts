@@ -31,14 +31,28 @@ export function includeIssueHierarchyContext(matches: Issue[], context: Issue[])
   return [...result.values()];
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw new DOMException("The operation was aborted.", "AbortError");
+}
+
 /** Batch each breadth-first frontier; leaf-heavy lists need one read, not one per task. */
 export async function loadIssueHierarchyChildren(
   companyId: string,
   matches: Issue[],
   collapsedParents: string[],
   rowBudget: number,
-  readChildren: (parentIds: string[], limit: number, offset: number, oneChildPerParent?: boolean) => Promise<Issue[]>,
+  readChildren: (
+    parentIds: string[],
+    limit: number,
+    offset: number,
+    oneChildPerParent?: boolean,
+    options?: { signal?: AbortSignal },
+  ) => Promise<Issue[]>,
+  options?: { signal?: AbortSignal },
 ): Promise<{ issues: Issue[]; hasMore: boolean }> {
+  const signal = options?.signal;
+  throwIfAborted(signal);
   const context: Issue[] = [];
   const visited = new Set<string>();
   const fetched = new Set<string>();
@@ -49,6 +63,7 @@ export async function loadIssueHierarchyChildren(
   let moreCollapsedMarkers = false;
   let frontier = [...new Set(matches.map((issue) => issue.id))];
   while (frontier.length > 0 && loadedRows < rowBudget) {
+    throwIfAborted(signal);
     const next: string[] = [];
     const collapsedFrontier = frontier.filter((id) => collapsed.has(id) && !visited.has(id));
     const collapsedIds = collapsedFrontier.slice(0, Math.max(0, rowBudget - probes));
@@ -57,8 +72,12 @@ export async function loadIssueHierarchyChildren(
     // One child is enough to keep a collapsed parent's expand affordance. These
     // markers must not spend the budget reserved for expanded, readable rows.
     for (let start = 0; start < collapsedIds.length; start += 100) {
+      throwIfAborted(signal);
       const batch = collapsedIds.slice(start, start + 100);
-      const markers = await readChildren(batch, batch.length, 0, true);
+      const markers = signal !== undefined
+        ? await readChildren(batch, batch.length, 0, true, { signal })
+        : await readChildren(batch, batch.length, 0, true);
+      throwIfAborted(signal);
       probes += batch.length;
       for (const child of markers) {
         if (child.companyId !== companyId || fetched.has(child.id)) continue;
@@ -67,15 +86,20 @@ export async function loadIssueHierarchyChildren(
       }
     }
     for (let start = 0; start < frontier.length; start += 100) {
+      throwIfAborted(signal);
       const parentIds = frontier.slice(start, start + 100).filter((id) => !visited.has(id));
       if (parentIds.length === 0) continue;
       parentIds.forEach((id) => visited.add(id));
       let offset = 0;
       while (loadedRows < rowBudget) {
+        throwIfAborted(signal);
         if (requests >= rowBudget) return { issues: context, hasMore: true };
         requests += 1;
         const limit = Math.min(100, rowBudget - loadedRows);
-        const rows = await readChildren(parentIds, limit, offset);
+        const rows = signal !== undefined
+          ? await readChildren(parentIds, limit, offset, undefined, { signal })
+          : await readChildren(parentIds, limit, offset);
+        throwIfAborted(signal);
         for (const child of rows) {
           if (child.companyId !== companyId || fetched.has(child.id)) continue;
           fetched.add(child.id);
