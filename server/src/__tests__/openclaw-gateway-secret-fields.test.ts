@@ -99,11 +99,10 @@ describe("openclaw_gateway schema secret field normalization and resolution", ()
     ).rejects.toThrow(/Secret not found/);
   });
 
-  it("resolves authToken and password secret_ref fields to plaintext for runtime execution", async () => {
+  it("resolves authToken secret_ref fields to plaintext for runtime execution", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const tokenSecretId = randomUUID();
-    const passwordSecretId = randomUUID();
     const cipher = createLocalEncryptedCipher("write");
 
     const mockDb = createMockSecretDb({
@@ -114,19 +113,6 @@ describe("openclaw_gateway schema secret field normalization and resolution", ()
           scope: "company",
           name: "openclaw-token",
           key: "openclaw_token",
-          provider: "local_encrypted",
-          providerConfigId: null,
-          externalRef: null,
-          latestVersion: 1,
-          status: "active",
-          systemPurpose: null,
-        },
-        {
-          id: passwordSecretId,
-          companyId,
-          scope: "company",
-          name: "openclaw-password",
-          key: "openclaw_password",
           provider: "local_encrypted",
           providerConfigId: null,
           externalRef: null,
@@ -145,15 +131,6 @@ describe("openclaw_gateway schema secret field normalization and resolution", ()
           providerVersionRef: null,
           material: cipher.encrypt("gw-token-secret-123"),
         },
-        {
-          id: randomUUID(),
-          secretId: passwordSecretId,
-          version: 1,
-          status: "active",
-          revokedAt: null,
-          providerVersionRef: null,
-          material: cipher.encrypt("gw-pass-secret-456"),
-        },
       ],
       bindings: [
         {
@@ -166,16 +143,6 @@ describe("openclaw_gateway schema secret field normalization and resolution", ()
           versionSelector: "latest",
           required: true,
         },
-        {
-          id: randomUUID(),
-          companyId,
-          secretId: passwordSecretId,
-          targetType: "agent",
-          targetId: agentId,
-          configPath: "password",
-          versionSelector: "latest",
-          required: true,
-        },
       ],
     });
 
@@ -185,16 +152,13 @@ describe("openclaw_gateway schema secret field normalization and resolution", ()
       {
         url: "wss://gateway.example/ws",
         authToken: { type: "secret_ref", secretId: tokenSecretId, version: "latest" },
-        password: { type: "secret_ref", secretId: passwordSecretId, version: "latest" },
       },
       { consumerType: "agent", consumerId: agentId },
       { adapterType: "openclaw_gateway" },
     );
 
     expect(resolved.config.authToken).toBe("gw-token-secret-123");
-    expect(resolved.config.password).toBe("gw-pass-secret-456");
     expect(resolved.secretKeys.has("authToken")).toBe(true);
-    expect(resolved.secretKeys.has("password")).toBe(true);
   });
 
   it("throws when an openclaw_gateway authToken secret reference cannot be resolved", async () => {

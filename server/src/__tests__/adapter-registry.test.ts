@@ -155,7 +155,6 @@ describe("server adapter registry", () => {
       fields: expect.arrayContaining([
         expect.objectContaining({ key: "url", required: true }),
         expect.objectContaining({ key: "authToken", meta: { secret: true } }),
-        expect.objectContaining({ key: "password", meta: { secret: true } }),
       ]),
     });
 

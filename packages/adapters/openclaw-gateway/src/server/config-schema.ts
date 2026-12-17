@@ -21,8 +21,7 @@ export function getConfigSchema(): AdapterConfigSchema {
         key: "password",
         label: "Gateway password",
         type: "text",
-        hint: "Optional OpenClaw gateway shared password. Stored as a Paperclip secret reference.",
-        meta: { secret: true },
+        hint: "Optional OpenClaw gateway shared password, if configured.",
       },
       {
         key: "agentId",
