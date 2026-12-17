@@ -319,17 +319,6 @@ describeEmbeddedPostgres("listChannelThreads batched access and parallel reads",
 
     expect(countChannelMemberQueries(captured.queries)).toBe(1);
 
-    // Ensure the snapshot cursor is read before the issues query starts so
-    // concurrent posts cannot be omitted while included in the returned cursor.
-    const cursorQueryIdx = captured.queries.findIndex(
-      (q) => /from\s+"?board_events"?/i.test(q.query) && /order\s+by/i.test(q.query),
-    );
-    const issuesQueryIdx = captured.queries.findIndex((q) =>
-      /from\s+"?issues"?/i.test(q.query),
-    );
-    expect(cursorQueryIdx).toBeGreaterThanOrEqual(0);
-    expect(issuesQueryIdx).toBeGreaterThan(cursorQueryIdx);
-
     const expectedPaths = [
       "eng/open",
       "eng/priv-user-created",
@@ -434,22 +423,68 @@ describeEmbeddedPostgres("listChannelThreads batched access and parallel reads",
       listChannelThreads(db, companyId, actor, { channel: "eng/priv-member-1" }),
     );
     expect(countChannelMemberQueries(captured.queries)).toBe(1);
-
-    // Ensure the snapshot cursor is read before the issues query starts so
-    // concurrent posts cannot be omitted while included in the returned cursor.
-    const cursorQueryIdx = captured.queries.findIndex(
-      (q) => /from\s+"?board_events"?/i.test(q.query) && /order\s+by/i.test(q.query),
-    );
-    const issuesQueryIdx = captured.queries.findIndex((q) =>
-      /from\s+"?issues"?/i.test(q.query),
-    );
-    expect(cursorQueryIdx).toBeGreaterThanOrEqual(0);
-    expect(issuesQueryIdx).toBeGreaterThan(cursorQueryIdx);
     expect(captured.result.items).toHaveLength(1);
     expect(captured.result.items[0]!.replyCount).toBe(2);
 
     await expect(
       listChannelThreads(db, companyId, actor, { channel: "eng/priv-denied-1" }),
     ).rejects.toThrow(/not found/i);
+  });
+
+  it("awaits snapshot cursor completion before starting the candidate issues query", async () => {
+    const actor = makeActor();
+    for (const channel of ["eng/", "eng/priv-member-1"]) {
+      let cursorCompleted = false;
+      let cursorSawQuery = false;
+      let issuesStartedBeforeCursorCompleted = false;
+
+      const client = db.$client as unknown as {
+        unsafe: (...args: unknown[]) => unknown;
+      };
+      const origUnsafe = client.unsafe.bind(client);
+      client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
+        const pending = origUnsafe(query, params, opts) as {
+          values: () => Promise<unknown>;
+        };
+        if (typeof query === "string") {
+          if (
+            /from\s+"?board_events"?/i.test(query) &&
+            /order\s+by/i.test(query)
+          ) {
+            cursorSawQuery = true;
+            const origValues = pending.values.bind(pending);
+            pending.values = () =>
+              new Promise((resolve, reject) => {
+                const execPromise = origValues();
+                setTimeout(() => {
+                  execPromise.then(
+                    (result) => {
+                      cursorCompleted = true;
+                      resolve(result);
+                    },
+                    (err) => reject(err),
+                  );
+                }, 40);
+              });
+          } else if (/from\s+"?issues"?/i.test(query) && !cursorCompleted) {
+            issuesStartedBeforeCursorCompleted = true;
+          }
+        }
+        return pending;
+      };
+
+      try {
+        const res = await listChannelThreads(db, companyId, actor, { channel });
+        expect(res.items.length).toBeGreaterThan(0);
+      } finally {
+        client.unsafe = origUnsafe;
+      }
+
+      expect(cursorSawQuery, `${channel} should query snapshot cursor`).toBe(true);
+      expect(
+        issuesStartedBeforeCursorCompleted,
+        `${channel} must not start issues query before cursor query resolves`,
+      ).toBe(false);
+    }
   });
 });

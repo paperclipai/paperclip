@@ -54,12 +54,12 @@ import {
   validateWritableKvLabelsOrThrow,
   type EnsureChannelInput,
 } from "./headless-channel-write-helpers.js";
-import { filterAccessibleChannelsBatch } from "./headless-channel-access-batch.js";
 import {
   assertChannelAccess,
   buildSqlIssueLabelFilterCondition,
   channelSubtreeCondition,
   enforceHeadlessScopes,
+  findInaccessibleChannelIds,
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
   loadHeadlessIssueViews,
@@ -90,18 +90,6 @@ export {
   validateWritableKvLabelsOrThrow,
   type EnsureChannelInput,
 };
-
-function isChannelAllowedByScopes(
-  actor: Pick<HeadlessActorContext, "scopes">,
-  channelPath: string,
-): boolean {
-  try {
-    enforceHeadlessScopes(actor, { channelPath });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export async function buildChannelViews(
   dbOrTx: DbOrTx,
@@ -416,14 +404,17 @@ export async function listChannelThreads(
     ]);
     accessibleChannelIds = [exact.id];
   } else {
-    const scopeAllowedChannels = matchedChannels.filter((ch) =>
-      isChannelAllowedByScopes(actor, ch.path),
+    const companyScopedChannels = matchedChannels.filter(
+      (ch) => ch.companyId === actor.companyId,
     );
-    const [accessibleChannels, cursor] = await Promise.all([
-      filterAccessibleChannelsBatch(db, scopeAllowedChannels, actor),
+    const [inaccessibleChannelIds, cursor] = await Promise.all([
+      findInaccessibleChannelIds(db, companyId, actor, companyScopedChannels),
       getLatestCompanyEventCursor(db, companyId),
     ]);
-    accessibleChannelIds = accessibleChannels.map((ch) => ch.id);
+    const inaccessibleSet = new Set(inaccessibleChannelIds);
+    accessibleChannelIds = companyScopedChannels
+      .filter((ch) => !inaccessibleSet.has(ch.id))
+      .map((ch) => ch.id);
     snapshotCursor = cursor;
   }
 
