@@ -928,4 +928,109 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     }
     expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
   });
+
+  it("preserves local sort overrides across fallback layout changes via View Settings (Table -> Board -> Table)", async () => {
+    const sampleRecord = {
+      id: "rec-fallback-sort-1",
+      companyId: "company-1",
+      databaseId: SAMPLE_DATABASE.id,
+      recordKey: "fallback-sort-1",
+      title: "Fallback Sort Item",
+      properties: { status: "ready" },
+      position: 0,
+      generation: 1,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    mockRecordsApi.getDatabase.mockResolvedValue({
+      ...SAMPLE_DATABASE,
+      views: [],
+    });
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: [sampleRecord],
+      nextCursor: null,
+    });
+
+    await renderDatabasePage("/records/connectors?view=table");
+    expect(latestSearch).toBe("?view=table");
+
+    const findTitleHeader = () =>
+      Array.from(container.querySelectorAll("th")).find(
+        (th) => th.hasAttribute("aria-sort") && th.textContent?.includes("Connector"),
+      );
+    const initialHeader = findTitleHeader();
+    expect(initialHeader?.getAttribute("aria-sort")).toBe("none");
+
+    // Apply a manual sort edit on the fallback table view.
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      initialHeader!.querySelector("button")!.click();
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({
+        sorts: [{ field: "title", direction: "asc" }],
+      }),
+      { signal: expect.any(AbortSignal) },
+    );
+
+    // Open View Settings -> Layout and switch Table -> Board.
+    const viewSettingsTrigger = container.querySelector(
+      'button[aria-label="View settings"]',
+    ) as HTMLButtonElement | null;
+    expect(viewSettingsTrigger).not.toBeNull();
+    await act(async () => {
+      viewSettingsTrigger!.click();
+    });
+    const layoutMenuBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Layout") && btn.textContent?.includes("Table"),
+    );
+    expect(layoutMenuBtn).toBeDefined();
+    await act(async () => {
+      layoutMenuBtn!.click();
+    });
+
+    mockRecordsApi.queryRecords.mockClear();
+    const boardOptionBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Board" && !container.contains(btn),
+    );
+    expect(boardOptionBtn).toBeDefined();
+    await act(async () => {
+      boardOptionBtn!.click();
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(latestSearch).toBe("?view=board");
+    expect(container.textContent).toContain("Fallback Sort Item");
+    // Query payload did not reset back to default position sort (0 redundant fetches because payload is unchanged).
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
+
+    // Switch back Board -> Table via View Settings and verify the manual sort survived.
+    const tableOptionBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Table" && !container.contains(btn),
+    );
+    expect(tableOptionBtn).toBeDefined();
+    await act(async () => {
+      tableOptionBtn!.click();
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(latestSearch).toBe("?view=table");
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
+  });
 });
