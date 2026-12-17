@@ -28,10 +28,10 @@ Applies to product design, implementation, and review across `packages/shared`,
 
 - **Belongs in a plugin (not Core):** hosted account/billing/support menus,
   hosted telemetry/analytics bridges (PostHog, Sentry browser gates, Honeycomb
-  deep links), internal QA test harnesses, and vendor-specific connectors or
-  overlays.
+  deep links), internal QA test harnesses, and vendor-specific overlays or
+  integrations that need custom pages, tables, workers, or webhooks.
 - **Belongs in Core:** generic plugin UI slots (`appShellOverlay`,
-  `toolbarButton`, `dashboardWidget`, `sidebarFooterAction`, etc.), plugin SDK
+  `toolbarButton`, `dashboardWidget`, `sidebarPanel`, etc.), plugin SDK
   capabilities, company-scoped control-plane primitives, and generic operator
   configuration hooks (such as `PAPERCLIP_UI_CSP_EXTRA_SOURCES`).
 
@@ -40,6 +40,11 @@ Applies to product design, implementation, and review across `packages/shared`,
 - Core control-plane domain primitives that every self-hosted and hosted
   Paperclip deployment relies on (companies, agents, tasks, runs, approvals,
   budgets, auth/access, plugin host runtime) belong in Core.
+- Reviewed native Apps-catalog REST connectors that follow
+  `doc/connections/CONNECTOR-PLAYBOOK.md` (`server/src/services/connectors/<provider>/`)
+  and do not require custom UI pages, tables, workers, or webhooks remain an
+  explicit exception; integrations that need those surfaces still belong in
+  plugins.
 - If a capability genuinely cannot be expressed via a clean plugin contract
   without leaking core invariants, explain why in the PR description.
 
