@@ -399,6 +399,7 @@ export async function listChannelThreads(
     );
 
   let accessibleChannelIds: string[];
+  let snapshotCursor: string;
   if (!normalized.isSubtreePrefix) {
     const exact = matchedChannels[0];
     if (!exact) {
@@ -409,18 +410,21 @@ export async function listChannelThreads(
         cursor: await getLatestCompanyEventCursor(db, companyId),
       };
     }
-    await assertChannelAccess(db, exact, actor);
+    [, snapshotCursor] = await Promise.all([
+      assertChannelAccess(db, exact, actor),
+      getLatestCompanyEventCursor(db, companyId),
+    ]);
     accessibleChannelIds = [exact.id];
   } else {
     const scopeAllowedChannels = matchedChannels.filter((ch) =>
       isChannelAllowedByScopes(actor, ch.path),
     );
-    const accessibleChannels = await filterAccessibleChannelsBatch(
-      db,
-      scopeAllowedChannels,
-      actor,
-    );
+    const [accessibleChannels, cursor] = await Promise.all([
+      filterAccessibleChannelsBatch(db, scopeAllowedChannels, actor),
+      getLatestCompanyEventCursor(db, companyId),
+    ]);
     accessibleChannelIds = accessibleChannels.map((ch) => ch.id);
+    snapshotCursor = cursor;
   }
 
   if (accessibleChannelIds.length === 0) {
@@ -428,7 +432,7 @@ export async function listChannelThreads(
       kind: "channel",
       channel: channelDisplay,
       items: [],
-      cursor: await getLatestCompanyEventCursor(db, companyId),
+      cursor: snapshotCursor,
     };
   }
 
@@ -467,7 +471,7 @@ export async function listChannelThreads(
           kind: "channel",
           channel: channelDisplay,
           items: [],
-          cursor: await getLatestCompanyEventCursor(db, companyId),
+          cursor: snapshotCursor,
         };
       }
       issueConditions.push(inArray(issues.id, matchingIds));
@@ -506,15 +510,12 @@ export async function listChannelThreads(
     }
   }
 
-  const [snapshotCursor, candidateRows] = await Promise.all([
-    getLatestCompanyEventCursor(db, companyId),
-    db
-      .select()
-      .from(issues)
-      .where(and(...issueConditions))
-      .orderBy(desc(issues.createdAt), desc(issues.issueNumber), desc(issues.id))
-      .limit(sqlPositiveIntLiteral(limit) as unknown as number),
-  ]);
+  const candidateRows = await db
+    .select()
+    .from(issues)
+    .where(and(...issueConditions))
+    .orderBy(desc(issues.createdAt), desc(issues.issueNumber), desc(issues.id))
+    .limit(sqlPositiveIntLiteral(limit) as unknown as number);
 
   const candidateIssueIds = candidateRows.map((r) => r.id);
   const [pageViews, latestCommentRows] = await Promise.all([

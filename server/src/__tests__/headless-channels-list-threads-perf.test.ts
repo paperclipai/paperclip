@@ -319,6 +319,17 @@ describeEmbeddedPostgres("listChannelThreads batched access and parallel reads",
 
     expect(countChannelMemberQueries(captured.queries)).toBe(1);
 
+    // Ensure the snapshot cursor is read before the issues query starts so
+    // concurrent posts cannot be omitted while included in the returned cursor.
+    const cursorQueryIdx = captured.queries.findIndex(
+      (q) => /from\s+"?board_events"?/i.test(q.query) && /order\s+by/i.test(q.query),
+    );
+    const issuesQueryIdx = captured.queries.findIndex((q) =>
+      /from\s+"?issues"?/i.test(q.query),
+    );
+    expect(cursorQueryIdx).toBeGreaterThanOrEqual(0);
+    expect(issuesQueryIdx).toBeGreaterThan(cursorQueryIdx);
+
     const expectedPaths = [
       "eng/open",
       "eng/priv-user-created",
@@ -423,6 +434,17 @@ describeEmbeddedPostgres("listChannelThreads batched access and parallel reads",
       listChannelThreads(db, companyId, actor, { channel: "eng/priv-member-1" }),
     );
     expect(countChannelMemberQueries(captured.queries)).toBe(1);
+
+    // Ensure the snapshot cursor is read before the issues query starts so
+    // concurrent posts cannot be omitted while included in the returned cursor.
+    const cursorQueryIdx = captured.queries.findIndex(
+      (q) => /from\s+"?board_events"?/i.test(q.query) && /order\s+by/i.test(q.query),
+    );
+    const issuesQueryIdx = captured.queries.findIndex((q) =>
+      /from\s+"?issues"?/i.test(q.query),
+    );
+    expect(cursorQueryIdx).toBeGreaterThanOrEqual(0);
+    expect(issuesQueryIdx).toBeGreaterThan(cursorQueryIdx);
     expect(captured.result.items).toHaveLength(1);
     expect(captured.result.items[0]!.replyCount).toBe(2);
 
