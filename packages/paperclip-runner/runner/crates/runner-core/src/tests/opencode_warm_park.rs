@@ -39,6 +39,9 @@ fn opencode_test_profile(directory: &std::path::Path, proxy_source: &str) -> Ope
     let executable = directory.join("opencode-bin");
     fs::write(&proxy, proxy_source).unwrap();
     fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+    // The production launch path rejects group- or world-writable artifacts;
+    // pin the proxy's mode so the suite does not depend on the runner umask.
+    fs::set_permissions(&proxy, fs::Permissions::from_mode(0o644)).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     OpenCodeLaunchProfile {
         command: qualified_artifact(&node_binary()),
