@@ -1,11 +1,11 @@
-import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
-import { invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles } from "./agent-file-durability.js";
+import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, AgentFileLimitError, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
+import { invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
-import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes } from "./agent-instruction-files.js";
+import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
+import { instructionPath, assertInstructionPathSafe, instructionBytes, MAX_INSTRUCTION_BYTES, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { expandHomePrefix, resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
@@ -294,12 +294,46 @@ async function listFilesRecursive(
   return output.sort((left, right) => left.localeCompare(right));
 }
 
-async function readFileSummary(rootPath: string, relativePath: string, entryFile: string, includeFilesystemDate: boolean): Promise<AgentInstructionsFileSummary> {
+async function readFileSummary(rootPath: string, relativePath: string, entryFile: string, includeFilesystemDate: boolean, durableEntry?: { size: number; sha256: string }): Promise<AgentInstructionsFileSummary> {
   const absolutePath = resolvePathWithinRoot(rootPath, relativePath);
   const stat = await fs.stat(absolutePath);
+  const mtime = includeFilesystemDate ? { updatedAt: stat.mtime.toISOString() } : {};
+  // Large files (> MAX_INSTRUCTION_BYTES) are always non-editable binary; reuse durable digest when size matches.
+  if (durableEntry && durableEntry.size === stat.size && stat.size > MAX_INSTRUCTION_BYTES) {
+    return { ...summarizeFile(relativePath, entryFile, stat.size, null, durableEntry.sha256), ...mtime };
+  }
   // External bundles may contain large assets; listing must not read them.
   const file = stat.size > MAX_AGENT_FILE_BYTES ? null : await inspectAgentFile(rootPath, relativePath);
-  return { ...summarizeFile(relativePath, entryFile, file?.size ?? stat.size, file?.bytes ?? null, file?.hash), ...(includeFilesystemDate ? { updatedAt: stat.mtime.toISOString() } : {}) };
+  return { ...summarizeFile(relativePath, entryFile, file?.size ?? stat.size, file?.bytes ?? null, file?.hash), ...mtime };
+}
+
+const KNOWN_BINARY_EXTENSIONS = new Set([
+  ".7z", ".avif", ".bin", ".bmp", ".bz2", ".class", ".db", ".dll", ".doc", ".docx",
+  ".dylib", ".eot", ".exe", ".gif", ".gz", ".heic", ".ico", ".jar", ".jpeg", ".jpg",
+  ".mov", ".mp3", ".mp4", ".ogg", ".otf", ".parquet", ".pdf", ".png", ".ppt", ".pptx",
+  ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".tgz", ".tif", ".tiff", ".ttf",
+  ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
+]);
+
+function summarizeDurableEntry(
+  relativePath: string,
+  entryFile: string,
+  entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
+): AgentInstructionsFileSummary {
+  const ext = path.posix.extname(relativePath).toLowerCase();
+  const binary = entry.size > MAX_INSTRUCTION_BYTES || (entry.size > 0 && KNOWN_BINARY_EXTENSIONS.has(ext));
+  return {
+    path: relativePath,
+    size: entry.size,
+    language: inferLanguage(relativePath),
+    markdown: isMarkdown(relativePath),
+    isEntryFile: relativePath === entryFile,
+    editable: !binary,
+    binary,
+    contentHash: entry.sha256,
+    deprecated: false,
+    virtual: false,
+  };
 }
 
 function summarizeFile(relativePath: string, entryFile: string, size: number, bytes: Buffer | null, hash?: string): AgentInstructionsFileSummary {
@@ -411,40 +445,20 @@ export function agentInstructionsBundleMode(agent: AgentLike): BundleMode | null
   return state.mode;
 }
 
-async function recoverManagedBundleState(agent: AgentLike, state: BundleState): Promise<BundleState> {
+function recoverManagedBundleStateFromFilePaths(agent: AgentLike, state: BundleState, files: string[]): BundleState {
+  if (state.mode === "external" || files.length === 0) return state;
   const managedRootPath = resolveManagedInstructionsRoot(agent);
-  const stat = await statIfExists(managedRootPath);
-  if (!stat?.isDirectory()) return state;
-
-  const files = await listFilesRecursive(managedRootPath);
-  if (files.length === 0) return state;
-
-  const recoveredEntryFile = asString(state.config[ENTRY_KEY]) ? state.entryFile : files.includes(state.entryFile)
-    ? state.entryFile
-    : files.includes(ENTRY_FILE_DEFAULT)
-      ? ENTRY_FILE_DEFAULT
-      : files[0]!;
-
-  if (!state.rootPath) {
-    return {
-      ...state,
-      mode: "managed",
-      rootPath: managedRootPath,
-      entryFile: recoveredEntryFile,
-      resolvedEntryPath: path.resolve(managedRootPath, recoveredEntryFile),
-    };
-  }
-
-  if (state.mode === "external") return state;
-
   const configuredRoot = asString(state.config[ROOT_KEY]) ?? state.rootPath;
-  const resolvedConfiguredRoot = path.resolve(configuredRoot);
-  const configuredRootMatchesManaged = resolvedConfiguredRoot === managedRootPath;
-  const hasEntryMismatch = recoveredEntryFile !== state.entryFile;
-
-  if (configuredRootMatchesManaged && !hasEntryMismatch) {
+  const configuredRootMatchesManaged = Boolean(configuredRoot && path.resolve(configuredRoot) === managedRootPath);
+  if (state.rootPath && configuredRootMatchesManaged && asString(state.config[ENTRY_KEY]) && files.includes(state.entryFile)) {
     return state;
   }
+  const recoveredEntryFile = asString(state.config[ENTRY_KEY]) ? state.entryFile : files.includes(state.entryFile) ? state.entryFile : files.includes(ENTRY_FILE_DEFAULT) ? ENTRY_FILE_DEFAULT : files[0]!;
+  if (!state.rootPath) {
+    return { ...state, mode: "managed", rootPath: managedRootPath, entryFile: recoveredEntryFile, resolvedEntryPath: path.resolve(managedRootPath, recoveredEntryFile) };
+  }
+  const hasEntryMismatch = recoveredEntryFile !== state.entryFile;
+  if (configuredRootMatchesManaged && !hasEntryMismatch) return state;
 
   const warnings = [...state.warnings];
   if (!configuredRootMatchesManaged) {
@@ -466,6 +480,20 @@ async function recoverManagedBundleState(agent: AgentLike, state: BundleState): 
     resolvedEntryPath: path.resolve(managedRootPath, recoveredEntryFile),
     warnings,
   };
+}
+
+async function recoverManagedBundleState(agent: AgentLike, state: BundleState): Promise<BundleState> {
+  if (state.mode === "external") return state;
+  const managedRootPath = resolveManagedInstructionsRoot(agent);
+  const configuredRoot = asString(state.config[ROOT_KEY]) ?? state.rootPath;
+  const configuredRootMatchesManaged = Boolean(configuredRoot && path.resolve(configuredRoot) === managedRootPath);
+  if (state.rootPath && configuredRootMatchesManaged && asString(state.config[ENTRY_KEY]) && (await statIfExists(path.join(managedRootPath, state.entryFile)))?.isFile()) {
+    return state;
+  }
+  const stat = await statIfExists(managedRootPath);
+  if (!stat?.isDirectory()) return state;
+  const files = await listFilesRecursive(managedRootPath);
+  return recoverManagedBundleStateFromFilePaths(agent, state, files);
 }
 
 function toBundle(agent: AgentLike, state: BundleState, files: AgentInstructionsFileSummary[]): AgentInstructionsBundle {
@@ -597,8 +625,85 @@ export function syncInstructionsBundleConfigFromFilePath(
   return applyBundleConfig(next, { mode, rootPath, entryFile });
 }
 
+type CachedManagedFileDates = {
+  dates: { createdAt?: string; updatedAt?: string };
+  expiresAt: number;
+};
+
+const MANAGED_FILE_DATES_CACHE_MAX_ENTRIES = 512;
+const MANAGED_FILE_DATES_CACHE_TTL_MS = 300_000;
+const MANAGED_FILE_DATES_EMPTY_TTL_MS = 30_000;
+const managedFileDatesCaches = new WeakMap<Db, Map<string, CachedManagedFileDates>>();
+
+function getManagedFileDatesCache(db: Db): Map<string, CachedManagedFileDates> {
+  let cache = managedFileDatesCaches.get(db);
+  if (!cache) {
+    cache = new Map();
+    managedFileDatesCaches.set(db, cache);
+  }
+  return cache;
+}
+
+function managedFileDatesKey(
+  companyId: string,
+  agentId: string,
+  generation: string,
+  relativePath: string,
+  contentHash: string,
+): string {
+  return `${companyId}\0${agentId}\0${generation}\0${relativePath}\0${contentHash}`;
+}
+
+function readCachedManagedFileDates(
+  cache: Map<string, CachedManagedFileDates>,
+  key: string,
+  now = Date.now(),
+): { createdAt?: string; updatedAt?: string } | null {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    cache.delete(key);
+    return null;
+  }
+  cache.delete(key);
+  cache.set(key, entry);
+  return { ...entry.dates };
+}
+
+function writeCachedManagedFileDates(
+  cache: Map<string, CachedManagedFileDates>,
+  key: string,
+  dates: { createdAt?: string; updatedAt?: string },
+  now = Date.now(),
+): void {
+  const ttl = dates.createdAt || dates.updatedAt
+    ? MANAGED_FILE_DATES_CACHE_TTL_MS
+    : MANAGED_FILE_DATES_EMPTY_TTL_MS;
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MANAGED_FILE_DATES_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { dates: { ...dates }, expiresAt: now + ttl });
+}
+
+function invalidateManagedFileDates(
+  cache: Map<string, CachedManagedFileDates>,
+  companyId: string,
+  agentId: string,
+): void {
+  const prefix = `${companyId}\0${agentId}\0`;
+  for (const key of cache.keys()) {
+    if (key.startsWith(prefix)) {
+      cache.delete(key);
+    }
+  }
+}
+
 export function agentInstructionsService(db?: Db) {
   if (db) db = fileStorageDb(db);
+  const fileDatesCache = db ? getManagedFileDatesCache(db) : null;
   async function resolveBundleState(agent: AgentLike): Promise<BundleState> {
     const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
     if (!state.rootPath || await permittedInstructionsRoot(agent, state.rootPath)) return state;
@@ -610,20 +715,59 @@ export function agentInstructionsService(db?: Db) {
       warnings: [...state.warnings, MANAGED_INSTRUCTIONS_STORAGE_MESSAGE],
     };
   }
-  async function getFileDates(agent: AgentLike, relativePath: string, contentHash?: string, connection?: Pick<Db, "select">): Promise<{ createdAt?: string; updatedAt?: string }> {
+  async function resolveDurableBundleState(agent: AgentLike, entries: DurableAgentFileEntry[]): Promise<BundleState> {
+    const filePaths = entries
+      .flatMap((entry) => (entry.kind === "file" ? [instructionPath(entry.path)] : []))
+      .sort((left, right) => left.localeCompare(right));
+    const state = recoverManagedBundleStateFromFilePaths(agent, deriveBundleState(agent), filePaths);
+    if (!state.rootPath || await permittedInstructionsRoot(agent, state.rootPath)) return state;
+    return {
+      ...state,
+      rootPath: null,
+      resolvedEntryPath: null,
+      hostRootBlocked: true,
+      warnings: [...state.warnings, MANAGED_INSTRUCTIONS_STORAGE_MESSAGE],
+    };
+  }
+  async function lookupManagedFileDates(
+    agent: AgentLike,
+    relativePath: string,
+    contentHash: string,
+    connection: Pick<Db, "select">,
+    generation?: string,
+  ): Promise<{ createdAt?: string; updatedAt?: string }> {
+    const cacheKey = fileDatesCache && generation
+      ? managedFileDatesKey(agent.companyId, agent.id, generation, relativePath, contentHash)
+      : null;
+    if (fileDatesCache && cacheKey) {
+      const cached = readCachedManagedFileDates(fileDatesCache, cacheKey);
+      if (cached !== null) return cached;
+    }
+    // One bounded lookup for the open file, never one query per tree row.
+    // Match the content hash so an unrecorded external edit cannot inherit an old save date.
+    const [saved] = await connection.select({ date: activityLog.createdAt, details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, agent.companyId), eq(activityLog.entityType, "agent"),
+        eq(activityLog.entityId, agent.id), inArray(activityLog.action, ["agent.files_updated", "agent.instructions_file_updated"]),
+        eq(sql<string>`${activityLog.details}->>'path'`, relativePath),
+        eq(sql<string>`${activityLog.details}->>'contentHash'`, contentHash)))
+      .orderBy(desc(activityLog.createdAt)).limit(1);
+    const dates = !saved
+      ? {}
+      : saved.details?.created === true
+        ? { createdAt: saved.date.toISOString() }
+        : { updatedAt: saved.date.toISOString() };
+    if (fileDatesCache && cacheKey) {
+      writeCachedManagedFileDates(fileDatesCache, cacheKey, dates);
+    }
+    return dates;
+  }
+  async function getFileDates(agent: AgentLike, relativePath: string, contentHash?: string, connection?: Pick<Db, "select">, generation?: string): Promise<{ createdAt?: string; updatedAt?: string }> {
     const state = await resolveBundleState(agent);
     if (!state.rootPath) return {};
     const filename = await assertInstructionPathSafe(state.rootPath, relativePath);
     if (connection && contentHash) {
-      // One bounded lookup for the open file, never one query per tree row.
-      // Match the content hash so an unrecorded external edit cannot inherit an old save date.
-      const [saved] = await connection.select({ date: activityLog.createdAt, details: activityLog.details }).from(activityLog)
-        .where(and(eq(activityLog.companyId, agent.companyId), eq(activityLog.entityType, "agent"),
-          eq(activityLog.entityId, agent.id), inArray(activityLog.action, ["agent.files_updated", "agent.instructions_file_updated"]),
-          eq(sql<string>`${activityLog.details}->>'path'`, relativePath),
-          eq(sql<string>`${activityLog.details}->>'contentHash'`, contentHash)))
-        .orderBy(desc(activityLog.createdAt)).limit(1);
-      if (saved) return saved.details?.created === true ? { createdAt: saved.date.toISOString() } : { updatedAt: saved.date.toISOString() };
+      const dates = await lookupManagedFileDates(agent, relativePath, contentHash, connection, generation);
+      if (dates.createdAt || dates.updatedAt) return dates;
     }
     if (db && state.mode !== "external") return {};
     const stat = await statIfExists(filename);
@@ -652,7 +796,7 @@ export function agentInstructionsService(db?: Db) {
     if (state.rootPath) await assertInstructionPathSafe(state.rootPath, state.entryFile);
     return { rootPath: state.rootPath, entryFile: state.entryFile };
   }
-  async function getBundle(agent: AgentLike): Promise<AgentInstructionsBundle> {
+  async function getBundle(agent: AgentLike, connection?: Pick<Db, "select">, prefetchedHead?: DurableAgentFileHead): Promise<AgentInstructionsBundle> {
     const state = await resolveBundleState(agent);
     if (!state.rootPath) return toBundle(agent, state, []);
     await assertInstructionPathSafe(state.rootPath, state.entryFile);
@@ -663,16 +807,26 @@ export function agentInstructionsService(db?: Db) {
         warnings: [...state.warnings, `Instructions root does not exist: ${state.rootPath}`],
       }, []);
     }
-    const files = await listFilesRecursive(state.rootPath, { legacyExcludes: state.mode === "external" });
+    const [files, durableHead] = await Promise.all([
+      listFilesRecursive(state.rootPath, { legacyExcludes: state.mode === "external" }),
+      prefetchedHead
+        ? Promise.resolve(prefetchedHead)
+        : connection && state.mode === "managed"
+          ? connection.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
+            .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)))
+            .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
+    ]);
+    const durableByPath = new Map((durableHead?.entries ?? []).flatMap((e) => (e.kind === "file" ? [[e.path, { size: e.size, sha256: e.sha256 }] as const] : [])));
     const summaries: AgentInstructionsFileSummary[] = [];
     // Bound open descriptors and text buffers even for a large personal folder.
     for (let index = 0; index < files.length; index += 8) {
-      summaries.push(...await Promise.all(files.slice(index, index + 8).map(relativePath => readFileSummary(state.rootPath!, relativePath, state.entryFile, !db || state.mode === "external"))));
+      summaries.push(...await Promise.all(files.slice(index, index + 8).map(p => readFileSummary(state.rootPath!, p, state.entryFile, !db || state.mode === "external", durableByPath.get(p)))));
     }
     return toBundle(agent, state, summaries);
   }
 
-  async function readFile(agent: AgentLike, relativePath: string, connection?: Pick<Db, "select">): Promise<AgentInstructionsFileDetail> {
+  async function readFile(agent: AgentLike, relativePath: string, connection?: Pick<Db, "select">, generation?: string): Promise<AgentInstructionsFileDetail> {
     const state = await resolveBundleState(agent);
     if (relativePath === LEGACY_PROMPT_TEMPLATE_PATH) {
       const content = asString(state.config[PROMPT_KEY]);
@@ -694,7 +848,7 @@ export function agentInstructionsService(db?: Db) {
     const file = await inspectAgentFile(state.rootPath, relativePath);
     if (file === null) throw notFound("Instructions file not found");
     const summary = summarizeFile(relativePath, state.entryFile, file.size, file.bytes, file.hash);
-    return { ...summary, ...await getFileDates(agent, relativePath, file.hash, connection), content: summary.binary ? "" : file.bytes!.toString("utf8") };
+    return { ...summary, ...await getFileDates(agent, relativePath, file.hash, connection, generation), content: summary.binary ? "" : file.bytes!.toString("utf8") };
   }
 
   async function ensureWritableBundle(
@@ -895,10 +1049,18 @@ export function agentInstructionsService(db?: Db) {
     });
   }
   async function writeFile(...args: Parameters<typeof writeFileUnversioned>) {
-    return withCurrentAgent(args[0], args[1], (current) => writeFileUnversioned(current, args[1], args[2], args[3]));
+    const result = await withCurrentAgent(args[0], args[1], (current) => writeFileUnversioned(current, args[1], args[2], args[3]));
+    if (fileDatesCache && args[1] !== LEGACY_PROMPT_TEMPLATE_PATH) {
+      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+    }
+    return result;
   }
   async function deleteFile(...args: Parameters<typeof deleteFileUnversioned>) {
-    return withCurrentAgent(args[0], args[1], (current) => deleteFileUnversioned(current, args[1]));
+    const result = await withCurrentAgent(args[0], args[1], (current) => deleteFileUnversioned(current, args[1]));
+    if (fileDatesCache && args[1] !== LEGACY_PROMPT_TEMPLATE_PATH) {
+      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+    }
+    return result;
   }
 
   async function exportFiles(agent: AgentLike, options?: { rejectSymlinks?: boolean }): Promise<{
@@ -1016,7 +1178,7 @@ export function agentInstructionsService(db?: Db) {
     ...args: Parameters<typeof materializeManagedBundleUnversioned>
   ) {
     if (!db) throw unprocessable("Bundle initialization requires the database-backed instructions service");
-    return db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
       const agent = args[0];
       const [owner] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!owner) throw notFound("Agent not found");
@@ -1030,17 +1192,31 @@ export function agentInstructionsService(db?: Db) {
       if (agentInstructionsBundleMode(owner) === "external") await restoreDurableAgentFiles(tx, owner, root);
       else await adoptAgentFiles(tx, owner);
       await invalidateAgentFileProjection(root);
-      const result = await materializeManagedBundleUnversioned(...args);
+      const materialized = await materializeManagedBundleUnversioned(...args);
       await persistDurableAgentFiles(tx, owner, root);
-      return result;
+      return materialized;
     });
+    if (fileDatesCache) {
+      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+    }
+    return result;
   }
 
-  // Public managed reads and configuration changes share the same row lock as
-  // editor/runtime writes. Internal helpers operate on the already-loaded tree.
-  async function withProjection<T>(agent: AgentLike, write: boolean, operation: (current: AgentLike, connection?: Pick<Db, "select">) => Promise<T>, managedDestination = false) {
+  // Public managed reads use `FOR SHARE` when a local projection exists on disk
+  // so concurrent page reads run in parallel while staying mutually exclusive with
+  // writers. When no local projection exists and `durableRead` is supplied,
+  // `withSharedAgentFileProjectionRead` reads directly from the immutable
+  // `agent_file_roots` snapshot without an extra `FOR SHARE` transaction.
+  async function withProjection<T>(
+    agent: AgentLike,
+    write: boolean,
+    operation: (current: AgentLike, connection?: Pick<Db, "select">, head?: DurableAgentFileHead, headGeneration?: string) => Promise<T>,
+    managedDestination = false,
+    durableRead?: (current: AgentLike, connection: Pick<Db, "select">, head: DurableAgentFileHead) => Promise<(() => Promise<T>) | null>,
+    prefetchHeadForWarmRead = false,
+  ) {
     if (!db) return operation(agent);
-    return db.transaction(async tx => {
+    const runExclusive = () => withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
       const [current] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!current) throw notFound("Agent not found");
       const managed = agentInstructionsBundleMode(current) !== "external";
@@ -1050,16 +1226,95 @@ export function agentInstructionsService(db?: Db) {
       const result = await operation(current, tx);
       if (write && root) await persistDurableAgentFiles(tx, current, root);
       return result;
+    }), { singleflight: !write });
+    if (write) return runExclusive();
+    return withSharedAgentFileProjectionRead(
+      db,
+      { companyId: agent.companyId, id: agent.id },
+      (current) => (agentInstructionsBundleMode(current) !== "external" ? resolveManagedInstructionsRoot(current) : null),
+      (tx, current, _root, head, headGeneration) => operation(current, tx, head, headGeneration),
+      runExclusive,
+      durableRead ? (connection, current, _root, head) => durableRead(current, connection, head) : undefined,
+      durableRead
+        ? {
+          coldRoot: resolveManagedInstructionsRoot(agent),
+          prefetchHeadForWarmRead,
+        }
+        : undefined,
+    );
+  }
+
+  async function readDurableBundle(current: AgentLike, _connection: Pick<Db, "select">, head: DurableAgentFileHead) {
+    const state = await resolveDurableBundleState(current, head.entries);
+    if (!state.rootPath) return async () => toBundle(current, state, []);
+    instructionPath(state.entryFile);
+    const summaries = head.entries
+      .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
+      .map((entry) => summarizeDurableEntry(instructionPath(entry.path), state.entryFile, entry));
+    return async () => toBundle(current, state, summaries);
+  }
+
+  async function readDurableFile(
+    current: AgentLike,
+    relativePath: string,
+    _connection: Pick<Db, "select">,
+    head: DurableAgentFileHead,
+  ) {
+    const state = await resolveDurableBundleState(current, head.entries);
+    if (relativePath === LEGACY_PROMPT_TEMPLATE_PATH) {
+      const content = asString(state.config[PROMPT_KEY]);
+      if (content === null) throw notFound("Instructions file not found");
+      return async (): Promise<AgentInstructionsFileDetail> => ({
+        path: LEGACY_PROMPT_TEMPLATE_PATH,
+        size: content.length,
+        language: "markdown",
+        markdown: true,
+        isEntryFile: false,
+        editable: true,
+        deprecated: true,
+        virtual: true,
+        content,
+      });
+    }
+    if (!state.rootPath) throw notFound("Agent instructions bundle is not configured");
+    const resolved = resolveDurableAgentFileEntry(head, relativePath, {
+      maxBytes: MAX_AGENT_FILE_BYTES,
+      oversizedError: (normalizedPath) => new AgentFileLimitError(`Agent file "${normalizedPath}" exceeds the 256 MiB per-file limit`),
     });
+    if (!resolved) throw notFound("Instructions file not found");
+    const { normalizedPath, entry } = resolved;
+    return async (): Promise<AgentInstructionsFileDetail> => {
+      if (entry.size > MAX_INSTRUCTION_BYTES) {
+        const dates = await lookupManagedFileDates(current, normalizedPath, entry.sha256, db!, head.generation);
+        const summary = summarizeFile(relativePath, state.entryFile, entry.size, null, entry.sha256);
+        return { ...summary, ...dates, content: "" };
+      }
+      const [bytes, dates] = await Promise.all([
+        readDurableAgentFileBytes(current, entry, { maxBytes: MAX_INSTRUCTION_BYTES }),
+        lookupManagedFileDates(current, normalizedPath, entry.sha256, db!, head.generation),
+      ]);
+      const summary = summarizeFile(relativePath, state.entryFile, bytes.length, bytes, entry.sha256);
+      return { ...summary, ...dates, content: summary.binary ? "" : bytes.toString("utf8") };
+    };
   }
 
   return {
     getManagedEntryFingerprint,
     getFileDates: (agent: AgentLike, relativePath: string, hash?: string) => getFileDates(agent, relativePath, hash, db),
     getBundleLocation: (agent: AgentLike) => withProjection(agent, false, getBundleLocation),
-    getBundle: (agent: AgentLike) => withProjection(agent, false, getBundle),
-    readFile: (agent: AgentLike, relativePath: string) => withProjection(agent, false, (current, connection) => readFile(current, relativePath, connection)),
-    updateBundle: (agent: AgentLike, input: Parameters<typeof updateBundle>[1]) => withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed"),
+    getBundle: (agent: AgentLike) => withProjection(agent, false, (current, connection, head) => getBundle(current, connection, head), false, readDurableBundle, true),
+    readFile: (agent: AgentLike, relativePath: string) => withProjection(
+      agent,
+      false,
+      (current, connection, _head, headGeneration) => readFile(current, relativePath, connection, headGeneration),
+      false,
+      (current, connection, head) => readDurableFile(current, relativePath, connection, head),
+    ),
+    updateBundle: async (agent: AgentLike, input: Parameters<typeof updateBundle>[1]) => {
+      const result = await withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed");
+      if (fileDatesCache) invalidateManagedFileDates(fileDatesCache, agent.companyId, agent.id);
+      return result;
+    },
     writeFile,
     deleteFile,
     exportFiles: exportFilesForAgent,

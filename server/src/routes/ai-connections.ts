@@ -37,6 +37,7 @@ import { logActivity } from "../services/activity-log.js";
 import { logger } from "../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
+import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
@@ -163,6 +164,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   const service = aiConnectionService(db);
   const localLogin = localAiLoginService(db);
   const pools = aiConnectionRouterService(db);
+  const pluginProviders = aiProviderPluginService(db, options.pluginWorkerManager);
   router.get("/companies/:companyId/ai-connection-pools", managementGuard("connections:read", "GET /companies/:companyId/ai-connection-pools", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertBoardOrAgent(req); assertCompanyAccess(req, companyId);
@@ -260,6 +262,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     res.json({
       currentUserId,
       pools: await filterConnectionManagementRows(db, req, "connections:read", await pools.selectable(companyId, currentUserId), pool => ({ connectionId: pool.id })),
+      pluginProviders: await pluginProviders.listProviders(),
       canManageConnections: await canManageAiConnections(db, req, companyId),
       connections,
     } satisfies AiConnectionList);
@@ -356,15 +359,32 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         routing: input.routing,
       });
       const attemptStartedAt = new Date();
-      if (input.provider === "github") {
+      let effectiveInput = input;
+      if (input.routing?.kind === "plugin") {
+        const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!);
+        if (input.routing.protocol !== resolved.descriptor.protocol) {
+          throw unprocessable(`The ${resolved.descriptor.name} provider requires the ${resolved.descriptor.protocol} protocol.`);
+        }
+        effectiveInput = {
+          ...input,
+          routing: {
+            kind: "plugin",
+            pluginKey: resolved.plugin.pluginKey,
+            protocol: resolved.descriptor.protocol,
+            auth: "bearer",
+            ...(resolved.descriptor.harnesses ? { harnesses: resolved.descriptor.harnesses } : {}),
+            models: resolved.catalog.models.map((model) => ({ id: model.id, label: model.label })),
+          },
+        };
+      } else if (input.provider === "github") {
         if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
         await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
       } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
       const result = await service.save(
         companyId,
         userId,
-        input,
-        input.apiKey ?? "",
+        effectiveInput,
+        effectiveInput.apiKey ?? "",
         undefined,
         attemptStartedAt,
         connectionRequestContext(req),

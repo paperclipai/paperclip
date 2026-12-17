@@ -670,3 +670,19 @@ describe("supported adapters", () => {
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportedAdapters: ["claude_local", "claude_local"] })).success).toBe(false);
   });
 });
+
+describe("warm adapters", () => {
+  const taskDriver = { kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1 };
+  const accepts = (driver: Record<string, unknown>) => pluginManifestV1Schema.safeParse(buildSandboxProviderManifest(driver)).success;
+  it("accepts a list only on a warm Runner task driver, without duplicates", () => {
+    expect(accepts({ ...taskDriver, warmAdapters: ["antigravity_runtime"] })).toBe(true);
+    expect(accepts({ ...taskDriver, warmAdapters: ["antigravity_runtime", "antigravity_runtime"] })).toBe(false);
+    expect(accepts({ ...taskDriver, warmTaskVersion: undefined, warmAdapters: ["antigravity_runtime"] })).toBe(false);
+    expect(accepts({ ...taskDriver, supportsTasks: false, warmAdapters: ["antigravity_runtime"] })).toBe(false);
+  });
+  it("accepts only names from supportedAdapters when the driver lists them", () => {
+    const supportedAdapters = ["antigravity_runtime", "acme_runtime"];
+    expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["acme_runtime"] })).toBe(true);
+    expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["antigravity"] })).toBe(false);
+  });
+});

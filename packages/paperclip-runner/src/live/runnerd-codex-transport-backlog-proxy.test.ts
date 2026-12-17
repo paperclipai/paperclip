@@ -616,9 +616,7 @@ async function withPreparedOpenCodeCleanup(input: {
     runnerExitCode: evidence.runnerExitCode,
     runnerSignalled: evidence.runnerSignal !== null,
     diagnosticCount: evidence.diagnostics.length,
-    suspensionRejected: evidence.diagnostics.includes(
-      "runner did not prove durable suspension before checkpoint",
-    ),
+    suspensionRejected: evidence.diagnostics.some(message => message.startsWith("runner did not prove durable suspension before checkpoint")),
   };
   throw new AggregateError(
     failures.map(({ error }) => error),

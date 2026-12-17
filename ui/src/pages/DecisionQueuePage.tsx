@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Settings2, X } from "lucide-react";
@@ -307,7 +308,7 @@ export function DecisionQueuePage() {
                       collapsed={collapsed}
                       onToggle={() => toggleGroupCollapse(group.key)}
                       trailing={
-                        <span className="text-xs tabular-nums text-muted-foreground">{group.items.length}</span>
+                        <span className="count-badge text-xs tabular-nums text-muted-foreground">{group.items.length}</span>
                       }
                     />
                   )}
@@ -494,7 +495,7 @@ function QueueItemRow({
               value={reason}
               onChange={(event) => setReason(event.target.value)}
               placeholder="Reason (optional)…"
-              className="min-h-16 w-full rounded-sm border border-border bg-background px-2 py-1 text-xs"
+              className={`min-h-16 w-full rounded-sm border ${uiStyle("border-border", "field-outline")} bg-background px-2 py-1 text-xs`}
             />
             <div className="flex justify-end gap-1">
               <Button type="button" variant="ghost" size="xs" onClick={() => setOpen(false)}>

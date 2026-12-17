@@ -639,7 +639,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
 
       const includeDocuments = query.kind === "all" || query.kind === "document";
       const includeNonDocuments = !query.starred && query.kind !== "document";
-      const deferDocumentBodies = groupBy !== null;
+      // Always defer `documents.latest_body` TOAST reads to `hydrateArtifactPreviews`
+      // so Postgres only detoasts the winning top-N page rows on both flat and grouped views.
+      const deferDocumentBodies = true;
 
       const fetchDocumentRows = (limit: number, onlyIssueIds?: string[]) => {
         if (!includeDocuments) return Promise.resolve([]);

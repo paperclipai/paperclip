@@ -4,7 +4,7 @@ import { useResolvedViewerId } from "./useResolvedViewerId";
 import { readRoutineView, routineViewStorageKey, writeRoutineViewParams, type RoutineViewState } from "@/lib/routine-list-view";
 
 function changesLinkedView(patch: Partial<RoutineViewState>) {
-  return Object.keys(patch).some(field => !["columns", "collapsedGroups"].includes(field));
+  return Object.keys(patch).some(field => !["columns", "collapsedGroups", "folderRailCollapsed"].includes(field));
 }
 
 export function useRoutineListView(companyId: string | null) {

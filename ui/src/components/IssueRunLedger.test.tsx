@@ -6,11 +6,15 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ActivityEvent, Agent, HeartbeatRun } from "@paperclipai/shared";
-import type { RunForIssue } from "../api/activity";
+import { accessApi } from "../api/access";
+import { activityApi, type RunForIssue } from "../api/activity";
+import { heartbeatsApi } from "../api/heartbeats";
+import { issuesApi } from "../api/issues";
+import { resetIssueChatBootstrapsForTest, startIssueChatBootstrap } from "../lib/issue-chat-bootstrap";
 import { PanelProvider } from "../context/PanelContext";
 import { ToastProvider } from "../context/ToastContext";
 import { RunsTab } from "../pages/AgentDetail";
-import { IssueRunLedgerContent } from "./IssueRunLedger";
+import { IssueRunLedger, IssueRunLedgerContent } from "./IssueRunLedger";
 import { RecoveredAttemptNotice } from "./RecoveredRetryDisclosure";
 
 const sidebarState = { isMobile: true };
@@ -338,5 +342,152 @@ describe("IssueRunLedgerContent self-healed retry folding", () => {
 
     expect(container.textContent).toContain("Recovered after 1 automatic retry");
     expect(container.textContent).toContain("older items not shown");
+  });
+});
+
+describe("IssueRunLedger request abort and bootstrap reuse", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetIssueChatBootstrapsForTest();
+  });
+
+  it("aborts in-flight liveRunsForIssue and activeRunForIssue requests on unmount", async () => {
+    vi.spyOn(accessApi, "getCurrentBoardAccess").mockResolvedValue({
+      source: "local_implicit",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+    } as Awaited<ReturnType<typeof accessApi.getCurrentBoardAccess>>);
+    vi.spyOn(activityApi, "runsForIssue").mockResolvedValue([]);
+
+    let liveRunsSignal: AbortSignal | undefined;
+    let activeRunSignal: AbortSignal | undefined;
+    vi.spyOn(heartbeatsApi, "liveRunsForIssue").mockImplementation((_issueId, options) => {
+      liveRunsSignal = options?.signal;
+      return new Promise(() => {});
+    });
+    vi.spyOn(heartbeatsApi, "activeRunForIssue").mockImplementation((_issueId, options) => {
+      activeRunSignal = options?.signal;
+      return new Promise(() => {});
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <MemoryRouter>
+              <IssueRunLedger
+                issueId="issue-abort-1"
+                companyId="company-1"
+                issueStatus="in_progress"
+                childIssues={[]}
+                agentMap={new Map<string, Agent>()}
+                hasLiveRuns={true}
+              />
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(heartbeatsApi.liveRunsForIssue).toHaveBeenCalledTimes(1);
+      expect(heartbeatsApi.activeRunForIssue).toHaveBeenCalledTimes(1);
+    });
+    expect(liveRunsSignal).toBeDefined();
+    expect(liveRunsSignal?.aborted).toBe(false);
+    expect(activeRunSignal).toBeDefined();
+    expect(activeRunSignal?.aborted).toBe(false);
+
+    flushSync(() => root.unmount());
+    expect(liveRunsSignal?.aborted).toBe(true);
+    expect(activeRunSignal?.aborted).toBe(true);
+
+    container.remove();
+    queryClient.clear();
+  });
+
+  it("reuses chat-bootstrap activeRun instead of firing a duplicate activeRunForIssue request", async () => {
+    vi.spyOn(accessApi, "getCurrentBoardAccess").mockResolvedValue({
+      source: "local_implicit",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+    } as Awaited<ReturnType<typeof accessApi.getCurrentBoardAccess>>);
+    vi.spyOn(activityApi, "runsForIssue").mockResolvedValue([]);
+    const activeRunSpy = vi.spyOn(heartbeatsApi, "activeRunForIssue").mockResolvedValue(null);
+    vi.spyOn(issuesApi, "chatBootstrap").mockResolvedValue({
+      items: [
+        {
+          ref: "issue-boot-1",
+          issue: {
+            id: "issue-boot-1",
+            identifier: "TASK-BOOT-1",
+            companyId: "company-1",
+            title: "Bootstrapped task",
+            status: "in_progress",
+            workMode: "standard",
+            priority: "medium",
+            projectId: null,
+            parentId: null,
+            description: null,
+            assigneeAgentId: null,
+            assigneeUserId: null,
+            executionRunId: null,
+            issueNumber: 1,
+            requestDepth: 0,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+          recentComments: { comments: [], totalCount: 0, hasMore: false },
+          commentInputFacts: {},
+          recentActivity: [],
+          recentRuns: [],
+          interactions: [],
+          attachments: [],
+          liveRuns: [],
+          activeRun: null,
+        },
+      ],
+    } as unknown as Awaited<ReturnType<typeof issuesApi.chatBootstrap>>);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const bootstrapPromise = startIssueChatBootstrap(queryClient, "company-1", "issue-boot-1");
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <MemoryRouter>
+              <IssueRunLedger
+                issueId="issue-boot-1"
+                companyId="company-1"
+                issueStatus="in_progress"
+                childIssues={[]}
+                agentMap={new Map<string, Agent>()}
+                hasLiveRuns={false}
+              />
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    await bootstrapPromise;
+    await vi.waitFor(() => {
+      expect(issuesApi.chatBootstrap).toHaveBeenCalledTimes(1);
+    });
+    expect(activeRunSpy).not.toHaveBeenCalled();
+
+    flushSync(() => root.unmount());
+    container.remove();
+    queryClient.clear();
   });
 });

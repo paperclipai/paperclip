@@ -1,3 +1,4 @@
+import { canonicalRelativeWithin, permittedHostFolder } from "../managed-sandbox-host-floor.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { hasMigratedLegacyWorkspaceSource } from "../legacy-workspace-recovery-migration.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
@@ -1020,6 +1021,9 @@ export async function prepareNativeWorkspaceSync(input: {
       },
     };
   } else {
+    if (await permittedHostFolder(path.resolve(input.workspaceLocalDir), { companyId: input.companyId, agentId: run.agentId }) === null
+      && !await canonicalRelativeWithin(input.workspaceLocalDir, path.join(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner")))
+      throw new Error("native_workspace_sync_folder_not_permitted");
     const acquisition = target.sandboxLeaseAcquisition?.outcome ?? null;
     reuseReason = acquisition === "resumed" ? "cache_miss" : acquisition === "replacement" ? "replacement" : "created";
     const priorStamp = leaseStamp({

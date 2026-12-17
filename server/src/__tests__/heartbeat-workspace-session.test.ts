@@ -1122,7 +1122,7 @@ describe("requiresPushCapabilityPreflight", () => {
 });
 
 describe("stripHostWorkspaceProvision", () => {
-  it.each(["sandbox", "ssh"])("removes nested and top-level runtime commands immutably for %s", selectedEnvironmentDriver => {
+  it("removes nested and top-level runtime commands immutably", () => {
     const config = { runtimeProvisionCommand: "top-level", workspaceStrategy: { type: "git_worktree", provisionCommand: "host", runtimeProvisionCommand: "nested" } };
     const original = structuredClone(config);
     expect(stripHostWorkspaceProvision({ config, skipHostProvision: true }))

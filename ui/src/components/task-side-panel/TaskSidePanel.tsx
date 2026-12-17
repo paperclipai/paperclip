@@ -1,3 +1,4 @@
+import { uiRefresh } from "@/lib/ui-refresh";
 import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
@@ -812,7 +813,7 @@ function TaskSidePanelForScope({
         })),
     ];
     const sections: SidePanelLauncherSection[] = [
-      { id: "open", label: "Open", items: primary },
+      { id: "open", label: uiRefresh ? undefined : "Open", items: primary },
     ];
     if (documentItems.length > 0) {
       sections.push({ id: "documents", label: "Task documents", items: documentItems });
@@ -885,6 +886,7 @@ function TaskSidePanelForScope({
 
   const launcherControl = (
     <SidePanelLauncher
+      streamlined={uiRefresh}
       sections={launcherSections}
       onSelect={selectLauncherItem}
       presentation="popover"
@@ -935,7 +937,7 @@ function TaskSidePanelForScope({
 
   let content: ReactNode;
   if (!activeTab) {
-    content = <SidePanelLauncher sections={launcherSections} onSelect={selectLauncherItem} />;
+    content = <SidePanelLauncher streamlined={uiRefresh} sections={launcherSections} onSelect={selectLauncherItem} />;
   } else if (activeTab.payload.kind === "browser") {
     content = null; // Mounted below independently of the selected tab.
   } else if (activeTab.payload.kind === "plugin-panel") {

@@ -1575,6 +1575,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
   // forwarded down to the transport so the sandbox/SSH children can attach byte
   // counters without further changes here.
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   onRuntimeProgress?: RuntimeStatusSink;
   // Optional host span runner for the workspace tarball build. Only the confined
   // sandbox lane uses it: it forwards the runner to prepareCommandManagedRuntime
@@ -1670,6 +1671,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
     installCommand: input.installCommand,
     detectCommand: input.detectCommand,
     onProgress: input.onProgress,
+    onNotice: input.onNotice,
     onRuntimeProgress: input.onRuntimeProgress,
     runtimeSpan: input.runtimeSpan,
     workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,
@@ -1762,6 +1764,14 @@ function gitContextProbeFailureReason(result: Pick<RunProcessResult, "exitCode" 
   return "the probe reported no exit status";
 }
 
+const SANDBOX_GITHUB_ENV_CACHE_TTL_MS = 5 * 60_000;
+const MAX_CACHED_SANDBOX_GITHUB_ENVS = 256;
+const sandboxGitHubEnvCache = new Map<string, { discovered: Record<string, string>; cachedAtMs: number }>();
+
+export function clearSandboxGitHubExecutionEnvironmentCacheForTests(): void {
+  sandboxGitHubEnvCache.clear();
+}
+
 /** Read only execution-target Git context; never import the controller's credentials into SSH. */
 export async function prepareGitHubExecutionEnvironment(input: {
   target: AdapterExecutionTarget | null | undefined;
@@ -1794,10 +1804,24 @@ process.stdout.write("\0" + JSON.stringify(env) + "\0");
   const args = ["-e", script, input.hostCredentials ? "host" : "managed"];
   const remote = input.target?.kind === "remote" ? input.target : null;
   let discovered: Record<string, string>;
+  const sandboxInstanceId =
+    remote?.transport === "sandbox" && !remote.runnerTask
+      ? remote.sandboxLeaseAcquisition?.providerLeaseId || remote.leaseId || null
+      : null;
+  const sandboxCacheKey =
+    remote?.transport === "sandbox" && sandboxInstanceId && !input.hostCredentials
+      ? `sandbox:${remote.environmentId ?? ""}:${sandboxInstanceId}:${remote.remoteCwd}`
+      : null;
+  const cachedSandbox = sandboxCacheKey ? sandboxGitHubEnvCache.get(sandboxCacheKey) : undefined;
   if (remote?.transport === "sandbox" && remote.runnerTask) {
     if (input.hostCredentials) throw new Error("Task-only Runner environments cannot import host GitHub credentials");
     discovered = {};
+  } else if (sandboxCacheKey && cachedSandbox && Date.now() - cachedSandbox.cachedAtMs < SANDBOX_GITHUB_ENV_CACHE_TTL_MS) {
+    sandboxGitHubEnvCache.delete(sandboxCacheKey);
+    sandboxGitHubEnvCache.set(sandboxCacheKey, cachedSandbox);
+    discovered = { ...cachedSandbox.discovered };
   } else if (remote) {
+    if (sandboxCacheKey && cachedSandbox) sandboxGitHubEnvCache.delete(sandboxCacheKey);
     // A legacy SSH host may run a standalone agent binary without Node. Use
     // only the shell and Git, and emit bounded, NUL-framed environment records.
     const probe = String.raw`
@@ -1864,6 +1888,12 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
     }
     discovered.PAPERCLIP_GIT_METADATA_ROOTS = JSON.stringify([...new Set(roots)]);
     discovered.PAPERCLIP_RUNNER_NETWORK_ROOTS = JSON.stringify([...new Set(networkRoots)]);
+    if (sandboxCacheKey) {
+      while (sandboxGitHubEnvCache.size >= MAX_CACHED_SANDBOX_GITHUB_ENVS) {
+        sandboxGitHubEnvCache.delete(sandboxGitHubEnvCache.keys().next().value!);
+      }
+      sandboxGitHubEnvCache.set(sandboxCacheKey, { discovered: { ...discovered }, cachedAtMs: Date.now() });
+    }
   } else {
     const result = await promisify(execFile)(process.execPath, args, { cwd: input.cwd, timeout: 15_000, maxBuffer: 1024 * 1024 });
     try { discovered = JSON.parse(result.stdout.split("\0")[1] ?? ""); }

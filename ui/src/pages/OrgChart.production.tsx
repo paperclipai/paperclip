@@ -190,6 +190,8 @@ export function OrgChart() {
     queryKey: queryKeys.org(selectedCompanyId!),
     queryFn: () => agentsApi.org(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: orgTree, isLoading } = orgTreeQuery;
   const orgTreeView = useQueryView(orgTreeQuery);
@@ -198,6 +200,8 @@ export function OrgChart() {
     queryKey: queryKeys.agents.list(selectedCompanyId!),
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const agentMap = useMemo(() => {
