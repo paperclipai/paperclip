@@ -5,7 +5,6 @@ import { and, eq } from "drizzle-orm";
 import {
   activityLog,
   authUsers,
-  cases,
   companies,
   companyMemberships,
   createDb,
@@ -74,7 +73,6 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
     await db.delete(activityLog);
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
-    await db.delete(cases);
     await db.delete(issues);
     await db.delete(companies);
     await db.delete(instanceUserRoles);
@@ -103,13 +101,8 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
       .select({ identifier: issues.identifier })
       .from(issues)
       .where(eq(issues.companyId, companyId));
-    const caseRows = await db
-      .select({ identifier: cases.identifier })
-      .from(cases)
-      .where(eq(cases.companyId, companyId));
     return {
       issues: issueRows.map((row) => row.identifier).sort(),
-      cases: caseRows.map((row) => row.identifier).sort(),
     };
   }
 
@@ -193,17 +186,10 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
         { companyId, title: "First", issueNumber: 1, identifier: `${issuePrefix}-1` },
         { companyId, title: "Second", issueNumber: 20, identifier: `${issuePrefix}-20` },
       ]);
-      await db.insert(cases).values({
-        companyId,
-        caseNumber: 4,
-        identifier: `${issuePrefix}-C4`,
-        caseType: "decision",
-        title: "A case",
-      });
       return { companyId, issuePrefix };
     }
 
-    it("re-derives the prefix, clears the placeholder, and re-keys both identifier tables", async () => {
+    it("re-derives the prefix, clears the placeholder, and re-keys issue identifiers", async () => {
       const stackId = "stack-repair-1";
       const { companyId, issuePrefix: legacyPrefix } = await seedLegacyCompany({
         stackId,
@@ -223,7 +209,6 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
       });
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: ["ACM-1", "ACM-20"],
-        cases: ["ACM-C4"],
       });
 
       const logged = await db
@@ -242,7 +227,6 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
           issuePrefix: "ACM",
           descriptionCleared: true,
           issuesRekeyed: 2,
-          casesRekeyed: 1,
         },
       });
     });
@@ -269,7 +253,6 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
       await expect(readCompany(companyId)).resolves.toEqual(afterFirstPass);
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: ["ACM-1", "ACM-20"],
-        cases: ["ACM-C4"],
       });
       // The repair logged once, on the pass that actually changed the row.
       const logged = await db
@@ -305,7 +288,6 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
       // Nothing was re-keyed, so the identifiers keep the prefix they had.
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: ["ZEN-1", "ZEN-20"],
-        cases: ["ZEN-C4"],
       });
       const logged = await db
         .select({ id: activityLog.id })

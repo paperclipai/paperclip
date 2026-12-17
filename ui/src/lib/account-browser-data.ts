@@ -1,0 +1,158 @@
+import { hashKey, type QueryClient } from "@tanstack/react-query";
+import { queryKeys } from "./queryKeys";
+import { DEVICE_STORAGE_KEYS } from "./device-storage";
+import { QUERY_CACHE_CLEARED, QUERY_CACHE_PREFIX, REVISION_PREFIX, revokeSavedReads } from "./persisted-query-cache";
+import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./staged-issue-files";
+
+/**
+ * Account data that the UI keeps in this browser: drafts, setup state, staged
+ * task files, the saved page cache and anything else a page writes to Web
+ * Storage. It must not outlive the account that wrote it.
+ *
+ * Sign-out clears it. Sign-out can also happen where this page cannot see it
+ * (another tab or site, another device, an expired session), so the account
+ * that owns the data is recorded too. When the server reports a different
+ * account, or no account, the data is cleared before the next account can
+ * read it.
+ *
+ * The rule fails closed: every Web Storage key is account data unless it is on
+ * `DEVICE_STORAGE_KEY_PREFIXES`. A key added later is cleared unless someone
+ * deliberately lists it there.
+ *
+ * Two owners are recorded, because the data lives in two scopes. The owner in
+ * `localStorage` covers data shared by every tab. The owner in
+ * `sessionStorage` covers this tab's own data, which another tab cannot reach
+ * and therefore cannot clear.
+ */
+export const BROWSER_DATA_OWNER_KEY = "paperclip:browser-data-owner";
+export const SIGNED_OUT_OWNER = "signed-out";
+
+/**
+ * Keys that are kept: the device keys each owner module registers in
+ * `device-storage.ts`, and this module's own bookkeeping. Everything else is
+ * cleared. The saved page cache is listed because it has its own revocation
+ * protocol, which `revokeSavedReads` follows.
+ */
+export const DEVICE_STORAGE_KEY_PREFIXES: readonly string[] = [
+  ...Object.values(DEVICE_STORAGE_KEYS),
+  BROWSER_DATA_OWNER_KEY,
+  STAGED_FILES_PENDING_DELETE_KEY,
+  QUERY_CACHE_PREFIX,
+  QUERY_CACHE_CLEARED,
+  REVISION_PREFIX,
+];
+
+type StorageName = "localStorage" | "sessionStorage";
+
+function storageArea(name: StorageName): Storage | null {
+  try { return typeof window === "undefined" ? null : window[name]; } catch { return null; }
+}
+
+export const isAccountStorageKey = (key: string) =>
+  !DEVICE_STORAGE_KEY_PREFIXES.some(prefix => key.startsWith(prefix));
+
+/** Removes every account key from one storage area. */
+function clearAccountKeys(name: StorageName) {
+  const storage = storageArea(name);
+  if (!storage) return;
+  try {
+    // Read every key first: removal can reorder native Storage enumeration.
+    const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i))
+      .filter((key): key is string => key !== null && isAccountStorageKey(key));
+    for (const key of keys) storage.removeItem(key);
+  } catch {
+    // Storage can be unavailable (private windows). Nothing was saved then.
+  }
+}
+
+function read(name: StorageName, key: string): string | null {
+  try { return storageArea(name)?.getItem(key) ?? null; } catch { return null; }
+}
+
+function write(name: StorageName, key: string, value: string | null) {
+  try {
+    const storage = storageArea(name);
+    if (value === null) storage?.removeItem(key);
+    else storage?.setItem(key, value);
+  } catch { /* Storage unavailable. */ }
+}
+
+/**
+ * Clears the data every tab shares, keeping the saved pages of `keepUserId`.
+ * Web Storage is cleared, and the staged-file store's pending-delete marker
+ * written, before the first await, so callers can record the new owner right
+ * after calling this. An unconfirmed deletion is finished by the store's next
+ * open, before anything reads it.
+ */
+async function clearSharedAccountData(keepUserId: string | null, previousOwner: string | null): Promise<void> {
+  clearAccountKeys("localStorage");
+  revokeSavedReads(keepUserId, previousOwner && previousOwner !== SIGNED_OUT_OWNER ? [previousOwner] : []);
+  await deleteStagedIssueFileStore();
+}
+
+/** Sign-out: clears the account's browser data and records that no account owns it. */
+export async function clearBrowserDataForSignOut(): Promise<void> {
+  clearAccountKeys("sessionStorage");
+  write("sessionStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
+  const deleting = clearSharedAccountData(null, read("localStorage", BROWSER_DATA_OWNER_KEY));
+  write("localStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
+  await deleting;
+}
+
+/**
+ * Compares the account the server reports (`null` when signed out) with the
+ * accounts that own the stored data, and clears the data whose owner differs
+ * or is unknown. Data saved before any owner was recorded is unknown too: an
+ * earlier build may have left another account's drafts behind, so it is
+ * cleared rather than adopted. Each owner is written only after its data is
+ * cleared.
+ */
+export async function reconcileBrowserDataOwner(userId: string | null): Promise<void> {
+  const next = userId ?? SIGNED_OUT_OWNER;
+  const shared = read("localStorage", BROWSER_DATA_OWNER_KEY);
+  const tab = read("sessionStorage", BROWSER_DATA_OWNER_KEY);
+
+  if (tab !== next) clearAccountKeys("sessionStorage");
+  write("sessionStorage", BROWSER_DATA_OWNER_KEY, next);
+
+  if (shared === next) return;
+  const deleting = clearSharedAccountData(userId, shared);
+  write("localStorage", BROWSER_DATA_OWNER_KEY, next);
+  await deleting;
+}
+
+function sessionUserId(session: unknown): string | null {
+  if (!session || typeof session !== "object") return null;
+  const value = session as { user?: { id?: unknown } | null; session?: { userId?: unknown } | null };
+  const id = value.user?.id ?? value.session?.userId;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+/**
+ * Watches the session the server reports. Restored or locally written session
+ * data does not count: only a completed session read decides the owner. When
+ * another tab records a different owner, this tab clears its own data at
+ * once, because the other tab cannot reach it.
+ */
+export function startBrowserDataOwnerGuard(
+  client: QueryClient,
+  eventTarget: Window | null = typeof window === "undefined" ? null : window,
+): () => void {
+  const sessionHash = hashKey(queryKeys.auth.session);
+  const unsubscribe = client.getQueryCache().subscribe((event) => {
+    if (event.type !== "updated" || event.action.type !== "success" || event.action.manual) return;
+    if (hashKey(event.query.queryKey) !== sessionHash) return;
+    void reconcileBrowserDataOwner(sessionUserId(event.query.state.data));
+  });
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== BROWSER_DATA_OWNER_KEY || event.newValue === null) return;
+    if (read("sessionStorage", BROWSER_DATA_OWNER_KEY) === event.newValue) return;
+    clearAccountKeys("sessionStorage");
+    write("sessionStorage", BROWSER_DATA_OWNER_KEY, event.newValue);
+  };
+  eventTarget?.addEventListener("storage", onStorage);
+  return () => {
+    unsubscribe();
+    eventTarget?.removeEventListener("storage", onStorage);
+  };
+}

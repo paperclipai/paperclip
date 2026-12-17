@@ -160,6 +160,47 @@ describe("setupLiveEventsWebSocketServer", () => {
     expect(socket.listenerCount("finish")).toBe(0);
   });
 
+  it.each([
+    "/api/companies/company-1/events/ws?token=pk_agent_key",
+    "/api/companies/company-1/events/ws?token=",
+    "/api/companies/company-1/events/ws?other=1&token=pk_agent_key",
+  ])("refuses a credential in the URL query string (%s)", async (url) => {
+    const server = new EventEmitter();
+    const select = vi.fn(() => {
+      throw new Error("the agent key store must not be consulted");
+    });
+    const resolveCloudActor = vi.fn(async () => ({ userId: "cloud-user-1", companyIds: ["company-1"] }));
+    setupLiveEventsWebSocketServer(server as never, { select } as never, {
+      deploymentMode: "authenticated",
+      resolveCloudActor,
+    });
+    const socket = new FakeUpgradeSocket();
+
+    server.emit("upgrade", createUpgradeRequest({ url }), socket as unknown as Duplex, Buffer.alloc(0));
+    await flushPromises();
+    await flushPromises();
+
+    expect(socket.endedChunks[0]).toContain("400 Bad Request");
+    expect(select).not.toHaveBeenCalled();
+    expect(resolveCloudActor).not.toHaveBeenCalled();
+  });
+
+  it("keeps a query-string credential out of upgrade socket error logs", async () => {
+    const server = new EventEmitter();
+    setupLiveEventsWebSocketServer(server as never, {} as never, { deploymentMode: "authenticated" });
+    const socket = new FakeUpgradeSocket();
+
+    server.emit("upgrade", createUpgradeRequest({ url: "/api/companies/company-1/events/ws?token=pk_secret_key" }), socket as unknown as Duplex, Buffer.alloc(0));
+    socket.emitSocketError(new Error("read ECONNRESET"));
+    await flushPromises();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/api/companies/company-1/events/ws" }),
+      "live websocket upgrade socket error",
+    );
+    expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toContain("pk_secret_key");
+  });
+
   it("authorizes a cloud-proxied browser for a company in its membership scope", async () => {
     const server = new EventEmitter();
     const resolveSessionFromHeaders = vi.fn(async () => null);

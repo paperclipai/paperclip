@@ -111,6 +111,15 @@ precedence over the stored choice. Enrolled workspaces retain remote authority
 when enrollment is disabled; losing a storage prerequisite fails their admission
 instead of falling back to a controller checkout.
 
+A fresh sandbox clone of a network Git remote (`https`, `http`, `ssh`, `git`, or
+`user@host:path`) is a blobless partial clone (`--filter=blob:none`). It holds all
+commits and trees but only the file contents that its checkout needs, so a large
+history does not use the sandbox's per-command Git storage budget. Git fetches
+other file contents from the origin when a command needs them. Agent commands
+get the run's GitHub credential for these fetches through the managed launcher
+(see `doc/execution-github-identity.md`). Snapshots keep the promisor remote. A local path or `file://`
+origin is cloned in full, because a snapshot cannot keep a machine-local promisor.
+
 After enrollment, roll back only to binaries that understand the same remote
 workspace authority and saved-version format. Older local-only binaries are
 unsupported rollback targets.
@@ -368,6 +377,17 @@ environment cannot serve, the refusal names that storage and environment and
 ends the run `configuration_incomplete` (reason
 `project_storage_environment_incompatible`). See
 [project-environment-compatibility.md](project-environment-compatibility.md).
+
+A workspace already saved in remote storage stays there. Only a Paperclip
+Runner agent in a sandbox environment, or a supported agent in an SSH
+environment, can restore and save it. When the task's agent now runs in another
+environment (for example, it moved to a plugin computer), preparation refuses
+the run before any workspace or environment work and ends it
+`configuration_incomplete` (reason `remote_workspace_environment_incompatible`).
+The saved workspace and the task's binding to it are unchanged. The task
+notice asks the owner to assign the task to an agent that can use the saved
+workspace, or to change the agent's environment. Run-failure reporting skips
+this pre-dispatch outcome.
 
 A replacement controller reconstructs an active remote agent-directory cache
 from the registered sandbox, including unsaved files. The remote directory,

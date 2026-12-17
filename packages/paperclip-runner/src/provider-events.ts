@@ -487,11 +487,15 @@ function withBoundedAcpMeta<T extends AcpRuntimeEventShape>(event: T): T {
  * title as the literal `tool call`, so consumers must restore lifecycle
  * identity before translating the event into a durable protocol record.
  */
-/** Grok omits message IDs. A tool boundary ends its preceding output segment.
- * Thoughts never become output and tool progress cannot fragment output chunks.
- * Create one normalizer per turn; native IDs, when present, remain authoritative.
+/** ACPX harnesses such as Grok and Antigravity omit message IDs on streamed
+ * output chunks. A tool boundary ends the preceding output segment so pre-tool
+ * commentary stays distinct from the post-tool answer. Thoughts never become
+ * output and tool progress cannot fragment output chunks. Create one normalizer
+ * per turn; native IDs, when present, remain authoritative.
  */
-export function createGrokMessageNormalizer<T extends AcpRuntimeEventShape>(): (event: T) => T {
+export function createAcpxToolBoundaryMessageNormalizer<T extends AcpRuntimeEventShape>(
+  prefix: string,
+): (event: T) => T {
   let segment = 0;
   let hasOutput = false;
   let boundary = false;
@@ -500,8 +504,12 @@ export function createGrokMessageNormalizer<T extends AcpRuntimeEventShape>(): (
     if (event.type !== "text_delta" || event.stream === "thought" || event.tag === "agent_thought_chunk") return event;
     if (boundary) { segment += 1; boundary = false; }
     hasOutput = true;
-    return { ...event, messageId: event.messageId || `grok-output-${segment}` };
+    return { ...event, messageId: event.messageId || `${prefix}-output-${segment}` };
   };
+}
+
+export function createGrokMessageNormalizer<T extends AcpRuntimeEventShape>(): (event: T) => T {
+  return createAcpxToolBoundaryMessageNormalizer<T>("grok");
 }
 
 export function createAcpxToolEventNormalizer<
@@ -1476,6 +1484,9 @@ export function canonicalProviderEventsFromOpenCodePart(
   const nativeStatus = text(state.status).toLowerCase().replaceAll("_", "-");
   const status = canonicalStatus(state.status, "running");
   if (["tool", "tool-call", "tool_call", "bash", "command"].includes(type)) {
+    const toolStatus = status === "failed" && record(state.metadata).interrupted === true
+      ? "interrupted"
+      : status;
     const tool = canonicalOpenCodeDisplayToolName(
       text(part.tool, text(part.name, type)),
       text(part.callID, text(part.callId)),
@@ -1509,11 +1520,11 @@ export function canonicalProviderEventsFromOpenCodePart(
       target: null,
       namespace: null,
       readOnly: /read|search|grep|find|list|glob/i.test(tool),
-      status,
+      status: toolStatus,
       durationMs: integer(state.time),
       exitCode: openCodeToolExitCode(part, state),
       progress:
-        status === "running" ? text(state.title).slice(0, 4000) || null : null,
+        toolStatus === "running" ? text(state.title).slice(0, 4000) || null : null,
       ...boundedOutput(
         output,
         outputOwner ? omittedProviderText(...outputOwner) : null,
@@ -1522,7 +1533,7 @@ export function canonicalProviderEventsFromOpenCodePart(
     const eventType =
       nativeStatus === "pending"
         ? "tool.execution.started"
-        : status === "running"
+        : toolStatus === "running"
           ? "tool.execution.progressed"
           : "tool.execution.completed";
     return [{ eventType, payload, itemId }];

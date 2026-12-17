@@ -1,3 +1,4 @@
+import { uiRefresh } from "@/lib/ui-refresh";
 import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
@@ -5,7 +6,7 @@ import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
 import { useQueryView } from "@/components/QueryView";
 import { useTaskBrowsers } from "@/hooks/useTaskBrowsers";
-import { taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
+import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { PluginSlotMount } from "@/plugins/slots";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
 import {
@@ -23,6 +24,7 @@ import {
   isArtifactReviewDocumentKey,
   type Issue,
   type IssueDocument,
+  type IssueDocumentSummary,
 } from "@paperclipai/shared";
 import {
   Globe,
@@ -109,6 +111,16 @@ export interface TaskSidePanelProps {
   pluginPanelsLoading?: boolean;
   openedPluginPanelKeys?: Set<string>;
   dismissedPluginPanelKeys?: Set<string>;
+  /** Explicit user request to dock a plugin view into the side panel. */
+  openPluginPanelRequest?: { panelId: string; requestId: number } | null;
+  onPluginPanelRequestHandled?: (requestId: number) => void;
+  /** Explicit user request to return a docked plugin tab to inline chat without closing the remote resource. */
+  closePluginPanelRequest?: { panelId: string; requestId: number } | null;
+  onClosePluginPanelRequestHandled?: (requestId: number) => void;
+  /** Whether the side panel container is currently visible; hidden panels unmount plugin views so inline chat can own them exclusively. */
+  visible?: boolean;
+  /** Reports which plugin panel tab is currently active inside this mounted side panel. */
+  onActivePluginPanelChange?: (panelId: string | null) => void;
   openBrowserId?: string | null;
   onBrowserOpened?: () => void;
   accountScope: string;
@@ -116,6 +128,7 @@ export interface TaskSidePanelProps {
   issueLinkState?: unknown;
   onAddSubIssue?: () => void;
   onUpdate: (data: Record<string, unknown>) => void;
+  onFocusExecutionDecision?: () => void;
   inline?: boolean;
   mobile?: boolean;
   hasActiveRun?: boolean;
@@ -186,7 +199,7 @@ function useTaskSidePanelFileRouting() {
   const state = useMemo(() => readFileViewerStateFromSearch(location.search), [location.search]);
   const browseState = useMemo(() => readBrowseStateFromSearch(location.search), [location.search]);
   const navigateSearch = useCallback((nextSearch: string, replace = false) => {
-    if (!shouldNavigateFileViewerSearch(nextSearch, location.search)) return;
+    if (!shouldNavigateFileViewerSearch(nextSearch, location.search, location.pathname)) return;
     navigate(
       { pathname: location.pathname, hash: location.hash, search: nextSearch },
       { ...FILE_VIEWER_NAVIGATE_OPTIONS, replace, state: location.state },
@@ -268,6 +281,12 @@ function TaskSidePanelForScope({
   pluginPanelsLoading = false,
   openedPluginPanelKeys,
   dismissedPluginPanelKeys,
+  openPluginPanelRequest,
+  onPluginPanelRequestHandled,
+  closePluginPanelRequest,
+  onClosePluginPanelRequestHandled,
+  visible = true,
+  onActivePluginPanelChange,
   openBrowserId,
   onBrowserOpened,
   issue,
@@ -277,6 +296,7 @@ function TaskSidePanelForScope({
   issueLinkState,
   onAddSubIssue,
   onUpdate,
+  onFocusExecutionDecision,
   inline = false,
   mobile = false,
   hasActiveRun = false,
@@ -313,8 +333,6 @@ function TaskSidePanelForScope({
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
-  const { data: documentsData } = useIssueDocuments(issue.id);
-  const documents = documentsData ?? EMPTY_ISSUE_DOCUMENTS;
   const { data: planDocument } = useIssuePlanDocument(issue.id);
   const restoredRef = useRef(
     readTaskSidePanelState(accountScope, issue.companyId, issue.id, fileTabsEnabled),
@@ -336,8 +354,10 @@ function TaskSidePanelForScope({
   const handledDocumentRequestRef = useRef<number | undefined>(undefined);
   const initialState = useMemo(() => {
     const restored = restoredRef.current?.state;
+    // The coordinator panel opens empty on demand, except a chat opens on
+    // the tasks from that conversation.
     let tabs = coordinatorWorkspaceEnabled
-      ? restoredRef.current?.userInteracted ? restored?.tabs ?? [] : []
+      ? restoredRef.current?.userInteracted ? restored?.tabs ?? [] : conversationAgentId ? [taskPanelAgentTasksTab()] : []
       : restored?.tabs ?? (conversationAgentId
       ? [taskPanelAgentTasksTab()]
       : issue.conversationAgentId ? [taskPanelArtifactsTab()] : [taskPanelPropertiesTab()]);
@@ -378,6 +398,22 @@ function TaskSidePanelForScope({
     });
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
+  const needsFullDocumentsFallback =
+    issue.documentSummaries === undefined &&
+    (visible || inline) &&
+    Boolean(
+      launcherOpen ||
+        !controller.activeTabId ||
+        documentDeepLink ||
+        controller.tabs.some((tab) => tab.payload.kind === "issue-document" || tab.payload.kind === "artifacts"),
+    );
+  const { data: documentsData } = useIssueDocuments(issue.id, { enabled: needsFullDocumentsFallback });
+  const documents: readonly IssueDocumentSummary[] =
+    documentsData ?? issue.documentSummaries ?? EMPTY_ISSUE_DOCUMENTS;
+  const fullDocumentByKey = useMemo(
+    () => new Map((documentsData ?? []).map((document) => [document.key, document])),
+    [documentsData],
+  );
   const localOpenedPluginPanels = useRef(new Set<string>());
   const openedPluginPanels = openedPluginPanelKeys ?? localOpenedPluginPanels.current;
   const localDismissedPluginPanels = useRef(new Set<string>());
@@ -417,6 +453,39 @@ function TaskSidePanelForScope({
   }, [openBrowserId, controller.activeTabId, onBrowserOpened, accountScope, issue.companyId, issue.id, fileTabsEnabled]);
   const activeTab = controller.tabs.find((tab) => tab.id === controller.activeTabId) ?? null;
   const activeKind = activeTab?.payload.kind;
+  const activePluginPanelId = activeKind === "plugin-panel" ? activeTab?.id ?? null : null;
+  const mountedPluginPanelId = visible ? activePluginPanelId : null;
+  useLayoutEffect(() => {
+    if (!onActivePluginPanelChange || !mountedPluginPanelId) return;
+    onActivePluginPanelChange(mountedPluginPanelId);
+    return () => onActivePluginPanelChange(null);
+  }, [onActivePluginPanelChange, mountedPluginPanelId]);
+  const handledOpenPluginPanelRequestRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!openPluginPanelRequest || handledOpenPluginPanelRequestRef.current === openPluginPanelRequest.requestId) return;
+    const panel = pluginPanels.find((candidate) => taskPluginPanelId(candidate) === openPluginPanelRequest.panelId);
+    if (!panel) {
+      if (!pluginPanelsLoading) {
+        handledOpenPluginPanelRequestRef.current = openPluginPanelRequest.requestId;
+        onPluginPanelRequestHandled?.(openPluginPanelRequest.requestId);
+      }
+      return;
+    }
+    handledOpenPluginPanelRequestRef.current = openPluginPanelRequest.requestId;
+    if (coordinatorWorkspaceEnabled) userInteractedRef.current = true;
+    setLauncherOpen(false);
+    controller.openTab(taskPanelPluginTab(panel));
+    onPluginPanelRequestHandled?.(openPluginPanelRequest.requestId);
+  }, [openPluginPanelRequest, pluginPanels, pluginPanelsLoading, coordinatorWorkspaceEnabled, controller.openTab, onPluginPanelRequestHandled]);
+  const handledClosePluginPanelRequestRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!closePluginPanelRequest || handledClosePluginPanelRequestRef.current === closePluginPanelRequest.requestId) return;
+    handledClosePluginPanelRequestRef.current = closePluginPanelRequest.requestId;
+    if (controller.tabs.some((tab) => tab.id === closePluginPanelRequest.panelId)) {
+      controller.closeTab(closePluginPanelRequest.panelId);
+    }
+    onClosePluginPanelRequestHandled?.(closePluginPanelRequest.requestId);
+  }, [closePluginPanelRequest, controller.tabs, controller.closeTab, onClosePluginPanelRequestHandled]);
   const showsArtifact = activeKind === "artifacts" || activeKind === "issue-document"
     || activeKind === "attachment" || activeKind === "workspace-file" || activeKind === "skill";
   useLayoutEffect(() => {
@@ -614,7 +683,7 @@ function TaskSidePanelForScope({
     const tab = controller.tabs.find((candidate) => candidate.id === tabId);
     if (tab?.payload.kind === "plugin-panel") {
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === tabId);
-      if (panel) dismissedPluginPanels.add(pluginPanelKey(panel));
+      if (panel) { dismissedPluginPanels.add(pluginPanelKey(panel)); notifyTaskPluginPanelClosed(panel, issue.id); }
     }
     controller.closeTab(tabId);
     if (tabId === controller.activeTabId && (tab?.payload.kind === "workspace-file" || tab?.payload.kind === "files-browser")) {
@@ -700,7 +769,7 @@ function TaskSidePanelForScope({
         })),
     ];
     const sections: SidePanelLauncherSection[] = [
-      { id: "open", label: "Open", items: primary },
+      { id: "open", label: uiRefresh ? undefined : "Open", items: primary },
     ];
     if (documentItems.length > 0) {
       sections.push({ id: "documents", label: "Task documents", items: documentItems });
@@ -769,6 +838,7 @@ function TaskSidePanelForScope({
 
   const launcherControl = (
     <SidePanelLauncher
+      streamlined={uiRefresh}
       sections={launcherSections}
       onSelect={selectLauncherItem}
       presentation="popover"
@@ -819,12 +889,12 @@ function TaskSidePanelForScope({
 
   let content: ReactNode;
   if (!activeTab) {
-    content = <SidePanelLauncher sections={launcherSections} onSelect={selectLauncherItem} />;
+    content = <SidePanelLauncher streamlined={uiRefresh} sections={launcherSections} onSelect={selectLauncherItem} />;
   } else if (activeTab.payload.kind === "browser") {
     content = null; // Mounted below independently of the selected tab.
   } else if (activeTab.payload.kind === "plugin-panel") {
     const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === activeTab.id);
-    content = panel ? (
+    content = panel && visible ? (
       <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: "agent" }} />
     ) : null;
   } else if (activeTab.payload.kind === "properties") {
@@ -835,6 +905,7 @@ function TaskSidePanelForScope({
         issueLinkState={issueLinkState}
         onAddSubIssue={onAddSubIssue}
         onUpdate={onUpdate}
+        onFocusExecutionDecision={onFocusExecutionDecision}
         inline={inline}
         hasActiveRun={hasActiveRun}
         externalObjects={externalObjects}
@@ -888,7 +959,7 @@ function TaskSidePanelForScope({
         revisionId={revisionId}
         documentIssueId={documentIssueId}
         currentIssueId={issue.id}
-        initialDocument={!documentIssueId || documentIssueId === issue.id ? documentByKey.get(documentKey) : undefined}
+        initialDocument={!documentIssueId || documentIssueId === issue.id ? fullDocumentByKey.get(documentKey) : undefined}
       />
     );
     content = showDocumentSourceTask ? (

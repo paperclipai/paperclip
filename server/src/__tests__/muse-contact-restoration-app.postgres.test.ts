@@ -77,7 +77,7 @@ describe.skipIf(!databaseUrl).each(["permission", "lifecycle"] as const)("normal
   function classifyInvitationFailure(status: number, body: unknown) {
     const parsed = z.object({ error: z.string().optional() }).safeParse(body);
     const fixed = [
-      { message: "Board access required", code: "board_access_required" },
+      { message: "User access required", code: "board_access_required" },
       { message: "User does not have access to this company", code: "company_access_denied" },
       { message: "User does not have active company access", code: "active_company_access_required" },
       { message: "Viewer access is read-only", code: "viewer_read_only" },

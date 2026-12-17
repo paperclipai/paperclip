@@ -34,7 +34,14 @@ export interface UpdateIssueContext {
  * second comment or interrupt twice. Updates with any of these never resend
  * on their own.
  */
-const NON_REPLAYABLE_FIELDS = ["comment", "interrupt", "attachmentIds", "reopen"] as const;
+const NON_REPLAYABLE_FIELDS = [
+  "comment",
+  "interrupt",
+  "attachmentIds",
+  "reopen",
+  "expectedExecutionStageId",
+  "expectedExecutionStageAttemptId",
+] as const;
 
 /** True when sending this update twice has the same effect as once. */
 export function isReplayableIssueUpdate(data: Record<string, unknown>): boolean {
@@ -99,6 +106,36 @@ export function applyOptimisticIssueUpdate(
     }
   }
   return rollback;
+}
+
+export function startConfirmedIssueTextRead(
+  queryClient: QueryClient,
+  issue: Pick<Issue, "id" | "identifier" | "companyId">,
+  field: "title" | "description",
+) {
+  const refs = new Set([issue.id, issue.identifier].filter((ref): ref is string => Boolean(ref)));
+  const cachedCopies = () => [["issues", "detail"], ["issues", issue.companyId]]
+    .flatMap((queryKey) => queryClient.getQueryCache().findAll({ queryKey }));
+  const textIn = (data: unknown) => {
+    let text: string | null | undefined;
+    mapIssuesInQueryData(data, refs, (cached) => {
+      text = cached[field];
+      return cached;
+    });
+    return text;
+  };
+  const textAtStart = new Map(cachedCopies().map((query) => [query, textIn(query.state.data)]));
+
+  return (confirmedText: string | null) => {
+    for (const query of cachedCopies()) {
+      const { data, dataUpdatedAt, isInvalidated } = query.state;
+      if (!textAtStart.has(query) || textIn(data) !== textAtStart.get(query)) continue;
+      const next = mapIssuesInQueryData(data, refs, (cached) => ({ ...cached, [field]: confirmedText }));
+      if (next === data) continue;
+      query.setData(next, { updatedAt: dataUpdatedAt, manual: true });
+      if (isInvalidated) query.invalidate();
+    }
+  };
 }
 
 /**
@@ -206,7 +243,15 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
         ...[...refs].map((ref) => queryClient.cancelQueries({ queryKey: queryKeys.issues.detail(ref) })),
         ...(companyId ? [queryClient.cancelQueries({ queryKey: queryKeys.issues.list(companyId) })] : []),
       ]);
-      return { refs, rollback: data.status === "cancelled" ? [] : applyOptimisticIssueUpdate(queryClient, companyId, refs, data) };
+      return {
+        refs,
+        rollback:
+          data.status === "cancelled" ||
+          data.expectedExecutionStageId !== undefined ||
+          data.expectedExecutionStageAttemptId !== undefined
+            ? []
+            : applyOptimisticIssueUpdate(queryClient, companyId, refs, data),
+      };
     },
     onSuccess: (result: IssueUpdateResponse, variables: UpdateIssueVariables) => {
       onSuccess?.(result, variables);

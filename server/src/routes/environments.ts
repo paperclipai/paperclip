@@ -1,3 +1,4 @@
+import { withoutLeaseErrorForSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { assertEnvironmentVariablesNotProtected } from "../services/protected-environment-keys.js";
 import type { Db } from "@paperclipai/db";
@@ -60,6 +61,7 @@ import {
   assertAgentsReadyForEnvironmentChange,
 } from "../services/plugin-environment-driver.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
+import { listPluginLoginTargets } from "../services/login-environment.js";
 import { assertBoard, assertBoardOrgAccess, boardAccessRequired, getActorInfo } from "./authz.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
@@ -391,7 +393,7 @@ export function environmentRoutes(
   function assertCanAccessInstanceEnvironments(req: Request) {
     if (req.actor.type === "agent") throw boardAccessRequired(req);
     if (req.actor.type !== "board") {
-      throw forbidden("Instance environment management is restricted to board operators");
+      throw forbidden("Instance environment management is restricted to users");
     }
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     throw forbidden("Instance admin access required");
@@ -401,7 +403,7 @@ export function environmentRoutes(
     assertBoardOrgAccess(req);
   }
 
-  function assertCustomImageCompanyAccess(req: Request, companyId: string) {
+  function assertEnvironmentCompanyAccess(req: Request, companyId: string) {
     assertBoard(req);
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     const allowedCompanies = req.actor.companyIds ?? [];
@@ -522,7 +524,7 @@ export function environmentRoutes(
         ? req.query.companyId.trim()
         : null;
     if (queryCompanyId) {
-      assertCustomImageCompanyAccess(req, queryCompanyId);
+      assertEnvironmentCompanyAccess(req, queryCompanyId);
       return queryCompanyId;
     }
     if (req.actor.type === "board" && req.actor.companyIds?.length === 1) {
@@ -531,7 +533,7 @@ export function environmentRoutes(
     const companyIds = await instanceSettings.listCompanyIds();
     if (companyIds.length === 1 && companyIds[0]) {
       const companyId = companyIds[0];
-      assertCustomImageCompanyAccess(req, companyId);
+      assertEnvironmentCompanyAccess(req, companyId);
       return companyId;
     }
     throw unprocessable("companyId query parameter is required for environment customImage setup.");
@@ -543,7 +545,7 @@ export function environmentRoutes(
   ): Promise<string> {
     const metadataCompanyId = readCustomImageSetupSessionCompanyId(session);
     if (metadataCompanyId) {
-      assertCustomImageCompanyAccess(req, metadataCompanyId);
+      assertEnvironmentCompanyAccess(req, metadataCompanyId);
       return metadataCompanyId;
     }
     return await resolveCustomImageCompanyId(req);
@@ -820,8 +822,18 @@ export function environmentRoutes(
         ])),
       },
     );
-    res.json({ ...capabilities, loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
-      `${driver.pluginKey}:${driver.driverKey}`, { supportsLoginPty: driver.supportsLoginPty === true, supportsCodexLogin: driver.supportsCodexLogin === true },
+    let pluginLoginTargets;
+    if (loginDrivers.some(driver => driver.loginDriverPreference)) {
+      const companyId = req.params.companyId as string;
+      assertEnvironmentCompanyAccess(req, companyId);
+      pluginLoginTargets = await listPluginLoginTargets(db, companyId, loginDrivers);
+    }
+    res.json({ ...capabilities, ...(pluginLoginTargets && { pluginLoginTargets }), loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
+      `${driver.pluginKey}:${driver.driverKey}`, {
+        supportsLoginPty: driver.supportsLoginPty === true,
+        loginAdapters: driver.loginAdapters,
+        ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
+      },
     ])) });
   });
 
@@ -1166,7 +1178,7 @@ export function environmentRoutes(
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
     });
-    res.json(leases);
+    res.json(leases.map((lease) => withoutLeaseErrorForSupportSession(req.actor, lease)));
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
@@ -1176,7 +1188,7 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment lease not found" });
       return;
     }
-    res.json(lease);
+    res.json(withoutLeaseErrorForSupportSession(req.actor, lease));
   });
 
   router.patch("/environments/:id", validate(updateEnvironmentSchema), async (req, res) => {
@@ -1523,7 +1535,7 @@ export function environmentRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCanAccessInstanceEnvironments(req);
-      if (req.body.driver === "sandbox") {
+      if (req.body.driver === "sandbox" || req.body.driver === "ssh") {
         await assertCanReadSecretsForDraftProbe(req, companyId);
       }
       const actor = getActorInfo(req);

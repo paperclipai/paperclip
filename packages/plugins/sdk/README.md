@@ -42,7 +42,7 @@ pnpm add @paperclipai/plugin-sdk
 The SDK is stable enough for local development and first-party examples, but the runtime deployment model is still early.
 
 - Plugin workers and plugin UI should both be treated as trusted code today.
-- Plugin UI bundles run as same-origin JavaScript inside the main Paperclip app. They can call ordinary Paperclip HTTP APIs with the board session, so manifest capabilities are not a frontend sandbox.
+- Plugin UI bundles run as same-origin JavaScript inside the main Paperclip app. They can call ordinary Paperclip HTTP APIs with the signed-in user's session, so manifest capabilities are not a frontend sandbox.
 - Local-path installs and the repo example plugins are development workflows. They assume the plugin source checkout exists on disk.
 - For deployed plugins, publish an npm package and install that package into the Paperclip instance at runtime.
 - The current host runtime expects a writable filesystem, `npm` available at runtime, and network access to the package registry used for plugin installation.
@@ -176,6 +176,8 @@ installations get them through an install of that connector.
 **Agents:** `ctx.agents.invoke(agentId, companyId, opts)` for one-shot invocation. `ctx.agents.sessions` for two-way chat: `create`, `list`, `sendMessage` (with streaming `onEvent` callback), `close`. See the [Plugin Authoring Guide](../../doc/plugins/PLUGIN_AUTHORING_GUIDE.md#agent-sessions-two-way-chat) for details.
 
 **Jobs:** Declare in `manifest.jobs` with `jobKey`, `displayName`, `schedule` (cron). Register handler with `ctx.jobs.register(jobKey, fn)`. **Webhooks:** Declare in `manifest.webhooks` with `endpointKey`; handle in `onWebhook(input)`. **State:** `ctx.state.get/set/delete(scopeKey)`; scope kinds: `instance`, `company`, `project`, `project_workspace`, `agent`, `issue`, `goal`, `run`.
+
+`ctx.state.get` returns `null` for both a missing key and a stored JSON `null`. Plugins cannot use this result to tell these cases apart.
 
 **Trusted local folders:** Declare `manifest.localFolders[]` and the `local.folders` capability when a plugin needs an operator-configured company-scoped folder. Use `ctx.localFolders.configure()`, `status()`, `readText()`, and `writeTextAtomic()` instead of resolving arbitrary filesystem paths yourself. The host validates absolute roots, read/write access, required relative folders/files, traversal attempts, symlink escapes, and writes through temp-file-plus-rename atomic replacement.
 
@@ -336,6 +338,7 @@ the task is idle. An optional activity mapping also opens it automatically:
 ```ts
 taskSidePanel: {
   availabilityPath: "/agents/:entityId/view/availability",
+  closePath: "/agents/:entityId/view/close",
   activation: { namespace: "example.runtime", activityKey: "desktop.used" },
 }
 ```
@@ -345,6 +348,18 @@ Declare the exact availability path as a board-only GET API route with
 namespace/activity pair to installed agent detail tabs. Runner knows no plugin
 or UI slot. Declarations without `activation` support manual task-panel selection.
 Activity controls automatic opening and grants no access permission.
+
+Core mounts only the active task panel tab, and it unmounts a plugin view in
+the same way when the person switches tabs or closes the tab. To release a
+resource when the person closes the tab, declare an optional `closePath`. Core
+then sends a POST to that path, with `:entityId` replaced by the agent ID and
+the same `runId` and `issueId` query parameters as the availability request.
+When no run is active, Core leaves out `runId`. Core sends the request when the
+person closes the tab, also when the tab is not the active tab. Core does not
+send it when the person switches tabs or leaves the task, or when Core removes
+the tab because the view is no longer available. Core does not wait for the
+response and ignores failures. Declare the exact close path as a board-only
+POST API route with `companyResolution: { from: "agent", param: "entityId" }`.
 
 #### Runtime activity recording
 
@@ -731,7 +746,7 @@ addition to `issue.comments.create`. The host independently verifies that
 applying the comment — a plugin cannot forge attribution to an arbitrary or
 inactive user id. When the issue has a non-terminal status and an assigned
 agent, a human-attributed comment also wakes that assignee, the same way a
-board user's comment does in the web app.
+user's comment does in the web app.
 
 Required capabilities:
 
@@ -1607,6 +1622,25 @@ existing permissions. This capability is for trusted execution infrastructure,
 not agent-facing tools or UI. Never expose or persist it. See
 [GitHub identity](../../../doc/execution-github-identity.md#project-authorization-for-background-repository-work).
 
+## Supported adapters
+
+A Runner task driver (`kind: "environment_driver"` with `supportsTasks: true`)
+declares the adapters it runs in `supportedAdapters`, for example
+`["claude_local", "codex_local", "grok_local"]`. Support is all or nothing.
+Listing an adapter means the driver runs it, with the `onEnvironmentTask`,
+`onEnvironmentAcquireLease` and `onEnvironmentReleaseLease` hooks, and, when
+Paperclip has a sign-in for that adapter, hosts the whole sign-in: the login PTY
+hooks, plus `onLoginPtyReadCredential` when the sign-in saves a credential file
+(Codex and Grok today). The manifest is rejected when it lists such an adapter
+without `supportsLoginPty` and `creationOperationVersion: 1`. When the running
+worker lacks a method an adapter needs, Core removes that adapter from the
+driver and logs it; it never offers the adapter's runs without its sign-in.
+Core refuses to save or run an unlisted adapter on the driver.
+
+A driver that omits `supportedAdapters` keeps the earlier behavior: any Runner
+harness, Claude sign-in, and Codex sign-in when the worker reads credentials
+back.
+
 ## Login on an existing computer
 
 A driver can use the existing login PTY hooks for a login on a saved agent's
@@ -1622,9 +1656,11 @@ A provider that retries delivery must retain the input identity and bytes, and
 reject reuse of the identity with different input. A failed input call ends the
 Core login; Core does not silently replay an unconfirmed write.
 
-Providers can implement `onLoginPtyReadCredential` to export the fixed Codex
-credential artifact for a bound login lease. The result is
-`{ kind: "codex-auth-json", authJson }`; the request accepts no path or command.
+Providers implement `onLoginPtyReadCredential` to export the credential file
+that a completed sign-in saved in a bound login lease. Core calls it with the
+lease's `loginCommandKey` for sign-ins that save a file. The result is
+`{ kind: "auth-file", content }`, the provider's file as written; the request
+accepts no path or command.
 The worker advertises this optional method only when the hook exists. The host
 must check that method before using this read path, enforce a size limit, and
 keep credential bytes out of logs and public session responses. Existing sandbox

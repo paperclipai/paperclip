@@ -1,4 +1,5 @@
 import { instanceSettingsService } from "./instance-settings.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
 import { nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
 import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
 import type { McpWakeAdmission } from "./public-mcp/wake-admission.js";
@@ -29,6 +30,7 @@ import { idleDecisionHistoryChecks } from "./decision-idle-proof.js";
 import { idleWorkspaceHistoryChecks } from "./workspace-history-idle-proof.js";
 import { idleMcpHistoryChecks } from "./public-mcp/idle-history-proof.js";
 import { idleExternalAgentHistoryChecks } from "../modules/external-agents/index.js";
+import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
 
 export const completedHistoryChecks = [
   ...idleChatHistoryChecks, ...idleToolActionHistoryChecks, ...idleBrowserHistoryChecks,
@@ -158,12 +160,14 @@ const WORK_CHECKS = [
   // retry after immediate evaluation failed before creating a review/run.
   workCheck("issue_watchdogs", `SELECT 1 FROM issue_watchdogs WHERE status <> 'disabled'`),
   workCheck("workspace_operations", `SELECT 1 FROM workspace_operations WHERE status NOT IN ('succeeded', 'failed', 'cancelled')`),
-  // A local directory has no independent worker. Keep unfamiliar providers,
+  // A local directory or proved saved remote workspace has no independent worker.
+  // Keep unfamiliar providers,
   // runtime/command configuration, reopen fences and due cleanup awake. Runs,
   // operations, runtime services, retained leases and backup work are checked
   // separately; inspecting the row never deletes or shortens retained data.
   workCheck("execution_workspaces", `SELECT 1 FROM execution_workspaces w WHERE (
-    w.provider_type IN ('local_fs', 'git_worktree')
+    (w.provider_type IN ('local_fs', 'git_worktree')
+      OR (w.provider_type = 'cloud_sandbox' AND (${passiveRemoteWorkspace("w")})))
     AND w.strategy_type IN ('project_primary', 'git_worktree')
     AND w.mode IN ('inherit', 'shared_workspace', 'isolated_workspace', 'operator_branch', 'reuse_existing', 'agent_default')
     AND w.status IN ('active', 'idle', 'in_review', 'archived')
@@ -210,6 +214,16 @@ const WORK_CHECKS = [
   workCheck("issue_recovery_actions", `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled')
     AND (${passiveBoardRecovery('a')}) IS NOT TRUE`),
   workCheck("status_cards", `SELECT 1 FROM status_cards WHERE archived_at IS NULL`),
+  workCheck("coordination_deadlines", `SELECT 1 FROM record_requirements rr
+    JOIN companies c ON c.id = rr.company_id
+    WHERE c.status = 'active' AND rr.next_eval_at IS NOT NULL
+    UNION ALL
+    SELECT 1 FROM routine_event_triggers t
+    JOIN companies c ON c.id = t.company_id
+    JOIN routines r ON r.id = t.routine_id
+    WHERE c.status = 'active' AND t.enabled = true AND r.status = 'active'
+      AND (t.next_flush_at IS NOT NULL OR EXISTS (
+        SELECT 1 FROM routine_trigger_event_buffer b WHERE b.trigger_id = t.id))`),
   workCheck("external_objects", `SELECT 1 FROM external_objects WHERE NOT is_terminal OR next_refresh_at IS NOT NULL`),
   // Login history keeps its provider reference after teardown. A terminal
   // label alone is insufficient: require a finished, unclaimed session and
@@ -457,6 +471,15 @@ export async function readIdleSleepSafety(
         WHERE ${companyHoldMismatch()}`));
       checks.push(workCheck("heartbeat_runs.budget_cancellation", pendingBudgetRunCancellationExistsQuery()));
       checks.push(workCheck("native_response_presentation", nativeResponsePresentationPendingQuery()));
+      // A sibling controller process (such as a worker in a multi-process
+      // deployment) may hold stamped or in-flight work before its durable write
+      // commits. Its lease_expires_at is extended into the future only while it
+      // holds work; current-boot, idle/expired, stopped, and fenced rows do not block.
+      checks.push(workCheck("controller_instances.peer_active_lease", sql`SELECT 1 FROM controller_instances
+        WHERE boot_id <> ${currentControllerBootId()}
+          AND stopped_at IS NULL
+          AND fenced_at IS NULL
+          AND lease_expires_at > now()`));
       // Only the current worker's owned runtime drain can exempt a plugin.
       // Missing workers, old SDKs, and newly installed plugins still block.
       checks.push(workCheck("plugins", quietPlugins.length === 0

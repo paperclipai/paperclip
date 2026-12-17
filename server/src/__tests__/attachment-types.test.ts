@@ -7,6 +7,7 @@ import {
   isInlineAttachmentContentType,
   matchesContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_RECORD_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
   parseAllowedTypes,
@@ -110,6 +111,9 @@ describe("matchesContentType", () => {
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "application/vnd.oasis.opendocument.text",
+      "application/vnd.oasis.opendocument.spreadsheet",
+      "application/vnd.oasis.opendocument.presentation",
     ]) {
       expect(matchesContentType(contentType, [...DEFAULT_ALLOWED_TYPES])).toBe(true);
     }
@@ -164,6 +168,18 @@ describe("inferOfficeAttachmentContentTypeFromFilename", () => {
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.doc")).toBe("application/msword");
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.xls")).toBe("application/vnd.ms-excel");
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.ppt")).toBe("application/vnd.ms-powerpoint");
+  });
+
+  it("infers OpenDocument content types from filenames", () => {
+    expect(inferOfficeAttachmentContentTypeFromFilename("notes.odt")).toBe(
+      "application/vnd.oasis.opendocument.text",
+    );
+    expect(inferOfficeAttachmentContentTypeFromFilename("Budget.ODS")).toBe(
+      "application/vnd.oasis.opendocument.spreadsheet",
+    );
+    expect(inferOfficeAttachmentContentTypeFromFilename("deck.odp")).toBe(
+      "application/vnd.oasis.opendocument.presentation",
+    );
   });
 
   it("does not infer unknown extensions", () => {
@@ -229,6 +245,8 @@ describe("formatAttachmentSize", () => {
   it("renders the default deployment cap as a round megabyte figure", () => {
     expect(MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
     expect(formatAttachmentSize(MAX_ATTACHMENT_BYTES)).toBe("10 MB");
+    expect(MAX_RECORD_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(formatAttachmentSize(MAX_RECORD_ATTACHMENT_BYTES)).toBe("1 GB");
   });
 
   it("keeps one decimal place for fractional sizes and drops a trailing .0", () => {

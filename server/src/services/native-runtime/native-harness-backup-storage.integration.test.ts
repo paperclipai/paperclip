@@ -515,12 +515,11 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await f.db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: {
       schema: "paperclip.remote-termination.v1", companyId: f.companyId, runId: f.runId, leaseId, provider: "daytona",
       providerLeaseId, state: "destroyed", confirmedAt: confirmedAt.toISOString() },
-      runnerTaskSourceConsumer: { leaseId: consumerLeaseId, runId: consumerRunId, accountIdentity: "owned-fixture-account", identity } } })
+      portableTaskSuccessor: { targetLeaseId: consumerLeaseId, sourceLeaseId: leaseId, operation: { identity } } } })
       .where(eq(environmentLeases.id, leaseId));
     await f.db.insert(environmentLeases).values({ id: consumerLeaseId, companyId: f.companyId, heartbeatRunId: consumerRunId,
-      issueId: f.issueId, provider: "daytona", providerLeaseId: randomUUID(), status: "active", metadata: { runnerTaskSourceRecovery: {
-        schema: "paperclip.runner.source-recovery.v1", sourceLeaseId: leaseId, consumerLeaseId, consumerRunId,
-        accountIdentity: "owned-fixture-account", controllerBootId: f.owner.bootId, controllerGeneration: 1, identity } } });
+      issueId: f.issueId, provider: "daytona", providerLeaseId: randomUUID(), status: "active", metadata: { portableTaskOwnershipReady: true,
+        portableTaskPredecessor: { targetLeaseId: consumerLeaseId, sourceLeaseId: leaseId, operation: { identity } } } });
     const lateCheckpoint = { ...checkpoint, reset: false, changedRecords: new Map([["cursor", checkpoint.records.get("cursor")!]]), removedRecords: [] };
     await expect(nativeRunnerCheckpointWriter(f.db, { ...f.owner, authorityRunId: consumerRunId, generation: 1,
       leaseOwner: "late-source-consumer" })(lateCheckpoint)).rejects.toThrow("native_runner_checkpoint_retired");

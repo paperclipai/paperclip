@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { Approval, InboxDismissal, JoinRequest } from "@paperclipai/shared";
+import type { InboxIssueColumn } from "./inbox";
 import {
-  buildMineRevealSources, MINE_REVEAL_SOURCES_MAX_BYTES, mineRevealSourcesQueryKey, readMineRevealSources,
+  buildMineRevealSources,
+  MINE_REVEAL_SOURCES_MAX_BYTES,
+  mineRevealSourcesQueryKey,
+  readMineRevealSources,
+  resolveInboxOptionalRevealBlockers,
 } from "./inbox-mine-reveal-sources";
 import { persistedQueryScope } from "./persisted-query-cache";
 
@@ -25,7 +30,7 @@ describe("Mine reveal sources", () => {
       dismissals: [dismissal("approval:pending"), dismissal("join:join-1"), dismissal("run:run-1"), dismissal("approval:other-resolved"), dismissal("run:other")],
       failedRunIds: ["run-1"],
     });
-    expect(sources.approvals.map((entry) => entry.id)).toEqual(["pending", "mine-resolved"]);
+    expect(sources.approvals.map((entry) => entry.id)).toEqual(["pending"]);
     expect(sources.joinRequests.map((entry) => entry.id)).toEqual(["join-1"]);
     expect(sources.dismissals.map((entry) => entry.itemKey)).toEqual(["approval:pending", "join:join-1", "run:run-1"]);
     expect(readMineRevealSources(sources, "user-1", "company-1")).toBe(sources);
@@ -59,5 +64,103 @@ describe("Mine reveal sources", () => {
     expect(persistedQueryScope(key, { ...sources, userId: "user-2" }, "user-1", ["company-1"])).toBeUndefined();
     expect(persistedQueryScope(key, { ...sources, companyId: "company-2" }, "user-1", ["company-1"])).toBeUndefined();
     expect(persistedQueryScope([...key, "extra"], sources, "user-1", ["company-1"])).toBeUndefined();
+  });
+
+  it("does not block default Mine reveal on optional metadata when no visible column, group, search, or non-issue item needs it", () => {
+    const defaultCols = new Set<InboxIssueColumn>(["status", "id", "updated"]);
+    const allCols = new Set<InboxIssueColumn>(["status", "id", "assignee", "kickedOffBy", "project", "workspace", "updated"]);
+    expect(resolveInboxOptionalRevealBlockers({
+      tab: "mine",
+      groupBy: "none",
+      visibleColumns: defaultCols,
+      availableColumns: allCols,
+      hasSearchQuery: false,
+      hasExternalObjectFilter: false,
+      approvalCount: 0,
+      joinRequestCount: 0,
+      failedRunCount: 0,
+    })).toEqual({
+      settingsAffectRows: false,
+      workspaceDataAffectsRows: false,
+      projectsAffectRows: false,
+      agentsAffectRows: false,
+      dismissalsAffectRows: false,
+    });
+
+    // Grouping or visible columns re-enable only the blockers they actually depend on.
+    expect(resolveInboxOptionalRevealBlockers({
+      tab: "mine",
+      groupBy: "workspace",
+      visibleColumns: new Set<InboxIssueColumn>(["status", "id", "workspace", "updated"]),
+      availableColumns: allCols,
+      hasSearchQuery: false,
+      hasExternalObjectFilter: false,
+      approvalCount: 0,
+      joinRequestCount: 0,
+      failedRunCount: 0,
+    })).toEqual({
+      settingsAffectRows: true,
+      workspaceDataAffectsRows: true,
+      projectsAffectRows: true,
+      agentsAffectRows: false,
+      dismissalsAffectRows: false,
+    });
+
+    // The Created by column (`kickedOffBy`) waits for agents so rows do not flash short IDs.
+    expect(resolveInboxOptionalRevealBlockers({
+      tab: "mine",
+      groupBy: "none",
+      visibleColumns: new Set<InboxIssueColumn>(["status", "id", "kickedOffBy", "updated"]),
+      availableColumns: allCols,
+      hasSearchQuery: false,
+      hasExternalObjectFilter: false,
+      approvalCount: 0,
+      joinRequestCount: 0,
+      failedRunCount: 0,
+    })).toEqual({
+      settingsAffectRows: false,
+      workspaceDataAffectsRows: false,
+      projectsAffectRows: false,
+      agentsAffectRows: true,
+      dismissalsAffectRows: false,
+    });
+
+    // Active search depends on isolatedWorkspacesEnabled (settings), workspace lookup, projects, and agents.
+    expect(resolveInboxOptionalRevealBlockers({
+      tab: "mine",
+      groupBy: "none",
+      visibleColumns: defaultCols,
+      availableColumns: allCols,
+      hasSearchQuery: true,
+      hasExternalObjectFilter: false,
+      approvalCount: 0,
+      joinRequestCount: 0,
+      failedRunCount: 0,
+    })).toEqual({
+      settingsAffectRows: true,
+      workspaceDataAffectsRows: true,
+      projectsAffectRows: true,
+      agentsAffectRows: true,
+      dismissalsAffectRows: false,
+    });
+
+    // Non-issue rows (approvals, failed runs, join requests) keep dismissals & agent labels gated.
+    expect(resolveInboxOptionalRevealBlockers({
+      tab: "mine",
+      groupBy: "none",
+      visibleColumns: defaultCols,
+      availableColumns: allCols,
+      hasSearchQuery: false,
+      hasExternalObjectFilter: false,
+      approvalCount: 1,
+      joinRequestCount: 0,
+      failedRunCount: 0,
+    })).toEqual({
+      settingsAffectRows: false,
+      workspaceDataAffectsRows: false,
+      projectsAffectRows: false,
+      agentsAffectRows: true,
+      dismissalsAffectRows: true,
+    });
   });
 });

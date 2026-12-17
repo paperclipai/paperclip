@@ -10,7 +10,6 @@ import {
 } from "lucide-react";
 import type {
   AiConnectionBinding,
-  CloudTrialInferenceStatus,
   MigrateCloudTrialAgentsResult,
 } from "@paperclipai/shared";
 import { cloudInferenceApi } from "@/api/cloud-inference";
@@ -24,13 +23,19 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  getCloudTrialGateReason,
+  getCloudTrialHeldIssueIds,
+  getCloudTrialHeldIssues,
+  type CloudTrialInferenceStatusCompat,
+} from "@/lib/cloud-trial-gate";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 
 export interface CloudTrialExhaustedModalProps {
   open: boolean;
   companyId: string;
-  status: CloudTrialInferenceStatus;
+  status: CloudTrialInferenceStatusCompat;
   /** When true, blocks closing until the user connects a model provider and migrates agents. */
   required?: boolean;
   /** Initial visual phase override (primarily for Storybook & previewing states). */
@@ -46,7 +51,7 @@ export function CloudTrialExhaustedModal({
   open,
   companyId,
   status,
-  required = true,
+  required = false,
   initialPhase = "connect",
   initialResult = null,
   initialError = null,
@@ -74,11 +79,12 @@ export function CloudTrialExhaustedModal({
       .trackTelemetry(companyId, {
         event: "modal_shown",
         trialAgentCount: status.trialAgents.length,
+        gateReason: getCloudTrialGateReason(status) ?? "exhausted",
       })
       .catch(() => {
         // Best-effort analytics must never interrupt connecting a provider.
       });
-  }, [open, phase, companyId, status.trialAgents.length]);
+  }, [open, phase, companyId, status]);
 
   const migrateMutation = useMutation({
     mutationFn: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) =>
@@ -102,6 +108,7 @@ export function CloudTrialExhaustedModal({
       onMigrated?.(result);
       void queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
       void queryClient.invalidateQueries({ queryKey: ["ai-connections", companyId] });
     },
     onError: (err) => {
@@ -113,6 +120,43 @@ export function CloudTrialExhaustedModal({
   const canMigrate = status.canMigrate !== false;
   const canClose = !required || !canMigrate || phase === "done";
   const agentCount = status.trialAgents.length;
+  const gateReason = getCloudTrialGateReason(status) ?? "exhausted";
+  const heldIssueIds = getCloudTrialHeldIssueIds(status);
+  const heldIssues = getCloudTrialHeldIssues(status);
+  const heldCount = Math.max(heldIssueIds.length, heldIssues.length);
+  const isWorkRequiresModel = gateReason === "work_requires_model";
+  const agentLabel =
+    agentCount === 1
+      ? status.trialAgents[0]?.name || "your agent"
+      : agentCount > 1
+        ? `all ${agentCount} agents`
+        : "your agents";
+
+  const resumedTaskCount = migrationResult?.resumedIssueIds.length ?? 0;
+  const resumedRunCount = migrationResult?.resumedRunIds.length ?? 0;
+  const hasResumedWork = resumedRunCount > 0 || resumedTaskCount > 0;
+
+  const headerTitle =
+    phase === "done"
+      ? "Model provider connected"
+      : isWorkRequiresModel
+        ? "Connect a model to run tasks"
+        : "Connect a model to keep going";
+
+  const headerDescription =
+    phase === "done"
+      ? isWorkRequiresModel && hasResumedWork
+        ? "Your agents have been updated and your waiting tasks are now running."
+        : "Your agents have been updated to use your connected model provider."
+      : !canMigrate
+        ? "A company administrator needs to connect a model provider before these agents can continue running."
+        : isWorkRequiresModel
+          ? heldCount === 1
+            ? `Your subtask is ready and waiting to run. Connect a model provider and we’ll automatically update ${agentLabel} and start it.`
+            : heldCount > 1
+              ? `Your ${heldCount} tasks are ready and waiting to run. Connect a model provider and we’ll automatically update ${agentLabel} and start them.`
+              : `Connect a model provider to run tasks. We’ll automatically update ${agentLabel} and start your work right away.`
+          : `Connect a model provider to keep going. We’ll automatically update ${agentLabel} and pick up where you left off.`;
 
   return (
     <Dialog
@@ -155,24 +199,30 @@ export function CloudTrialExhaustedModal({
             <div className="min-w-0 flex-1 space-y-1">
               <DialogHeader className="text-left">
                 <DialogTitle className="text-base font-semibold">
-                  {phase === "done"
-                    ? "Model provider connected"
-                    : "Connect a model provider to continue"}
+                  {headerTitle}
                 </DialogTitle>
               </DialogHeader>
               <DialogDescription className="text-sm text-muted-foreground">
-                {phase === "done"
-                  ? "Your agents have been updated to use your connected model provider."
-                  : !canMigrate
-                    ? "A company administrator needs to connect a model provider before these agents can continue running."
-                    : `You need to connect a model provider to continue. We’ll automatically update ${
-                        agentCount === 1
-                          ? status.trialAgents[0]?.name || "your agent"
-                          : agentCount > 1
-                            ? `all ${agentCount} agents`
-                            : "your agents"
-                      } and pick up where you left off.`}
+                {headerDescription}
               </DialogDescription>
+              {phase !== "done" && isWorkRequiresModel && heldIssues.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-2">
+                  <span className="text-xs text-muted-foreground mr-1">
+                    Waiting to run:
+                  </span>
+                  {heldIssues.map((issue) => (
+                    <span
+                      key={issue.id}
+                      className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-xs text-foreground"
+                    >
+                      {issue.identifier ? (
+                        <span className="font-mono text-muted-foreground">{issue.identifier}</span>
+                      ) : null}
+                      <span className="max-w-52 truncate font-medium">{issue.title}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
               {phase !== "done" && status.trialAgents.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-2">
                   <span className="text-xs text-muted-foreground mr-1">
@@ -293,10 +343,25 @@ export function CloudTrialExhaustedModal({
                 </div>
               )}
 
-              {migrationResult && migrationResult.resumedRunIds.length > 0 && (
+              {migrationResult && hasResumedWork && (
                 <div className="flex items-center gap-2 rounded-lg border border-(--status-task-icon-done)/30 bg-(--diff-add-bg) px-3.5 py-2.5 text-xs text-(--diff-add-fg)">
                   <Sparkles className="size-3.5 shrink-0" />
-                  <span>Your paused work has been automatically resumed.</span>
+                  <span>
+                    {isWorkRequiresModel
+                      ? resumedTaskCount > 1
+                        ? `Your ${resumedTaskCount} held tasks have been automatically started.`
+                        : "Your held task has been automatically started."
+                      : "Your paused work has been automatically resumed."}
+                  </span>
+                </div>
+              )}
+
+              {migrationResult && !hasResumedWork && isWorkRequiresModel && heldCount > 0 && (
+                <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs text-muted-foreground">
+                  <Sparkles className="size-3.5 shrink-0" />
+                  <span>
+                    Your model provider is connected, but waiting tasks could not be started automatically. Open your tasks to start them.
+                  </span>
                 </div>
               )}
 

@@ -56,7 +56,8 @@ export interface NativeInteractionResponseEnvelope {
     | "ask_user_questions"
     | "request_confirmation"
     | "request_checkbox_confirmation"
-    | "request_item_verdicts";
+    | "request_item_verdicts"
+    | "request_decision_view";
   response: Record<string, unknown>;
 }
 
@@ -239,6 +240,8 @@ export interface NativeExecutionInputV4 extends Omit<NativeExecutionInputV3, "sc
   provider: NativeProviderConfigV4;
   /** Used only after the runtime proves provider-session recovery succeeded. */
   continuationPrompt?: string | null;
+  /** A wake that needs the full model envelope but can omit previously delivered history. */
+  resumedTaskPrompt?: string;
   /** Restored only when starting a fresh provider session, never on a resume. */
   initialCommunicationGuidance?: string | null;
 }
@@ -463,7 +466,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     "credentialBindings",
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
-    ...(isV4 ? ["continuationPrompt", "initialCommunicationGuidance"] : []),
+    ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
     ...(isV5 ? ["completionSources"] : []),
     ...(isV7 ? ["homeMode"] : []),
   ], "input");
@@ -870,6 +873,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       "request_confirmation",
       "request_checkbox_confirmation",
       "request_item_verdicts",
+      "request_decision_view",
     ].includes(String(response.kind))) {
       throw new NativeExecutionInputError(`input.interactionResponses[${index}].kind is unsupported`);
     }
@@ -955,6 +959,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   const withPermissions = {
     ...withRuntimeContext,
     ...(input.continuationPrompt !== undefined ? { continuationPrompt: nullableText(input.continuationPrompt, "input.continuationPrompt") } : {}),
+    ...(input.resumedTaskPrompt !== undefined ? { resumedTaskPrompt: text(input.resumedTaskPrompt, "input.resumedTaskPrompt") } : {}),
     ...(input.initialCommunicationGuidance !== undefined ? { initialCommunicationGuidance: nullableText(input.initialCommunicationGuidance, "input.initialCommunicationGuidance") } : {}),
     provider: parsedProvider as NativeProviderConfigV4,
   };
@@ -1024,6 +1029,12 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
     };
   }
+  // Source references are bound to task.prompt. Keep that text and its
+  // references together if an input supplies both forms.
+  const taskPrompt = options?.resumedSession && "resumedTaskPrompt" in input &&
+    !("completionSources" in input && input.completionSources)
+    ? input.resumedTaskPrompt ?? input.task.prompt
+    : input.task.prompt;
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
     return {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V1,
@@ -1049,7 +1060,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
         title: input.task.title,
         prompt: !options?.resumedSession && input.initialCommunicationGuidance
           ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-          : input.task.prompt,
+          : taskPrompt,
         workMode: input.task.workMode,
       },
       ...(input.provider.kind === "acpx" && "swarmRequest" in input.provider && input.provider.swarmRequest !== undefined
@@ -1075,7 +1086,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       ...structuredClone(input.task),
       prompt: !options?.resumedSession && "initialCommunicationGuidance" in input && input.initialCommunicationGuidance
         ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-        : input.task.prompt,
+        : taskPrompt,
     },
     executionMode: input.executionMode,
     planningContext: structuredClone(input.planningContext),

@@ -752,6 +752,23 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
   });
 
+  it.each([true, false])("uses configured and saved folders only when the managed sandbox is not required (required: %s)", async (required) => {
+    const f = await fixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-folder-selection-"));
+    vi.stubEnv("PAPERCLIP_HOME", root);
+    if (required) vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const other = path.join(root, "other-folder");
+      await fs.mkdir(other);
+      const [agent] = await db.insert(agents).values({ companyId: f.companyId, name: "Worker", adapterType: "process",
+        adapterConfig: { cwd: other } }).returning();
+      const resolver = createHeartbeatWorkspaceResolver(db);
+      const configured = await resolver.resolveWorkspaceForRun(agent!, { issueId: f.issueId }, null);
+      const saved = await resolver.resolveWorkspaceForRun({ ...agent!, adapterConfig: {} }, {}, { cwd: other });
+      for (const resolved of [configured, saved]) expect(resolved.cwd === other).toBe(!required);
+    } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+
   it.each(["missing_path", "clone_failure", "deleted_source"] as const)("refuses sibling and session fallbacks for an explicit configured source: %s", async (failure) => {
     const f = await fixture();
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-source-selection-"));
@@ -849,5 +866,28 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(svc.selectTaskWorkspace({ ...f, expectedBindingRevision: 0, requestKey: "foreign",
       selection: { kind: "existing", workspaceId: other.workspaceId } })).rejects.toThrow("unavailable or inaccessible");
     expect((await svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).pendingSelection).toBeNull();
+  });
+
+  it("resolves an issue identifier on the task workspace routes and answers 404 for an unknown reference", async () => {
+    const f = await fixture(), svc = executionWorkspaceService(db);
+    await svc.bindTaskWorkspace(f.companyId, f.issueId, f.workspaceId);
+    const identifier = `W${f.issueId.slice(0, 6).toUpperCase()}-41`;
+    await db.update(issues).set({ identifier }).where(eq(issues.id, f.issueId));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = f.actor; next(); });
+    app.use("/api", taskWorkspaceRoutes(db));
+    app.use(errorHandler);
+    const inspected = await request(app).get(`/api/issues/${identifier.toLowerCase()}/workspace`);
+    expect(inspected.status).toBe(200);
+    expect(inspected.body).toMatchObject({ workspace: { id: f.workspaceId }, bindingRevision: 1 });
+    const selection = { selection: { kind: "task_directory" }, expectedBindingRevision: 1, requestKey: "identifier-selection" };
+    expect((await request(app).put(`/api/issues/${identifier}/workspace`).send(selection)).status).toBe(200);
+    expect((await svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).pendingSelection).toMatchObject({ requestKey: selection.requestKey });
+    for (const ref of ["not-a-task", `${identifier}9`]) {
+      const missing = await request(app).get(`/api/issues/${ref}/workspace`);
+      expect(missing.status).toBe(404);
+      expect(missing.body.error).toBe("Task not found");
+    }
   });
 });

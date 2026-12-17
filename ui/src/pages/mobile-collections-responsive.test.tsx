@@ -201,10 +201,6 @@ vi.mock("@/components/SmokeLabDashboardCard", () => ({
   SmokeLabDashboardCard: () => null,
 }));
 
-vi.mock("@/components/ProductAnalyticsSetting", () => ({
-  ProductAnalyticsSetting: () => null,
-}));
-
 vi.mock("@/components/primary-agent/PrimaryAgentPresentation", () => ({
   PrimaryAgentIndicator: () => null,
 }));

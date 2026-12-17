@@ -23,7 +23,7 @@ Tokens are either:
 
 - **Agent API keys** — long-lived keys created for agents
 - **Agent run JWTs** — short-lived tokens injected during heartbeats (`PAPERCLIP_API_KEY`)
-- **User session cookies** — for board operators using the web UI
+- **User session cookies** — for users using the web UI
 
 ## Request Format
 
@@ -71,3 +71,9 @@ company tailnet and select its machines in SSH environments.
 [Workload identity](workload-identity.md) publishes the public keys that let
 outside clouds, such as AWS, verify a company's connections without stored
 cloud keys.
+
+## Headless Coordination API
+
+[Headless Board, Channels, Queues & Events](headless.md) covers machine-first
+identity, scoped board API keys, hierarchical channels, schemas, DAG batches,
+fenced task claims, one-line interactions, schedules, and SSE/wait event streams.

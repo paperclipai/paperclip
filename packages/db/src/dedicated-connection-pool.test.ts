@@ -126,8 +126,7 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection connection reuse"
     let broken: Session | undefined;
     await expect(withDedicatedDbConnection(db, async dedicated => {
       broken = await session(dedicated);
-      await observer.execute(sql`select pg_terminate_backend(${broken.pid})`);
-      await session(dedicated);
+      await dedicated.execute(sql`select pg_terminate_backend(pg_backend_pid())`);
     })).rejects.toThrow();
     const next = await withDedicatedDbConnection(db, session);
     expect(next.pid).not.toBe(broken!.pid);

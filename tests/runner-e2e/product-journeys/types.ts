@@ -150,5 +150,6 @@ export interface TargetProvider {
   }): Promise<TargetSession>;
 }
 export class JourneyError extends Error {
-  constructor(readonly outcome: Exclude<JourneyOutcome, "passed">, readonly code: string) { super(code); }
+  constructor(readonly outcome: Exclude<JourneyOutcome, "passed">, readonly code: string,
+    readonly retainFailure?: (directory: string) => Promise<void>) { super(code); }
 }

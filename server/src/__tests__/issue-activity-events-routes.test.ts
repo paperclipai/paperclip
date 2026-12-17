@@ -436,6 +436,7 @@ describe("issue activity event routes", () => {
             "to": "high",
           },
         },
+        "channelPath": null,
         "comment": null,
         "companyId": "company-1",
         "createdByUserId": "local-board",

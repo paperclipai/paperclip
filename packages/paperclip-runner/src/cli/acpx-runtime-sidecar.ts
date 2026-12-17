@@ -21,6 +21,7 @@ import { resolveCompletionContinuation } from "../drivers/completion-continuatio
 import { createInterface } from "node:readline";
 import { deliverAcpxResponse, requireAcpxResponseDelivery } from "../drivers/acpx/response-delivery.js";
 import { createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
+import { acpxCredentialFileSourcePath } from "../drivers/acpx/credential-file.js";
 
 import type {
   AcpElicitationContext,
@@ -33,7 +34,7 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
 import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
@@ -216,6 +217,7 @@ let initializedModel: string | null = null;
 let initializedCandidateAdmission: AcpxCandidateStartupAdmission | undefined;
 let inputClosed = false;
 const tools = new Map<string, PendingTool>();
+const abortedTools = new Map<string, string>();
 const normalizingTools = new Set<string>();
 const inputs = new Map<string, PendingInput>();
 const permissions = new Map<string, PendingPermission>();
@@ -358,6 +360,7 @@ async function dispatch(
       {
         candidateAdmission: params.candidateAdmission,
         runtimeDirectory: params.runtimeDirectory,
+        ...(params.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: params.harnessStateDirectory }),
         normalizedSessionId: params.normalizedSessionId,
         workingDirectory: params.workingDirectory,
         agent: params.agent,
@@ -379,6 +382,7 @@ async function dispatch(
           MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000),
         } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
         expectedIdentity: params.expectedIdentity,
+        managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
         assignedMcpTransport: "prp",
         semanticTools: {
           tools: params.tools,
@@ -428,6 +432,10 @@ async function dispatch(
       processGroupId: null,
       startedAt: new Date().toISOString(),
     });
+    const bootstrapTiming = openedHost.bootstrapTiming?.();
+    if (bootstrapTiming) {
+      diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),
@@ -612,11 +620,19 @@ async function dispatch(
     const callId = boundedIdentity(request.params.callId, "callId");
     const expectedTurnId = boundedIdentity(request.params.turnId, "turnId");
     const pending = tools.get(callId);
-    if (
-      !pending ||
-      pending.turnId !== expectedTurnId ||
-      turnId !== expectedTurnId
-    ) {
+    if (!pending) {
+      if (
+        turnId === expectedTurnId &&
+        abortedTools.get(callId) === expectedTurnId
+      ) {
+        abortedTools.delete(callId);
+        return { resolved: true };
+      }
+      throw Object.assign(new Error("tool call is stale or unknown"), {
+        code: "ACPX_TOOL_CALL_STALE",
+      });
+    }
+    if (pending.turnId !== expectedTurnId || turnId !== expectedTurnId) {
       throw Object.assign(new Error("tool call is stale or unknown"), {
         code: "ACPX_TOOL_CALL_STALE",
       });
@@ -759,7 +775,10 @@ function createRuntimeEventStep(
   const piMessages = initializedAgent === "pi" ? createPiMessageProjection<AcpRuntimeEvent>() : null;
   const kimiMessages = initializedAgent === "kimi" ? createKimiMessageProjection<AcpRuntimeEvent>() : null;
   const normalizeMessage = kimiMessages ? kimiMessages.normalize : piMessages ? piMessages.normalize : initializedAgent === "grok"
-    ? createGrokMessageNormalizer<AcpRuntimeEvent>() : (event: AcpRuntimeEvent) => event;
+    ? createGrokMessageNormalizer<AcpRuntimeEvent>()
+    : initializedAgent === "antigravity"
+      ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
+      : (event: AcpRuntimeEvent) => event;
   // Claude subagent lineage reads the bounded `_meta` and `rawInput` before
   // they are dropped at this boundary. Only display data leaves: a
   // schema-checked delegation rich event and a child tool's parent id.
@@ -1050,7 +1069,8 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       ? providerCallId
       : boundedIdentity(`${callIdNamespace}:${providerCallId}`, "callId");
   }
-  if (tools.has(callId) || normalizingTools.has(callId)) throw new Error("ACPX tool call is duplicated");
+  if (tools.has(callId) || normalizingTools.has(callId) || abortedTools.has(callId))
+    throw new Error("ACPX tool call is duplicated");
   const operationId = boundedIdentity(call.tool, "operationId");
   if (tools.size + normalizingTools.size >= MAX_PENDING_TOOLS) {
     throw new Error("ACPX pending tool limit reached");
@@ -1150,6 +1170,13 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       const pending = tools.get(callId);
       if (!pending || !tools.delete(callId)) return;
       pending.cleanup();
+      if (turnId === activeTurnId) {
+        if (abortedTools.size >= MAX_PENDING_TOOLS) {
+          const oldest = abortedTools.keys().next().value;
+          if (oldest !== undefined) abortedTools.delete(oldest);
+        }
+        abortedTools.set(callId, activeTurnId);
+      }
       reject(new Error("ACPX tool call was cancelled"));
     };
     call.signal.addEventListener("abort", abort, { once: true });
@@ -1311,6 +1338,9 @@ function rejectTurnWaiters(terminalTurnId: string, message: string): void {
     if (pending.turnId !== terminalTurnId || !tools.delete(callId)) continue;
     pending.cleanup();
     pending.reject(new Error(message));
+  }
+  for (const [callId, abortedTurnId] of abortedTools) {
+    if (abortedTurnId === terminalTurnId) abortedTools.delete(callId);
   }
   for (const [requestId, pending] of inputs) {
     if (pending.turnId !== terminalTurnId || !inputs.delete(requestId))
@@ -1716,6 +1746,9 @@ function parseOpenParams(
   return {
     ...(candidateAdmission ? { candidateAdmission } : {}),
     runtimeDirectory: requiredText(value.runtimeDirectory, "runtimeDirectory"),
+    ...(value.harnessStateDirectory === undefined
+      ? {}
+      : { harnessStateDirectory: requiredText(value.harnessStateDirectory, "harnessStateDirectory") }),
     normalizedSessionId: boundedIdentity(
       value.normalizedSessionId,
       "normalizedSessionId",

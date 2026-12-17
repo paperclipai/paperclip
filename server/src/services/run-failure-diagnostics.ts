@@ -22,6 +22,8 @@ import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js"
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
+import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
+import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -51,6 +53,24 @@ export interface RunFailureReportOptions {
    * answered with an HTTP 5xx, with the same `pending` handshake.
    */
   sandboxResumeRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a retryable pre-dispatch workspace storage
+   * failure (`workspace_storage_pending`, `workspace_storage_incomplete` or
+   * `workspace_runtime_updating`), with the same `pending` handshake.
+   */
+  workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
+  repositoryCatalogRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a remote project authentication check that
+   * could not finish before dispatch, with the same `pending` handshake.
+   */
+  projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
+   * (the remote Runner host is still updating), from setup or a pre-turn native
+   * failure, with the same `pending` handshake.
+   */
+  runnerRevisionRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {
@@ -253,6 +273,20 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     execution.remoteRunnerRecoveryReason = remoteRunnerRecovery.reason;
     if (remoteRunnerRecovery.runnerLifecycle) execution.remoteRunnerLifecycle = remoteRunnerRecovery.runnerLifecycle;
     if (remoteRunnerRecovery.runnerSettled !== undefined) execution.remoteRunnerSettled = remoteRunnerRecovery.runnerSettled;
+    const relaunchRefusals = readRemoteRunnerRecoveryDiagnostic(remoteRunnerRecovery)?.freshRelaunchRefusedBy;
+    if (relaunchRefusals) execution.remoteRunnerFreshRelaunchRefusedBy = relaunchRefusals.join(",");
+  }
+  const supervisorBusy = readNativeSupervisorBusyError(options.error);
+  if (supervisorBusy) {
+    execution.nativeSupervisorBusyStage = supervisorBusy.stage;
+    execution.nativeSupervisorBusyOwner = supervisorBusy.owner;
+    if (supervisorBusy.reasons.length) execution.nativeSupervisorBusyReasons = supervisorBusy.reasons.join(",");
+  }
+  const stagedAttachment = readNativeStagedAttachmentError(options.error) ??
+    readNativeStagedAttachmentError(options.nativeCloseFailure);
+  if (stagedAttachment) {
+    execution.nativeStagedAttachmentCheck = stagedAttachment.check;
+    if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");
   }
   const configuration = read(result, "configurationIncomplete");
   if (run.errorCode === "configuration_incomplete" && read(configuration, "reason") === "workspace_base_ref_unresolved") {
@@ -421,6 +455,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
       const reasonCode = read(error, "reasonCode");
       if (typeof reasonCode === "string") entry.code = reasonCode;
     }
+    if (entry.code === undefined) {
+      const detailCode = read(read(error, "details"), "code");
+      if (typeof detailCode === "string" && /^[a-z][a-z0-9_]{1,99}$/.test(detailCode)) entry.code = detailCode;
+    }
     const status = read(error, "status") ?? read(error, "statusCode");
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
     const requestId = read(error, "requestId") ?? read(error, "request_id");
@@ -460,7 +498,7 @@ export function sanitizeRunFailureDiagnostics(raw: RunFailureDiagnostics): RunFa
       typeof value === "string" ? text(value, `${prefix}.${key}`, limits[key] ?? 200) : value,
     ]));
   return {
-    execution: context(raw.execution, "execution"),
+    execution: context(raw.execution, "execution", { remoteRunnerFreshRelaunchRefusedBy: 1024, nativeStagedAttachmentRefusedBy: 1024 }),
     adapter: context(raw.adapter, "adapter", { causeMessage: 2048, stackPreview: 8192 }),
     provider: context(raw.provider, "provider", { title: 4096, details: 12288 }),
     exceptions: raw.exceptions.map((entry, i) => context(entry as Context, `exceptions.${i}`, { message: 2048, stack: 8192 })),

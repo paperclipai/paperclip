@@ -2,21 +2,17 @@ import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
+import { usePluginSlots } from "@/plugins/slots";
 import { whenPageSettles } from "@/lib/when-page-settles";
 import {
+  cancelPendingProductAnalytics,
   PRODUCT_ANALYTICS_LOAD_DEADLINE_MS,
   setProductAnalyticsUser,
-  syncProductAnalytics,
+  startProductAnalytics,
 } from "@/lib/analytics/product-analytics";
-import {
-  analyticsChoiceMadeOnThisPage,
-  storeAnalyticsChoice,
-  useAnalyticsConsent,
-} from "@/lib/analytics/consent";
-import { AnalyticsConsentBanner } from "./AnalyticsConsentBanner";
 
 /**
- * Browser product analytics for hosted Paperclip Cloud.
+ * Browser product analytics for hosted Paperclip Cloud. Renders nothing.
  *
  * It reads the signed-in session, like `SentryGate` (same query, so no extra
  * request). The server sends `browserAnalytics` only for a cloud-managed
@@ -30,7 +26,13 @@ export function ProductAnalyticsGate() {
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
-  const config = session?.browserAnalytics ?? null;
+  const overlaySlotsResult = usePluginSlots({
+    slotTypes: ["appShellOverlay"],
+  });
+  const handledByPlugin =
+    !overlaySlotsResult?.errorMessage &&
+    (overlaySlotsResult?.slots ?? []).some((slot) => slot.id === "cloud-analytics");
+  const config = handledByPlugin ? null : (session?.browserAnalytics ?? null);
   const configKey = config ? JSON.stringify(config) : null;
   // The authenticated actor's user id, verbatim (for example
   // "paperclip-id:..."): the server copies `req.actor.userId` into
@@ -39,12 +41,10 @@ export function ProductAnalyticsGate() {
   const userId = session?.session.userId ?? null;
   const email = session?.user.email ?? null;
   const name = session?.user.name ?? null;
-  const consent = useAnalyticsConsent(config);
 
   useEffect(() => {
-    if (!config || !consent) return;
-    return syncProductAnalytics(config, consent, {
-      immediate: analyticsChoiceMadeOnThisPage(),
+    if (!config) return;
+    startProductAnalytics(config, {
       schedule: (start) => {
         const cancelSettle = whenPageSettles(queryClient, start);
         const deadline = window.setTimeout(start, PRODUCT_ANALYTICS_LOAD_DEADLINE_MS);
@@ -54,19 +54,13 @@ export function ProductAnalyticsGate() {
         };
       },
     });
+    return () => cancelPendingProductAnalytics();
     // Keyed by value: the config object identity changes on every session refetch.
-  }, [configKey, consent, queryClient]);
+  }, [configKey, queryClient]);
 
   useEffect(() => {
     setProductAnalyticsUser(userId ? { id: userId, email, name } : null);
   }, [userId, email, name]);
 
-  if (!config || consent !== "ask") return null;
-  return (
-    <AnalyticsConsentBanner
-      recordings={config.replayEnabled}
-      onAccept={() => storeAnalyticsChoice("granted")}
-      onDecline={() => storeAnalyticsChoice("denied")}
-    />
-  );
+  return null;
 }

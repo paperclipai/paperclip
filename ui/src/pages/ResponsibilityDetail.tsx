@@ -6,7 +6,9 @@ import type {
   UpdateResponsibility,
 } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
+import { instanceSettingsApi } from "@/api/instanceSettings";
 import { responsibilitiesApi } from "@/api/responsibilities";
+import { ResponsibilityCoordinationView } from "@/components/coordination/ResponsibilityCoordinationView";
 import { PageSkeleton } from "@/components/PageSkeleton";
 import { QueryView } from "@/components/QueryView";
 import { useAgentDirectory } from "@/components/responsibilities/AgentsWorking";
@@ -243,15 +245,18 @@ function ResponsibilityView({ responsibility, companyId }: { responsibility: Res
   );
 }
 
-/** One responsibility: loads it and hands it to the page layout. */
-export function ResponsibilityDetail() {
-  const { responsibilityId } = useParams<{ responsibilityId: string }>();
-  const { selectedCompanyId } = useCompany();
+function LegacyResponsibilityDetail({
+  responsibilityId,
+  selectedCompanyId,
+}: {
+  responsibilityId: string;
+  selectedCompanyId: string;
+}) {
   const { setBreadcrumbs } = useBreadcrumbs();
   const { userId } = useResolvedViewerId();
   const detailQuery = useQuery({
-    queryKey: [...queryKeys.responsibilities.detail(responsibilityId ?? "__none__"), selectedCompanyId, userId],
-    queryFn: () => responsibilitiesApi.get(responsibilityId!),
+    queryKey: [...queryKeys.responsibilities.detail(responsibilityId), selectedCompanyId, userId],
+    queryFn: () => responsibilitiesApi.get(responsibilityId),
     enabled: !!responsibilityId && !!selectedCompanyId && !!userId,
   });
   const title = detailQuery.data?.title;
@@ -262,8 +267,6 @@ export function ResponsibilityDetail() {
       ...(title ? [{ label: title }] : []),
     ]);
   }, [setBreadcrumbs, title]);
-
-  if (!selectedCompanyId || !responsibilityId) return null;
 
   return (
     <QueryView
@@ -294,5 +297,34 @@ export function ResponsibilityDetail() {
         )
       }
     </QueryView>
+  );
+}
+
+/** One responsibility: renders the workflow coordination view when experimental Records are enabled, otherwise the classic view. */
+export function ResponsibilityDetail() {
+  const { responsibilityId } = useParams<{ responsibilityId: string }>();
+  const { selectedCompanyId } = useCompany();
+  const experimentalQuery = useQuery({
+    queryKey: queryKeys.instance.experimentalSettings,
+    queryFn: () => instanceSettingsApi.getExperimental(),
+  });
+
+  if (!selectedCompanyId || !responsibilityId) return null;
+  if (!experimentalQuery.isFetched) return <PageSkeleton variant="detail" />;
+
+  if (experimentalQuery.data?.enableRecords === true) {
+    return (
+      <ResponsibilityCoordinationView
+        responsibilityId={responsibilityId}
+        companyId={selectedCompanyId}
+      />
+    );
+  }
+
+  return (
+    <LegacyResponsibilityDetail
+      responsibilityId={responsibilityId}
+      selectedCompanyId={selectedCompanyId}
+    />
   );
 }

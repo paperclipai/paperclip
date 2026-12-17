@@ -844,4 +844,89 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       expect(presentation).toMatchObject({ responsibility: "system", state: "working", canRetry: false });
       expect(captureTaskInterruptionFailure).not.toHaveBeenCalled();
     });
+
+  it("suppresses Retry when a batched recovery action matches the shared restore-hold pre-filter", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Restore hold", issuePrefix: `H${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Export agent", adapterType: "paperclip_runner" });
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Lost export workspace",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      nativeIssueId: issue!.id,
+      scopeKind: "issue",
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "native_workspace_sync_out_unrecoverable",
+      finishedAt: new Date(Date.now() - 60_000),
+      runnerProfileJson: { nativeWorkspaceSync: { state: "prepared" } },
+    });
+    expect((await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id))
+      .toMatchObject({ state: "failed", canRetry: true });
+
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: issue!.id,
+      kind: "workspace_recovery",
+      status: "active",
+      ownerType: "board",
+      cause: "native_workspace_sync_out_unrecoverable",
+      fingerprint: `restore-hold:${runId}`,
+      nextAction: "Inspect lost workspace export.",
+      evidence: { runId },
+    });
+    const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
+    expect(held).toMatchObject({ state: "failed", canRetry: false });
+  });
+
+  it("loads bounded error text for historical and current skill/configuration limit failures through PostgreSQL", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Limit fixture", issuePrefix: `L${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Limit agent", adapterType: "paperclip_runner" });
+    const [historicalIssue, currentIssue] = await db.insert(issues).values([
+      { companyId, title: "Historical limit", status: "blocked", assigneeAgentId: agentId },
+      { companyId, title: "Current limit", status: "blocked", assigneeAgentId: agentId },
+    ]).returning();
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        nativeIssueId: historicalIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_session_interrupted",
+        error: "PRP command run.prepare failed (/Users/secret/path): AgentCore context exceeds the Harness skill-source limit",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: currentIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_run_payload_too_large",
+        error: "PRP command run.prepare failed: Codex arguments exceed the bounded launch contract",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+    ]);
+
+    const presentations = await taskInterruptionPresentations(db, companyId, [historicalIssue!, currentIssue!]);
+    const historical = presentations.get(historicalIssue!.id);
+    expect(historical).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(historical?.configurationLimitFailure?.message).toContain("AWS AgentCore");
+    expect(historical?.configurationLimitFailure?.message).not.toContain("/Users/secret/path");
+
+    const current = presentations.get(currentIssue!.id);
+    expect(current).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(current?.configurationLimitFailure?.message).toContain("Codex");
+  });
 });

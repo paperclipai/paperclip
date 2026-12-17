@@ -371,6 +371,9 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
           className,
         )}
         data-testid="task-chat-scroller"
+        // Mobile: reading away from the latest message tucks the bottom nav
+        // and composer away; heading back toward it brings them back.
+        data-mobile-chrome-scroll="bottom"
       >
         {scrollingHistory ? <>
         {scrollingHistory && (scrollingHistory.hasMore || scrollingHistory.loading || scrollingHistory.error) ? (

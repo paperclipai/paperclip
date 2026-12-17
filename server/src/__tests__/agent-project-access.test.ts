@@ -45,12 +45,12 @@ describe("additive project access", () => {
   }
   const board = { type: "board" as const, source: "local_implicit" as const };
 
-  it("keeps a historical denial blocked after the task moves to an allowed project but retains its source", async () => {
+  it("keeps a historical denial blocked after the task moves to an allowed project but explicitly retains its source", async () => {
     const f = await seed();
     const [source] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.selected[1]!.id,
       name: "Original repository", cwd: "/tmp/project-access-original" }).returning();
     await db.update(issues).set({ projectWorkspaceId: source!.id,
-      workspaceSelection: { version: 1, source: "project", selection: {
+      workspaceSelection: { version: 1, source: "explicit", selection: {
         kind: "configured_source", projectWorkspaceId: source!.id, mode: "managed_isolated",
       } } }).where(eq(issues.id, f.issue.id));
     const moved = await issueService(db).update(f.issue.id, { projectId: f.selected[0]!.id });
@@ -67,6 +67,23 @@ describe("additive project access", () => {
     await expect(assertTaskWorkspaceExecutionAccess(db, actor, f.companyId, { issueId: f.issue.id })).resolves.toBeDefined();
   });
 
+  it("re-derives a project-derived workspace source when moving an unbound task to an allowed project", async () => {
+    const f = await seed();
+    const [deniedSource] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.selected[1]!.id,
+      name: "Original repository", cwd: "/tmp/project-access-original" }).returning();
+    const [allowedSource] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.selected[0]!.id,
+      name: "Allowed repository", cwd: "/tmp/project-access-allowed" }).returning();
+    await db.update(issues).set({ projectWorkspaceId: deniedSource!.id,
+      workspaceSelection: { version: 1, source: "project", selection: {
+        kind: "configured_source", projectWorkspaceId: deniedSource!.id, mode: "managed_isolated",
+      } } }).where(eq(issues.id, f.issue.id));
+    const moved = await issueService(db).update(f.issue.id, { projectId: f.selected[0]!.id });
+    expect(moved).toMatchObject({ projectId: f.selected[0]!.id, projectWorkspaceId: allowedSource!.id });
+    const actor = { type: "agent" as const, source: "agent_key" as const, agentId: f.agentId, companyId: f.companyId };
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, f.companyId, { issueId: f.issue.id })).resolves.toBeDefined();
+    expect(await taskInterruptionPresentation(db, moved!)).toMatchObject({ canRetry: true, projectAccess: { ready: true } });
+  });
+
   it.each(["applied", "pending"] as const)("rechecks the selected source after an %s repair instead of the old denied project", async repair => {
     const f = await seed();
     const [source] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.selected[0]!.id,
@@ -74,12 +91,14 @@ describe("additive project access", () => {
     await db.update(heartbeatRuns).set({ errorCode: "project_access_denied", error: null,
       resultJson: { projectAccessDenied: { projectId: f.selected[1]!.id } } }).where(eq(heartbeatRuns.id, f.runId));
     const moved = await issueService(db).update(f.issue.id, { projectId: f.selected[0]!.id });
+    let pendingBindingRevision: number | null = null;
     if (repair === "applied") {
       await issueService(db).update(f.issue.id, { projectWorkspaceId: source!.id, workspaceSelectionActor: board });
     } else {
-      await executionWorkspaceService(db).selectTaskWorkspace({ companyId: f.companyId, issueId: f.issue.id, actor: board,
+      const scheduled = await executionWorkspaceService(db).selectTaskWorkspace({ companyId: f.companyId, issueId: f.issue.id, actor: board,
         selection: { kind: "configured_source", projectWorkspaceId: source!.id, mode: "managed_isolated" },
-        expectedBindingRevision: 0, requestKey: randomUUID() });
+        expectedBindingRevision: moved!.workspaceBindingRevision, requestKey: randomUUID() });
+      pendingBindingRevision = scheduled.bindingRevision;
     }
     expect(await taskInterruptionPresentation(db, moved!)).toMatchObject({ canRetry: true, projectAccess: { ready: true } });
     // The original denied source was not granted, and presentation creates no execution.
@@ -87,7 +106,7 @@ describe("additive project access", () => {
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
     if (repair === "pending") {
-      await db.update(issues).set({ workspaceBindingRevision: 2 }).where(eq(issues.id, f.issue.id));
+      await db.update(issues).set({ workspaceBindingRevision: pendingBindingRevision! + 1 }).where(eq(issues.id, f.issue.id));
       const stale = await taskInterruptionPresentation(db, moved!);
       expect(stale).toMatchObject({ state: "failed", canRetry: false, userAction: null });
       expect(stale).not.toHaveProperty("projectAccess");

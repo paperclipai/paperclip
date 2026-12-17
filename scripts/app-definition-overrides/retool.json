@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "slug": "retool",
+  "name": "Retool",
+  "description": "Search and manage Retool apps, workflows, queries, resources, and organization metadata through Retool's official hosted MCP server.",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/retool.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.retool.com/*",
+    "https://*.retool.com/*"
+  ],
+  "docsUrl": "https://docs.retool.com/",
+  "redirectConstraints": "https-or-loopback-http",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "retool_get_access_list",
+      "retool_get_ai_credit_status",
+      "retool_get_app",
+      "retool_get_environment",
+      "retool_get_folder",
+      "retool_get_organization",
+      "retool_get_react_app_thread_activity_status",
+      "retool_get_resource",
+      "retool_get_resource_ts_definitions",
+      "retool_get_user",
+      "retool_get_user_invite",
+      "retool_get_workflow",
+      "retool_list_app_access",
+      "retool_list_app_roles",
+      "retool_list_apps",
+      "retool_list_environments",
+      "retool_list_folders",
+      "retool_list_pending_react_app_function_approvals",
+      "retool_list_pending_react_app_thread_reviews",
+      "retool_list_permission_scopes",
+      "retool_list_permitted_objects",
+      "retool_list_react_app_files",
+      "retool_list_react_app_threads",
+      "retool_list_resource_folders",
+      "retool_list_resources",
+      "retool_list_user_invites",
+      "retool_list_user_spaces",
+      "retool_list_users",
+      "retool_list_workflows",
+      "retool_list_writable_app_folders",
+      "retool_login_status",
+      "retool_read_react_app_files",
+      "retool_read_react_app_thread_stream",
+      "retool_search_app_share_subjects",
+      "retool_tail_react_app_thread_stream",
+      "retool_view_pending_react_app_thread_hitl"
+    ],
+    "write": [
+      "retool_cancel_react_app_thread_activity",
+      "retool_create_or_append_react_app_thread_message",
+      "retool_create_protected_react_app_merge_request",
+      "retool_create_resource",
+      "retool_create_user_invite",
+      "retool_enable_user",
+      "retool_grant_app_access",
+      "retool_publish_react_app",
+      "retool_report_tool_usage_feedback",
+      "retool_respond_to_react_app_thread_review",
+      "retool_set_app_role_access",
+      "retool_set_protected_app_state",
+      "retool_set_user_invite_attribute",
+      "retool_start_prepared_import",
+      "retool_submit_prepared_import",
+      "retool_sync_react_app_thread",
+      "retool_update_resource",
+      "retool_update_user"
+    ],
+    "destructive": [
+      "retool_delete_user_invite",
+      "retool_delete_user_invite_attribute",
+      "retool_disable_user",
+      "retool_execute_resource_ts",
+      "retool_reset_user_2fa",
+      "retool_revoke_app_access"
+    ]
+  },
+  "agentInstructions": {
+    "id": "retool-default-v1",
+    "version": 1,
+    "text": "Use Retool to inspect workspace apps, workflows, resources, and organization configuration before proposing or applying changes. Return exact resource or app names and links when reporting findings, confirm target environments before running write or admin actions, and if a Retool call fails, report the failure honestly without claiming success and inspect state rather than blindly retrying writes."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Retool",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "oauthClientRegistration": "dcr",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Retool's official hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.retool.com/mcp",
+        "scopesHint": [
+          "mcp:read",
+          "mcp:write",
+          "mcp:admin"
+        ]
+      },
+      "guidanceMd": "Sign in to your Retool workspace and approve access. Agents can read and manage authorized Retool apps, workflows, and resources through Retool's hosted MCP server.",
+      "warnings": [
+        "Requires a Retool workspace account. Write and admin scopes can modify apps, workflows, and workspace configuration."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.retool.com/"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read and manage Retool apps, workflows, and resources for the signed-in Retool user."
+      }
+    }
+  ]
+}
