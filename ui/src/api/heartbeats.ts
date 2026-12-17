@@ -115,9 +115,10 @@ export type RuntimeRequestResolution =
   | { action: "submit"; content: Record<string, unknown> }
   | { action: "submit"; response: import("@paperclipai/adapter-utils").PaperclipQuestionResponse };
 
-export interface HeartbeatRunListOptions {
+export interface HeartbeatRunListOptions extends RequestOptions {
   latestFailuresOnly?: boolean;
   summary?: boolean;
+  offset?: number;
 }
 
 export interface ProviderTraceInspection {
@@ -136,12 +137,16 @@ export const heartbeatsApi = {
     const searchParams = new URLSearchParams();
     if (agentId) searchParams.set("agentId", agentId);
     if (limit) searchParams.set("limit", String(limit));
+    if (typeof options.offset === "number" && Number.isFinite(options.offset) && options.offset > 0) {
+      searchParams.set("offset", String(Math.floor(options.offset)));
+    }
     if (options.summary) searchParams.set("summary", "true");
     if (options.latestFailuresOnly) searchParams.set("latestFailuresOnly", "true");
     const qs = searchParams.toString();
-    return api.get<HeartbeatRun[]>(
-      `/companies/${companyId}/heartbeat-runs${qs ? `?${qs}` : ""}`,
-    );
+    const path = `/companies/${companyId}/heartbeat-runs${qs ? `?${qs}` : ""}`;
+    return options.signal
+      ? api.get<HeartbeatRun[]>(path, { signal: options.signal })
+      : api.get<HeartbeatRun[]>(path);
   },
   get: (runId: string) => api.get<HeartbeatRun>(`/heartbeat-runs/${runId}`),
   conversationEvents: (runId: string, afterSeq = 0, limit = 200, options?: RequestOptions) =>
