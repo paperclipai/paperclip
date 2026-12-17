@@ -146,8 +146,12 @@ The OpenTelemetry export carries **traces only**. Metrics and log exporters
 are out of scope. The SDK receives explicit empty metric-reader and log-processor
 lists so its default OTLP exporters cannot emit unrequested metrics or logs. Auto-instrumentations
 for `fs`, `dns`, and `net` are disabled by default because they are too chatty
-for this workload; everything else from
-`@opentelemetry/auto-instrumentations-node` is on (HTTP, Express, PG, etc.).
+for this workload. The `router` auto-instrumentation is also disabled: Express 5
+runs on the `router` package, and that instrumentation repeats the span of each
+Express layer. The Express instrumentation skips middleware layers. It keeps
+router and request handler spans, and the HTTP server span keeps its
+`http.route`. Everything else from `@opentelemetry/auto-instrumentations-node`
+is on (HTTP, Express, PG, etc.).
 
 ## Other diagnostic switches
 
