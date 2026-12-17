@@ -18,6 +18,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import type { McpAppDisplayMode } from "../mcp-app/mcp-app-host";
 import { DecisionViewFrame } from "./DecisionViewFrame";
@@ -250,6 +251,7 @@ export function DecisionViewCard({
         data-status={interaction.status}
         className={cn(
           "min-w-0 overflow-hidden rounded-lg border border-border bg-card",
+          ANALYTICS_MASK_CLASS,
           className,
         )}
       >
@@ -322,7 +324,10 @@ export function DecisionViewCard({
             <DialogContent
               data-testid="decision-view-fullscreen"
               showCloseButton={false}
-              className="inset-4 top-4 left-4 flex h-auto w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-none md:top-4 md:translate-y-0"
+              className={cn(
+                "inset-4 top-4 left-4 flex h-auto w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-none md:top-4 md:translate-y-0",
+                ANALYTICS_MASK_CLASS,
+              )}
             >
               <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
                 <div className="flex min-w-0 items-center gap-2">
@@ -361,6 +366,7 @@ export function DecisionViewCard({
       data-status={interaction.status}
       className={cn(
         "min-w-0 overflow-hidden rounded-lg border border-border bg-card shadow-xs",
+        ANALYTICS_MASK_CLASS,
         className,
       )}
     >
@@ -443,7 +449,10 @@ export function DecisionViewCard({
           <DialogContent
             data-testid="decision-view-fullscreen"
             showCloseButton={false}
-            className="inset-4 top-4 left-4 flex h-auto w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-none md:top-4 md:translate-y-0"
+            className={cn(
+              "inset-4 top-4 left-4 flex h-auto w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-none md:top-4 md:translate-y-0",
+              ANALYTICS_MASK_CLASS,
+            )}
           >
             <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
               <div className="min-w-0">

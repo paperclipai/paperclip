@@ -55,6 +55,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { RecordDocumentSection, type RecordDocumentDiffRequest } from "./RecordDocumentSection";
 import { RecordHistorySection } from "./RecordHistorySection";
@@ -425,7 +426,7 @@ export function RecordDetailContent({
           <MoreHorizontal className="size-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
         <DropdownMenuItem onClick={() => onToggleArchive(!isArchived)}>
           {isArchived ? (
             <>
@@ -444,7 +445,7 @@ export function RecordDetailContent({
   ) : null;
 
   return (
-    <div className={cn("space-y-5", mode === "page" && "record-page-layout")}>
+    <div className={cn("space-y-5", mode === "page" && "record-page-layout", ANALYTICS_WORK_CONTENT_CLASS)}>
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -961,6 +962,7 @@ export function RecordDetailDrawer({
         className={cn(
           "w-full gap-0 p-0 sm:max-w-none",
           dragging && "transition-none",
+          ANALYTICS_WORK_CONTENT_CLASS,
         )}
         style={{ width: `${displayedWidth}px`, maxWidth: "100vw" }}
       >

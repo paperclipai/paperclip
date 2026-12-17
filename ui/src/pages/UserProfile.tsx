@@ -30,6 +30,8 @@ import {
   relativeTime,
 } from "../lib/utils";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 const NO_COMPANY = "__none__";
 const PROFILE_SETTINGS_PATH = "/company/settings/instance/profile";
@@ -342,7 +344,7 @@ export function UserProfile() {
                     className="grid gap-2 py-2.5 transition-colors hover:bg-accent/40 sm:grid-cols-(--gtc-58) sm:items-center"
                   >
                     <span className="font-mono text-xs text-muted-foreground">{issue.identifier ?? issue.id.slice(0, 8)}</span>
-                    <span className="truncate text-sm">{issue.title}</span>
+                    <span className={cn("truncate text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                     <span className="flex items-center gap-3 sm:justify-end">
                       <IssueStatusBadge {...taskStatusIconProps(issue)} />
                       <span className="text-xs tabular-nums text-muted-foreground">{relativeTime(issue.updatedAt)}</span>
