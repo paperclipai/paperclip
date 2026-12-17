@@ -159,7 +159,7 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     expect(heartbeatRunQueries).toHaveLength(1);
     expect(heartbeatRunQueries[0]).toMatch(/limit 200\b/i);
     const issueReadDecisionQueries = queries.filter(
-      (q) => q.startsWith('select "id" from "issues" where ("issues"."company_id" = $1 and "issues"."id" in ('),
+      (q) => q.startsWith('select "id" from "issues" where ("issues"."company_id" = $1 and "issues"."id" = ANY('),
     );
     expect(issueReadDecisionQueries).toHaveLength(1);
     const unreadQueries = queries.filter((q) => q.includes('"top_mine"'));

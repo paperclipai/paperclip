@@ -64,7 +64,7 @@ import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-obse
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
 import { runContentDeleted } from "./tool-access/connections/run-session-reset.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
-import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
+import { applyConcurrentWorkspaceNoteToContext, executeParallelTaskAndEnvironmentPreparation, selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim } from "./native-runtime/native-execution-lease.js";
@@ -2517,7 +2517,7 @@ export function heartbeatService(
               [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask ? ["todo"] : []),
                 ...(blockedState ? ["blocked"] : [])],
               run.id,
-              blockedState ? { blockedState } : undefined,
+              blockedState ? { blockedState, companyId: agent.companyId } : { companyId: agent.companyId },
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
@@ -2559,6 +2559,7 @@ export function heartbeatService(
             agent.id,
             typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
             run.id,
+            { companyId: agent.companyId },
           ));
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } catch (error) {
@@ -3026,20 +3027,6 @@ export function heartbeatService(
         }).where(eq(heartbeatRuns.id, run.id));
         return scope;
       };
-      const [
-        {
-          continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-        },
-        runLedgerScope,
-      ] = await Promise.all([
-        timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
-          run, agent,
-          task: { issueRef, issueContext, context, taskSession },
-          policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
-          services: { issuesSvc, getPinnedSkillTestContext },
-        })),
-        persistLedgerScope(),
-      ]);
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
@@ -3066,7 +3053,22 @@ export function heartbeatService(
         }));
         return { ...selection, sourceWorkspaceConfig };
       };
-      let workspaceSelection = await selectWorkspace();
+      const preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
+        context,
+        prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+          run, agent,
+          task: { issueRef, issueContext, context, taskSession },
+          policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
+          services: { issuesSvc, getPinnedSkillTestContext },
+        })),
+        persistLedgerScope,
+        selectWorkspace,
+      });
+      const {
+        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+      } = preparedTaskAndEnvironment.taskContext;
+      const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
+      let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
       if (workspaceSelection.detachedCrossStorageReview) {
         requestedExecutionWorkspaceMode = "isolated_workspace";
       }
@@ -3078,7 +3080,7 @@ export function heartbeatService(
         policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
           explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
         environment: workspaceSelection,
-        services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral },
+        services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager: options.pluginWorkerManager },
         onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values]; },
         onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
         onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
@@ -3172,6 +3174,7 @@ export function heartbeatService(
         if (selected.selectedEnvironmentId !== workspaceSelection.selectedEnvironmentId)
           throw new Error("Retry environment changed during workspace verification");
         workspaceSelection = selected;
+        applyConcurrentWorkspaceNoteToContext(context, selected.concurrentWorkspaceNote);
         if (selected.detachedCrossStorageReview) {
           requestedExecutionWorkspaceMode = "isolated_workspace";
         }

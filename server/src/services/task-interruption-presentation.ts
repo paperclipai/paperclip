@@ -26,6 +26,11 @@ import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import {
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+  describeNativeRunConfigurationLimit,
+  isNativeRunPayloadTooLarge,
+} from "./native-runtime/native-run-payload-too-large.js";
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
 import {
   heldRetryOffersRetry,
@@ -315,6 +320,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (!aiAuthRepaired && run.status === "failed" && run.errorCode === "configuration_incomplete") {
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
+  }
+  if (run.status === "failed" && (run.errorCode === NATIVE_RUN_PAYLOAD_TOO_LARGE || isNativeRunPayloadTooLarge(run.error))) {
+    base.configurationLimitFailure = describeNativeRunConfigurationLimit(run.error);
   }
   // A scheduled retry carries its setup_failed predecessor's cause; it has no error code of its own.
   const setupFailure = run.status === "failed" && run.errorCode === "setup_failed" ? readSetupCommandFailure(run.resultJson, run.error)

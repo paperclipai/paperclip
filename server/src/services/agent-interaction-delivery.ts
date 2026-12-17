@@ -282,19 +282,26 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
     if (issueId && allIds.length) {
+      const checkedIds = new Set<string>();
       for (const wake of wakes) {
         const wakeIds = [...new Set([...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])];
         const checked = await filterQueuedInteractionComments(tx, {
           companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true,
         });
         Object.assign(denials, checked.denials);
-        for (const id of wakeIds) if (!checked.allowedIds.includes(id)) allowed.delete(id);
+        for (const id of wakeIds) {
+          checkedIds.add(id);
+          if (!checked.allowedIds.includes(id)) allowed.delete(id);
+        }
       }
-      const remaining = await filterQueuedInteractionComments(tx, {
-        companyId: run.companyId, issueId, agentId: run.agentId, commentIds: [...allowed], lock: true,
-      });
-      Object.assign(denials, remaining.denials);
-      for (const id of [...allowed]) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
+      const uncheckedAllowed = [...allowed].filter((id) => !checkedIds.has(id));
+      if (uncheckedAllowed.length > 0) {
+        const remaining = await filterQueuedInteractionComments(tx, {
+          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: uncheckedAllowed, lock: true,
+        });
+        Object.assign(denials, remaining.denials);
+        for (const id of uncheckedAllowed) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
+      }
     }
     const assignment = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true);
     if (assignment) denials.assignment = assignment;

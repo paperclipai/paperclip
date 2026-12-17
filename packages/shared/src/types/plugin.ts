@@ -203,6 +203,12 @@ export interface PluginEnvironmentDriverDeclaration {
   creationOperationVersion?: 1;
   /** Codex task retention and authorized run attachment, version 1. */
   warmTaskVersion?: 1;
+  /**
+   * Harnesses (the `supportedAdapters` names) this driver has proven it keeps
+   * warm, in addition to Claude and Codex. Core runs any other harness one turn
+   * at a time on a Runner task driver.
+   */
+  warmAdapters?: string[];
   sessionHandoffVersion?: 1;
   protectedEnvironmentKeys?: string[];
   /** Stable driver key, unique within the plugin. Namespaced by plugin ID at runtime. */
@@ -768,6 +774,8 @@ export interface PaperclipPluginManifestV1 {
   resourceLifecycle?: Array<"agent" | "project" | "agent_runtime">;
   /** Opt into the native pooled-connection catalog, setup, and management UI. */
   aiConnectionRouter?: { name: string; description: string };
+  /** Opt into the native AI Connections catalog and dynamic runtime auth for a plugin-managed AI provider. */
+  aiProvider?: import("../ai-provider-plugin.js").AiProviderPluginDescriptor;
   /** Entrypoint paths relative to the package root. */
   entrypoints: {
     /** Path to the worker entrypoint (required). */

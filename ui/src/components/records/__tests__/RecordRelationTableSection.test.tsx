@@ -726,4 +726,122 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
       expect(drawerHeading?.className).toContain(token);
     }
   });
+
+  it("skips target database and record queries for empty relation sections and reuses cache across drawer reopens", async () => {
+    const sharedQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // 1. Empty relation column (0 linked items) should not fetch targetDb or linked records.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={sharedQueryClient}>
+          <MemoryRouter>
+            <RecordRelationTableSection
+              companyId="company-1"
+              record={CAMPAIGN_RECORD}
+              column={CAMPAIGN_COLUMNS[1]!}
+              items={[]}
+              onLink={vi.fn()}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockRecordsApi.getDatabase).not.toHaveBeenCalled();
+    expect(mockRecordsApi.queryRecords).not.toHaveBeenCalled();
+
+    // 2. Populated relation section fetches targetDb + linkedRecords once.
+    const populatedNode = (
+      <QueryClientProvider client={sharedQueryClient}>
+        <MemoryRouter>
+          <RecordRelationTableSection
+            companyId="company-1"
+            record={CAMPAIGN_RECORD}
+            column={CAMPAIGN_COLUMNS[1]!}
+            items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+            onLink={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    await act(async () => {
+      root.render(populatedNode);
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("D+0");
+    });
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+
+    // 3. Unmount and remount (drawer close + reopen) reuses staleTime caches with 0 extra requests.
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(populatedNode);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("D+0");
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards AbortSignal to getDatabase and queryRecords and aborts in-flight requests on unmount", async () => {
+    let dbSignal: AbortSignal | undefined;
+    let querySignal: AbortSignal | undefined;
+
+    mockRecordsApi.getDatabase.mockImplementation(
+      (_companyId: string, _dbRef: string, params?: { signal?: AbortSignal }) => {
+        dbSignal = params?.signal;
+        return Promise.resolve(WAVES_DATABASE);
+      },
+    );
+    mockRecordsApi.queryRecords.mockImplementation(
+      (_companyId: string, _dbRef: string, _body: unknown, options?: { signal?: AbortSignal }) => {
+        querySignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    const freshClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={freshClient}>
+          <MemoryRouter>
+            <RecordRelationTableSection
+              companyId="company-1"
+              record={CAMPAIGN_RECORD}
+              column={CAMPAIGN_COLUMNS[1]!}
+              items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+              onLink={vi.fn()}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(querySignal).toBeInstanceOf(AbortSignal);
+    });
+
+    expect(dbSignal).toBeInstanceOf(AbortSignal);
+    expect(querySignal?.aborted).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+    expect(querySignal?.aborted).toBe(true);
+  });
 });

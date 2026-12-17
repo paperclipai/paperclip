@@ -151,6 +151,39 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     }
   });
 
+  it.each([
+    ["standard", "isolated_workspace", "git_worktree", "plugin", "create", "switch or rename"],
+    ["standard", "isolated_workspace", "git_worktree", "plugin", "existing", "assigned branch"],
+    ["standard", "isolated_workspace", "git_worktree", "local_fs", null, "assigned branch"],
+    ["standard", "shared_workspace", "git_worktree", "plugin", "create", null],
+    ["standard", "isolated_workspace", "project_primary", "plugin", "create", null],
+    ["ask", "isolated_workspace", "git_worktree", "plugin", "create", null],
+    ["planning", "isolated_workspace", "git_worktree", "plugin", "create", null],
+  ] as const)("renders workspace guidance for %s %s %s (%s, %s)", async (workMode, mode, strategyType, providerType, branchMode, expected) => {
+    const { input, issue, agent } = await fixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: agent.companyId, sourceIssueId: issue.id, name: "Task workspace",
+      mode, strategyType, providerType, branchName: "task-branch",
+      metadata: branchMode ? { workspaceProviderBranchMode: branchMode } : null,
+    }).returning();
+    input.workspace.persistedExecutionWorkspace = workspace!;
+    input.workspace.executionWorkspace.branchName = "task-branch";
+    input.task.issueRef = { ...issue, workMode };
+    input.task.context.paperclipTaskMarkdown = "Fix the failing test.";
+    const selected = await selectHeartbeatRuntime(db, input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    const { prompt } = buildNativeModelEnvelope(selected.nativeExecution).task;
+    expect(prompt).toContain("Fix the failing test.");
+    if (expected === null) {
+      expect(prompt).not.toContain("## Task workspace");
+    } else {
+      expect(prompt).toContain("isolated Git worktree");
+      expect(prompt).toContain("another worktree or clone");
+      expect(prompt).toContain(expected);
+      if (expected === "assigned branch") expect(prompt).not.toContain("switch or rename");
+    }
+  });
+
   it("rejects invalid local Runner configuration before native authority and retains the preparation owner", async () => {
     const f = await fixture();
     await claimPreparation(f);
@@ -1066,7 +1099,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", credentialProvider: "anthropic" as const, method: "subscription" as const },
     { provider: "acpx", acpxAgent: "grok", model: "grok-4.7", credentialProvider: "xai" as const, method: "subscription" as const },
     { provider: "opencode", model: "openrouter/deepseek/deepseek-v4-flash-0731", credentialProvider: "openrouter" as const, method: "api_key" as const },
-  ])("admits managed $provider/$acpxAgent on an ephemeral server without changing credential lifecycle", async profile => {
+  ])("admits managed $provider/$acpxAgent on an ephemeral server, one turn at a time", async profile => {
     vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
     const { input, run, issue } = await fixture();
     const { credentialProvider, method, ...providerConfig } = profile;
@@ -1086,9 +1119,9 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     const selected = await selectHeartbeatRuntime(db, input);
     if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
     expect(selected.nativeExecution.provider.kind).toBe(profile.provider);
-    expect(selected.nativeExecution.session.lifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 300_000 });
+    expect(selected.nativeExecution.session.lifecyclePolicy).toEqual({ mode: "per_turn", idleTimeoutMs: null });
     expect((await read(run.id)).runnerProfileJson).toMatchObject({
-      nativeExecutionInput: { session: { lifecyclePolicy: { mode: "warm" } } },
+      nativeExecutionInput: { session: { lifecyclePolicy: { mode: "per_turn" } } },
     });
     expect(await coordinators(run.id)).toHaveLength(1);
   });

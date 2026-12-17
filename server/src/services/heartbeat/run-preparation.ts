@@ -95,6 +95,7 @@ import {
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { toolAccessService } from "../tool-access.js";
+import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
@@ -1478,8 +1479,7 @@ export async function createManagedMcpRunConfig(input: {
           select 1 from ${toolProfiles}
           where ${toolProfiles.id} = ${toolMcpGateways.profileId}
             and ${toolProfiles.companyId} = ${toolMcpGateways.companyId}
-            and (${toolProfiles.profileKey} like 'native:%'
-              or ${toolProfiles.metadata}->>'source' = 'paperclip_runner')
+            and ${isNativeRuntimeAssignmentProfile}
         )`,
       ),
     )
@@ -2443,6 +2443,7 @@ export async function buildPaperclipWakePayload(input: {
   agentId?: string | null;
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
+  executionContinuationPromise?: Promise<unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
   continuationSummary?: {
     key: string;
@@ -2525,11 +2526,11 @@ export async function buildPaperclipWakePayload(input: {
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),
   );
-  const readByEarlierTurn = issueId && input.agentId
-    ? await readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
+  const readByEarlierTurnPromise = issueId && input.agentId
+    ? readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
       .catch(() => new Set<string>())
-    : new Set<string>();
+    : Promise.resolve(new Set<string>());
   const issueDescription = conversationMode ? null : issueSummary?.description ?? null;
   const issueDescriptionTruncated =
     issueDescription !== null &&
@@ -2600,7 +2601,6 @@ export async function buildPaperclipWakePayload(input: {
       deletedByRunId: deletedAt ? (row.deletedByRunId ?? null) : null,
       sourceTrust: row.sourceTrust ?? null,
       createdAt: row.createdAt.toISOString(),
-      ...(readByEarlierTurn.has(row.id) ? { readByEarlierTurn: true } : {}),
       author: row.authorAgentId
         ? { type: "agent", id: row.authorAgentId }
         : row.authorUserId
@@ -2623,10 +2623,11 @@ export async function buildPaperclipWakePayload(input: {
       ? [comment.id]
       : [],
   );
-  const attachmentRowsDesc =
+  const [readByEarlierTurn, attachmentRowsDesc, annotationDeltas] = await Promise.all([
+    readByEarlierTurnPromise,
     !issueId || attachmentCommentIds.length === 0
-      ? []
-      : await input.db
+      ? Promise.resolve([])
+      : input.db
           .select({
             id: issueAttachments.id,
             issueCommentId: issueAttachments.issueCommentId,
@@ -2650,65 +2651,9 @@ export async function buildPaperclipWakePayload(input: {
             ),
           )
           .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
-          .limit(MAX_INLINE_WAKE_ATTACHMENTS + 1);
-  let cutAttachmentCount = 0;
-  if (issueId && attachmentRowsDesc.length > MAX_INLINE_WAKE_ATTACHMENTS) {
-    truncated = true;
-    const counted = await input.db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(issueAttachments)
-      .innerJoin(
-        assets,
-        and(
-          eq(issueAttachments.assetId, assets.id),
-          eq(assets.companyId, input.companyId),
-        ),
-      )
-      .where(
-        and(
-          eq(issueAttachments.companyId, input.companyId),
-          eq(issueAttachments.issueId, issueId),
-          inArray(issueAttachments.issueCommentId, attachmentCommentIds),
-        ),
-      );
-    const attachmentTotal = Number(counted[0]?.count ?? attachmentRowsDesc.length);
-    cutAttachmentCount = Math.max(0, attachmentTotal - MAX_INLINE_WAKE_ATTACHMENTS);
-  }
-  const attachmentRows = attachmentRowsDesc
-    .slice(0, MAX_INLINE_WAKE_ATTACHMENTS)
-    .reverse();
-  const attachmentsByCommentId = new Map<
-    string,
-    Array<{
-      id: string;
-      filename: string;
-      contentType: string;
-      byteSize: number;
-      contentPath: string;
-    }>
-  >();
-  for (const attachment of attachmentRows) {
-    if (!attachment.issueCommentId) continue;
-    const descriptors =
-      attachmentsByCommentId.get(attachment.issueCommentId) ?? [];
-    descriptors.push({
-      id: attachment.id,
-      filename: attachment.filename?.trim() || "attachment",
-      contentType: attachment.contentType,
-      byteSize: attachment.byteSize,
-      contentPath: `/api/attachments/${attachment.id}/content`,
-    });
-    attachmentsByCommentId.set(attachment.issueCommentId, descriptors);
-  }
-  for (const comment of comments) {
-    if (typeof comment.id !== "string") continue;
-    const attachments = attachmentsByCommentId.get(comment.id);
-    if (attachments?.length) comment.attachments = attachments;
-  }
-
-  const annotationDeltas =
+          .limit(MAX_INLINE_WAKE_ATTACHMENTS + 1),
     annotationCommentId && issueId
-      ? await input.db
+      ? input.db
           .select({
             id: documentAnnotationComments.id,
             issueId: documentAnnotationComments.issueId,
@@ -2775,7 +2720,67 @@ export async function buildPaperclipWakePayload(input: {
                 : null,
             })),
           )
-      : [];
+      : Promise.resolve([]),
+  ]);
+  for (const comment of comments) {
+    if (typeof comment.id === "string" && readByEarlierTurn.has(comment.id)) {
+      comment.readByEarlierTurn = true;
+    }
+  }
+  let cutAttachmentCount = 0;
+  if (issueId && attachmentRowsDesc.length > MAX_INLINE_WAKE_ATTACHMENTS) {
+    truncated = true;
+    const counted = await input.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(issueAttachments)
+      .innerJoin(
+        assets,
+        and(
+          eq(issueAttachments.assetId, assets.id),
+          eq(assets.companyId, input.companyId),
+        ),
+      )
+      .where(
+        and(
+          eq(issueAttachments.companyId, input.companyId),
+          eq(issueAttachments.issueId, issueId),
+          inArray(issueAttachments.issueCommentId, attachmentCommentIds),
+        ),
+      );
+    const attachmentTotal = Number(counted[0]?.count ?? attachmentRowsDesc.length);
+    cutAttachmentCount = Math.max(0, attachmentTotal - MAX_INLINE_WAKE_ATTACHMENTS);
+  }
+  const attachmentRows = attachmentRowsDesc
+    .slice(0, MAX_INLINE_WAKE_ATTACHMENTS)
+    .reverse();
+  const attachmentsByCommentId = new Map<
+    string,
+    Array<{
+      id: string;
+      filename: string;
+      contentType: string;
+      byteSize: number;
+      contentPath: string;
+    }>
+  >();
+  for (const attachment of attachmentRows) {
+    if (!attachment.issueCommentId) continue;
+    const descriptors =
+      attachmentsByCommentId.get(attachment.issueCommentId) ?? [];
+    descriptors.push({
+      id: attachment.id,
+      filename: attachment.filename?.trim() || "attachment",
+      contentType: attachment.contentType,
+      byteSize: attachment.byteSize,
+      contentPath: `/api/attachments/${attachment.id}/content`,
+    });
+    attachmentsByCommentId.set(attachment.issueCommentId, descriptors);
+  }
+  for (const comment of comments) {
+    if (typeof comment.id !== "string") continue;
+    const attachments = attachmentsByCommentId.get(comment.id);
+    if (attachments?.length) comment.attachments = attachments;
+  }
   const interactionId = readNonEmptyString(input.contextSnapshot.interactionId);
   const interactionKind = readNonEmptyString(
     input.contextSnapshot.interactionKind,
@@ -2797,26 +2802,28 @@ export async function buildPaperclipWakePayload(input: {
   // wakes must still exclude historical plan context across /new boundaries.
   const resolvedPlanInteraction = interactionId && interactionKind === "request_confirmation" &&
     (interactionStatus === "accepted" || interactionStatus === "rejected");
-  const planReviewContext = issueId && (!conversationMode || resolvedPlanInteraction)
-    ? await buildPlanReviewContext({
-        db: input.db,
-        companyId: input.companyId,
-        issueId,
-        issueWorkMode: conversationMode ? null : issueSummary?.workMode ?? null,
-        includeForIssueComment: !conversationMode && commentIds.length > 0,
-        includeForAnnotationDelta: !conversationMode && annotationDeltas.length > 0,
-        interactionId,
-      })
-    : null;
-  const documentReviewContext = issueId && !conversationMode
-    ? await buildDocumentReviewContext({
-        db: input.db,
-        companyId: input.companyId,
-        issueId,
-        includeForIssueComment: commentIds.length > 0,
-        includeForAnnotationDelta: annotationDeltas.length > 0,
-      })
-    : null;
+  const [planReviewContext, documentReviewContext] = await Promise.all([
+    issueId && (!conversationMode || resolvedPlanInteraction)
+      ? buildPlanReviewContext({
+          db: input.db,
+          companyId: input.companyId,
+          issueId,
+          issueWorkMode: conversationMode ? null : issueSummary?.workMode ?? null,
+          includeForIssueComment: !conversationMode && commentIds.length > 0,
+          includeForAnnotationDelta: !conversationMode && annotationDeltas.length > 0,
+          interactionId,
+        })
+      : Promise.resolve(null),
+    issueId && !conversationMode
+      ? buildDocumentReviewContext({
+          db: input.db,
+          companyId: input.companyId,
+          issueId,
+          includeForIssueComment: commentIds.length > 0,
+          includeForAnnotationDelta: annotationDeltas.length > 0,
+        })
+      : Promise.resolve(null),
+  ]);
   const payloadTruncated =
     truncated ||
     issueDescriptionTruncated ||
@@ -2887,10 +2894,13 @@ export async function buildPaperclipWakePayload(input: {
     issueId,
     contextSnapshot: input.contextSnapshot,
   });
+  const resolvedExecutionContinuation = input.executionContinuationPromise
+    ? await input.executionContinuationPromise
+    : (input.contextSnapshot.executionContinuation ?? null);
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
-    executionContinuation: input.contextSnapshot.executionContinuation ?? null,
+    executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,
     externalChatProvider,

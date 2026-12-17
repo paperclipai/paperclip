@@ -29,6 +29,7 @@ type Props = {
   defaultAccountDialog?: boolean;
   /** The Plugins connect page: one column, sign-in inside the card, no sign-in environment choice. */
   connectPage?: boolean;
+  renderPageIntro?: (showCancel: boolean) => ReactNode;
   providerDialog?: boolean;
   onOtherModels?: () => void;
   advancedProviders?: ReactNode;
@@ -50,7 +51,7 @@ export function AiConnectionCredentialStep(props: Props) {
   return <SubscriptionConnectionStep {...props} />;
 }
 
-function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, providerDialog, onOtherModels, advancedProviders, companyId, provider, initialMethod, fixedMethod, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, loginAgentId, onComplete, onCancel, defaults, disabled }: Props) {
+function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, renderPageIntro, providerDialog, onOtherModels, advancedProviders, companyId, provider, initialMethod, fixedMethod, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, loginAgentId, onComplete, onCancel, defaults, disabled }: Props) {
   const [name, setName] = useState(initialName);
   const [draftMethod, setDraftMethod] = useState<"subscription" | "api">(initialMethod === "api_key" ? "api" : "subscription");
   const [draftKey, setDraftKey] = useState("");
@@ -116,7 +117,8 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, provide
   const intent: AiConnectionLoginIntent = { provider: provider as AiConnectionLoginIntent["provider"], method: "subscription", name, ownership, agentIds, allAgents, connectionId };
   const dialogFields = connectPage || (defaultAccountDialog && (provider === "anthropic" || provider === "openai"));
   const accountFields = <>{!hideName && <label className="grid gap-2 text-sm">Connection name<Input className={connectPage ? "h-auto px-4 py-3 md:leading-5" : undefined} value={name} onChange={(event) => setName(event.target.value)} disabled={Boolean(connectionId)} /></label>}{!providerDialog && (connectPage && defaults ? <div className="*:mt-0">{defaults}</div> : defaults)}</>;
-  return <div className={connectPage ? "mx-auto w-full min-w-0 max-w-xl space-y-6" : dialogFields || providerDialog ? "w-full min-w-0 space-y-6" : "mx-auto w-full min-w-0 max-w-xl space-y-6"}>
+  const cancelInFooter = Boolean(renderPageIntro) && draftMethod === "subscription";
+  const form = <div className={connectPage ? "mx-auto w-full min-w-0 max-w-xl space-y-6" : dialogFields || providerDialog ? "w-full min-w-0 space-y-6" : "mx-auto w-full min-w-0 max-w-xl space-y-6"}>
     {!dialogFields && accountFields}
     {loadError ? <QueryErrorState size="inline" error={loadError.error} action="prepare sign-in" onRetry={loadError.retry} retrying={loadError.isFetching} />
       : environmentError && !loading ? <p role="alert" className="text-sm text-destructive">{environmentError}</p> : null}
@@ -141,6 +143,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, provide
       hideFooterOnInlineSubscription={Boolean(defaultAccountDialog || connectPage || providerDialog)}
       hideBackButton={Boolean(onOtherModels || defaultAccountDialog || connectPage || providerDialog)}
       compactFooter={Boolean(defaultAccountDialog || connectPage)}
+      footerSecondaryAction={cancelInFooter ? <Button type="button" variant="ghost" size="sm" onClick={onCancel}>Cancel</Button> : undefined}
       disabled={disabled || loading || Boolean(environmentError) || Boolean(loadError) || !name.trim()}
       onBack={onCancel}
       onConnected={() => {}}
@@ -156,6 +159,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, provide
       }}
     />}
   </div>;
+  return renderPageIntro ? <>{renderPageIntro(!cancelInFooter)}{form}</> : form;
 }
 
 function ApiKeyConnectionStep({ providerDialog, connectPage, onOtherModels, advancedProviders, companyId, provider, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, defaults, disabled, onComplete, onCancel }: Props) {
