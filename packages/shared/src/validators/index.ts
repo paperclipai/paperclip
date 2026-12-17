@@ -445,6 +445,7 @@ export {
 
 export {
   MAX_ISSUE_KV_LABELS,
+  MAX_ISSUE_SCHEMA_BLOCKS,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
