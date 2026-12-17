@@ -69,7 +69,9 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const selectedRecordId = searchParams.get("record");
   const urlViewParam = searchParams.get("view");
   const lastAppliedViewRef = useRef<{ databaseId: string; viewToken: string } | null>(null);
-  const [appliedViewDatabaseId, setAppliedViewDatabaseId] = useState<string | null>(null);
+  const [appliedView, setAppliedView] = useState<{ databaseId: string; viewToken: string } | null>(
+    null,
+  );
 
   const [activeViewId, setActiveViewId] = useState<string>("__default__");
   const [fallbackLayout, setFallbackLayout] = useState<RecordViewLayout>("table");
@@ -110,6 +112,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     queryFn: () => recordsApi.getDatabase(selectedCompanyId!, databasePath),
     enabled: Boolean(selectedCompanyId && databasePath),
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const dbQueryView = useQueryView(databaseQuery);
 
@@ -195,8 +198,9 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       resolved: ResolvedRecordDatabaseView,
       options?: { replaceUrl?: boolean; skipUrlSync?: boolean },
     ) => {
-      lastAppliedViewRef.current = { databaseId, viewToken: resolved.token };
-      setAppliedViewDatabaseId(databaseId);
+      const nextAppliedView = { databaseId, viewToken: resolved.token };
+      lastAppliedViewRef.current = nextAppliedView;
+      setAppliedView(nextAppliedView);
       if (resolved.kind === "saved") {
         const { view } = resolved;
         setActiveViewId(view.id);
@@ -227,25 +231,29 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [syncViewInUrl],
   );
 
-  useEffect(() => {
-    if (!database) return;
-    const resolved = resolveRecordDatabaseView({
+  const resolvedView = useMemo(() => {
+    if (!database) return null;
+    return resolveRecordDatabaseView({
       urlViewParam,
       storedViewToken: readLastRecordDatabaseView(database.id),
       savedViews,
     });
+  }, [database, savedViews, urlViewParam]);
+
+  useEffect(() => {
+    if (!database || !resolvedView) return;
     const last = lastAppliedViewRef.current;
-    if (last && last.databaseId === database.id && last.viewToken === resolved.token) {
-      if (urlViewParam !== resolved.token) {
-        syncViewInUrl(resolved.token, true);
+    if (last && last.databaseId === database.id && last.viewToken === resolvedView.token) {
+      if (urlViewParam !== resolvedView.token) {
+        syncViewInUrl(resolvedView.token, true);
       }
       return;
     }
-    applyResolvedView(database.id, resolved, {
+    applyResolvedView(database.id, resolvedView, {
       replaceUrl: true,
-      skipUrlSync: urlViewParam === resolved.token,
+      skipUrlSync: urlViewParam === resolvedView.token,
     });
-  }, [applyResolvedView, database, savedViews, syncViewInUrl, urlViewParam]);
+  }, [applyResolvedView, database, resolvedView, syncViewInUrl, urlViewParam]);
 
   const activeSavedView = useMemo(
     () => savedViews.find((v) => v.id === activeViewId) ?? null,
@@ -316,7 +324,13 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [debouncedSearch, filters, includeBodyForPreview, sorts],
   );
 
-  const isViewReady = Boolean(database && appliedViewDatabaseId === database.id);
+  const isViewReady = Boolean(
+    database &&
+      resolvedView &&
+      appliedView !== null &&
+      appliedView.databaseId === database.id &&
+      appliedView.viewToken === resolvedView.token,
+  );
 
   const recordsQuery = useInfiniteQuery({
     queryKey: queryKeys.records.query(
@@ -332,6 +346,8 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       }),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(selectedCompanyId && isViewReady),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const recordsQueryView = useQueryView(recordsQuery);
 

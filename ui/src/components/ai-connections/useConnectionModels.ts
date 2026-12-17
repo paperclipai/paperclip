@@ -9,11 +9,14 @@ export function useConnectionModelsState(
   companyId: string | null | undefined,
   binding: AiConnectionBinding | undefined,
   harness: string,
+  agentId?: string,
 ) {
   const accounts = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
+    queryKey: ["ai-connections", companyId, agentId],
+    queryFn: () => aiConnectionsApi.list(companyId!, agentId),
     enabled: Boolean(companyId && binding),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const connection = accounts.data?.connections.find((c) =>
     binding?.mode === "responsible_user"
@@ -66,6 +69,7 @@ export function useConnectionModels(
   companyId: string | null | undefined,
   binding: AiConnectionBinding | undefined,
   harness: string,
+  agentId?: string,
 ) {
-  return useConnectionModelsState(companyId, binding, harness).connectionModels;
+  return useConnectionModelsState(companyId, binding, harness, agentId).connectionModels;
 }

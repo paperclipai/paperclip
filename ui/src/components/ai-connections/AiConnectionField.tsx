@@ -144,6 +144,8 @@ export function AiConnectionField({
     queryKey: ["ai-connections", companyId, agentId],
     queryFn: () => aiConnectionsApi.list(companyId, agentId),
     enabled: Boolean(provider),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const accountsView = useQueryView(accounts);
   const personalDefault = accounts.data?.connections.find((account) => account.provider === provider && account.isDefault && account.ownership === "personal" && account.ownerUserId === accounts.data.currentUserId);

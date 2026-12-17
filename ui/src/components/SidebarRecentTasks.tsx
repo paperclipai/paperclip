@@ -5,7 +5,10 @@ import { agentsApi } from "@/api/agents";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
-import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
+import {
+  isTaskFocusedWarmupRoute,
+  useRecentTaskOpenWarmup,
+} from "@/hooks/useRecentTaskOpenWarmup";
 import { useAccountIdentity } from "@/api/companies-query";
 import { useOptionalToastActions } from "@/context/ToastContext";
 import {
@@ -110,7 +113,14 @@ function RecentTasksList({
   const [renameValue, setRenameValue] = useState("");
   const [pendingAction, setPendingAction] = useState<"rename" | "archive" | "pause" | null>(null);
   const restartRetryStorageKey = restartWakeRetryStorageKey(companyId, userId);
-  useRecentTaskOpenWarmup({ companyId, userId, tasks: entries, navigationKey: warmupNavigationKey });
+  const isTaskFocusedRoute = isTaskFocusedWarmupRoute(pathname);
+  useRecentTaskOpenWarmup({
+    companyId,
+    userId,
+    tasks: entries,
+    navigationKey: warmupNavigationKey,
+    enabled: isTaskFocusedRoute,
+  });
 
   if (entries.length === 0) return null;
 

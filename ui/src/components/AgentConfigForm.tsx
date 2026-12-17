@@ -1197,6 +1197,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     queryKey: ["ai-connections", selectedCompanyId, isCreate ? undefined : props.agent.id],
     queryFn: () => aiConnectionsApi.list(selectedCompanyId!, isCreate ? undefined : props.agent.id),
     enabled: !isCreate && Boolean(selectedCompanyId && currentAiConnection),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const selectedHarness = aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent);
   const selectedConnectionModel = isCreate ? undefined : String(eff("adapterConfig", "model", config.model) ?? "");
@@ -1229,11 +1231,25 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const accountBoundCatalog = isAccountBoundAcpxAgent(runnerAcpxAgent);
   const antigravityPickerGroup = useMemo(() => antigravityModelGroup(modelAiBinding?.method), [modelAiBinding?.method]);
   const modelCacheIdentity = accountBoundCatalog ? `${modelProvider}:${runnerAcpxAgent}:${isCreate ? "new" : props.agent.id}:${JSON.stringify(modelAiBinding ?? null)}` : runnerAcpxAgent ? `${modelProvider}:${runnerAcpxAgent}` : modelProvider;
-  const connectionModels = useConnectionModels(isExternalRunner || !cloudHarnessAllowed ? null : selectedCompanyId, isCreate ? undefined : modelAiBinding, aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent));
+  const connectionModels = useConnectionModels(
+    isExternalRunner || !cloudHarnessAllowed ? null : selectedCompanyId,
+    isCreate ? undefined : modelAiBinding,
+    aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent),
+    isCreate ? undefined : props.agent.id,
+  );
   // Fetch adapter models for the effective provider, including unsaved changes.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
   const allowAdapterRefresh = supportsAdapterModelRefresh(adapterType)
     && (!cloud || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
+  const savedAgentCatalogProvider = !isCreate && props.agent.adapterType === "paperclip_runner"
+    ? String(props.agent.adapterConfig.provider ?? "codex")
+    : undefined;
+  const canReuseExternalModels = !isCreate
+    && externalModels !== undefined
+    && !accountBoundCatalog
+    && adapterType === props.agent.adapterType
+    && modelProvider === savedAgentCatalogProvider
+    && !(currentDefaultEnvironmentId || null);
   const modelQueryKey = selectedCompanyId
     ? queryKeys.agents.adapterModels(selectedCompanyId, modelAdapterType, currentDefaultEnvironmentId || null, modelCacheIdentity)
     : ["agents", "none", "adapter-models", adapterType];
@@ -1246,14 +1262,32 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       aiConnection: modelAiBinding,
       agentId: isCreate ? undefined : props.agent.id,
     }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
     ...(accountBoundCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
-    enabled: Boolean(selectedCompanyId) && cloudHarnessAllowed && !isExternalRunner && !connectionModels,
+    enabled: Boolean(selectedCompanyId) && cloudHarnessAllowed && !isExternalRunner && !connectionModels && !canReuseExternalModels,
   });
   const { data: fetchedModels, error: fetchedModelsError, isLoading: fetchingModels, refetch: refreshConnectionModels } = fetchedModelsQuery;
   const fetchedModelsView = useQueryView(fetchedModelsQuery);
   const accountModelScope = accountBoundCatalog ? JSON.stringify(modelQueryKey) : null;
+  const prevAccountModelScopeRef = useRef(accountModelScope);
+  const isFetchingModelsRef = useRef(fetchedModelsQuery.isFetching);
+  isFetchingModelsRef.current = fetchedModelsQuery.isFetching;
   useEffect(() => {
-    if (accountModelScope && selectedCompanyId && cloudHarnessAllowed && !isExternalRunner && !connectionModels) void refreshConnectionModels();
+    const prevScope = prevAccountModelScopeRef.current;
+    prevAccountModelScopeRef.current = accountModelScope;
+    if (
+      accountModelScope &&
+      prevScope !== null &&
+      prevScope !== accountModelScope &&
+      selectedCompanyId &&
+      cloudHarnessAllowed &&
+      !isExternalRunner &&
+      !connectionModels &&
+      !isFetchingModelsRef.current
+    ) {
+      void refreshConnectionModels();
+    }
   }, [accountModelScope, selectedCompanyId, cloudHarnessAllowed, isExternalRunner, connectionModels, refreshConnectionModels]);
   const modelRefreshScope = hashKey(modelQueryKey);
   const pendingModelRefreshes = useRef(new Set<string>());
