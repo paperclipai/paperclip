@@ -71,7 +71,10 @@ vi.mock("../services/tool-access/connections/removal.js", () => ({
 }));
 
 import { loadGitHubGrantMetadata } from "../services/tool-access/github-access-discovery.js";
-import { toolAccessService } from "../services/tool-access.js";
+import {
+  awaitPendingGitHubCatalogRevalidationsForTests,
+  toolAccessService,
+} from "../services/tool-access.js";
 
 function extractConditionStrings(node: unknown, out = new Set<string>()): Set<string> {
   if (!node || typeof node !== "object") return out;
@@ -431,7 +434,7 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
       },
     }));
 
-    // 1. Expired lastAccessRefreshAt (> 5 minutes old)
+    // 1. Expired lastAccessRefreshAt (past 7-day SWR ceiling)
     const expiredDb = createManagedGitHubDb({
       connections: [{ id: "conn-1", name: "GitHub App" }],
       grants: [
@@ -441,7 +444,7 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
           providerTenant: {
             github: {
               repositories: [{ id: "201", fullName: "acme/alpha", installationId: "101" }],
-              lastAccessRefreshAt: new Date(baseMs - 5 * 60_000 - 1).toISOString(),
+              lastAccessRefreshAt: new Date(baseMs - 7 * 24 * 60 * 60_000 - 1).toISOString(),
             },
           },
         },
@@ -727,5 +730,146 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
     });
     expect(siblingSignalAborted).toBe(true);
     expect(siblingPage2Requested).toBe(false);
+  });
+
+  it("serves stale persisted catalog immediately via SWR, coalesces background refresh, and updates subsequent reads", async () => {
+    const baseMs = 40_000_000;
+    const now = () => new Date(baseMs);
+    const providerTenant: Record<string, unknown> = {
+      github: {
+        repositories: [
+          { id: "201", fullName: "acme/alpha", installationId: "101", private: false },
+          { id: "202", fullName: "acme/removed", installationId: "101", private: true },
+        ],
+        lastAccessRefreshAt: new Date(baseMs - 10 * 60_000).toISOString(),
+      },
+    };
+    const db = createManagedGitHubDb({
+      connections: [{ id: "conn-1", name: "GitHub App" }],
+      grants: [{ id: "grant-swr", connectionId: "conn-1", providerTenant }],
+    });
+
+    let resolveRefresh!: (value: unknown) => void;
+    continuityMocks.refreshManagedGitHubGrantAccess.mockImplementation(
+      (_conn, grant) =>
+        new Promise((resolve) => {
+          resolveRefresh = resolve;
+        }).then(() => {
+          providerTenant.github = {
+            repositories: [
+              { id: "201", fullName: "acme/alpha", installationId: "101", private: false },
+              { id: "203", fullName: "acme/new-repo", installationId: "101", private: true },
+            ],
+            lastAccessRefreshAt: new Date(baseMs).toISOString(),
+          };
+          return { ...grant, providerTenant };
+        }),
+    );
+
+    const svc = toolAccessService(db, { now });
+    // First read resolves immediately with persisted repos BEFORE deferred refresh settles
+    const first = await svc.listProjectRepositories("company-1", "user-1", false);
+    expect(first.repositories.map((repo) => repo.id)).toEqual(["201", "202"]);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+
+    // Concurrent read with a distinct cache key (localTrusted=true) also returns immediately and coalesces refresh
+    const second = await svc.listProjectRepositories("company-1", "user-1", true);
+    expect(second.repositories.map((repo) => repo.id)).toEqual(["201", "202"]);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+
+    // Complete background refresh and await settlement
+    resolveRefresh(undefined);
+    await awaitPendingGitHubCatalogRevalidationsForTests(db);
+
+    // Subsequent read serves updated catalog (dropping removed repo 202, adding 203) with zero extra refreshes
+    const after = await svc.listProjectRepositories("company-1", "user-1", false);
+    expect(after.repositories.map((repo) => repo.id)).toEqual(["201", "203"]);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("synchronously awaits refresh when stale persisted catalog misses requiredRepositoryIds", async () => {
+    const baseMs = 50_000_000;
+    const now = () => new Date(baseMs);
+    const db = createManagedGitHubDb({
+      connections: [{ id: "conn-1", name: "GitHub App" }],
+      grants: [
+        {
+          id: "grant-swr-req",
+          connectionId: "conn-1",
+          providerTenant: {
+            github: {
+              repositories: [{ id: "201", fullName: "acme/alpha", installationId: "101" }],
+              lastAccessRefreshAt: new Date(baseMs - 10 * 60_000).toISOString(),
+            },
+          },
+        },
+      ],
+    });
+    continuityMocks.refreshManagedGitHubGrantAccess.mockResolvedValueOnce({
+      id: "grant-swr-req",
+      connectionId: "conn-1",
+      providerTenant: {
+        github: {
+          repositories: [{ id: "203", fullName: "acme/new-repo", installationId: "101" }],
+          lastAccessRefreshAt: new Date(baseMs).toISOString(),
+        },
+      },
+    });
+
+    const result = await toolAccessService(db, { now }).listProjectRepositories(
+      "company-1",
+      "user-1",
+      false,
+      { requiredRepositoryIds: ["203"] },
+    );
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+    expect(result.repositories.map((repo) => repo.id)).toEqual(["203"]);
+    await awaitPendingGitHubCatalogRevalidationsForTests(db);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles background refresh failures without unhandled rejections and allows subsequent retry", async () => {
+    const baseMs = 60_000_000;
+    let currentMs = baseMs;
+    const now = () => new Date(currentMs);
+    const providerTenant: Record<string, unknown> = {
+      github: {
+        repositories: [{ id: "201", fullName: "acme/alpha", installationId: "101" }],
+        lastAccessRefreshAt: new Date(baseMs - 10 * 60_000).toISOString(),
+      },
+    };
+    const db = createManagedGitHubDb({
+      connections: [{ id: "conn-1", name: "GitHub App" }],
+      grants: [{ id: "grant-swr-fail", connectionId: "conn-1", providerTenant }],
+    });
+
+    continuityMocks.refreshManagedGitHubGrantAccess.mockRejectedValueOnce(new Error("GitHub 503"));
+    const svc = toolAccessService(db, { now });
+    const first = await svc.listProjectRepositories("company-1", "user-1", false);
+    expect(first.repositories.map((repo) => repo.id)).toEqual(["201"]);
+    await awaitPendingGitHubCatalogRevalidationsForTests(db);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+
+    // Advance past 60s in-memory cache TTL; single-flight entry was cleaned up so next read retries
+    currentMs += 65_000;
+    continuityMocks.refreshManagedGitHubGrantAccess.mockImplementationOnce(async (_conn, grant) => {
+      providerTenant.github = {
+        repositories: [
+          { id: "201", fullName: "acme/alpha", installationId: "101" },
+          { id: "204", fullName: "acme/recovered", installationId: "101" },
+        ],
+        lastAccessRefreshAt: new Date(currentMs).toISOString(),
+      };
+      return { ...grant, providerTenant };
+    });
+
+    const retry = await svc.listProjectRepositories("company-1", "user-1", false);
+    expect(retry.repositories.map((repo) => repo.id)).toEqual(["201"]);
+    await awaitPendingGitHubCatalogRevalidationsForTests(db);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(2);
+
+    const settled = await svc.listProjectRepositories("company-1", "user-1", false);
+    expect(settled.repositories.map((repo) => repo.id)).toEqual(["201", "204"]);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(2);
   });
 });
