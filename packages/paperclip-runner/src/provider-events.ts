@@ -991,11 +991,33 @@ function codexAgentPathSummary(agentPath: string): {
   };
 }
 
-function codexDelegationEvent(
+function codexCollabFallbackChildStatus(
+  action: "spawn" | "message" | "resume" | "wait" | "close",
+  callStatus: "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed",
+  completed: boolean,
+): "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed" {
+  if (callStatus === "failed" || callStatus === "interrupted") return callStatus;
+  if (action === "close") return completed ? "closed" : "running";
+  if (action === "wait") return completed ? "running" : "waiting";
+  return "running";
+}
+
+function codexDelegationEventType(
+  action: "spawn" | "message" | "resume" | "wait" | "close",
+  status: "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed",
+): "delegation.started" | "delegation.updated" | "delegation.completed" {
+  if (status === "running") {
+    return action === "spawn" ? "delegation.started" : "delegation.updated";
+  }
+  if (status === "waiting") return "delegation.updated";
+  return "delegation.completed";
+}
+
+function codexDelegationEvents(
   item: Record<string, unknown>,
   itemId: string,
   completed: boolean,
-): CanonicalProviderEvent {
+): CanonicalProviderEvent[] {
   if (text(item.type) === "subAgentActivity") {
     const agentThreadId = text(item.agentThreadId);
     const delegationId = safeId(agentThreadId, itemId);
@@ -1003,12 +1025,7 @@ function codexDelegationEvent(
       text(item.kind),
       completed ? "completed" : "running",
     );
-    const eventType =
-      childStatus === "running"
-        ? "delegation.started"
-        : childStatus === "waiting"
-          ? "delegation.updated"
-          : "delegation.completed";
+    const eventType = codexDelegationEventType("spawn", childStatus);
     const { role, summary: pathSummary } = codexAgentPathSummary(text(item.agentPath));
     const promptText = text(item.prompt).slice(0, 4000) || null;
     const summary =
@@ -1031,21 +1048,23 @@ function codexDelegationEvent(
           },
         ]
       : [];
-    return {
-      eventType,
-      payload: {
-        schema: "paperclip.delegation.v1",
-        delegationId,
-        action: "spawn",
-        status: childStatus,
-        children,
+    return [
+      {
+        eventType,
+        payload: {
+          schema: "paperclip.delegation.v1",
+          delegationId,
+          action: "spawn",
+          status: childStatus,
+          children,
+        },
+        itemId: delegationId,
       },
-      itemId: delegationId,
-    };
+    ];
   }
 
   const tool = text(item.tool, "spawnAgent");
-  const action =
+  const action: "spawn" | "message" | "resume" | "wait" | "close" =
     tool === "sendInput"
       ? "message"
       : tool === "resumeAgent"
@@ -1055,9 +1074,14 @@ function codexDelegationEvent(
           : tool === "wait"
             ? "wait"
             : "spawn";
-  const status = codexDelegationStatus(
+  const callStatus = codexDelegationStatus(
     text(item.status),
     completed ? "completed" : "running",
+  );
+  const fallbackChildStatus = codexCollabFallbackChildStatus(
+    action,
+    callStatus,
+    completed,
   );
   const itemPrompt = text(item.prompt).slice(0, 4000) || null;
   const itemModel = text(item.model).slice(0, 240) || null;
@@ -1076,12 +1100,32 @@ function codexDelegationEvent(
   }
   for (const id of Object.keys(agentsStates)) pushChildId(id);
 
-  const children = childIds.map((rawId) => {
+  if (childIds.length === 0) {
+    return [
+      {
+        eventType: completed ? "delegation.completed" : "delegation.started",
+        payload: {
+          schema: "paperclip.delegation.v1",
+          delegationId: itemId,
+          action,
+          status: callStatus,
+          children: [],
+        },
+        itemId,
+      },
+    ];
+  }
+
+  return childIds.map((rawId) => {
     const state = record(agentsStates[rawId]);
-    const childStatus = codexDelegationStatus(text(state.status), status);
+    const childId = safeId(rawId, "codex-child");
+    const childStatus = codexDelegationStatus(
+      text(state.status),
+      fallbackChildStatus,
+    );
     const resultText = text(state.result).slice(0, 4000) || null;
-    return {
-      childId: safeId(rawId, "codex-child"),
+    const child = {
+      childId,
       role: text(state.role, text(state.nickname)).slice(0, 160) || null,
       model: text(state.model, itemModel ?? "").slice(0, 240) || null,
       status: childStatus,
@@ -1091,19 +1135,18 @@ function codexDelegationEvent(
       ...(itemPrompt ? { prompt: itemPrompt } : {}),
       ...(resultText ? { result: resultText } : {}),
     };
+    return {
+      eventType: codexDelegationEventType(action, childStatus),
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: childId,
+        action,
+        status: childStatus,
+        children: [child],
+      },
+      itemId: childId,
+    };
   });
-
-  return {
-    eventType: completed ? "delegation.completed" : "delegation.started",
-    payload: {
-      schema: "paperclip.delegation.v1",
-      delegationId: itemId,
-      action,
-      status,
-      children,
-    },
-    itemId,
-  };
 }
 
 /** Maps qualified Codex app-server notifications to bounded canonical PRP events. */
@@ -1307,7 +1350,7 @@ export function canonicalProviderEventsFromCodex(
     (method === "item/started" || completed) &&
     (type === "collabAgentToolCall" || type === "subAgentActivity")
   ) {
-    return [codexDelegationEvent(item, itemId, completed)];
+    return codexDelegationEvents(item, itemId, completed);
   }
   if (method === "model/rerouted") {
     return [

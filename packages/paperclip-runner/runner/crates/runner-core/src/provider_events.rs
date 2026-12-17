@@ -1065,11 +1065,55 @@ fn optional_bounded_string(value: Option<&Value>, limit: usize) -> Option<String
     (!bounded.is_empty()).then_some(bounded)
 }
 
-fn codex_delegation_event(
+fn codex_collab_fallback_child_status(
+    action: &str,
+    call_status: &str,
+    completed: bool,
+) -> &'static str {
+    if call_status == "failed" {
+        return "failed";
+    }
+    if call_status == "interrupted" {
+        return "interrupted";
+    }
+    match action {
+        "close" => {
+            if completed {
+                "closed"
+            } else {
+                "running"
+            }
+        }
+        "wait" => {
+            if completed {
+                "running"
+            } else {
+                "waiting"
+            }
+        }
+        _ => "running",
+    }
+}
+
+fn codex_delegation_event_type(action: &str, status: &str) -> &'static str {
+    match status {
+        "running" => {
+            if action == "spawn" {
+                "delegation.started"
+            } else {
+                "delegation.updated"
+            }
+        }
+        "waiting" => "delegation.updated",
+        _ => "delegation.completed",
+    }
+}
+
+fn codex_delegation_events(
     provider_item: &Value,
     item_id: &str,
     completed: bool,
-) -> (&'static str, Value) {
+) -> Vec<(&'static str, Value)> {
     let item_type = string(provider_item.get("type"));
     if item_type == "subAgentActivity" {
         let agent_thread_id = string(provider_item.get("agentThreadId"));
@@ -1082,11 +1126,7 @@ fn codex_delegation_event(
             string(provider_item.get("kind")),
             if completed { "completed" } else { "running" },
         );
-        let event_type = match child_status {
-            "running" => "delegation.started",
-            "waiting" => "delegation.updated",
-            _ => "delegation.completed",
-        };
+        let event_type = codex_delegation_event_type("spawn", child_status);
         let (role, path_summary) = codex_agent_path_summary(string(provider_item.get("agentPath")));
         let prompt = optional_bounded_string(provider_item.get("prompt"), MAX_TEXT_CHARS);
         let summary = optional_bounded_string(provider_item.get("summary"), MAX_TEXT_CHARS)
@@ -1117,7 +1157,7 @@ fn codex_delegation_event(
             }
             vec![child]
         };
-        return (
+        return vec![(
             event_type,
             json!({
                 "schema": "paperclip.delegation.v1",
@@ -1126,7 +1166,7 @@ fn codex_delegation_event(
                 "status": child_status,
                 "children": children,
             }),
-        );
+        )];
     }
 
     let action = match string(provider_item.get("tool")) {
@@ -1136,10 +1176,11 @@ fn codex_delegation_event(
         "wait" => "wait",
         _ => "spawn",
     };
-    let status = codex_delegation_status(
+    let call_status = codex_delegation_status(
         string(provider_item.get("status")),
         if completed { "completed" } else { "running" },
     );
+    let fallback_child_status = codex_collab_fallback_child_status(action, call_status, completed);
     let item_prompt = optional_bounded_string(provider_item.get("prompt"), MAX_TEXT_CHARS);
     let item_model = optional_bounded_string(provider_item.get("model"), 240);
     let agents_states = provider_item.get("agentsStates").and_then(Value::as_object);
@@ -1167,12 +1208,31 @@ fn codex_delegation_event(
             push_child_id(id);
         }
     }
-    let children: Vec<Value> = child_ids
+    if child_ids.is_empty() {
+        return vec![(
+            if completed {
+                "delegation.completed"
+            } else {
+                "delegation.started"
+            },
+            json!({
+                "schema": "paperclip.delegation.v1",
+                "delegationId": item_id,
+                "action": action,
+                "status": call_status,
+                "children": [],
+            }),
+        )];
+    }
+    child_ids
         .into_iter()
         .map(|raw_id| {
             let state = agents_states.and_then(|states| states.get(&raw_id));
-            let child_status =
-                codex_delegation_status(string(state.and_then(|s| s.get("status"))), status);
+            let child_id = stable_id(&raw_id, "codex-child");
+            let child_status = codex_delegation_status(
+                string(state.and_then(|s| s.get("status"))),
+                fallback_child_status,
+            );
             let role = optional_bounded_string(state.and_then(|s| s.get("role")), 160)
                 .or_else(|| optional_bounded_string(state.and_then(|s| s.get("nickname")), 160));
             let model = optional_bounded_string(state.and_then(|s| s.get("model")), 240)
@@ -1190,7 +1250,7 @@ fn codex_delegation_event(
             let result =
                 optional_bounded_string(state.and_then(|s| s.get("result")), MAX_TEXT_CHARS);
             let mut child = json!({
-                "childId": stable_id(&raw_id, "codex-child"),
+                "childId": child_id,
                 "role": role,
                 "model": model,
                 "status": child_status,
@@ -1203,23 +1263,18 @@ fn codex_delegation_event(
             if let Some(result_value) = result {
                 child["result"] = Value::String(result_value);
             }
-            child
+            (
+                codex_delegation_event_type(action, child_status),
+                json!({
+                    "schema": "paperclip.delegation.v1",
+                    "delegationId": child_id,
+                    "action": action,
+                    "status": child_status,
+                    "children": [child],
+                }),
+            )
         })
-        .collect();
-    (
-        if completed {
-            "delegation.completed"
-        } else {
-            "delegation.started"
-        },
-        json!({
-            "schema": "paperclip.delegation.v1",
-            "delegationId": item_id,
-            "action": action,
-            "status": status,
-            "children": children,
-        }),
-    )
+        .collect()
 }
 
 pub fn normalize_codex_notification(method: &str, params: &Value) -> Vec<NormalizedProviderEvent> {
@@ -1716,18 +1771,20 @@ pub fn normalize_codex_notification_in(
                     payload,
                 );
             } else if matches!(item_type, "collabAgentToolCall" | "subAgentActivity") {
-                let (event_type, payload) =
-                    codex_delegation_event(provider_item, &item_id, completed);
-                push(
-                    &mut events,
-                    event_type,
-                    if event_type == "delegation.completed" {
-                        EventPriority::P1
-                    } else {
-                        EventPriority::P2
-                    },
-                    payload,
-                );
+                for (event_type, payload) in
+                    codex_delegation_events(provider_item, &item_id, completed)
+                {
+                    push(
+                        &mut events,
+                        event_type,
+                        if event_type == "delegation.completed" {
+                            EventPriority::P1
+                        } else {
+                            EventPriority::P2
+                        },
+                        payload,
+                    );
+                }
             } else {
                 let mut payload = json!({
                     "provider": "codex",
@@ -4067,7 +4124,7 @@ mod tests {
         assert_eq!(completed[0].payload["status"], "completed");
         assert_eq!(completed[0].payload["children"][0]["status"], "completed");
 
-        let collab = normalize_codex_notification(
+        let collab_spawn = normalize_codex_notification(
             "item/completed",
             &json!({
                 "threadId": "root",
@@ -4081,20 +4138,49 @@ mod tests {
                     "receiverThreadIds": ["child-1"],
                     "prompt": "Read alpha.txt",
                     "model": "gpt-5.6-sol",
+                    "agentsStates": {}
+                }
+            }),
+        );
+        assert_eq!(collab_spawn.len(), 1);
+        assert_eq!(collab_spawn[0].event_type, "delegation.started");
+        assert_eq!(collab_spawn[0].payload["schema"], "paperclip.delegation.v1");
+        assert_eq!(collab_spawn[0].payload["delegationId"], "child-1");
+        assert_eq!(collab_spawn[0].payload["action"], "spawn");
+        assert_eq!(collab_spawn[0].payload["status"], "running");
+        assert_eq!(collab_spawn[0].payload["children"][0]["childId"], "child-1");
+        assert_eq!(collab_spawn[0].payload["children"][0]["status"], "running");
+        assert_eq!(
+            collab_spawn[0].payload["children"][0]["model"],
+            "gpt-5.6-sol"
+        );
+
+        let collab_wait = normalize_codex_notification(
+            "item/completed",
+            &json!({
+                "threadId": "root",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "call_wait",
+                    "tool": "wait",
+                    "status": "completed",
+                    "senderThreadId": "root",
+                    "receiverThreadIds": ["child-1"],
                     "agentsStates": {
                         "child-1": { "role": "read_alpha", "status": "completed", "message": "Done" }
                     }
                 }
             }),
         );
-        assert_eq!(collab.len(), 1);
-        assert_eq!(collab[0].event_type, "delegation.completed");
-        assert_eq!(collab[0].payload["schema"], "paperclip.delegation.v1");
-        assert_eq!(collab[0].payload["delegationId"], "call_spawn");
-        assert_eq!(collab[0].payload["action"], "spawn");
-        assert_eq!(collab[0].payload["children"][0]["childId"], "child-1");
-        assert_eq!(collab[0].payload["children"][0]["role"], "read_alpha");
-        assert_eq!(collab[0].payload["children"][0]["model"], "gpt-5.6-sol");
-        assert_eq!(collab[0].payload["children"][0]["activitySummary"], "Done");
+        assert_eq!(collab_wait.len(), 1);
+        assert_eq!(collab_wait[0].event_type, "delegation.completed");
+        assert_eq!(collab_wait[0].payload["delegationId"], "child-1");
+        assert_eq!(collab_wait[0].payload["action"], "wait");
+        assert_eq!(collab_wait[0].payload["children"][0]["role"], "read_alpha");
+        assert_eq!(
+            collab_wait[0].payload["children"][0]["activitySummary"],
+            "Done"
+        );
     }
 }

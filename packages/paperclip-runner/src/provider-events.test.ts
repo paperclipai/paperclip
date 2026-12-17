@@ -1413,8 +1413,8 @@ describe("edit file changes", () => {
     expect(validatePrpEvent(envelope(completed!)).ok).toBe(true);
   });
 
-  it("populates Codex collabAgentToolCall children from receiverThreadIds and agentsStates", () => {
-    const [spawn] = canonicalProviderEventsFromCodex("item/completed", {
+  it("populates Codex collabAgentToolCall children keyed by childId and keeps running children running", () => {
+    const spawnEvents = canonicalProviderEventsFromCodex("item/completed", {
       threadId: "root-thread",
       turnId: "turn-1",
       item: {
@@ -1427,18 +1427,21 @@ describe("edit file changes", () => {
         prompt: "Inspect alpha.txt and beta.txt",
         model: "gpt-5.6-sol",
         agentsStates: {
-          "child-1": { role: "read_alpha", status: "running", message: "Reading alpha.txt" },
+          "child-1": { role: "read_alpha", message: "Reading alpha.txt" },
           "child-2": { nickname: "read_beta", status: "completed", message: "Found AMBER-OTTER-89" },
         },
       },
     });
-    expect(spawn).toMatchObject({
-      eventType: "delegation.completed",
+    expect(spawnEvents).toHaveLength(2);
+    // child-1 has no explicit state status on a completed spawnAgent call -> stays running
+    expect(spawnEvents[0]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "child-1",
       payload: {
         schema: "paperclip.delegation.v1",
-        delegationId: "call_spawn_1",
+        delegationId: "child-1",
         action: "spawn",
-        status: "completed",
+        status: "running",
         children: [
           {
             childId: "child-1",
@@ -1449,6 +1452,18 @@ describe("edit file changes", () => {
             activitySummary: "Reading alpha.txt",
             prompt: "Inspect alpha.txt and beta.txt",
           },
+        ],
+      },
+    });
+    expect(spawnEvents[1]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "child-2",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "child-2",
+        action: "spawn",
+        status: "completed",
+        children: [
           {
             childId: "child-2",
             role: "read_beta",
@@ -1461,7 +1476,37 @@ describe("edit file changes", () => {
         ],
       },
     });
-    expect(validatePrpEvent(envelope(spawn!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(spawnEvents[0]!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(spawnEvents[1]!)).ok).toBe(true);
+
+    // Follow-up non-empty wait reuses the same child-based delegationId so it coalesces onto the same card
+    const [waitWithChild] = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_wait_2",
+        tool: "wait",
+        status: "completed",
+        senderThreadId: "root-thread",
+        receiverThreadIds: ["child-1"],
+        agentsStates: {
+          "child-1": { role: "read_alpha", status: "completed", message: "Done" },
+        },
+      },
+    });
+    expect(waitWithChild).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "child-1",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "child-1",
+        action: "wait",
+        status: "completed",
+        children: [{ childId: "child-1", status: "completed", activitySummary: "Done" }],
+      },
+    });
+    expect(validatePrpEvent(envelope(waitWithChild!)).ok).toBe(true);
 
     const [wait] = canonicalProviderEventsFromCodex("item/started", {
       threadId: "root-thread",
