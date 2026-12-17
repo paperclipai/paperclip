@@ -605,7 +605,9 @@ export async function enrichCommentsWithDerivedAgentAttribution<
       fallbackScopes.push({
         scope,
         unresolved,
-        minCommentCreatedAtIso: new Date(minUnresolvedMs).toISOString(),
+        minCommentCreatedAtIso: new Date(
+          minUnresolvedMs - ISSUE_COMMENT_RUN_LOG_DERIVATION_END_SLACK_MS,
+        ).toISOString(),
         maxCommentCreatedAtIso: new Date(
           maxUnresolvedMs + ISSUE_COMMENT_RUN_LOG_DERIVATION_END_SLACK_MS,
         ).toISOString(),

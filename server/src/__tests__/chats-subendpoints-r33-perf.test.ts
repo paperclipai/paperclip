@@ -428,6 +428,7 @@ describe("Round 33 Chats sub-endpoints performance", () => {
         table: string;
         hasInnerJoin: boolean;
         joinSql: string;
+        joinParams: unknown[];
         whereSql: string;
       }> = [];
       const executeCalls: string[] = [];
@@ -437,6 +438,7 @@ describe("Round 33 Chats sub-endpoints performance", () => {
           let tableName = "<unknown>";
           let hasInnerJoin = false;
           let joinSql = "";
+          let joinParams: unknown[] = [];
           let whereSql = "";
           const chain: Record<string, unknown> = {};
           const pass = () => chain;
@@ -448,7 +450,9 @@ describe("Round 33 Chats sub-endpoints performance", () => {
             hasInnerJoin = true;
             if (target && typeof target === "object") {
               try {
-                joinSql = pgDialect.sqlToQuery(target as SQL).sql;
+                const compiled = pgDialect.sqlToQuery(target as SQL);
+                joinSql = compiled.sql;
+                joinParams = compiled.params;
               } catch {
                 joinSql = String(target);
               }
@@ -463,7 +467,7 @@ describe("Round 33 Chats sub-endpoints performance", () => {
           };
           chain.orderBy = pass;
           chain.then = (resolve: (value: unknown) => unknown, reject?: (err: unknown) => unknown) => {
-            recordedQueries.push({ table: tableName, hasInnerJoin, joinSql, whereSql });
+            recordedQueries.push({ table: tableName, hasInnerJoin, joinSql, joinParams, whereSql });
             const rows = selectResponses[selectIndex++] ?? [];
             return Promise.resolve(rows).then(resolve, reject);
           };
@@ -631,6 +635,86 @@ describe("Round 33 Chats sub-endpoints performance", () => {
       expect(recordedQueries[1]?.joinSql).toContain("activity_log");
       expect(mocks.runLogStoreRead).toHaveBeenCalledTimes(1);
       expect(executeCalls).toHaveLength(1);
+    });
+
+    it("subtracts the 60s end-slack allowance from the fallback min timestamp in same-issue mixed batches", async () => {
+      const { db, recordedQueries } = makeAttributionMockDb([
+        // Phase 1: earlier comment on ISSUE_ID_A resolves via Tier-1 run A
+        [
+          {
+            runId: RUN_ID_A,
+            agentId: AGENT_ID,
+            createdAt: new Date("2026-10-06T12:00:00Z"),
+            startedAt: new Date("2026-10-06T12:00:00Z"),
+            finishedAt: new Date("2026-10-06T12:01:00Z"),
+            logStore: "local_file",
+            logRef: "run-a.log",
+            logBytes: 512,
+          },
+        ],
+        // Phase 2: run B finished at 12:05:00, within 60s slack of legacy comment at 12:05:10
+        [
+          {
+            targetIssueId: ISSUE_ID_A,
+            runId: RUN_ID_B,
+            agentId: AGENT_ID,
+            createdAt: new Date("2026-10-06T12:04:00Z"),
+            startedAt: new Date("2026-10-06T12:04:00Z"),
+            finishedAt: new Date("2026-10-06T12:05:00Z"),
+            logStore: "local_file",
+            logRef: "run-b.log",
+            logBytes: 512,
+          },
+        ],
+      ]);
+
+      mocks.runLogStoreRead.mockResolvedValueOnce({
+        content: `posted comment id: ${COMMENT_ID_B}\n`,
+        nextOffset: undefined,
+      });
+
+      const comments = [
+        makeCommentRow({
+          id: COMMENT_ID_A,
+          issueId: ISSUE_ID_A,
+          authorAgentId: null,
+          authorUserId: "local-board",
+          createdByRunId: RUN_ID_A,
+          derivedAuthorAgentId: null,
+          createdAt: new Date("2026-10-06T12:00:30Z"),
+        }),
+        makeCommentRow({
+          id: COMMENT_ID_B,
+          issueId: ISSUE_ID_A,
+          authorAgentId: null,
+          authorUserId: "local-board",
+          createdByRunId: null,
+          derivedAuthorAgentId: null,
+          createdAt: new Date("2026-10-06T12:05:10Z"),
+        }),
+      ];
+
+      const enriched = await enrichCommentsWithDerivedAgentAttribution(db, comments);
+
+      expect(enriched[0]).toMatchObject({
+        id: COMMENT_ID_A,
+        derivedAuthorAgentId: AGENT_ID,
+        derivedCreatedByRunId: RUN_ID_A,
+        derivedAuthorSource: "run_id",
+      });
+      expect(enriched[1]).toMatchObject({
+        id: COMMENT_ID_B,
+        derivedAuthorAgentId: AGENT_ID,
+        derivedCreatedByRunId: RUN_ID_B,
+        derivedAuthorSource: "run_log_comment_post",
+      });
+
+      // Verify the fallback window's min_iso param includes the 60s end-slack allowance
+      // (12:05:10 - 60s = 12:04:10 <= run B's finishedAt 12:05:00).
+      expect(recordedQueries).toHaveLength(2);
+      const fallbackParams = recordedQueries[1]?.joinParams ?? [];
+      expect(fallbackParams).toContainEqual(["2026-10-06T12:04:10.000Z"]);
+      expect(fallbackParams).toContainEqual(["2026-10-06T12:06:10.000Z"]);
     });
   });
 });
