@@ -755,9 +755,26 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       sorts: [{ field: "createdAt", direction: "desc" }],
       settings: { cardPreview: "document" },
     };
+    const sampleRecord = {
+      id: "rec-view-1",
+      companyId: "company-1",
+      databaseId: SAMPLE_DATABASE.id,
+      recordKey: "view-1",
+      title: "View Switch Item",
+      properties: { status: "ready" },
+      position: 0,
+      generation: 1,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
     mockRecordsApi.getDatabase.mockResolvedValue({
       ...SAMPLE_DATABASE,
       views: [TABLE_VIEW, filteredBoardView],
+    });
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: [sampleRecord],
+      nextCursor: null,
     });
     mockRecordsApi.queryRecords.mockClear();
 
@@ -847,7 +864,8 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     expect(latestSearch).toBe(`?view=${filteredBoardView.id}`);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
 
-    // Switch back to All Records and verify manual sort edit works without being overwritten.
+    // Switch back to All Records and verify manual sort edit updates queryPayload,
+    // updates the visible column aria-sort, and survives a database metadata refresh.
     const allRecordsTab = Array.from(container.querySelectorAll("button")).find(
       (btn) => btn.textContent?.includes("All Records"),
     );
@@ -861,5 +879,53 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       });
     }
     expect(latestSearch).toBe(`?view=${TABLE_VIEW.id}`);
+
+    mockRecordsApi.queryRecords.mockClear();
+    mockRecordsApi.updateView.mockResolvedValue({
+      ...TABLE_VIEW,
+      sorts: [{ field: "title", direction: "asc" }],
+    });
+
+    const findTitleHeader = () =>
+      Array.from(container.querySelectorAll("th")).find(
+        (th) => th.hasAttribute("aria-sort") && th.textContent?.includes("Connector"),
+      );
+    const titleHeader = findTitleHeader();
+    expect(titleHeader).toBeDefined();
+    expect(titleHeader?.getAttribute("aria-sort")).toBe("none");
+    const sortButton = titleHeader!.querySelector("button");
+    expect(sortButton).not.toBeNull();
+
+    await act(async () => {
+      sortButton!.click();
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({
+        sorts: [{ field: "title", direction: "asc" }],
+      }),
+      { signal: expect.any(AbortSignal) },
+    );
+
+    // Metadata refresh for the database must not wipe the local manual sort edit.
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["records", "company-1", "database", "connectors", false],
+      });
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
   });
 });

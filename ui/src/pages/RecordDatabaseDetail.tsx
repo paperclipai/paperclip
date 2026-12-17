@@ -189,8 +189,12 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   );
 
   const selectViewToken = useCallback(
-    (databaseId: string, viewToken: string, options?: { replaceUrl?: boolean }) => {
-      setLocalOverrides(null);
+    (
+      databaseId: string,
+      viewToken: string,
+      options?: { replaceUrl?: boolean; nextOverrides?: LocalViewOverrides | null },
+    ) => {
+      setLocalOverrides(options?.nextOverrides ?? null);
       if (urlViewParam !== viewToken) {
         setPendingUrlView({ databaseId, viewToken });
       } else {
@@ -720,17 +724,25 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         return;
       }
       if (database) {
-        selectViewToken(database.id, nextLayout, { replaceUrl: false });
-        if (nextLayout === "board" && groupId) {
-          setLocalOverrides({
-            scopeKey: `${database.id}:${nextLayout}`,
-            boardGroupColOverride: groupId,
-          });
-        }
+        const nextScopeKey = `${database.id}:${nextLayout}`;
+        const carriedOverrides: LocalViewOverrides | null =
+          activeOverrides || (nextLayout === "board" && groupId)
+            ? {
+                ...(activeOverrides ?? {}),
+                scopeKey: nextScopeKey,
+                layout: undefined,
+                ...(nextLayout === "board" && groupId ? { boardGroupColOverride: groupId } : {}),
+              }
+            : null;
+        selectViewToken(database.id, nextLayout, {
+          replaceUrl: false,
+          nextOverrides: carriedOverrides,
+        });
       }
     },
     [
       activeBoardGroupColumn?.id,
+      activeOverrides,
       activeSavedView,
       canManageSchema,
       database,
