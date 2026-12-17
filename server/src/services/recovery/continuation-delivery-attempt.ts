@@ -2,7 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agents, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
-import { isUnstartedSameRunResume } from "../native-runtime/scheduled-resume-continuation.js";
+import { SAME_RUN_RESUME_DISPOSITION } from "../native-runtime/same-run-resume-disposition.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 
 export const CONTINUATION_AGENT_WAIT_BASE_MS = 60_000;
@@ -36,7 +36,10 @@ export async function followsFailedSameRunRetry(db: Db, companyId: string, sourc
   const [source] = await db.select({ phase: nativeRunFinalizations.phase, attempt: nativeRunFinalizations.attempt,
     recoveryHistory: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, sourceRunId)));
-  return source?.phase === "terminal_failure" && isUnstartedSameRunResume(source);
+  const history: unknown = source?.recoveryHistory;
+  const last = Array.isArray(history) ? history.at(-1) as Record<string, unknown> | undefined : undefined;
+  return source?.phase === "terminal_failure" && last?.disposition === SAME_RUN_RESUME_DISPOSITION
+    && last.providerAttempt === source.attempt;
 }
 
 export function continuationAgentWait(evidence: Record<string, unknown>, now = new Date()) {

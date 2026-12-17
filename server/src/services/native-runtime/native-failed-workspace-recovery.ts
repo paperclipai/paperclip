@@ -9,7 +9,6 @@ import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recov
 import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { logActivity } from "../activity-log.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
-import { isUnstartedSameRunResume } from "./scheduled-resume-continuation.js";
 import { nativeRunNeverLaunchedRunner, settleUnchangedNativeWorkspace } from "../environment-lease-release-deferral.js";
 import type { NativeRestartRecoveryClaim } from "./native-restart-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "./native-workspace-finalization-ownership.js";
@@ -83,7 +82,7 @@ function stoppedAcceptedCopyback(coordinator: Pick<typeof nativeRunFinalizations
 export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "issueId" | "contextSnapshot" | "runnerProfileJson">,
   options: { allowPreterminal?: boolean; requireCancelledStop?: boolean; restartRecovery?: NativeRestartRecoveryClaim;
-    resumeLeaseOwner?: string } = {}) {
+    resumeClaim?: { leaseOwner: string; attempt: number } } = {}) {
   if (workspaceRecoveryReference(selected.runnerProfileJson)?.state !== "prepared") return;
   const issueId = selected.nativeIssueId ?? selected.issueId ?? selected.contextSnapshot?.issueId;
   if (typeof issueId !== "string") return;
@@ -106,10 +105,11 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt.getTime() > Date.now()
       && (claim.kind !== "reattach_remote_runner" || (claim.remote.kind !== "plugin_task" && claim.remote.providerLeaseId === reference.providerLeaseId
         && claim.remote.remoteCwd === reference.remoteCwd)));
-    const ownsUnstartedResume = Boolean(options.allowPreterminal && !claim && options.resumeLeaseOwner
-      && coordinator?.phase === "observed" && !coordinator.resultId && coordinator.leaseOwner === options.resumeLeaseOwner
-      && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt.getTime() > Date.now()
-      && isUnstartedSameRunResume(coordinator));
+    const resume = options.resumeClaim;
+    const ownsUnstartedResume = Boolean(options.allowPreterminal && !claim && resume
+      && coordinator?.phase === "observed" && !coordinator.resultId
+      && coordinator.leaseOwner === resume.leaseOwner && coordinator.attempt === resume.attempt
+      && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt.getTime() > Date.now());
     if ((coordinator?.leaseOwner || (claim && coordinator?.phase === "observed")) && !ownsClaim && !ownsUnstartedResume) throw new NativeWorkspaceFinalizationBusyError();
     // A result retired as superseded after its workspace export failed owes
     // the same files as an exhausted copy-back: nothing else exports them, and
@@ -177,8 +177,8 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
         ownsClaim && claim ? and(eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner),
           eq(nativeRunFinalizations.controllerGeneration, claim.controllerGeneration), eq(nativeRunFinalizations.attempt, claim.providerAttempt),
           gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`))
-          : ownsUnstartedResume ? and(eq(nativeRunFinalizations.leaseOwner, options.resumeLeaseOwner!),
-            eq(nativeRunFinalizations.attempt, coordinator.attempt), gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`))
+          : ownsUnstartedResume && resume ? and(eq(nativeRunFinalizations.leaseOwner, resume.leaseOwner),
+            eq(nativeRunFinalizations.attempt, resume.attempt), gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`))
             : isNull(nativeRunFinalizations.leaseOwner),
       )).returning({ id: nativeRunFinalizations.runId });
       if (!settled) throw new NativeWorkspaceFinalizationBusyError();
