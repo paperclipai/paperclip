@@ -267,7 +267,12 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     const suffix = advertiseVersion ? "ag-ctx-v1" : "ag-ctx-fallback";
     const first = createAntigravityExecution(root, suffix, `run-${suffix}-1`);
     const second = createAntigravityExecution(root, suffix, `run-${suffix}-2`);
-    const warmSession = { close: vi.fn(async () => undefined) };
+    const warmSession = {
+      close: vi.fn(async () => undefined),
+      release: vi.fn(async () => {
+        throw new Error("Antigravity does not support host parking release/resume");
+      }),
+    };
     const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
     const rebind = vi.fn();
     vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation(ownerInput => ({
@@ -381,6 +386,7 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     expect(observedContexts[0]!.pluginSupported).toBe(advertiseVersion);
     // After executePaperclipNativeSession settles, both paths must close the startup context cleanly.
     expect(observedContexts[0]!.active).toBe(false);
+    expect(warmSession.release).not.toHaveBeenCalled();
     expect(rebind).toHaveBeenCalledOnce();
   });
 });

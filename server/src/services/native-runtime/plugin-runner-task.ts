@@ -101,6 +101,17 @@ export async function verifyPluginRunnerTaskReattachment(
   }
 }
 
+const HOST_PARKABLE_PLUGIN_RUNNER_HARNESSES = new Set(["codex", "claude", "opencode"]);
+
+/**
+ * Whether `paperclip-runnerd` supports `HostRequest::Park` / `HostRequest::Claim`
+ * (`release` / `resume`) for `harness`. Keep aligned with `supports_local_warm_parking`
+ * and `AcpxSessionDescriptor::supports_host_parking` in `runner-core`.
+ */
+export function pluginRunnerHarnessSupportsReleaseResume(harness: string): boolean {
+  return HOST_PARKABLE_PLUGIN_RUNNER_HARNESSES.has(harness);
+}
+
 /** Adapts a lease-bound task provider to the existing native process owner.
  * No provider pid is treated as a local pid. Only executionStopped settles it.
  */
@@ -593,9 +604,14 @@ export function createPluginRunnerTaskOwner(input: {
     },
     signal: async () => { stopRequested = true; await stopAndConfirm(); return true; },
   };
+  const supportsReleaseResume = () =>
+    input.releaseResumeVersion === 1 &&
+    input.warmTaskVersion === 1 &&
+    Boolean(input.accountIdentity) &&
+    pluginRunnerHarnessSupportsReleaseResume(input.harness);
   const driver: RunnerExecutionDriver = {
     get releaseResume() {
-      if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) return undefined;
+      if (!supportsReleaseResume()) return undefined;
       return {
         releasedSource: input.releasedSource,
         releasedSourceRunner: input.releasedSourceRunner,
@@ -666,7 +682,7 @@ export function createPluginRunnerTaskOwner(input: {
   };
   const requireReleaseResume = () => {
     if (released || stopRequested || detached) throw new Error("Plugin Runner lifecycle operation cancelled");
-    if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) {
+    if (!supportsReleaseResume()) {
       throw new Error("Plugin Runner release/resume unavailable");
     }
   };

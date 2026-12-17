@@ -1487,6 +1487,39 @@ describe("plugin task configured environment", () => {
     }, { expectedTaskId: "task" });
     expect(owner.configuredEnvironmentDelivered()).toBeUndefined();
   });
+
+  it("exposes releaseResume only for harnesses whose native Runner supports host parking", async () => {
+    const task = vi.fn(async (_operation: any): Promise<unknown> => ({ kind: "released", taskId: "task" }));
+    for (const harness of ["codex", "claude", "opencode"]) {
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectIds: [],
+        harness,
+        task,
+        warmTaskVersion: 1,
+        releaseResumeVersion: 1,
+        accountIdentity: "selected-account",
+        adoptIdentity: requirements.identity,
+      });
+      expect(owner.driver.releaseResume, harness).toBeDefined();
+    }
+    for (const harness of ["antigravity", "copilot", "grok", "cursor", "kimi", "pi"]) {
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectIds: [],
+        harness,
+        task,
+        warmTaskVersion: 1,
+        releaseResumeVersion: 1,
+        accountIdentity: "selected-account",
+        adoptIdentity: requirements.identity,
+      });
+      expect(owner.driver.releaseResume, harness).toBeUndefined();
+      await expect(owner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
+      await expect(owner.resume(requirements.identity, "transient-ticket")).rejects.toThrow("Plugin Runner release/resume unavailable");
+    }
+    expect(task).not.toHaveBeenCalled();
+  });
 });
 
 describe("verifyPluginRunnerTaskReattachment", () => {
