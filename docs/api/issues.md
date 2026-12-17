@@ -120,6 +120,34 @@ The response also includes:
 - `channelPath`: normalized channel path (`string | null`) on full detail, `view=core`, and `view=chat-bootstrap` responses when `channelId` is present and readable under the caller's headless scopes and channel access (`null` otherwise)
 - headless coordination fields stored on the issue (`channelId`, `createdByProfile`, `kvLabels`, `schemaBlocks`, `resultSchemaRef`, `claimEpoch`, `claimHolderAgentId`, `claimHolderUserId`, `claimHolderProfile`, `claimLeasedAt`, `claimLeaseExpiresAt`, `claimAttemptCount`); `claimTokenHash` is internal lease verification material and is omitted from all serialized issue responses
 
+## Unknown Fields In A Mutation Body
+
+These endpoints reject a request body that contains a field they do not know:
+
+- `POST /api/companies/{companyId}/issues`
+- `POST /api/issues/{issueId}/children`
+- `POST /api/issues/{issueId}/accepted-plan-decompositions`
+- `PATCH /api/issues/{issueId}`
+- `POST /api/issues/{issueId}/interactions`
+
+The response is `400` and it names each field:
+
+```json
+{
+  "error": "Validation error",
+  "details": [
+    {
+      "code": "unrecognized_keys",
+      "keys": ["blockedOwnerNotifiedAt"],
+      "path": [],
+      "message": "Unrecognized key: \"blockedOwnerNotifiedAt\""
+    }
+  ]
+}
+```
+
+A misspelled field is therefore a failed request, not a successful request that wrote less than you asked for. Read the accepted field list for each endpoint from the OpenAPI document at `GET /api/openapi.json`.
+
 ## Create Issue
 
 ```
