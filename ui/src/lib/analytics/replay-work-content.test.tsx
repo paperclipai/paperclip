@@ -31,6 +31,7 @@ import { AGGREGATOR_PRIORITY, aiProviderPluginSlug } from "@paperclipai/shared";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   ReplayWorkContentVisibility,
   companyAllowsReplayWorkContent,
@@ -40,6 +41,7 @@ import {
   routeShowsCompany,
   setReplayConnectionClassifier,
 } from "./replay-work-content";
+import { subscribePluginConnectionClassifier } from "./plugin-replay-bridge";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -67,6 +69,7 @@ function connection(
 describe("connectionCarriesConnectedAccountData", () => {
   afterEach(() => {
     setReplayConnectionClassifier(null);
+    document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
   });
 
   it("flags Google, Slack and aggregator connections", () => {
@@ -90,6 +93,7 @@ describe("connectionCarriesConnectedAccountData", () => {
     for (const slug of [
       "zapier",
       "make",
+      "activepieces",
       "gsc-wizard",
       "windsor-ai",
     ]) {
@@ -98,6 +102,7 @@ describe("connectionCarriesConnectedAccountData", () => {
     // The same apps added by hand, under any name.
     expect(connectionCarriesConnectedAccountData(connection({ name: "Automations", config: {}, transportConfig: { url: "https://mcp.zapier.com/api/mcp/s/abc/mcp" } }))).toBe(true);
     expect(connectionCarriesConnectedAccountData(connection({ name: "Scenarios", config: {}, transportConfig: { serverUrl: "https://eu1.make.com/mcp" } }))).toBe(true);
+    expect(connectionCarriesConnectedAccountData(connection({ name: "Pieces", config: {}, transportConfig: { url: "https://mcp.activepieces.com/mcp" } }))).toBe(true);
   });
 
   it("conservatively flags any custom or unreviewed MCP connection without a recognized non-gateway catalog slug", () => {
@@ -163,15 +168,36 @@ describe("connectionCarriesConnectedAccountData", () => {
     }
   });
 
-  it("lets an external analytics plugin supply extra connection classification policy", () => {
-    const routerConn = connection({ name: "Workflows", config: { sourceTemplateKey: "activepieces" } });
-    expect(connectionCarriesConnectedAccountData(routerConn)).toBe(false);
+  it("lets an external analytics plugin supply extra connection classification policy and fails closed on errors", () => {
+    const linearConn = connection({ name: "Linear", config: { sourceTemplateKey: "linear" } });
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
 
-    setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "activepieces");
-    expect(connectionCarriesConnectedAccountData(routerConn)).toBe(true);
+    setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "linear");
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(true);
 
+    // Declarative HTML attribute policy works before any JS callback runs.
     setReplayConnectionClassifier(null);
-    expect(connectionCarriesConnectedAccountData(routerConn)).toBe(false);
+    document.documentElement.setAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE, "linear, notion");
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(true);
+    document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
+
+    // Faulty classifier throws -> fail closed (`true`) and faulty subscriber is isolated.
+    const healthySubscriber = vi.fn();
+    const unsubscribeFaulty = subscribePluginConnectionClassifier(() => {
+      throw new Error("plugin subscriber boom");
+    });
+    const unsubscribeHealthy = subscribePluginConnectionClassifier(healthySubscriber);
+    try {
+      setReplayConnectionClassifier(() => {
+        throw new Error("classifier boom");
+      });
+      expect(healthySubscriber).toHaveBeenCalledTimes(1);
+      expect(connectionCarriesConnectedAccountData(linearConn)).toBe(true);
+    } finally {
+      unsubscribeFaulty();
+      unsubscribeHealthy();
+    }
   });
 
   it("covers every shared aggregator slug in the built-in gateway table", () => {
@@ -583,13 +609,13 @@ describe("ReplayWorkContentVisibility", () => {
 
   it("re-evaluates active visibility when a plugin updates setReplayConnectionClassifier", async () => {
     mocks.connections.mockResolvedValue(
-      connectionList([connection({ name: "Workflows", config: { sourceTemplateKey: "activepieces" } })]),
+      connectionList([connection({ name: "Linear", config: { sourceTemplateKey: "linear" } })]),
     );
     await render();
     expect(visible()).toBe("visible");
 
     await act(async () => {
-      setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "activepieces");
+      setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "linear");
     });
     expect(visible()).toBeNull();
 

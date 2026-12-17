@@ -29,6 +29,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { useLocation } from "@/lib/router";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
 import {
+  PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
   classifyConnectionWithPlugin,
@@ -44,6 +45,7 @@ import {
 import { refreshSessionReplay } from "./product-analytics";
 
 export {
+  PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
   setReplayConnectionClassifier,
@@ -55,8 +57,9 @@ export {
 const CONNECTED_ACCOUNT_PATTERN = /google|gmail|slack/i;
 
 /**
- * Single source of truth for built-in aggregators and catalog router apps that
- * can reach Google or Slack data through another service, keyed with their
+ * Single source of truth for built-in `@paperclipai/shared` catalog aggregators
+ * and automation/search router apps (`packages/shared/src/app-definitions/*.json`)
+ * that can reach Google or Slack data through another service, keyed with their
  * server hosts and human name tokens so slug, URL and name checks cannot drift.
  */
 const BUILTIN_GATEWAY_SOURCES = [
@@ -65,6 +68,7 @@ const BUILTIN_GATEWAY_SOURCES = [
   { slug: "executor", isRouterCatalogSlug: false, hosts: ["executor.sh"], nameTerm: "executor" },
   { slug: "zapier", isRouterCatalogSlug: true, hosts: ["zapier.com"], nameTerm: "zapier" },
   { slug: "make", isRouterCatalogSlug: true, hosts: ["make.com"], nameTerm: "make" },
+  { slug: "activepieces", isRouterCatalogSlug: true, hosts: ["activepieces.com"], nameTerm: "activepieces" },
   { slug: "gsc-wizard", isRouterCatalogSlug: true, hosts: ["gscwizard.com"], nameTerm: "gsc wizard" },
   { slug: "windsor-ai", isRouterCatalogSlug: true, hosts: ["windsor.ai"], nameTerm: "windsor(?:\\.ai)?" },
 ] as const;

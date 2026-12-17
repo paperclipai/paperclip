@@ -24,7 +24,14 @@ import {
   type PluginBridgeContextValue,
 } from "./bridge";
 import { initPluginBridge } from "./bridge-init";
-import { _createReactShimSourceForTests } from "./slots";
+import { _createReactShimSourceForTests, _createSdkUiShimSourceForTests } from "./slots";
+import { connectionCarriesConnectedAccountData } from "@/lib/analytics/replay-work-content";
+import {
+  readPluginReplayWorkContentEnabled,
+  setPluginReplayWorkContentEnabled,
+  setReplayConnectionClassifier,
+} from "@/lib/analytics/plugin-replay-bridge";
+import { refreshSessionReplay } from "@/lib/analytics/product-analytics";
 
 function clickEvent(
   overrides: Partial<ReactMouseEvent<HTMLAnchorElement>> = {},
@@ -373,5 +380,70 @@ describe("plugin jsx runtime bridge", () => {
     }
 
     expect(warnings.filter((message) => message.includes("key"))).toEqual([]);
+  });
+});
+
+describe("plugin replay analytics bridge", () => {
+  afterEach(() => {
+    setReplayConnectionClassifier(null);
+    setPluginReplayWorkContentEnabled(false);
+  });
+
+  it("lets a separately loaded plugin ESM bundle classify connections and observe replay refresh via sdkUi", async () => {
+    initPluginBridge(React, ReactDOM);
+
+    const sdkShimSource = _createSdkUiShimSourceForTests();
+    const sdkShimDataUrl = `data:text/javascript;base64,${Buffer.from(sdkShimSource, "utf8").toString("base64")}`;
+
+    // Simulate a compiled external plugin UI bundle with zero shared module
+    // scope, importing only through the host's rewritten sdk-ui shim URL.
+    const externalPluginSource = `
+      import {
+        setReplayConnectionClassifier,
+        setPluginReplayWorkContentEnabled,
+        subscribePluginSessionReplayRefresh,
+      } from "${sdkShimDataUrl}";
+
+      export let refreshCalls = 0;
+      const unsubscribe = subscribePluginSessionReplayRefresh(() => {
+        refreshCalls += 1;
+      });
+
+      export function installPolicy() {
+        setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "linear");
+        setPluginReplayWorkContentEnabled(true);
+      }
+
+      export function teardownPolicy() {
+        unsubscribe();
+        setReplayConnectionClassifier(null);
+        setPluginReplayWorkContentEnabled(false);
+      }
+    `;
+    const pluginDataUrl = `data:text/javascript;base64,${Buffer.from(externalPluginSource, "utf8").toString("base64")}`;
+    const externalPlugin = await import(/* @vite-ignore */ pluginDataUrl) as {
+      refreshCalls: number;
+      installPolicy: () => void;
+      teardownPolicy: () => void;
+    };
+
+    const linearConnection = {
+      name: "Linear",
+      config: { sourceTemplateKey: "linear" },
+      transportConfig: {},
+    };
+    expect(connectionCarriesConnectedAccountData(linearConnection)).toBe(false);
+    expect(readPluginReplayWorkContentEnabled()).toBe(false);
+
+    externalPlugin.installPolicy();
+    expect(connectionCarriesConnectedAccountData(linearConnection)).toBe(true);
+    expect(readPluginReplayWorkContentEnabled()).toBe(true);
+
+    refreshSessionReplay();
+    expect(externalPlugin.refreshCalls).toBe(1);
+
+    externalPlugin.teardownPolicy();
+    expect(connectionCarriesConnectedAccountData(linearConnection)).toBe(false);
+    expect(readPluginReplayWorkContentEnabled()).toBe(false);
   });
 });

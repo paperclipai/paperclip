@@ -28,6 +28,7 @@ import { RecordTableView } from "@/components/records/RecordTableView";
 import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
 import { CoordinatorCreatedTaskLink } from "@/components/coordinator/CoordinatorTaskCommitment";
 import { InboxProviderLimit } from "@/components/coordinator/InboxProviderLimit";
+import { NeedsYouTaskLink } from "@/components/coordinator/NeedsYouCardParts";
 import { SearchResultRow } from "@/components/search/SearchResultRow";
 import { RelationNavigationList } from "@/components/task-detail/TaskDetailRelationsPanel";
 import * as CompanyContext from "@/context/CompanyContext";
@@ -537,6 +538,28 @@ describe("session replay masking across workspace content surfaces and portals",
       // Cross-company quicklook preview title stays masked even when the selected company allows work content.
       document.body.innerHTML = renderTitles("co-other");
       expect(replayLeaks("Fwd: Globex quicklook title")).toEqual({ rendered: true, recorded: false });
+
+      // NeedsYouTaskLink inside a strict-masked interaction card (`insideStrictMask`)
+      // inherits the parent strict mask instead of unmasking when work content is visible.
+      document.body.innerHTML = renderToStaticMarkup(
+        <div className={ANALYTICS_MASK_CLASS}>
+          <NeedsYouTaskLink
+            task={{
+              kind: "issue",
+              id: "iss-strict",
+              companyId: "co-1",
+              identifier: "ACME-301",
+              title: "Fwd: Globex strict interaction footer",
+              status: "in_review",
+              href: "/ACME/issues/ACME-301",
+              metadata: {},
+            }}
+            insideStrictMask
+            onOpen={() => {}}
+          />
+        </div>,
+      );
+      expect(replayLeaks("Fwd: Globex strict interaction footer")).toEqual({ rendered: true, recorded: false });
     } finally {
       document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
       useCompanySpy.mockRestore();

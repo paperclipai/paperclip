@@ -92,12 +92,14 @@ const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
   { file: "pages/AgentDetail.tsx", content: "ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>" },
   { file: "pages/UserProfile.tsx", content: "{issue.title}</span>" },
   { file: "pages/OrgChart.tsx", content: "{task.title}</span>" },
+  { file: "pages/audit/AgentCommentary.tsx", content: "{entry.task.title}</span>" },
 ];
 
 const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   // The server strips hyphens and underscores from this text and cuts it at
   // 280 characters, so the board cannot find a credential in it.
   { file: "components/artifacts/ArtifactCard.tsx", content: "{preview}" },
+  { file: "pages/audit/AgentCommentary.tsx", content: "{entry.preview.trim()}" },
   { file: "components/LinkPreview.tsx", content: "{preview.title}" },
   { file: "components/LinkPreview.tsx", content: "{target.canonicalUrl}" },
   { file: "components/ExternalObjectPill.tsx", content: "{valueLabel}" },

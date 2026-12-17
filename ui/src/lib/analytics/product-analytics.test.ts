@@ -345,6 +345,19 @@ describe("product analytics", () => {
         "paperclip:refresh-session-replay",
         "paperclip:refresh-session-replay",
       ]);
+
+      // A throwing plugin refresh listener is isolated so Core recording still restarts.
+      const { subscribePluginSessionReplayRefresh } = await import("./plugin-replay-bridge");
+      const unsubscribeFaulty = subscribePluginSessionReplayRefresh(() => {
+        throw new Error("plugin listener boom");
+      });
+      try {
+        expect(() => refreshSessionReplay()).not.toThrow();
+        expect(stopSessionRecording).toHaveBeenCalledTimes(2);
+        expect(startSessionRecording).toHaveBeenCalledTimes(2);
+      } finally {
+        unsubscribeFaulty();
+      }
     } finally {
       window.removeEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
     }

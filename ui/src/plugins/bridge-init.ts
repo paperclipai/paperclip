@@ -60,6 +60,11 @@ import {
 } from "@/lib/recent-assignees";
 import { getRecentProjectIds, trackRecentProject } from "@/lib/recent-projects";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import {
+  setPluginReplayWorkContentEnabled,
+  setReplayConnectionClassifier,
+  subscribePluginSessionReplayRefresh,
+} from "@/lib/analytics/plugin-replay-bridge";
 
 // ---------------------------------------------------------------------------
 // Global bridge registry
@@ -691,6 +696,9 @@ export function initPluginBridge(
       usePluginStream,
       usePluginToast,
       copyTextToClipboard,
+      setReplayConnectionClassifier,
+      setPluginReplayWorkContentEnabled,
+      subscribePluginSessionReplayRefresh,
       MarkdownBlock: ({
         content,
         className,

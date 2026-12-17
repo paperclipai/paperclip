@@ -7,7 +7,6 @@ import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
 import { Button } from "@/components/ui/button";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
-import { cn } from "@/lib/utils";
 import {
   COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
   getViewerScopedChatProjection,
@@ -44,7 +43,7 @@ export function CoordinatorChatPendingQuestion({ item }: { item: AttentionItem }
     <p className="text-sm text-muted-foreground">{item.originAgentName ?? "Your agent"} needs your input on {task.title ? <span className={ANALYTICS_WORK_CONTENT_CLASS}>{task.title}</span> : (task.identifier ?? "this task")}.</p>
     <article className="coordinator-decision-card space-y-4 rounded-xl border border-border bg-card p-6">
       <AttentionInteractionResolver companyId={task.companyId} issueId={task.id} interactionId={item.subject.id} initialInteraction={item.interaction} currentUserId={userId} presentation="coordinator-decision" footerSlot={<Link to={href} className="flex max-w-full items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
-        <span className="shrink-0">{task.identifier ?? "Open task"}</span><span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span><ArrowUpRight className="size-4 shrink-0" />
+        <span className="shrink-0">{task.identifier ?? "Open task"}</span><span className="truncate">{task.title}</span><ArrowUpRight className="size-4 shrink-0" />
       </Link>} />
 
     </article>
