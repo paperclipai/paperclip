@@ -82,7 +82,27 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
       unpricedEventCount: number;
     }>;
   }>(sql`
-    WITH all_subscriptions AS MATERIALIZED (
+    WITH actor_authorized_subscriptions AS (
+      SELECT DISTINCT sc.subscription_id
+      FROM ${aiSubscriptionConnections} AS sc
+      INNER JOIN ${connectionGrants} AS cg
+        ON cg.id = sc.grant_id
+        AND cg.company_id = ${companyId}
+        AND cg.kind = 'organization'
+        AND cg.status = 'active'
+      LEFT JOIN (
+        SELECT
+          cgm.grant_id,
+          bool_or(cgm.subject_type = 'user' AND cgm.subject_id = ${actor.userId}) AS has_actor
+        FROM ${connectionGrantMembers} AS cgm
+        WHERE cgm.company_id = ${companyId}
+        GROUP BY cgm.grant_id
+      ) AS gm
+        ON gm.grant_id = cg.id
+      WHERE sc.company_id = ${companyId}
+        AND (gm.grant_id IS NULL OR gm.has_actor)
+    ),
+    all_subscriptions AS MATERIALIZED (
       SELECT
         s.id,
         s.company_id,
@@ -102,39 +122,15 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
           AND (
             ${actor.userId} = ANY(s.owner_user_ids)
             ${actor.canManage ? sql`OR s.shared = true` : sql``}
-            OR EXISTS (
-              SELECT 1
-              FROM ${aiSubscriptionConnections} AS sc
-              INNER JOIN ${connectionGrants} AS cg
-                ON cg.id = sc.grant_id
-                AND cg.company_id = ${companyId}
-              WHERE sc.company_id = ${companyId}
-                AND sc.subscription_id = s.id
-                AND cg.kind = 'organization'
-                AND cg.status = 'active'
-                AND (
-                  NOT EXISTS (
-                    SELECT 1
-                    FROM ${connectionGrantMembers} AS cgm
-                    WHERE cgm.company_id = ${companyId}
-                      AND cgm.grant_id = cg.id
-                  )
-                  OR EXISTS (
-                    SELECT 1
-                    FROM ${connectionGrantMembers} AS cgm
-                    WHERE cgm.company_id = ${companyId}
-                      AND cgm.grant_id = cg.id
-                      AND cgm.subject_type = 'user'
-                      AND cgm.subject_id = ${actor.userId}
-                  )
-                )
-            )
+            OR aas.subscription_id IS NOT NULL
           )
         ) AS is_visible
       FROM ${aiSubscriptions} AS s
+      LEFT JOIN actor_authorized_subscriptions AS aas
+        ON aas.subscription_id = s.id
       WHERE s.company_id = ${companyId}
     ),
-    visible_accounts AS (
+    visible_accounts AS MATERIALIZED (
       SELECT
         s.id,
         s.provider,
@@ -164,18 +160,40 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
         AND p.revision = s.revision
       WHERE s.is_visible
     ),
+    visible_owner_ids AS (
+      SELECT DISTINCT va.owner_user_ids[1] AS user_id
+      FROM visible_accounts AS va
+      WHERE NOT va.shared
+        AND cardinality(va.owner_user_ids) = 1
+    ),
     owner_rows AS (
       SELECT au.id, au.name
-      FROM ${companyMemberships} AS cm
-      INNER JOIN ${authUsers} AS au ON au.id = cm.principal_id
-      WHERE cm.company_id = ${companyId}
+      FROM visible_owner_ids AS voi
+      INNER JOIN ${companyMemberships} AS cm
+        ON cm.company_id = ${companyId}
         AND cm.principal_type = 'user'
+        AND cm.principal_id = voi.user_id
+      INNER JOIN ${authUsers} AS au
+        ON au.id = cm.principal_id
+    ),
+    has_visible_accounts AS (
+      SELECT EXISTS (SELECT 1 FROM visible_accounts) AS any_visible
     ),
     raw_event_groups AS (
       SELECT
-        ${costEvents.subscriptionId} AS subscription_id,
+        CASE
+          WHEN ${costEvents.billingType} IN ('subscription_included', 'subscription_overage')
+          THEN ${costEvents.subscriptionId}
+          ELSE NULL
+        END AS subscription_id,
         ${costEvents.billingType} AS billing_type,
-        ${costEvents.agentId} AS agent_id,
+        CASE
+          WHEN (SELECT any_visible FROM has_visible_accounts)
+            AND ${costEvents.billingType} IN ('subscription_included', 'subscription_overage')
+            AND ${costEvents.subscriptionId} IS NOT NULL
+          THEN ${costEvents.agentId}
+          ELSE NULL
+        END AS agent_id,
         coalesce(sum(${ordinaryInputTokens}), 0)::double precision AS "inputTokens",
         coalesce(sum(${costEvents.cachedInputTokens}), 0)::double precision AS "cachedInputTokens",
         coalesce(sum(${costEvents.outputTokens}), 0)::double precision AS "outputTokens",
@@ -190,10 +208,7 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
       WHERE ${costEvents.companyId} = ${companyId}
         ${eventFrom}
         ${eventTo}
-      GROUP BY
-        ${costEvents.subscriptionId},
-        ${costEvents.billingType},
-        ${costEvents.agentId}
+      GROUP BY 1, 2, 3
     ),
     named_event_groups AS (
       SELECT
@@ -210,7 +225,8 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
         reg."unpricedEventCount"
       FROM raw_event_groups AS reg
       LEFT JOIN ${agents} AS ag
-        ON ag.id = reg.agent_id
+        ON reg.agent_id IS NOT NULL
+        AND ag.id = reg.agent_id
         AND ag.company_id = ${companyId}
     )
     SELECT
