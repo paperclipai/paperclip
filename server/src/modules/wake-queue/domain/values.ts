@@ -28,6 +28,7 @@ export {
   PERSON_RECOVERY_WAKE_REASONS,
   RETRY_FAILED_RUN_WAKE_REASON,
   TASK_RETRY_WAKE_REASON,
+  isErroredAgentRecoveryWakeup,
   isPersonRecoveryWakeup,
 } from "../../../lib/wake-reasons.js";
 

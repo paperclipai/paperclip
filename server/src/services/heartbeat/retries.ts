@@ -100,6 +100,7 @@ import type { AppendHeartbeatRunEventInput } from "../heartbeat-run-events.js";
 import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { hasNativePreDispatchFailureRecord } from "./run-failure-cause.js";
 import { hasProvenNoNativeProviderWork } from "../native-runtime/unclaimed-coordinator.js";
+import { evaluateErroredAgentRecoveryInvokabilityFromDb } from "../agent-invokability.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
@@ -816,7 +817,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
     if (retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON) {
-      const invokability = await getAgentInvokability(agent);
+      let invokability = await getAgentInvokability(agent);
+      if (!invokability.invokable && invokability.reason === "error") {
+        invokability = await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent);
+      }
       if (!invokability.invokable) {
         await appendRunEvent(run, {
           eventType: "lifecycle",

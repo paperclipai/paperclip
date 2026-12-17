@@ -80,7 +80,7 @@ import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
-  isPersonRecoveryWakeup,
+  isErroredAgentRecoveryWakeup,
   isWorkspaceValidationFailedRun,
   parseObject,
   readNonEmptyString,
@@ -139,6 +139,7 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     conversationContinuation: row.runtimeMode === "legacy" && hasConversationContinuationPolicy(row.resultJson),
     errorCode: row.errorCode,
     responsibleUserId: row.responsibleUserId,
+    retryOfRunId: row.retryOfRunId,
     contextSnapshot: parseObject(row.contextSnapshot),
     configurationIncompletePayload: Object.keys(configurationIncompletePayload).length > 0 ? configurationIncompletePayload : null,
     operatorStopped: isOperatorStoppedRunRow(row),
@@ -282,7 +283,7 @@ async function hasRunnableDeferredPersonRecoveryWake(tx: Db, companyId: string, 
   const treeControlSvc = issueTreeControlService(tx);
   const activePauseHold = await treeControlSvc.getActivePauseHoldGate(companyId, issueId);
   for (const row of rows) {
-    if (!isPersonRecoveryWakeup(row)) continue;
+    if (!isErroredAgentRecoveryWakeup(row)) continue;
     if (activePauseHold && !(await isVerifiedIssueTreeControlInteractionWake(tx, {
       companyId,
       issueId,
@@ -738,23 +739,24 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // Promoted mention wakes are issue-scoped, not issue ownership
       // transfers. The lock-clearing step earlier in this transaction
       // already set `executionRunId` to null for this issue, so the `is
-      // null` guard only protects against taking the lock twice.
-      await tx
-        .update(issues)
-        .set({
-          executionRunId: newRun.id,
-          executionAgentNameKey: normalizeAgentNameKey(input.deferredAgent.name),
-          executionLockedAt: input.now,
-          updatedAt: input.now,
-        })
-        .where(
-          and(
-            eq(issues.id, input.issue.id),
-            eq(issues.companyId, input.companyId),
-            eq(issues.assigneeAgentId, input.deferredAgent.id),
-            isNull(issues.executionRunId),
-          ),
-        );
+      if (input.claimIssueLock !== false) {
+        await tx
+          .update(issues)
+          .set({
+            executionRunId: newRun.id,
+            executionAgentNameKey: normalizeAgentNameKey(input.deferredAgent.name),
+            executionLockedAt: input.now,
+            updatedAt: input.now,
+          })
+          .where(
+            and(
+              eq(issues.id, input.issue.id),
+              eq(issues.companyId, input.companyId),
+              eq(issues.assigneeAgentId, input.deferredAgent.id),
+              isNull(issues.executionRunId),
+            ),
+          );
+      }
 
       return toRunSummary(newRun);
     },

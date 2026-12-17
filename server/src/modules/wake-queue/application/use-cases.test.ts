@@ -27,6 +27,7 @@ const RUN: RunSnapshot = {
   runtimeMode: "process",
   errorCode: null,
   responsibleUserId: "user-1",
+  retryOfRunId: null,
   contextSnapshot: {},
   configurationIncompletePayload: null,
 };

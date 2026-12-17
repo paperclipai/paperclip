@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agents, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb } from "../agent-invokability.js";
 import { SAME_RUN_RESUME_DISPOSITION } from "../native-runtime/same-run-resume-disposition.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 
@@ -55,8 +55,11 @@ export async function deferForUnwakeableAssignee(db: Db,
   return db.transaction(async tx => {
     const [owner] = await tx.select().from(agents).where(and(eq(agents.companyId, action.companyId),
       eq(agents.id, action.returnOwnerAgentId!))).for("share");
-    if (!owner || (await evaluateAgentInvokabilityFromDb(tx as unknown as Db,
-      isAgentAwaitingSetup(owner) ? { ...owner, status: "idle" } : owner)).invokable) return false;
+    if (!owner) return false;
+    if (await evaluateAgentInvokabilityFromDb(tx as unknown as Db,
+      isAgentAwaitingSetup(owner) ? { ...owner, status: "idle" } : owner).then(result => result.invokable)) return false;
+    if (owner.status === "error" &&
+      (await evaluateErroredAgentRecoveryInvokabilityFromDb(tx as unknown as Db, owner)).invokable) return false;
     const { waits, retryAt } = continuationAgentWait(action.evidence, now);
     await tx.update(issueRecoveryActions)
       .set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ continuationDeliveryAttemptedAt: now.toISOString(),

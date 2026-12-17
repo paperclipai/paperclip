@@ -583,7 +583,7 @@ import {
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
-  isPersonRecoveryWakeup,
+  isErroredAgentRecoveryWakeup,
   type IssueSnapshot as WakeQueueIssueSnapshot,
   type PostCommitEffect as WakeQueuePostCommitEffect,
   type ReleaseRecoveryBlockedNoticeKind,
@@ -3973,7 +3973,7 @@ export function heartbeatService(
         // Pause Durability: flip to "running" ONLY if the agent is still invokable.
         // Atomic conditional UPDATE is the sole gate (no read-then-write); 0 rows => abort.
         const personRequestedRecovery = run.wakeupRequestId
-          ? isPersonRecoveryWakeup(await db
+          ? isErroredAgentRecoveryWakeup(await db
               .select({
                 requestedByActorType: agentWakeupRequests.requestedByActorType,
                 reason: agentWakeupRequests.reason,
@@ -3983,7 +3983,8 @@ export function heartbeatService(
               .where(eq(agentWakeupRequests.id, run.wakeupRequestId))
               .then((rows) => rows[0] ?? {}))
           : false;
-        const recoveryPromotion = personRequestedRecovery
+        const recoveryPromotion = personRequestedRecovery || run.retryOfRunId
+          || runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner
           ? await timePreparation("execution_start", () =>
               promoteErroredAgentRecoveryIfInvokable(db, agent))
           : null;

@@ -64,3 +64,28 @@ export function isPersonRecoveryWakeup(request: {
     )
   );
 }
+
+const ERRORED_AGENT_CONTINUATION_WAKE_REASONS = new Set([
+  ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
+  ISSUE_CONTINUATION_NEEDED_WAKE_REASON,
+]);
+
+export function isErroredAgentRecoveryWakeup(request: {
+  requestedByActorType?: string | null;
+  reason?: string | null;
+  payload?: Record<string, unknown> | null;
+}): boolean {
+  if (isPersonRecoveryWakeup(request)) return true;
+  const payload = readObject(request.payload) ?? {};
+  const context = readObject(payload[DEFERRED_WAKE_CONTEXT_KEY]) ?? {};
+  if (payload.slackBoardComment === true || context.slackBoardComment === true) {
+    return false;
+  }
+  return (
+    ERRORED_AGENT_CONTINUATION_WAKE_REASONS.has(request.reason ?? "") ||
+    readObject(payload.executionWait)?.recoveryActionId != null ||
+    PERSON_RECOVERY_WAKE_MARKERS.some(
+      (key) => payload[key] != null || context[key] != null,
+    )
+  );
+}
