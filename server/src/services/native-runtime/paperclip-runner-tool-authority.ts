@@ -473,6 +473,8 @@ type ContextAccessSource = {
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
+  /** Issue prefix from the latest #boundContext read; every tool call refreshes it before building page links. */
+  #boundCompanyPrefix: string | null | undefined;
   #scriptAbortController = new AbortController();
   close() {
     this.#fullContextSnapshot = null;
@@ -1534,6 +1536,7 @@ export class PaperclipRunnerToolAuthority {
 
   /** Company prefix for page hrefs in tool results, so chat replies link real pages. */
   async #companyPagePrefix() {
+    if (this.#boundCompanyPrefix !== undefined) return this.#boundCompanyPrefix;
     const [row] = await this.db.select({ issuePrefix: companies.issuePrefix }).from(companies)
       .where(eq(companies.id, this.binding.companyId));
     return row?.issuePrefix ?? null;
@@ -2566,10 +2569,12 @@ export class PaperclipRunnerToolAuthority {
           ${options.includeChatWake ? sql`` : sql`- 'paperclipWake'`}
         else ${heartbeatRuns.contextSnapshot} end`,
       resultJson: heartbeatRuns.resultJson,
-    } })
+    }, company: { status: companies.status, issuePrefix: companies.issuePrefix } })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, this.binding.issueId))
       .innerJoin(agents, eq(agents.id, this.binding.agentId))
+      // Left join: a missing company keeps its own refusal below.
+      .leftJoin(companies, eq(companies.id, this.binding.companyId))
       .where(and(
         eq(heartbeatRuns.id, this.binding.runId),
         eq(heartbeatRuns.companyId, this.binding.companyId),
@@ -2591,29 +2596,22 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
-    const [company] = await this.db.select().from(companies).where(eq(companies.id, this.binding.companyId));
-    if (company?.status !== "active"
-      // The running run was admitted already. A temporary accounting hold
-      // gates new work only; a hard stop or pause reaches this run through the
-      // normal pause and cancellation path, and is still refused here.
-      || await budgetServiceInTransaction(this.db).getInvocationBlock(this.binding.companyId, this.binding.agentId,
-        { issueId: this.binding.issueId, runId: this.binding.runId, admittedRecovery: true })) throw forbidden("Company or budget authority unavailable");
-    if (this.binding.nativeReview) {
-      const admitted = readNativeReviewAssignmentContext(row.run.contextSnapshot);
-      if (!admitted || admitted.nativeReviewInteractionId !== this.binding.nativeReview.nativeReviewInteractionId
-        || admitted.nativeReviewDecisionId !== this.binding.nativeReview.nativeReviewDecisionId) {
-        throw forbidden("The run was not admitted for this review.");
-      }
-      const review = await getNativeReviewAssignment(this.db, {
-        ...this.binding, contextSnapshot: this.binding.nativeReview,
-        allowResolvedByRunId: this.binding.runId,
-      });
-      if (!review || (review.interaction.status === "pending" && row.issue.executionRunId !== this.binding.runId)) {
-        throw forbidden("The assigned review is no longer available to this run.");
-      }
-    }
-    const privacy = await authorizationService(this.db).decide({ actor: this.#privacyActor(row.run), action: "issue:read",
-      resource: { type: "issue", companyId: this.binding.companyId, issueId: row.issue.id } });
+    const { company, ...context } = row;
+    if (company?.status !== "active") throw forbidden("Company or budget authority unavailable");
+    // The budget, review, and privacy checks are independent reads, so they
+    // run concurrently. Their outcomes are still applied in the original
+    // order, so the refusal a caller sees does not depend on timing.
+    const budget = settle(budgetServiceInTransaction(this.db).getInvocationBlock(this.binding.companyId, this.binding.agentId,
+      { issueId: this.binding.issueId, runId: this.binding.runId, admittedRecovery: true }));
+    const review = this.binding.nativeReview ? settle(this.#assertNativeReviewAvailable(context)) : null;
+    const privacyDecision = settle(authorizationService(this.db).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
+      resource: { type: "issue", companyId: this.binding.companyId, issueId: context.issue.id } }));
+    // The running run was admitted already. A temporary accounting hold
+    // gates new work only; a hard stop or pause reaches this run through the
+    // normal pause and cancellation path, and is still refused here.
+    if (unwrapSettled(await budget)) throw forbidden("Company or budget authority unavailable");
+    if (review) unwrapSettled(await review);
+    const privacy = unwrapSettled(await privacyDecision);
     if (!privacy.allowed) {
       const code = privacy.reason === "deny_policy_restricted"
         ? "paperclip_runner_policy_restricted"
@@ -2625,8 +2623,25 @@ export class PaperclipRunnerToolAuthority {
         : "The task is no longer available to this run";
       throw forbidden(`${code}: ${detail}`);
     }
-    if (options.tool) assertNativeSkillTestTool(this.#apiScope(row), options.tool);
-    return row;
+    if (options.tool) assertNativeSkillTestTool(this.#apiScope(context), options.tool);
+    this.#boundCompanyPrefix = company.issuePrefix ?? null;
+    return context;
+  }
+
+  async #assertNativeReviewAvailable(context: { run: { contextSnapshot: unknown }; issue: { executionRunId: string | null } }) {
+    const nativeReview = this.binding.nativeReview!;
+    const admitted = readNativeReviewAssignmentContext(context.run.contextSnapshot);
+    if (!admitted || admitted.nativeReviewInteractionId !== nativeReview.nativeReviewInteractionId
+      || admitted.nativeReviewDecisionId !== nativeReview.nativeReviewDecisionId) {
+      throw forbidden("The run was not admitted for this review.");
+    }
+    const review = await getNativeReviewAssignment(this.db, {
+      ...this.binding, contextSnapshot: nativeReview,
+      allowResolvedByRunId: this.binding.runId,
+    });
+    if (!review || (review.interaction.status === "pending" && context.issue.executionRunId !== this.binding.runId)) {
+      throw forbidden("The assigned review is no longer available to this run.");
+    }
   }
 
   async #resolveReview(value: unknown) {
@@ -4685,6 +4700,18 @@ function nullableProviderId(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   const normalized = requiredString(value);
   return normalized === "null" || normalized === "undefined" ? null : normalized;
+}
+
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+/** Starts a check now and holds its outcome, so it cannot become an unhandled rejection while an earlier check decides. */
+function settle<T>(promise: Promise<T>): Promise<Settled<T>> {
+  return promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+}
+
+function unwrapSettled<T>(outcome: Settled<T>): T {
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
 }
 
 function requiredUuid(value: unknown): string {

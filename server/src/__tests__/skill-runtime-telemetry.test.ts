@@ -72,6 +72,7 @@ function makeAuthority(skills: Array<{ key: string; sourceType: string; metadata
       contextSnapshot: {},
       resultJson: null,
     },
+    company: { status: "active", issuePrefix: "TST" },
   };
 
   const db = {
@@ -86,8 +87,10 @@ function makeAuthority(skills: Array<{ key: string; sourceType: string; metadata
           return {
             innerJoin: vi.fn().mockReturnValue({
               innerJoin: vi.fn().mockReturnValue({
-                where: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockResolvedValue([boundRow]),
+                leftJoin: vi.fn().mockReturnValue({
+                  where: vi.fn().mockReturnValue({
+                    limit: vi.fn().mockResolvedValue([boundRow]),
+                  }),
                 }),
               }),
             }),
