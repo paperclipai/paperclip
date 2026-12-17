@@ -540,8 +540,10 @@ export function AgentDetail() {
     [agent?.runtimeConfig],
   );
   const { data: headerAiAccounts } = useQuery({
-    queryKey: ["ai-connections", resolvedCompanyId],
-    queryFn: () => aiConnectionsApi.list(resolvedCompanyId!),
+    queryKey: resolvedAgentId
+      ? ["ai-connections", resolvedCompanyId, resolvedAgentId]
+      : ["ai-connections", resolvedCompanyId],
+    queryFn: () => aiConnectionsApi.list(resolvedCompanyId!, resolvedAgentId ?? undefined),
     enabled: Boolean(
       resolvedCompanyId
       && agentAiBinding

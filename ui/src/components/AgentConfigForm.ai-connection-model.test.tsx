@@ -636,4 +636,116 @@ describe("AgentConfigForm AI connection model reconciliation", () => {
       }),
     );
   });
+
+  it("passes edited agentId when listing AI connections so agent-scoped autoEnable:false managed harnesses remain selectable after switching away", async () => {
+    const editedAgentId = "77777777-7777-4777-8777-777777777777";
+    const managedConnectionId = "88888888-8888-4888-8888-888888888888";
+    const managedGrantId = "99999999-9999-4999-8999-999999999999";
+
+    const listSpy = vi.spyOn(aiConnectionsApi, "list").mockImplementation(async (_companyId, agentId) => ({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+      pluginProviders: [
+        {
+          pluginKey: "acme.scoped-ai",
+          slug: "ai-provider-61636d652e73636f7065642d6169",
+          name: "Scoped AI",
+          description: "Agent-scoped managed inference",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Scoped AI",
+            hideFromPlugins: true,
+            hideModelSelector: true,
+            autoEnable: false,
+          },
+          managedConnection:
+            agentId === editedAgentId
+              ? {
+                  connectionId: managedConnectionId,
+                  grantId: managedGrantId,
+                  provider: "openai",
+                  method: "api_key",
+                }
+              : undefined,
+          available: true,
+          defaultModel: "scoped/default",
+          models: [{ id: "scoped/default", label: "Scoped Default" }],
+        },
+      ],
+    }));
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const agent = makeAgent({
+      id: editedAgentId,
+      adapterType: "opencode_local",
+      adapterConfig: { model: "paperclip/scoped/default" },
+      runtimeConfig: {
+        aiConnection: {
+          mode: "shared",
+          provider: "openai",
+          method: "api_key",
+          connectionId: managedConnectionId,
+          grantId: managedGrantId,
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm mode="edit" agent={agent} onSave={vi.fn()} />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(listSpy).toHaveBeenCalledWith("company-1", editedAgentId);
+    const harnessTrigger = container.querySelector<HTMLElement>('[aria-label="Harness"]');
+    expect(harnessTrigger?.textContent).toContain("Scoped AI");
+
+    // Switch away to OpenCode
+    await act(async () => {
+      harnessTrigger!.click();
+    });
+    await flushReact();
+    const openCodeOption = [...document.querySelectorAll<HTMLElement>('[role="option"], button')].find(
+      (el) => el.textContent?.trim() === "OpenCode",
+    );
+    expect(openCodeOption).toBeDefined();
+    await act(async () => {
+      openCodeOption!.click();
+    });
+    await flushReact();
+    expect(container.querySelector('[aria-label="Harness"]')?.textContent).toContain("OpenCode");
+
+    // Reopen Harness dropdown: Scoped AI must still be selectable because agentId was passed
+    await act(async () => {
+      container.querySelector<HTMLElement>('[aria-label="Harness"]')!.click();
+    });
+    await flushReact();
+    const scopedOption = [...document.querySelectorAll<HTMLElement>('[role="option"], button')].find(
+      (el) => el.getAttribute("aria-label") !== "Harness" && el.textContent?.includes("Scoped AI"),
+    );
+    expect(scopedOption).toBeDefined();
+    await act(async () => {
+      scopedOption!.click();
+    });
+    await flushReact();
+    expect(container.querySelector('[aria-label="Harness"]')?.textContent).toContain("Scoped AI");
+    expect(container.querySelector('[aria-label="Connection"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Model"]')).toBeNull();
+  });
 });

@@ -42,7 +42,11 @@ For board users, the response also has `hiddenCount`, a nonnegative integer
 that counts company connections omitted from the array. This includes another
 user's draft connection and connections whose plugin is unavailable. A zero
 count means the response did not omit any connection at the time of the check.
-Agent responses do not include this field.
+Agent responses do not include this field. Connections belonging to AI provider
+plugins with `managedHarness.hideFromPlugins: true` are excluded from the
+Plugins surfaces (`tools/connections`, `tools/applications`, and
+`tools/apps/attention`) and do not increment `hiddenCount`; see
+[AI Connections](ai-connections.md) for managed-harness discovery.
 
 Older servers can omit `hiddenCount`. An absent count means completeness is
 unknown; callers must not treat it as zero. In particular, the session replay
