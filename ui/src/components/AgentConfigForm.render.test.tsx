@@ -987,4 +987,114 @@ describe("AgentConfigForm session replay masking", () => {
       }),
     );
   });
+
+  it("replaces an incompatible OpenCode model with the selected plugin provider default model", async () => {
+    const connectionId = "11111111-1111-4111-8111-111111111111";
+    const grantId = "22222222-2222-4222-8222-222222222222";
+    const pluginKey = "fixture.managed-ai";
+    vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      pools: [],
+      pluginProviders: [
+        {
+          pluginKey,
+          slug: "ai-provider-fixture",
+          name: "Managed AI",
+          description: "Managed AI models",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          available: true,
+          defaultModel: "default",
+          models: [
+            { id: "default", label: "Managed Default" },
+            { id: "pro", label: "Managed Pro" },
+          ],
+        },
+      ],
+      connections: [
+        {
+          id: connectionId,
+          grantId,
+          companyId: "company-1",
+          provider: "openai",
+          method: "api_key",
+          name: "Company Managed AI",
+          ownership: "shared",
+          isDefault: false,
+          status: "connected",
+          routing: {
+            kind: "plugin",
+            pluginKey,
+            protocol: "chat",
+            auth: "bearer",
+            harnesses: ["opencode_local"],
+            models: [
+              { id: "default", label: "Managed Default" },
+              { id: "pro", label: "Managed Pro" },
+            ],
+          },
+        },
+      ],
+    });
+    mockAgentsApi.adapterModels.mockResolvedValue([
+      { id: "openai/gpt-5.2-codex", label: "openai/gpt-5.2-codex" },
+    ]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const agent = makeAgent({
+      id: "agent-opencode-1",
+      adapterType: "opencode_local",
+      adapterConfig: { model: "openai/gpt-5.2-codex" },
+      runtimeConfig: {
+        aiConnection: {
+          mode: "responsible_user",
+          provider: "openai",
+          method: "api_key",
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm mode="edit" agent={agent} onSave={vi.fn()} />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const connectionTrigger = container.querySelector<HTMLElement>(
+      '[role="combobox"][aria-label="Connection"]',
+    );
+    expect(connectionTrigger).not.toBeNull();
+    await act(async () => {
+      connectionTrigger!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+      );
+    });
+    await flushReact();
+
+    const pluginOption = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (option) => option.textContent?.includes("Company Managed AI"),
+    );
+    expect(pluginOption).toBeDefined();
+    await act(async () => {
+      pluginOption!.click();
+    });
+    await flushReact();
+
+    const modelButton = container.querySelector<HTMLElement>('[aria-label="Model"]');
+    expect(modelButton?.textContent).toContain("Managed Default");
+    expect(modelButton?.textContent).not.toContain("openai/gpt-5.2-codex");
+  });
 });
