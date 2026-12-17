@@ -523,6 +523,60 @@ describe("Codex app-server driver after a controller restart during a wait for t
     for (const turn of reported.filter(turn => turn.status === "completed")) expect(seen.filter(completedTurn(turn.id))).toHaveLength(1);
   });
 
+  const PHASES = ["before", "during", "after"] as const;
+  const STEPS = ["old turn ends", "new turn starts", "result", "item", "new turn ends"] as const;
+  const orders = (from = 0, left: number = STEPS.length): number[][] => left === 0 ? [[]]
+    : PHASES.flatMap((_phase, phase) => phase < from ? [] : orders(phase, left - 1).map(rest => [phase, ...rest]));
+  const LIST_AGES = [["as old as the start of the read", 0], ["as new as the end of the read", 1], ["newer than the events", 2]] as const;
+
+  it.each(LIST_AGES.flatMap(([age, listPhase]) => orders().map(order =>
+    [age, STEPS.map((step, index) => `${step} ${PHASES[order[index]!]}`).join(", "), listPhase, order] as const,
+  )))("keeps every turn complete with a list %s: %s", async (_age, _order, listPhase, order) => {
+    const happened = (step: number, phase: number) => order[step]! <= phase;
+    const reported = (phase: number) => [
+      { id: "turn-1", items: [], ...(happened(0, phase) ? { status: "completed", awaitingProviderTurn: true } : { status: "inProgress" }) },
+      ...(happened(1, phase) ? [{ id: "provider-1", status: happened(4, phase) ? "completed" : "inProgress", items: [
+        ...(happened(3, phase) ? [agentMessage("provider-1")] : []),
+        ...(happened(2, phase) ? [{ id: "runner-result-1", type: "agentMessage", text: JSON.stringify(result) }] : []),
+      ] }] : []),
+    ];
+    const list = (phase: number) => ({ thread: { id: "thread-1", sessionId: "provider-session-1", cwd: WORKSPACE, turns: reported(phase) } });
+    const push = (transport: FakeCodexTransport, phase: number) => {
+      if (order[0] === phase) pushChanges(transport, [ended("turn-1")]);
+      if (order[1] === phase) pushChanges(transport, [running("provider-1")]);
+      if (order[2] === phase) transport.push("paperclip/runResult", { threadId: "thread-1", turnId: "provider-1", result });
+      if (order[3] === phase) transport.push("item/completed", { threadId: "thread-1", turnId: "provider-1", item: agentMessage("provider-1") });
+      if (order[4] === phase) pushChanges(transport, [ended("provider-1", false)]);
+    };
+    let lists = 0;
+    const { recovery, transport } = await restartedDuringActiveTurn([{ id: "turn-1", status: "inProgress", items: [] }], second => {
+      const request = second.request.bind(second);
+      second.request = async (method: string, params: Record<string, unknown>) => {
+        const response = await request(method, params);
+        if (method !== "thread/turns/list") return response;
+        lists += 1;
+        if (lists > RECONCILIATION_LIST) return response;
+        push(second, lists - 1);
+        if (lists < RECONCILIATION_LIST) second.readResponse = list(listPhase);
+        await new Promise(done => setTimeout(done, 5));
+        return response;
+      };
+    });
+    expect(recovery.reason).toBeUndefined();
+    const session = recovery.session!;
+    push(transport, 2);
+    await new Promise(done => setTimeout(done, 10));
+    expect((await session.snapshot()).activeTurnId).toBeNull();
+    await session.close({ reason: "fixture complete" });
+    const seen = await streamUntil(session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>, () => false);
+    expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
+    expect(seen.filter(event => ["turn.started", "run.result.proposed", "turn.completed"].includes(event.eventType)).map(event => [event.eventType, event.turnId]).sort())
+      .toEqual([["run.result.proposed", "provider-1"], ["turn.completed", "provider-1"], ["turn.completed", "turn-1"], ["turn.started", "provider-1"]]);
+    const listEndedTheTurnBeforeItsMessage = listPhase === 2 && order[1]! < 2 && order[3] === 2;
+    if (listEndedTheTurnBeforeItsMessage) expect(itemTurns(seen).length).toBeLessThanOrEqual(1);
+    else expect(itemTurns(seen)).toEqual(["provider-1"]);
+  });
+
   it("keeps a turn active that started and gave its result during the read of an older list", async () => {
     const { recovery, transport } = await turnsChangeDuringTheRead([running("turn-1")], [ended("turn-1"), running("provider-1")], "thread-1", second =>
       second.push("paperclip/runResult", { threadId: "thread-1", turnId: "provider-1", result }));
