@@ -25,10 +25,10 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
   const restore = (options: { conflictPolicy?: "reject" } = {}) => mergeDirectoryWithBaseline({
     baseline, sourceDir: incoming, targetDir: local, checkRepositories: true, onFilesNotWritten: (message) => { notices.push(message); }, ...options,
   });
-  const refuse = (work: "rename" | "rm", names: string[], code = "EPERM") => {
+  const refuse = (work: "rename" | "rm" | "symlink" | "mkdir" | "access", names: string[], code = "EPERM") => {
     const original = fs[work] as (file: unknown, ...rest: unknown[]) => Promise<void>;
     vi.spyOn(fs, work).mockImplementation((async (file: unknown, ...rest: unknown[]) => {
-      if (names.some((name) => String(work === "rename" ? rest[0] : file).endsWith(name))) throw Object.assign(new Error(code), { code });
+      if (names.some((name) => String(work === "rename" || work === "symlink" ? rest[0] : file).endsWith(name))) throw Object.assign(new Error(code), { code });
       await original(file, ...rest);
     }) as never);
   };
@@ -198,6 +198,25 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
       expect(notices).toEqual([]);
     });
 
+    it.each([
+      ["a new repository", {}, { "x/HEAD": head, "x/objects/info/packs": "", "x/refs/heads/main": "", "x/config": plain }, "x/HEAD"],
+      ["a new shared folder", { "x/HEAD": head, "x/config": plain }, { "x/commondir": "../shared\n" }, "x/commondir"],
+      ["a new pointer to a repository", { "made/one": "" }, { "made/.git": "gitdir: ../elsewhere\n" }, "made/.git"],
+    ])("does not complete %s when any file was skipped", async (_name, before, after, last) => {
+      await setUp(before as Record<string, string>, { ...after as Record<string, string>, "a/open": "after" });
+      refuse("rename", ["a/open"]);
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(await Promise.all([last, "z"].map(read))).toEqual(["ENOENT", "after"]);
+    });
+
+    it("still changes the branch of a complete repository when an ordinary file was skipped", async () => {
+      await setUp({ ".git/config": plain, ".git/HEAD": head, ".git/objects/info/packs": "", ".git/refs/heads/main": "" },
+        { ".git/HEAD": "ref: refs/heads/other\n", ".git/refs/heads/other": "", "a/open": "after" });
+      refuse("rename", ["a/open"]);
+      await restore();
+      expect(await Promise.all([".git/HEAD", "a/open", "z"].map(read))).toEqual(["ref: refs/heads/other\n", "before", "after"]);
+    });
+
     it("keeps the other files when the folder has an ordinary file named HEAD", async () => {
       await setUp({ "docs/HEAD": "Some text", "docs/one": "before" }, { "docs/one": "after" });
       refuse("rename", ["docs/one"]);
@@ -275,6 +294,51 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
     await restore();
     expect(await Promise.all(["a/locked", "a/locked/deep"].map((name) => modeOf(path.join(local, name))))).toEqual(["555", "555"]);
     expect(await journals()).toEqual([]);
+  });
+
+  it.each(["file", "link"])("deletes nothing of a folder that has to become a %s when a folder in it cannot be emptied", async (kind) => {
+    await put(local, "a/locked/mine", "mine");
+    await put(local, "a/locked/zz/mine", "mine");
+    await fs.rm(path.join(incoming, "a/locked"), { recursive: true });
+    if (kind === "file") await put(incoming, "a/locked", "after");
+    else await fs.symlink("open", path.join(incoming, "a/locked"));
+    refuse("access", ["a/locked/zz"]);
+    await restore();
+    expect(await Promise.all(["a/locked/mine", "a/locked/zz/mine", "z"].map(read))).toEqual(["mine", "mine", "after"]);
+    expect(notices).toEqual([expect.stringContaining('"a/locked"')]);
+  });
+
+  it.each(["link", "folder"])("keeps a local file when the %s that replaces it cannot be made", async (kind) => {
+    await fs.rm(path.join(incoming, "a/open"));
+    if (kind === "link") await fs.symlink("locked/one", path.join(incoming, "a/open"));
+    else await put(incoming, "a/open/new", "after");
+    const names: string[] = [];
+    const { symlink, mkdir } = fs;
+    vi.spyOn(fs, "symlink").mockImplementation(async (target, file) => {
+      names.push(String(file));
+      if (path.dirname(String(file)) === path.join(local, "a")) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      await symlink(target, file);
+    });
+    vi.spyOn(fs, "mkdir").mockImplementation((async (file: string, options: object) => {
+      if (String(file).endsWith("local/a/open")) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      return await mkdir(file, options);
+    }) as never);
+    await restore();
+    expect(await Promise.all(["a/open", "z"].map(read))).toEqual(["before", "after"]);
+    expect(notices).toEqual([expect.stringContaining('"a/open"')]);
+    expect((await fs.readdir(path.join(local, "a"))).sort()).toEqual(["locked", "open"]);
+  });
+
+  it("restores into an empty read-only workspace", async () => {
+    await fs.rm(local, { recursive: true });
+    await fs.rm(incoming, { recursive: true });
+    for (const directory of [local, incoming]) await fs.mkdir(directory);
+    baseline = await captureDirectorySnapshot(local, { exclude: [] });
+    await put(incoming, "new", "after");
+    await lock("");
+    await restore();
+    expect(await read("new")).toBe("after");
+    expect(await modeOf(local)).toBe("555");
   });
 
   it("fails when a folder that has to become a file cannot be deleted completely", async () => {

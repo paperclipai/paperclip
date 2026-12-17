@@ -4,8 +4,8 @@ import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createWorkspaceManifest, WorkspaceManifestMap, workspacePathMatcher, type PathManifest, type WorkspacePaths, type WorkspaceManifestWriter } from "./workspace-manifest.js";
-import { describeRestoredRepositories, listRestoredRepositoryChanges, planRestoredRepositories, writeOrdinarySettings, opensRepository, type RestoredRepositoryChanges, type RestoredSettingsLimits } from "./restored-repositories.js";
-import { ReadOnlyFolders, describeUnwrittenFiles, isNotPermitted } from "./read-only-folders.js";
+import { describeRestoredRepositories, listRestoredRepositoryChanges, planRestoredRepositories, writeOrdinarySettings, completesRepository, opensRepository, type RestoredRepositoryChanges, type RestoredSettingsLimits } from "./restored-repositories.js";
+import { ReadOnlyFolders, assertFolderCanBeDeleted, describeUnwrittenFiles, isNotPermitted } from "./read-only-folders.js";
 import { shouldExcludePath } from "./exclude-patterns.js";
 import { runSnapshotThread } from "./workspace-snapshot-thread.js";
 import type { WorkspaceRestoreDiagnostic } from "./workspace-restore-diagnostics.js";
@@ -638,23 +638,34 @@ async function copySnapshotEntry(
     if (existing?.isDirectory()) {
       return;
     }
-    if (existing) {
-      await fs.rm(targetPath, { recursive: true, force: true });
+    if (!existing) {
+      await fs.mkdir(targetPath, { recursive: true });
+      return;
     }
-    await fs.mkdir(targetPath, { recursive: true });
+    const earlier = path.join(path.dirname(targetPath), `.paperclip-merge-${randomUUID()}`);
+    await fs.rename(targetPath, earlier);
+    try {
+      await fs.mkdir(targetPath);
+    } catch (error) {
+      await fs.rename(earlier, targetPath);
+      throw error;
+    }
+    await fs.rm(earlier, { force: true });
     return;
   }
 
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
-  if (entry.kind === "symlink") {
-    await fs.rm(targetPath, { recursive: true, force: true });
-    await fs.symlink(entry.target, targetPath);
-    return;
-  }
   // An interrupted restore must not leave a truncated current file. Keep the
   // incoming tree until its owner records success; exact retries deduplicate.
   const temporary = path.join(path.dirname(targetPath), `.paperclip-merge-${randomUUID()}`);
   try {
+    if (entry.kind === "symlink") {
+      await fs.symlink(entry.target, temporary);
+      const existing = await fs.lstat(targetPath).catch(() => null);
+      if (existing?.isDirectory()) await fs.rm(targetPath, { recursive: true, force: true });
+      await fs.rename(temporary, targetPath);
+      return;
+    }
     if (text !== undefined) await fs.writeFile(temporary, text, { flag: "wx", mode: 0o600 });
     else await fs.copyFile(sourcePath, temporary, fsConstants.COPYFILE_FICLONE).catch(async () => {
       await fs.copyFile(sourcePath, temporary);
@@ -836,10 +847,12 @@ export async function mergeDirectoryWithBaseline(input: {
         }
         await input.beforeApply?.();
         const notWritten: string[] = [];
+        let firstFailure: unknown;
         const write = async (relative: string, work: () => Promise<void>, canStayLocal = true) => {
-          if (notWritten.some((name) => relative.startsWith(`${name}/`))) return;
+          if (notWritten.some((name) => relative === name || relative.startsWith(`${name}/`))) return;
           await folders.write(relative, work).catch((error: unknown) => {
             if (!canStayLocal || !input.onFilesNotWritten || input.conflictPolicy === "reject" || !isNotPermitted(error) || plan?.decidesGit(relative)) throw error;
+            firstFailure ??= error;
             notWritten.push(relative);
           });
         };
@@ -859,7 +872,9 @@ export async function mergeDirectoryWithBaseline(input: {
           if (entriesMatch(input.baseline.entries.get(relative), entry) ||
               (input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) return;
           if (entry.kind !== "dir" && await replacementWouldDiscardExcludedEntry(path.join(canonicalTargetDir, relative), relative, input.baseline.exclude)) return;
+          if (plan && entry.kind !== "dir" && notWritten.length > 0 && completesRepository(relative, current.entries.get(relative)?.kind)) throw firstFailure;
           const replacesFolder = entry.kind !== "dir" && (await fs.lstat(path.join(canonicalTargetDir, relative)).catch(() => null))?.isDirectory() === true;
+          if (replacesFolder) await write(relative, () => assertFolderCanBeDeleted(path.join(canonicalTargetDir, relative)));
           await write(relative, () => copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, plan?.rewritten.get(relative)), !replacesFolder);
         }
         const last: Array<[string, SnapshotEntry]> = [];

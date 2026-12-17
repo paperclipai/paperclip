@@ -127,7 +127,11 @@ async function tellsCaseApart(directory: string): Promise<boolean> {
     if (other !== name) return names.has(other) || !await exists(other);
   }
   const probe = `.paperclip-case-${randomUUID()}`;
-  await fs.writeFile(path.join(directory, probe), "", { flag: "wx" });
+  const isWritten = await fs.writeFile(path.join(directory, probe), "", { flag: "wx" }).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (["EACCES", "EPERM", "EROFS"].includes(error.code ?? "")) return false;
+    throw error;
+  });
+  if (!isWritten) return false;
   try {
     return !await exists(probe.toUpperCase());
   } finally {
@@ -920,6 +924,11 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
 
 export function opensRepository(relative: string, kind: string): boolean {
   return kind === "symlink" || kind !== "dir" && ["head", "commondir", ".git"].includes(baseName(relative).toLowerCase());
+}
+
+export function completesRepository(relative: string, localKind: string | undefined): boolean {
+  const name = baseName(relative).toLowerCase();
+  return name === ".git" || name === "commondir" || name === "head" && localKind !== "file";
 }
 
 export async function writeOrdinarySettings(plan: RestoredRepositoryPlan, directory: string, write: (relative: string, work: () => Promise<void>) => Promise<void>): Promise<void> {

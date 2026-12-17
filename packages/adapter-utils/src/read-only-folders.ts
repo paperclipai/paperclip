@@ -11,6 +11,11 @@ async function isFolder(file: string): Promise<boolean> {
   return (await fs.lstat(file).catch(() => null))?.isDirectory() ?? false;
 }
 
+export async function assertFolderCanBeDeleted(folder: string): Promise<void> {
+  await fs.access(folder, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+  for (const entry of await fs.readdir(folder, { withFileTypes: true })) if (entry.isDirectory()) await assertFolderCanBeDeleted(path.join(folder, entry.name));
+}
+
 export class ReadOnlyFolders {
   private opened: FolderPermissions[] = [];
   private notRestored: FolderPermissions[] = [];
