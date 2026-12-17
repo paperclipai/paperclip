@@ -80,7 +80,8 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady, isSshTransportFailure } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure, isSshWorkspacePathFailure } from "@paperclipai/adapter-utils/ssh";
+import { SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -1310,6 +1311,9 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         // here means the host was unreachable or dropped the session before
         // any agent work. The closed errno lets lease acquisition retry it
         // like any other environment provider outage.
+        // A path that the SSH user cannot create or enter is the owner's
+        // configuration, and every retry repeats the same refusal.
+        if (isSshWorkspacePathFailure(err)) throw new SshWorkspacePathUnavailableError(parsed.config.remoteWorkspacePath, err);
         if (!isSshTransportFailure(err)) throw err;
         throw Object.assign(
           new Error(`SSH connection to the environment host failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err }),

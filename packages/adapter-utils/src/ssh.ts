@@ -2296,6 +2296,28 @@ export function isSshTransportFailure(error: unknown): boolean {
   return !SSH_PERMANENT_FAILURE_OUTPUT.test(stderr) && SSH_TRANSPORT_FAILURE_OUTPUT.test(stderr);
 }
 
+// GNU and BSD `mkdir`, and the `cd` builtin of sh, bash and zsh, name the
+// command before the reason, for example "mkdir: cannot create directory
+// '/Users/coder': Permission denied" or "cd: permission denied: /srv/ws".
+const SSH_WORKSPACE_PATH_FAILURE_OUTPUT =
+  /\b(?:mkdir|cd):.*(?:permission denied|read-only file system|not a directory|file exists|no such file or directory)/i;
+
+/**
+ * Whether a failed `ensureSshWorkspaceReady` shows that the SSH user could not
+ * create or enter the configured remote workspace path: the remote shell ran
+ * and `mkdir` or `cd` refused the path itself. Only the host owner can repair
+ * that, by choosing another path or granting the SSH user access, so a retry
+ * repeats it. Transport failures (exit 255) and commands stopped at their
+ * deadline do not count.
+ */
+export function isSshWorkspacePathFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as { code?: unknown; killed?: unknown; stderr?: unknown };
+  if (typeof failure.code !== "number" || failure.code === 0 || failure.code === 255 || failure.killed === true) return false;
+  const stderr = typeof failure.stderr === "string" ? failure.stderr : "";
+  return SSH_WORKSPACE_PATH_FAILURE_OUTPUT.test(stderr);
+}
+
 const SSH_ENV_LAB_FIXTURE_PATH_FIELDS = [
   "rootDir",
   "workspaceDir",
