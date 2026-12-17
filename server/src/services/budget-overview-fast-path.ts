@@ -25,6 +25,9 @@ export async function tryEmptyBudgetOverviewFastPath(
   companyId: string,
   scopeFilter?: BudgetOverviewScopeFilter,
 ): Promise<BudgetOverview | null> {
+  if (typeof db?.execute !== "function") {
+    return null;
+  }
   const policyScopeSql = scopeFilter
     ? sql`AND bp.scope_type = ${scopeFilter.scopeType} AND bp.scope_id = ${scopeFilter.scopeId}::uuid`
     : sql``;

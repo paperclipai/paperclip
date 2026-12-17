@@ -248,16 +248,25 @@ describe("AuditHub and AuditFeed board-access cache & tab-switch deduplication",
     expect(abortedFeedSignals).toHaveLength(0);
 
     // Clicking the already-active Activity tab must not trigger a redundant navigation.
-    const activityTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
-      (el) => el.textContent?.trim() === "Activity",
-    ) as HTMLElement | undefined;
+    const tabs = Array.from(container.querySelectorAll('[role="tab"]')) as HTMLElement[];
+    const activityTab = tabs.find((el) => el.textContent?.trim() === "Activity");
+    const budgetsTab = tabs.find((el) => el.textContent?.trim() === "Budgets");
     expect(activityTab).toBeDefined();
+    expect(budgetsTab).toBeDefined();
     await act(() => {
+      activityTab!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
       activityTab!.click();
     });
     expect(navigateMock).toHaveBeenCalledTimes(0);
 
-    // Switch to Budgets section and verify 1x budgets/overview with 0 aborts.
+    // Selecting Budgets navigates to /activity/budgets once, then the resulting route loads 1x budgets/overview with 0 aborts.
+    await act(() => {
+      budgetsTab!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      budgetsTab!.click();
+    });
+    expect(navigateMock).toHaveBeenCalledTimes(1);
+    expect(navigateMock).toHaveBeenCalledWith("/activity/budgets");
+
     await act(() => {
       root.render(
         <QueryClientProvider client={client}>
