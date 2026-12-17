@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
@@ -223,7 +224,7 @@ function AuditRow({
                 View run
               </Link>
             ) : null}
-            <span className="font-mono text-(length:--text-micro) opacity-70">{record.action}</span>
+            <span className={uiStyle("font-mono text-(length:--text-micro) opacity-70", "font-mono text-(length:--text-micro) text-muted-foreground")}>{record.action}</span>
           </div>
         </div>
         <time

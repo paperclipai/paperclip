@@ -3,13 +3,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import {
+  areFeatureFlagsLoaded,
   buildPostHogInitOptions,
   cancelPendingProductAnalytics,
   captureProductAnalyticsEvent,
+  getFeatureFlag,
+  getFeatureFlagPayload,
   resetProductAnalyticsForTest,
   scrubCapturedEvent,
   setProductAnalyticsUser,
   startProductAnalytics,
+  type FeatureFlagValue,
   type ProductAnalyticsClient,
 } from "./product-analytics";
 
@@ -283,5 +287,32 @@ describe("product analytics", () => {
         initial_onboarding_variant: "free_inference_1",
       },
     );
+  });
+
+  it("reads feature flags and payloads once onFeatureFlags fires and returns undefined when uninitialized", async () => {
+    let onFlags: ((keys: string[], variants: Record<string, FeatureFlagValue>) => void) | null = null;
+    const getFlag = vi.fn((key: string) => (key === "board-exp" ? "v2" : undefined));
+    const getPayload = vi.fn((key: string) => (key === "board-exp" ? { label: "New" } : undefined));
+    Object.assign(client, {
+      onFeatureFlags: (cb: (keys: string[], variants: Record<string, FeatureFlagValue>) => void) => {
+        onFlags = cb;
+      },
+      getFeatureFlag: getFlag,
+      getFeatureFlagPayload: getPayload,
+    });
+
+    expect(areFeatureFlagsLoaded()).toBe(false);
+    expect(getFeatureFlag("board-exp")).toBeUndefined();
+
+    startProductAnalytics(config, { load, schedule });
+    scheduled!();
+    await flush();
+    expect(areFeatureFlagsLoaded()).toBe(false);
+
+    onFlags!(["board-exp"], { "board-exp": "v2" });
+    expect(areFeatureFlagsLoaded()).toBe(true);
+    expect(getFeatureFlag("board-exp", { sendEvent: false })).toBe("v2");
+    expect(getFlag).toHaveBeenCalledWith("board-exp", { send_event: false });
+    expect(getFeatureFlagPayload("board-exp")).toEqual({ label: "New" });
   });
 });

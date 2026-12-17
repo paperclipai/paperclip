@@ -122,6 +122,7 @@ function buildMatchedRunsUnionSql(input: {
   isConversationExpr: SQL;
   limitClause: SQL;
   selectedFilter: SQL;
+  activitySelectedFilter: SQL;
 }) {
   const {
     companyId,
@@ -130,6 +131,7 @@ function buildMatchedRunsUnionSql(input: {
     isConversationExpr,
     limitClause,
     selectedFilter,
+    activitySelectedFilter,
   } = input;
   return sql`
     select combined_runs.run_id
@@ -156,7 +158,7 @@ function buildMatchedRunsUnionSql(input: {
           where al.company_id = ${companyId}::uuid
             and al.entity_type = 'issue'
             and al.entity_id = ${issueIdTextExpr}
-            and al.run_id is not null
+            and al.run_id is not null${activitySelectedFilter}
         ) al_runs
         inner join ${heartbeatRuns} hr2
           on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
@@ -195,6 +197,10 @@ export function buildMatchedRunsForIssuesSubquery(input: {
     selectedRunIds && selectedRunIds.length > 0
       ? sql` and hr2.id = any(${sql.param([...selectedRunIds])}::uuid[])`
       : sql``;
+  const activitySelectedFilter =
+    selectedRunIds && selectedRunIds.length > 0
+      ? sql` and al.run_id = any(${sql.param([...selectedRunIds])}::uuid[])`
+      : sql``;
 
   if (validIssueIds.length === 1) {
     const singleIssueId = validIssueIds[0]!;
@@ -218,6 +224,7 @@ export function buildMatchedRunsForIssuesSubquery(input: {
         isConversationExpr,
         limitClause,
         selectedFilter,
+        activitySelectedFilter,
       })}) single_runs
     ) as matched_runs`;
   }
@@ -252,6 +259,7 @@ export function buildMatchedRunsForIssuesSubquery(input: {
       isConversationExpr: sql`ti.is_conversation`,
       limitClause,
       selectedFilter,
+      activitySelectedFilter,
     })}) top_runs
   ) as matched_runs`;
 }

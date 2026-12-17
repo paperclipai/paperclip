@@ -3,6 +3,7 @@ import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
+import { warmHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
@@ -79,7 +80,8 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady, isSshTransportFailure } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure, readSshWorkspacePathRefusal } from "@paperclipai/adapter-utils/ssh";
+import { SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -508,6 +510,11 @@ export interface EnvironmentDriverAcquireInput {
    * configured default adapter.
    */
   adapterType: string | null;
+  /**
+   * The harness of a new Runner run. A plugin Runner-task driver may have to run
+   * it one turn at a time. Unset for a run that recovers its admitted lifecycle.
+   */
+  newRunHarness?: string;
   /** Resolve an immutable provider snapshot identity for an explicit platform probe. */
   resolveSnapshotIdentity?: boolean;
   /**
@@ -1304,6 +1311,10 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         // here means the host was unreachable or dropped the session before
         // any agent work. The closed errno lets lease acquisition retry it
         // like any other environment provider outage.
+        // A path that the SSH user cannot create or enter is the owner's
+        // configuration, and every retry repeats the same refusal.
+        const pathRefusal = readSshWorkspacePathRefusal(err);
+        if (pathRefusal !== null) throw new SshWorkspacePathUnavailableError(parsed.config.remoteWorkspacePath, pathRefusal, err);
         if (!isSshTransportFailure(err)) throw err;
         throw Object.assign(
           new Error(`SSH connection to the environment host failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err }),
@@ -1794,8 +1805,28 @@ function createSandboxEnvironmentDriver(
         storedParsed.driver === "sandbox" && !isBuiltinSandboxProvider(storedParsed.config.provider)
           ? storedParsed.config.provider
           : null;
-      const { parsed, preResolvedPlugin } = await measureRunPhase("environment.acquire.config", async () => {
-        const [parsedResult, preResolvedPluginResult] = await Promise.allSettled([
+      const prefetchReusableLeaseInputs =
+        storedParsed.driver === "sandbox" &&
+        storedParsed.config.reuseLease &&
+        input.heartbeatRunId !== null &&
+        (input.executionWorkspaceId !== null || input.issueId !== null) &&
+        input.agentId !== null;
+      const {
+        parsed,
+        preResolvedPlugin,
+        preResolvedSecretMetadataResult,
+        preResolvedWorkspaceMigrationResult,
+        preResolvedSettlingResult,
+        preResolvedCandidatesResult,
+      } = await measureRunPhase("environment.acquire.config", async () => {
+        const [
+          parsedResult,
+          preResolvedPluginResult,
+          secretMetadataResult,
+          workspaceMigrationResult,
+          settlingResult,
+          candidatesResult,
+        ] = await Promise.allSettled([
           resolveEnvironmentDriverConfigForRuntime(db, input.companyId, configuredEnvironment, {
             issueId: input.issueId,
             heartbeatRunId: input.heartbeatRunId,
@@ -1804,6 +1835,39 @@ function createSandboxEnvironmentDriver(
           }),
           preResolvedProviderName
             ? resolveSandboxProviderPlugin({ provider: preResolvedProviderName })
+            : Promise.resolve(null),
+          prefetchReusableLeaseInputs
+            ? buildEnvironmentSecretMetadataForLeaseFingerprint({
+                db,
+                companyId: input.companyId,
+                environment: input.environment,
+              })
+            : Promise.resolve(undefined),
+          prefetchReusableLeaseInputs
+            ? (input.executionWorkspaceId
+                ? readNativeWorkspaceMigration(db, { companyId: input.companyId, id: input.executionWorkspaceId })
+                : Promise.resolve(null))
+            : Promise.resolve(undefined),
+          prefetchReusableLeaseInputs
+            ? waitForSettlingReusableLease(db, {
+                companyId: input.companyId,
+                environmentId: input.environment.id,
+                executionWorkspaceId: input.executionWorkspaceId,
+                issueId: input.issueId,
+                agentId: input.agentId!,
+                heartbeatRunId: input.heartbeatRunId!,
+              })
+            : Promise.resolve(null),
+          prefetchReusableLeaseInputs
+            ? listReusableSandboxLeaseCandidates(db, {
+                companyId: input.companyId,
+                environmentId: input.environment.id,
+                executionWorkspaceId: input.executionWorkspaceId,
+                issueId: input.issueId,
+                agentId: input.agentId!,
+                heartbeatRunId: input.heartbeatRunId!,
+                environmentsSvc,
+              })
             : Promise.resolve(null),
         ]);
         if (parsedResult.status === "rejected") throw parsedResult.reason;
@@ -1819,6 +1883,10 @@ function createSandboxEnvironmentDriver(
         return {
           parsed: resolvedParsed,
           preResolvedPlugin: preResolvedPluginResult.status === "fulfilled" ? preResolvedPluginResult.value : null,
+          preResolvedSecretMetadataResult: secretMetadataResult,
+          preResolvedWorkspaceMigrationResult: workspaceMigrationResult,
+          preResolvedSettlingResult: settlingResult,
+          preResolvedCandidatesResult: candidatesResult,
         };
       });
       if (parsed.driver !== "sandbox" || storedParsed.driver !== "sandbox") {
@@ -1837,6 +1905,28 @@ function createSandboxEnvironmentDriver(
         leaseFingerprint: EffectiveRunConfigFingerprint;
         reusableCandidateLeases: EnvironmentLease[];
       }> => {
+        if (prefetchReusableLeaseInputs) {
+          if (preResolvedSecretMetadataResult.status === "rejected") throw preResolvedSecretMetadataResult.reason;
+          if (preResolvedWorkspaceMigrationResult.status === "rejected") throw preResolvedWorkspaceMigrationResult.reason;
+          if (preResolvedSettlingResult.status === "rejected") throw preResolvedSettlingResult.reason;
+          if (preResolvedCandidatesResult.status === "rejected") throw preResolvedCandidatesResult.reason;
+        }
+        const preResolvedSecretMetadata =
+          prefetchReusableLeaseInputs && preResolvedSecretMetadataResult.status === "fulfilled"
+            ? preResolvedSecretMetadataResult.value
+            : undefined;
+        const preResolvedWorkspaceMigration =
+          prefetchReusableLeaseInputs && preResolvedWorkspaceMigrationResult.status === "fulfilled"
+            ? preResolvedWorkspaceMigrationResult.value
+            : undefined;
+        const preResolvedSettling =
+          prefetchReusableLeaseInputs && preResolvedSettlingResult.status === "fulfilled"
+            ? preResolvedSettlingResult.value
+            : null;
+        const preResolvedCandidates =
+          prefetchReusableLeaseInputs && preResolvedCandidatesResult.status === "fulfilled"
+            ? preResolvedCandidatesResult.value
+            : null;
         const [fingerprintResult, candidatesResult] = await Promise.allSettled([
           buildReusableSandboxLeaseFingerprint({
             db,
@@ -1849,25 +1939,35 @@ function createSandboxEnvironmentDriver(
             provider: params.provider,
             providerConfig: params.providerConfig,
             providerPlugin: params.providerPlugin,
+            preResolvedSecretMetadata,
+            preResolvedWorkspaceMigration,
           }),
-          waitForSettlingReusableLease(db, {
-            companyId: input.companyId,
-            environmentId: input.environment.id,
-            executionWorkspaceId: input.executionWorkspaceId,
-            issueId: input.issueId,
-            agentId: input.agentId!,
-            heartbeatRunId: input.heartbeatRunId!,
-          }).then(() =>
-            listReusableSandboxLeaseCandidates(db, {
-              companyId: input.companyId,
-              environmentId: input.environment.id,
-              executionWorkspaceId: input.executionWorkspaceId,
-              issueId: input.issueId,
-              agentId: input.agentId!,
-              heartbeatRunId: input.heartbeatRunId!,
-              environmentsSvc,
-            }),
-          ),
+          preResolvedSettling !== null &&
+          !preResolvedSettling.waited &&
+          preResolvedCandidates !== null &&
+          preResolvedCandidates.length > 0
+            ? Promise.resolve(preResolvedCandidates)
+            : (preResolvedSettling !== null
+                ? Promise.resolve(preResolvedSettling)
+                : waitForSettlingReusableLease(db, {
+                    companyId: input.companyId,
+                    environmentId: input.environment.id,
+                    executionWorkspaceId: input.executionWorkspaceId,
+                    issueId: input.issueId,
+                    agentId: input.agentId!,
+                    heartbeatRunId: input.heartbeatRunId!,
+                  })
+              ).then(() =>
+                listReusableSandboxLeaseCandidates(db, {
+                  companyId: input.companyId,
+                  environmentId: input.environment.id,
+                  executionWorkspaceId: input.executionWorkspaceId,
+                  issueId: input.issueId,
+                  agentId: input.agentId!,
+                  heartbeatRunId: input.heartbeatRunId!,
+                  environmentsSvc,
+                }),
+              ),
         ]);
         if (fingerprintResult.status === "rejected") throw fingerprintResult.reason;
         if (candidatesResult.status === "rejected") throw candidatesResult.reason;
@@ -3720,41 +3820,58 @@ function createPluginEnvironmentDriver(
       if (parsed.driver !== "plugin") {
         throw new Error(`Expected plugin environment config for driver "${input.environment.driver}".`);
       }
-      const { plugin, driver } = await measureRunPhase("environment.acquire.config", () =>
-        resolvePluginDriver(parsed.config),
-      );
-      const rpcTimeoutMs = resolvePluginSandboxRpcTimeoutMs(
-        parsed.config.driverConfig,
-        driver.defaultAcquireTimeoutMs,
-      );
-      const timeoutOverride: [number?] = rpcTimeoutMs === undefined ? [] : [rpcTimeoutMs];
-      const warm = input.adapterType === "paperclip_runner" && parsed.config.runnerLifecycleMode === "warm" &&
-        driver.warmTaskVersion === 1 && !!input.issueId && !!input.agentId && !!input.heartbeatRunId &&
-        workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
-      const lifecyclePolicy = warm ? { mode: "warm", idleTimeoutMs: parsed.config.runnerIdleTimeoutMs ?? 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
-      const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
-      const checkActiveReplay = driver.sessionHandoffVersion === 1 && input.adapterType === "paperclip_runner" && Boolean(input.heartbeatRunId) && input.purpose !== "login";
-      const [active, candidates] = await measureRunPhase("environment.acquire.config", () =>
-        Promise.all([
-          checkActiveReplay
+      const mayCheckActiveReplay =
+        input.adapterType === "paperclip_runner" && Boolean(input.heartbeatRunId) && input.purpose !== "login";
+      const mayWarmResume =
+        input.adapterType === "paperclip_runner" &&
+        parsed.config.runnerLifecycleMode === "warm" &&
+        Boolean(input.issueId) &&
+        Boolean(input.agentId) &&
+        Boolean(input.heartbeatRunId);
+      const mayHoldRetainedTask = mayWarmResume || Boolean(input.newRunHarness && input.issueId && input.agentId);
+      const { plugin, driver, rawActive, rawCandidates } = await measureRunPhase("environment.acquire.config", async () => {
+        const [driverResult, activeResult, candidatesResult] = await Promise.allSettled([
+          resolvePluginDriver(parsed.config),
+          mayCheckActiveReplay
             ? db.select().from(environmentLeases).where(and(
                 eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
                 eq(environmentLeases.heartbeatRunId, input.heartbeatRunId!), eq(environmentLeases.status, "active"),
               )).limit(2)
             : Promise.resolve([]),
-          warm
+          mayHoldRetainedTask
             ? db.select().from(environmentLeases).where(and(
                 eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
                 eq(environmentLeases.status, "retained"), eq(environmentLeases.issueId, input.issueId!),
                 sql`${environmentLeases.executionWorkspaceId} IS NOT DISTINCT FROM ${input.executionWorkspaceId ?? null}::uuid`,
                 sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId!}`,
-                sql`${environmentLeases.metadata}->>'pluginId' = ${plugin.id}`,
                 sql`${environmentLeases.metadata}->>'driverKey' = ${parsed.config.driverKey}`,
                 sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
               ))
             : Promise.resolve([]),
-        ]),
+        ]);
+        if (driverResult.status === "rejected") throw driverResult.reason;
+        if (activeResult.status === "rejected") throw activeResult.reason;
+        if (candidatesResult.status === "rejected") throw candidatesResult.reason;
+        return {
+          ...driverResult.value,
+          rawActive: activeResult.value,
+          rawCandidates: candidatesResult.value,
+        };
+      });
+      const rpcTimeoutMs = resolvePluginSandboxRpcTimeoutMs(
+        parsed.config.driverConfig,
+        driver.defaultAcquireTimeoutMs,
       );
+      const timeoutOverride: [number?] = rpcTimeoutMs === undefined ? [] : [rpcTimeoutMs];
+      const perTurnHarness = Boolean(input.newRunHarness) && !warmHarnessesForTaskDriver(driver).includes(input.newRunHarness!);
+      const warm = mayWarmResume && !perTurnHarness &&
+        driver.warmTaskVersion === 1 &&
+        workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
+      const lifecyclePolicy = warm ? { mode: "warm", idleTimeoutMs: parsed.config.runnerIdleTimeoutMs ?? 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
+      const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
+      const checkActiveReplay = driver.sessionHandoffVersion === 1 && mayCheckActiveReplay;
+      const active = checkActiveReplay ? rawActive : [];
+      const candidates = warm || perTurnHarness ? rawCandidates.filter((lease) => lease.metadata?.pluginId === plugin.id) : [];
       if (checkActiveReplay && active.length > 0) {
         const lease = active[0]!;
         if (active.length !== 1 || !lease.providerLeaseId || lease.releasedAt || lease.cleanupStatus ||
@@ -3765,8 +3882,14 @@ function createPluginEnvironmentDriver(
             lease.metadata?.runnerTaskFingerprint !== fingerprint) throw new Error("Active plugin task placement changed");
         return toEnvironmentLeaseSnapshot(lease);
       }
-      if (candidates.length > 1) throw new Error("Ambiguous retained plugin task ownership");
-      const previous = candidates[0];
+      if (perTurnHarness) {
+        // A task kept warm before its harness became per-turn here must stop first;
+        // the next run resumes its saved session or hands the conversation over.
+        for (const retained of candidates) {
+          await this.releaseRunLease({ environment: input.environment, lease: toEnvironmentLeaseSnapshot(retained), status: "released" });
+        }
+      } else if (candidates.length > 1) throw new Error("Ambiguous retained plugin task ownership");
+      const previous = perTurnHarness ? undefined : candidates[0];
       const previousSessionId = (previous?.metadata?.runnerTaskIdentity as { sessionId?: unknown } | undefined)?.sessionId;
       const previousAccountIdentity = previous?.metadata?.runnerTaskAccountIdentity;
       const freshPortableSession = driver.sessionHandoffVersion === 1 && input.runnerTaskResumeSessionId !== undefined &&
@@ -4271,6 +4394,8 @@ export function environmentRuntimeService(
       replacementWorkspaceCreation?: string;
       /** The agent's adapter type for this run (mixed-harness environments). */
       adapterType?: string | null;
+      /** See {@link EnvironmentDriverAcquireInput.newRunHarness}. */
+      newRunHarness?: string;
       resolveSnapshotIdentity?: boolean;
       /**
        * Force applying the active custom-image template even for ad-hoc (no
@@ -4319,6 +4444,7 @@ export function environmentRuntimeService(
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,
+        newRunHarness: input.newRunHarness,
         resolveSnapshotIdentity: input.resolveSnapshotIdentity,
         applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
         requestedExpiresAt: input.requestedExpiresAt ?? null,

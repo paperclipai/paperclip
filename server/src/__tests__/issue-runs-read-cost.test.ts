@@ -117,7 +117,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     ]).returning();
     const history = Array.from({ length: 125 }, (_, i) => ({
       id: randomUUID(), companyId: company!.id, agentId: agent!.id, issueId: i === 0 ? null : task!.id,
-      status: "succeeded", livenessState: "completed", createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
+      status: i === 124 ? "failed" : "succeeded", livenessState: "completed", createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
     }));
     await db.insert(heartbeatRuns).values(history);
     const [unrelated, foreign] = await db.insert(heartbeatRuns).values([

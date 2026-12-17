@@ -8,6 +8,9 @@ export function selectActiveProjects(projects: Project[]): Project[] {
   return projects.filter((project) => !project.archivedAt);
 }
 
+/** Root-shell project list stays fresh for 2 minutes; project mutations and live events invalidate immediately. */
+export const COMPANY_PROJECTS_STALE_TIME_MS = 2 * 60_000;
+
 /**
  * The company project list. Every consumer shares the single
  * `includeArchived=true` read; active-only consumers filter it with `select`.
@@ -19,6 +22,7 @@ export function companyProjectsQuery(companyId: string, opts: { includeArchived?
   const base = {
     queryKey: queryKeys.projects.list(companyId, { includeArchived: true }),
     queryFn: () => projectsApi.list(companyId, { includeArchived: true }),
+    staleTime: COMPANY_PROJECTS_STALE_TIME_MS,
   };
   return opts.includeArchived
     ? queryOptions(base)

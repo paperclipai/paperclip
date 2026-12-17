@@ -3,6 +3,41 @@ import { randomUUID } from "node:crypto";
 import { unprocessable } from "../../errors.js";
 import { readGitHubRepositoryCatalogFailure } from "./github-repository-catalog-failure.js";
 
+const MAX_INSTALLATION_FETCH_CONCURRENCY = 4;
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number, signal: AbortSignal) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const controller = new AbortController();
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  try {
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!controller.signal.aborted) {
+          const index = nextIndex;
+          nextIndex += 1;
+          if (index >= items.length) return;
+          try {
+            results[index] = await worker(items[index]!, index, controller.signal);
+          } catch (error) {
+            controller.abort();
+            throw error;
+          }
+        }
+      }),
+    );
+    return results;
+  } catch (error) {
+    controller.abort();
+    throw error;
+  }
+}
+
 function gitHubRepositoryOwnerType(repository: Record<string, unknown>) {
   const type = recordValue(repository.owner) ? repository.owner.type : undefined;
   return type === "Organization" ? "organization" as const
@@ -98,7 +133,9 @@ export async function loadGitHubGrantMetadata(
   const accessRefreshStartedAt = new Date().toISOString();
   const github = async (
     path: string,
+    signal?: AbortSignal,
   ): Promise<{ data: Record<string, unknown>; hasNext: boolean }> => {
+    const timeoutSignal = AbortSignal.timeout(15_000);
     const response = await request(`https://api.github.com${path}`, {
       headers: {
         accept: "application/vnd.github+json",
@@ -106,7 +143,7 @@ export async function loadGitHubGrantMetadata(
         "user-agent": "Paperclip",
         "x-github-api-version": "2022-11-28",
       },
-      signal: AbortSignal.timeout(15_000),
+      signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal,
     });
     if (!response.ok) {
       const unavailable = readGitHubRepositoryCatalogFailure(response);
@@ -136,11 +173,14 @@ export async function loadGitHubGrantMetadata(
   const list = async (
     path: string,
     key: string,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>[]> => {
     const items: Record<string, unknown>[] = [];
     for (let page = 1; ; page += 1) {
+      if (signal?.aborted) return items;
       const { data, hasNext } = await github(
         `${path}?per_page=100&page=${page}`,
+        signal,
       );
       const batch = data[key];
       if (
@@ -217,10 +257,16 @@ export async function loadGitHubGrantMetadata(
       installation.html_url,
     );
     if (managementUrl) managementUrls.add(managementUrl);
-    for (const repository of await list(
-      `/user/installations/${installationId}/repositories`,
-      "repositories",
-    )) {
+  }
+  const installationRepositories = await mapWithConcurrency(
+    installationIds,
+    MAX_INSTALLATION_FETCH_CONCURRENCY,
+    (installationId, _index, signal) =>
+      list(`/user/installations/${installationId}/repositories`, "repositories", signal),
+  );
+  for (let i = 0; i < installationIds.length; i += 1) {
+    const installationId = installationIds[i]!;
+    for (const repository of installationRepositories[i] ?? []) {
       const id = githubId(repository.id);
       const fullName =
         typeof repository.full_name === "string" ? repository.full_name : "";

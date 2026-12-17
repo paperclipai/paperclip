@@ -27,6 +27,7 @@ export type CacheInvalidationEvent = {
   userId?: string;
   agentId?: string;
   gatewayPublicId?: string;
+  reason?: string;
 };
 
 export type PeerCacheInvalidationEnvelope = CacheInvalidationEvent & {
@@ -127,6 +128,7 @@ function normalizeEvent(event: CacheInvalidationEvent): CacheInvalidationEvent {
   if (event.userId !== undefined) normalized.userId = event.userId;
   if (event.agentId !== undefined) normalized.agentId = event.agentId;
   if (event.gatewayPublicId !== undefined) normalized.gatewayPublicId = event.gatewayPublicId;
+  if (event.reason !== undefined) normalized.reason = event.reason;
   return normalized;
 }
 
@@ -160,7 +162,8 @@ export function parsePeerCacheInvalidationEnvelope(
     !isOptionalBoundedString(candidate.principalId) ||
     !isOptionalBoundedString(candidate.userId) ||
     !isOptionalBoundedString(candidate.agentId) ||
-    !isOptionalBoundedString(candidate.gatewayPublicId)
+    !isOptionalBoundedString(candidate.gatewayPublicId) ||
+    !isOptionalBoundedString(candidate.reason)
   ) {
     return null;
   }
@@ -178,6 +181,7 @@ export function parsePeerCacheInvalidationEnvelope(
   if (candidate.userId !== undefined) parsed.userId = candidate.userId;
   if (candidate.agentId !== undefined) parsed.agentId = candidate.agentId;
   if (candidate.gatewayPublicId !== undefined) parsed.gatewayPublicId = candidate.gatewayPublicId;
+  if (candidate.reason !== undefined) parsed.reason = candidate.reason;
   return parsed;
 }
 
@@ -533,6 +537,16 @@ function hookDrizzleThenableOnce(builder: unknown, onSettled: () => void): void 
  * `transaction`) on a `Db` handle so writes to watched tables invoke
  * `onSettled` only after the query or transaction settles.
  */
+const DRIZZLE_TABLE_NAME_SYMBOL = Symbol.for("drizzle:Name");
+
+function getDrizzleTableName(table: unknown): string {
+  if (table && typeof table === "object") {
+    const name = (table as Record<symbol, unknown>)[DRIZZLE_TABLE_NAME_SYMBOL];
+    if (typeof name === "string" && name.length > 0) return name;
+  }
+  return "unknown";
+}
+
 export function installDrizzleTableSettlementHooks(
   db: object,
   options: {
@@ -543,7 +557,7 @@ export function installDrizzleTableSettlementHooks(
       table: unknown;
       payload?: unknown;
     }) => boolean;
-    onSettled: (hint: { companyId?: string }) => void;
+    onSettled: (hint: { companyId?: string; reason?: string }) => void;
   },
 ): void {
   if (!db || typeof db !== "object" || !Object.isExtensible(db)) return;
@@ -567,9 +581,10 @@ export function installDrizzleTableSettlementHooks(
           if (!watchedTables.has(table) || !builder || typeof builder !== "object") {
             return builder;
           }
+          const reason = `${method}:${getDrizzleTableName(table)}`;
           if (method === "delete") {
             if (shouldIgnoreMutation?.({ method, table })) return builder;
-            hookDrizzleThenableOnce(builder, () => onSettled({}));
+            hookDrizzleThenableOnce(builder, () => onSettled({ reason }));
             return builder;
           }
           const chainMethod = method === "insert" ? "values" : "set";
@@ -591,13 +606,13 @@ export function installDrizzleTableSettlementHooks(
                 const companyId =
                   method === "insert" ? extractUniformCompanyId(payload) : undefined;
                 hookDrizzleThenableOnce(next, () =>
-                  onSettled(companyId ? { companyId } : {}),
+                  onSettled({ ...(companyId ? { companyId } : {}), reason }),
                 );
                 return next;
               },
             });
           } else if (!shouldIgnoreMutation?.({ method, table })) {
-            hookDrizzleThenableOnce(builder, () => onSettled({}));
+            hookDrizzleThenableOnce(builder, () => onSettled({ reason }));
           }
           return builder;
         },
@@ -616,6 +631,25 @@ export function installDrizzleTableSettlementHooks(
         writable: true,
         value(callback: (tx: unknown) => unknown, ...rest: unknown[]) {
           let touched = false;
+          let firstReason: string | undefined;
+          let txCompanyId: string | null | undefined;
+          const recordTxTouch = (
+            method: "insert" | "update" | "delete",
+            table: unknown,
+            payload?: unknown,
+          ) => {
+            touched = true;
+            if (!firstReason) firstReason = `tx:${method}:${getDrizzleTableName(table)}`;
+            const mutationCompanyId =
+              method === "insert" ? extractUniformCompanyId(payload) : undefined;
+            if (!mutationCompanyId) {
+              txCompanyId = null;
+            } else if (txCompanyId === undefined) {
+              txCompanyId = mutationCompanyId;
+            } else if (txCompanyId !== mutationCompanyId) {
+              txCompanyId = null;
+            }
+          };
           const wrapTx = (tx: unknown): unknown => {
             if (!tx || typeof tx !== "object" || !Object.isExtensible(tx)) return tx;
             const txTarget = tx as DrizzleMutationHooksTarget;
@@ -631,7 +665,9 @@ export function installDrizzleTableSettlementHooks(
                     const builder = boundTxMethod(table, ...args);
                     if (!watchedTables.has(table)) return builder;
                     if (!shouldIgnoreMutation || method === "delete") {
-                      if (!shouldIgnoreMutation?.({ method, table })) touched = true;
+                      if (!shouldIgnoreMutation?.({ method, table })) {
+                        recordTxTouch(method, table);
+                      }
                       return builder;
                     }
                     const chainMethod = method === "insert" ? "values" : "set";
@@ -647,7 +683,7 @@ export function installDrizzleTableSettlementHooks(
                           writable: true,
                           value(this: unknown, ...chainArgs: unknown[]) {
                             if (!shouldIgnoreMutation({ method, table, payload: chainArgs[0] })) {
-                              touched = true;
+                              recordTxTouch(method, table, chainArgs[0]);
                             }
                             return origChain.apply(this, chainArgs);
                           },
@@ -655,7 +691,9 @@ export function installDrizzleTableSettlementHooks(
                         return builder;
                       }
                     }
-                    if (!shouldIgnoreMutation({ method, table })) touched = true;
+                    if (!shouldIgnoreMutation({ method, table })) {
+                      recordTxTouch(method, table);
+                    }
                     return builder;
                   },
                 });
@@ -685,7 +723,12 @@ export function installDrizzleTableSettlementHooks(
           };
 
           const flush = () => {
-            if (touched) onSettled({});
+            if (touched) {
+              onSettled({
+                ...(typeof txCompanyId === "string" ? { companyId: txCompanyId } : {}),
+                ...(firstReason ? { reason: firstReason } : {}),
+              });
+            }
           };
           const result = boundTransaction((tx) => callback(wrapTx(tx)), ...rest);
           return Promise.resolve(result).then(

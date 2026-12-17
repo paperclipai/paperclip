@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { and, asc, eq, gt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { heartbeatRuns, companySkillRepositorySnapshots as snapshots, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import type { StorageService } from "../../storage/types.js";
@@ -197,9 +197,19 @@ async function captureSkills(
 }
 
 async function lockPackages(db: Db, companyId: string, assets: PreservedRuntimeSkill[]) {
-  for (const asset of [...assets].sort((a, b) => a.packageSnapshotId.localeCompare(b.packageSnapshotId))) {
-    const [row] = await db.select().from(snapshots).where(and(eq(snapshots.companyId, companyId), eq(snapshots.id, asset.packageSnapshotId))).for("update");
-    if (!preservedAssetRowDurable(asset, row)) throw new Error("runtime_skill_package_not_durable");
+  if (assets.length === 0) return;
+  const uniqueIds = [...new Set(assets.map((asset) => asset.packageSnapshotId))].sort();
+  const rows = await db
+    .select()
+    .from(snapshots)
+    .where(and(eq(snapshots.companyId, companyId), inArray(snapshots.id, uniqueIds)))
+    .orderBy(asc(snapshots.id))
+    .for("update");
+  const rowById = new Map(rows.map((row) => [row.id, row]));
+  for (const asset of assets) {
+    if (!preservedAssetRowDurable(asset, rowById.get(asset.packageSnapshotId))) {
+      throw new Error("runtime_skill_package_not_durable");
+    }
   }
 }
 

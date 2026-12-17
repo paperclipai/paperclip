@@ -39,21 +39,29 @@ function useAppDetailNavigation(props: AppDetailSidebarProps) {
     queryKey: queryKeys.tools.connection(props.kind === "connection" ? props.connectionId : "__none__"),
     queryFn: () => toolsApi.getConnection(props.kind === "connection" ? props.connectionId : ""),
     enabled: props.kind === "connection" && !!props.connectionId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const applicationsQuery = useQuery({
     queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listApplications(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const connectionsQuery = useQuery({
     queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listConnections(selectedCompanyId!),
     enabled: props.kind === "application" && !!selectedCompanyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const galleryQuery = useQuery({
     queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listGallery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const connection = connectionQuery.data;
   const poolPluginKey = connection && aiConnectionRouterPluginKey(connection);
@@ -78,6 +86,8 @@ function useAppDetailNavigation(props: AppDetailSidebarProps) {
     queryFn: () => toolsApi.getConnectionReviewCounts(reviewConnectionId!),
     enabled: !!selectedCompanyId && !!reviewConnectionId,
     refetchInterval: 30_000,
+    staleTime: 15_000,
+    refetchOnWindowFocus: false,
   });
   const reviewCount =
     (reviewCountsQuery.data?.pendingActionRequestCount ?? 0) +
