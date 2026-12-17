@@ -38,10 +38,20 @@ export async function companyAccessIsolation(context: JourneyContext, session: T
   const foreignExpected = { id: foreign.id, companyId: fixture.secondary.companyId, title: foreignTitle, description: original };
   check("isolation-owner-resource-controls", isolationTaskMatches(await readHome(), homeExpected) && isolationTaskMatches(await readForeign(), foreignExpected));
 
-  const switchTo = async (from: IsolationWorkspace, to: IsolationWorkspace, task: IsolationTask) => {
+  const switchTo = async (destination: "primary" | "secondary", from: IsolationWorkspace, to: IsolationWorkspace, task: IsolationTask) => {
+    const step = async <T>(stage: string, operation: () => Promise<T>): Promise<T> => {
+      try {
+        return await operation();
+      } catch {
+        // Browser errors can contain private URLs and page text. Retain only the fixed operation code.
+        throw new JourneyError("failed", `isolation_${destination}_switch_${stage}_failed`);
+      }
+    };
     const switcher = page.getByRole("button", { name: `Open ${from.displayName} organization switcher`, exact: true });
-    await expect(switcher).toBeVisible({ timeout: 30_000 });
-    await switcher.click();
+    await step("trigger", async () => {
+      await expect(switcher).toBeVisible({ timeout: 30_000 });
+      await switcher.click();
+    });
     const entries = async () => {
       const matches = [];
       for (const item of await page.locator('a[role="menuitem"]').all()) {
@@ -49,20 +59,29 @@ export async function companyAccessIsolation(context: JourneyContext, session: T
       }
       return matches;
     };
-    await expect.poll(async () => (await entries()).length, { timeout: 30_000 }).toBe(1);
-    const matches = await entries();
-    if (matches.length !== 1) throw new JourneyError("failed", "isolation_workspace_entry_unverified");
-    await expect(matches[0]!).toContainText(to.displayName);
-    await matches[0]!.click();
-    await page.waitForURL(url => url.origin === to.origin && !url.pathname.startsWith("/cloud/"));
-    await page.goto(`${to.origin}/${to.issuePrefix}/issues/${task.identifier}`, { waitUntil: "domcontentloaded" });
-    await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
-    await page.reload();
-    await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
+    const entry = await step("entry", async () => {
+      await expect.poll(async () => (await entries()).length, { timeout: 30_000 }).toBe(1);
+      const matches = await entries();
+      if (matches.length !== 1) throw new JourneyError("failed", "isolation_workspace_entry_unverified");
+      const match = matches[0]!;
+      await expect(match).toContainText(to.displayName);
+      return match;
+    });
+    await step("click", () => entry.click());
+    await step("arrival", () => page.waitForURL(url => url.origin === to.origin && !url.pathname.startsWith("/cloud/")));
+    const heading = page.getByRole("heading", { name: task.title, exact: true });
+    await step("task", async () => {
+      await page.goto(`${to.origin}/${to.issuePrefix}/issues/${task.identifier}`, { waitUntil: "domcontentloaded" });
+      await expect(heading).toBeVisible();
+    });
+    await step("reload", async () => {
+      await page.reload();
+      await expect(heading).toBeVisible();
+    });
   };
-  await switchTo(fixture.primary, fixture.secondary, foreign);
+  await switchTo("secondary", fixture.primary, fixture.secondary, foreign);
   const secondaryCompanies = await fixture.secondaryApi.get<Array<{ id: string }>>("/api/companies");
-  await switchTo(fixture.secondary, fixture.primary, home);
+  await switchTo("primary", fixture.secondary, fixture.primary, home);
   const primaryCompanies = await api.get<Array<{ id: string }>>("/api/companies");
   check("cloud-workspace-switch-and-return", new URL(page.url()).origin === api.origin);
   check("workspace-data-scoped", primaryCompanies.length === 1 && primaryCompanies[0]?.id === company.id
