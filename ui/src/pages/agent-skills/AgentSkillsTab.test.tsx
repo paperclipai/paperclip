@@ -8,6 +8,8 @@ import type { Agent, AgentSkillSnapshot, CompanySkillListItem } from "@paperclip
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiError } from "@/api/client";
+import { queryKeys } from "@/lib/queryKeys";
+import { agentOverviewSkillsSnapshotQueryOptions } from "../agent-detail/overview-queries";
 import { AgentSkillsTab } from "./AgentSkillsTab";
 
 const mockAgentsApi = vi.hoisted(() => ({
@@ -230,6 +232,110 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
     await renderTab(makeAgent("paperclip_runner"), 12, 10);
 
     expect(container.textContent).not.toContain("Unpin all to library");
+  });
+
+  it("reuses the warmed overview agent skills snapshot cache without issuing a duplicate GET /agents/:id/skills", async () => {
+    const agent = makeAgent("paperclip_runner");
+    const library = makeLibrarySkills(3);
+    const desired = [library[0]!.key];
+    mockCompanySkillsApi.list.mockResolvedValue(library);
+    mockAgentsApi.skills.mockResolvedValue(makeSnapshot(desired));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    // Simulate AgentDetail Overview warming the canonical agent.id skills snapshot
+    await queryClient.ensureQueryData(
+      agentOverviewSkillsSnapshotQueryOptions({
+        companyId: "company-1",
+        agentId: agent.id,
+        enabled: true,
+      }),
+    );
+    expect(mockAgentsApi.skills).toHaveBeenCalledTimes(1);
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.skills).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("1 pinned");
+  });
+
+  it("preserves skills attached externally via CompanySkills when returning to AgentSkillsTab within 30s and toggling another skill", async () => {
+    const agent = makeAgent("paperclip_runner");
+    const library = makeLibrarySkills(3);
+    const initialDesired = [library[0]!.key];
+    const afterExternalAttach = [library[0]!.key, library[1]!.key];
+    const afterToggleThird = [library[0]!.key, library[1]!.key, library[2]!.key];
+
+    mockCompanySkillsApi.list.mockResolvedValue(library);
+    mockAgentsApi.skills.mockResolvedValueOnce(makeSnapshot(initialDesired));
+    mockAgentsApi.syncSkills.mockResolvedValue(makeSnapshot(afterToggleThird));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    // 1. User visits AgentSkillsTab (warms 30s fresh cache with [skill-1])
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(container.textContent).toContain("1 pinned");
+
+    // 2. User leaves AgentSkillsTab and attaches skill-2 via CompanySkills, which updates & invalidates the shared cache
+    flushSync(() => {
+      root.render(<div />);
+    });
+    const updatedSnapshot = makeSnapshot(afterExternalAttach);
+    mockAgentsApi.skills.mockResolvedValueOnce(updatedSnapshot);
+    queryClient.setQueryData(queryKeys.agents.skills(agent.id), updatedSnapshot);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.agents.skills(agent.id) });
+
+    // 3. User returns to AgentSkillsTab within 30s and toggles skill-3 ON
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(container.textContent).toContain("2 pinned");
+
+    const switches = [...container.querySelectorAll("button[role='switch']")] as HTMLButtonElement[];
+    const thirdToggle = switches.find((button) => button.getAttribute("aria-checked") === "false");
+    expect(thirdToggle).toBeTruthy();
+
+    flushSync(() => {
+      thirdToggle!.click();
+    });
+    await new Promise((resolve) => window.setTimeout(resolve, 400));
+    await flushReact();
+
+    expect(mockAgentsApi.syncSkills).toHaveBeenCalledWith(
+      agent.id,
+      afterToggleThird,
+      "replace",
+      "company-1",
+    );
   });
 
   it("surfaces HTTP 422 agent_skill_limit_exceeded errors cleanly", async () => {

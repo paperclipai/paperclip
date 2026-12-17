@@ -23,6 +23,7 @@ import {
 import { materializeAsset } from "./native-runtime/runtime-context.js";
 import { BROWSER_USE_CLOUD_SKILL } from "./connectors/browser-use-cloud/skill.js";
 import { measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
+import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 
 type AgentBinding = { companyId: string; agentId: string; runId?: string; issueId?: string };
 type ToolBinding = AgentBinding & {
@@ -124,23 +125,30 @@ export type ConnectorAssignment = {
   tools: Tool[];
 };
 
-export async function resolveConnectorAssignments(
+const coalesceConnectorAssignments = createRequestPromiseMemo<Db, ConnectorAssignment[]>({
+  shouldCache: () => false,
+});
+
+export function resolveConnectorAssignments(
   db: Db,
   binding: AgentBinding,
 ): Promise<ConnectorAssignment[]> {
-  const results = await Promise.allSettled(connectors.map(async (connector) => {
-    const resources = await measureRunPhase(connector.resolvePhase, () => connector.resolve(db, binding));
-    return resources.length ? [{
-      key: connector.key,
-      label: connector.label,
-      skillKey: skillKey(connector),
-      resources,
-      tools: connector.tools,
-    }] : [];
-  }));
-  return results.flatMap(result => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
+  const key = `${binding.companyId}\0${binding.agentId}\0${binding.issueId ?? ""}\0${binding.runId ?? ""}`;
+  return coalesceConnectorAssignments(db, key, async () => {
+    const results = await Promise.allSettled(connectors.map(async (connector) => {
+      const resources = await measureRunPhase(connector.resolvePhase, () => connector.resolve(db, binding));
+      return resources.length ? [{
+        key: connector.key,
+        label: connector.label,
+        skillKey: skillKey(connector),
+        resources,
+        tools: connector.tools,
+      }] : [];
+    }));
+    return results.flatMap(result => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
   });
 }
 
