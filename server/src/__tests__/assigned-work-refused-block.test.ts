@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/db";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { CONTINUATION_CAP, STALE_BLOCK_MS } from "../services/recovery/assigned-work-invariant.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -92,11 +93,14 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
       ownerType: "system", cause: "execution_reconciliation_required", fingerprint: `legacy:${source!.id}`, nextAction: "Continue the task.",
       evidence: { runId: source!.id, previousStatus: "in_progress" }, updatedAt: blockedAt });
     const refusedAt = new Date(at.getTime() - 90 * 60_000);
-    const [retry] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand", reason: "task_retry",
-      status: "cancelled", requestedByActorType: "user", requestedByActorId: "operator", requestedAt: refusedAt, finishedAt: refusedAt,
-      payload: { issueId, taskRetry: { sourceRunId: source!.id, ...(person ? {} : { initiatedBy: "restart_recovery" }) } } }).returning();
-    await f.run(issueId, { status: "cancelled", errorCode: "execution_reconciliation_required", startedAt: null, createdAt: refusedAt, finishedAt: refusedAt,
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId, actorId: "operator", actorSource: "session", idempotencyKey: randomUUID(),
+      observedRunId: source!.id, ...(person ? {} : { initiatedBy: "restart_recovery" as const }) });
+    expect(receipt).toMatchObject({ accepted: true });
+    const [retry] = await db.update(agentWakeupRequests).set({ status: "cancelled", requestedAt: refusedAt, finishedAt: refusedAt })
+      .where(eq(agentWakeupRequests.id, receipt.requestId!)).returning();
+    const refusedRun = await f.run(issueId, { status: "cancelled", errorCode: "execution_reconciliation_required", startedAt: null, createdAt: refusedAt, finishedAt: refusedAt,
       issueId, wakeupRequestId: retry!.id, contextSnapshot: { issueId, taskId: issueId, wakeReason: "task_retry" } });
+    await db.update(agentWakeupRequests).set({ runId: refusedRun!.id }).where(eq(agentWakeupRequests.id, retry!.id));
     const pacing = createAutomaticFollowUpPacing();
     for (let place = 0; place < AUTOMATIC_FOLLOW_UPS_PER_MINUTE; place += 1) pacing.record(at);
     const sweep = assignedWorkSweep(db, { enqueueWakeup: vi.fn(async () => ({ id: randomUUID() }) as never), pacing, now: () => at });

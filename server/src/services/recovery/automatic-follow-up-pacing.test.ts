@@ -1,17 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatActions, chatEndpoints, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+import { agents, agentWakeupRequests, authUsers, chatActions, chatEndpoints, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, toolApplications, toolConnections } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
-import { withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
+import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
+import { buildExecutionContinuation } from "../execution-continuation.js";
+import { queueIssueAssignmentWakeup } from "../issue-assignment-wakeup.js";
+import { EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
-import type { heartbeatService } from "../heartbeat.js";
+import { heartbeatService } from "../heartbeat.js";
 import { sameRunResumeClaimEntry } from "../native-runtime/scheduled-resume-continuation.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { automaticRunBrake } from "./automatic-run-brake.js";
+import { requestTaskRetry } from "../task-retry.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -25,14 +29,28 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   const companyId = randomUUID();
   const agentIds = Array.from({ length: AGENTS }, () => randomUUID());
+  const otherAgentId = randomUUID();
+  const endpoints = new Map<string, string>();
   const servers: Database[] = [];
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-follow-up-pacing-");
     db = createDb(temporary.connectionString);
+    await db.insert(authUsers).values({ id: "operator", name: "Operator", email: "operator@example.test", createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "FUP", requireBoardApprovalForNewAgents: false });
+    await db.insert(companyMemberships).values({ companyId, principalId: "operator", principalType: "user", status: "active", membershipRole: "owner" });
     await db.insert(agents).values(agentIds.map((id, index) => ({ id, companyId, name: `Coder ${index}`, role: "engineer" as const,
       status: "idle" as const, adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {}, permissions: {} })));
+    await db.insert(agents).values({ id: otherAgentId, companyId, name: "Reviewer", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    const [application] = await db.insert(toolApplications).values({ companyId, name: "Chat", type: "chat" }).returning();
+    for (const agentId of agentIds) {
+      const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: agentId, uid: randomUUID(),
+        transport: "chat_sdk", connectionPurpose: "channel" }).returning();
+      const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection!.id, assignedAgentId: agentId, provider: "slack",
+        publicId: randomUUID(), status: "active" }).returning();
+      endpoints.set(agentId, endpoint!.id);
+    }
   }, 60_000);
 
   afterEach(async () => {
@@ -140,92 +158,194 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
       .where(eq(heartbeatRuns.id, task.runId));
   }
 
-  async function wake(task: Task, values: Partial<typeof agentWakeupRequests.$inferInsert> = {}) {
-    const [row] = await db.insert(agentWakeupRequests).values({ companyId, agentId: task.agentId, source: "on_demand", status: "deferred_issue_execution",
-      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "operator", requestedAt: new Date(),
-      ...values, payload: { issueId: task.issueId, ...values.payload } }).returning();
-    return row!;
+  type Wake = typeof agentWakeupRequests.$inferSelect;
+  type Author = "web" | "linked" | "channel" | "agent" | "answer";
+  const wakeByKey = async (key: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key)))[0]!;
+
+  async function retry(task: Task, options: { automatic?: "restart_recovery" | "provider_limit_reset"; observedRunId?: string } = {}): Promise<Wake> {
+    const key = randomUUID();
+    expect(await requestTaskRetry({ db, companyId, issueId: task.issueId, actorId: "operator", actorSource: "session", idempotencyKey: key,
+      observedRunId: options.observedRunId ?? task.runId, ...(options.automatic ? { initiatedBy: options.automatic } : {}) })).toMatchObject({ accepted: true });
+    return wakeByKey(`task-retry:${key}`);
   }
 
-  const retryPayload = (task: Task, automatic = false) => ({ taskRetry: { schema: "paperclip.task-retry.v1", generationId: randomUUID(),
-    sourceRunId: task.runId, actorId: "operator", ...(automatic ? { initiatedBy: "restart_recovery" } : {}) } });
-  const retry = (task: Task, values: Partial<typeof agentWakeupRequests.$inferInsert> = {}, automatic = false) =>
-    wake(task, { reason: "task_retry", ...values, payload: { ...retryPayload(task, automatic), ...values.payload } });
-
-  async function message(task: Task, author: "user" | "agent" | "system" = "user") {
-    const [comment] = await db.insert(issueComments).values({ companyId, issueId: task.issueId, body: "Please also check the totals.", authorType: author,
-      ...(author === "user" ? { authorUserId: "operator" } : author === "agent" ? { authorAgentId: task.agentId } : {}) }).returning();
-    return comment!.id;
+  async function send(task: Task, author: Author): Promise<Wake> {
+    const heartbeat = heartbeatService(db);
+    const actor = author === "agent" ? { requestedByActorType: "agent" as const, requestedByActorId: otherAgentId }
+      : author === "channel" ? { requestedByActorType: "system" as const, requestedByActorId: "chat:sender" }
+        : { requestedByActorType: "user" as const, requestedByActorId: "operator" };
+    const key = randomUUID();
+    if (author === "answer") {
+      await heartbeat.wakeup(task.agentId, { source: "automation", triggerDetail: "system", reason: "interaction_resolved", idempotencyKey: key, ...actor,
+        payload: { issueId: task.issueId }, contextSnapshot: { issueId: task.issueId, taskId: task.issueId, wakeReason: "interaction_resolved" } });
+      return wakeByKey(key);
+    }
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: task.issueId, body: "Please also check the totals.",
+      ...(author === "agent" ? { authorType: "agent" as const, authorAgentId: otherAgentId }
+        : author === "channel" ? { authorType: "system" as const } : { authorType: "user" as const, authorUserId: "operator" }) }).returning();
+    if (author === "web" || author === "agent") {
+      await heartbeat.wakeup(task.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", idempotencyKey: key, ...actor,
+        payload: { issueId: task.issueId, commentId: comment!.id }, contextSnapshot: { issueId: task.issueId, taskId: task.issueId,
+          wakeReason: "issue_commented", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] } });
+      return wakeByKey(key);
+    }
+    const [action] = await db.insert(chatActions).values({ companyId, endpointId: endpoints.get(task.agentId)!, kind: "inbound_wakeup",
+      providerActionId: key, status: "processed", payload: { version: 1, issueId: task.issueId, agentId: task.agentId, commentId: comment!.id } }).returning();
+    const durableChatRequest = createDurableChatWakeupRequest({ id: action!.id, companyId, agentId: task.agentId, issueId: task.issueId,
+      commentId: comment!.id, ...actor, requestedByActorType: author === "channel" ? "system" : "user", requestedAt: new Date(), authorize: async () => {} });
+    await queueIssueAssignmentWakeup({ heartbeat, issue: { id: task.issueId, assigneeAgentId: task.agentId, status: "todo" },
+      reason: EXTERNAL_CHAT_MESSAGE_WAKE_REASON, mutation: EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, contextSource: "chat:slack", ...actor,
+      wakeCommentId: comment!.id, durableChatRequest, rethrowOnError: true });
+    return wakeByKey(durableChatRequest.idempotencyKey);
   }
 
-  async function refusedRun(task: Task, request?: { id: string }, wakeReason = "issue_continuation_needed") {
-    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: task.agentId, invocationSource: "automation", issueId: task.issueId,
-      runtimeMode: "legacy", status: "queued", createdAt: ago(200), wakeupRequestId: request?.id ?? null, contextSnapshot: { issueId: task.issueId, wakeReason } }).returning();
-    if (request) await db.update(agentWakeupRequests).set({ status: "queued", runId: run!.id }).where(eq(agentWakeupRequests.id, request.id));
-    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: run!.id, expectedStatus: "queued", now: new Date() }))
+  async function beforeHold<T>(task: Task, act: () => Promise<T>) {
+    const [hold] = await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, task.issueId)).returning();
+    await db.update(heartbeatRuns).set({ errorCode: "setup_failed", processPid: null, processHostHash: null, processStartedAt: null })
+      .where(eq(heartbeatRuns.id, task.runId));
+    const result = await act();
+    await db.insert(issueRecoveryActions).values(hold!);
+    await holdTask(task);
+    return result;
+  }
+
+  const whileRunning = <T>(task: Task, act: () => Promise<T>) => beforeHold(task, async () => {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, task.runId));
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, task.runId));
+    await db.update(issues).set({ executionRunId: task.runId }).where(eq(issues.id, task.issueId));
+    const result = await act();
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, task.issueId));
+    await db.update(heartbeatRuns).set({ status: run!.status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, task.runId));
+    return result;
+  });
+
+  const saved = (task: Task, ...authors: Author[]) => whileRunning(task, async () => {
+    for (const author of authors) await send(task, author);
+    const waiting = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.status, "deferred_issue_execution"));
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ runId: null });
+  });
+
+  async function heldBack(task: Task, author: Author, status: string) {
+    expect(await send(task, author)).toMatchObject({ status, runId: null });
+  }
+
+  async function refuse(runId: string) {
+    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() }))
       .toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
-    return run!;
   }
 
-  async function channelMessage(task: Task) {
-    const [application] = await db.insert(toolApplications).values({ companyId, name: "Chat", type: "chat" }).returning();
-    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Chat", uid: randomUUID(),
-      transport: "chat_sdk", connectionPurpose: "channel" }).returning();
-    const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection!.id, assignedAgentId: task.agentId, provider: "slack",
-      publicId: randomUUID(), status: "active" }).returning();
-    const request = await wake(task, { requestedByActorType: "system", requestedByActorId: "chat",
-      payload: { commentId: await message(task, "system") } });
-    await db.insert(chatActions).values({ id: request.id, companyId, endpointId: endpoint!.id, kind: "inbound_wakeup",
-      providerActionId: request.id, payload: { issueId: task.issueId, agentId: task.agentId }, status: "processed" });
+  async function occupySlots(task: Task) {
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: task.agentId }).returning();
+    await db.insert(heartbeatRuns).values(Array.from({ length: 50 }, () => ({ companyId, agentId: task.agentId, issueId: other!.id, status: "running",
+      contextSnapshot: { issueId: other!.id } })));
   }
+
+  async function refused(task: Task, request: () => Promise<Wake>, whileQueued?: (runId: string) => Promise<unknown>) {
+    await occupySlots(task);
+    const { runId } = await beforeHold(task, async () => {
+      const row = await request();
+      expect(row).toMatchObject({ runId: expect.any(String) });
+      await whileQueued?.(row.runId!);
+      return row;
+    });
+    await refuse(runId!);
+  }
+
+  async function admittedRetry(task: Task, automatic?: "restart_recovery" | "provider_limit_reset") {
+    const { id } = await retry(task, { automatic });
+    await heartbeatService(db).resumeTaskRetry(companyId, id);
+    return (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
+  }
+
+  async function automaticRunRefused(task: Task) {
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: task.agentId, invocationSource: "automation", issueId: task.issueId,
+      runtimeMode: "legacy", status: "queued", contextSnapshot: { issueId: task.issueId, wakeReason: "issue_continuation_needed" } }).returning();
+    await refuse(run!.id);
+  }
+
+  async function received(task: Task, author: Author) {
+    await saved(task, author);
+    const [row] = await db.select().from(agentWakeupRequests);
+    const commentId = (row!.payload as Record<string, unknown>).commentId ?? (row!.payload as Record<string, unknown>).wakeCommentId;
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: task.issueId, wakeCommentId: commentId, wakeCommentIds: [commentId] } })
+      .where(eq(heartbeatRuns.id, task.runId));
+  }
+
+  async function answeredEarlier(task: Task, author: Author) {
+    await saved(task, author, author);
+    const comments = await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, task.issueId));
+    const [earlier] = await db.insert(heartbeatRuns).values({ companyId, agentId: task.agentId, issueId: task.issueId, status: "succeeded",
+      createdAt: ago(60_000), startedAt: ago(60_000), finishedAt: ago(50_000),
+      contextSnapshot: { issueId: task.issueId, wakeCommentIds: comments.map(comment => comment.id) } }).returning();
+    await db.update(agentWakeupRequests).set({ status: "completed", runId: earlier!.id }).where(eq(agentWakeupRequests.status, "deferred_issue_execution"));
+    const joined = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.status, "coalesced"));
+    expect(joined.map(row => row.runId)).toContain(null);
+  }
+
+  const backdate = (values: Partial<typeof agentWakeupRequests.$inferInsert> = {}) => db.update(agentWakeupRequests).set({ requestedAt: ago(60_000), ...values });
 
   const waitingInput: Array<[string, (task: Task) => Promise<unknown>]> = [
-    ["a saved message", async task => wake(task, { payload: { commentId: await message(task) } })],
-    ["a saved answer without a message", task => wake(task, { reason: "interaction_resolved" })],
-    ["a message joined to an agent's saved message", async task => wake(task, { requestedByActorType: "agent", requestedByActorId: task.agentId,
-      payload: withQueuedCommentIdsInWakePayload({}, [await message(task, "agent"), await message(task)]) })],
-    ["a message from a connected channel", channelMessage],
-    ["a message whose run was refused", async task => refusedRun(task, await wake(task, { payload: { commentId: await message(task) } }), "issue_commented")],
-    ["a saved Retry", task => retry(task)],
-    ["a saved Retry that took over a message", async task => {
-      const request = await retry(task);
-      await wake(task, { status: "coalesced", payload: { commentId: await message(task), coalescedIntoWakeupRequestId: request.id } });
+    ["web message, waiting", task => saved(task, "web")],
+    ["web message, joined to a saved message", task => saved(task, "web", "web")],
+    ["web message, refused", task => refused(task, () => send(task, "web"))],
+    ["answer without a message, held back", task => heldBack(task, "answer", "skipped")],
+    ["answer without a message, refused", task => refused(task, () => send(task, "answer"))],
+    ["linked channel message, waiting", task => saved(task, "linked")],
+    ["linked channel message, refused", task => refused(task, () => send(task, "linked"))],
+    ["unlinked channel message, waiting", task => saved(task, "channel")],
+    ["unlinked channel message, joined to a saved message", task => saved(task, "channel", "channel")],
+    ["unlinked channel message, held back", task => heldBack(task, "channel", "deferred_issue_execution")],
+    ["unlinked channel message, refused", task => refused(task, () => send(task, "channel"))],
+    ["web message in an agent's wake, waiting", task => saved(task, "agent", "web")],
+    ["web message in an agent's wake, refused", task => refused(task, () => send(task, "agent"), () => send(task, "web"))],
+    ["Retry, waiting", task => retry(task)],
+    ["Retry, joined to the follow-up", async task => { await retry(task); await automaticRunRefused(task); }],
+    ["Retry, joined to a saved automatic Retry", async task => { await retry(task, { automatic: "restart_recovery" }); await retry(task); }],
+    ["Retry, joined to an automatic Retry that joined the follow-up", async task => {
+      await retry(task, { automatic: "provider_limit_reset" });
+      await retry(task);
+      await automaticRunRefused(task);
     }],
-    ["a Retry joined to the follow-up", async task => { await retry(task); await refusedRun(task); }],
-    ["a Retry whose run was refused", async task => refusedRun(task, await retry(task), "task_retry")],
-    ["a Retry whose run was refused before an automatic run was refused", async task => {
-      const request = await retry(task);
-      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: task.agentId, issueId: task.issueId, runtimeMode: "legacy",
-        status: "cancelled", errorCode: "execution_reconciliation_required", wakeupRequestId: request.id, createdAt: ago(400), finishedAt: ago(300),
-        contextSnapshot: { issueId: task.issueId, wakeReason: "task_retry" } }).returning();
-      await db.update(agentWakeupRequests).set({ status: "cancelled", runId: run!.id }).where(eq(agentWakeupRequests.id, request.id));
-      await refusedRun(task);
-    }],
-    ["a Retry joined to a run that was refused", async task => {
-      const run = await refusedRun(task);
-      await retry(task, { status: "coalesced", runId: run.id, finishedAt: new Date() });
-    }],
+    ["Retry, refused", task => refused(task, () => admittedRetry(task))],
+    ["Retry, joined to a run that was refused", task => refused(task, () => send(task, "agent"), runId => retry(task, { observedRunId: runId }))],
+    ["Retry, joined to an automatic Retry that was refused", task => refused(task, () => admittedRetry(task, "restart_recovery"), runId => retry(task, { observedRunId: runId }))],
   ];
   const automaticInput: Array<[string, (task: Task) => Promise<unknown>]> = [
-    ["a saved automatic Retry", task => retry(task, {}, true)],
-    ["an automatic Retry joined to the follow-up", async task => { await retry(task, {}, true); await refusedRun(task); }],
-    ["an automatic Retry whose run was refused", async task => refusedRun(task, await retry(task, {}, true), "task_retry")],
-    ["an agent's saved message", async task => wake(task, { requestedByActorType: "agent", requestedByActorId: task.agentId,
-      payload: { commentId: await message(task, "agent") } })],
-    ["a Retry from before the last run", task => retry(task, { requestedAt: ago(60_000) })],
-    ["a Retry that the last run answered", task => retry(task, { status: "coalesced", runId: task.runId, requestedAt: ago(60_000) })],
-    ["a Retry joined to an earlier follow-up", task => retry(task, { status: "coalesced", requestedAt: ago(60_000),
-      payload: { coalescedIntoFreshContinuationOf: randomUUID() } })],
-    ["a message that the last run received", async task => {
-      const commentId = await message(task);
-      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: task.issueId, wakeCommentId: commentId } }).where(eq(heartbeatRuns.id, task.runId));
-      await wake(task, { payload: { commentId } });
+    ["web message, received by the last run", task => received(task, "web")],
+    ["linked channel message, received by the last run", task => received(task, "linked")],
+    ["unlinked channel message, received by the last run", task => received(task, "channel")],
+    ["web messages, answered by an earlier run", task => answeredEarlier(task, "web")],
+    ["unlinked channel messages, answered by an earlier run", task => answeredEarlier(task, "channel")],
+    ["Retry, answered by the last run", task => whileRunning(task, async () => {
+      expect(await retry(task)).toMatchObject({ status: "coalesced", runId: task.runId });
+      await backdate();
+    })],
+    ["Retry, from before the last run", async task => { await retry(task); await backdate(); }],
+    ["Retry, joined to an earlier follow-up", async task => {
+      const { payload } = await retry(task);
+      await backdate({ status: "coalesced", payload: { ...payload, coalescedIntoFreshContinuationOf: randomUUID() } });
+    }],
+    ["Retry, joined to an earlier automatic Retry", async task => {
+      await retry(task, { automatic: "restart_recovery" });
+      await retry(task);
+      await backdate();
+    }],
+    ["agent's message, waiting", task => saved(task, "agent")],
+    ["agent's message, held back", task => heldBack(task, "agent", "deferred_issue_execution")],
+    ["agent's message, refused", task => refused(task, () => send(task, "agent"))],
+    ["automatic Retry after a restart, waiting", task => retry(task, { automatic: "restart_recovery" })],
+    ["automatic Retry after a usage limit, waiting", task => retry(task, { automatic: "provider_limit_reset" })],
+    ["automatic Retry, joined to the follow-up", async task => { await retry(task, { automatic: "restart_recovery" }); await automaticRunRefused(task); }],
+    ["automatic Retry, refused", task => refused(task, () => admittedRetry(task, "restart_recovery"))],
+    ["automatic Retry, joined to another automatic Retry", async task => {
+      await retry(task, { automatic: "restart_recovery" });
+      await retry(task, { automatic: "provider_limit_reset" });
     }],
   ];
 
   it.each([...waitingInput.map(([name, save]) => ({ name, save, atOnce: true })), ...automaticInput.map(([name, save]) => ({ name, save, atOnce: false }))])(
-    "when the limit is used up, $name starts at once: $atOnce", async ({ save, atOnce }) => {
-      vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+    "at a used-up limit, $name: at once $atOnce", async ({ save, atOnce }) => {
       starts.length = 0;
       const [task] = await seed(1);
       await holdTask(task!);
@@ -240,6 +360,11 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
       expect(starts.map(start => start.issueId)).toEqual(atOnce ? [task!.issueId] : []);
       expect(await pending()).toHaveLength(atOnce ? 0 : 1);
       if (!atOnce) return;
+      const [followUp] = await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.contextSnapshot}->>'recoveryActionId' is not null`);
+      const comments = await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, task!.issueId));
+      const { messages } = await buildExecutionContinuation({ db, companyId, issueId: task!.issueId, agentId: task!.agentId, runId: followUp!.id,
+        context: followUp!.contextSnapshot!, summary: null, exposeLowTrustRaw: false });
+      expect(messages.map(message => message.id).sort()).toEqual(comments.map(comment => comment.id).sort());
       if (place!.heldUntil) throw new Error("The first place was held.");
       place!.release();
       expect(pacing.reserve(new Date()).heldUntil).toBeNull();
