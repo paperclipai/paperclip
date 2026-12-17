@@ -643,6 +643,23 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           ),
         );
 
+      if (input.adopted) {
+        await tx
+          .update(agentWakeupRequests)
+          .set({ status: "coalesced", runId: newRun.id, finishedAt: input.now, updatedAt: input.now })
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, input.companyId),
+              inArray(agentWakeupRequests.id, input.adopted.wakeIds),
+              eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+            ),
+          );
+        await tx
+          .update(agentWakeupRequests)
+          .set({ payload: input.adopted.payload })
+          .where(and(eq(agentWakeupRequests.id, input.wakeId), eq(agentWakeupRequests.companyId, input.companyId)));
+      }
+
       // Promoted mention wakes are issue-scoped, not issue ownership
       // transfers. The lock-clearing step earlier in this transaction
       // already set `executionRunId` to null for this issue, so the `is
@@ -665,6 +682,28 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         );
 
       return toRunSummary(newRun);
+    },
+
+    async readHandoffCommentCandidates({ companyId, issueId, agentId, handoffRunId }) {
+      const handoffAgentId = await readHandoffAgentId(tx, { companyId, issueId, agentId, handoffRunId });
+      if (!handoffAgentId) return { handoffAgentId: null, candidates: [] };
+      const candidates = await tx.select({
+        id: agentWakeupRequests.id,
+        agentId: agentWakeupRequests.agentId,
+        reason: agentWakeupRequests.reason,
+        idempotencyKey: agentWakeupRequests.idempotencyKey,
+        payload: agentWakeupRequests.payload,
+      }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.agentId, handoffAgentId),
+        eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      )).orderBy(asc(agentWakeupRequests.requestedAt));
+      return { handoffAgentId, candidates };
+    },
+
+    readUndeliveredLegacyCommentIds({ companyId, issueId, agentId, commentIds }) {
+      return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);
     },
 
     async hasExistingExecutionPath({ companyId, issueId, excludeRunId, agentId }) {
@@ -1703,6 +1742,20 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
   };
 }
 
+async function readHandoffAgentId(
+  tx: Db,
+  input: { companyId: string; issueId: string; agentId: string; handoffRunId: string },
+): Promise<string | null> {
+  const [handoff] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, input.handoffRunId), eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
+    ne(heartbeatRuns.agentId, input.agentId),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
+    or(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.nativeIssueId, input.issueId)),
+  ));
+  return handoff?.agentId ?? null;
+}
+
 export function createFreshIssueRunStore(
   rawTx: IssueAdmissionDbTransaction,
   companyId: string,
@@ -1728,13 +1781,8 @@ export function createFreshIssueRunStore(
       return receipt;
     },
     async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId }) {
-      const [handoff] = handoffRunId ? await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, handoffRunId), eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
-        ne(heartbeatRuns.agentId, agentId),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-        or(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.nativeIssueId, issueId)),
-      )) : [];
+      const handoffAgentId = handoffRunId ? await readHandoffAgentId(tx, { companyId, issueId, agentId, handoffRunId }) : null;
+      const handoff = handoffAgentId ? { agentId: handoffAgentId } : undefined;
       const candidates = receiptScope
         ? await tx.select({
             id: agentWakeupRequests.id,

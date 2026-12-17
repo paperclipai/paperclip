@@ -1,4 +1,5 @@
 import type { ReleaseRecoveryBlockedNoticeKind } from "../domain/policy.js";
+import type { DeferredCommentCandidate } from "./fresh-issue-run.js";
 import type {
   InvokableAgentSnapshot,
   IssueAttributionSnapshot,
@@ -108,6 +109,7 @@ export type PromoteDeferredWakeInput = {
   sessionBefore: string | null;
   /** Only a proven failed-chat retry may retain its original retry lineage. */
   authorizedFailedChatRetry?: boolean;
+  adopted?: { wakeIds: string[]; payload: Record<string, unknown> };
   now: Date;
 };
 
@@ -225,6 +227,18 @@ export interface WakeQueueTransaction {
    * issue's execution lock. Call only after that claim returns `true`.
    */
   finalizePromotedWake(input: PromoteDeferredWakeInput): Promise<RunSummary>;
+  readHandoffCommentCandidates(input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    handoffRunId: string;
+  }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
+  readUndeliveredLegacyCommentIds(input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    commentIds: string[];
+  }): Promise<string[]>;
   /** An open run already on this issue (optionally scoped to one agent) that would race a new recovery run. */
   hasExistingExecutionPath(input: {
     companyId: string;

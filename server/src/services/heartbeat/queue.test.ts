@@ -3,7 +3,7 @@ import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
 import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -756,6 +756,66 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const receipts = new Map((await db.select().from(agentWakeupRequests)).map(wake => [wake.id, wake]));
     expect(receipts.get(handoff.id)).toMatchObject({ status: "coalesced", runId: run!.id, agentId: previousAgent.id });
     expect(receipts.get(own.id)).toEqual(own);
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["stage", "the comment", "issue_commented"],
+    ["liveness continuation", "the comment", "issue_commented"],
+    ["stage", "the stage", "execution_review_requested"],
+    ["liveness continuation", "the continuation", "run_liveness_continuation"],
+  ])("adopts a former assignee's saved comments when its stopped run releases before the new assignee runs (%s, %s merged last)", async (carried, _mergedLast, wakeReason) => {
+    const { user, company, agent, issue, deps } = await waitingConversationFixture();
+    const [previousAgent] = await db.insert(agents).values({ companyId: company.id,
+      name: "Previous assignee", status: "idle", adapterType: "paperclip_runner", adapterConfig: {} }).returning();
+    const [stopping] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: previousAgent.id,
+      status: "running", runtimeMode: "native", nativeIssueId: issue.id, invocationSource: "assignment", startedAt: new Date(),
+      contextSnapshot: { issueId: issue.id } }).returning();
+    await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null,
+      status: "in_progress", assigneeAgentId: agent.id, executionRunId: stopping.id, checkoutRunId: stopping.id,
+      executionAgentNameKey: previousAgent.name.toLowerCase(), executionLockedAt: new Date() }).where(eq(issues.id, issue.id));
+    const [comment] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id,
+      authorType: "user" as const, authorUserId: user.id, body: "For the former owner" }).returning();
+    const fields = carried === "stage"
+      ? { executionStage: { stageId: "old-stage", stageType: "review", wakeRole: "reviewer" } }
+      : { livenessContinuationSourceRunId: randomUUID() };
+    const [saved] = await db.insert(agentWakeupRequests).values({
+      companyId: company.id, agentId: previousAgent.id, source: "automation", reason: wakeReason,
+      status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: issue.id, commentId: comment.id, ...(carried === "stage" ? fields : {}),
+        _paperclipWakeContext: { issueId: issue.id, wakeReason, wakeCommentId: comment.id, wakeCommentIds: [comment.id], ...fields } },
+    }).returning();
+    deps.getAgent.mockImplementation(async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
+    expect(await createHeartbeatQueue(db, deps).enqueueWakeup(agent.id, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "system",
+      payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, interruptedRunId: stopping.id },
+    })).toBeNull();
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "issue_reassigned", finishedAt: new Date(), resultJson: {
+      reassignmentStopRequested: true,
+      nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId: stopping.id, companyId: company.id, issueId: issue.id,
+        scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+        intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() },
+    } }).where(eq(heartbeatRuns.id, stopping.id));
+
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, {
+      resolveResponsibleUserId: async () => user.id,
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null,
+    }), recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+    const released = await release({ companyId: company.id, runId: stopping.id, now: new Date(), suppressImmediateRecovery: true });
+
+    expect(released.outcome.kind).toBe("promoted");
+    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, company.id), eq(heartbeatRuns.agentId, agent.id)));
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: { wakeReason: "issue_assigned", wakeCommentIds: [comment.id],
+      queuedCommentSourceWakeIds: [saved.id] } });
+    expect(run.contextSnapshot).not.toHaveProperty("executionStage");
+    expect(run.contextSnapshot).not.toHaveProperty("livenessContinuationSourceRunId");
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved.id)))[0])
+      .toMatchObject({ status: "coalesced", runId: run.id, agentId: previousAgent.id });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, run.wakeupRequestId!)))[0].payload)
+      .toMatchObject({ _paperclipWakeContext: { wakeCommentIds: [comment.id] } });
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, company.id),
+      eq(heartbeatRuns.agentId, previousAgent.id)))).toHaveLength(1);
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 

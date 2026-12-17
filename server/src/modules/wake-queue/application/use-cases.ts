@@ -1,5 +1,12 @@
+import { isUuidLike } from "@paperclipai/shared";
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
+import {
+  DEFERRED_WAKE_CONTEXT_KEY,
+  queuedCommentIdsFromRunContext,
+  queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInRunContext,
+  withQueuedCommentIdsInWakePayload,
+} from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
 import {
@@ -41,6 +48,7 @@ import type {
   WakeQueueHost,
   WakeQueueTransaction,
 } from "./ports.js";
+import { isOrdinaryBoardComment } from "./fresh-issue-run.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
 
@@ -399,6 +407,40 @@ async function runReleaseDrain(
   return runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
 }
 
+async function readHandoffComments(
+  transaction: WakeQueueTransaction,
+  issue: IssueSnapshot,
+  candidate: DeferredWakeCandidate,
+): Promise<{ wakeIds: string[]; commentIds: string[] } | null> {
+  const handoffRunId = readNonEmptyString(candidate.deferredContextSeed.interruptedRunId);
+  if (
+    candidate.source !== "assignment" ||
+    (candidate.wakeReason ?? candidate.reason) !== "issue_assigned" ||
+    issue.assigneeAgentId !== candidate.agentId ||
+    !handoffRunId ||
+    !isUuidLike(handoffRunId)
+  ) return null;
+  const { handoffAgentId, candidates } = await transaction.readHandoffCommentCandidates({
+    companyId: candidate.companyId,
+    issueId: issue.id,
+    agentId: candidate.agentId,
+    handoffRunId,
+  });
+  if (!handoffAgentId) return null;
+  const adopted = candidates.filter((wake) => wake.agentId === handoffAgentId && isOrdinaryBoardComment(wake, handoffAgentId));
+  if (!adopted.length) return null;
+  const commentIds = await transaction.readUndeliveredLegacyCommentIds({
+    companyId: candidate.companyId,
+    issueId: issue.id,
+    agentId: candidate.agentId,
+    commentIds: [...new Set([
+      ...adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)),
+      ...queuedCommentIdsFromRunContext(candidate.deferredContextSeed),
+    ])],
+  });
+  return { wakeIds: adopted.map((wake) => wake.id), commentIds };
+}
+
 /**
  * Finalizes one deferred wake that `decideWakeOutcome` chose to promote.
  * Returns `null` when the promotion claim loses a race, so the caller moves
@@ -538,7 +580,10 @@ async function promoteDeferredWake(
   delete promotedPayload["_paperclipWakeContext"];
   delete promotedPayload["queuedCommentInterrupt"];
 
-  const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
+  const handoff = await readHandoffComments(ports.transaction, currentIssue, workingCandidate);
+  const promotedContextSeed: Record<string, unknown> = handoff
+    ? withQueuedCommentIdsInRunContext(workingCandidate.deferredContextSeed, handoff.commentIds, handoff.wakeIds)
+    : { ...workingCandidate.deferredContextSeed };
   if (pauseHold.activePauseHold) {
     promotedContextSeed.treeHoldInteraction = true;
     promotedContextSeed.activeTreeHold = {
@@ -605,6 +650,12 @@ async function promoteDeferredWake(
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
+    ...(handoff ? {
+      adopted: {
+        wakeIds: handoff.wakeIds,
+        payload: withQueuedCommentIdsInWakePayload(workingCandidate.payload, handoff.commentIds),
+      },
+    } : {}),
     now: input.now,
   });
 

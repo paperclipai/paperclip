@@ -36,7 +36,7 @@ type SaveWakeReceipt =
   | { kind: "insert"; seed: WakeReceiptSeed & Partial<DurableWakeAdmissionReceipt> }
   | { kind: "promote"; wakeId: string; agentId: string; payload: WakeReceiptSeed["payload"] };
 
-type DeferredCommentCandidate = {
+export type DeferredCommentCandidate = {
   id: string;
   agentId: string;
   reason: string | null;
@@ -96,7 +96,7 @@ const HANDOFF_ADOPTABLE_WAKE_REASONS = [
   RUN_LIVENESS_CONTINUATION_WAKE_REASON,
 ];
 
-function isOrdinaryBoardComment(wake: DeferredCommentCandidate, handoffAgentId: string | null): boolean {
+export function isOrdinaryBoardComment(wake: DeferredCommentCandidate, handoffAgentId: string | null): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
   const fromHandoff = handoffAgentId !== null && wake.agentId === handoffAgentId;
