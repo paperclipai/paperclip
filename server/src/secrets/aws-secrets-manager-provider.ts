@@ -873,13 +873,6 @@ function awsProviderSafeMessage(code: SecretProviderClientErrorCode): string {
   }
 }
 
-/**
- * Read an AWS Secrets Manager vault the server cannot reach (connection
- * timeout, DNS failure, reset). Returns `null` for any other error.
- * The vault region or its network path is down, not the server, so callers
- * can answer 503 instead of reporting a crash. Provider text stays out: the
- * message is this module's own safe text, never the network error.
- */
 export function readAwsSecretsManagerOutage(error: unknown): { message: string; operation: string } | null {
   if (
     error instanceof SecretProviderClientError &&

@@ -22,10 +22,6 @@ describe("errorHandler with an unreachable secret provider vault", () => {
   beforeEach(() => captureExceptionMock.mockReset());
 
   it("answers an unreachable AWS Secrets Manager vault with 503 and its safe message, without a crash report", async () => {
-    // PAPERCLIP-BACKEND-BP: a runtime secret read could not connect to the
-    // company's AWS Secrets Manager region (every endpoint address timed out).
-    // The classified provider error reached this handler raw, answering 500
-    // with a crash report for the provider's outage.
     const res = await request(createApp(new SecretProviderClientError({
       code: "provider_unavailable",
       provider: "aws_secrets_manager",
@@ -46,7 +42,6 @@ describe("errorHandler with an unreachable secret provider vault", () => {
   });
 
   it("keeps an unavailable local encrypted provider on the crash path without exposing its text", async () => {
-    // Local key I/O failures are server faults and carry raw text.
     const res = await request(createApp(new SecretProviderClientError({
       code: "provider_unavailable",
       provider: "local_encrypted",

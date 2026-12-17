@@ -408,10 +408,6 @@ export function errorHandler(
     return;
   }
 
-  // A company's AWS Secrets Manager vault that the server cannot reach (for
-  // example every endpoint in its region timed out) is the vault's outage, not
-  // a server fault. Answer with the provider's fixed text and retry guidance.
-  // Other secret provider failures stay on the crash path.
   const secretVaultOutage = readAwsSecretsManagerOutage(rootError);
   if (secretVaultOutage) {
     logger.warn(
