@@ -317,4 +317,101 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
     expect(truncatedSql.spans).toEqual(completePrefetch.spans);
     expect(singleIssueSql.spans).toEqual(completePrefetch.spans);
   });
+
+  it("orders distinct run candidates by created_at DESC rather than finished_at DESC when truncated", async () => {
+    const { companyId, userId, agentId } = await seedBase("ORD");
+    const lateFinishOlderCreatedIssueId = randomUUID();
+    const newerCreatedIssueBId = randomUUID();
+    const newerCreatedIssueCId = randomUUID();
+
+    await db.insert(issues).values([
+      {
+        id: lateFinishOlderCreatedIssueId,
+        companyId,
+        title: "Late finish older created",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+        updatedAt: new Date("2026-01-01T00:00:00Z"),
+      },
+      {
+        id: newerCreatedIssueBId,
+        companyId,
+        title: "Newer created B",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-01-02T00:00:00Z"),
+        updatedAt: new Date("2026-01-02T00:00:00Z"),
+      },
+      {
+        id: newerCreatedIssueCId,
+        companyId,
+        title: "Newer created C",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-01-03T00:00:00Z"),
+        updatedAt: new Date("2026-01-03T00:00:00Z"),
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: lateFinishOlderCreatedIssueId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T08:00:00Z"),
+        finishedAt: new Date("2026-03-04T14:00:00Z"),
+        createdAt: new Date("2026-03-04T08:00:00Z"),
+        updatedAt: new Date("2026-03-04T14:00:00Z"),
+        contextSnapshot: {},
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: newerCreatedIssueBId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T11:00:00Z"),
+        finishedAt: new Date("2026-03-04T11:10:00Z"),
+        createdAt: new Date("2026-03-04T11:00:00Z"),
+        updatedAt: new Date("2026-03-04T11:10:00Z"),
+        contextSnapshot: {},
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: newerCreatedIssueCId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T10:00:00Z"),
+        finishedAt: new Date("2026-03-04T10:10:00Z"),
+        createdAt: new Date("2026-03-04T10:00:00Z"),
+        updatedAt: new Date("2026-03-04T10:10:00Z"),
+        contextSnapshot: {},
+      },
+    ]);
+
+    const result = await workTimelineService(db, { maxSourceRows: 2 }).getTimeline({
+      companyId,
+      from: new Date("2026-03-04T00:00:00Z"),
+      to: new Date("2026-03-05T00:00:00Z"),
+    });
+
+    const returnedIssueIds = new Set(result.events.map((event) => event.issueId));
+    expect(returnedIssueIds).toEqual(new Set([newerCreatedIssueBId, newerCreatedIssueCId]));
+  });
 });

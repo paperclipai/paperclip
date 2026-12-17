@@ -164,9 +164,8 @@ export function overlappingRunArmConditions(companyId: string, from: Date, to: D
 export type OverlappingRunSummary = {
   runId: string;
   issueId: string | null;
-  startedAt: Date | null;
-  finishedAt: Date | null;
   createdAt: Date;
+  isStraddling: boolean;
 };
 
 export type OverlappingRunRow = {
@@ -183,13 +182,10 @@ export type OverlappingRunRow = {
   usageJson: unknown;
 };
 
-export function isStraddlingRun(run: Pick<OverlappingRunSummary, "startedAt" | "finishedAt" | "createdAt">, from: Date, to: Date) {
-  return (
-    run.finishedAt === null
-    || run.createdAt < from
-    || (run.startedAt !== null && run.startedAt < from)
-    || run.finishedAt > to
-  );
+function finishedOutsideWindowCondition(from: Date, to: Date) {
+  const fromIso = from.toISOString();
+  const toIso = to.toISOString();
+  return sql<boolean>`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
 }
 
 export function extractRunCandidateIssueIds(runs: OverlappingRunSummary[], maxSourceRows: number) {
@@ -226,20 +222,21 @@ export async function loadOverlappingRunSummaries(
   const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
   const runIssueId = runIssueIdExpr();
   const maxSourceRowsLimit = sqlPositiveIntLiteral(maxSourceRows) as unknown as number;
+  const finishedOutsideWindow = finishedOutsideWindowCondition(from, to);
 
   const selectSummaryArm = (
     armIndex: 0 | 1 | 2,
     armCondition: SQL,
     orderCol: typeof heartbeatRuns.finishedAt | typeof heartbeatRuns.createdAt,
+    straddlingExpr: SQL<boolean>,
   ) =>
     db
       .select({
         armIndex: sql<number>`${sql.raw(String(armIndex))}`.as("arm_index"),
         runId: heartbeatRuns.id,
         issueId: runIssueId,
-        startedAt: heartbeatRuns.startedAt,
-        finishedAt: heartbeatRuns.finishedAt,
         createdAt: heartbeatRuns.createdAt,
+        isStraddling: straddlingExpr.as("is_straddling"),
       })
       .from(heartbeatRuns)
       .where(armCondition)
@@ -247,9 +244,9 @@ export async function loadOverlappingRunSummaries(
       .limit(maxSourceRowsLimit);
 
   const rawRows = await unionAll(
-    selectSummaryArm(0, finishedRunArm, heartbeatRuns.finishedAt),
-    selectSummaryArm(1, liveRunArm, heartbeatRuns.createdAt),
-    selectSummaryArm(2, otherUnfinishedRunArm, heartbeatRuns.createdAt),
+    selectSummaryArm(0, finishedRunArm, heartbeatRuns.finishedAt, finishedOutsideWindow),
+    selectSummaryArm(1, liveRunArm, heartbeatRuns.createdAt, sql<boolean>`true`),
+    selectSummaryArm(2, otherUnfinishedRunArm, heartbeatRuns.createdAt, sql<boolean>`true`),
   );
 
   const armCounts = [0, 0, 0];
@@ -262,9 +259,8 @@ export async function loadOverlappingRunSummaries(
     rows.push({
       runId: row.runId,
       issueId: row.issueId,
-      startedAt: row.startedAt,
-      finishedAt: row.finishedAt,
       createdAt: row.createdAt,
+      isStraddling: Boolean(row.isStraddling),
     });
   }
 
@@ -320,9 +316,7 @@ export async function loadDistinctRunCandidateIssueIds(
 
 export function loadStraddlingRunIds(db: Db, companyId: string, from: Date, to: Date) {
   const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
-  const fromIso = from.toISOString();
-  const toIso = to.toISOString();
-  const finishedOutsideWindow = sql`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
+  const finishedOutsideWindow = finishedOutsideWindowCondition(from, to);
 
   return unionAll(
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, finishedOutsideWindow)),

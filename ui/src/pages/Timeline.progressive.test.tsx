@@ -620,4 +620,57 @@ describe("Timeline progressive loading and abort handling", () => {
     expect(page2Signal!.aborted).toBe(true);
     expect(timelineApi.get).toHaveBeenCalledTimes(2);
   });
+
+  it("allocates distinct AbortSignals per page cursor and aborts in-flight pages on scope change", async () => {
+    const signalsByOffset = new Map<number, AbortSignal | undefined>();
+    timelineApi.get.mockImplementation(
+      (_companyId, params, options?: { signal?: AbortSignal }) => {
+        const offset = params.offset ?? 0;
+        signalsByOffset.set(offset, options?.signal);
+        if (offset === 0) {
+          return Promise.resolve(
+            makePage({
+              offset: 0,
+              limit: 200,
+              totalIssues: 450,
+              hasMore: true,
+              spans: [makeSpan("run-1", "issue-1")],
+            }),
+          );
+        }
+        return new Promise<WorkTimelineResult>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+
+    const loadOlderButton = [...container.querySelectorAll("button")].find((btn) =>
+      /Load older/i.test(btn.textContent ?? ""),
+    );
+    await act(async () => {
+      loadOlderButton!.click();
+    });
+    await vi.waitFor(() => {
+      expect(signalsByOffset.get(200)).toBeDefined();
+    });
+
+    expect(signalsByOffset.get(0)).toBeDefined();
+    expect(signalsByOffset.get(200)).not.toBe(signalsByOffset.get(0));
+    expect(signalsByOffset.get(200)!.aborted).toBe(false);
+
+    const thirtyDayBtn = [...container.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "30 days",
+    );
+    await act(async () => {
+      thirtyDayBtn!.click();
+    });
+    expect(signalsByOffset.get(200)!.aborted).toBe(true);
+  });
 });

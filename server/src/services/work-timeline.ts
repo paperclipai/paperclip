@@ -17,7 +17,6 @@ import {
   activeTimelineUser,
   collectNonRunCandidateIssueIds,
   extractRunCandidateIssueIds,
-  isStraddlingRun,
   loadDistinctRunCandidateIssueIds,
   loadOverlappingRunSummaries,
   loadOverlappingRuns,
@@ -591,7 +590,7 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
         if (run.issueId !== null && readableIssueIdSet.has(run.issueId)) {
           contextIssueByRunId.set(run.runId, run.issueId);
         }
-        if (isStraddlingRun(run, from, to)) {
+        if (run.isStraddling) {
           prefetchedStraddlingRunIds.push(run.runId);
         }
       }

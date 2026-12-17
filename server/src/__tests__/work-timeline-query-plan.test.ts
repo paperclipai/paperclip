@@ -799,9 +799,9 @@ describeEmbeddedPostgres("work timeline OR-split index scans and single heartbea
 
     const cappedIds = extractRunCandidateIssueIds(
       [
-        { runId: "r1", issueId: "i1", startedAt: null, finishedAt: null, createdAt: new Date("2026-03-04T01:00:00Z") },
-        { runId: "r2", issueId: "i2", startedAt: null, finishedAt: null, createdAt: new Date("2026-03-04T03:00:00Z") },
-        { runId: "r3", issueId: "i3", startedAt: null, finishedAt: null, createdAt: new Date("2026-03-04T02:00:00Z") },
+        { runId: "r1", issueId: "i1", createdAt: new Date("2026-03-04T01:00:00Z"), isStraddling: false },
+        { runId: "r2", issueId: "i2", createdAt: new Date("2026-03-04T03:00:00Z"), isStraddling: false },
+        { runId: "r3", issueId: "i3", createdAt: new Date("2026-03-04T02:00:00Z"), isStraddling: false },
       ],
       2,
     );
