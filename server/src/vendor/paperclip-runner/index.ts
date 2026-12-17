@@ -58,6 +58,7 @@ export type {
   NativeRunEvent,
   NativeRunResult,
   NativeRuntimeAssetReference,
+  NativeRunnerCheckpointErrorCode,
   NativeRuntimeContextSnapshot,
   NativeSession,
   NativeSessionBackend,
@@ -101,6 +102,8 @@ export const DurablePrpControlPlane = runner.DurablePrpControlPlane;
 export const providerFailureFromError = runner.providerFailureFromError;
 export const isPrpAutomaticallyContinuedBlocker = runner.isPrpAutomaticallyContinuedBlocker;
 export const safeErrorCauseCode = runner.safeErrorCauseCode;
+export const nativeRunnerCheckpointError = runner.nativeRunnerCheckpointError;
+export const isNativeRunnerCheckpointOwnershipLossCode = runner.isNativeRunnerCheckpointOwnershipLossCode;
 export const decodeDurablePrpCheckpoint = runner.decodeDurablePrpCheckpoint;
 export const captureLegacyDurablePrpCheckpoint = runner.captureLegacyDurablePrpCheckpoint;
 export const inspectDurablePrpCheckpointHeader = runner.inspectDurablePrpCheckpointHeader;
@@ -111,6 +114,10 @@ export const inspectUnauthenticatedBootstrapCheckpoint = runner.inspectUnauthent
 export const inspectUnclaimedBootstrapState = runner.inspectUnclaimedBootstrapState;
 export const RUNNER_PRP_PROTOCOL_MIN = runner.RUNNER_PRP_PROTOCOL_MIN;
 export const RUNNER_PRP_PROTOCOL_MAX = runner.RUNNER_PRP_PROTOCOL_MAX;
+export const acpxProfileSupportsHostParking = runner.acpxProfileSupportsHostParking;
+export const runnerHarnessSupportsHostParking = runner.runnerHarnessSupportsHostParking;
+export const runnerProviderSupportsHostParking = runner.runnerProviderSupportsHostParking;
+export type AcpxHostParkingProfileInput = import("@paperclipai/paperclip-runner").AcpxHostParkingProfileInput;
 export const runnerCodexDynamicToolsFit = runner.runnerCodexDynamicToolsFit;
 export const nativeRunAttachReservedBytes = runner.nativeRunAttachReservedBytes;
 export const admitToolInputSchema = runner.admitToolInputSchema;

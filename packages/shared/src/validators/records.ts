@@ -599,6 +599,43 @@ export const linkRecordIssueSchema = z
   })
   .strict();
 
+const booleanQueryParamSchema = z
+  .union([z.boolean(), z.enum(["true", "false", "1", "0"])])
+  .transform((value) => value === true || value === "true" || value === "1");
+
+export const recordChangeEventKindSchema = z.enum([
+  "created",
+  "updated",
+  "archived",
+  "restored",
+  "document_updated",
+  "relations_changed",
+  "attachments_changed",
+  "issues_changed",
+]);
+
+export const recordChangeActorTypeSchema = z.enum(["user", "agent", "system"]);
+
+export const listRecordDocumentRevisionsQuerySchema = z.object({
+  includeBody: booleanQueryParamSchema.optional().default(false),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+  cursor: z.string().trim().min(1).max(200).optional(),
+});
+
+export const restoreRecordDocumentRevisionSchema = z
+  .object({
+    expectedGeneration: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+export const listRecordHistoryQuerySchema = z.object({
+  kind: recordChangeEventKindSchema.optional(),
+  columnId: z.string().uuid().optional(),
+  actorType: recordChangeActorTypeSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+  cursor: z.string().trim().min(1).max(200).optional(),
+});
+
 export type ListRecordDatabasesQueryInput = z.infer<typeof listRecordDatabasesQuerySchema>;
 export type GetRecordDatabaseQueryInput = z.infer<typeof getRecordDatabaseQuerySchema>;
 export type CreateRecordDatabaseInput = z.infer<typeof createRecordDatabaseSchema>;
@@ -618,3 +655,6 @@ export type UpdateCompanyRecordInput = z.infer<typeof updateCompanyRecordSchema>
 export type PutRecordDocumentBodyInput = z.infer<typeof putRecordDocumentBodySchema>;
 export type ModifyRecordRelationsInput = z.infer<typeof modifyRecordRelationsSchema>;
 export type LinkRecordIssueInput = z.infer<typeof linkRecordIssueSchema>;
+export type ListRecordDocumentRevisionsQueryInput = z.infer<typeof listRecordDocumentRevisionsQuerySchema>;
+export type RestoreRecordDocumentRevisionInput = z.infer<typeof restoreRecordDocumentRevisionSchema>;
+export type ListRecordHistoryQueryInput = z.infer<typeof listRecordHistoryQuerySchema>;

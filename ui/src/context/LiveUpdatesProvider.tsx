@@ -2744,6 +2744,20 @@ function invalidateActivityQueries(
     return;
   }
 
+  if (entityType === "record") {
+    const details = readRecord(payload.details);
+    const sourceIssueId =
+      readString(payload.sourceIssueId) ??
+      readString(details?.sourceIssueId);
+    if (sourceIssueId) {
+      for (const ref of resolveIssueActivityQueryRefs(queryClient, companyId, sourceIssueId, details, options)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
+      }
+    }
+    queryClient.invalidateQueries({ queryKey: queryKeys.records.all(companyId) });
+    return;
+  }
+
   if (entityType === "goal") {
     queryClient.invalidateQueries({
       queryKey: queryKeys.goals.list(companyId),

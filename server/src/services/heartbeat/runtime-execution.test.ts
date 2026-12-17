@@ -1011,4 +1011,21 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
     expectCleanup(input);
   });
+
+  it.each([false, true] as const)(
+    "forwards context.paperclipCodeModeEnabled (%s) to executePaperclipNativeSession",
+    async (expected) => {
+      const { input } = await fixture(true);
+      input.task.context = expected ? { paperclipCodeModeEnabled: true } : {};
+      vi.mocked(executePaperclipNativeSession).mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+      });
+      await executeHeartbeatRuntime(db, input);
+      expect(vi.mocked(executePaperclipNativeSession)).toHaveBeenLastCalledWith(
+        expect.objectContaining({ codeModeEnabled: expected }),
+      );
+    },
+  );
 });

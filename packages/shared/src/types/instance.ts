@@ -184,6 +184,18 @@ export interface InstanceExperimentalSettings {
    */
   enableWorktreeRunExecution: boolean;
   /**
+   * Allow agents to attach sandboxed interactive HTML/JS review and decision
+   * surfaces (`request_decision_view`) to task decisions. Agents only receive
+   * the decision view tool when enabled.
+   */
+  enableInteractiveDecisionViews: boolean;
+  /**
+   * Expose the sandboxed `run_paperclip_script` tool (Code Mode) to Paperclip
+   * Runner agents so they can compose multiple Paperclip and connector tool
+   * calls, filter payloads, and reduce results in a single JavaScript step.
+   */
+  enableCodeMode: boolean;
+  /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.
    */

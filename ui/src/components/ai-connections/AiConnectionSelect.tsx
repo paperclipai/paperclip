@@ -3,6 +3,7 @@ import { Plus, UserRound } from "lucide-react";
 import {
   aiConnectionCatalogSlug,
   type AiConnectionBinding,
+  type AiProviderPluginSummary,
 } from "@paperclipai/shared";
 import {
   Select,
@@ -19,10 +20,27 @@ import type { AiConnectionSummary } from "./model";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
-function ConnectionLabel({ connection, label, wrap = false }: { connection: AiConnectionSummary; label?: string; wrap?: boolean }) {
+function ConnectionLabel({
+  connection,
+  pluginProvider,
+  label,
+  wrap = false,
+}: {
+  connection: AiConnectionSummary;
+  pluginProvider?: AiProviderPluginSummary;
+  label?: string;
+  wrap?: boolean;
+}) {
   return (
     <span className="flex min-w-0 items-center gap-2">
-      <AppLogo name={connection.name} brandKey={aiConnectionCatalogSlug(connection.provider, connection.routing)} size={20} compact />
+      <AppLogo
+        name={pluginProvider?.name ?? connection.name}
+        brandKey={aiConnectionCatalogSlug(connection.provider, connection.routing)}
+        logoUrl={pluginProvider?.logoUrl}
+        darkLogoUrl={pluginProvider?.darkLogoUrl}
+        size={20}
+        compact
+      />
       <span className={cn(wrap ? "min-w-0 break-words whitespace-normal" : "truncate", ANALYTICS_MASK_CLASS)}>{label ?? aiConnectionDisplayLabel(connection)}</span>
     </span>
   );
@@ -32,6 +50,7 @@ function ConnectionLabel({ connection, label, wrap = false }: { connection: AiCo
 export function AiConnectionSelect({
   requirement,
   connections,
+  pluginProviders,
   value,
   currentUserId,
   readOnly,
@@ -44,8 +63,17 @@ export function AiConnectionSelect({
   adapterType,
   model,
   onUseHarnessAuth,
-}: AiConnectionPickerProps & { adapterType: string; model?: string; onUseHarnessAuth?: () => void }) {
+}: AiConnectionPickerProps & {
+  adapterType: string;
+  model?: string;
+  pluginProviders?: AiProviderPluginSummary[];
+  onUseHarnessAuth?: () => void;
+}) {
   const selectId = useId();
+  const pluginProviderFor = (connection: AiConnectionSummary) =>
+    connection.routing?.kind === "plugin" && connection.routing.pluginKey
+      ? pluginProviders?.find((p) => p.pluginKey === connection.routing?.pluginKey)
+      : undefined;
   const personal = personalAiDefault(connections, requirement, currentUserId);
   const selected =
     value?.mode === "responsible_user"
@@ -127,7 +155,7 @@ export function AiConnectionSelect({
             }
           >
             {selected
-              ? <ConnectionLabel connection={selected} label={value?.mode === "responsible_user" ? "Responsible user’s default" : undefined} />
+              ? <ConnectionLabel connection={selected} pluginProvider={pluginProviderFor(selected)} label={value?.mode === "responsible_user" ? "Responsible user’s default" : undefined} />
               : value?.mode === "responsible_user"
                 ? "Responsible user’s default"
                 : value ? "Unavailable connection" : onUseHarnessAuth ? "Use harness sign-in" : undefined}
@@ -137,7 +165,7 @@ export function AiConnectionSelect({
           {onUseHarnessAuth && <SelectItem value="harness_auth">Use harness sign-in</SelectItem>}
           {incompatible && selected && (
             <SelectItem value={selected.id} disabled>
-              <ConnectionLabel connection={selected} label={`${aiConnectionDisplayLabel(selected)} · Incompatible with this harness and model`} wrap />
+              <ConnectionLabel connection={selected} pluginProvider={pluginProviderFor(selected)} label={`${aiConnectionDisplayLabel(selected)} · Incompatible with this harness and model`} wrap />
             </SelectItem>
           )}
           {compatible.map((c) => (
@@ -146,7 +174,7 @@ export function AiConnectionSelect({
               value={c.id}
               disabled={Boolean(aiConnectionProblem(c))}
             >
-              <ConnectionLabel connection={c} label={`${aiConnectionDisplayLabel(c)}${c.status !== "connected" ? " · Reconnect" : ""}`} wrap />
+              <ConnectionLabel connection={c} pluginProvider={pluginProviderFor(c)} label={`${aiConnectionDisplayLabel(c)}${c.status !== "connected" ? " · Reconnect" : ""}`} wrap />
             </SelectItem>
           ))}
           {(canUseDefault || value?.mode === "responsible_user") && (

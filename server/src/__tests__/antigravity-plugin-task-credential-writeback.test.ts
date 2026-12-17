@@ -245,16 +245,78 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
   });
 
   it.each([
-    ["a Codex credential", { type: "auth-file", provider: "codex", content: "{\"tokens\":{}}" }],
-    ["a Gemini API key", { type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } }],
-    ["an invalid sign-in", { type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: "{\"refresh_token\":\"fixture-refreshed\"}" } }],
-  ])("refuses %s as a Google sign-in snapshot without saving or echoing it", async (_name, snapshot) => {
+    ["a Codex credential", { type: "auth-file", provider: "codex", content: "{\"tokens\":{}}" }, "credential_provider_mismatch"],
+    ["a Gemini API key", { type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } }, "credential_provider_mismatch"],
+    ["an invalid sign-in", { type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: "{\"refresh_token\":\"fixture-refreshed\"}" } }, "credential_snapshot_invalid"],
+  ])("refuses %s as a Google sign-in snapshot without saving or echoing it", async (_name, snapshot, expectedReason) => {
     const f = await fixture();
     f.exportCredential(snapshot);
     const failed = await f.settle().catch((error: Error) => error);
     expect(failed).toBeInstanceOf(Error);
     expect(leaked(String(failed))).toEqual([]);
     expect(await f.credential()).toBe(signIn("fixture-original", { project_id: "fixture-project" }));
-    expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "pending" });
+    const saved = await f.lease();
+    expect(saved.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "pending" });
+    expect(saved.metadata?.runnerTaskCleanupDiagnostic).toMatchObject({
+      stage: "complete",
+      terminationConfirmed: true,
+      reason: expectedReason,
+    });
+    expect(leaked(JSON.stringify(saved.metadata))).toEqual([]);
+  });
+
+  it("records a redacted cleanup diagnostic when credential export fails after termination is confirmed, and clears it on recovery", async () => {
+    const f = await fixture(undefined, true);
+    f.failExport(true);
+    const failed = await f.settle().catch((error: Error) => error);
+    expect(failed).toBeInstanceOf(Error);
+    expect(leaked(String(failed))).toEqual([]);
+    const pending = await f.lease();
+    expect(pending.metadata?.runnerTaskExecutionStopped).toBe(true);
+    expect(pending.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "pending" });
+    expect(pending.metadata?.runnerTaskCleanupDiagnostic).toMatchObject({
+      stage: "complete",
+      terminationConfirmed: true,
+      reason: "credential_export_failed",
+      pluginTaskError: { operation: "credentials" },
+    });
+    expect(leaked(JSON.stringify(pending.metadata))).toEqual([]);
+
+    f.failExport(false);
+    f.exportCredential({ type: "auth-file", provider: "antigravity", content: signIn("fixture-refreshed", { project_id: "fixture-project" }) });
+    expect(await f.settle()).toBe("completed");
+    const recovered = await f.lease();
+    expect(recovered.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
+    expect(recovered.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
+  });
+
+  it("records and clears cleanup diagnostics on the undispatched-with-identity credential handoff path", async () => {
+    const f = await fixture(undefined, true);
+    await db.update(environmentLeases).set({
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+        runnerTaskDispatched: false,
+        runnerTaskExecutionStopped: true,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: f.leaseId, runId: "run-1", sessionId: "session-1", turnId: "turn-1", itemId: "item-1" },
+      })}::jsonb`,
+    }).where(eq(environmentLeases.id, f.leaseId));
+    f.failExport(true);
+    const failed = await f.settle().catch((error: Error) => error);
+    expect(failed).toBeInstanceOf(Error);
+    expect(leaked(String(failed))).toEqual([]);
+    const pending = await f.lease();
+    expect(pending).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed", failureReason: "plugin_runner_task_cleanup_unconfirmed" });
+    expect(pending.metadata?.runnerTaskCleanupDiagnostic).toMatchObject({
+      stage: "complete",
+      terminationConfirmed: true,
+      reason: "credential_export_failed",
+      pluginTaskError: { operation: "credentials" },
+    });
+
+    f.failExport(false);
+    f.exportCredential({ type: "auth-file", provider: "antigravity", content: signIn("fixture-refreshed", { project_id: "fixture-project" }) });
+    expect(await f.settle()).toBe("stopped");
+    const recovered = await f.lease();
+    expect(recovered.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
+    expect(recovered.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
   });
 });

@@ -56,11 +56,13 @@ import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import { RecordDocumentSection } from "./RecordDocumentSection";
+import { RecordDocumentSection, type RecordDocumentDiffRequest } from "./RecordDocumentSection";
+import { RecordHistorySection } from "./RecordHistorySection";
 import { RecordRequirementsSection } from "@/components/coordination/RecordRequirementsSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import { RecordRelationTableSection } from "./RecordRelationTableSection";
+import type { RecordMarkdownImageCandidate } from "./record-markdown-images";
 import {
   buildColumnOptionsIndex,
   getRecordRelationItems,
@@ -272,6 +274,7 @@ export interface RecordDetailContentProps {
   onLinkTask: (taskIdentifierOrId: string, relationship: RecordIssueLinkRelationship) => void;
   onUnlinkTask: (taskId: string) => void;
   onSaveDocumentBody: (body: string, changeSummary: string | null) => void | Promise<void>;
+  onRestoreDocumentRevision?: (revisionId: string) => void | Promise<void>;
   onToggleArchive: (archived: boolean) => void;
 }
 
@@ -299,15 +302,56 @@ export function RecordDetailContent({
   onLinkTask,
   onUnlinkTask,
   onSaveDocumentBody,
+  onRestoreDocumentRevision,
   onToggleArchive,
 }: RecordDetailContentProps) {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);
+  const [diffRequest, setDiffRequest] = useState<RecordDocumentDiffRequest | null>(null);
+  const [relatedImageState, setRelatedImageState] = useState<{
+    recordId: string;
+    byColumn: Record<string, readonly RecordMarkdownImageCandidate[]>;
+  }>(() => ({ recordId: record.id, byColumn: {} }));
 
   useEffect(() => {
     setTitleDraft(record.title);
     setEditingTitle(false);
   }, [record.id, record.title]);
+
+  const handleRelatedImageCandidatesChange = useCallback(
+    (columnId: string, candidates: readonly RecordMarkdownImageCandidate[]) => {
+      setRelatedImageState((prev) => {
+        const baseByColumn = prev.recordId === record.id ? prev.byColumn : {};
+        const existing = baseByColumn[columnId];
+        if (prev.recordId === record.id && existing === candidates) return prev;
+        if (
+          prev.recordId === record.id &&
+          existing &&
+          existing.length === candidates.length &&
+          existing.every(
+            (item, idx) =>
+              item.attachment.assetId === candidates[idx]?.attachment.assetId &&
+              item.contextText === candidates[idx]?.contextText,
+          )
+        ) {
+          return prev;
+        }
+        return {
+          recordId: record.id,
+          byColumn: { ...baseByColumn, [columnId]: candidates },
+        };
+      });
+    },
+    [record.id],
+  );
+
+  const relatedImageCandidates = useMemo(
+    () =>
+      relatedImageState.recordId === record.id
+        ? Object.values(relatedImageState.byColumn).flat()
+        : [],
+    [record.id, relatedImageState],
+  );
 
   const activeColumns = useMemo(
     () =>
@@ -592,6 +636,7 @@ export function RecordDetailContent({
                 disabled={pending || !canUpdate}
                 fullBleed={mode === "page"}
                 onLink={onLinkRelation}
+                onRelatedImageCandidatesChange={handleRelatedImageCandidatesChange}
               />
             ))}
           </div>
@@ -600,16 +645,39 @@ export function RecordDetailContent({
 
       <div className="record-page-column border-t border-border/60 pt-4">
         <RecordDocumentSection
+          companyId={companyId}
           recordId={record.id}
           body={record.body}
           document={record.document}
           attachments={record.attachments}
+          relatedImageCandidates={relatedImageCandidates}
+          userLabels={userLabels}
+          agentLabels={agentLabels}
           mentions={mentions}
           pending={pending}
           readOnly={!canUpdate}
+          externalDiffRequest={diffRequest}
           onSaveBody={onSaveDocumentBody}
+          onRestoreRevision={canUpdate ? onRestoreDocumentRevision : undefined}
           onUploadInlineAttachment={canUpdate ? onUploadInlineAttachment : undefined}
           onRemoveInlineAttachment={canUpdate ? onRemoveInlineAttachment : undefined}
+        />
+      </div>
+
+      <div className="record-page-column border-t border-border/60 pt-3">
+        <RecordHistorySection
+          companyId={companyId}
+          recordId={record.id}
+          columns={columns}
+          userLabels={userLabels}
+          agentLabels={agentLabels}
+          onOpenDocumentDiff={(fromRev, toRev) =>
+            setDiffRequest({
+              leftRevisionNumber: fromRev,
+              rightRevisionNumber: toRev,
+              nonce: Date.now(),
+            })
+          }
         />
       </div>
     </div>
@@ -977,6 +1045,7 @@ export function RecordDetailDrawer({
               onLinkTask={mutations.linkTask}
               onUnlinkTask={mutations.unlinkTask}
               onSaveDocumentBody={mutations.saveDocumentBody}
+              onRestoreDocumentRevision={mutations.restoreDocumentRevision}
               onToggleArchive={mutations.toggleArchive}
             />
           ) : null}

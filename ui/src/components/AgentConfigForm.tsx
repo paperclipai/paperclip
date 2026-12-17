@@ -8,7 +8,7 @@ import { useVisibilityLoginRecovery } from "@/lib/use-visibility-login-recovery"
 import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAdapterLoginCancellation";
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
-import { useConnectionModels } from "./ai-connections/useConnectionModels";
+import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
 import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
@@ -16,7 +16,7 @@ import { aiRoutingHarness } from "@paperclipai/shared";
 import { AiConnectionField } from "./ai-connections/AiConnectionField";
 import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-connections/model";
 import { aiConnectionsApi } from "@/api/ai-connections";
-import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible, type AiConnectionList } from "@paperclipai/shared";
 import { testAgentSetup } from "@/lib/test-agent-setup";
 import { agentDetailQueryKey } from "../lib/agent-detail-query";
 import { setupEfforts } from "../lib/agent-setup-fields";
@@ -717,8 +717,14 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     commitSecretEnvBinding(binding.envKey, binding.secretId, binding.version, flushedEnv);
   }, [isCreate, overlay.adapterConfig, !isCreate ? props.agent : undefined, commitSecretEnvBinding]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const pendingConnectionModelSyncRef = useRef<{
+    bindingKey: string;
+    snapshot: AiConnectionList | undefined;
+  } | null>(null);
+
   /** Build accumulated patch and send to parent */
   const handleCancel = useCallback(() => {
+    pendingConnectionModelSyncRef.current = null;
     setOverlay({ ...emptyOverlay });
     setEnvironmentDraftDirty(false);
     setEnvironmentEditorKey(key => key + 1);
@@ -1758,6 +1764,46 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     && adapterType !== "gemini_local"
     && harnessType !== "cursor_cloud"
     && (adapterType !== "paperclip_runner" || isRunnerHarness);
+  const applyReconciledConnectionModel = (nextModel: string) => {
+    mark("adapterConfig", "model", nextModel || undefined);
+    const effectiveEffortHarness = isRunnerHarness ? harnessType : adapterType;
+    const supportedEfforts = setupEfforts(effectiveEffortHarness, nextModel);
+    const clearUnsupportedEffort =
+      ["codex_local", "claude_local", "grok_local"].includes(effectiveEffortHarness)
+      && Boolean(currentThinkingEffort)
+      && !supportedEfforts.includes(String(currentThinkingEffort));
+    if (clearUnsupportedEffort) {
+      for (const key of ["modelReasoningEffort", "reasoningEffort", "effort"]) {
+        mark("adapterConfig", key, undefined);
+      }
+    }
+  };
+  useEffect(() => {
+    const pending = pendingConnectionModelSyncRef.current;
+    if (isCreate || !pending) return;
+    const binding = aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
+    if (!binding || hashKey([binding]) !== pending.bindingKey) {
+      pendingConnectionModelSyncRef.current = null;
+      return;
+    }
+    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+    const resolution = resolveModelForAiConnectionChange({
+      binding,
+      harness: selectedHarness,
+      currentModel: selectedConnectionModel ?? "",
+      accounts,
+    });
+    if (resolution.status === "pending") {
+      if (aiAccounts.data && aiAccounts.data !== pending.snapshot && !aiAccounts.isFetching) {
+        pendingConnectionModelSyncRef.current = null;
+      }
+      return;
+    }
+    pendingConnectionModelSyncRef.current = null;
+    if (resolution.status === "update") {
+      applyReconciledConnectionModel(resolution.model);
+    }
+  }, [isCreate, currentAiConnection, aiAccounts.data, aiAccounts.isFetching, queryClient, selectedCompanyId, selectedHarness, selectedConnectionModel, isRunnerHarness, harnessType, adapterType, currentThinkingEffort]);
   const codexSearchEnabled = adapterType === "codex_local"
     ? (isCreate ? Boolean(val!.search) : eff("adapterConfig", "search", Boolean(config.search)))
     : false;
@@ -2214,6 +2260,37 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     }
                     set!(nextValues);
                   } else {
+                    pendingConnectionModelSyncRef.current = null;
+                    const candidateModel =
+                      t === "gemini_local"
+                        ? DEFAULT_GEMINI_LOCAL_MODEL
+                        : t === "kimi_local"
+                          ? DEFAULT_KIMI_LOCAL_MODEL
+                        : t === "opencode_local"
+                          ? DEFAULT_OPENCODE_LOCAL_MODEL
+                        : t === "cursor"
+                          ? DEFAULT_CURSOR_LOCAL_MODEL
+                        : external || dedicatedAcpx ? ""
+                        : t === "paperclip_runner"
+                          ? resolvePaperclipRunnerTransitionModel(adapterType, config.model)
+                          : "";
+                    const nextHarness = aiRoutingHarness(
+                      t,
+                      external ? (muse ? "muse" : "openai_dot") : dedicatedAcpx ? "acpx" : undefined,
+                      dedicatedAcpx ? (antigravity ? "antigravity" : "copilot") : undefined,
+                    );
+                    const activeBinding = aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
+                    const cachedAccounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+                    const modelResolution = activeBinding
+                      ? resolveModelForAiConnectionChange({
+                          binding: activeBinding,
+                          harness: nextHarness,
+                          currentModel: candidateModel,
+                          accounts: cachedAccounts,
+                        })
+                      : { status: "keep" as const };
+                    const resolvedTransitionModel =
+                      modelResolution.status === "update" ? modelResolution.model : candidateModel;
                     // Clear all adapter config and explicitly blank out model + effort/mode keys
                     // so the old adapter's values don't bleed through via eff()
                     setOverlay((prev) => ({
@@ -2221,19 +2298,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                       adapterType: t,
                       runner: ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(t) ? "auto" : undefined,
                       adapterConfig: {
-                        model:
-                          t === "gemini_local"
-                            ? DEFAULT_GEMINI_LOCAL_MODEL
-                            : t === "kimi_local"
-                              ? DEFAULT_KIMI_LOCAL_MODEL
-                            : t === "opencode_local"
-                              ? DEFAULT_OPENCODE_LOCAL_MODEL
-                            : t === "cursor"
-                              ? DEFAULT_CURSOR_LOCAL_MODEL
-                            : external || dedicatedAcpx ? ""
-                            : t === "paperclip_runner"
-                              ? resolvePaperclipRunnerTransitionModel(adapterType, config.model)
-                              : "",
+                        model: resolvedTransitionModel,
                         effort: dedicatedAcpx ? undefined : "",
                         modelReasoningEffort: dedicatedAcpx ? undefined : "",
                         variant: dedicatedAcpx ? undefined : "",
@@ -2266,6 +2331,24 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             model={String(eff("adapterConfig", "model", config.model) ?? "")} environmentId={currentDefaultEnvironmentId || undefined} legacy
             onChange={binding => {
               mark("runtime", "runtimeConfig", { ...(runtimeOverlay ?? runtimeConfig), aiConnection: binding });
+              const accounts = aiAccounts.data ?? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]);
+              const resolution = resolveModelForAiConnectionChange({
+                binding,
+                harness: selectedHarness,
+                currentModel: currentModelId,
+                accounts,
+              });
+              if (resolution.status === "pending") {
+                pendingConnectionModelSyncRef.current = {
+                  bindingKey: hashKey([binding]),
+                  snapshot: accounts,
+                };
+              } else {
+                pendingConnectionModelSyncRef.current = null;
+                if (resolution.status === "update") {
+                  applyReconciledConnectionModel(resolution.model);
+                }
+              }
               if (accountBoundCatalog && hashKey([modelAiBinding ?? null]) === hashKey([binding ?? null])) void refreshConnectionModels();
             }} />}
 

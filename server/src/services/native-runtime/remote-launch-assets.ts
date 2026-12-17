@@ -7,8 +7,9 @@ import {
   materializeNativeRuntimeSkills,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
+import { redactSensitiveText } from "../../redaction.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
-import { remoteStagingFailure } from "./remote-runner-disk-reserve.js";
+import { isSandboxDiskFullText, remoteStagingFailure } from "./remote-runner-disk-reserve.js";
 
 type StageAsset = {
   sourcePath: string;
@@ -43,6 +44,25 @@ const RUNTIME_CONTEXT_STAGE_CONCURRENCY = 8;
 const FILE_COMPARE_CHUNK_BYTES = 64 * 1024;
 const MAX_INLINE_SKILL_MD_BYTES = 16 * 1024;
 const MAX_MIRROR_PAYLOAD_BYTES = 64 * 1024;
+const MAX_REMOTE_COMMAND_DIAGNOSTIC_CHARS = 1_024;
+
+function remoteCodexCommandFailure(
+  code: string,
+  result: { exitCode: number | null; timedOut: boolean; signal?: string | null; stdout?: string; stderr?: string },
+): Error {
+  const rawOutput = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
+  const redactedOutput = rawOutput
+    ? redactSensitiveText(rawOutput).trim().slice(-MAX_REMOTE_COMMAND_DIAGNOSTIC_CHARS)
+    : "";
+  const detail = [
+    `exitCode=${result.exitCode ?? "null"}`,
+    `timedOut=${result.timedOut}`,
+    ...(result.signal ? [`signal=${result.signal}`] : []),
+    ...(redactedOutput ? [redactedOutput] : []),
+  ].join("; ");
+  const error = new Error(`${code}: ${detail}`);
+  return isSandboxDiskFullText(rawOutput) ? Object.assign(error, { code: "ENOSPC" }) : error;
+}
 
 function createConcurrencyLimiter(limit: number) {
   const maxActive = Math.max(1, limit);
@@ -280,7 +300,13 @@ let current = fs.realpathSync(workspace);
 if (!fs.lstatSync(current).isDirectory()) throw Error("unsafe_workspace_root");
 for (const segment of relative.split(path.sep)) {
   current = path.join(current, segment);
-  if (!fs.lstatSync(current, { throwIfNoEntry: false })) fs.mkdirSync(current, { mode: 0o700 });
+  if (!fs.lstatSync(current, { throwIfNoEntry: false })) {
+    try {
+      fs.mkdirSync(current, { mode: 0o700 });
+    } catch (error) {
+      if (!error || error.code !== "EEXIST") throw error;
+    }
+  }
   const stat = fs.lstatSync(current);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error("unsafe_codex_home");
 }
@@ -471,7 +497,9 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       bypassSession: true,
       timeoutMs: 10_000,
     });
-    if (validated.exitCode !== 0 || validated.timedOut) throw new Error("runner_remote_codex_credentials_path_invalid");
+    if (validated.exitCode !== 0 || validated.timedOut) {
+      throw remoteCodexCommandFailure("runner_remote_codex_credentials_path_invalid", validated);
+    }
     await materializeLaunchState();
     const localSkillsPath = resolve(input.root, "codex-home", "skills");
     if (validated.stdout.trim() === "skills_absent") {
@@ -494,7 +522,9 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
             bypassSession: true,
             timeoutMs: 10_000,
           });
-          if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
+          if (cleared.exitCode !== 0 || cleared.timedOut) {
+            throw remoteCodexCommandFailure("runner_remote_codex_skills_reset_failed", cleared);
+          }
           await input.stageDirectory({
             sourcePath: localSkillsPath,
             targetPath: posix.join(home.targetPath!, "skills"),
@@ -570,7 +600,9 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       bypassSession: true,
       timeoutMs: 10_000,
     });
-    if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
+    if (cleared.exitCode !== 0 || cleared.timedOut) {
+      throw remoteCodexCommandFailure("runner_remote_codex_skills_reset_failed", cleared);
+    }
   };
   const uploadCodexSkills = async () => {
     if (!codexSkillsContext) return;
@@ -638,7 +670,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       timeoutMs: 10_000,
     });
     if (mirrored.exitCode !== 0 || mirrored.timedOut) {
-      throw new Error("runner_remote_codex_skills_mirror_failed");
+      throw remoteCodexCommandFailure("runner_remote_codex_skills_mirror_failed", mirrored);
     }
     if (mirrored.stdout.trim() !== "mirrored") {
       await uploadCodexSkills();
@@ -669,7 +701,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         timeoutMs: 10_000,
       });
       if (sealed.exitCode !== 0 || sealed.timedOut) {
-        throw new Error("runner_remote_codex_skills_mirror_failed");
+        throw remoteCodexCommandFailure("runner_remote_codex_skills_mirror_failed", sealed);
       }
     }
   };
