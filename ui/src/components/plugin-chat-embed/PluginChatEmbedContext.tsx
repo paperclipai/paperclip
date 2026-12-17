@@ -154,13 +154,14 @@ export function PluginChatEmbedProvider({
 
   const { data: liveRuns } = useQuery({
     queryKey: queryKeys.issues.liveRuns(liveRunsQueryRef),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       readFromIssueChatBootstrap(
         queryClient,
         queryKeys.issues.liveRuns(liveRunsQueryRef),
         liveRunsQueryRef,
         (item) => item.liveRuns,
-        () => heartbeatsApi.liveRunsForIssue(liveRunsQueryRef),
+        (options) => heartbeatsApi.liveRunsForIssue(liveRunsQueryRef, options),
+        { signal },
       ),
     enabled: slotsReady,
     refetchInterval: connected ? false : 3000,
@@ -402,6 +403,8 @@ export function PluginChatEmbedProvider({
     queryKey: queryKeys.environments.list(companyId ?? "pending"),
     queryFn: () => environmentsApi.list(companyId!),
     enabled: Boolean(slotsReady && companyId && uniqueAgentIds.length > 0),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const environmentsData =
     queryViewKind(environmentsQuery) !== "error" ? environmentsQuery.data : undefined;

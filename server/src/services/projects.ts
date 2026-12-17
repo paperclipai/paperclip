@@ -1029,7 +1029,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       });
     },
 
-    replaceRepositories: async (projectId: string, repositories: import("@paperclipai/shared").ProjectRepository[]): Promise<ProjectWithGoals | null> => {
+    replaceRepositories: async (projectId: string, repositories: import("@paperclipai/shared").ProjectRepository[], defaultRepositoryId?: string): Promise<ProjectWithGoals | null> => {
       return db.transaction(async (tx) => {
         const project = await lockProjectRootMutation(tx, projectId);
         if (!project) return null;
@@ -1058,6 +1058,10 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           if (legacy) {
             await service.updateWorkspace(projectId, legacy.id, { metadata: { ...legacy.metadata, githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
           } else await service.createWorkspace(projectId, { name: repo.fullName, repoUrl: repo.url, metadata: { githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
+        }
+        if (defaultRepositoryId) {
+          const target = (await service.listWorkspaces(projectId)).find((workspace) => workspace.metadata?.githubRepositoryId === defaultRepositoryId);
+          if (target && !target.isPrimary) await service.updateWorkspace(projectId, target.id, { isPrimary: true });
         }
         await tx.update(projects).set({ updatedAt: new Date() }).where(eq(projects.id, projectId));
         await recordProjectLifecycleEvent(tx as unknown as Db, project.companyId, projectId);

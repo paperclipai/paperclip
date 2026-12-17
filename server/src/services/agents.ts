@@ -23,10 +23,20 @@ import { createAgentLifecycle } from "./agent-lifecycle.js";
 
 export { hasAgentShortnameCollision, deduplicateAgentName } from "../lib/agent-records.js";
 
+export interface OrgAgentNode extends Record<string, unknown> {
+  id: string;
+  companyId: string;
+  name: string;
+  role: string;
+  status: string;
+  reports: OrgAgentNode[];
+}
+
 export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
   const {
     normalizeAgentRows,
     listCompanyAgentRows,
+    listCompanyOrgAgentRows,
     getById,
     getIdentityById,
   } = agentRecordQueries(db);
@@ -294,22 +304,25 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       return rows[0] ?? null;
     },
 
-    orgForCompany: async (companyId: string) => {
-      const allCompanyRows = await listCompanyAgentRows(companyId);
-      const rows = allCompanyRows.filter((row) => row.status !== "terminated");
-      const normalizedRows = normalizeAgentRows(rows, allCompanyRows);
-      const byManager = new Map<string | null, typeof normalizedRows>();
-      for (const row of normalizedRows) {
-        const key = row.reportsTo && rows.some((candidate) => candidate.id === row.reportsTo) ? row.reportsTo : null;
+    orgForCompany: async (companyId: string): Promise<OrgAgentNode[]> => {
+      const rows = await listCompanyOrgAgentRows(companyId);
+      const activeIds = new Set(rows.map((row) => row.id));
+      const byManager = new Map<string | null, typeof rows>();
+      for (const row of rows) {
+        const key = row.reportsTo && activeIds.has(row.reportsTo) ? row.reportsTo : null;
         const group = byManager.get(key) ?? [];
         group.push(row);
         byManager.set(key, group);
       }
 
-      const build = (managerId: string | null): Array<Record<string, unknown>> => {
+      const build = (managerId: string | null): OrgAgentNode[] => {
         const members = byManager.get(managerId) ?? [];
         return members.map((member) => ({
-          ...member,
+          id: member.id,
+          companyId: member.companyId,
+          name: member.name,
+          role: member.role,
+          status: member.status,
           reports: build(member.id),
         }));
       };

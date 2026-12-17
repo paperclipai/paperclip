@@ -1107,8 +1107,7 @@ function StreamlinedIssuesList({
     const map = new Map<string, string>();
     for (const project of projects ?? []) {
       const defaultWorkspaceId =
-        project.executionWorkspacePolicy?.defaultProjectWorkspaceId
-        ?? project.primaryWorkspace?.id
+        project.primaryWorkspace?.id
         ?? null;
       if (defaultWorkspaceId) map.set(project.id, defaultWorkspaceId);
     }

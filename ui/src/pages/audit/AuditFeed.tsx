@@ -417,11 +417,17 @@ export function AuditFeed({
       from: filters.from,
       to: filters.to,
     }),
-    queryFn: ({ pageParam }) =>
-      auditApi.listAgentActions(companyId, { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined }),
+    queryFn: ({ pageParam, signal }) =>
+      auditApi.listAgentActions(
+        companyId,
+        { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined },
+        { signal },
+      ),
     enabled: Boolean(companyId) && !boardAccessPendingForPrivileged && !clientPermissionDenied,
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     // The shared retry policy already covers this: a 403 never retries, a
     // transient failure pauses across an outage and retries with backoff.
   });

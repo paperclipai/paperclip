@@ -2,18 +2,27 @@ import { canActorReadAssetContent } from "../services/asset-content-access.js";
 import {
   AssetCacheBypassError,
   AssetCacheClientAbortedError,
+  formatAssetEtagToken,
   getAssetContentCache,
   hasValidAssetSha256Etag,
   isCacheableAssetObjectKey,
+  isResizableRasterContentType,
   matchesIfNoneMatch,
   MAX_CACHEABLE_ASSET_BYTES,
+  readBoundedStreamBuffer,
+  tryResizeRasterAssetImage,
 } from "../services/asset-content-cache.js";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import createDOMPurify from "dompurify";
 import { JSDOM } from "jsdom";
 import type { Db } from "@paperclipai/db";
-import { ASSET_NAMESPACE_RULE, createAssetImageMetadataSchema } from "@paperclipai/shared";
+import {
+  ASSET_NAMESPACE_RULE,
+  createAssetImageMetadataSchema,
+  resolveAssetThumbnailSize,
+  type AssetThumbnailSize,
+} from "@paperclipai/shared";
 import type { StorageService } from "../storage/types.js";
 import { assetService, logActivity } from "../services/index.js";
 import {
@@ -389,6 +398,26 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
   }
 
+  function parseThumbnailSizeQuery(
+    raw: unknown,
+  ): { ok: true; size: AssetThumbnailSize | null } | { ok: false } {
+    if (raw === undefined) return { ok: true, size: null };
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof value !== "string") return { ok: false };
+    const trimmed = value.trim();
+    if (!trimmed) return { ok: true, size: null };
+    if (!/^\d+$/.test(trimmed)) return { ok: false };
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) return { ok: false };
+    return { ok: true, size: resolveAssetThumbnailSize(parsed) };
+  }
+
+  function isRecordAssetObjectKey(objectKey: string | null | undefined): boolean {
+    if (typeof objectKey !== "string" || !objectKey) return false;
+    const parts = objectKey.split("/");
+    return Boolean(parts[0]) && parts[1] === "assets" && parts[2] === "records" && Boolean(parts[3]) && parts.length >= 5;
+  }
+
   router.get("/assets/:assetId/content", async (req, res, next) => {
     const assetId = req.params.assetId as string;
     const asset = await getAccessibleResource(req, res, svc.getById(assetId), "Asset not found");
@@ -397,17 +426,35 @@ export function assetRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Asset not found" }); return;
     }
 
+    const parsedSize = parseThumbnailSizeQuery(req.query.size);
+    if (!parsedSize.ok) {
+      res.status(400).json({ error: "Invalid size query parameter" });
+      return;
+    }
+
     // Use the persisted size only after resource authorization. Single ranges
     // keep saved API text pages bounded all the way to disk or object storage.
-    const rawRange = req.headers.range;
-    const rangeSyntax = rawRange && /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
-    const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
-    const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
     const validSha256Etag = hasValidAssetSha256Etag(asset.sha256);
     const cacheableBrandingOrAvatarAsset =
       validSha256Etag && isCacheableAssetObjectKey(asset.objectKey);
-    res.setHeader("Accept-Ranges", "bytes");
-    if (validSha256Etag) res.setHeader("ETag", `"${asset.sha256}"`);
+    const resizableRecordAsset = isRecordAssetObjectKey(asset.objectKey);
+    const effectiveThumbnailSize =
+      (cacheableBrandingOrAvatarAsset || resizableRecordAsset)
+      && parsedSize.size !== null
+      && isResizableRasterContentType(asset.contentType)
+      && asset.byteSize > 0
+      && asset.byteSize <= MAX_ATTACHMENT_BYTES
+        ? parsedSize.size
+        : null;
+    const rawRange = effectiveThumbnailSize !== null ? undefined : req.headers.range;
+    const rangeSyntax = rawRange && /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
+    const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
+    const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
+    const etagToken = validSha256Etag
+      ? formatAssetEtagToken(asset.sha256, effectiveThumbnailSize)
+      : null;
+    res.setHeader("Accept-Ranges", effectiveThumbnailSize !== null ? "none" : "bytes");
+    if (etagToken) res.setHeader("ETag", `"${etagToken}"`);
     if (rawRange && (!rangeSyntax || (!rangeSyntax[1] && !rangeSyntax[2])
       || (!emptyRead && (!Array.isArray(ranges) || ranges.length !== 1)))) {
       res.setHeader("Content-Range", `bytes */${asset.byteSize}`);
@@ -419,7 +466,8 @@ export function assetRoutes(db: Db, storage: StorageService) {
     if (
       !rawRange
       && cacheableBrandingOrAvatarAsset
-      && matchesIfNoneMatch(req.headers["if-none-match"], asset.sha256)
+      && etagToken
+      && matchesIfNoneMatch(req.headers["if-none-match"], etagToken)
     ) {
       const inlineSafe = isInlineSafeContentType(asset.contentType || "application/octet-stream");
       res.setHeader("Cache-Control", "private, no-cache");
@@ -429,6 +477,93 @@ export function assetRoutes(db: Db, storage: StorageService) {
       }
       res.status(304).end();
       return;
+    }
+
+    if (effectiveThumbnailSize !== null) {
+      const cacheKey = `${asset.companyId}:${asset.id}:${validSha256Etag ? asset.sha256 : "no-sha"}:s${effectiveThumbnailSize}`;
+      const requestAbort = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          requestAbort.abort();
+        }
+      };
+      res.on("close", onClose);
+      try {
+        const loaded = await contentCache.getOrCompute(
+          cacheKey,
+          asset.byteSize,
+          async (signal) => {
+            const object = await storage.getObject(asset.companyId, asset.objectKey, { signal });
+            if (object.contentLength !== undefined && object.contentLength > MAX_ATTACHMENT_BYTES) {
+              if (!object.stream.destroyed) object.stream.destroy();
+              throw new AssetCacheBypassError();
+            }
+            const sourceBuffer = await readBoundedStreamBuffer(
+              object.stream,
+              MAX_ATTACHMENT_BYTES,
+              signal,
+            );
+            const sourceContentType = asset.contentType || object.contentType || "application/octet-stream";
+            const sourceMatchesPersistedSize = sourceBuffer.byteLength === asset.byteSize;
+            const resized = await tryResizeRasterAssetImage(
+              sourceBuffer,
+              sourceContentType,
+              effectiveThumbnailSize,
+              signal,
+            );
+            if (resized) {
+              return {
+                body: resized.body,
+                contentType: resized.contentType,
+                cacheable:
+                  (cacheableBrandingOrAvatarAsset || (resizableRecordAsset && validSha256Etag))
+                  && sourceMatchesPersistedSize
+                  && resized.body.byteLength <= MAX_CACHEABLE_ASSET_BYTES,
+              };
+            }
+            return {
+              body: sourceBuffer,
+              contentType: sourceContentType,
+              cacheable:
+                cacheableBrandingOrAvatarAsset
+                && sourceMatchesPersistedSize
+                && sourceBuffer.byteLength <= MAX_CACHEABLE_ASSET_BYTES,
+            };
+          },
+          { signal: requestAbort.signal },
+        );
+        if (res.writableEnded || res.destroyed) {
+          return;
+        }
+        const responseContentType = loaded.contentType || asset.contentType || "application/octet-stream";
+        applyAssetContentHeaders(res, asset, {
+          responseContentType,
+          contentLength: loaded.body.byteLength,
+          allowPrivateRevalidation:
+            cacheableBrandingOrAvatarAsset
+            && (loaded.cached || loaded.body.byteLength === asset.byteSize),
+        });
+        if (req.method === "HEAD") {
+          res.end();
+        } else {
+          res.end(loaded.body);
+        }
+        return;
+      } catch (err) {
+        if (err instanceof AssetCacheClientAbortedError || res.writableEnded || res.destroyed) {
+          return;
+        }
+        if (!(err instanceof AssetCacheBypassError)) {
+          next(err);
+          return;
+        }
+        res.setHeader("Accept-Ranges", "bytes");
+        if (validSha256Etag) {
+          res.setHeader("ETag", `"${asset.sha256}"`);
+        }
+      } finally {
+        res.off("close", onClose);
+      }
     }
 
     if (

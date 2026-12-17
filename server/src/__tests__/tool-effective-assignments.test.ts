@@ -850,5 +850,4 @@ describeDatabase("effective tool assignments", () => {
       `unexpected Seq Scan on latest-run index scan: ${JSON.stringify(latestRunPlan)}`,
     ).toBe(false);
   });
-
 });

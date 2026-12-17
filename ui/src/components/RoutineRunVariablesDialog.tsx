@@ -53,8 +53,7 @@ function buildInitialRunSelection(input: {
 
 function defaultProjectWorkspaceIdForProject(project: Project | null | undefined) {
   if (!project) return null;
-  return project.executionWorkspacePolicy?.defaultProjectWorkspaceId
-    ?? project.workspaces?.find((workspace) => workspace.isPrimary)?.id
+  return project.workspaces?.find((workspace) => workspace.isPrimary)?.id
     ?? project.workspaces?.[0]?.id
     ?? null;
 }

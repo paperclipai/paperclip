@@ -19,7 +19,13 @@ import {
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
 import { normalizeKey } from "../identifiers.js";
-import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
+import { isCompanyManagedProfile } from "./native-assignment.js";
+import { createRequestPromiseMemo } from "../../../lib/request-promise-memo.js";
+import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, createProfileCatalogStats, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
+
+const coalesceListProfiles = createRequestPromiseMemo<Db, ToolProfileWithDetails[]>({
+  shouldCache: () => false,
+});
 
 function groupByProfile<T extends { profileId: string }>(rows: T[]) {
   const groups = new Map<string, T[]>();
@@ -55,8 +61,6 @@ export function createToolProfileService(db: Db, now: () => Date) {
       bindings,
       catalog,
       companyAgents,
-      applications,
-      connections,
     ] = await Promise.all([
       dbClient
         .select()
@@ -94,14 +98,6 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .select({ id: agents.id })
         .from(agents)
         .where(eq(agents.companyId, profile.companyId)),
-      dbClient
-        .select({ id: toolApplications.id, name: toolApplications.name })
-        .from(toolApplications)
-        .where(eq(toolApplications.companyId, profile.companyId)),
-      dbClient
-        .select({ id: toolConnections.id, name: toolConnections.name })
-        .from(toolConnections)
-        .where(eq(toolConnections.companyId, profile.companyId)),
     ]);
     return buildProfileDetails({
       profile,
@@ -109,12 +105,6 @@ export function createToolProfileService(db: Db, now: () => Date) {
       bindings,
       catalog,
       agentIds: companyAgents.map((agent) => agent.id),
-      applicationsById: new Map(
-        applications.map((application) => [application.id, application]),
-      ),
-      connectionsById: new Map(
-        connections.map((connection) => [connection.id, connection]),
-      ),
     });
   }
 
@@ -411,7 +401,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         defaultAction: toolProfiles.defaultAction,
         createdAt: toolProfiles.createdAt,
         newToolsReviewedAt: toolProfiles.newToolsReviewedAt,
-      }).from(toolProfiles).where(eq(toolProfiles.companyId, companyId)).orderBy(desc(toolProfiles.updatedAt));
+      }).from(toolProfiles).where(and(eq(toolProfiles.companyId, companyId), isCompanyManagedProfile)).orderBy(desc(toolProfiles.updatedAt));
       if (!profiles.length) return [];
       const ids = profiles.map(profile => profile.id);
       const [entryGroups, bindings, catalog, companyAgents] = await Promise.all([
@@ -442,7 +432,9 @@ export function createToolProfileService(db: Db, now: () => Date) {
       }
       const bindingsByProfile = groupByProfile(bindings);
       const agentIds = companyAgents.map(agent => agent.id);
+      const agentIdSet = new Set(agentIds);
       const getCatalogById = createCatalogById(catalog);
+      const getCatalogStats = createProfileCatalogStats(catalog);
       return profiles.map((profile, index) => {
         const { id, name, status, updatedAt } = profile;
         const entries = entriesByProfile[index];
@@ -450,97 +442,56 @@ export function createToolProfileService(db: Db, now: () => Date) {
         return {
           id, name, status, updatedAt,
           newToolsPendingCount: countPendingNewToolsForProfile({ profile, entries, catalog, catalogById: getCatalogById }),
-          summary: summarizeProfile({ profile, entries, bindings, catalog, agentIds }),
+          summary: summarizeProfile({
+            profile,
+            entries,
+            bindings,
+            catalog,
+            catalogStats: getCatalogStats,
+            agentIds,
+            agentIdSet,
+          }),
         };
       });
     },
 
-    listProfiles: async (
-      companyId: string,
-    ): Promise<ToolProfileWithDetails[]> => {
-      const profiles = await db
-        .select()
-        .from(toolProfiles)
-        .where(eq(toolProfiles.companyId, companyId))
-        .orderBy(desc(toolProfiles.updatedAt));
-      if (profiles.length === 0) return [];
-      const profileIds = profiles.map((profile) => profile.id);
-      const [
-        entries,
-        bindings,
-        catalog,
-        companyAgents,
-        applications,
-        connections,
-      ] = await Promise.all([
-        db
+    listProfiles: (companyId: string): Promise<ToolProfileWithDetails[]> =>
+      coalesceListProfiles(db, companyId, async () => {
+        const profiles = await db
           .select()
-          .from(toolProfileEntries)
-          .where(
-            and(
-              eq(toolProfileEntries.companyId, companyId),
-              inArray(toolProfileEntries.profileId, profileIds),
-            ),
-          )
-          .orderBy(asc(toolProfileEntries.createdAt), asc(toolProfileEntries.id)),
-        db
-          .select()
-          .from(toolProfileBindings)
-          .where(
-            and(
-              eq(toolProfileBindings.companyId, companyId),
-              inArray(toolProfileBindings.profileId, profileIds),
-            ),
-          )
-          .orderBy(
-            asc(toolProfileBindings.priority),
-            asc(toolProfileBindings.createdAt),
-          ),
-        db
-          .select(profileCatalogColumns)
-          .from(toolCatalogEntries)
-          .where(
-            and(
-              eq(toolCatalogEntries.companyId, companyId),
-              eq(toolCatalogEntries.status, "active"),
-            ),
-          ),
-        db
-          .select({ id: agents.id })
-          .from(agents)
-          .where(eq(agents.companyId, companyId)),
-        db
-          .select({ id: toolApplications.id, name: toolApplications.name })
-          .from(toolApplications)
-          .where(eq(toolApplications.companyId, companyId)),
-        db
-          .select({ id: toolConnections.id, name: toolConnections.name })
-          .from(toolConnections)
-          .where(eq(toolConnections.companyId, companyId)),
-      ]);
-      const entriesByProfile = groupByProfile(entries);
-      const bindingsByProfile = groupByProfile(bindings);
-      const agentIds = companyAgents.map((agent) => agent.id);
-      const applicationsById = new Map(
-        applications.map((application) => [application.id, application]),
-      );
-      const connectionsById = new Map(
-        connections.map((connection) => [connection.id, connection]),
-      );
-      const getCatalogById = createCatalogById(catalog);
-      return profiles.map((profile) =>
-        buildProfileDetails({
+          .from(toolProfiles)
+          .where(and(eq(toolProfiles.companyId, companyId), isCompanyManagedProfile))
+          .orderBy(desc(toolProfiles.updatedAt));
+        if (profiles.length === 0) return [];
+        const profileIds = profiles.map((profile) => profile.id);
+        const [entries, bindings, catalog, companyAgents] = await Promise.all([
+          db.select().from(toolProfileEntries)
+            .where(and(eq(toolProfileEntries.companyId, companyId), inArray(toolProfileEntries.profileId, profileIds)))
+            .orderBy(asc(toolProfileEntries.createdAt), asc(toolProfileEntries.id)),
+          db.select().from(toolProfileBindings)
+            .where(and(eq(toolProfileBindings.companyId, companyId), inArray(toolProfileBindings.profileId, profileIds)))
+            .orderBy(asc(toolProfileBindings.priority), asc(toolProfileBindings.createdAt)),
+          db.select(profileCatalogColumns).from(toolCatalogEntries)
+            .where(and(eq(toolCatalogEntries.companyId, companyId), eq(toolCatalogEntries.status, "active"))),
+          db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId)),
+        ]);
+        const entriesByProfile = groupByProfile(entries);
+        const bindingsByProfile = groupByProfile(bindings);
+        const agentIds = companyAgents.map((agent) => agent.id);
+        const agentIdSet = new Set(agentIds);
+        const getCatalogById = createCatalogById(catalog);
+        const getCatalogStats = createProfileCatalogStats(catalog);
+        return profiles.map((profile) => buildProfileDetails({
           profile,
           entries: entriesByProfile.get(profile.id) ?? [],
           bindings: bindingsByProfile.get(profile.id) ?? [],
           catalog,
           catalogById: getCatalogById,
+          catalogStats: getCatalogStats,
           agentIds,
-          applicationsById,
-          connectionsById,
-        }),
-      );
-    },
+          agentIdSet,
+        }));
+      }),
 
     createProfile: async (
       companyId: string,

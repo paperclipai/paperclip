@@ -1,0 +1,319 @@
+// @vitest-environment jsdom
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Issue } from "@paperclipai/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { accessApi } from "@/api/access";
+import { agentsApi } from "@/api/agents";
+import { authApi } from "@/api/auth";
+import { instanceSettingsApi } from "@/api/instanceSettings";
+import { issuesApi } from "@/api/issues";
+import { projectsApi } from "@/api/projects";
+import { queryKeys } from "@/lib/queryKeys";
+import { IssueProperties } from "./IssueProperties";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let mockPanelVisible = true;
+
+vi.mock("@/context/PanelContext", () => ({
+  usePanel: () => ({ panelVisible: mockPanelVisible }),
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: "company-1",
+    selectedCompany: { id: "company-1", name: "Acme", issuePrefix: "ABC" },
+  }),
+}));
+
+vi.mock("@/context/SidebarContext", () => ({
+  useSidebar: () => ({ isMobile: false }),
+}));
+
+vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({
+  useStreamlinedUiEnabled: () => ({ enabled: false }),
+}));
+
+vi.mock("@/hooks/useWorkspaceIsolationControls", () => ({
+  useWorkspaceIsolationControls: () => ({ visible: false }),
+}));
+
+vi.mock("@/hooks/useCloudInstance", () => ({
+  useCloudInstance: () => ({ isCloud: false }),
+}));
+
+vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
+  useCloudHarnessPolicy: () => ({ policy: null }),
+}));
+
+vi.mock("@/hooks/useProjectOrder", () => ({
+  useProjectOrder: ({ projects }: { projects: unknown[] }) => ({ orderedProjects: projects }),
+}));
+
+vi.mock("@/hooks/useIssueWorkProducts", () => ({
+  useIssueWorkProducts: () => ({ data: [], isError: false, refetch: vi.fn() }),
+}));
+
+vi.mock("@/hooks/useRetryNowMutation", () => ({
+  useRetryNowMutation: () => ({ mutate: vi.fn(), isPending: false }),
+}));
+
+vi.mock("./IssuePropertiesPlansTab", () => ({
+  IssuePropertiesPlansTab: () => <div data-testid="plans-tab-stub">Plans tab</div>,
+}));
+
+vi.mock("./IssuePropertiesArtifactsTab", () => ({
+  IssuePropertiesArtifactsTab: () => <div data-testid="artifacts-tab-stub">Artifacts tab</div>,
+}));
+
+vi.mock("./context-usage-row", () => ({
+  IssueContextUsageRow: () => null,
+}));
+
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: {
+    getExperimental: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/auth", () => ({
+  authApi: {
+    getSession: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    list: vi.fn(),
+    runtimeState: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/projects", () => ({
+  projectsApi: {
+    list: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/issues", () => ({
+  issuesApi: {
+    listAcceptedPlanDecompositions: vi.fn(),
+    listAttachments: vi.fn(),
+    listDocuments: vi.fn(),
+    listLabels: vi.fn(),
+    list: vi.fn(),
+    getDocument: vi.fn(),
+  },
+}));
+
+function makeIssue(overrides: Partial<Issue> = {}): Issue {
+  return {
+    id: "issue-uuid-1",
+    identifier: "ABC-123",
+    companyId: "company-1",
+    title: "Test task",
+    description: null,
+    status: "in_progress",
+    workMode: "standard",
+    priority: "medium",
+    projectId: null,
+    parentId: null,
+    assigneeAgentId: "agent-1",
+    assigneeUserId: null,
+    executionRunId: null,
+    issueNumber: 123,
+    requestDepth: 0,
+    documentSummaries: [],
+    legacyPlanDocument: null,
+    createdAt: new Date("2026-01-01T00:00:00Z"),
+    updatedAt: new Date("2026-01-01T00:00:00Z"),
+    ...overrides,
+  } as Issue;
+}
+
+let container: HTMLDivElement;
+let root: Root;
+let queryClient: QueryClient;
+
+beforeEach(() => {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  });
+  mockPanelVisible = true;
+  vi.clearAllMocks();
+  vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
+    enableClassicTaskInterface: false,
+    enableManagedSandboxOnly: true,
+  } as Awaited<ReturnType<typeof instanceSettingsApi.getExperimental>>);
+  vi.mocked(authApi.getSession).mockResolvedValue(null);
+  vi.mocked(agentsApi.list).mockResolvedValue([]);
+  vi.mocked(agentsApi.runtimeState).mockResolvedValue({
+    agentId: "agent-1",
+    companyId: "company-1",
+    adapterType: "claude_local",
+    sessionId: null,
+    stateJson: {},
+    lastRunId: null,
+    lastRunStatus: null,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalCachedInputTokens: 0,
+    totalCostCents: 0,
+    lastError: null,
+    createdAt: new Date("2026-01-01T00:00:00Z"),
+    updatedAt: new Date("2026-01-01T00:00:00Z"),
+  } as Awaited<ReturnType<typeof agentsApi.runtimeState>>);
+  vi.mocked(accessApi.listUserDirectory).mockResolvedValue({ users: [] } as Awaited<ReturnType<typeof accessApi.listUserDirectory>>);
+  vi.mocked(projectsApi.list).mockResolvedValue([]);
+  vi.mocked(issuesApi.listAcceptedPlanDecompositions).mockResolvedValue([]);
+  vi.mocked(issuesApi.listAttachments).mockResolvedValue([]);
+  vi.mocked(issuesApi.listDocuments).mockResolvedValue([]);
+  vi.mocked(issuesApi.listLabels).mockResolvedValue([]);
+  vi.mocked(issuesApi.list).mockResolvedValue([]);
+  vi.mocked(issuesApi.getDocument).mockResolvedValue(null as unknown as Awaited<ReturnType<typeof issuesApi.getDocument>>);
+});
+
+afterEach(async () => {
+  await act(async () => {
+    root.unmount();
+    queryClient.clear();
+  });
+  container.remove();
+});
+
+async function flush() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+}
+
+describe("IssueProperties lazy query gating", () => {
+  it("skips accepted-plan-decompositions on a planless task", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(issuesApi.listAcceptedPlanDecompositions).not.toHaveBeenCalled();
+  });
+
+  it("skips pane-tab queries when sidePanelContentOnly is true", async () => {
+    const issueWithPlan = makeIssue({
+      documentSummaries: [{ key: "plan", title: "Plan", format: "markdown", latestRevisionNumber: 1, updatedAt: new Date("2026-01-01T00:00:00Z") } as never],
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={issueWithPlan} onUpdate={vi.fn()} sidePanelContentOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(issuesApi.listAcceptedPlanDecompositions).not.toHaveBeenCalled();
+    expect(issuesApi.listAttachments).not.toHaveBeenCalled();
+  });
+
+  it("fetches accepted-plan-decompositions when owning pane tabs on a task with a plan, and defers runtime-state while the Plan tab is active", async () => {
+    const issueWithPlan = makeIssue({
+      documentSummaries: [{ key: "plan", title: "Plan", format: "markdown", latestRevisionNumber: 1, updatedAt: new Date("2026-01-01T00:00:00Z") } as never],
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={issueWithPlan} onUpdate={vi.fn()} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(issuesApi.listAcceptedPlanDecompositions).toHaveBeenCalledTimes(1);
+    expect(agentsApi.runtimeState).not.toHaveBeenCalled();
+  });
+
+  it("defers assignee runtime-state while panelVisible is false and fetches once visible", async () => {
+    mockPanelVisible = false;
+    const renderProps = () => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} sidePanelContentOnly />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    await act(async () => {
+      root.render(renderProps());
+    });
+    await flush();
+
+    expect(agentsApi.runtimeState).not.toHaveBeenCalled();
+
+    mockPanelVisible = true;
+    await act(async () => {
+      root.render(renderProps());
+    });
+    await flush();
+
+    expect(agentsApi.runtimeState).toHaveBeenCalledTimes(1);
+    expect(agentsApi.runtimeState).toHaveBeenCalledWith("agent-1", "company-1");
+  });
+
+  it("fetches assignee runtime-state when rendered inline even if panelVisible is false", async () => {
+    mockPanelVisible = false;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} inline sidePanelContentOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(agentsApi.runtimeState).toHaveBeenCalledTimes(1);
+    expect(agentsApi.runtimeState).toHaveBeenCalledWith("agent-1", "company-1");
+  });
+
+  it("keeps the Plan tab reachable when cached accepted plan decompositions exist without a plan document", async () => {
+    queryClient.setQueryData(queryKeys.issues.acceptedPlanDecompositions("issue-uuid-1"), [
+      { id: "decomp-1", sourceIssueId: "issue-uuid-1", children: [] },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="plans-tab-stub"]')).not.toBeNull();
+  });
+});

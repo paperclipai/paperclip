@@ -10,7 +10,11 @@ import { seedIssueChatBootstrap, type IssueChatBootstrapEntry } from "@/lib/issu
 import { queryKeys } from "@/lib/queryKeys";
 import { CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS, resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import { usePreloadTaskChats } from "./usePreloadTaskChats";
-import { useRecentTaskOpenWarmup, type RecentTaskOpenWarmupTask } from "./useRecentTaskOpenWarmup";
+import {
+  isTaskFocusedWarmupRoute,
+  useRecentTaskOpenWarmup,
+  type RecentTaskOpenWarmupTask,
+} from "./useRecentTaskOpenWarmup";
 
 const chatBootstrap = vi.hoisted(() => vi.fn());
 vi.mock("@/api/issues", () => ({ issuesApi: { chatBootstrap } }));
@@ -42,16 +46,16 @@ let root: Root;
 let queryClient: QueryClient;
 let visibility: DocumentVisibilityState;
 
-function Probe(props: { companyId: string | null; userId: string | null; tasks: RecentTaskOpenWarmupTask[]; navigationKey?: string }) {
+function Probe(props: { companyId: string | null; userId: string | null; tasks: RecentTaskOpenWarmupTask[]; navigationKey?: string; enabled?: boolean }) {
   useRecentTaskOpenWarmup(props);
   return null;
 }
 
-function render(props: { companyId?: string | null; userId?: string | null; tasks: RecentTaskOpenWarmupTask[]; navigationKey?: string }) {
+function render(props: { companyId?: string | null; userId?: string | null; tasks: RecentTaskOpenWarmupTask[]; navigationKey?: string; enabled?: boolean }) {
   act(() => {
     root.render(
       <QueryClientProvider client={queryClient}>
-        <Probe companyId={props.companyId === undefined ? "company-1" : props.companyId} userId={props.userId ?? "user-1"} tasks={props.tasks} navigationKey={props.navigationKey} />
+        <Probe companyId={props.companyId === undefined ? "company-1" : props.companyId} userId={props.userId ?? "user-1"} tasks={props.tasks} navigationKey={props.navigationKey} enabled={props.enabled} />
       </QueryClientProvider>,
     );
   });
@@ -373,5 +377,198 @@ describe("useRecentTaskOpenWarmup", () => {
     expect(maxConcurrent).toBe(1);
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-3", "id-4"]);
+  });
+
+  it("latches usePreloadTaskChats per company within a mounted list so in-place view/expansion reshuffles do not re-fire chat-bootstrap", async () => {
+    function ListProbe({ companyId, listTasks, ready }: { companyId: string; listTasks: RecentTaskOpenWarmupTask[]; ready: boolean }) {
+      usePreloadTaskChats(companyId, listTasks, ready);
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ListProbe companyId="company-1" listTasks={tasks(10)} ready />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    const reshuffled = [tasks(15)[0]!, tasks(15)[10]!, tasks(15)[11]!, tasks(15)[12]!, ...tasks(10).slice(1, 7)];
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ListProbe companyId="company-1" listTasks={reshuffled} ready />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ListProbe companyId="company-2" listTasks={[tasks(15)[13]!, tasks(15)[14]!]} ready />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![0]).toBe("company-2");
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-13", "id-14"]);
+  });
+
+  it("does not re-fire sidebar Recents chat-bootstrap on route/tab hops when companyId, userId, and topTasksKey are unchanged", async () => {
+    const recentTasks = tasks(10);
+    const pageTasks = tasks(20).slice(10);
+
+    function PageList() {
+      usePreloadTaskChats("company-1", pageTasks, true);
+      return null;
+    }
+
+    function AppShell({ navigationKey, showList }: { navigationKey: string; showList: boolean }) {
+      useRecentTaskOpenWarmup({ companyId: "company-1", userId: "user-1", tasks: recentTasks, navigationKey });
+      return showList ? <PageList /> : null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AppShell navigationKey="/ACME/issues" showList />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AppShell navigationKey="/ACME/projects/proj-1/overview" showList={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AppShell navigationKey="/ACME/projects/proj-1/budget" showList={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.now() + 45_000);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AppShell navigationKey="/ACME/projects/proj-1/tasks" showList={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a failed sidebar Recents warmup on the next navigation within five minutes", async () => {
+    chatBootstrap.mockRejectedValueOnce(new Error("offline"));
+    render({ tasks: tasks(2), navigationKey: "/ACME/inbox" });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    render({ tasks: tasks(2), navigationKey: "/ACME/dashboard" });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryData([...queryKeys.issues.detail("PAP-0"), "core"])).toMatchObject({ id: "id-0" });
+  });
+
+  it("suppresses background chat-bootstrap and task-detail code warming when enabled is false, and warms once enabled", async () => {
+    const painted = vi.fn();
+    window.addEventListener(TASK_COLLECTION_PAINTED_EVENT, painted);
+    try {
+      render({ tasks: tasks(4), navigationKey: "/ACME/agents/agent-1/permissions", enabled: false });
+      await settle();
+      expect(chatBootstrap).not.toHaveBeenCalled();
+      expect(painted).not.toHaveBeenCalled();
+
+      render({ tasks: tasks(4), navigationKey: "/ACME/records/marketing/campaigns", enabled: false });
+      await settle();
+      expect(chatBootstrap).not.toHaveBeenCalled();
+      expect(painted).not.toHaveBeenCalled();
+
+      render({ tasks: tasks(4), navigationKey: "/ACME/issues", enabled: true });
+      await settle();
+      expect(chatBootstrap).toHaveBeenCalledTimes(1);
+      expect(painted).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(TASK_COLLECTION_PAINTED_EVENT, painted);
+    }
+  });
+
+  it("automatically gates non-task navigationKey routes even when enabled is omitted (default sidebar path)", async () => {
+    render({ tasks: tasks(4), navigationKey: "/ACME/agents/agent-1/permissions" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    render({ tasks: tasks(4), navigationKey: "/ACME/records/marketing/campaigns" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    render({ tasks: tasks(4), navigationKey: "/ACME/issues?view=mine" });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it("gates automatic sidebar warmup strictly to task-focused routes", () => {
+    for (const path of [
+      "/issues",
+      "/issues/ACME-1",
+      "/ACME/issues",
+      "/ACME/issues/ACME-1",
+      "/tasks",
+      "/ACME/tasks",
+      "/inbox",
+      "/ACME/inbox/mine",
+      "/chats",
+      "/ACME/chats/agent-1",
+      "/dashboard",
+      "/ACME/dashboard/live",
+      "/decisions",
+      "/ACME/decisions/queues/approvals",
+    ]) {
+      expect(isTaskFocusedWarmupRoute(path), path).toBe(true);
+    }
+
+    for (const path of [
+      "/",
+      "/ACME",
+      "/agents/agent-1/permissions",
+      "/ACME/agents/agent-1/permissions",
+      "/skills/skill-1",
+      "/ACME/skills/skill-1",
+      "/company/settings",
+      "/ACME/company/settings/connections",
+      "/settings",
+      "/records/marketing/campaigns",
+      "/ACME/records/marketing/deliverables",
+      "/activity/runs",
+      "/ACME/activity",
+      "/ACME/audit",
+      "/costs",
+      "/ACME/costs",
+      "/artifacts",
+      "/ACME/artifacts",
+      "/apps",
+      "/ACME/apps/app-1",
+      "/routines",
+      "/ACME/routines/routine-1",
+      "/org",
+      "/ACME/org",
+    ]) {
+      expect(isTaskFocusedWarmupRoute(path), path).toBe(false);
+    }
   });
 });

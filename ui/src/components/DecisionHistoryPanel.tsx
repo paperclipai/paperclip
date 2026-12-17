@@ -49,12 +49,18 @@ export function DecisionHistoryPanel({
   const projects = useQuery({ queryKey: queryKeys.projects.list(companyId), queryFn: () => projectsApi.list(companyId) });
   const history = useInfiniteQuery({
     queryKey: [...queryKeys.attention(companyId), "history", { search, outcome, agentId, projectId, sort, scope }],
-    queryFn: ({ pageParam }) => attentionApi.history(companyId, {
-      search, agentId, projectId, sort, scope, cursor: pageParam, limit: 40,
-      ...(outcome === HANDLED_FOR_ME ? { handledForMe: true } : { outcome }),
-    }),
+    queryFn: ({ pageParam, signal }) => attentionApi.history(
+      companyId,
+      {
+        search, agentId, projectId, sort, scope, cursor: pageParam, limit: 40,
+        ...(outcome === HANDLED_FOR_ME ? { handledForMe: true } : { outcome }),
+      },
+      { signal },
+    ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.nextCursor ?? undefined,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const historyView = useQueryView(history);
   const waiting = historyView.kind === "loading" || historyView.kind === "reconnecting";

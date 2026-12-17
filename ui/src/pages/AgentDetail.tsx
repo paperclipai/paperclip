@@ -23,7 +23,6 @@ import {
   type AgentPermissionUpdate,
 } from "../api/agents";
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
-import { companySkillsApi } from "../api/companySkills";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
@@ -39,6 +38,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { AGENT_DETAIL_STALE_TIME_MS, agentDetailQueryKey, fetchAgentDetailWithAliases } from "../lib/agent-detail-query";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
@@ -139,6 +139,7 @@ import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenial
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { RunnerInspector } from "../components/RunnerInspector";
 import { HoneycombRunLink } from "../components/HoneycombRunLink";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
   ProviderTraceStatusBadge,
   runRequestedProviderTrace,
@@ -160,8 +161,12 @@ import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
+  agentOverviewActivitySummaryQueryOptions,
+  agentOverviewCompanySkillsCacheQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
+  agentOverviewSkillsSnapshotQueryOptions,
   selectAgentOverviewRecentIssues,
+  selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
@@ -278,7 +283,7 @@ function setsEqual<T>(left: Set<T>, right: Set<T>) {
   return true;
 }
 
-function runMetrics(run: HeartbeatRun) {
+export function runMetrics(run: HeartbeatRun) {
   const usage = (run.usageJson ?? null) as Record<string, unknown> | null;
   const result = (run.resultJson ?? null) as Record<string, unknown> | null;
   const usageUnavailable = hasUnavailableProviderAccounting(result);
@@ -290,8 +295,7 @@ function runMetrics(run: HeartbeatRun) {
     "cached_input_tokens",
     "cache_read_input_tokens",
   );
-  const cost =
-    visibleRunCostUsd(usage, result);
+  const cost = visibleRunCostUsd(usage, result);
   const provider = asNonEmptyString(usage?.provider) ?? null;
   const model = asNonEmptyString(usage?.model) ?? null;
   return {
@@ -313,7 +317,6 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
 }
 
 const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);
-const OVERVIEW_ACTIVITY_LIMIT = 200;
 
 function agentViewDescription(view: AgentDetailView, name: string): string | null {
   switch (view) {
@@ -375,8 +378,7 @@ export function AgentDetail() {
               ? "configuration"
               : activeView;
   const needsOverviewData = activeView === "overview";
-  const needsRunData = activeView === "run-detail";
-  const shouldLoadHeartbeats = needsOverviewData || needsRunData;
+  const shouldLoadHeartbeats = needsOverviewData || activeView === "run-detail";
   const [configDirty, setConfigDirty] = useState(false);
   const [configSaving, setConfigSaving] = useState(false);
   const [configSaveVersion, setConfigSaveVersion] = useState(0);
@@ -401,13 +403,14 @@ export function AgentDetail() {
     return confirmAgentConfigNavigation(configDirty);
   }, [activeView, configDirty, configSaving]);
   const agentQuery = useQuery<AgentDetailRecord>({
-    queryKey: [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null],
-    queryFn: () => agentsApi.get(routeAgentRef, lookupCompanyId),
+    queryKey: agentDetailQueryKey(routeAgentRef, lookupCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, routeAgentRef, lookupCompanyId),
     enabled: canFetchAgent,
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);
-  const lifecycle = useAgentLifecycleStatus(agent);
+  const lifecycle = useAgentLifecycleStatus(agent, { initialDataUpdatedAt: agentQuery.dataUpdatedAt });
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
   const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
   const handleLegacyTabChange = useCallback((next: string) => {
@@ -513,7 +516,6 @@ export function AgentDetail() {
     agentDetailHeartbeatsQueryOptions({
       companyId: resolvedCompanyId,
       agentId: agent?.id,
-      needsRunData,
       enabled: shouldLoadHeartbeats,
     }),
   );
@@ -532,17 +534,19 @@ export function AgentDetail() {
     enabled: !!resolvedCompanyId && needsOverviewData,
   });
 
-  const { data: skillSnapshot } = useQuery({
-    queryKey: queryKeys.agents.skills(resolvedAgentId ?? "__none__"),
-    queryFn: () => agentsApi.skills(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedCompanyId && resolvedAgentId && needsOverviewData),
-  });
+  const { data: skillSnapshot } = useQuery(
+    agentOverviewSkillsSnapshotQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
 
-  const { data: overviewCompanySkills } = useQuery({
-    queryKey: queryKeys.companySkills.list(resolvedCompanyId ?? "__none__"),
-    queryFn: () => companySkillsApi.list(resolvedCompanyId!),
-    enabled: Boolean(resolvedCompanyId && needsOverviewData),
-  });
+  const { data: overviewCompanySkills } = useQuery(
+    agentOverviewCompanySkillsCacheQueryOptions({
+      companyId: resolvedCompanyId,
+    }),
+  );
 
   const assignedIssues = useMemo(
     () => selectAgentOverviewRecentIssues(allIssues),
@@ -576,10 +580,10 @@ export function AgentDetail() {
     }
   };
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
-  const overviewSkillNames = useMemo(() => {
-    const namesByKey = new Map((overviewCompanySkills ?? []).map((skill) => [skill.key, skill.name]));
-    return (skillSnapshot?.desiredSkills ?? []).map((key) => namesByKey.get(key) ?? key);
-  }, [overviewCompanySkills, skillSnapshot?.desiredSkills]);
+  const overviewSkillNames = useMemo(
+    () => selectAgentOverviewSkillNames(skillSnapshot, overviewCompanySkills),
+    [overviewCompanySkills, skillSnapshot],
+  );
   const mobileLiveRun = useMemo(
     () => (heartbeats ?? []).find((r) => r.status === "running" || r.status === "queued") ?? null,
     [heartbeats],
@@ -1510,14 +1514,20 @@ export function AgentOverview({
   });
   const creatorLabel = resolveAgentCreatorLabel(agent.createdByUserId, userDirectory.data?.users);
   const creatorFailed = hasHumanCreator && queryViewKind(userDirectory) === "error";
-  const activity = useQuery({
-    queryKey: [...queryKeys.activity(agent.companyId), "agent-overview", agent.id],
-    queryFn: () => activityApi.list(agent.companyId, { agentId: agent.id, limit: OVERVIEW_ACTIVITY_LIMIT }),
-  });
+  const activitySummary = useQuery(
+    agentOverviewActivitySummaryQueryOptions({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      enabled: true,
+    }),
+  );
   const now = Date.now();
   const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
   const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
-  const activityThisWeek = countSince(activity.data ?? [], weekAgo, OVERVIEW_ACTIVITY_LIMIT);
+  const activityThisWeek = {
+    count: activitySummary.data?.count ?? 0,
+    atLeast: Boolean(activitySummary.data?.capped),
+  };
   const runsThisWeek = countSince(runs, weekAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT);
   const recentFailures = countSince(runs, twoDaysAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, (run) => run.status === "failed");
   const budget = agent.budgetMonthlyCents ?? 0;
@@ -1528,7 +1538,7 @@ export function AgentOverview({
       <div className="grid grid-cols-1 gap-(--agent-detail-module-gap) sm:grid-cols-2 lg:grid-cols-4">
         <AgentMetricTile
           icon={ActivityIcon}
-          value={activity.isLoading ? "–" : formatWindowCount(activityThisWeek)}
+          value={activitySummary.isLoading ? "–" : formatWindowCount(activityThisWeek)}
           label="Activity"
           description="Events this week"
           to={agentDetailHref(agentRef, "activity")}
@@ -3379,6 +3389,16 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
   });
   const paperclipDeveloperMode =
     experimentalSettings?.enablePaperclipDeveloperMode === true;
+  const runToolbarSlotsResult = usePluginSlots({
+    slotTypes: ["toolbarButton"],
+    entityType: "run",
+    companyId: run.companyId,
+    enabled: Boolean(run.companyId),
+  });
+  const runToolbarSlots = runToolbarSlotsResult?.errorMessage
+    ? []
+    : (runToolbarSlotsResult?.slots ?? []);
+  const hasPluginHoneycombRunLink = runToolbarSlots.some((slot) => slot.id === "honeycomb-run-link");
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
@@ -3630,10 +3650,31 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
                 <Eye className="h-3.5 w-3.5 mr-1" />
                 Inspect run
               </Button>
-              <HoneycombRunLink
-                runId={run.id}
-                enabled={paperclipDeveloperMode && canUseProviderTrace}
-              />
+              {runToolbarSlots.map((slot) => (
+                <PluginSlotMount
+                  key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                  slot={slot}
+                  context={{
+                    companyId: run.companyId,
+                    entityType: "run",
+                    entityId: run.id,
+                  }}
+                  fallback={
+                    slot.id === "honeycomb-run-link" ? (
+                      <HoneycombRunLink
+                        runId={run.id}
+                        enabled={paperclipDeveloperMode && canUseProviderTrace}
+                      />
+                    ) : null
+                  }
+                />
+              ))}
+              {!hasPluginHoneycombRunLink ? (
+                <HoneycombRunLink
+                  runId={run.id}
+                  enabled={paperclipDeveloperMode && canUseProviderTrace}
+                />
+              ) : null}
               {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
                 <Button
                   variant="ghost"

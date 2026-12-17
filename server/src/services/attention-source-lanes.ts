@@ -499,10 +499,10 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions) {
     ]);
     const scheduledByRun = new Map(scheduled.map((run) => [run.id, run.limit]));
     const failedRows = [...exhausted, ...scheduled];
-    const newerRunProbes = failedRows.flatMap((row) => {
+    const newerRunProbes = exhausted.flatMap((row) => {
       if (scheduledByRun.has(row.id)) return [];
-      if ("providerResumed" in row && row.providerLimited && row.providerResumed) return [];
-      if ("settledProviderHold" in row && row.settledProviderHold) return [];
+      if (row.providerLimited && row.providerResumed) return [];
+      if (row.settledProviderHold) return [];
       return [{
         id: row.id,
         agentId: row.agentId,
@@ -616,12 +616,9 @@ async function loadReviewAndInteractionPreLane(
       || (!summaryOnly && canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"),
     ) || hasAgentParticipantReview;
 
-    const hasUnaddressedConfirmation = interactionRows.some(
-      (row) => row.kind === "request_confirmation" && row.addresseeAgentId === null,
-    );
-    const hasAgentAddressedConfirmation = interactionRows.some(
-      (row) => row.kind === "request_confirmation" && row.addresseeAgentId !== null,
-    );
+    const confirmationIssueIds = interactionRows
+      .filter((row) => row.kind === "request_confirmation")
+      .map((row) => row.issueId);
     const holdRunIds = recoveryRows.flatMap((row) =>
       row.cause === "native_provider_usage_limit"
       && typeof row.evidence?.runId === "string"
@@ -630,7 +627,7 @@ async function loadReviewAndInteractionPreLane(
         : [],
     );
 
-    const [companyAgentRows, initialSettledConfirmations, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
+    const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
       needsCompanyAgents
         ? readDb
             .select({
@@ -644,12 +641,8 @@ async function loadReviewAndInteractionPreLane(
             .from(agents)
             .where(eq(agents.companyId, companyId))
         : Promise.resolve([]),
-      hasUnaddressedConfirmation
-        ? loadNewestSettledConfirmationAt(
-            readDb,
-            companyId,
-            interactionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId),
-          )
+      confirmationIssueIds.length > 0
+        ? loadNewestSettledConfirmationAt(readDb, companyId, confirmationIssueIds)
         : Promise.resolve(new Map<string, Date>()),
       hasReviewsOrBlockedRoots
         ? readDb
@@ -670,6 +663,9 @@ async function loadReviewAndInteractionPreLane(
             .where(and(
               eq(approvals.companyId, companyId),
               sql`${approvals.status} IN ('pending', 'revision_requested')`,
+              fastBlockedRoots.length === 0
+                ? inUuidArray(issueApprovals.issueId, reviewIssueIds)
+                : undefined,
             ))
             .orderBy(asc(approvals.createdAt), asc(approvals.id))
         : Promise.resolve([] as Array<{ issueId: string; approvalId: string; status: string; createdAt: Date }>),
@@ -691,19 +687,6 @@ async function loadReviewAndInteractionPreLane(
     const boardInteractionRows = interactionRows.filter((row) =>
       row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId),
     );
-    let newestSettledConfirmationAt = initialSettledConfirmations;
-    if (!hasUnaddressedConfirmation && hasAgentAddressedConfirmation) {
-      const survivingConfirmationIssueIds = boardInteractionRows
-        .filter((row) => row.kind === "request_confirmation")
-        .map((row) => row.issueId);
-      if (survivingConfirmationIssueIds.length > 0) {
-        newestSettledConfirmationAt = await loadNewestSettledConfirmationAt(
-          readDb,
-          companyId,
-          survivingConfirmationIssueIds,
-        );
-      }
-    }
     const visibleInteractionRows = collapsePendingConfirmationsToNewest(
       boardInteractionRows,
       newestSettledConfirmationAt,
@@ -801,66 +784,67 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       fastBlockedRootsPromise,
     );
 
-    const sharedLivenessFactsPromise = reviewAndInteractionPrePromise.then((pre) => {
-      if (!includeAllSources || (pre.suspectReviewRows.length === 0 && pre.fastBlockedRoots.length === 0)) {
-        return null;
-      }
-      const hasExternalWaitSuspects = pre.suspectReviewRows.some(
-        (row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null,
-      );
-      return loadSharedAttentionLivenessFacts(readDb, companyId, {
-        loadActiveChatEndpoints: hasExternalWaitSuspects,
+    const sharedLivenessFactsPromise = includeAllSources
+      ? new Promise<Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>> | null>((resolve, reject) => {
+          let settled = false;
+          let remaining = 2;
+          const start = (loadActiveChatEndpoints: boolean) => {
+            if (settled) return;
+            settled = true;
+            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints }).then(resolve, reject);
+          };
+          const doneEmpty = () => { if (!settled && --remaining === 0) { settled = true; resolve(null); } };
+          const fail = (err: unknown) => { if (!settled) { settled = true; reject(err); } };
+          fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true) : doneEmpty(), fail);
+          reviewAndInteractionPrePromise.then((pre) => pre.suspectReviewRows.length > 0
+            ? start(pre.suspectReviewRows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null))
+            : doneEmpty(), fail);
+        })
+      : Promise.resolve(null);
+    // Avoid unhandled rejections when another lane fails or no consumer needs the bundle.
+    void sharedLivenessFactsPromise.catch(() => undefined);
+
+    const blockedLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
+      const shared = includeAllSources && pre.fastBlockedRoots.length > 0 ? await sharedLivenessFactsPromise : null;
+      return loadBlockedGraphLane(options, pre.fastBlockedRoots, {
+        activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
+        pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
+        livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], activeRecoveryActions: pre.activeRecoveryActionFacts,
+        agents: pre.preloadedAgents ?? [],
       });
     });
 
-    const blockedLanePromise = Promise.all([
-      reviewAndInteractionPrePromise,
-      sharedLivenessFactsPromise,
-    ]).then(([pre, shared]) =>
-      loadBlockedGraphLane(options, pre.fastBlockedRoots, {
-        activeRuns: shared?.activeRuns ?? [],
-        activeWakes: shared?.activeWakes ?? [],
-        pendingInteractions: pre.pendingInteractionFacts,
-        pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
-        livenessEscalationIssues: shared?.livenessEscalationIssues ?? [],
-        activeRecoveryActions: pre.activeRecoveryActionFacts,
-        agents: pre.preloadedAgents ?? [],
-      }),
-    );
-
     // Start review liveness as soon as the review pre-lane and shared liveness
     // facts complete, in parallel with blocker graph traversal and issue hydration.
-    const reviewAttentionLanePromise = Promise.all([
-      reviewAndInteractionPrePromise,
-      sharedLivenessFactsPromise,
-    ]).then(([pre, shared]) =>
-      pre.suspectReviewRows.length > 0
-        ? timing.time("lane_review_liveness", (setAttrs) => {
-            setAttrs({ "attention.read.review_liveness.input_count": pre.suspectReviewRows.length });
-            return issueService(readDb).listReviewAttention(companyId, pre.suspectReviewRows, readDb, {
-              traceSubPhase: timing.traceReviewLiveness,
-              preloaded: {
-                reviewIssues: pre.suspectReviewRows.map((row) => ({
-                  id: row.id, companyId: row.companyId, identifier: row.identifier, title: row.title,
-                  status: row.status, assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
-                  createdByAgentId: row.createdByAgentId, conversationAgentId: null, conversationUserId: null,
-                  conversationState: null, executionPolicy: row.executionPolicy, executionState: row.executionState,
-                  monitorNextCheckAt: row.monitorNextCheckAt, monitorAttemptCount: row.monitorAttemptCount,
-                  lastStatusDecisionId: row.lastStatusDecisionId, updatedAt: row.updatedAt, externalConversationState: null,
-                })),
-                agents: pre.preloadedAgents,
-                activeRecoveryActions: pre.activeRecoveryActionFacts,
-                pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
-                pendingInteractions: pre.pendingInteractionFacts,
-                activeRuns: shared?.activeRuns ?? [],
-                activeWakes: shared?.activeWakes ?? [],
-                livenessEscalationIssues: shared?.livenessEscalationIssues ?? [],
-                activeChatEndpoints: shared?.activeChatEndpoints,
-              },
-            });
-          })
-        : new Map<string, { state: string }>(),
-    );
+    const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
+      if (pre.suspectReviewRows.length === 0) return new Map<string, { state: string }>();
+      const shared = await sharedLivenessFactsPromise;
+      const hasExternalWaitSuspects = pre.suspectReviewRows.some((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null);
+      return timing.time("lane_review_liveness", (setAttrs) => {
+        setAttrs({ "attention.read.review_liveness.input_count": pre.suspectReviewRows.length });
+        return issueService(readDb).listReviewAttention(companyId, pre.suspectReviewRows, readDb, {
+          traceSubPhase: timing.traceReviewLiveness,
+          preloaded: {
+            reviewIssues: pre.suspectReviewRows.map((row) => ({
+              id: row.id, companyId: row.companyId, identifier: row.identifier, title: row.title,
+              status: row.status, assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
+              createdByAgentId: row.createdByAgentId, conversationAgentId: null, conversationUserId: null,
+              conversationState: null, executionPolicy: row.executionPolicy, executionState: row.executionState,
+              monitorNextCheckAt: row.monitorNextCheckAt, monitorAttemptCount: row.monitorAttemptCount,
+              lastStatusDecisionId: row.lastStatusDecisionId, updatedAt: row.updatedAt, externalConversationState: null,
+            })),
+            agents: pre.preloadedAgents,
+            activeRecoveryActions: pre.activeRecoveryActionFacts,
+            pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
+            pendingInteractions: pre.pendingInteractionFacts,
+            activeRuns: shared?.activeRuns ?? [],
+            activeWakes: shared?.activeWakes ?? [],
+            livenessEscalationIssues: shared?.livenessEscalationIssues ?? [],
+            activeChatEndpoints: hasExternalWaitSuspects ? shared?.activeChatEndpoints : undefined,
+          },
+        });
+      });
+    });
 
     const hydrationLanePromise = Promise.all([
       idleExternalChatIssueIdsPromise,

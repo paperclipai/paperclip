@@ -1,7 +1,7 @@
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -78,6 +78,8 @@ function documentKeyLabel(key: string) {
 }
 
 const EMPTY_AGENTS: ReadonlyArray<{ id: string; name: string }> = [];
+const RECENT_HISTORY_LIMIT = 30;
+const RECENT_HISTORY_STALE_TIME_MS = 60_000;
 
 const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   mine: "You're caught up.",
@@ -173,7 +175,7 @@ export function CoordinatorNeedsYou() {
   const mineFeedCache = useAttentionViewFeed(selectedCompanyId, "mine", { enabled: false });
   const summary = useQuery<SharedAttentionSummaryCounts>({
     queryKey: coordinatorAttentionSummaryQueryKey(selectedCompanyId ?? "", userId),
-    queryFn: () => attentionApi.summary(selectedCompanyId!),
+    queryFn: ({ signal }) => attentionApi.summary(selectedCompanyId!, { signal }),
     enabled: Boolean(selectedCompanyId && userId && historyOpen && typeof attentionApi.summary === "function"),
     staleTime: OFF_SURFACE_ATTENTION_SPACING_MS,
   });
@@ -184,7 +186,10 @@ export function CoordinatorNeedsYou() {
     });
   }, [feed.dataUpdatedAt]);
   const feedView = useQueryView(feed);
-  const feedWaiting = feedView.kind === "loading" || feedView.kind === "reconnecting";
+  const feedWaiting =
+    feedView.kind === "loading" ||
+    feedView.kind === "reconnecting" ||
+    (feed.isPlaceholderData && (feed.data?.items.length ?? 0) === 0);
   const latestCounts = useMemo(() => {
     const candidates = [feed, mineFeedCache, summary].filter((snapshot) => snapshot.data !== undefined);
     return candidates.sort(
@@ -217,12 +222,31 @@ export function CoordinatorNeedsYou() {
   const onCardRestored = useCallback((item: AttentionItem) => (archivedView ? hideCard : showCard)(item), [archivedView, hideCard, showCard]);
   const closeActions = useAttentionCloseActions(selectedCompanyId, { userLabelMap, onClosed: onCardClosed, onRestored: onCardRestored });
   const agentQuery = useQuery({ queryKey: queryKeys.agents.list(selectedCompanyId!), queryFn: () => agentsApi.list(selectedCompanyId!), enabled: !!selectedCompanyId });
+  const lastRecentSinceMsRef = useRef(0);
   // History has one home, the main-pane Decision history view (PAP-775, IA3/IA4).
   // The newest page is read here only so an answered card can turn into its
   // receipt in place before it leaves, and so a card already answered elsewhere
-  // never shows twice.
-  const recent = useQuery({ queryKey: [...queryKeys.attention(selectedCompanyId!), "history", "recent", DEFAULT_DECISION_HISTORY_SCOPE],
-    queryFn: () => attentionApi.history(selectedCompanyId!, { limit: 100, scope: DEFAULT_DECISION_HISTORY_SCOPE, since: new Date(Date.now() - COORDINATOR_RECENT_DECISION_MS).toISOString() }), enabled: !!selectedCompanyId && !historyOpen && !waitingOpen, refetchOnWindowFocus: true });
+  // never shows twice. `since` stays strictly monotonic across refetches so a
+  // post-answer `recent.refetch()` never coalesces onto a pre-answer in-flight GET.
+  const recent = useQuery({
+    queryKey: [...queryKeys.attention(selectedCompanyId!), "history", "recent", DEFAULT_DECISION_HISTORY_SCOPE],
+    queryFn: ({ signal }) => {
+      const sinceMs = Math.max(Date.now() - COORDINATOR_RECENT_DECISION_MS, lastRecentSinceMsRef.current + 1);
+      lastRecentSinceMsRef.current = sinceMs;
+      return attentionApi.history(
+        selectedCompanyId!,
+        {
+          limit: RECENT_HISTORY_LIMIT,
+          scope: DEFAULT_DECISION_HISTORY_SCOPE,
+          since: new Date(sinceMs).toISOString(),
+        },
+        { signal },
+      );
+    },
+    enabled: !!selectedCompanyId && !historyOpen && !waitingOpen,
+    staleTime: RECENT_HISTORY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
   const agentMap = useMemo(() => new Map((agentQuery.data ?? []).map((agent) => [agent.id, agent])), [agentQuery.data]);
   const activeAgentId = waitingOpen ? waitingFilters.agentId : toolbar.agentId;
   const agentFilter = agentMap.has(activeAgentId) ? activeAgentId : "";
@@ -268,7 +292,7 @@ export function CoordinatorNeedsYou() {
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
   useEffect(() => {
-    if (!deepLinkDecisionId || !selectedCompanyId) return;
+    if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
     if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
       if (!feedWaiting && everyone && view !== "all") setView("all");
       return;
@@ -285,7 +309,7 @@ export function CoordinatorNeedsYou() {
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams]);
+  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams]);
   const keptProjectId = waitingOpen ? undefined : toolbar.project?.id;
   const keptProjectName = waitingOpen ? undefined : toolbar.project?.name;
   const projects = useMemo(() => {

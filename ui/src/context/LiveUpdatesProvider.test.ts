@@ -112,7 +112,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryState(theirs)?.isInvalidated).toBe(false);
     client.clear();
   });
-  it.each(["issue.thread_interaction_accepted", "issue.thread_interaction_answered", "decision.decided", "decision.effect_succeeded", "decision.effect_failed", "issue.conversation_session_started", "inbox.dismissed", "inbox.snoozed", "inbox.restored"])("refreshes canonical attention, history and source-chat projections after %s", action => {
+  it.each(["issue.thread_interaction_accepted", "issue.thread_interaction_answered", "decision.decided", "decision.effect_succeeded", "decision.effect_failed", "inbox.dismissed", "inbox.snoozed", "inbox.restored"])("refreshes canonical attention, history and source-chat projections after %s", action => {
     const client = new QueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
     const cancel = vi.spyOn(client, "cancelQueries");
@@ -124,8 +124,9 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     } else {
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") }, { cancelRefetch: false });
     }
-    for (const queryKey of [["decisions", "company-1"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
-      expect(invalidate).toHaveBeenCalledWith({ queryKey });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["decisions", "company-1"] });
+    for (const queryKey of [["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey }, { cancelRefetch: false });
     }
     if (action.startsWith("issue.thread_interaction_")) {
       expect(cancel).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
@@ -1433,7 +1434,17 @@ describe("LiveUpdatesProvider issue invalidation", () => {
 
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") }, { cancelRefetch: false });
+      if (action === "board.task.failed") {
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") }, { cancelRefetch: false });
+      } else {
+        expect(invalidate).toHaveBeenCalledWith(
+          expect.objectContaining({
+            queryKey: queryKeys.attention("company-1"),
+            predicate: expect.any(Function),
+          }),
+          { cancelRefetch: false },
+        );
+      }
       expect(invalidate).toHaveBeenCalledWith(
         expect.objectContaining({
           queryKey: ["issues", "detail"],

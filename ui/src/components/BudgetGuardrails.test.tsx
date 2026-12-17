@@ -181,6 +181,58 @@ describe("Budget guardrails UI components", () => {
     expect(onEmergencyStop).toHaveBeenCalledWith(null);
   });
 
+  it("displays exact unconfirmedLeaseCount when unconfirmedLeases is capped", () => {
+    const cappedStatus: CompanyStopStatus = {
+      companyId: "co-1",
+      companyStatus: "paused",
+      emergencyStopped: true,
+      pauseReason: "emergency_stop",
+      stopReason: "Stop check",
+      stoppedAt: new Date("2026-12-12T09:55:00Z"),
+      admissionBlocked: true,
+      queuedRuns: 0,
+      scheduledRetryRuns: 0,
+      activeRuns: 0,
+      activeBrowserSessions: 0,
+      activeControllerLeases: 0,
+      liveProviderSandboxes: 506,
+      terminationReceipts: 3,
+      unconfirmedLeaseCount: 506,
+      unconfirmedLeases: [
+        {
+          leaseId: "lease-1",
+          provider: "daytona",
+          providerLeaseId: "sbx-1",
+          status: "released",
+          cleanupStatus: "failed",
+          failureReason: "timeout",
+        },
+        {
+          leaseId: "lease-2",
+          provider: "daytona",
+          providerLeaseId: "sbx-2",
+          status: "released",
+          cleanupStatus: "failed",
+          failureReason: "timeout",
+        },
+      ],
+      verifiedStopped: false,
+      checkedAt: new Date("2026-12-12T10:00:00Z"),
+    };
+
+    const el = render(
+      <CompanyEmergencyStopCard
+        companyName="Acme Co"
+        status={cappedStatus}
+        onResume={vi.fn()}
+      />,
+    );
+
+    expect(el.textContent).toContain("506 provider sandbox termination receipts still unconfirmed");
+    expect(el.textContent).toContain("Stopped (506 unconfirmed)");
+    expect(el.textContent).toContain("506 unconfirmed · 3 receipts");
+  });
+
   it("renders CompanyAiBillingPolicyCard and requires confirmation before relaxing from subscription_only", () => {
     const onChangePolicy = vi.fn();
     const el = render(

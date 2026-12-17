@@ -116,7 +116,7 @@ it("offers declared manual views without an activation mapping", async () => {
   plugin.slots = [manual];
   await render();
   expect(panels).toEqual([{ entityId: "agent", runId: "run", autoOpen: false, slot: manual }]);
-  expect(list).toHaveBeenCalledWith("task");
+  expect(list).toHaveBeenCalledWith("task", { signal: expect.any(AbortSignal) });
   expect(history).not.toHaveBeenCalled();
   expect(get).not.toHaveBeenCalled();
 });
@@ -137,7 +137,7 @@ it("has no manual agent view for an unassigned idle task", async () => {
 
 it("uses the running agent's authorized status and existing plugin slot", async () => {
   await render();
-  expect(list).toHaveBeenCalledWith("task");
+  expect(list).toHaveBeenCalledWith("task", { signal: expect.any(AbortSignal) });
   expect(get).toHaveBeenCalledWith("/plugins/example-plugin/api/agents/agent/view/availability?runId=run&issueId=task", { signal: expect.any(AbortSignal), cache: "no-store" });
   expect(current).toEqual([{ entityId: "agent", runId: "run", slot }]);
 });
@@ -335,7 +335,7 @@ it.each([500, 403])("bounds failed discovery reads for HTTP %s", async status =>
 it("does not automatically open a task view without a declared activity mapping", async () => {
   plugin.slots = [{ ...slot, taskSidePanel: { availabilityPath: slot.taskSidePanel!.availabilityPath } }];
   await render();
-  expect(list).toHaveBeenCalledWith("task"); expect(history).not.toHaveBeenCalled();
+  expect(list).toHaveBeenCalledWith("task", { signal: expect.any(AbortSignal) }); expect(history).not.toHaveBeenCalled();
   expect(get).not.toHaveBeenCalled(); expect(current).toEqual([]);
 });
 

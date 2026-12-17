@@ -121,7 +121,14 @@ export function RecordRelationTableSection({
   const targetDbQuery = useQuery({
     queryKey: queryKeys.records.database(companyId, targetDbRef),
     queryFn: () => recordsApi.getDatabase(companyId, targetDbRef),
-    enabled: Boolean(companyId && targetDbRef && !hasOnlyRedactedItems),
+    enabled: Boolean(
+      companyId &&
+        targetDbRef &&
+        !hasOnlyRedactedItems &&
+        visibleItems.length > 0,
+    ),
+    staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
   });
   const targetDbQueryView = useQueryView(targetDbQuery);
 
@@ -219,6 +226,8 @@ export function RecordRelationTableSection({
         visibleItems.length > 0 &&
         !collapsed,
     ),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const linkedRecordsQueryView = useQueryView(linkedRecordsQuery);
 

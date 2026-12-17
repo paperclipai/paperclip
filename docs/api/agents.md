@@ -23,6 +23,37 @@ GET /api/agents/{agentId}
 
 Returns agent details including chain of command.
 
+## Get Agent Activity Summary
+
+```
+GET /api/agents/{id}/activity-summary?since={isoTimestamp}&cap={1..500}
+```
+
+Returns a bounded count of visible activity entries for the agent created at or after `since`, using the same company, issue, project, skill, and personal-conversation visibility rules as `GET /api/companies/{companyId}/activity`.
+
+**Query parameters:**
+
+- `since` (required): ISO 8601 timestamp with timezone offset (for example `2026-04-03T12:00:00.000Z`).
+- `cap` (optional): Integer between `1` and `500` (default `200`). Invalid values return `400`.
+- `companyId` (optional): UUID used when `{id}` is an agent URL key/shortname instead of a UUID.
+
+**Access requirements:**
+
+- Requires authentication (`401` when unauthenticated).
+- Returns `404` when the agent does not exist or is outside the caller's company access.
+- Requires both `agent:read` on the agent and `company_scope:read` on the agent's company (`403` when denied).
+
+**Response:**
+
+```json
+{
+  "count": 200,
+  "capped": true
+}
+```
+
+`capped` is `true` when more than `cap` visible events matched (`count` is clamped to `cap`).
+
 ## Read execution environment identity
 
 Users with organization access can list environments with
@@ -121,6 +152,17 @@ instance default when it has none):
 `GET /api/adapters?companyId={companyId}&environmentId={environmentId}`
 reports the list on the `paperclip_runner` entry as `supportedAdapters`, and
 adapters outside it as having no supported runners.
+
+The same entry reports `warmAdapters`: the harnesses this environment can keep
+warm between runs, with the names that `supportedAdapters` uses. A new run of any
+other harness uses one turn at a time, whatever lifecycle the agent has saved.
+
+- `claude_local` and `codex_local` are in the list when the driver supports warm
+  tasks. The driver adds others with `warmAdapters` in its own declaration.
+- An empty list means that the driver supports no warm tasks, so every harness
+  uses one turn at a time.
+- The field is absent when the environment does not run Paperclip Runner tasks
+  through a plugin. The agent's saved lifecycle then applies as usual.
 
 ## Pause Agent
 
@@ -370,4 +412,33 @@ Common error responses:
 - `413`: File exceeds maximum upload size.
 - `422`: Agent does not have an active Paperclip Computer environment, checksum/size mismatch, or invalid gzip stream.
 - `429`: Per-company active upload session or byte quota exceeded.
+
+## Agent Skills Sync
+
+```
+POST /api/agents/{id}/skills/sync
+```
+
+Updates the desired skills pinned to an agent (`mode`: `"replace"` or `"add"`).
+
+For `paperclip_runner` agents, Paperclip validates the requested selection against verified provider hard limits **before** persisting any changes:
+
+| Provider | Hard limit |
+| --- | --- |
+| `aws_agentcore` | Max 49 pinned skills (50 total skill sources including instructions) |
+| `claude_managed` | Max 499 pinned skills and 32 MiB combined instructions + skills |
+| `cursor_cloud` | Max 1,024 files, 1 MiB combined instructions + skills, UTF-8 text files only |
+
+If a request exceeds the configured provider's hard limit, the endpoint rejects the save with HTTP `422` and leaves the agent's saved skill selection unchanged (skills are never silently dropped):
+
+```json
+{
+  "error": "Too many pinned skills for AWS AgentCore (50 selected; maximum is 49). Unpin skills you don't need always-on — agents can still discover library skills on demand.",
+  "code": "agent_skill_limit_exceeded",
+  "provider": "aws_agentcore",
+  "limit": 49,
+  "current": 50
+}
+```
+
 

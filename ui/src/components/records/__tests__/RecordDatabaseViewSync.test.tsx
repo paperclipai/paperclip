@@ -343,4 +343,216 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       }),
     );
   });
+
+  it("debounces rapid search input into a single queryRecords call and clears immediately", async () => {
+    const alphaRecord = {
+      id: "rec-alpha",
+      companyId: "company-1",
+      databaseId: SAMPLE_DATABASE.id,
+      recordKey: "alpha",
+      title: "Alpha Connector",
+      properties: {},
+      position: 0,
+      generation: 1,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const gitRecord = {
+      ...alphaRecord,
+      id: "rec-git",
+      recordKey: "git",
+      title: "GitHub Connector",
+    };
+    mockRecordsApi.queryRecords.mockImplementation(
+      async (_companyId: string, _db: string, payload: { search?: string }) => ({
+        records: payload.search === "git" ? [gitRecord] : [alphaRecord],
+        nextCursor: null,
+      }),
+    );
+    mockRecordsApi.queryRecords.mockClear();
+    await renderDatabasePage("/records/connectors");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Alpha Connector");
+
+    const searchToggle = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.getAttribute("aria-label")?.toLowerCase().includes("search"),
+    );
+    if (searchToggle) {
+      await act(async () => {
+        searchToggle.click();
+      });
+    }
+    const searchInput = container.querySelector(
+      'input[type="search"], input[placeholder*="Search"], input[aria-label*="Search"]',
+    ) as HTMLInputElement | null;
+    expect(searchInput).not.toBeNull();
+
+    const setInputValue = (el: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      setter?.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      setInputValue(searchInput!, "g");
+      setInputValue(searchInput!, "gi");
+      setInputValue(searchInput!, "git");
+    });
+
+    // Debounce timer has not elapsed yet -> 0 queryRecords calls.
+    expect(mockRecordsApi.queryRecords).not.toHaveBeenCalled();
+
+    // After debounce window, fires exactly once with the final search term.
+    await vi.waitFor(
+      () => {
+        expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 1000 },
+    );
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({ search: "git" }),
+    );
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("GitHub Connector");
+    });
+
+    // Clearing the search input resets the query immediately without waiting for debounce,
+    // restoring the cached unfiltered records without a redundant refetch.
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      setInputValue(searchInput!, "");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(container.textContent).toContain("Alpha Connector");
+    expect(mockRecordsApi.queryRecords).not.toHaveBeenCalled();
+  });
+
+  it("does not refetch getDatabase or queryRecords on window focus or immediate revisit within staleTime", async () => {
+    const sharedQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    mockRecordsApi.getDatabase.mockClear();
+    mockRecordsApi.queryRecords.mockClear();
+
+    const mountWithSharedClient = async (entry: string) => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={sharedQueryClient}>
+            <MemoryRouter initialEntries={[entry]}>
+              <LocationObserver />
+              <Routes>
+                <Route path="/records/:path" element={<RecordDatabaseDetail databasePath="connectors" />} />
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+    };
+
+    await mountWithSharedClient("/records/connectors");
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+
+    // Simulate window focus churn — neither query should refetch while fresh.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+
+    // Unmount and immediately revisit with the same QueryClient — cached data stays fresh.
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await mountWithSharedClient("/records/connectors");
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for URL ?view= hydration before querying records when switching views via route state", async () => {
+    const filteredBoardView: RecordView = {
+      ...BOARD_VIEW,
+      filters: [{ field: "status", operator: "eq", value: "ready" }],
+    };
+    mockRecordsApi.getDatabase.mockResolvedValue({
+      ...SAMPLE_DATABASE,
+      views: [TABLE_VIEW, filteredBoardView],
+    });
+    mockRecordsApi.queryRecords.mockClear();
+
+    await renderDatabasePage(`/records/connectors?view=${filteredBoardView.id}`);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({
+        filters: [{ field: "status", operator: "eq", value: "ready" }],
+      }),
+    );
+  });
+
+  it("keeps records loaded when switching fallback layout between Table and Board with no saved views", async () => {
+    const sampleRecord = {
+      id: "rec-fallback-1",
+      companyId: "company-1",
+      databaseId: SAMPLE_DATABASE.id,
+      recordKey: "fallback-1",
+      title: "Fallback Item",
+      properties: { status: "ready" },
+      position: 0,
+      generation: 1,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    mockRecordsApi.getDatabase.mockResolvedValue({
+      ...SAMPLE_DATABASE,
+      views: [],
+    });
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: [sampleRecord],
+      nextCursor: null,
+    });
+    mockRecordsApi.queryRecords.mockClear();
+
+    await renderDatabasePage("/records/connectors?view=table");
+    expect(latestSearch).toBe("?view=table");
+    expect(container.textContent).toContain("Fallback Item");
+
+    const boardButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Board",
+    );
+    expect(boardButton).toBeDefined();
+
+    await act(async () => {
+      boardButton!.click();
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    expect(latestSearch).toBe("?view=board");
+    expect(container.textContent).toContain("Fallback Item");
+  });
 });
