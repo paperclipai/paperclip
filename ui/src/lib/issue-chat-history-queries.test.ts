@@ -47,7 +47,7 @@ describe("issue-chat-history-queries", () => {
     queryClient.clear();
   });
 
-  it("retains full recent runs in knownRecentIssueRuns while keeping display runs sliced to the latest run", () => {
+  it("retains full recent runs in knownRuns while keeping display runs sliced to the latest run", () => {
     const latest = makeRun("run-2", "succeeded");
     const earlier = makeRun("run-1", "failed");
 
@@ -55,31 +55,51 @@ describe("issue-chat-history-queries", () => {
 
     expect(window).toEqual({
       runs: [latest],
+      knownRuns: [latest, earlier],
       hasEarlierRuns: true,
       earlierRun: { runId: earlier.runId, status: earlier.status, resultJson: null },
     });
     expect(knownRecentIssueRuns(window)).toEqual([latest, earlier]);
   });
 
-  it("falls back to window.runs when a window was restored without WeakMap metadata", () => {
+  it("falls back to window.runs when a window has no extra omitted runs", () => {
     const restored = { runs: [makeRun("run-9")], hasEarlierRuns: false };
     expect(knownRecentIssueRuns(restored)).toEqual(restored.runs);
     expect(knownRecentIssueRuns(undefined)).toEqual([]);
   });
 
-  it("carries forward previously known recent runs across refreshes so observed runs are not re-fetched", async () => {
+  it("preserves knownRuns through TanStack Query fetchQuery structural sharing across refreshes", async () => {
     const run1 = makeRun("run-1", "succeeded");
     const run2 = makeRun("run-2", "succeeded");
     const run3 = makeRun("run-3", "succeeded");
     const key = recentIssueRunWindowQueryKey("issue-1");
 
-    const initial = buildRecentIssueRunWindow([run2, run1]);
-    queryClient.setQueryData(key, initial);
-    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValue([run3, run2]);
+    // Initial cold fetch through queryClient.fetchQuery (populates runs=[run2], knownRuns=[run2, run1]).
+    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([run2, run1]);
+    await queryClient.fetchQuery({
+      queryKey: key,
+      queryFn: () => fetchRecentIssueRunWindow(queryClient, "issue-1", { conversationMode: true }),
+    });
+    expect(knownRecentIssueRuns(queryClient.getQueryData(key)).map((run) => run.runId)).toEqual(["run-2", "run-1"]);
 
-    const refreshed = await fetchRecentIssueRunWindow(queryClient, "issue-1", { conversationMode: true });
+    // Second fetch with identical recent runs (exercises TanStack Query structural sharing).
+    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([run2, run1]);
+    await queryClient.fetchQuery({
+      queryKey: key,
+      queryFn: () => fetchRecentIssueRunWindow(queryClient, "issue-1", { conversationMode: true }),
+      staleTime: 0,
+    });
+    expect(knownRecentIssueRuns(queryClient.getQueryData(key)).map((run) => run.runId)).toEqual(["run-2", "run-1"]);
 
-    expect(refreshed.runs.map((run) => run.runId)).toEqual(["run-2", "run-3"]);
-    expect(knownRecentIssueRuns(refreshed).map((run) => run.runId)).toEqual(["run-2", "run-1", "run-3"]);
+    // Third fetch with a newer run (carries forward run-1 alongside run-2 and run-3 in cache).
+    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([run3, run2]);
+    await queryClient.fetchQuery({
+      queryKey: key,
+      queryFn: () => fetchRecentIssueRunWindow(queryClient, "issue-1", { conversationMode: true }),
+      staleTime: 0,
+    });
+    const cached = queryClient.getQueryData<ReturnType<typeof buildRecentIssueRunWindow>>(key);
+    expect(cached?.runs.map((run) => run.runId)).toEqual(["run-2", "run-3"]);
+    expect(knownRecentIssueRuns(cached).map((run) => run.runId)).toEqual(["run-2", "run-1", "run-3"]);
   });
 });

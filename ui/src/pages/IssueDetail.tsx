@@ -4540,12 +4540,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const { data: assignmentActivity } = useQuery({
-    queryKey: historyExpanded
-      ? queryKeys.issues.activity(issueId!)
-      : recentIssueActivityQueryKey(issueId!),
-    queryFn: () => historyExpanded
-      ? activityApi.forIssue(issueId!)
-      : fetchRecentIssueActivity(queryClient, issueId!),
+    queryKey: queryKeys.issues.activity(issueId!),
+    queryFn: () => activityApi.forIssue(issueId!),
     enabled: Boolean(
       issueId && currentUserId && issue?.assigneeUserId === currentUserId && mentionPoolReady,
     ),
