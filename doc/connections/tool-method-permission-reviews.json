@@ -4283,6 +4283,24 @@
       "evidenceLimit": "Public metadata and registration failure only. No client registered, consent accepted, authenticated catalog, or account read."
     },
     {
+      "app": "monday",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read current user, list boards, inspect board groups and column schemas, list and search board items by column value, inspect item details and updates, create items, update item column values, post item updates, and archive items via the pinned monday.com GraphQL API v2 (https://api.monday.com/v2, API-Version: 2026-10).",
+      "evidence": [
+        "https://developer.monday.com/api-reference/docs/basics",
+        "https://developer.monday.com/api-reference/docs/authentication",
+        "https://developer.monday.com/api-reference/reference/items-page",
+        "https://developer.monday.com/api-reference/reference/items-page-by-column-values"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "verified-live (probe=pass, read=pass, write=pass, destructive=pass, cleanup=pass): Verified all 11 governed CRM tools live via mondayClient against https://api.monday.com/v2 (API-Version: 2026-10) on monday.com account paperclip5 (board Paperclip Sandbox, id 18444597700): probe, monday_get_current_user (user 124257180), monday_list_boards (1 board), monday_get_board (2 groups, 4 columns), monday_list_board_items (3 items), monday_search_items_by_column (matched Paperclip Test Item id 13818622593), monday_create_item (created item 13822872672), monday_get_item, monday_update_item_columns (renamed item), monday_create_update (update 5816868391), monday_list_item_updates (1 update), and monday_archive_item (archived test item 13822872672). Also verified 7 unit tests covering auth rejection, rate limits, secret redaction, 4 MiB response cap, and fail-closed mutation ID checks.",
+      "keyPermissions": "Generate a Personal API Token in monday.com under Avatar -> Developers -> My access tokens (or Admin -> Connections -> API). The token inherits the user's board and workspace permissions."
+    },
+    {
       "app": "mux",
       "method": "rest-api-key",
       "auth": "api_key",
