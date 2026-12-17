@@ -22,7 +22,7 @@ export function useAgentChatNavigation() {
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId!),
-    queryFn: () => agentsApi.list(companyId!),
+    queryFn: ({ signal }) => agentsApi.list(companyId!, { signal }),
     enabled: enabled && !!companyId,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
