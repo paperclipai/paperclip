@@ -274,6 +274,50 @@ export async function loadOverlappingRunSummaries(
   };
 }
 
+export async function loadDistinctRunCandidateIssueIds(
+  db: Db,
+  companyId: string,
+  from: Date,
+  to: Date,
+  maxSourceRows: number,
+) {
+  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const runIssueId = runIssueIdExpr();
+  const runHasIssueId = runHasIssueIdCondition();
+  const maxSourceRowsLimit = sqlPositiveIntLiteral(maxSourceRows) as unknown as number;
+
+  const runCandidates = unionAll(
+    db
+      .select({ issueId: runIssueId.as("issue_id"), createdAt: heartbeatRuns.createdAt })
+      .from(heartbeatRuns)
+      .where(and(finishedRunArm, runHasIssueId)),
+    db
+      .select({ issueId: runIssueId.as("issue_id"), createdAt: heartbeatRuns.createdAt })
+      .from(heartbeatRuns)
+      .where(and(liveRunArm, runHasIssueId)),
+    db
+      .select({ issueId: runIssueId.as("issue_id"), createdAt: heartbeatRuns.createdAt })
+      .from(heartbeatRuns)
+      .where(and(otherUnfinishedRunArm, runHasIssueId)),
+  ).as("run_candidates");
+
+  const rows = await db
+    .select({
+      issueId: runCandidates.issueId,
+      createdAt: sql<Date>`max(${runCandidates.createdAt})`.as("created_at"),
+    })
+    .from(runCandidates)
+    .groupBy(runCandidates.issueId)
+    .orderBy(sql`"created_at" desc`)
+    .limit(maxSourceRowsLimit);
+
+  const ids: string[] = [];
+  for (const row of rows) {
+    if (row.issueId) ids.push(row.issueId);
+  }
+  return ids;
+}
+
 export function loadStraddlingRunIds(db: Db, companyId: string, from: Date, to: Date) {
   const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
   const fromIso = from.toISOString();
@@ -338,7 +382,7 @@ export async function collectNonRunCandidateIssueIds(
     input.projectId ? eq(issues.projectId, input.projectId) : undefined,
   ].filter(Boolean);
 
-  const allCandidates = unionAll(
+  const issueCandidates = unionAll(
     db
       .select({
         issueId: sql<string | null>`${issues.id}::text`.as("issue_id"),
@@ -368,6 +412,18 @@ export async function collectNonRunCandidateIssueIds(
         ),
       )
       .orderBy(desc(issues.updatedAt))
+      .limit(maxSourceRowsLimit),
+  ).as("issue_candidates");
+
+  const allCandidates = unionAll(
+    db
+      .select({
+        issueId: issueCandidates.issueId,
+        createdAt: sql<Date>`max(${issueCandidates.createdAt})`.as("created_at"),
+      })
+      .from(issueCandidates)
+      .groupBy(issueCandidates.issueId)
+      .orderBy(sql`"created_at" desc`)
       .limit(maxSourceRowsLimit),
     db
       .select({
@@ -412,29 +468,14 @@ export async function collectNonRunCandidateIssueIds(
       .where(
         and(
           eq(issueThreadInteractions.companyId, input.companyId),
-          gte(issueThreadInteractions.createdAt, from),
-          lte(issueThreadInteractions.createdAt, to),
+          or(
+            and(gte(issueThreadInteractions.createdAt, from), lte(issueThreadInteractions.createdAt, to)),
+            and(gte(issueThreadInteractions.resolvedAt, from), lte(issueThreadInteractions.resolvedAt, to)),
+          ),
         ),
       )
       .groupBy(issueThreadInteractions.issueId)
       .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
-      .limit(maxSourceRowsLimit),
-    db
-      .select({
-        issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${issueThreadInteractions.resolvedAt})`.as("created_at"),
-      })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(issueThreadInteractions.companyId, input.companyId),
-          isNotNull(issueThreadInteractions.resolvedAt),
-          gte(issueThreadInteractions.resolvedAt, from),
-          lte(issueThreadInteractions.resolvedAt, to),
-        ),
-      )
-      .groupBy(issueThreadInteractions.issueId)
-      .orderBy(desc(sql`max(${issueThreadInteractions.resolvedAt})`))
       .limit(maxSourceRowsLimit),
     db
       .select({
@@ -447,31 +488,14 @@ export async function collectNonRunCandidateIssueIds(
         and(
           eq(issueApprovals.companyId, input.companyId),
           eq(approvals.companyId, input.companyId),
-          gte(approvals.createdAt, from),
-          lte(approvals.createdAt, to),
+          or(
+            and(gte(approvals.createdAt, from), lte(approvals.createdAt, to)),
+            and(gte(approvals.decidedAt, from), lte(approvals.decidedAt, to)),
+          ),
         ),
       )
       .groupBy(issueApprovals.issueId)
       .orderBy(desc(sql`max(${approvals.createdAt})`))
-      .limit(maxSourceRowsLimit),
-    db
-      .select({
-        issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${approvals.decidedAt})`.as("created_at"),
-      })
-      .from(issueApprovals)
-      .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-      .where(
-        and(
-          eq(issueApprovals.companyId, input.companyId),
-          eq(approvals.companyId, input.companyId),
-          isNotNull(approvals.decidedAt),
-          gte(approvals.decidedAt, from),
-          lte(approvals.decidedAt, to),
-        ),
-      )
-      .groupBy(issueApprovals.issueId)
-      .orderBy(desc(sql`max(${approvals.decidedAt})`))
       .limit(maxSourceRowsLimit),
   ).as("timeline_issue_candidates");
 

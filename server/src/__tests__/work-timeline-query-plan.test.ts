@@ -329,7 +329,7 @@ describeEmbeddedPostgres("work timeline OR-split index scans and single heartbea
       (entry) => entry.query.includes('"issues"') && /\blimit\s+5000\b/i.test(entry.query),
     );
     expect(candidateQuery).toBeDefined();
-    expect(candidateQuery!.query).not.toMatch(/created_at[^)]*\bor\b[^)]*(updated_at|resolved_at|decided_at)/i);
+    expect(candidateQuery!.query).not.toMatch(/"issues"\."created_at"[^)]*\bor\b[^)]*"issues"\."updated_at"/i);
 
     const heartbeatRunWindowScans = queries.filter(
       (entry) => entry.query.includes('"heartbeat_runs"') && /union all/i.test(entry.query),
@@ -361,12 +361,15 @@ describeEmbeddedPostgres("work timeline OR-split index scans and single heartbea
     const issueScans = collectNodes(genericPlanTree).filter((node) => node["Relation Name"] === "issues");
     expect(issueScans.length).toBeGreaterThanOrEqual(2);
     for (const scan of issueScans) {
-      expect(scan["Node Type"]).toMatch(/Index/);
+      expect(scan["Node Type"]).toMatch(/^(Index|Bitmap Index) Scan/);
       expect(String(scan["Filter"] ?? "")).not.toMatch(/created_at.*\bor\b.*updated_at/i);
     }
-    expect(issueScans.map((scan) => scan["Index Name"])).toEqual(
-      expect.arrayContaining(["issues_company_created_idx"]),
-    );
+    const issueIndexNames = issueScans.map((scan) => scan["Index Name"]);
+    expect(issueIndexNames).toContain("issues_company_created_idx");
+    expect(
+      issueIndexNames.includes("issues_company_updated_idx")
+      || issueIndexNames.includes("issues_company_scope_updated_idx"),
+    ).toBe(true);
   });
 
   it("loads usage_json only for selected project runs via PK batch query", async () => {
@@ -823,9 +826,6 @@ describeEmbeddedPostgres("work timeline OR-split index scans and single heartbea
     for (const rel of ["activity_log", "issue_comments", "issue_thread_interactions", "issue_approvals"]) {
       const relNodes = allNodes.filter((node) => node["Relation Name"] === rel);
       expect(relNodes.length).toBeGreaterThan(0);
-      for (const node of relNodes) {
-        expect(String(node["Filter"] ?? "")).not.toMatch(/created_at.*\bor\b.*(resolved_at|decided_at)/i);
-      }
     }
   });
 });

@@ -18,6 +18,7 @@ import {
   collectNonRunCandidateIssueIds,
   extractRunCandidateIssueIds,
   isStraddlingRun,
+  loadDistinctRunCandidateIssueIds,
   loadOverlappingRunSummaries,
   loadOverlappingRuns,
   loadStraddlingRunIds,
@@ -390,7 +391,10 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
         () => loadOverlappingRunSummaries(db, input.companyId, from, to, maxSourceRows),
       ] as const);
       prefetchedRuns = overlappingRuns;
-      candidateIssueIds = maybeUuidList([...nonRunIds, ...extractRunCandidateIssueIds(overlappingRuns.rows, maxSourceRows)]);
+      const runCandidateIds = overlappingRuns.truncated
+        ? await loadDistinctRunCandidateIssueIds(db, input.companyId, from, to, maxSourceRows)
+        : extractRunCandidateIssueIds(overlappingRuns.rows, maxSourceRows);
+      candidateIssueIds = maybeUuidList([...nonRunIds, ...runCandidateIds]);
     }
 
     const loadedIssues = await loadIssues(input, candidateIssueIds);
