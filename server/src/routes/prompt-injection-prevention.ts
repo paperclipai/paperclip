@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
-import { decisionProviderForConnection, updatePromptInjectionPreventionSchema } from "@paperclipai/shared";
+import { updatePromptInjectionPreventionSchema } from "@paperclipai/shared";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { canManageAiConnections } from "./ai-connections.js";
 import { forbidden } from "../errors.js";
@@ -24,7 +24,7 @@ export function promptInjectionPreventionRoutes(db: Db) {
     ]);
     if (choicesResult.status === "rejected") throw choicesResult.reason;
     if (settingsResult.status === "rejected") throw settingsResult.reason;
-    if (choicesResult.value.some((choice) => decisionProviderForConnection(choice) === "openrouter")) {
+    if (choicesResult.value.length > 0) {
       warmOpenRouterModelsCache();
     }
     res.json({ canManage, settings: settingsResult.value, choices: choicesResult.value });

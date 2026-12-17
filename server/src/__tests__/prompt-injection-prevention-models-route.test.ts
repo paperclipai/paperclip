@@ -130,10 +130,8 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
     expect(mocks.warmOpenRouterModelsCache).toHaveBeenCalledTimes(1);
   });
 
-  it("does not warm the OpenRouter catalog when choices have no OpenRouter connection or actor cannot manage", async () => {
-    mocks.choices.mockResolvedValue([
-      { id: CONNECTION_ID, provider: "openai", method: "api_key", ownership: "shared" },
-    ]);
+  it("does not warm the OpenRouter catalog when choices are empty or actor cannot manage", async () => {
+    mocks.choices.mockResolvedValue([]);
 
     const app = express();
     app.use((req, _res, next) => {
@@ -149,8 +147,8 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
     app.use("/api", promptInjectionPreventionRoutes({} as Db));
     app.use(errorHandler);
 
-    const noOpenRouter = await request(app).get("/api/companies/company-1/prompt-injection-prevention");
-    expect(noOpenRouter.status).toBe(200);
+    const noChoices = await request(app).get("/api/companies/company-1/prompt-injection-prevention");
+    expect(noChoices.status).toBe(200);
     expect(mocks.warmOpenRouterModelsCache).not.toHaveBeenCalled();
 
     mocks.canManageAiConnections.mockResolvedValue(false);
