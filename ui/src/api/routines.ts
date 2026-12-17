@@ -11,7 +11,7 @@ import type {
   RoutineTriggerSecretMaterial,
 } from "@paperclipai/shared";
 import { activityApi } from "./activity";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 export interface RoutineTriggerResponse {
   trigger: RoutineTrigger;
@@ -48,7 +48,10 @@ export const routinesApi = {
     api.get<RoutineAutocompleteItem[]>(`/companies/${companyId}/routines?view=autocomplete`),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<Routine>(`/companies/${companyId}/routines`, data),
-  get: (id: string) => api.get<RoutineDetail>(`/routines/${id}`),
+  get: (id: string, options?: RequestOptions) =>
+    options
+      ? api.get<RoutineDetail>(`/routines/${id}`, options)
+      : api.get<RoutineDetail>(`/routines/${id}`),
   update: (id: string, data: Record<string, unknown>) => api.patch<Routine>(`/routines/${id}`, data),
   listRevisions: (id: string) => api.get<RoutineRevision[]>(`/routines/${id}/revisions`),
   restoreRevision: (
