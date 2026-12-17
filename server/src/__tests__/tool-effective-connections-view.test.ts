@@ -379,12 +379,16 @@ describeDatabase("effective tool profile connections view", () => {
     });
 
     // Must use a single slim SQL query on tool_connections without hydrating credential/error columns
+    // and gating methodConfig JSONB extraction on agent_instructions being present
     const connectionQueries = capture.queries.filter((q) => q.query.includes('from "tool_connections"'));
     expect(connectionQueries).toHaveLength(1);
-    expect(connectionQueries[0]!.query).not.toContain("credential_secret_refs");
-    expect(connectionQueries[0]!.query).not.toContain("external_credential");
-    expect(connectionQueries[0]!.query).not.toContain("health_message");
-    expect(connectionQueries[0]!.query).not.toContain("last_error");
+    const connectionSql = connectionQueries[0]!.query.toLowerCase();
+    expect(connectionSql).not.toContain("credential_secret_refs");
+    expect(connectionSql).not.toContain("external_credential");
+    expect(connectionSql).not.toContain("health_message");
+    expect(connectionSql).not.toContain("last_error");
+    expect(connectionSql).toContain('case when "agent_instructions" is not null then "config" -> \'methodconfig\' else null end');
+    expect(connectionSql).toContain('case when "agent_instructions" is not null then "transport_config" -> \'methodconfig\' else null end');
   });
 
   it("view=connections preserves 100% allowedConnectionIds parity across allow-default, empty-catalog connections, catalog_entry-only profiles, and install boundaries while minimizing queries", async () => {

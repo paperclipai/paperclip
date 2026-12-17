@@ -135,11 +135,11 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           updatedAt: toolConnections.updatedAt,
           configSourceTemplateKey: sql<string | null>`${toolConnections.config} ->> 'sourceTemplateKey'`,
           configProvider: sql<string | null>`${toolConnections.config} ->> 'provider'`,
-          configConnectionMethodKey: sql<string | null>`${toolConnections.config} ->> 'connectionMethodKey'`,
-          configMethodConfig: sql<Record<string, unknown> | null>`${toolConnections.config} -> 'methodConfig'`,
-          transportSourceTemplateKey: sql<string | null>`${toolConnections.transportConfig} ->> 'sourceTemplateKey'`,
-          transportConnectionMethodKey: sql<string | null>`${toolConnections.transportConfig} ->> 'connectionMethodKey'`,
-          transportMethodConfig: sql<Record<string, unknown> | null>`${toolConnections.transportConfig} -> 'methodConfig'`,
+          configConnectionMethodKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.config} ->> 'connectionMethodKey' else null end`,
+          configMethodConfig: sql<Record<string, unknown> | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.config} -> 'methodConfig' else null end`,
+          transportSourceTemplateKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} ->> 'sourceTemplateKey' else null end`,
+          transportConnectionMethodKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} ->> 'connectionMethodKey' else null end`,
+          transportMethodConfig: sql<Record<string, unknown> | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} -> 'methodConfig' else null end`,
         })
         .from(toolConnections)
         .where(
