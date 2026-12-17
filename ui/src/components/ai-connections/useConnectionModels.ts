@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { aiRoutingModel, type AiConnectionBinding, type AiProviderRouting } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -25,12 +26,20 @@ export function useConnectionModelsState(
   const routing = connection?.routing;
   const openRouter = routing?.kind === "openrouter" || (!routing && binding?.provider === "openrouter");
   const discover = openRouter && !routing?.models.length;
+  const forceRefreshRef = useRef(false);
   // Reuse the existing public catalog and its query cache. It returns OpenCode IDs;
   // strip only that transport prefix for other harnesses (openrouter/auto is
   // itself a valid upstream model ID).
   const catalog = useQuery({
     queryKey: queryKeys.agents.adapterModels(companyId ?? "none", "opencode_local", null, "openrouter"),
-    queryFn: () => agentsApi.adapterModels(companyId!, "opencode_local", { provider: "openrouter" }),
+    queryFn: () => {
+      const refresh = forceRefreshRef.current;
+      forceRefreshRef.current = false;
+      return agentsApi.adapterModels(companyId!, "opencode_local", {
+        provider: "openrouter",
+        ...(refresh ? { refresh: true } : {}),
+      });
+    },
     enabled: Boolean(companyId && discover),
     staleTime: 60_000,
   });
@@ -50,7 +59,17 @@ export function useConnectionModelsState(
         isLoading: discover && (catalog.isLoading || catalogView.kind === "reconnecting"),
         error: discover && catalogView.kind === "error" ? catalog.error : null,
         refreshing: discover && catalog.isFetching,
-        refreshModels: discover ? async () => { await catalog.refetch(); } : undefined,
+        refreshModels: discover
+          ? async () => {
+              if (!companyId) return;
+              forceRefreshRef.current = true;
+              try {
+                await catalog.refetch();
+              } finally {
+                forceRefreshRef.current = false;
+              }
+            }
+          : undefined,
         resolveModel: (model: string) =>
           aiRoutingModel(effectiveRouting, harness, model),
       }
