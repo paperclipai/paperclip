@@ -481,8 +481,6 @@ describe("projects list performance and fail-closed authorization", () => {
     const svc = projectService(fakeDb);
     const pending = svc.list(companyId, { includeArchived: true });
 
-    // Before `projects` even resolves, company-scoped workspaces, task counts, and providers
-    // must already be in flight, while total DB concurrency stays bounded <= 4.
     await vi.waitFor(() => {
       expect(projectsStarted).toBe(true);
       expect(workspacesStarted).toBe(true);
@@ -587,8 +585,6 @@ describe("projects list performance and fail-closed authorization", () => {
     const svc = projectService(fakeDb);
     const pending = svc.list(companyId, { includeArchived: false });
 
-    // Provider lookup overlaps with the active projects query, while per-project
-    // hydration waits for the active project IDs so archived projects are never read.
     await vi.waitFor(() => {
       expect(mocks.listProjectWorkspaceProviders).toHaveBeenCalledTimes(1);
     });

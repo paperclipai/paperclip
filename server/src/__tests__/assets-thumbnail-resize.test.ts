@@ -124,7 +124,7 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
 
     const first = await request(app).get("/api/assets/large-avatar/content?size=64").expect(200);
     expect(first.headers["etag"]).toBe(`"${sha}-s64"`);
-    expect(first.headers["cache-control"]).toBe("private, max-age=300, must-revalidate");
+    expect(first.headers["cache-control"]).toBe("private, no-cache");
     expect(first.headers["accept-ranges"]).toBe("none");
     expect(first.headers["content-type"]).toBe("image/png");
     const firstBody = Buffer.from(first.body);
@@ -161,7 +161,7 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
       .set("If-None-Match", `"${sha}-s64"`)
       .expect(304);
     expect(notModified.headers["etag"]).toBe(`"${sha}-s64"`);
-    expect(notModified.headers["cache-control"]).toBe("private, max-age=300, must-revalidate");
+    expect(notModified.headers["cache-control"]).toBe("private, no-cache");
     expect(storage.getObject).toHaveBeenCalledTimes(1);
 
     // Raw ETag must NOT falsely match a resized ?size=64 request.
