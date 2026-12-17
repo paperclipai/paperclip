@@ -31,7 +31,10 @@ import {
 } from "../services/attention-read-timing.js";
 import { loadIdleExternalChatIssueIds } from "../services/attention-feed-presentation.js";
 import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
-import { loadConsolidatedReviewAttentionFacts } from "../services/issue-review-attention-queries.js";
+import {
+  loadConsolidatedReviewAttentionFacts,
+  loadSharedAttentionLivenessFacts,
+} from "../services/issue-review-attention-queries.js";
 import { issueService } from "../services/issues.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -1053,6 +1056,7 @@ describeEmbeddedPostgres("issue review attention", () => {
     });
     expect(genericPlanJson).toContain("heartbeat_runs_company_active_status_created_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_active_status_idx");
+    expect(genericPlanJson).toContain("agent_wakeup_requests_company_active_null_issue_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_tool_action_delivery_uq");
 
     expect(consolidatedWithHints).toEqual(consolidatedWithoutHints);
@@ -1643,14 +1647,16 @@ describeEmbeddedPostgres("issue review attention", () => {
     expect(scoped.runLinkedToolWakes.map((row) => row.id)).toEqual([targetRunLinkedToolWakeId]);
   });
 
-  it("materializes active company wakes before touching tool_action_requests, matches column-bound active runs, and ignores malformed tool wake keys", async () => {
+  it("scopes active tool-action wakes before touching tool_action_requests, matches column-bound and native-bound active runs, and ignores malformed tool wake keys", async () => {
     const { companyId, agentId } = await seed();
     const columnBoundIssueId = randomUUID();
+    const nativeBoundIssueId = randomUUID();
     const legacySnapshotIssueId = randomUUID();
     const toolOnlyIssueId = randomUUID();
 
     await db.insert(issues).values([
       { id: columnBoundIssueId, companyId, title: "Column-bound run review", status: "in_review", assigneeAgentId: agentId },
+      { id: nativeBoundIssueId, companyId, title: "Native-bound run review", status: "in_review", assigneeAgentId: agentId },
       { id: legacySnapshotIssueId, companyId, title: "Legacy snapshot run review", status: "in_review", assigneeAgentId: agentId },
       { id: toolOnlyIssueId, companyId, title: "Historical tool requests review", status: "in_review", assigneeAgentId: agentId },
     ]);
@@ -1680,6 +1686,7 @@ describeEmbeddedPostgres("issue review attention", () => {
     );
 
     const columnBoundRunId = randomUUID();
+    const nativeBoundRunId = randomUUID();
     const legacySnapshotRunId = randomUUID();
     const scheduledRetryRunId = randomUUID();
     await db.insert(heartbeatRuns).values([
@@ -1689,6 +1696,17 @@ describeEmbeddedPostgres("issue review attention", () => {
         agentId,
         scopeKind: "issue",
         issueId: columnBoundIssueId,
+        invocationSource: "on_demand",
+        status: "running",
+        contextSnapshot: null,
+      },
+      {
+        id: nativeBoundRunId,
+        companyId,
+        agentId,
+        scopeKind: "company",
+        issueId: null,
+        nativeIssueId: nativeBoundIssueId,
         invocationSource: "on_demand",
         status: "running",
         contextSnapshot: null,
@@ -1769,7 +1787,7 @@ describeEmbeddedPostgres("issue review attention", () => {
         const result = await loadConsolidatedReviewAttentionFacts(
           db,
           companyId,
-          [columnBoundIssueId, legacySnapshotIssueId, toolOnlyIssueId],
+          [columnBoundIssueId, nativeBoundIssueId, legacySnapshotIssueId, toolOnlyIssueId],
           {
             loadIssues: true,
             loadAgents: false,
@@ -1786,23 +1804,33 @@ describeEmbeddedPostgres("issue review attention", () => {
       }
     };
 
-    // 1. Zero active wakes: column-bound + legacy snapshot runs match, scheduled_retry is excluded,
-    //    and EXPLAIN ANALYZE proves 0 loops / 0 rows scanned on tool_action_requests despite 20 historical rows.
+    // 1. Zero active wakes: column-bound, native-bound, and legacy snapshot runs match (in both loaders),
+    //    scheduled_retry is excluded, and EXPLAIN ANALYZE proves 0 loops / 0 rows scanned on tool_action_requests
+    //    despite 120 historical rows.
+    const expectedActiveRuns = [
+      { id: columnBoundRunId, issueId: columnBoundIssueId },
+      { id: nativeBoundRunId, issueId: nativeBoundIssueId },
+      { id: legacySnapshotRunId, issueId: legacySnapshotIssueId },
+    ].sort((a, b) => a.id.localeCompare(b.id));
+
     const zeroWakeRun = await runWithCapture();
     expect(
       zeroWakeRun.result.activeRuns
         .map((row) => ({ id: row.id, issueId: row.issueId }))
         .sort((a, b) => a.id.localeCompare(b.id)),
-    ).toEqual(
-      [
-        { id: columnBoundRunId, issueId: columnBoundIssueId },
-        { id: legacySnapshotRunId, issueId: legacySnapshotIssueId },
-      ].sort((a, b) => a.id.localeCompare(b.id)),
-    );
+    ).toEqual(expectedActiveRuns);
+
+    const sharedFacts = await loadSharedAttentionLivenessFacts(db, companyId, { loadActiveChatEndpoints: false });
+    expect(
+      sharedFacts.activeRuns
+        .map((row) => ({ id: row.id, issueId: row.issueId }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    ).toEqual(expectedActiveRuns);
+
     expect(zeroWakeRun.result.activeWakes).toEqual([]);
     expect(zeroWakeRun.result.runLinkedToolWakes).toEqual([]);
     expect(zeroWakeRun.queryCount).toBe(1);
-    expect(zeroWakeRun.capturedSql).toContain("_active_company_wakes");
+    expect(zeroWakeRun.capturedSql).toContain("_active_tool_action_wakes");
     expect(zeroWakeRun.capturedSql).not.toContain("_review_tool_action_keys");
 
     const zeroWakePlan = await explainCapturedQuery(zeroWakeRun.capturedSql, zeroWakeRun.capturedParams);

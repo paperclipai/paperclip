@@ -363,9 +363,13 @@ function toolActionRequestIdFromKeyExpr(idempotencyKeyExpr: SQL): SQL {
   end`;
 }
 
+// Prefer indexed run-binding columns (`native_issue_id`, `issue_id`) in the same
+// precedence order as `boundRunIssueId`, while preserving exact SQL
+// `coalesce(context_snapshot->>'issueId', context_snapshot->>'taskId')` semantics
+// (an explicit empty string `issueId: ""` does not fall through to `taskId`).
 const activeRunIssueIdExpr = sql`coalesce(
-  ${heartbeatRuns.issueId}::text,
   ${heartbeatRuns.nativeIssueId}::text,
+  ${heartbeatRuns.issueId}::text,
   ${heartbeatRuns.contextSnapshot} ->> 'issueId',
   ${heartbeatRuns.contextSnapshot} ->> 'taskId'
 )`;
@@ -592,7 +596,7 @@ export async function loadConsolidatedReviewAttentionFacts(
         )`);
   }
   if (loadActiveWakes) {
-    ctes.push(sql`_active_company_wakes as materialized (
+    ctes.push(sql`_active_tool_action_wakes as materialized (
           select
             ${agentWakeupRequests.id} as "id",
             ${agentWakeupRequests.companyId} as "companyId",
@@ -612,6 +616,8 @@ export async function loadConsolidatedReviewAttentionFacts(
           from ${agentWakeupRequests}
           where ${agentWakeupRequests.companyId} = ${companyId}
             and ${activeWakeupRequestStatusCondition()}
+            and ${agentWakeupRequests.idempotencyKey} LIKE 'tool-action-response:%'
+            and ${agentWakeupRequests.status} NOT IN ('skipped', 'failed', 'cancelled')
         )`);
   }
   const withClause = ctes.length > 0 ? sql`with ${sql.join(ctes, sql`, `)}` : sql``;
@@ -624,11 +630,27 @@ export async function loadConsolidatedReviewAttentionFacts(
     ? sql`(select coalesce(json_agg(t), '[]'::json) from _active_runs t)`
     : emptyJson;
 
+  const fallbackWakeIssueIdExpr = sql`coalesce(
+    ${agentWakeupRequests.payload} ->> 'taskId',
+    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+  )`;
+  const activeWakeColumns = (issueIdExpr: SQL) => sql`
+    ${agentWakeupRequests.id} as "id",
+    ${agentWakeupRequests.companyId} as "companyId",
+    ${issueIdExpr} as "issueId",
+    ${agentWakeupRequests.agentId} as "agentId",
+    ${agentWakeupRequests.status} as "status",
+    ${agentWakeupRequests.reason} as "reason",
+    ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+    ${agentWakeupRequests.runId} as "runId",
+    ${agentWakeupRequests.requestedAt} as "createdAt"`;
+
   const activeWakesExpr = loadActiveWakes
     ? sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
-            select
+            select distinct on (w."id")
               w."id",
               w."companyId",
               w."issueId",
@@ -640,20 +662,22 @@ export async function loadConsolidatedReviewAttentionFacts(
               w."createdAt"
             from (
               (
-                select
-                  "id",
-                  "companyId",
-                  "issueId",
-                  "agentId",
-                  "status",
-                  "reason",
-                  "idempotencyKey",
-                  "runId",
-                  "createdAt"
-                from _active_company_wakes
-                where "issueId" = any(${sql.param(targetReviewIds)}::text[])
+                select ${activeWakeColumns(sql`${agentWakeupRequests.payload} ->> 'issueId'`)}
+                from ${agentWakeupRequests}
+                where ${agentWakeupRequests.companyId} = ${companyId}
+                  and ${activeWakeupRequestStatusCondition()}
+                  and (${agentWakeupRequests.payload} ->> 'issueId') = any(${sql.param(targetReviewIds)}::text[])
               )
-              union
+              union all
+              (
+                select ${activeWakeColumns(fallbackWakeIssueIdExpr)}
+                from ${agentWakeupRequests}
+                where ${agentWakeupRequests.companyId} = ${companyId}
+                  and ${activeWakeupRequestStatusCondition()}
+                  and (${agentWakeupRequests.payload} ->> 'issueId') is null
+                  and ${fallbackWakeIssueIdExpr} = any(${sql.param(targetReviewIds)}::text[])
+              )
+              union all
               (
                 select
                   w."id",
@@ -665,7 +689,7 @@ export async function loadConsolidatedReviewAttentionFacts(
                   w."idempotencyKey",
                   w."runId",
                   w."createdAt"
-                from _active_company_wakes w
+                from _active_tool_action_wakes w
                 inner join tool_action_requests
                   on tool_action_requests.id = w."toolActionRequestId"
                   and tool_action_requests.company_id = ${companyId}
