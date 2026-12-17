@@ -4853,7 +4853,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
-    const state = await heartbeat.getRuntimeState(id);
+    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent });
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, state));
   });
 
