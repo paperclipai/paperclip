@@ -302,6 +302,25 @@ describe("native provider limit cooldown", () => {
         now,
       }),
     ).toBeNull();
+    // Clear prior codex_local cooldown with a codex_local success before inserting the newer acpx+codex failure.
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "succeeded",
+      startedAt: new Date(Date.now() - 150_000),
+      finishedAt: new Date(Date.now() - 120_000),
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+    });
+    expect(
+      await agentProviderLimitCooldown(db, {
+        companyId,
+        agentId,
+        credential: { kind: "host", harness: "codex_local" },
+        now,
+      }),
+    ).toBeNull();
     // acpx+codex runner failures also scope to codex_local without blocking claude_local.
     await db.insert(heartbeatRuns).values({
       id: randomUUID(),
@@ -309,8 +328,8 @@ describe("native provider limit cooldown", () => {
       agentId,
       invocationSource: "assignment",
       status: "failed",
-      startedAt: new Date(Date.now() - 2 * 60_000),
-      finishedAt: new Date(Date.now() - 60_000),
+      startedAt: new Date(Date.now() - 90_000),
+      finishedAt: new Date(Date.now() - 30_000),
       errorCode: "native_provider_usage_limit",
       runnerProfileJson: {
         adapterDispatch: { adapterType: "paperclip_runner" },

@@ -387,5 +387,56 @@ describe("runProviderLimitHarness and host-credential scoping", () => {
         now,
       }),
     ).toBeNull();
+
+    // Antigravity swarm quota scope checks antigravity_runtime even when the agent's primary adapter is codex_local.
+    const swarmLimitDb = createCooldownMockDb([
+      makeQuotaFailureRow(
+        {
+          nativeExecutionInput: {
+            provider: { kind: "acpx", agent: "antigravity", mode: "swarm" },
+          },
+        },
+        5,
+        resetAt,
+      ),
+    ]);
+    const codexAgent = {
+      id: agentId,
+      companyId,
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+    };
+    const scopedSwarmWait = createProviderLimitWait(swarmLimitDb as never, {
+      ...deps,
+      setRunStatusIfRunning: vi.fn(async (_id: string, _status: "cancelled", patch: Record<string, unknown>) => ({
+        updated: true,
+        run: { id: "run-swarm", status: "cancelled", ...patch },
+      })),
+      providerQuotaScope: vi.fn(async () => "antigravity_cli"),
+    } as never);
+    expect(
+      await scopedSwarmWait.deferRunForProviderLimit(
+        run as never,
+        codexAgent as never,
+        { resumingAdmittedRun: false, conversation: false },
+      ),
+    ).toBe(true);
+
+    const ordinaryWaitOnSwarmDb = createProviderLimitWait(swarmLimitDb as never, {
+      ...deps,
+      setRunStatusIfRunning: vi.fn(async (_id: string, _status: "cancelled", patch: Record<string, unknown>) => ({
+        updated: true,
+        run: { id: "run-ordinary", status: "cancelled", ...patch },
+      })),
+      providerQuotaScope: vi.fn(async () => null),
+    } as never);
+    expect(
+      await ordinaryWaitOnSwarmDb.deferRunForProviderLimit(
+        run as never,
+        codexAgent as never,
+        { resumingAdmittedRun: false, conversation: false },
+      ),
+    ).toBe(false);
   });
 });

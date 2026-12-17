@@ -94,7 +94,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       if (ssh === "undecided") return null;
       return agentProviderLimitCooldown(db, {
         companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
-        credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
+        credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh, quotaScope),
         quotaScope,
       });
     }).catch((err: unknown) => {
@@ -173,7 +173,11 @@ function normalizeConfigString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-function hostCredentialForAgent(agent: Agent): ProviderLimitCredential {
+function hostCredentialForAgent(agent: Agent, quotaScope: string | null = null): ProviderLimitCredential {
+  // Swarms execute on Google's Antigravity CLI regardless of the agent's primary adapter.
+  if (quotaScope === "antigravity_cli") {
+    return { kind: "host", harness: "antigravity_runtime" };
+  }
   const config = parseObject(agent.adapterConfig);
   const provider = normalizeConfigString(config.provider);
   const acpxAgent = normalizeConfigString(config.acpxAgent);
@@ -191,14 +195,14 @@ function hostCredentialForAgent(agent: Agent): ProviderLimitCredential {
  * run makes when it starts.
  */
 async function agentProviderLimitCredential(
-  db: Db, agent: Agent, responsibleUserId: string | null, ssh: SshAuthentication,
+  db: Db, agent: Agent, responsibleUserId: string | null, ssh: SshAuthentication, quotaScope: string | null = null,
 ): Promise<ProviderLimitCredential> {
   const saved = parseObject(agent.runtimeConfig).aiConnection;
-  if (saved === undefined || saved === null) return hostCredentialForAgent(agent);
+  if (saved === undefined || saved === null) return hostCredentialForAgent(agent, quotaScope);
   // Run admission ignores the saved account when the harness uses the host's
   // own sign-in: an SSH host that keeps its login, or a preconfigured home.
   if (ssh === "host" || (ssh !== "managed" && agent.adapterType === "paperclip_runner"
-    && parseObject(agent.adapterConfig).homeMode === "preconfigured")) return hostCredentialForAgent(agent);
+    && parseObject(agent.adapterConfig).homeMode === "preconfigured")) return hostCredentialForAgent(agent, quotaScope);
   const parsed = aiRuntimeConnectionBindingSchema.safeParse(saved);
   if (!parsed.success || parsed.data.mode === "router") return { kind: "unresolved" };
   const binding = parsed.data;
