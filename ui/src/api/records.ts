@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
+  BatchHydrateCompanyRecordsDto,
+  BatchHydrateCompanyRecordsResponse,
   CompanyRecordDetail,
   CreateCompanyRecordDto,
   CreateRecordColumnDto,
@@ -267,6 +269,17 @@ export const recordsApi = {
       pickRequestOptions(opts),
     );
   },
+
+  batchHydrate: (
+    companyId: string,
+    body: BatchHydrateCompanyRecordsDto,
+    options?: RequestOptions,
+  ) =>
+    api.post<BatchHydrateCompanyRecordsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/records/batch-hydrate`,
+      body,
+      options,
+    ),
 
   updateRecord: (companyId: string, recordId: string, body: UpdateCompanyRecordDto) =>
     api.patch<CompanyRecordDetail>(

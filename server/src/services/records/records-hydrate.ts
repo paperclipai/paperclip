@@ -79,7 +79,7 @@ export async function loadActiveColumnsForDatabase(
     .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt));
 }
 
-async function loadHydratedRelationsForRecords(params: {
+export async function loadHydratedRelationsForRecords(params: {
   tx: DbOrTx;
   companyId: string;
   recordIds: readonly string[];
@@ -297,7 +297,7 @@ async function loadHydratedRelationsForRecords(params: {
   return result;
 }
 
-async function buildVisibleLinkedIssueJoinCondition(
+export async function buildVisibleLinkedIssueJoinCondition(
   tx: DbOrTx,
   companyId: string,
   actor?: RecordServiceActor,
@@ -312,7 +312,7 @@ async function buildVisibleLinkedIssueJoinCondition(
   );
 }
 
-function projectHydratedCompanyRecord(params: {
+export function projectHydratedCompanyRecord(params: {
   row: CompanyRecordRow;
   databasePath: string;
   activeColumns: readonly RecordColumnRow[];
@@ -474,6 +474,62 @@ export async function hydrateCompanyRecordsInTx(params: {
   );
 }
 
+export function assembleCompanyRecordDetail(params: {
+  row: CompanyRecordRow;
+  database: Pick<RecordDatabaseRow, "path"> & Partial<Pick<RecordDatabaseRow, "accessMode">>;
+  activeColumns: readonly RecordColumnRow[];
+  relationsByColumnId: Record<string, RecordHydratedRelationItem[]>;
+  attachmentsByColumnId: Record<
+    string,
+    Awaited<ReturnType<typeof loadHydratedAttachmentsForRecordsInTx>>["attachmentsByRecordId"] extends Map<
+      string,
+      Record<string, infer T>
+    >
+      ? T
+      : never
+  >;
+  attachments: RecordHydratedAttachment[];
+  documentSummary: RecordDocumentSummary | null;
+  linkedIssues: RecordLinkedIssueSummary[];
+  effectivePermissions?: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+}): CompanyRecordDetail {
+  const {
+    row,
+    database,
+    activeColumns,
+    relationsByColumnId,
+    attachmentsByColumnId,
+    attachments,
+    documentSummary,
+    linkedIssues,
+    effectivePermissions,
+  } = params;
+
+  const hydratedBase = projectHydratedCompanyRecord({
+    row,
+    databasePath: database.path,
+    activeColumns,
+    relationsByColumnId,
+    attachmentsByColumnId,
+    docMeta: {
+      hasBody: Boolean(documentSummary && documentSummary.body.length > 0),
+      body: documentSummary?.body ?? null,
+    },
+    includeBody: true,
+    linkedIssueCount: linkedIssues.length,
+  });
+
+  return {
+    ...hydratedBase,
+    body: documentSummary?.body ?? null,
+    document: documentSummary,
+    linkedIssues,
+    attachments,
+    ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
+    ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
+  };
+}
+
 export async function hydrateCompanyRecordDetailInTx(params: {
   tx: DbOrTx;
   companyId: string;
@@ -589,29 +645,17 @@ export async function hydrateCompanyRecordDetailInTx(params: {
     createdAt: row.createdAt.toISOString(),
   }));
 
-  const hydratedBase = projectHydratedCompanyRecord({
+  return assembleCompanyRecordDetail({
     row: recordRow,
-    databasePath: database.path,
+    database,
     activeColumns,
     relationsByColumnId: relationsByRecordId.get(recordRow.id) ?? {},
     attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(recordRow.id) ?? {},
-    docMeta: {
-      hasBody: Boolean(documentSummary && documentSummary.body.length > 0),
-      body: documentSummary?.body ?? null,
-    },
-    includeBody: true,
-    linkedIssueCount: linkedIssues.length,
-  });
-
-  return {
-    ...hydratedBase,
-    body: documentSummary?.body ?? null,
-    document: documentSummary,
-    linkedIssues,
     attachments: attachmentsResult.allAttachmentsByRecordId.get(recordRow.id) ?? [],
-    ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
-    ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
-  };
+    documentSummary,
+    linkedIssues,
+    effectivePermissions,
+  });
 }
 
 async function resolveValidRunIdInTx(

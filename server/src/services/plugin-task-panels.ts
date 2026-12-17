@@ -1,10 +1,10 @@
 import { and, eq, is, ne, sql } from "drizzle-orm";
-import { PgTransaction, union } from "drizzle-orm/pg-core";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { heartbeatRunEvents, heartbeatRuns, plugins, type Db } from "@paperclipai/db";
 import type { IssuePluginChatEmbed, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 
 export const RUNTIME_ACTIVITY_EVENT = "runtime.activity.recorded";
-export const DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS = 10_000;
+export const DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS = 60_000;
 export interface TaskPanelActivation { pluginKey: string; slotId: string }
 export interface ReadDeclaredAgentSlotOptions { cacheTtlMs?: number }
 
@@ -152,6 +152,22 @@ async function loadDeclaredAgentSlotActivations(
   }
 }
 
+/**
+ * Warms the declared-slot activation cache in the background (e.g. overlapped
+ * with task authorization) without surfacing an unhandled rejection if the
+ * caller fails closed before reading activations.
+ */
+export function preloadDeclaredAgentSlotActivations(
+  db: Db,
+  kind: DeclaredSlotKind,
+  cacheTtlMs = DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+): Promise<void> {
+  return loadDeclaredAgentSlotActivations(db, kind, cacheTtlMs).then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
 export function runtimeActivity(payload: Record<string, unknown> | null): { namespace: string; activityKey: string } | null {
   const valid = (value: unknown): value is string => typeof value === "string" && value.length > 0
     && Array.from(value).length <= 160 && !/[\u0000-\u001f\u007f]/.test(value);
@@ -225,48 +241,43 @@ export async function readIssuePluginChatEmbeds(
   );
   if (byActivation.size === 0) return [];
 
-  const matchingRuns = db.$with("matching_runs").as(
-    union(
-      db
-        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId))),
-      db
-        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId))),
-      db
-        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-        .from(heartbeatRuns)
-        .where(and(
-          eq(heartbeatRuns.companyId, companyId),
-          sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}`,
-        )),
-    ),
-  );
-
   const activityExpr = sql<Record<string, unknown>>`${heartbeatRunEvents.payload}->'prpEvent'->'payload'`;
-  const rows = await db
-    .with(matchingRuns)
-    .select({
-      runId: heartbeatRunEvents.runId,
-      agentId: matchingRuns.agentId,
-      payload: activityExpr,
-      lastSeq: sql<number>`max(${heartbeatRunEvents.seq})::double precision`,
-      recordedAt: sql<Date | string>`max(${heartbeatRunEvents.createdAt})`,
-    })
-    .from(heartbeatRunEvents)
-    .innerJoin(matchingRuns, eq(heartbeatRunEvents.runId, matchingRuns.id))
-    .where(and(
-      eq(heartbeatRunEvents.companyId, companyId),
-      eq(heartbeatRunEvents.eventType, RUNTIME_ACTIVITY_EVENT),
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}`,
-      matchesDeclaredActivitiesSql(activityExpr, declaredPayloads),
-    ))
-    .groupBy(heartbeatRunEvents.runId, matchingRuns.agentId, activityExpr)
-    .orderBy(sql`max(${heartbeatRunEvents.createdAt}) desc`, sql`max(${heartbeatRunEvents.seq}) desc`)
-    .limit(256);
+  const rows = await db.execute<{
+    runId: string;
+    agentId: string;
+    payload: Record<string, unknown> | null;
+    lastSeq: number;
+    recordedAt: Date | string;
+  }>(sql`WITH "matching_runs" AS MATERIALIZED (
+      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+      FROM ${heartbeatRuns}
+      WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.nativeIssueId} = ${issueId}
+      UNION
+      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+      FROM ${heartbeatRuns}
+      WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.issueId} = ${issueId}
+      UNION
+      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+      FROM ${heartbeatRuns}
+      WHERE ${heartbeatRuns.companyId} = ${companyId} AND (${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}
+    )
+    SELECT
+      ${heartbeatRunEvents.runId} AS "runId",
+      "matching_runs"."agent_id" AS "agentId",
+      ${activityExpr} AS "payload",
+      max(${heartbeatRunEvents.seq})::double precision AS "lastSeq",
+      max(${heartbeatRunEvents.createdAt}) AS "recordedAt"
+    FROM "matching_runs"
+    INNER JOIN ${heartbeatRunEvents}
+      ON ${heartbeatRunEvents.companyId} = ${companyId}
+     AND ${heartbeatRunEvents.runId} = "matching_runs"."id"
+    WHERE ${heartbeatRunEvents.eventType} = ${RUNTIME_ACTIVITY_EVENT}
+      AND ${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'
+      AND ${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}
+      AND ${matchesDeclaredActivitiesSql(activityExpr, declaredPayloads)}
+    GROUP BY ${heartbeatRunEvents.runId}, "matching_runs"."agent_id", ${activityExpr}
+    ORDER BY max(${heartbeatRunEvents.createdAt}) DESC, max(${heartbeatRunEvents.seq}) DESC
+    LIMIT 256`);
 
   const deduped = new Map<string, IssuePluginChatEmbed>();
   for (const row of [...rows].reverse()) {

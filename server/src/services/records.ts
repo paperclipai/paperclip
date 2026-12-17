@@ -10,6 +10,7 @@ import {
   type RecordDatabaseRow,
 } from "@paperclipai/db";
 import type {
+  BatchHydrateCompanyRecordsInput,
   CompanyRecordDetail,
   CreateCompanyRecordInput,
   CreateRecordColumnInput,
@@ -85,6 +86,7 @@ import {
   unlinkIssueFromRecordInTx,
   upsertRecordDocumentInTx,
 } from "./records/records-hydrate.js";
+import { batchHydrateRecords } from "./records/records-batch-hydrate.js";
 import { listRecords, queryRecords } from "./records/records-query.js";
 import { modifyRecordRelationsInTx } from "./records/records-relations.js";
 import {
@@ -366,6 +368,12 @@ export function recordsService(db: Db) {
         permissionRows,
       });
     },
+
+    batchHydrateRecords: (
+      companyId: string,
+      input: BatchHydrateCompanyRecordsInput,
+      actor?: RecordServiceActor,
+    ) => batchHydrateRecords(db, companyId, input, actor),
 
     updateRecord: (
       companyId: string,
