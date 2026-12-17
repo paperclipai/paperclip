@@ -761,6 +761,11 @@ fs.mkdirSync = function (p, ...rest) {
         if (raceKind === "symlink" && asset.targetPath.startsWith(remoteFilesystemRoot)) return;
         await realStageDirectory(asset);
       });
+      const realStageFile = f.input.stageFile;
+      f.input.stageFile = vi.fn(async (asset) => {
+        if (raceKind === "symlink" && asset.targetPath.startsWith(remoteFilesystemRoot)) return;
+        await realStageFile(asset);
+      });
 
       f.input.runner.execute = async ({ command, args }) => {
         if (command === "node" && !raceInjected) {
@@ -824,6 +829,10 @@ fs.mkdirSync = function (p, ...rest) {
         expect(lstatSync(remoteFilesystemRoot).isSymbolicLink()).toBe(true);
         expect(readFileSync(join(outside, "sentinel"), "utf8")).toBe("untouched");
         expect(existsSync(join(outside, "codex-home"))).toBe(false);
+        expect(existsSync(join(outside, "context"))).toBe(false);
+        expect(
+          vi.mocked(f.input.stageFile).mock.calls.some(([asset]) => asset.targetPath.startsWith(remoteCodexHome)),
+        ).toBe(false);
       }
     },
   );
