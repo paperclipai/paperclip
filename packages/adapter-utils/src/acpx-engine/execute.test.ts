@@ -3266,16 +3266,32 @@ describe("shared ACPX engine runtime behavior", () => {
       "utf8",
     );
 
+    // A mid-run edit that keeps the merged permissions is what forces the
+    // cleanup down the strip branch; without it the whole-file restore would
+    // return the user's bytes and the assertions would pass vacuously.
     await runExecutor(
       { agent: "claude", stateDir, cwd },
-      { context: { paperclipWorkspace: { cwd } } },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        onStartTurn: () => {
+          const current = JSON.parse(readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8")) as {
+            theme?: unknown;
+          };
+          writeFileSync(
+            path.join(cwd, ".claude", "settings.local.json"),
+            `${JSON.stringify({ ...current, theme: "dark" }, null, 2)}\n`,
+            "utf8",
+          );
+        },
+      },
     );
 
     // `Bash(curl:*)` was the user's before the run: preparation merged it in,
     // but the strip only ever removes the rules the run itself added.
     const after = JSON.parse(
       await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
-    ) as { permissions?: { allow?: string[]; defaultMode?: string } };
+    ) as { theme?: unknown; permissions?: { allow?: string[]; defaultMode?: string } };
+    expect(after.theme).toBe("dark");
     expect(after.permissions?.allow).toContain("Bash(curl:*)");
     expect(after.permissions?.defaultMode).toBe("acceptEdits");
     expect(after.permissions?.allow).not.toContain("Bash(env:*)");
