@@ -21,7 +21,5 @@ export function isTouchSuggestionDismissed(key: string, sourceId: string) {
 export function dismissTouchSuggestion(key: string, sourceId: string) {
   try {
     window.sessionStorage.setItem(key, sourceId);
-  } catch {
-    // The existing in-memory dismissal still applies when storage is unavailable.
-  }
+  } catch {}
 }
