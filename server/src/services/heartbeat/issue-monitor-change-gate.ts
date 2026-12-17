@@ -1,10 +1,9 @@
-import type { IssueExecutionMonitorTarget, MonitorTargetFingerprint } from "@paperclipai/shared";
-
-/**
- * Monitor change gate: on a scheduled monitor tick, read the watched pull or
- * merge requests and skip the agent wake while nothing it cares about moved.
- * Any read failure wakes the agent (fail open).
- */
+import {
+  PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
+  type IssueExecutionMonitorPolicy,
+  type IssueExecutionMonitorTarget,
+  type MonitorTargetFingerprint,
+} from "@paperclipai/shared";
 
 export type MonitorFingerprintSnapshot = Record<string, MonitorTargetFingerprint>;
 
@@ -12,12 +11,14 @@ export type MonitorGateReason =
   | "first_check"
   | "last_attempt"
   | "timeout"
+  | "skip_limit"
   | "head_changed"
   | "state_changed"
   | "ci_changed"
   | "reviews_changed"
   | "ci_failing"
   | "base_changed"
+  | "targets_closed"
   | "unchanged";
 
 export interface MonitorGateDecision {
@@ -26,40 +27,25 @@ export interface MonitorGateDecision {
 }
 
 export interface MonitorFingerprintProvider {
-  fingerprint(target: IssueExecutionMonitorTarget): Promise<MonitorTargetFingerprint>;
+  fingerprint(target: IssueExecutionMonitorTarget, options?: { signal?: AbortSignal }): Promise<MonitorTargetFingerprint>;
 }
 
-const DEFAULT_BASE_URLS: Record<IssueExecutionMonitorTarget["forge"], string | null> = {
-  github: "https://api.github.com",
-  gitlab: "https://gitlab.com",
-  forgejo: null,
-};
+export type MonitorTargetRead = { ok: true; snapshot: MonitorFingerprintSnapshot } | { ok: false; error: string };
 
-function trimSlash(url: string) {
-  return url.replace(/\/+$/, "");
-}
+export const MAX_MONITOR_CONSECUTIVE_SKIPS = 24;
+export const DEFAULT_MONITOR_RECHECK_INTERVAL_MS = 15 * 60_000;
+export const MIN_MONITOR_RECHECK_INTERVAL_MS = 60_000;
+export const MAX_MONITOR_BACKOFF_INTERVAL_MS = 60 * 60_000;
+export const MONITOR_TARGET_READ_CONCURRENCY = 4;
+export const MONITOR_TARGET_READ_STAGE_MS = 30_000;
 
-function targetBaseUrl(target: IssueExecutionMonitorTarget): string {
-  const baseUrl = target.baseUrl ?? DEFAULT_BASE_URLS[target.forge];
-  if (!baseUrl) throw new Error(`${target.forge} target ${target.repo}#${target.pr} needs a baseUrl`);
-  return trimSlash(baseUrl);
-}
-
-/** Stable snapshot key for a target. */
 export function monitorTargetKey(target: IssueExecutionMonitorTarget): string {
-  const baseUrl = target.baseUrl ?? DEFAULT_BASE_URLS[target.forge] ?? "";
-  return `${target.forge}|${trimSlash(baseUrl)}|${target.repo}|${target.pr}`;
+  return `${target.forge}|${target.repo}|${target.pr}`;
 }
 
-const FAILING_CI_STATES = new Set(["failure", "error", "cancelled", "timed_out", "action_required"]);
-const PENDING_CI_STATES = new Set(["pending", "running", "in_progress", "queued", "waiting", "created"]);
-
-/** Combine individual check states into one CI verdict. */
-export function combineMonitorCiStates(states: Array<string | null>): MonitorTargetFingerprint["ci"] {
-  if (states.length === 0) return "none";
-  if (states.some((state) => state !== null && FAILING_CI_STATES.has(state))) return "failure";
-  if (states.some((state) => state === null || PENDING_CI_STATES.has(state))) return "pending";
-  return "success";
+export function monitorGateTargets(monitor: IssueExecutionMonitorPolicy | null | undefined): IssueExecutionMonitorTarget[] {
+  if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME) return [];
+  return monitor.targets ?? [];
 }
 
 export function decideMonitorGate(input: {
@@ -69,15 +55,16 @@ export function decideMonitorGate(input: {
   nextAttemptCount: number;
   maxAttempts: number | null | undefined;
   timeoutAt: string | null | undefined;
+  skipCount: number | null | undefined;
   now: Date;
 }): MonitorGateDecision {
   const keys = input.targets.map(monitorTargetKey);
   if (!input.previous || keys.some((key) => !input.previous![key])) return { action: "wake", reason: "first_check" };
-  // nextAttemptCount is the current attempt + 1: this would be the final allowed wake.
   if (input.maxAttempts != null && input.nextAttemptCount >= input.maxAttempts) {
     return { action: "wake", reason: "last_attempt" };
   }
   if (input.timeoutAt && Date.parse(input.timeoutAt) <= input.now.getTime()) return { action: "wake", reason: "timeout" };
+  if ((input.skipCount ?? 0) >= MAX_MONITOR_CONSECUTIVE_SKIPS) return { action: "wake", reason: "skip_limit" };
 
   for (const key of keys) {
     const previous = input.previous[key]!;
@@ -90,164 +77,104 @@ export function decideMonitorGate(input: {
     if (current.state === "open" && current.ci === "failure") return { action: "wake", reason: "ci_failing" };
     if (current.base !== previous.base && current.ci !== "pending") return { action: "wake", reason: "base_changed" };
   }
+  if (keys.every((key) => input.current[key]!.state !== "open")) return { action: "wake", reason: "targets_closed" };
   return { action: "skip", reason: "unchanged" };
 }
 
-/** Fingerprint every target; any failure fails the whole read. */
+export function nextUnchangedMonitorCheckAt(input: {
+  now: Date;
+  nextCheckAt: Date;
+  scheduledAt: Date | null;
+  lastTriggeredAt: Date | null;
+  timeoutAt: Date | null;
+}): Date {
+  const anchor = input.scheduledAt ?? input.lastTriggeredAt;
+  const armedInterval = anchor ? input.nextCheckAt.getTime() - anchor.getTime() : 0;
+  const currentInterval = armedInterval > 0
+    ? Math.max(armedInterval, MIN_MONITOR_RECHECK_INTERVAL_MS)
+    : DEFAULT_MONITOR_RECHECK_INTERVAL_MS;
+  const intervalMs = Math.min(currentInterval * 2, Math.max(currentInterval, MAX_MONITOR_BACKOFF_INTERVAL_MS));
+  const next = new Date(input.now.getTime() + intervalMs);
+  if (input.timeoutAt && input.timeoutAt > input.now && input.timeoutAt < next) return input.timeoutAt;
+  return next;
+}
+
 export async function fingerprintMonitorTargets(
   provider: MonitorFingerprintProvider,
   targets: IssueExecutionMonitorTarget[],
-): Promise<{ ok: true; snapshot: MonitorFingerprintSnapshot } | { ok: false; error: string }> {
+  signal?: AbortSignal,
+): Promise<MonitorTargetRead> {
   try {
-    const fingerprints = await Promise.all(targets.map((target) => provider.fingerprint(target)));
+    const reads = Promise.all(targets.map((target) => provider.fingerprint(target, { signal })));
+    reads.catch(() => undefined);
+    const fingerprints = signal
+      ? await Promise.race([
+        reads,
+        new Promise<never>((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+      ])
+      : await reads;
     const snapshot: MonitorFingerprintSnapshot = {};
     targets.forEach((target, index) => {
       snapshot[monitorTargetKey(target)] = fingerprints[index]!;
     });
     return { ok: true, snapshot };
   } catch (error) {
+    if (signal?.aborted) return { ok: false, error: "forge read did not finish within the monitor read stage" };
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-export type MonitorFetch = (
-  url: string,
-  init: { headers: Record<string, string>; signal?: AbortSignal },
-) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
-
-type Json = Record<string, any>;
-
-const TOKEN_ENV: Record<IssueExecutionMonitorTarget["forge"], string> = {
-  github: "PAPERCLIP_MONITOR_GITHUB_TOKEN",
-  gitlab: "PAPERCLIP_MONITOR_GITLAB_TOKEN",
-  forgejo: "PAPERCLIP_MONITOR_FORGEJO_TOKEN",
-};
-
-const BASE_URL_ENV: Record<IssueExecutionMonitorTarget["forge"], string> = {
-  github: "PAPERCLIP_MONITOR_GITHUB_BASE_URL",
-  gitlab: "PAPERCLIP_MONITOR_GITLAB_BASE_URL",
-  forgejo: "PAPERCLIP_MONITOR_FORGEJO_BASE_URL",
-};
-
-function urlOrigin(url: string | null | undefined): string | null {
-  if (!url) return null;
-  try {
-    return new URL(url).origin;
-  } catch {
-    return null;
-  }
+export interface PrefetchedMonitorTargetRead {
+  targetKeys: string;
+  read: Promise<MonitorTargetRead>;
 }
 
-function encodePath(ref: string) {
-  return ref.split("/").map(encodeURIComponent).join("/");
+export function monitorTargetKeys(targets: IssueExecutionMonitorTarget[]): string {
+  return targets.map(monitorTargetKey).join("\n");
 }
 
-const GITLAB_CI_STATES: Record<string, string> = {
-  failed: "failure",
-  canceled: "cancelled",
-  waiting_for_resource: "pending",
-  preparing: "pending",
-  scheduled: "pending",
-};
+export function prefetchMonitorTargetReads(
+  provider: MonitorFingerprintProvider,
+  rows: Array<{ id: string; targets: IssueExecutionMonitorTarget[] }>,
+  options: { concurrency?: number; stageMs?: number } = {},
+): Map<string, PrefetchedMonitorTargetRead> {
+  const concurrency = Math.max(1, options.concurrency ?? MONITOR_TARGET_READ_CONCURRENCY);
+  const stage = new AbortController();
+  const stageTimer = setTimeout(() => stage.abort(), options.stageMs ?? MONITOR_TARGET_READ_STAGE_MS);
+  stageTimer.unref?.();
+  const pending = rows.filter((row) => row.targets.length > 0);
+  const reads = new Map<string, PrefetchedMonitorTargetRead>();
+  const starts: Array<() => void> = [];
+  let active = 0;
 
-/**
- * Reads pull/merge requests from Forgejo, GitHub and GitLab. A forge token is
- * only sent to that forge's trusted origin (its `*_BASE_URL` env, or the public
- * default), so an agent-supplied baseUrl cannot collect it. Without a token the
- * request goes out unauthenticated.
- */
-export function createForgeMonitorFingerprintProvider(
-  env: NodeJS.ProcessEnv | Record<string, string | undefined>,
-  fetchImpl: MonitorFetch = fetch as unknown as MonitorFetch,
-  timeoutMs = 20_000,
-): MonitorFingerprintProvider {
-  function headersFor(target: IssueExecutionMonitorTarget, baseUrl: string): Record<string, string> {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    const token = env[TOKEN_ENV[target.forge]]?.trim();
-    const trustedOrigin = urlOrigin(env[BASE_URL_ENV[target.forge]]?.trim() || DEFAULT_BASE_URLS[target.forge]);
-    if (!token || !trustedOrigin || urlOrigin(baseUrl) !== trustedOrigin) return headers;
-    if (target.forge === "github") headers.Authorization = `Bearer ${token}`;
-    else if (target.forge === "forgejo") headers.Authorization = `token ${token}`;
-    else headers["PRIVATE-TOKEN"] = token;
-    return headers;
+  function startNext() {
+    while (active < concurrency && starts.length > 0) {
+      active += 1;
+      starts.shift()!();
+    }
+    if (active === 0 && starts.length === 0) clearTimeout(stageTimer);
   }
 
-  async function getJson(url: string, headers: Record<string, string>): Promise<any> {
-    const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-    if (!response.ok) throw new Error(`GET ${url} returned HTTP ${response.status}`);
-    return response.json();
+  for (const row of pending) {
+    const read = new Promise<MonitorTargetRead>((resolve) => {
+      starts.push(() => {
+        const settle = (result: MonitorTargetRead) => {
+          active -= 1;
+          resolve(result);
+          startNext();
+        };
+        if (stage.signal.aborted) {
+          settle({ ok: false, error: "forge read did not start within the monitor read stage" });
+          return;
+        }
+        void fingerprintMonitorTargets(provider, row.targets, stage.signal).then(settle);
+      });
+    });
+    reads.set(row.id, { targetKeys: monitorTargetKeys(row.targets), read });
   }
-
-  async function forgejo(target: IssueExecutionMonitorTarget, baseUrl: string): Promise<MonitorTargetFingerprint> {
-    const headers = headersFor(target, baseUrl);
-    const api = `${baseUrl}/api/v1/repos/${target.repo}`;
-    const pr: Json = await getJson(`${api}/pulls/${target.pr}`, headers);
-    const head: string | null = pr.head?.sha ?? null;
-    const [status, reviews, branch] = await Promise.all([
-      head ? getJson(`${api}/commits/${encodeURIComponent(head)}/status`, headers) : null,
-      getJson(`${api}/pulls/${target.pr}/reviews`, headers),
-      getJson(`${api}/branches/${encodePath(String(pr.base?.ref ?? ""))}`, headers),
-    ]);
-    const statuses: Json[] = Array.isArray(status?.statuses) ? status.statuses : [];
-    return {
-      head,
-      state: pr.merged ? "merged" : pr.state === "open" ? "open" : "closed",
-      ci: combineMonitorCiStates(statuses.map((entry) => entry.status ?? null)),
-      reviews: (Array.isArray(reviews) ? reviews.length : 0) + Number(pr.comments ?? 0),
-      base: branch?.commit?.id ?? null,
-    };
-  }
-
-  async function github(target: IssueExecutionMonitorTarget, baseUrl: string): Promise<MonitorTargetFingerprint> {
-    const headers = headersFor(target, baseUrl);
-    const api = `${baseUrl}/repos/${target.repo}`;
-    const pr: Json = await getJson(`${api}/pulls/${target.pr}`, headers);
-    const head: string | null = pr.head?.sha ?? null;
-    const [checks, reviews, branch] = await Promise.all([
-      head ? getJson(`${api}/commits/${encodeURIComponent(head)}/check-runs?per_page=100`, headers) : null,
-      getJson(`${api}/pulls/${target.pr}/reviews?per_page=100`, headers),
-      getJson(`${api}/branches/${encodePath(String(pr.base?.ref ?? ""))}`, headers),
-    ]);
-    const runs: Json[] = Array.isArray(checks?.check_runs) ? checks.check_runs : [];
-    const states = runs
-      .filter((run) => run.conclusion !== "skipped")
-      .map((run) => (run.status === "completed" ? run.conclusion ?? null : "pending"));
-    return {
-      head,
-      state: pr.merged ? "merged" : pr.state === "open" ? "open" : "closed",
-      ci: combineMonitorCiStates(states),
-      reviews:
-        Number(pr.comments ?? 0) + Number(pr.review_comments ?? 0) + (Array.isArray(reviews) ? reviews.length : 0),
-      base: branch?.commit?.sha ?? null,
-    };
-  }
-
-  async function gitlab(target: IssueExecutionMonitorTarget, baseUrl: string): Promise<MonitorTargetFingerprint> {
-    const headers = headersFor(target, baseUrl);
-    const api = `${baseUrl}/api/v4/projects/${encodeURIComponent(target.repo)}`;
-    const mr: Json = await getJson(`${api}/merge_requests/${target.pr}`, headers);
-    const branch: Json = await getJson(
-      `${api}/repository/branches/${encodeURIComponent(String(mr.target_branch ?? ""))}`,
-      headers,
-    );
-    const pipelineStatus: string | undefined = mr.head_pipeline?.status;
-    return {
-      head: mr.sha ?? null,
-      state: mr.state === "opened" ? "open" : mr.state === "merged" ? "merged" : "closed",
-      ci: pipelineStatus
-        ? combineMonitorCiStates([GITLAB_CI_STATES[pipelineStatus] ?? pipelineStatus])
-        : "none",
-      reviews: Number(mr.user_notes_count ?? 0),
-      base: branch.commit?.id ?? null,
-    };
-  }
-
-  return {
-    async fingerprint(target) {
-      const baseUrl = targetBaseUrl(target);
-      if (target.forge === "forgejo") return forgejo(target, baseUrl);
-      if (target.forge === "github") return github(target, baseUrl);
-      return gitlab(target, baseUrl);
-    },
-  };
+  startNext();
+  return reads;
 }
