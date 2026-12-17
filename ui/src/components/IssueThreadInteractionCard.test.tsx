@@ -576,7 +576,9 @@ describe("IssueThreadInteractionCard", () => {
       onSubmitInteractionAnswers,
     });
 
-    const otherButtons = Array.from(host.querySelectorAll("button")).filter((button) =>
+    const otherButtons = Array.from(
+      host.querySelectorAll('[role="radio"], [role="checkbox"]'),
+    ).filter((button) =>
       button.textContent?.includes("Other"),
     );
     expect(otherButtons.length).toBeGreaterThan(0);
@@ -729,8 +731,11 @@ describe("IssueThreadInteractionCard", () => {
       },
     };
     const host = renderCard({ interaction: closed, onSubmitInteractionAnswers: vi.fn() });
-    expect(Array.from(host.querySelectorAll("button")).some((button) => button.textContent === "Other"))
-      .toBe(false);
+    expect(
+      Array.from(host.querySelectorAll('[role="radio"], [role="checkbox"]')).some(
+        (button) => button.textContent === "Other",
+      ),
+    ).toBe(false);
 
     act(() => root?.unmount());
     host.remove();
@@ -739,8 +744,11 @@ describe("IssueThreadInteractionCard", () => {
       interaction: pendingAskUserQuestionsInteraction,
       onSubmitInteractionAnswers: vi.fn(),
     });
-    expect(Array.from(legacy.querySelectorAll("button")).some((button) => button.textContent === "Other"))
-      .toBe(true);
+    expect(
+      Array.from(legacy.querySelectorAll('[role="radio"], [role="checkbox"]')).some(
+        (button) => button.textContent === "Other",
+      ),
+    ).toBe(true);
   });
 
   it("only shows question cancellation when a cancel handler is wired", () => {

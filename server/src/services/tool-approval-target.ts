@@ -17,11 +17,17 @@ export const VOLATILE_OAUTH_TENANT_KEYS = [
 ] as const;
 
 export const VOLATILE_GITHUB_TENANT_KEYS = [
+  "accessRevision",
   "lastAccessRefreshAt",
   "bindingSync",
   "continuityRetry",
   "lastWebhookAt",
   "webhookHealth",
+] as const;
+
+export const VOLATILE_VERCEL_CONNECT_CREDENTIAL_KEYS = [
+  "expiresAt",
+  "lastVerifiedAt",
 ] as const;
 
 function omitKeys(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
@@ -66,11 +72,23 @@ export function approvalGrantTenantIdentity(value: unknown, connectionOAuth: unk
   return tenant;
 }
 
+export function githubGrantAccessIdentity(value: unknown): Record<string, unknown> {
+  const identity = omitKeys(record(value) ?? {}, VOLATILE_GITHUB_TENANT_KEYS);
+  for (const [key, entry] of Object.entries(identity)) {
+    if (entry === undefined) delete identity[key];
+  }
+  return identity;
+}
+
+export function githubGrantAccessUnchanged(previous: unknown, next: unknown): boolean {
+  return canonicalToolArguments(githubGrantAccessIdentity(previous))
+    === canonicalToolArguments(githubGrantAccessIdentity(next));
+}
+
 export function externalCredentialApprovalIdentity(value: unknown) {
   const fields = record(value);
   if (fields?.provider !== "vercel_connect") return value;
-  const { expiresAt, lastVerifiedAt, ...identity } = fields;
-  return identity;
+  return omitKeys(fields, VOLATILE_VERCEL_CONNECT_CREDENTIAL_KEYS);
 }
 
 function credentials(value: unknown, durable: boolean): unknown {

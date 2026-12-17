@@ -958,6 +958,13 @@ export interface ToolProfileEffectiveSummaryView
   allowedTools: ToolCatalogSummaryEntry[];
 }
 
+export interface ToolProfileEffectiveConnectionsView {
+  agentId: string;
+  profileIds: string[];
+  allowedConnectionIds: string[];
+  installedConnections: ToolConnection[];
+}
+
 export interface ToolPolicy {
   id: string;
   companyId: string;

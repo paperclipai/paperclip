@@ -28,11 +28,12 @@ import type {
   CompanySkillUpdateStatus,
   CompanySkillVersionSummary,
 } from "@paperclipai/shared";
-import { companySkillsApi } from "../api/companySkills";
+import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
 import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
+import { trackSkillsStoreFiltered, trackSkillsSurfaceViewed } from "../lib/analytics/skills-analytics";
 import { useBreadcrumbs, type Breadcrumb } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -2806,6 +2807,7 @@ export function SkillDetailPage({
   selectedPath,
   file,
   fileLoading,
+  fileError,
   viewMode,
   editMode,
   draft,
@@ -2848,6 +2850,7 @@ export function SkillDetailPage({
   selectedPath: string;
   file: CompanySkillFileDetail | null | undefined;
   fileLoading: boolean;
+  fileError?: string | null;
   viewMode: "preview" | "code";
   editMode: boolean;
   draft: string;
@@ -3047,7 +3050,7 @@ export function SkillDetailPage({
           {fileLoading ? (
             <PageSkeleton variant="detail" />
           ) : !file ? (
-            <div className="text-sm text-muted-foreground">Select a file to inspect.</div>
+            <div className="text-sm text-muted-foreground">{fileError ?? "Select a file to inspect."}</div>
           ) : file.encoding === "base64" ? <SkillBinaryFile file={file} /> : editMode && file.editable ? (
             file.markdown ? (
               <MarkdownEditor value={draft} onChange={setDraft} bordered={false} className="min-h-(--sz-520px)" />
@@ -4071,6 +4074,43 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const visibleDiscoveryCategory = browseRailsEnabled ? discoveryCategory : null;
   const visibleFolderSelection: FolderSelection = browseRailsEnabled ? folderSelection : "all";
 
+  useEffect(() => {
+    trackSkillsSurfaceViewed({
+      surface: isDiscovery ? effectiveDiscoveryTab : selectedCatalogRef ? "discover" : "installed",
+      tab: !isDiscovery && !selectedCatalogRef ? detailTab : undefined,
+    });
+  }, [isDiscovery, effectiveDiscoveryTab, Boolean(selectedCatalogRef), detailTab]);
+
+  const lastSkillsFilterSignatureRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const trimmedQuery = discoverySearch.trim();
+    const hasQuery = trimmedQuery.length > 0;
+    const hasCategoryFilter = Boolean(visibleDiscoveryCategory);
+    const filterSignature = JSON.stringify([
+      trimmedQuery,
+      visibleDiscoveryCategory ?? "",
+      sourceFilter,
+      discoverySort,
+    ]);
+    if (lastSkillsFilterSignatureRef.current === null) {
+      lastSkillsFilterSignatureRef.current = filterSignature;
+      return;
+    }
+    if (lastSkillsFilterSignatureRef.current === filterSignature) return;
+    lastSkillsFilterSignatureRef.current = filterSignature;
+    const timer = window.setTimeout(() => {
+      trackSkillsStoreFiltered({
+        surface: effectiveDiscoveryTab,
+        hasQuery,
+        hasCategoryFilter,
+        sourceFilter,
+        sort: discoverySort,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [effectiveDiscoveryTab, discoverySearch, visibleDiscoveryCategory, sourceFilter, discoverySort]);
+
   function setDiscoveryTab(tab: DiscoveryTab) {
     setSearchParams((current) => withDiscoveryTab(current, tab));
   }
@@ -4327,7 +4367,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             : []),
     ]);
   }, [activeDetail, collectionView, isStudioNew, routeSkillToken, setBreadcrumbs, skillFoldersQuery.data, studioForkFromId]);
-  const activeFile = fileQuery.data ?? displayedFile;
+  const isFileRefused = isSkillFileLinkError(fileQuery.error);
+  const activeFile = isFileRefused ? null : fileQuery.data ?? (fileQuery.error ? null : displayedFile);
 
   function routeForSkill(skill: CompanySkillRouteSubject, path?: string | null) {
     return skillRoute(skill, withRouteSkill(installedSkills, skill), path);
@@ -4361,7 +4402,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       pushToast({
         tone: "success",
         title: "Skills imported",
-        body: `${result.imported.length} skill${result.imported.length === 1 ? "" : "s"} added.`,
+        body: `${result.imported.length} skill${result.imported.length === 1 ? "" : "s"} added to the library. Supported Paperclip Runner agents can discover them on demand — enable or pin on an agent if always-on or required by its adapter.`,
       });
       if (result.warnings[0]) {
         pushToast({ tone: "warn", title: "Import warnings", body: result.warnings[0] });
@@ -4694,8 +4735,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         title: result.action === "created" ? "Skill installed" : result.action === "updated" ? "Skill updated" : "Skill is up to date",
         body: result.action === "created"
           ? enabledCount > 0
-            ? `${result.skill.name} — enabled for ${enabledCount} agent${enabledCount === 1 ? "" : "s"}.`
-            : `${result.skill.name} is in the library but not enabled for any agent yet. Use "Add to agent" to enable it.`
+            ? `${result.skill.name} — pinned always-on for ${enabledCount} agent${enabledCount === 1 ? "" : "s"} and added to the company library.`
+            : `${result.skill.name} is in the library. Supported Paperclip Runner agents can discover it on demand; use "Add to agent" if it should be always-on or used by a legacy adapter.`
           : result.skill.name,
       });
       if (enableFailures > 0) {
@@ -5542,6 +5583,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           selectedPath={selectedPath}
           file={activeFile}
           fileLoading={fileQuery.isLoading && !activeFile}
+          fileError={fileQuery.error ? describeError(fileQuery.error).body : null}
           viewMode={viewMode}
           editMode={editMode}
           draft={draft}

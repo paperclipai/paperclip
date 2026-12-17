@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   CHAT_BOOTSTRAP_PRELOAD_LIMIT,
   scheduleBackgroundIssueChatBootstrap,
@@ -61,31 +61,42 @@ export function topRenderedNavEntryRefs(
   return topRenderedNavEntryTargets(entries, renderedRowLimit).map((task) => task.identifier ?? task.id);
 }
 
-/**
- * After a task list has painted and its own reads have settled, load what the
- * chat of each of its top rows needs before its first frame, so opening one
- * of them renders from cache. Tasks already cached, loading or preloaded
- * recently are skipped, so a reorder or a revisit sends nothing new. A change
- * of rows or company, or unmount, stops requests not yet sent.
- */
 export function usePreloadTaskChats(
   companyId: string | null | undefined,
   targets: readonly ChatBootstrapTarget[],
   ready: boolean,
 ) {
   const queryClient = useQueryClient();
-  const targetsKey = targets
-    .slice(0, CHAT_BOOTSTRAP_PRELOAD_LIMIT)
-    .map((target) => (typeof target === "string" ? target : `${target.id}:${target.identifier ?? ""}`))
-    .join(",");
+  const hasTargets = targets.length > 0;
   const latestTargets = useRef(targets);
   latestTargets.current = targets;
+  const scheduledRef = useRef<{ companyId: string; queryClient: QueryClient } | null>(null);
+  const cleanupRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
-    if (!ready || !companyId || !targetsKey || typeof window.requestAnimationFrame !== "function") return;
-    return scheduleBackgroundIssueChatBootstrap(queryClient, {
+    const prev = scheduledRef.current;
+    if (prev && (prev.companyId !== (companyId ?? null) || prev.queryClient !== queryClient)) {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+      scheduledRef.current = null;
+    }
+    if (!ready || !companyId || !hasTargets || typeof window.requestAnimationFrame !== "function") return;
+    if (scheduledRef.current?.companyId === companyId && scheduledRef.current?.queryClient === queryClient) {
+      return;
+    }
+    scheduledRef.current = { companyId, queryClient };
+    cleanupRef.current = scheduleBackgroundIssueChatBootstrap(queryClient, {
       companyId,
       priority: "page",
       getTargets: () => latestTargets.current.slice(0, CHAT_BOOTSTRAP_PRELOAD_LIMIT),
     });
-  }, [companyId, queryClient, ready, targetsKey]);
+  }, [companyId, hasTargets, queryClient, ready]);
+
+  useEffect(() => {
+    return () => {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+      scheduledRef.current = null;
+    };
+  }, []);
 }

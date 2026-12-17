@@ -274,3 +274,5 @@ export interface RoutineListItem extends Routine {
   lastRun: RoutineRunSummary | null;
   activeIssue: RoutineIssueSummary | null;
 }
+
+export type RoutineAutocompleteItem = Pick<Routine, "id" | "title" | "status">;

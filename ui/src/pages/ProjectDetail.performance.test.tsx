@@ -564,7 +564,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(secondaryProject);
     api.listExecutionWorkspaces.mockResolvedValue([]);
-    api.listIssues.mockResolvedValue([
+    api.listAllIssues.mockResolvedValue([
       createIssue({
         id: "issue-secondary-ws",
         companyId: COMPANY_ID,
@@ -586,8 +586,17 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Workspaces");
     });
-    expect(api.listIssues).toHaveBeenCalledTimes(1);
-    expect(api.listAllIssues).not.toHaveBeenCalled();
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({
+        projectId: PROJECT_ID,
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+      }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(api.listIssues).not.toHaveBeenCalled();
   });
 
   it("does not show a false-positive Workspaces tab for a default shared execution workspace whose projectWorkspaceId falls back to the issue", async () => {

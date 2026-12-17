@@ -35,6 +35,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
@@ -660,8 +661,10 @@ export function RecordFilesCell({
                   >
                     {item.mediaKind === "image" ? (
                       <img
-                        src={item.contentPath}
+                        src={withArtifactThumbnailSize(item.contentPath, 96) ?? item.contentPath}
                         alt=""
+                        loading="lazy"
+                        decoding="async"
                         className="h-9 w-12 shrink-0 rounded border border-border/60 bg-muted/30 object-cover"
                       />
                     ) : item.mediaKind === "video" ? (
@@ -799,8 +802,10 @@ export function RecordFilesCell({
               >
                 {item.mediaKind === "image" ? (
                   <img
-                    src={item.contentPath}
+                    src={withArtifactThumbnailSize(item.contentPath, 32) ?? item.contentPath}
                     alt=""
+                    loading="lazy"
+                    decoding="async"
                     className="size-4 shrink-0 rounded-xs object-cover"
                   />
                 ) : (

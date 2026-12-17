@@ -80,7 +80,11 @@ export function listAttentionExhaustedRuns(
       errorCode: heartbeatRuns.errorCode,
       providerLimited: sql<boolean>`${usageLimitFailure} is true`,
       providerResumed: sql<boolean>`case when ${usageLimitFailure} then ${providerWorkResumed} else false end`,
-      providerRetryAt: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerFailure,retryAt}'`,
+      providerRetryAt: sql<string | null>`case
+        when ${usageLimitFailure}
+          then ${heartbeatRuns.resultJson}#>>'{providerFailure,retryAt}'
+        else null
+      end`,
       account: sql<string | null>`case
         when ${usageLimitFailure}
           then coalesce(
@@ -96,9 +100,10 @@ export function listAttentionExhaustedRuns(
           and hold.status in ('resolved','cancelled'))`,
       boundTaskId: sql<string | null>`coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})`,
       // Preserve JSON types and issueId/taskId fallback semantics while avoiding
-      // `context_snapshot` detoast on compact summary reads when `issue_id` or
-      // `native_issue_id` is already bound.
-      contextSnapshot: options.compact
+      // `context_snapshot` detoast on attention lane reads (`compact` or
+      // `excludeClosedIssues`) whenever `issue_id` or `native_issue_id` is
+      // already bound (callers resolve `boundTaskId ?? readRunIssueId(contextSnapshot)`).
+      contextSnapshot: options.compact || options.excludeClosedIssues
         ? sql<Record<string, unknown>>`case
             when ${heartbeatRuns.issueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.issueId}::text, 'taskId', null)
             when ${heartbeatRuns.nativeIssueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.nativeIssueId}::text, 'taskId', null)

@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttentionItem, IssueThreadInteraction } from "@paperclipai/shared";
 import { coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
+import { queryKeys } from "@/lib/queryKeys";
+import { useAttentionBadge } from "@/hooks/useAttentionViews";
 import { isAttentionFeedLocation, isAttentionSurfaceLocation } from "@/lib/live-invalidation-policy";
 import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
@@ -549,6 +551,8 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     expect(container.querySelector(`[data-testid="hydrated-card-${card.subject.id}"]`)).not.toBeNull();
     expect(container.textContent).not.toContain("Loading decision…");
     expect(mocks.listInteractions).not.toHaveBeenCalled();
+    // Default view="mine" with no date bounds shares one attentionApi.list request with useAttentionBadge.
+    expect(mocks.attentionList).toHaveBeenCalledTimes(1);
 
     now = 320;
     while (rafQueue.length > 0) {
@@ -558,5 +562,218 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     flushFrames(3);
     expect(ended).toHaveLength(1);
     expect(ended[0]).toMatchObject({ outcome: "ready", readySignal: "content" });
+  });
+
+  it("keeps rendered cards visible without flashing Loading decisions during a view switch", async () => {
+    mocks.coordinatorEnabled = true;
+    const mineCard = buildAttentionCard(1, false);
+    const allCard = buildAttentionCard(2, false);
+    let resolveAll!: (value: unknown) => void;
+    const allPromise = new Promise((resolve) => {
+      resolveAll = resolve;
+    });
+
+    mocks.boardAccess.mockResolvedValue({
+      userId: "reviewer",
+      source: "session",
+      isInstanceAdmin: false,
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "owner" }],
+    });
+    mocks.attentionList.mockImplementation((_companyId: string, params: { view?: string }) => {
+      if (params.view === "all") return allPromise;
+      return Promise.resolve({
+        companyId: "company-1",
+        generatedAt: "2026-12-04T15:00:00.000Z",
+        totalCount: 1,
+        deskBadgeCount: 1,
+        waitingCount: 0,
+        viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 2 },
+        countsBySourceKind: {},
+        items: [mineCard],
+        receipts: [],
+      });
+    });
+
+    let navigateTo!: ReturnType<typeof useNavigate>;
+    function NavCapture() {
+      navigateTo = useNavigate();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/decisions?view=mine"]}>
+              <NavCapture />
+              <CoordinatorNeedsYou />
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(container.querySelector(`[data-testid="hydrated-card-${mineCard.subject.id}"]`)).not.toBeNull();
+    expect(container.textContent).not.toContain("Loading decisions…");
+
+    // Navigate to ?view=all while the `all` fetch is still in flight.
+    await act(async () => {
+      navigateTo("/decisions?view=all");
+    });
+    await flush();
+
+    expect(container.querySelector(`[data-testid="hydrated-card-${mineCard.subject.id}"]`)).not.toBeNull();
+    expect(container.textContent).not.toContain("Loading decisions…");
+
+    await act(async () => {
+      resolveAll({
+        companyId: "company-1",
+        generatedAt: "2026-12-04T15:01:00.000Z",
+        totalCount: 2,
+        deskBadgeCount: 1,
+        waitingCount: 0,
+        viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 2 },
+        countsBySourceKind: {},
+        items: [mineCard, allCard],
+        receipts: [],
+      });
+      await Promise.resolve();
+    });
+    await flush();
+    await flush();
+
+    expect(container.querySelector(`[data-testid="hydrated-card-${allCard.subject.id}"]`)).not.toBeNull();
+  });
+
+  it("deduplicates mine feed and recent history across sequential badge + CoordinatorNeedsYou mounts while keeping invalidation immediate", async () => {
+    let nowMs = Date.parse("2026-12-04T15:00:30.456Z");
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const mineCard = buildAttentionCard(1, false);
+    mocks.attentionList.mockResolvedValue({
+      companyId: "company-1",
+      generatedAt: "2026-12-04T15:00:00.000Z",
+      totalCount: 1,
+      deskBadgeCount: 1,
+      waitingCount: 0,
+      viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 1 },
+      countsBySourceKind: {},
+      items: [mineCard],
+      receipts: [],
+    });
+
+    function SidebarBadgeAndDecisions({ showDecisions }: { showDecisions: boolean }) {
+      const { count } = useAttentionBadge("company-1");
+      return (
+        <>
+          <span data-sidebar-badge>{count}</span>
+          {showDecisions ? <CoordinatorNeedsYou /> : null}
+        </>
+      );
+    }
+
+    try {
+      // 1. Sidebar mounts first and loads the mine feed once.
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/decisions"]}>
+                <SidebarBadgeAndDecisions showDecisions={false} />
+              </MemoryRouter>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await flush();
+      expect(container.querySelector("[data-sidebar-badge]")?.textContent).toBe("1");
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+
+      // 2. CoordinatorNeedsYou mounts next: reuses cached mine feed (still 1x) and fetches recent history once with bucketed `since`.
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/decisions"]}>
+                <SidebarBadgeAndDecisions showDecisions={true} />
+              </MemoryRouter>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await flush();
+      await flush();
+
+      expect(container.querySelector(`[data-testid="hydrated-card-${mineCard.subject.id}"]`)).not.toBeNull();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionHistory).toHaveBeenCalledTimes(1);
+      const historyParams = mocks.attentionHistory.mock.calls[0]?.[1] as { limit?: number; scope?: string; since?: string };
+      expect(historyParams.limit).toBe(30);
+      expect(historyParams.scope).toBe("mine");
+      expect(historyParams.since).toBe("2026-12-03T15:00:30.456Z");
+
+      // 3. Unmounting and remounting CoordinatorNeedsYou within staleTime reuses both feed and recent history (1x each).
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/decisions"]}>
+                <SidebarBadgeAndDecisions showDecisions={false} />
+              </MemoryRouter>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/decisions"]}>
+                <SidebarBadgeAndDecisions showDecisions={true} />
+              </MemoryRouter>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionHistory).toHaveBeenCalledTimes(1);
+
+      // 4. Advance past both queries' staleTime (15s feed, 60s recent history) and trigger a
+      //    TanStack Query focus transition: refetchOnWindowFocus: false keeps both at 1x even when stale.
+      nowMs += 65_000;
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionHistory).toHaveBeenCalledTimes(1);
+
+      // 5. Explicit invalidation refreshes both feed and recent history immediately,
+      //    and recent history uses a strictly newer `since` so a post-answer refetch
+      //    never coalesces onto a pre-answer in-flight request.
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: queryKeys.attention("company-1") });
+      });
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(2);
+      expect(mocks.attentionHistory).toHaveBeenCalledTimes(2);
+      const secondHistoryParams = mocks.attentionHistory.mock.calls[1]?.[1] as { since?: string };
+      expect(secondHistoryParams.since).not.toBe(historyParams.since);
+
+      // Even if a subsequent refetch fires within the exact same millisecond, `since` still advances.
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: queryKeys.attention("company-1") });
+      });
+      await flush();
+      expect(mocks.attentionHistory).toHaveBeenCalledTimes(3);
+      const thirdHistoryParams = mocks.attentionHistory.mock.calls[2]?.[1] as { since?: string };
+      expect(Date.parse(thirdHistoryParams.since!)).toBeGreaterThan(Date.parse(secondHistoryParams.since!));
+    } finally {
+      focusManager.setFocused(undefined);
+      dateNowSpy.mockRestore();
+    }
   });
 });

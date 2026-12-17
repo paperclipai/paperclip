@@ -433,10 +433,15 @@ export function activityRoutes(db: Db) {
     const issue = await getAccessibleResource(req, res, resolveIssueByRef(req.params.id as string), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const usage = await issueContextUsage(db, issue.companyId, issue);
-    res.json(usage
-      ? { ...usage, compaction: await contextCompactionService(db).availability(issue.companyId, issue) }
-      : null);
+    if (!issue.assigneeAgentId) {
+      res.json(null);
+      return;
+    }
+    const [usage, compaction] = await Promise.all([
+      issueContextUsage(db, issue.companyId, issue),
+      contextCompactionService(db).availability(issue.companyId, issue),
+    ]);
+    res.json(usage ? { ...usage, compaction } : null);
   });
 
   router.get("/heartbeat-runs/:runId/issues", async (req, res) => {

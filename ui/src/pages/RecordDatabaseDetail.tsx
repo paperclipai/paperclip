@@ -53,6 +53,8 @@ import {
   type ResolvedRecordDatabaseView,
 } from "@/components/records/record-utils";
 
+const RECORD_SEARCH_DEBOUNCE_MS = 180;
+
 export interface RecordDatabaseDetailProps {
   databasePath: string;
 }
@@ -78,6 +80,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const [localViewSettings, setLocalViewSettings] = useState<RecordViewSettings>({});
 
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filters, setFilters] = useState<RecordFilterClause[]>([]);
   const [sorts, setSorts] = useState<RecordSortClause[]>([
     { field: "position", direction: "asc" },
@@ -90,10 +93,23 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const [addViewOpen, setAddViewOpen] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, RECORD_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
   const databaseQuery = useQuery({
     queryKey: queryKeys.records.database(selectedCompanyId ?? "", databasePath),
     queryFn: () => recordsApi.getDatabase(selectedCompanyId!, databasePath),
     enabled: Boolean(selectedCompanyId && databasePath),
+    staleTime: 60_000,
   });
   const dbQueryView = useQueryView(databaseQuery);
 
@@ -291,13 +307,13 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const queryPayload = useMemo(
     () => ({
-      search: search.trim() || undefined,
+      search: debouncedSearch || undefined,
       filters: [...filters],
       sorts: [...sorts],
       includeBody: includeBodyForPreview || undefined,
       limit: 100,
     }),
-    [filters, includeBodyForPreview, search, sorts],
+    [debouncedSearch, filters, includeBodyForPreview, sorts],
   );
 
   const isViewReady = Boolean(database && appliedViewDatabaseId === database.id);
@@ -976,7 +992,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         )
       ) : combinedRecords.length === 0 ? (
         <div className="rounded-lg border border-border bg-card py-8">
-          {search.trim() || filters.length > 0 ? (
+          {debouncedSearch || filters.length > 0 ? (
             <EmptyState
               icon={Database}
               title="No matching records"

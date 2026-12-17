@@ -120,13 +120,15 @@ export function CompanySettings() {
     queryKey: ["companies", selectedCompanyId, "stop-status"],
     queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: (query) =>
+      query.state.data?.emergencyStopped && !query.state.data.verifiedStopped ? 0 : 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const emergencyStopMutation = useMutation({
     mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
-      queryClient.invalidateQueries({ queryKey: ["companies", selectedCompanyId, "stop-status"] });
     },
   });
 
@@ -134,7 +136,6 @@ export function CompanySettings() {
     mutationFn: () => companiesApi.emergencyResume(selectedCompanyId!),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
-      queryClient.invalidateQueries({ queryKey: ["companies", selectedCompanyId, "stop-status"] });
     },
   });
 
@@ -147,6 +148,8 @@ export function CompanySettings() {
     queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
     queryFn: () => accessApi.listMembers(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   // Each owner saves on change with only its own field, so neither belongs to

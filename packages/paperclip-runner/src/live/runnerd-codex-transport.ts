@@ -1021,6 +1021,33 @@ function runnerdPriorTurnTerminals(
   return priorTerminals;
 }
 
+
+const TURN_START_AFTER_END_EVENTS = 64;
+
+export function createRunnerdTurnStartCursor(runId: string | undefined, activeTurnId: string, boundTurnId: string) {
+  let scannedSourceSeq = 0;
+  let boundTurnEndSeq: number | null = null;
+  let current = boundTurnId === "" || boundTurnId === activeTurnId;
+  return {
+    behind(events: readonly Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "eventType" | "envelope">[]): boolean {
+      const newestSourceSeq = events.at(-1)?.sourceSeq ?? 0;
+      for (let index = events.length - 1; !current && index >= 0; index -= 1) {
+        const event = events[index]!;
+        if (event.sourceSeq <= scannedSourceSeq) break;
+        const { eventType } = event;
+        const isStart = eventType === "turn.started";
+        if ((!isStart && !TURN_TERMINAL_EVENT_TYPES.has(eventType)) || event.envelope.runId !== runId) continue;
+        const payload = record(record(event.envelope.payload).payload);
+        const turnId = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
+        if (isStart && turnId === activeTurnId) current = true;
+        if (!isStart && turnId === boundTurnId) boundTurnEndSeq = event.sourceSeq;
+      }
+      scannedSourceSeq = Math.max(scannedSourceSeq, newestSourceSeq);
+      return !current && (boundTurnEndSeq === null || newestSourceSeq - boundTurnEndSeq < TURN_START_AFTER_END_EVENTS);
+    },
+  };
+}
+
 const RUNNERD_TURN_TERMINAL_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled"]);
 
 /**
@@ -1977,6 +2004,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Bounded provider turn-admission wait; defaults to 30 seconds. */
   turnStartTimeoutMs?: number;
   turnStartProgressCeilingMs?: number;
+  snapshotTurnStartStallMs?: number;
   /** Controller-owned opt-in operation timing. No exporter lives in Runner. */
   measureOperation?<T>(phase: string, work: () => Promise<T>, attributes?: Record<string, number | boolean>): Promise<T>;
   recordTimingReceipt?(receipt: unknown): void;
@@ -4933,6 +4961,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         snapshot.activeProviderTurnId.length > 0
           ? snapshot.activeProviderTurnId
           : null;
+      if (activeProviderTurnId !== null && this.#recoveryTurnBindingPending) await this.#awaitSnapshotTurnStart(activeProviderTurnId);
       this.#snapshotActiveProviderTurnId = activeProviderTurnId;
       if (activeProviderTurnId !== null) this.#turnId = activeProviderTurnId;
       const recoveredTurns: Array<Record<string, unknown>> =
@@ -5056,6 +5085,26 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     throw new Error(
       `PRP Codex transport does not expose provider method ${method}`,
     );
+  }
+
+  async #awaitSnapshotTurnStart(activeTurnId: string): Promise<void> {
+    const core = this.#core;
+    if (core === null) return;
+    const turnStarts = createRunnerdTurnStartCursor(core.store.state.identity.runId, activeTurnId, this.#turnId);
+    const stallMs = this.options.snapshotTurnStartStallMs ?? RUNNER_ANSWERED_RESULT_STALL_MS;
+    const clock = this.#admissionClock ?? new RunnerStallLedger();
+    const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
+    let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
+    while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
+      && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
+      this.#throwIfFailed();
+      if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
+      const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
+      if (latestProgressAt !== progressAt) [progressAt, stalledSince] = [latestProgressAt, now];
+      const remainingMs = Math.min(stalledSince + stallMs, lastDeadline) - now;
+      if (remainingMs <= 0) return;
+      await this.#waitForStateChange(Math.min(remainingMs, 250));
+    }
   }
 
   notify(_method: string, _params?: Record<string, unknown>): void {}
@@ -6318,7 +6367,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               && recoveryIdentityMatches(state, this.#core.store.state.identity),
         };
         this.#diagnostic(
-          "runner did not prove durable suspension before checkpoint",
+          `runner did not prove durable suspension before checkpoint: ${JSON.stringify({
+            ...suspensionState, providerDrained, proofWindowEnd, connections: this.#core.activeRunnerConnectionCount(),
+            timings: { ...timings, totalMs: Date.now() - closeStartedAt },
+          })}`,
         );
         runnerRetained = remoteRunnerRetainable && !runnerLost
           && !(await this.#runnerExitObservedWithin(Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS, "retainProbe"));

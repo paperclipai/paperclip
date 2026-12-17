@@ -171,11 +171,12 @@ function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry):
 
 export const CATALOG_PAGE_SIZE = 50;
 const BROWSE_QUERY_STALE_TIME_MS = 30_000;
-const AGGREGATOR_SYNC_INTERVAL_MS = 60_000;
+const AGGREGATOR_ACCOUNTS_POLL_MS = 60_000;
+const AGGREGATOR_WARM_SYNC_INTERVAL_MS = 5 * 60_000;
 const aggregatorSyncRetry = retryTransientOnly(0);
 
 function aggregatorAccountsRefetchInterval(query: { state: { data?: AggregatorAppsResponse } }): number {
-  return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_SYNC_INTERVAL_MS;
+  return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_ACCOUNTS_POLL_MS;
 }
 
 function aggregatorLastCompletedAtMs(data: AggregatorAppsResponse | undefined): number | undefined {
@@ -187,7 +188,7 @@ function aggregatorLastCompletedAtMs(data: AggregatorAppsResponse | undefined): 
 function isAggregatorSyncFresh(completedAtMs: number | undefined, nowMs = Date.now()): boolean {
   if (completedAtMs === undefined) return false;
   const elapsed = nowMs - completedAtMs;
-  return elapsed >= 0 && elapsed < AGGREGATOR_SYNC_INTERVAL_MS;
+  return elapsed >= 0 && elapsed < AGGREGATOR_WARM_SYNC_INTERVAL_MS;
 }
 
 /** Hand-picked for the "New and noteworthy" shelf; the catalog has no added-on date to sort by. */
@@ -270,7 +271,7 @@ function chatConnectHref(
 
 function connectHrefFor(entry: AppGalleryDisplayEntry): string | null {
   const slug = appDefinitionSlug(entry);
-  if (entry.aiConnectionRouter) return appSourceConnectHref(slug);
+  if (entry.aiConnectionRouter || entry.aiProvider) return appSourceConnectHref(slug);
   const definition = getAppStoreDefinition(slug);
   return appSupportsToolCatalogSetup(definition)
     ? appSourceConnectHref(slug)
@@ -416,7 +417,10 @@ function connectorAction(
     if (row.entry && applicationId) {
       return {
         label: "Add account",
-        href: additionalConnectionHref(row.entry, applicationId),
+        href: row.entry.availability?.available === false ? null : additionalConnectionHref(row.entry, applicationId),
+        ...(row.entry.availability?.available === false && row.entry.availability.reason
+          ? { title: row.entry.availability.reason }
+          : {}),
       };
     }
     return {
@@ -590,7 +594,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         return data;
       },
       enabled: identitySettled,
-      staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
+      staleTime: AGGREGATOR_ACCOUNTS_POLL_MS,
       refetchOnWindowFocus: true as const,
       refetchInterval: aggregatorAccountsRefetchInterval,
     };
@@ -633,10 +637,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         ? () => queryClient.getQueryData<AggregatorAppsResponse>(accountsKey)
         : undefined,
       initialDataUpdatedAt: freshCompletedAtMs,
-      staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
-      refetchInterval: AGGREGATOR_SYNC_INTERVAL_MS,
+      staleTime: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
+      refetchInterval: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
       refetchOnWindowFocus: false as const,
-      // Every attempt starts an upstream account sync; the 60s poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
+      // Every attempt starts an upstream account sync; the 5-minute poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
       retry: aggregatorSyncRetry,
     };
   }), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
