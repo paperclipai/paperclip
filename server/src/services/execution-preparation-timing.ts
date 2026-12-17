@@ -102,7 +102,7 @@ export type ExecutionPhase =
   | "connectors.browser_use.resolve" | "connectors.speko.resolve" | "connectors.slack.resolve" | "connectors.agentmail.resolve"
   | "connectors.browser_use.connection" | "connectors.browser_use.catalog" | "connectors.browser_use.grant"
   | "connectors.discovery.auth" | "connectors.discovery.audit"
-  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent"
+  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent" | "connectors.discovery.candidates"
   | "connectors.discovery.connections" | "connectors.discovery.github" | "connectors.discovery.slack" | "connectors.discovery.speko"
   | "connectors.discovery.connections.transaction" | "connectors.discovery.connections.transaction.catalog_entries"
   | "connectors.discovery.connections.transaction.matched_connections"

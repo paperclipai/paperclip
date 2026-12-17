@@ -1210,6 +1210,24 @@ export function shortStableId(id: string): string {
   return id.replace(/-/g, "").slice(0, 8);
 }
 
+/** How often an unchanged healthy connection refreshes its health timestamps. */
+export const HEALTHY_CONNECTION_REFRESH_INTERVAL_MS = 60_000;
+/** How often a named gateway token in steady use refreshes its last-used time. */
+export const GATEWAY_TOKEN_LAST_USED_REFRESH_INTERVAL_MS = 60_000;
+
+/** A successful call that would rewrite the same recent healthy state. */
+export function isUnchangedRecentHealthyState(
+  connection: Pick<typeof toolConnections.$inferSelect, "healthStatus" | "healthMessage" | "lastError" | "healthCheckedAt">,
+  status: string,
+  message: string | null,
+  now: Date,
+): boolean {
+  if (status !== "ok" || connection.healthStatus !== "ok" || connection.healthMessage !== message) return false;
+  if (connection.lastError != null || !(connection.healthCheckedAt instanceof Date)) return false;
+  const age = now.getTime() - connection.healthCheckedAt.getTime();
+  return age >= 0 && age < HEALTHY_CONNECTION_REFRESH_INTERVAL_MS;
+}
+
 /**
  * The `transport.namespace-id` part of a connected tool's gateway name. Every
  * place that rebuilds a gateway tool name (listing, icons) must use this.
@@ -4111,7 +4129,17 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     signal?: AbortSignal,
     candidateToolNames?: ReadonlySet<string>,
+    candidateConnectionIds?: ReadonlySet<string>,
   ): Promise<ToolGatewayDescriptor[]> {
+    if (candidateToolNames && candidateToolNames.size > 0 && candidateConnectionIds && candidateConnectionIds.size > 0) {
+      const narrowed = await measureRunPhase("connectors.discovery.candidates", () =>
+        candidateConnectionToolsForContext(session, candidateToolNames, candidateConnectionIds));
+      if (narrowed) {
+        // Only the candidates' own connections are read, so this is not a whole
+        // listing and does not wait behind them in the discovery scheduler.
+        return buildToolsForContext(session, signal, candidateToolNames, narrowed);
+      }
+    }
     try {
       return await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), () => buildToolsForContext(session, signal, candidateToolNames));
     } catch (error) {
@@ -4120,6 +4148,29 @@ export function createToolGatewayService(
       }
       throw error;
     }
+  }
+
+  /**
+   * Connection descriptors for an exact-name candidate listing (a pinned
+   * assigned-tool search), read only from the connections the caller names as
+   * the candidates' own. The connection ids are an untrusted narrowing hint:
+   * reads stay company scoped and every tool is still policy checked, and this
+   * returns null, so the caller performs the whole listing, unless the narrowed
+   * read contains every candidate. Narrowing therefore never hides a tool.
+   */
+  async function candidateConnectionToolsForContext(
+    session: ToolGatewaySession,
+    candidateToolNames: ReadonlySet<string>,
+    candidateConnectionIds: ReadonlySet<string>,
+  ): Promise<ToolGatewayDescriptor[] | null> {
+    const connectionIds = new Set([...candidateConnectionIds].filter((id) => uuidPattern.test(id)));
+    if (connectionIds.size === 0) return null;
+    const tools = await connectionToolsForContext(session, connectionIds);
+    const names = new Set(tools.map((tool) => tool.name));
+    for (const name of candidateToolNames) {
+      if (!names.has(name)) return null;
+    }
+    return tools;
   }
 
   /** Shared connection descriptors and task restrictions; no provider calls. */
@@ -4225,13 +4276,14 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     signal?: AbortSignal,
     candidateToolNames?: ReadonlySet<string>,
+    preloadedConnectionTools?: ToolGatewayDescriptor[],
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
     const [, connectionTools, agentTools] = await Promise.all([
       session.agentId
         ? measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId))
         : Promise.resolve(),
-      connectionToolsForContext(session),
+      preloadedConnectionTools ?? connectionToolsForContext(session),
       toolsForAgent(session.companyId, session.agentId, session.runId),
     ]);
     const virtualTools = VIRTUAL_TOOLS.filter((tool) => !candidateToolNames || candidateToolNames.has(tool.name));
@@ -4892,6 +4944,12 @@ export function createToolGatewayService(
     message: string | null,
   ) {
     const now = new Date();
+    // Every successful call reports the same healthy state. Rewriting it each
+    // time locks the shared connection row (serializing concurrent calls) and
+    // wakes the health/recovery delivery queues for a non-change. The caller's
+    // row was read for this call, so only refresh an unchanged healthy state
+    // after the heartbeat interval; any status or message change still writes.
+    if (isUnchangedRecentHealthyState(connection, status, message, now)) return;
     await writeToolConnectionHealthChange(db, connection, async tx => {
       const [current] = await tx
         .select({ healthStatus: toolConnections.healthStatus })
@@ -10729,8 +10787,15 @@ export function createToolGatewayService(
         row.token.expiresAt ??
         new Date(Date.now() + 3650 * 24 * 60 * 60 * 1000),
     };
+    // Every request of a run presents the same token. Refresh its last-used
+    // time at most once per interval so concurrent calls do not queue on the
+    // token row lock for a display-only timestamp.
+    const lastUsedAt = row.token.lastUsedAt;
+    const lastUsedIsRecent = lastUsedAt instanceof Date
+      && now.getTime() - lastUsedAt.getTime() >= 0
+      && now.getTime() - lastUsedAt.getTime() < GATEWAY_TOKEN_LAST_USED_REFRESH_INTERVAL_MS;
     const [lastUsedResult, limitResult] = await Promise.allSettled([
-      db
+      lastUsedIsRecent ? Promise.resolve() : db
         .update(toolMcpGatewayTokens)
         .set({ lastUsedAt: now, updatedAt: now })
         .where(eq(toolMcpGatewayTokens.id, row.token.id)),
@@ -12659,6 +12724,11 @@ export function createToolGatewayService(
       signal?: AbortSignal;
       /** Exact gateway operation names from a pinned assigned-tool search. */
       candidateToolNames?: readonly string[];
+      /**
+       * The candidates' own connection ids, from the pinned catalog. A hint
+       * that narrows catalog reads; it never widens what the listing returns.
+       */
+      candidateConnectionIds?: readonly string[];
     }): Promise<ToolGatewayDescriptor[]> {
       input.signal?.throwIfAborted();
       const session = await measureRunPhase("connectors.discovery.auth", async () => {
@@ -12673,7 +12743,8 @@ export function createToolGatewayService(
         return resolved;
       });
       const candidateToolNames = input.candidateToolNames && new Set(input.candidateToolNames);
-      const tools = candidateToolNames?.size === 0 ? [] : await listToolsForContext(session, input.signal, candidateToolNames);
+      const tools = candidateToolNames?.size === 0 ? [] : await listToolsForContext(session, input.signal, candidateToolNames,
+        input.candidateConnectionIds && new Set(input.candidateConnectionIds));
       await measureRunPhase("connectors.discovery.audit", () => writeAudit({
         session,
         companyId: session.companyId,

@@ -62,6 +62,8 @@ const CALL_TOOL = "paperclip_call_assigned_tool";
 // A single valid runner schema can be 512 KiB. Leave room for its description
 // while keeping the complete result below the 768 KiB provider-result bound.
 const SEARCH_PAGE_BYTES = 640 * 1024;
+/** Minimum number of matches reauthorized per search window. */
+const SEARCH_AUTHORIZATION_WINDOW = 20;
 const SCHEMA_CHUNK_CHARACTERS = 64 * 1024;
 const ON_DEMAND_TOOLS: ToolDefinition[] = [
   {
@@ -517,7 +519,7 @@ async function loadAssignedCatalog(input: {
       }
       entries.push({
         name, raw, bytes, digest, serialized,
-        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk },
+        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, connectionId: descriptor.connectionId ?? null },
       });
       if (performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -654,9 +656,15 @@ export async function createAssignedMcpTools(input: {
   function buildBoundAssignedTools(bound: { gatewayPublicId: string; bearerToken: string; ownsCatalog: boolean }): AssignedMcpTools {
     // Intersect fresh grants with this session's pinned catalog. Revocations
     // take effect immediately; newly assigned tools require a new session.
-    async function authorizedTools(currentWorkMode?: WorkMode, candidateToolNames?: readonly string[]) {
+    async function authorizedTools(currentWorkMode?: WorkMode, candidates?: readonly AssignedTool[]) {
+      // Pinned connection ids let the gateway read only the candidates' own
+      // connections. Omit them unless every candidate has one.
+      const candidateConnectionIds = candidates && candidates.length > 0 && candidates.every(tool => tool.connectionId)
+        ? [...new Set(candidates.map(tool => tool.connectionId!))]
+        : undefined;
       const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
-        gatewayPublicId: bound.gatewayPublicId, bearerToken: bound.bearerToken, candidateToolNames,
+        gatewayPublicId: bound.gatewayPublicId, bearerToken: bound.bearerToken,
+        candidateToolNames: candidates?.map(tool => tool.name), candidateConnectionIds,
       })).map(tool => [tool.name, tool]));
       return [...tools].filter(([, { tool }]) => {
         const fresh = current.get(tool.name);
@@ -701,30 +709,42 @@ export async function createAssignedMcpTools(input: {
       const matches = [...tools].filter(([, { tool }]) => permits(tool)).filter(([name, { tool }]) =>
         terms.every(term => `${name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-      const candidates = matches.slice(offset).map(([, { tool }]) => tool.name);
-      const authorized = await authorizedTools(currentWorkMode, candidates);
-      const authorizedNames = new Set(authorized.map(([name]) => name));
       const page: ToolDefinition[] = [];
       let nextOffset = offset;
-      while (nextOffset < matches.length && page.length < limit) {
-        const [name, entry] = matches[nextOffset]!;
-        if (!authorizedNames.has(name)) {
+      // Authorize matches in windows rather than every match after the offset:
+      // a broad query over a large catalog would otherwise reauthorize hundreds
+      // of tools to return one page. Each window rechecks fresh grants, and at
+      // least one authorization runs so a revoked token still fails the search.
+      const windowSize = Math.max(SEARCH_AUTHORIZATION_WINDOW, limit * 2);
+      let pageClosed = false;
+      do {
+        const window = matches.slice(nextOffset, nextOffset + windowSize);
+        const authorized = await authorizedTools(currentWorkMode, window.map(([, { tool }]) => tool));
+        const authorizedNames = new Set(authorized.map(([name]) => name));
+        for (const [name, entry] of window) {
+          if (page.length >= limit) {
+            pageClosed = true;
+            break;
+          }
+          if (!authorizedNames.has(name)) {
+            nextOffset += 1;
+            continue;
+          }
+          let next: ToolDefinition = structuredClone(entry.definition);
+          if (Buffer.byteLength(JSON.stringify([next]), "utf8") > searchPageBytes) {
+            // One large schema must not block browsing the tools after it. Expose
+            // a reference whose schema can be fetched in bounded, reauthorized
+            // chunks, without weakening the gateway's argument validation.
+            next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
+          }
+          if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > searchPageBytes) {
+            pageClosed = true;
+            break;
+          }
+          page.push(next);
           nextOffset += 1;
-          continue;
         }
-        let next: ToolDefinition = structuredClone(entry.definition);
-        if (Buffer.byteLength(JSON.stringify([next]), "utf8") > searchPageBytes) {
-          // One large schema must not block browsing the tools after it. Expose
-          // a reference whose schema can be fetched in bounded, reauthorized
-          // chunks, without weakening the gateway's argument validation.
-          next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
-        }
-        if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > searchPageBytes) {
-          break;
-        }
-        page.push(next);
-        nextOffset += 1;
-      }
+      } while (!pageClosed && page.length < limit && nextOffset < matches.length);
       return { tools: page, nextOffset: nextOffset < matches.length ? nextOffset : null };
     }
 
