@@ -225,7 +225,8 @@ it("avoids scanning the full query cache when waiting for metadata with many cac
   await mount();
   expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
   expect(findAllSpy).not.toHaveBeenCalled();
-  expect(getAllSpy).not.toHaveBeenCalled();
+  // issue-alias-cache performs one O(cache-size) cache.getAll() initialization for a non-UUID ref, then O(1) lookups.
+  expect(getAllSpy).toHaveBeenCalledTimes(1);
 
   await act(async () => {
     resolveDetail({ ...issue, documentSummaries: [] } as Issue);
@@ -237,7 +238,7 @@ it("avoids scanning the full query cache when waiting for metadata with many cac
   });
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
   expect(findAllSpy).not.toHaveBeenCalled();
-  expect(getAllSpy).not.toHaveBeenCalled();
+  expect(getAllSpy).toHaveBeenCalledTimes(1);
 });
 
 it("waits for an in-flight detail query and fetches plan immediately when it resolves with a plan summary", async () => {
@@ -545,4 +546,212 @@ it("disables refetchOnWindowFocus so window focus does not fire 404 /documents/p
     exact: true,
   });
   expect(query?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
+});
+
+it("converges concurrent identifier and UUID mounts onto one canonical UUID key while detail(identifier) is in flight", async () => {
+  const uuid = "55555555-5555-4555-8555-555555555555";
+  const rawChatRow = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-99",
+    conversationAgentId: "agent-1",
+  } as Issue;
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [rawChatRow]);
+
+  let rejectDetail!: (error: Error) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((_resolve, reject) => {
+    rejectDetail = reject;
+  }));
+  const detailPromise = client.fetchQuery({
+    queryKey: queryKeys.issues.detail("CHAT-99"),
+    queryFn: () => issuesApi.get("CHAT-99"),
+  }).catch(() => undefined);
+
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <View issueId="CHAT-99" />
+        <View issueId={uuid} />
+      </QueryClientProvider>,
+    );
+  });
+
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(client.getQueryState([...queryKeys.issues.documents("CHAT-99"), "plan"])).toBeUndefined();
+
+  await act(async () => {
+    rejectDetail(new Error("detail failed"));
+    await detailPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(uuid, "plan");
+  });
+  expect(client.getQueryState([...queryKeys.issues.documents("CHAT-99"), "plan"])).toBeUndefined();
+});
+
+it("skips /documents/plan refetch when cached null ages past 30s and fresh core confirms no plan", async () => {
+  const uuid = "66666666-6666-4666-8666-666666666666";
+  const staleAt = Date.now() - 60_000;
+  const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
+  client.setQueryData(targetPlanKey, null, { updatedAt: staleAt });
+  client.setQueryData([...queryKeys.issues.detail(uuid), "core"], {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-100",
+    documentSummaries: [],
+    planDocument: null,
+  } as Issue);
+
+  await mount(uuid);
+  await vi.waitFor(() => {
+    expect(client.getQueryState(targetPlanKey)?.dataUpdatedAt).toBeGreaterThan(staleAt);
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+});
+
+it("defers stale cached null while core metadata is refetching and skips /documents/plan when core confirms no plan", async () => {
+  const uuid = "77777777-7777-4777-8777-777777777777";
+  const staleAt = Date.now() - 60_000;
+  const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
+  client.setQueryData(targetPlanKey, null, { updatedAt: staleAt });
+
+  let resolveCore!: (value: Issue) => void;
+  const corePromise = client.fetchQuery({
+    queryKey: [...queryKeys.issues.detail(uuid), "core"],
+    queryFn: () => new Promise<Issue>((resolve) => {
+      resolveCore = resolve;
+    }),
+  });
+
+  await mount(uuid);
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.firstElementChild?.getAttribute("data-loading")).toBe("false");
+  expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+
+  await act(async () => {
+    resolveCore({
+      ...issue,
+      id: uuid,
+      identifier: "CHAT-101",
+      documentSummaries: [],
+      planDocument: null,
+    } as Issue);
+    await corePromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(client.getQueryState(targetPlanKey)?.dataUpdatedAt).toBeGreaterThan(staleAt);
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
+
+it("skips stale cached null refetch on known agent-chats thread switch and fetches immediately on invalidation", async () => {
+  const uuid = "88888888-8888-4888-8888-888888888888";
+  const staleAt = Date.now() - 60_000;
+  const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
+  const rawChatRow = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-102",
+    conversationAgentId: "agent-1",
+  } as Issue;
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [rawChatRow]);
+  client.setQueryData(targetPlanKey, null, { updatedAt: staleAt });
+
+  await mount("CHAT-102");
+  await vi.waitFor(() => {
+    expect(client.getQueryState(targetPlanKey)?.dataUpdatedAt).toBeGreaterThan(staleAt);
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: queryKeys.issues.documents(uuid) });
+  });
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(uuid, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
+
+it("fetches /documents/plan for a stale cached null agent-chat when fresh metadata gains a plan summary", async () => {
+  const uuid = "99999999-9999-4999-8999-999999999999";
+  const staleAt = Date.now() - 60_000;
+  const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
+  const rawChatRow = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-103",
+    conversationAgentId: "agent-1",
+  } as Issue;
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [rawChatRow]);
+  client.setQueryData(targetPlanKey, null, { updatedAt: staleAt });
+  client.setQueryData([...queryKeys.issues.detail(uuid), "core"], {
+    ...rawChatRow,
+    documentSummaries: [{ key: "plan" }],
+  } as Issue);
+
+  await mount("CHAT-103");
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(uuid, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
+
+it("bypasses metadata deferral and fetches /documents/plan immediately when fresh documents list reports a plan while core is still pending", async () => {
+  const uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const staleAt = Date.now() - 60_000;
+  const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
+  client.setQueryData(targetPlanKey, null, { updatedAt: staleAt });
+  client.setQueryData([...queryKeys.issues.documents(uuid), "list"], [{ key: "plan" }]);
+
+  let resolveCore!: (value: Issue) => void;
+  const corePromise = client.fetchQuery({
+    queryKey: [...queryKeys.issues.detail(uuid), "core"],
+    queryFn: () => new Promise<Issue>((resolve) => {
+      resolveCore = resolve;
+    }),
+  });
+
+  await mount(uuid);
+  try {
+    await vi.waitFor(() => {
+      expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(uuid, "plan");
+      expect(host.textContent).toBe("Saved plan");
+    });
+  } finally {
+    await act(async () => {
+      resolveCore({ ...issue, id: uuid, documentSummaries: [{ key: "plan" }] } as Issue);
+      await corePromise;
+    });
+  }
+});
+
+it("fetches /documents/plan when stale agent-chat metadata is newer than a stale null plan and reports a plan summary", async () => {
+  const uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const now = Date.now();
+  const planUpdatedAt = now - 120_000;
+  const newerStaleMetadataAt = now - 60_000;
+  const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
+  const rawChatRow = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-104",
+    conversationAgentId: "agent-1",
+  } as Issue;
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [rawChatRow]);
+  client.setQueryData(targetPlanKey, null, { updatedAt: planUpdatedAt });
+  client.setQueryData(
+    [...queryKeys.issues.detail(uuid), "core"],
+    { ...rawChatRow, documentSummaries: [{ key: "plan" }] } as Issue,
+    { updatedAt: newerStaleMetadataAt },
+  );
+
+  await mount("CHAT-104");
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(uuid, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
 });

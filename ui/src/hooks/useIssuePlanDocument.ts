@@ -5,9 +5,11 @@ import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import {
   collectKnownBootstrapAliases,
+  refKey,
   resolveCanonicalIssueId,
 } from "@/lib/issue-alias-cache";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { ISSUE_DETAIL_STALE_TIME_MS } from "@/lib/issueDetailCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -49,8 +51,8 @@ function readIssueRefs(value: unknown): { id?: string; identifier?: string } | n
 
 /**
  * Resolve `issueId` to its canonical UUID when known in cache (`issues.detail`,
- * `agent-chat`, or `agent-chats`) while avoiding any cache scan when a direct
- * `issues.detail` entry is already cached or in flight.
+ * `agent-chat`, or `agent-chats`) so identifier and UUID callers converge onto
+ * one canonical query key even while `issues.detail` / `core` is in flight.
  */
 function resolvePlanIssueId(
   queryClient: QueryClient,
@@ -64,7 +66,6 @@ function resolvePlanIssueId(
   const cachedAlias = knownIssueAliasesByClient.get(queryClient)?.get(trimmed);
   if (cachedAlias && isUuidLike(cachedAlias)) return cachedAlias;
 
-  let hasDirectInFlight = false;
   for (const key of [
     queryKeys.issues.detail(trimmed),
     [...queryKeys.issues.detail(trimmed), "core"],
@@ -76,9 +77,7 @@ function resolvePlanIssueId(
       recordIssueAlias(queryClient, parsed.id, parsed.identifier);
       return parsed.id;
     }
-    if (state.fetchStatus === "fetching") hasDirectInFlight = true;
   }
-  if (hasDirectInFlight) return trimmed;
 
   const resolved = resolveCanonicalIssueId(queryClient, trimmed);
   if (resolved && resolved !== trimmed) {
@@ -131,22 +130,138 @@ function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string
   return refs;
 }
 
-function isFreshLiveQuery(queryClient: QueryClient, key: readonly unknown[], now: number): boolean {
-  const state = queryClient.getQueryState(key);
-  return Boolean(
-    state &&
-    state.data !== undefined &&
-    !state.isInvalidated &&
-    !isRestoredSavedRead(queryClient, key) &&
-    now - state.dataUpdatedAt < PLAN_DOCUMENT_STALE_TIME_MS,
+type LivePlanMetadataStatus = "present" | "absent" | "unknown";
+
+function readLiveState<T>(
+  queryClient: QueryClient,
+  key: readonly unknown[],
+  now: number,
+  maxAgeMs: number,
+  planUpdatedAt: number | undefined,
+): { data: T; isFresh: boolean; isNewerThanPlan: boolean } | null {
+  const state = queryClient.getQueryState<T>(key);
+  if (
+    !state ||
+    state.data === undefined ||
+    state.isInvalidated ||
+    isRestoredSavedRead(queryClient, key)
+  ) {
+    return null;
+  }
+  return {
+    data: state.data,
+    isFresh: now - state.dataUpdatedAt < maxAgeMs,
+    isNewerThanPlan: planUpdatedAt !== undefined && state.dataUpdatedAt > planUpdatedAt,
+  };
+}
+
+function matchesAnyRef(value: unknown, normalizedRefs: ReadonlySet<string>): boolean {
+  const parsed = readIssueRefs(value);
+  if (!parsed) return false;
+  return (
+    (parsed.id !== undefined && normalizedRefs.has(refKey(parsed.id))) ||
+    (parsed.identifier !== undefined && normalizedRefs.has(refKey(parsed.identifier)))
   );
 }
 
-function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): boolean {
+function isKnownAgentChatIssue(queryClient: QueryClient, refs: ReadonlySet<string>): boolean {
+  for (const ref of refs) {
+    for (const key of [
+      queryKeys.issues.detail(ref),
+      [...queryKeys.issues.detail(ref), "core"],
+    ]) {
+      const cached = queryClient.getQueryData<Pick<Issue, "conversationAgentId">>(key);
+      if (typeof cached?.conversationAgentId === "string" && cached.conversationAgentId.length > 0) {
+        return true;
+      }
+    }
+  }
+  const normalizedRefs = new Set(Array.from(refs, refKey));
+  for (const [, list] of queryClient.getQueriesData<readonly unknown[]>({ queryKey: ["agent-chats"] })) {
+    if (Array.isArray(list) && list.some((item) => matchesAnyRef(item, normalizedRefs))) {
+      return true;
+    }
+  }
+  for (const [, chat] of queryClient.getQueriesData<unknown>({ queryKey: ["agent-chat"] })) {
+    if (matchesAnyRef(chat, normalizedRefs)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inspectLivePlanMetadata(
+  queryClient: QueryClient,
+  refs: ReadonlySet<string>,
+  planUpdatedAt: number | undefined,
+): LivePlanMetadataStatus {
+  const now = Date.now();
+  let sawFreshAbsence = false;
+
+  for (const ref of refs) {
+    for (const docsKey of [
+      queryKeys.issues.documents(ref),
+      [...queryKeys.issues.documents(ref), "list"],
+    ]) {
+      const live = readLiveState<readonly Pick<IssueDocumentSummary, "key">[]>(
+        queryClient,
+        docsKey,
+        now,
+        PLAN_DOCUMENT_STALE_TIME_MS,
+        planUpdatedAt,
+      );
+      if (!live || !Array.isArray(live.data)) continue;
+      if ((live.isFresh || live.isNewerThanPlan) && live.data.some((doc) => doc.key === "plan")) {
+        return "present";
+      }
+      if (live.isFresh) sawFreshAbsence = true;
+    }
+
+    for (const [detailKey, maxAgeMs] of [
+      [queryKeys.issues.detail(ref), ISSUE_DETAIL_STALE_TIME_MS],
+      [[...queryKeys.issues.detail(ref), "core"], PLAN_DOCUMENT_STALE_TIME_MS],
+    ] as const) {
+      const live = readLiveState<Pick<Issue, "documentSummaries" | "planDocument"> | null>(
+        queryClient,
+        detailKey,
+        now,
+        maxAgeMs,
+        planUpdatedAt,
+      );
+      if (!live) continue;
+      if (live.isFresh || live.isNewerThanPlan) {
+        if (live.data?.planDocument != null) return "present";
+        if (
+          Array.isArray(live.data?.documentSummaries) &&
+          live.data.documentSummaries.some((doc) => doc.key === "plan")
+        ) {
+          return "present";
+        }
+      }
+      if (live.isFresh && Array.isArray(live.data?.documentSummaries)) {
+        sawFreshAbsence = true;
+      }
+    }
+  }
+
+  return sawFreshAbsence ? "absent" : "unknown";
+}
+
+function hasFetchingIssueMetadata(
+  queryClient: QueryClient,
+  issueId: string,
+  planKey: readonly unknown[],
+): boolean {
   const isFetching = (key: readonly unknown[]) =>
     queryClient.getQueryState(key)?.fetchStatus === "fetching";
 
-  for (const ref of collectIssueRefs(queryClient, issueId)) {
+  const refs = collectIssueRefs(queryClient, issueId);
+  const planUpdatedAt = queryClient.getQueryState(planKey)?.dataUpdatedAt;
+  if (inspectLivePlanMetadata(queryClient, refs, planUpdatedAt) === "present") {
+    return false;
+  }
+
+  for (const ref of refs) {
     if (
       isFetching(queryKeys.issues.detail(ref)) ||
       isFetching([...queryKeys.issues.detail(ref), "core"]) ||
@@ -161,9 +276,11 @@ function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): bo
 
 /**
  * True when a fresh, non-invalidated live query for this issue already proves
- * no `"plan"` document exists, so a cold first read does not need a 404 round
- * trip to `GET /issues/:id/documents/plan`. Explicit invalidations (such as
- * live document events) and stale revalidations always hit the server.
+ * no `"plan"` document exists (or a previously confirmed live `null` belongs to
+ * a known agent-chat thread with no newer metadata reporting a plan), so reads
+ * do not need a 404 round trip to `GET /issues/:id/documents/plan`. Explicit
+ * invalidations (such as live document events) and metadata that reports a plan
+ * always hit the server.
  */
 function hasLiveKnownMissingPlan(
   queryClient: QueryClient,
@@ -172,40 +289,17 @@ function hasLiveKnownMissingPlan(
 ): boolean {
   const planState = queryClient.getQueryState(planKey);
   if (planState?.isInvalidated) return false;
-  if (planState?.data !== undefined && !isRestoredSavedRead(queryClient, planKey)) return false;
+  const isRestoredPlan = isRestoredSavedRead(queryClient, planKey);
+  if (planState?.data != null && !isRestoredPlan) return false;
 
-  const now = Date.now();
-  let sawFreshAbsence = false;
   const refs = collectIssueRefs(queryClient, issueId);
-
-  for (const ref of refs) {
-    for (const docsKey of [
-      queryKeys.issues.documents(ref),
-      [...queryKeys.issues.documents(ref), "list"],
-    ]) {
-      if (!isFreshLiveQuery(queryClient, docsKey, now)) continue;
-      const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
-      if (!Array.isArray(docs)) continue;
-      if (docs.some((doc) => doc.key === "plan")) return false;
-      sawFreshAbsence = true;
-    }
-
-    for (const detailKey of [
-      queryKeys.issues.detail(ref),
-      [...queryKeys.issues.detail(ref), "core"],
-    ]) {
-      if (!isFreshLiveQuery(queryClient, detailKey, now)) continue;
-      const cached = queryClient.getQueryData<
-        Pick<Issue, "documentSummaries" | "planDocument">
-      >(detailKey);
-      if (cached?.planDocument != null) return false;
-      if (!Array.isArray(cached?.documentSummaries)) continue;
-      if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
-      sawFreshAbsence = true;
-    }
+  const status = inspectLivePlanMetadata(queryClient, refs, planState?.dataUpdatedAt);
+  if (status === "present") return false;
+  if (status === "absent") return true;
+  if (planState?.data === null && !isRestoredPlan && isKnownAgentChatIssue(queryClient, refs)) {
+    return true;
   }
-
-  return sawFreshAbsence;
+  return false;
 }
 
 /**
@@ -225,7 +319,7 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
   const shouldDeferWhileMetadataFetching =
     baseEnabled &&
     !planState?.isInvalidated &&
-    (planState?.data === undefined || isRestoredSavedRead(queryClient, queryKey));
+    (planState?.data == null || isRestoredSavedRead(queryClient, queryKey));
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
@@ -238,7 +332,7 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
     subscribe,
     () =>
       shouldDeferWhileMetadataFetching && canonicalIssueId
-        ? hasFetchingIssueMetadata(queryClient, canonicalIssueId)
+        ? hasFetchingIssueMetadata(queryClient, canonicalIssueId, queryKey)
         : false,
     () => false,
   );
