@@ -1958,13 +1958,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(routineIssues[0]?.id).toBe(previousIssue.id);
   });
 
-  // Regression: the concurrency gate used to inner-join heartbeat_runs on
-  // live statuses only, so an open run issue whose bound heartbeat run had
-  // already exited was invisible to dispatch and later ticks created
-  // duplicate run issues. A bound run issue must gate regardless of run
-  // liveness (the issues_open_routine_execution_uq index cannot catch this:
-  // a new issue is inserted with execution_run_id null, outside the index
-  // predicate); only a terminal issue status ends the execution.
   it("coalesces into an open run issue whose heartbeat run already finished", async () => {
     const { agentId, companyId, issueSvc, routine, svc } = await seedFixture();
     const previousRunId = randomUUID();
@@ -2077,6 +2070,69 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const run = await svc.runRoutine(routine.id, { source: "manual" });
     expect(run.status).toBe("skipped");
     expect(run.linkedIssueId).toBe(previousIssue.id);
+
+    const routineIssues = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(eq(issues.originId, routine.id));
+    expect(routineIssues).toHaveLength(1);
+  });
+
+  it("coalesces into an open run issue after terminal-run cleanup scrubbed its execution binding", async () => {
+    const { agentId, companyId, issueSvc, routine, svc } = await seedFixture();
+    const previousRunId = randomUUID();
+    const finishedHeartbeatRunId = randomUUID();
+    const previousIssue = await issueSvc.create(companyId, {
+      projectId: routine.projectId,
+      title: routine.title,
+      description: routine.description,
+      status: "in_progress",
+      priority: routine.priority,
+      assigneeAgentId: routine.assigneeAgentId,
+      originKind: "routine_execution",
+      originId: routine.id,
+      originRunId: previousRunId,
+    });
+
+    await db.insert(routineRuns).values({
+      id: previousRunId,
+      companyId,
+      routineId: routine.id,
+      triggerId: null,
+      source: "schedule",
+      status: "issue_created",
+      triggeredAt: new Date("2026-12-17T08:00:00.000Z"),
+      linkedIssueId: previousIssue.id,
+    });
+
+    await db.insert(heartbeatRuns).values({
+      id: finishedHeartbeatRunId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "succeeded",
+      contextSnapshot: { issueId: previousIssue.id },
+      startedAt: new Date("2026-12-17T08:01:00.000Z"),
+      finishedAt: new Date("2026-12-17T08:05:00.000Z"),
+    });
+
+    await db
+      .update(issues)
+      .set({
+        checkoutRunId: finishedHeartbeatRunId,
+        executionRunId: finishedHeartbeatRunId,
+        executionLockedAt: new Date("2026-12-17T08:01:00.000Z"),
+      })
+      .where(eq(issues.id, previousIssue.id));
+
+    expect(await issueSvc.clearExecutionRunIfTerminal(previousIssue.id)).toBe(true);
+    expect(await issueSvc.clearCheckoutRunIfTerminal(previousIssue.id)).toBe(true);
+
+    const run = await svc.runRoutine(routine.id, { source: "manual" });
+    expect(run.status).toBe("coalesced");
+    expect(run.linkedIssueId).toBe(previousIssue.id);
+    expect(run.coalescedIntoRunId).toBe(previousRunId);
 
     const routineIssues = await db
       .select({ id: issues.id })
