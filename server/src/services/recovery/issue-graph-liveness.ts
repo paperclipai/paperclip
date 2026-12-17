@@ -5,6 +5,7 @@ export type IssueLivenessSeverity = "warning" | "critical";
 
 export type IssueLivenessState =
   | "blocked_by_unassigned_issue"
+  | "blocked_by_user_assigned_issue"
   | "blocked_by_assigned_backlog_issue"
   | "blocked_by_uninvokable_assignee"
   | "blocked_by_cancelled_issue"
@@ -131,6 +132,7 @@ export interface IssueGraphLivenessInput {
   pendingApprovals?: IssueLivenessWaitingPathInput[];
   externalResponseWaits?: IssueLivenessWaitingPathInput[];
   openRecoveryIssues?: IssueLivenessWaitingPathInput[];
+  surfaceUserAssignedBlockers?: boolean;
   now?: Date | string;
 }
 
@@ -619,7 +621,7 @@ export function classifyIssueGraphLiveness(
   }
 
   function hasExplicitWaitingPath(issue: IssueLivenessIssueInput) {
-    return Boolean(issue.assigneeUserId) ||
+    return (!input.surfaceUserAssignedBlockers && Boolean(issue.assigneeUserId)) ||
       hasScheduledIssueMonitorPath(issue, nowMs) ||
       index.activeRuns(issue).length > 0 ||
       index.queuedWakeRequests(issue).length > 0 ||
@@ -713,6 +715,20 @@ export function classifyIssueGraphLiveness(
 
     if (blocker.status === "in_review") {
       return reviewFinding(source, blocker, dependencyPath);
+    }
+
+    if (input.surfaceUserAssignedBlockers && blocker.assigneeUserId) {
+      return finding({
+        issue: source,
+        state: "blocked_by_user_assigned_issue",
+        reason: `${issueLabel(source)} is waiting for user-assigned issue ${issueLabel(blocker)}.`,
+        dependencyPath,
+        recoveryIssue: blocker,
+        ...resolveOwnerCandidates(blocker),
+        recommendedAction:
+          `Complete ${issueLabel(blocker)}, reassign it, or remove it from ${issueLabel(source)}'s blockers if it is no longer required.`,
+        blockerIssueId: blocker.id,
+      });
     }
 
     if (blocker.status === "backlog" && blocker.assigneeAgentId) {
