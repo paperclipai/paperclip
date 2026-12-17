@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Db } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { openCodeProxyOffersCompletionTools } from "../../../packages/paperclip-runner/src/cli/opencode-proxy-input.js";
 import { FakeCodexTransport, WORKSPACE } from "../../../packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.test-support.js";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { NativeChatAttachmentReadScope } from "../services/native-runtime/chat-attachment-read.js";
@@ -12,8 +11,8 @@ import { CURRENT_WAKE_COMMENTS_BINDING_SCHEMA } from "../services/native-runtime
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 
-// The OpenCode helper offers paperclip_finish and paperclip_block only when the
-// Runner's catalog names them. Without both, no OpenCode run could finish, so
+// The OpenCode helper offers exactly the catalog it receives. Without
+// paperclip_finish and paperclip_block in it, no OpenCode run could finish, so
 // this checks the catalog the server really sends, not a hand-written list.
 describe("OpenCode completion tools in the server's catalog", () => {
   const binding = { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() };
@@ -77,6 +76,5 @@ describe("OpenCode completion tools in the server's catalog", () => {
     const names = sent.map(tool => tool.name);
     expect(names).toEqual([...dynamicTools.map(tool => tool.name), "paperclip_finish", "paperclip_block"]);
     expect(dynamicTools.length).toBeGreaterThan(50);
-    expect(openCodeProxyOffersCompletionTools(sent)).toBe(true);
   });
 });

@@ -23,7 +23,7 @@ import {
   shouldAnnounceOpenCodeProxyTurn,
   shouldForwardOpenCodeProxyItem,
 } from "./opencode-proxy-events.js";
-import { enqueueOpenCodeProxyInput, openCodeProxyCompletionFeedback, openCodeProxyOffersCompletionTools } from "./opencode-proxy-input.js";
+import { enqueueOpenCodeProxyInput, openCodeProxyCompletionFeedback } from "./opencode-proxy-input.js";
 import { createOpenCodeFinishDiagnosticForwarder } from "./opencode-proxy-finish-diagnostics.js";
 import { createBackpressuredFrameWriter, createOpenCodeProxyOutput } from "./opencode-proxy-output.js";
 import { createOpenCodeProxyControllerRequests } from "./opencode-proxy-controller.js";
@@ -139,7 +139,9 @@ async function open(
     ),
     runtimeContext,
     dynamicTools,
-    completionTools: openCodeProxyOffersCompletionTools(params.dynamicTools),
+    // The Runner ends the session when a provider calls a tool outside its
+    // catalog, so offer exactly that catalog. An account test's is empty.
+    addCompletionTools: !Array.isArray(params.dynamicTools),
     // Runner owns these calls until a durable result, cancellation, or lease
     // expiry. A shorter MCP deadline would leave an unknown effect pending.
     durableToolRequests: true,

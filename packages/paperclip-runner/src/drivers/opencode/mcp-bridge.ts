@@ -34,8 +34,8 @@ export interface OpenCodeMcpCall {
 
 export interface OpenCodeMcpBridgeOptions {
   tools?: readonly Readonly<Record<string, unknown>>[];
-  /** False when the controller did not authorize the completion tools. They are then not offered. Defaults to true. */
-  completionTools?: boolean;
+  /** False when `tools` is the complete catalog and a missing completion tool must not be added. Defaults to true. */
+  addCompletionTools?: boolean;
   /** Runner-owned operations callable only by a trusted harness extension and never advertised to the model. */
   privateTools?: readonly Readonly<Record<string, unknown>>[];
   handler: (call: OpenCodeMcpCall) => Promise<unknown>;
@@ -94,7 +94,7 @@ export async function startOpenCodeMcpBridge(
   options: OpenCodeMcpBridgeOptions,
 ): Promise<OpenCodeMcpBridge> {
   const secret = options.secret ?? randomBytes(32).toString("base64url");
-  const tools = normalizeTools(options.tools ?? [], options.completionTools ?? true);
+  const tools = normalizeTools(options.tools ?? [], options.addCompletionTools ?? true);
   const privateTools = normalizeTools(options.privateTools ?? [], false);
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);

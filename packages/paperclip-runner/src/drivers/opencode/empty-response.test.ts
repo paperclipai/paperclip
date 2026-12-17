@@ -40,7 +40,7 @@ it.each(["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-fi
   const emit = (value: unknown) => { const frame = new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`); if (stream) stream.enqueue(frame); else queued.push(frame); };
   const driver = new OpenCodeServerDriver({
     model: "openrouter/controlled-model", runtimeDirectory: join(root, "runtime"), command,
-    ...(mode === "reply-no-completion-tools" ? { completionTools: false } : {}),
+    ...(mode === "reply-no-completion-tools" ? { addCompletionTools: false } : {}),
     environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "controlled-fixture-key" },
     fetch: async (input, init) => {
       const url = new URL(String(input));

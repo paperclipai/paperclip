@@ -1,18 +1,7 @@
 export { enqueueSerialInput as enqueueOpenCodeProxyInput } from "./serial-input-queue.js";
 
-import { PRP_BLOCK_TOOL_NAME, PRP_COMPLETION_TOOL_NAME } from "../contracts/completion-result.js";
 import type { OpenCodeCompletionFeedback } from "../drivers/opencode/opencode-server-driver.js";
 import { isOpenCodeStoppedToolReply, OpenCodeStoppedToolError } from "../drivers/opencode/stopped-tool-result.js";
-
-/**
- * The Runner ends the whole session when a provider calls a tool that the
- * controller did not authorize. So offer the completion tools only when the
- * controller's catalog has them. An account test runs with an empty catalog.
- */
-export function openCodeProxyOffersCompletionTools(declared: unknown): boolean {
-  return !Array.isArray(declared) || declared.some(tool =>
-    tool?.name === PRP_COMPLETION_TOOL_NAME || tool?.name === PRP_BLOCK_TOOL_NAME);
-}
 
 /** Preserve the exact call binding and the controller's acceptance/rejection. */
 export function openCodeProxyCompletionFeedback(
