@@ -507,7 +507,7 @@ describe("activity routes", () => {
     expect(issueReadSqlCondition).toHaveBeenCalledWith({}, expect.objectContaining({
       type: "agent", companyId: "company-1", agentId: "agent-1",
     }));
-    expect(mockActivityService.issuesForRun).toHaveBeenCalledWith("run-1", {});
+    expect(mockActivityService.issuesForRun).toHaveBeenCalledWith("run-1", {}, { companyId: "company-1", issueId: null });
     expect(res.body).toEqual([{ issueId: "public-issue", title: "Visible task" }]);
   });
 

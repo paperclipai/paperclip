@@ -10,6 +10,7 @@ import {
   buildRankedActivityForIssuesSubquery,
   queryActivityInputFactsForIssues,
 } from "./activity-issue-queries.js";
+import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -900,65 +901,8 @@ export function activityService(db: Db) {
       return enrichRunsForIssues(companyId, runsByIssue, options.precomputedExecutionProjections);
     },
 
-    issuesForRun: async (runId: string, readCondition: SQL<boolean>) => {
-      const run = await db
-        .select({
-          companyId: heartbeatRuns.companyId,
-          issueId: heartbeatRuns.issueId,
-        })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, runId))
-        .then((rows) => rows[0] ?? null);
-      if (!run) return [];
-
-      const fromActivity = await db
-        .selectDistinctOn([issues.id], {
-          issueId: issues.id,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          priority: issues.priority,
-        })
-        .from(activityLog)
-        .innerJoin(issues, sql`${issues.id} = ${issueEntityUuid}`)
-        .where(
-          and(
-            eq(activityLog.companyId, run.companyId),
-            eq(activityLog.runId, runId),
-            eq(activityLog.entityType, "issue"),
-            eq(issues.companyId, run.companyId),
-            visibleIssueCondition(),
-            readCondition,
-          ),
-        )
-        .orderBy(issues.id);
-
-      const contextIssueId = run.issueId;
-      if (!contextIssueId) return fromActivity;
-      if (fromActivity.some((issue) => issue.issueId === contextIssueId)) return fromActivity;
-
-      const fromContext = await db
-        .select({
-          issueId: issues.id,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          priority: issues.priority,
-        })
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, run.companyId),
-            eq(issues.id, contextIssueId),
-            visibleIssueCondition(),
-            readCondition,
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-
-      if (!fromContext) return fromActivity;
-      return [fromContext, ...fromActivity];
-    },
+    issuesForRun: (runId: string, readCondition: SQL<boolean>, knownRun?: KnownRunForIssues) =>
+      queryIssuesForRun(db, runId, readCondition, knownRun),
 
     create: (data: typeof activityLog.$inferInsert) => db.transaction(async tx => {
       if (data.entityType === "issue") await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${data.entityId}`);
