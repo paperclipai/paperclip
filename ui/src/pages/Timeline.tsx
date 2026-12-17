@@ -298,10 +298,14 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const location = useLocation();
-  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
+  const { enabled: streamlinedUiEnabled, loaded: streamlinedUiLoaded } = useStreamlinedUiEnabled();
+  const rawProjectId = useMemo(
+    () => new URLSearchParams(location.search).get("projectId") || undefined,
+    [location.search],
+  );
   const scopedProjectId = useMemo(
-    () => streamlinedUiEnabled ? new URLSearchParams(location.search).get("projectId") || undefined : undefined,
-    [location.search, streamlinedUiEnabled],
+    () => (rawProjectId && streamlinedUiEnabled ? rawProjectId : undefined),
+    [rawProjectId, streamlinedUiEnabled],
   );
   const [zoom, setZoom] = useState<ZoomLevel>("day");
   const [zoomScale, setZoomScale] = useState<number | undefined>(undefined);
@@ -362,7 +366,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
         to: pinnedWindow.to,
       };
     },
-    enabled: !!selectedCompanyId && !!params,
+    enabled: !!selectedCompanyId && !!params && (!rawProjectId || streamlinedUiLoaded !== false),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });

@@ -519,7 +519,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(queries.length).toBeLessThanOrEqual(8);
   });
 
-  it("uses 3-arm indexed unionAll for contextRunRows and activityRunRows with exact parity", async () => {
+  it("uses 3-arm indexed unionAll for contextRunRows and deduplicated single-pass activityRunRows with exact parity", async () => {
     const { companyId, agentAId } = await seedBase();
     const issueId = randomUUID();
     const finishedContextRunId = randomUUID();
@@ -713,25 +713,214 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityRunsQuery).toBeDefined();
     expect(contextRunsQuery!.query).toMatch(/union all/i);
     expect(contextRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
-    expect(activityRunsQuery!.query).toMatch(/union all/i);
-    expect(activityRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    expect(activityRunsQuery!.query).not.toMatch(/union all/i);
+    expect(activityRunsQuery!.query).toMatch(/select\s+distinct/i);
     expect(activityRunsQuery!.query).toMatch(/"activity_log"\."run_id" is not null/i);
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
-    for (const captured of [contextRunsQuery!, activityRunsQuery!]) {
-      const explain = await db.$client.unsafe(
-        `explain (analyze, format json) ${captured.query}`,
-        captured.parameters as any[],
-      );
-      const runScans = collectNodes(explain[0]!["QUERY PLAN"][0].Plan).filter(
-        (node) => node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "activity_log",
-      );
-      const totalScannedRows = runScans.reduce(
-        (sum, node) =>
-          sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
-        0,
-      );
-      expect(totalScannedRows).toBeLessThan(100);
+    const contextExplain = await db.$client.unsafe(
+      `explain (analyze, format json) ${contextRunsQuery!.query}`,
+      contextRunsQuery!.parameters as any[],
+    );
+    const contextRunScans = collectNodes(contextExplain[0]!["QUERY PLAN"][0].Plan).filter(
+      (node) => node["Relation Name"] === "heartbeat_runs",
+    );
+    const contextScannedRows = contextRunScans.reduce(
+      (sum, node) =>
+        sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
+      0,
+    );
+    expect(contextScannedRows).toBeLessThan(100);
+  });
+
+  it("resolves inline native_issue_id and issue_id without unconditional context_snapshot detoasting and pre-filters ownership activity_log actions", async () => {
+    const { companyId, userId, agentAId } = await seedBase();
+    const nativeIssueId = randomUUID();
+    const inlineIssueId = randomUUID();
+    const legacyIssueId = randomUUID();
+    const nativeRunId = randomUUID();
+    const inlineRunId = randomUUID();
+    const legacyRunId = randomUUID();
+
+    await db.insert(issues).values([
+      {
+        id: nativeIssueId,
+        companyId,
+        title: "Native issue",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentAId,
+        createdAt: new Date("2026-03-01T08:00:00Z"),
+        updatedAt: new Date("2026-03-01T08:00:00Z"),
+      },
+      {
+        id: inlineIssueId,
+        companyId,
+        title: "Inline issueId run",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentAId,
+        createdAt: new Date("2026-03-01T08:05:00Z"),
+        updatedAt: new Date("2026-03-01T08:05:00Z"),
+      },
+      {
+        id: legacyIssueId,
+        companyId,
+        title: "Legacy contextSnapshot issue",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentAId,
+        createdAt: new Date("2026-03-01T08:10:00Z"),
+        updatedAt: new Date("2026-03-01T08:10:00Z"),
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: nativeRunId,
+        companyId,
+        agentId: agentAId,
+        scopeKind: "company",
+        nativeIssueId,
+        issueId: null,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-01T09:00:00Z"),
+        finishedAt: new Date("2026-03-01T09:10:00Z"),
+        createdAt: new Date("2026-03-01T09:00:00Z"),
+        updatedAt: new Date("2026-03-01T09:10:00Z"),
+        contextSnapshot: {},
+      },
+      {
+        id: inlineRunId,
+        companyId,
+        agentId: agentAId,
+        scopeKind: "issue",
+        nativeIssueId: null,
+        issueId: inlineIssueId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-01T10:00:00Z"),
+        finishedAt: new Date("2026-03-01T10:10:00Z"),
+        createdAt: new Date("2026-03-01T10:00:00Z"),
+        updatedAt: new Date("2026-03-01T10:10:00Z"),
+        contextSnapshot: {},
+      },
+      {
+        id: legacyRunId,
+        companyId,
+        agentId: agentAId,
+        scopeKind: "company",
+        nativeIssueId: null,
+        issueId: null,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-01T11:00:00Z"),
+        finishedAt: new Date("2026-03-01T11:10:00Z"),
+        createdAt: new Date("2026-03-01T11:00:00Z"),
+        updatedAt: new Date("2026-03-01T11:10:00Z"),
+        contextSnapshot: { issueId: legacyIssueId },
+      },
+    ]);
+
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: nativeIssueId,
+        details: {
+          changes: {
+            assigneeAgentId: { from: null, to: agentAId },
+          },
+        },
+        createdAt: new Date("2026-03-01T08:30:00Z"),
+      },
+      {
+        companyId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.read_marked",
+        entityType: "issue",
+        entityId: nativeIssueId,
+        details: {},
+        createdAt: new Date("2026-03-01T08:31:00Z"),
+      },
+      {
+        companyId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.comment_added",
+        entityType: "issue",
+        entityId: nativeIssueId,
+        details: {},
+        createdAt: new Date("2026-03-01T08:32:00Z"),
+      },
+    ]);
+
+    const queries: Array<{ query: string; parameters: unknown[] }> = [];
+    const previousDebug = db.$client.options.debug;
+    db.$client.options.debug = (_connection, query, parameters) => queries.push({ query, parameters });
+    let result;
+    try {
+      result = await workTimelineService(db).getTimeline({
+        companyId,
+        from: new Date("2026-03-01T00:00:00Z"),
+        to: new Date("2026-03-02T00:00:00Z"),
+      });
+    } finally {
+      db.$client.options.debug = previousDebug;
     }
+
+    expect(new Set(result.spans.map((span) => `${span.runId}:${span.issueId}`))).toEqual(
+      new Set([
+        `${nativeRunId}:${nativeIssueId}`,
+        `${inlineRunId}:${inlineIssueId}`,
+        `${legacyRunId}:${legacyIssueId}`,
+      ]),
+    );
+    expect(result.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "assigned", issueId: nativeIssueId, actorId: `user:${userId}` }),
+      ]),
+    );
+
+    const candidateRunQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"heartbeat_runs"')
+        && !entry.query.includes("join")
+        && /\blimit\b/i.test(entry.query),
+    );
+    expect(candidateRunQuery).toBeDefined();
+    expect(candidateRunQuery!.query).toMatch(/group by/i);
+    expect(candidateRunQuery!.query).toContain('"native_issue_id"');
+    expect(candidateRunQuery!.query).toContain('"issue_id"');
+    expect(candidateRunQuery!.query).toMatch(/case when[\s\S]*"native_issue_id" is null and[\s\S]*"issue_id" is null/i);
+
+    const contextRunsQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"heartbeat_runs"')
+        && !entry.query.includes('"activity_log"')
+        && entry.query.includes("retry_of_run_id"),
+    );
+    expect(contextRunsQuery).toBeDefined();
+    expect(contextRunsQuery!.query).toContain('"native_issue_id"');
+    expect(contextRunsQuery!.query).toContain('"issue_id"');
+
+    const ownershipLogQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"activity_log"')
+        && entry.query.includes("issue.child_created")
+        && entry.query.includes("position('assign'"),
+    );
+    expect(ownershipLogQuery).toBeDefined();
+    const whereClause = ownershipLogQuery!.query.slice(ownershipLogQuery!.query.toLowerCase().lastIndexOf(" where "));
+    expect(whereClause).toMatch(/"activity_log"\."action"\s+in\s*\(/i);
+    expect(whereClause).toMatch(/position\('assign'\s+in\s+"activity_log"\."action"\)\s*>\s*0/i);
   });
 });
