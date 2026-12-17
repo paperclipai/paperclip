@@ -3036,11 +3036,15 @@ function releaseIdleSessionToolAuthority(scope: string): void {
   epoch.revoke();
 }
 
+type SessionSemanticToolInputRecovery = NonNullable<
+  NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>["recoverSemanticToolInput"]
+>;
+
 function createSessionSemanticToolInputRecovery(input: {
   sessionScopeId: string;
   authorityEpoch: SessionAuthorityEpoch;
   remoteWarmRecoveryIdentity?: { readonly runId?: string; readonly normalizedSessionId?: string };
-}): NonNullable<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>["recoverSemanticToolInput"]> {
+}): SessionSemanticToolInputRecovery {
   return async (call) => {
     const current = sessionToolAuthorityEpochs.get(input.sessionScopeId);
     if (!current || current.revoked) throw new Error("native_tool_authority_epoch_revoked");
@@ -3049,10 +3053,11 @@ function createSessionSemanticToolInputRecovery(input: {
     }
     // During remoteWarmRecovery, recoverSession runs under the prior settled run's
     // PRP identity before attachRun rotates to this run's authority epoch. Leave
-    // any prior-run semantic input untouched instead of failing transport recovery
-    // or executing it under the new run's authority.
+    // any earlier-controller prior-run semantic input untouched instead of failing
+    // transport recovery or executing it under the new run's authority.
     if (
       current === input.authorityEpoch &&
+      call.admission === "earlier_controller" &&
       typeof input.remoteWarmRecoveryIdentity?.runId === "string" &&
       typeof input.remoteWarmRecoveryIdentity?.normalizedSessionId === "string" &&
       call.correlation.runId === input.remoteWarmRecoveryIdentity.runId &&

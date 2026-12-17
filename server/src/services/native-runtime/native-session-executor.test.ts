@@ -23455,6 +23455,32 @@ describe("runnerd provider runtime wiring", () => {
       await expect(fixture.invokeCreateBackend()).rejects.toThrow("runner_state_identity_mismatch: remote_warm_session_not_idle");
     });
 
+    const semanticRecoveryCall = (input: {
+      callId: string;
+      runId: string;
+      normalizedSessionId: string;
+      turnId?: string;
+      itemId?: string;
+      admission?: "earlier_controller" | "this_controller";
+    }) => ({
+      callId: input.callId,
+      operationId: "get_task_context",
+      input: {},
+      sourceEventId: `evt-${input.callId}`,
+      sourceEventType: "semantic_tool.input",
+      correlation: {
+        runId: input.runId,
+        normalizedSessionId: input.normalizedSessionId,
+        turnId: input.turnId ?? `turn-${input.runId}`,
+        itemId: input.itemId ?? `item-${input.runId}`,
+      },
+      admission: input.admission ?? ("earlier_controller" as const),
+    });
+
+    type RecoverSemanticToolInputFn = (
+      call: ReturnType<typeof semanticRecoveryCall>,
+    ) => Promise<{ readonly result: unknown; readonly isError?: boolean } | null>;
+
     it("ignores prior-run semantic tool recovery during remoteWarmRecovery without revoking the new run epoch", async () => {
       state.createBackend.mockClear();
       state.createTransport.mockClear();
@@ -23469,59 +23495,51 @@ describe("runnerd provider runtime wiring", () => {
       state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
       const recoverSemanticToolInput = (
         state.createTransport.mock.calls.at(-1)![0] as {
-          recoverSemanticToolInput?: (call: {
-            callId: string;
-            operationId: string;
-            input: unknown;
-            sourceEventId: string;
-            sourceEventType: string;
-            correlation: {
-              runId: string;
-              normalizedSessionId: string;
-              turnId: string;
-              itemId: string;
-            };
-            admission: "earlier_controller" | "this_controller";
-          }) => Promise<{ readonly result: unknown; readonly isError?: boolean } | null>;
+          recoverSemanticToolInput?: RecoverSemanticToolInputFn;
         }
       ).recoverSemanticToolInput;
       expect(recoverSemanticToolInput).toEqual(expect.any(Function));
 
-      // Prior run's unsettled semantic tool input during remoteWarmRecovery must
-      // return null rather than throwing native_tool_authority_epoch_revoked.
+      // Prior run's unsettled earlier_controller semantic tool input during
+      // remoteWarmRecovery must return null rather than throwing epoch revoked.
       await expect(
-        recoverSemanticToolInput!({
-          callId: "call-prior-1",
-          operationId: "get_task_context",
-          input: {},
-          sourceEventId: "evt-prior-1",
-          sourceEventType: "semantic_tool.input",
-          correlation: {
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "prior-1",
             runId: fixture.identity.runId,
             normalizedSessionId: fixture.identity.normalizedSessionId,
             turnId: fixture.identity.turnId,
             itemId: fixture.identity.itemId,
-          },
-          admission: "earlier_controller",
-        }),
+            admission: "earlier_controller",
+          }),
+        ),
       ).resolves.toBeNull();
+
+      // Prior run's identity claimed as this_controller indicates inconsistent
+      // authority and must still fail closed.
+      await expect(
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "prior-live-controller",
+            runId: fixture.identity.runId,
+            normalizedSessionId: fixture.identity.normalizedSessionId,
+            turnId: fixture.identity.turnId,
+            itemId: fixture.identity.itemId,
+            admission: "this_controller",
+          }),
+        ),
+      ).rejects.toThrow("native_tool_authority_epoch_revoked");
 
       // Current run's own semantic tool recovery still delegates to the active epoch.
       await expect(
-        recoverSemanticToolInput!({
-          callId: "call-current-1",
-          operationId: "get_task_context",
-          input: {},
-          sourceEventId: "evt-current-1",
-          sourceEventType: "semantic_tool.input",
-          correlation: {
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "current-1",
             runId: fixture.current.binding.runId,
             normalizedSessionId: fixture.identity.normalizedSessionId,
-            turnId: `turn-${fixture.current.binding.runId}`,
-            itemId: `item-${fixture.current.binding.runId}`,
-          },
-          admission: "earlier_controller",
-        }),
+            admission: "earlier_controller",
+          }),
+        ),
       ).resolves.toMatchObject({
         isError: true,
         result: { error: { code: "tool_call_interrupted_by_restart" } },
@@ -23529,39 +23547,23 @@ describe("runnerd provider runtime wiring", () => {
 
       // Unrelated runId or mismatched normalizedSessionId must still fail closed.
       await expect(
-        Promise.resolve().then(() =>
-          recoverSemanticToolInput!({
-            callId: "call-unrelated-1",
-            operationId: "get_task_context",
-            input: {},
-            sourceEventId: "evt-unrelated-1",
-            sourceEventType: "semantic_tool.input",
-            correlation: {
-              runId: "run-unrelated",
-              normalizedSessionId: fixture.identity.normalizedSessionId,
-              turnId: "turn-unrelated",
-              itemId: "item-unrelated",
-            },
-            admission: "earlier_controller",
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "unrelated-1",
+            runId: "run-unrelated",
+            normalizedSessionId: fixture.identity.normalizedSessionId,
           }),
         ),
       ).rejects.toThrow("native_tool_authority_epoch_revoked");
 
       await expect(
-        Promise.resolve().then(() =>
-          recoverSemanticToolInput!({
-            callId: "call-wrong-session-1",
-            operationId: "get_task_context",
-            input: {},
-            sourceEventId: "evt-wrong-session-1",
-            sourceEventType: "semantic_tool.input",
-            correlation: {
-              runId: fixture.identity.runId,
-              normalizedSessionId: "session-other",
-              turnId: fixture.identity.turnId,
-              itemId: fixture.identity.itemId,
-            },
-            admission: "earlier_controller",
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "wrong-session-1",
+            runId: fixture.identity.runId,
+            normalizedSessionId: "session-other",
+            turnId: fixture.identity.turnId,
+            itemId: fixture.identity.itemId,
           }),
         ),
       ).rejects.toThrow("native_tool_authority_epoch_revoked");
@@ -23583,153 +23585,146 @@ describe("runnerd provider runtime wiring", () => {
       });
 
       await expect(
-        Promise.resolve().then(() =>
-          recoverSemanticToolInput!({
-            callId: "call-prior-after-revoke",
-            operationId: "get_task_context",
-            input: {},
-            sourceEventId: "evt-prior-after-revoke",
-            sourceEventType: "semantic_tool.input",
-            correlation: {
-              runId: fixture.identity.runId,
-              normalizedSessionId: fixture.identity.normalizedSessionId,
-              turnId: fixture.identity.turnId,
-              itemId: fixture.identity.itemId,
-            },
-            admission: "earlier_controller",
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "prior-after-revoke",
+            runId: fixture.identity.runId,
+            normalizedSessionId: fixture.identity.normalizedSessionId,
+            turnId: fixture.identity.turnId,
+            itemId: fixture.identity.itemId,
           }),
         ),
       ).rejects.toThrow("native_tool_authority_epoch_revoked");
     });
 
-    it("ignores prior-run semantic tool recovery on plugin-runner remoteWarmRecovery while enforcing epoch revocation", async () => {
-      state.createBackend.mockClear();
-      state.createTransport.mockClear();
-      const previous = {
-        ...scopedNativeExecution("plugin-warm-tool-authority"),
-        schema: "paperclip.native-execution-input.v5" as const,
-        executionMode: "default" as const,
-        planningContext: null,
-        runtimeContext: nativeRuntimeContextFixture(),
-        provider: { ...execution.provider, approvalPolicy: "never" as const },
-        session: {
-          ...execution.session,
-          normalizedSessionId: "session-plugin-warm-tool-authority",
-          lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
-        },
-      } as unknown as NativeExecutionInput;
-      parseNativeExecutionInput(previous);
-      const current = {
-        ...previous,
-        binding: { ...previous.binding, runId: "run-plugin-warm-next" },
-      };
-      const identity = {
-        runnerInstanceId: "runner-plugin-warm-prior",
-        environmentLeaseId: "lease-plugin-warm-prior",
-        runId: previous.binding.runId,
-        normalizedSessionId: previous.session.normalizedSessionId!,
-        turnId: "turn-plugin-warm-prior",
-        itemId: "item-plugin-warm-prior",
-      };
-      const task = vi.fn(async (operation: { kind: string }) => {
-        if (operation.kind === "describe") {
-          return {
-            kind: "description" as const,
-            taskId: "plugin-task-1",
-            launchPreparationVersion: 1,
-            projectAuthCheckVersion: 1,
-            warmTaskVersion: 1,
-            runner: { version: "0.0.1", digest: `sha256:${"a".repeat(64)}` },
-          };
-        }
-        return { kind: "accepted" as const, taskId: "plugin-task-1" };
-      });
-      const home = await mkdtemp(join(tmpdir(), "paperclip-plugin-warm-auth-"));
-      onTestFinished(async () => { await rm(home, { recursive: true, force: true }); });
-      await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
-      await createRunnerdBackend({
-        db: leaseDb(current),
-        execution: current,
-        runnerInstanceId: identity.runnerInstanceId,
-        runnerIngressAuthorized: true,
-        managedAiCredentialHome: home,
-        managedAiCredentialIdentity: "revision",
-        managedAiAccountIdentity: "account",
-        controllerPersistence: { bootId: "boot-plugin-warm" },
-        remoteWarmRecovery: {
-          identity,
-          reuseProcess: true,
-          previousExecution: previous,
-          checkpoint: {} as never,
-          remote: { providerLeaseId: "plugin-sandbox", remoteCwd: "/workspace" },
-          revalidate: async () => undefined,
-        },
-        runnerExecutionTarget: {
-          kind: "remote",
-          transport: "sandbox",
-          remoteCwd: "/workspace",
-          environmentId: "environment",
-          leaseId: identity.environmentLeaseId,
-          runnerTask: task,
-        } as never,
-      });
-      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
-      const recoverSemanticToolInput = (
-        state.createTransport.mock.calls.at(-1)![0] as {
-          recoverSemanticToolInput?: (call: {
-            callId: string;
-            operationId: string;
-            input: unknown;
-            sourceEventId: string;
-            sourceEventType: string;
-            correlation: {
-              runId: string;
-              normalizedSessionId: string;
-              turnId: string;
-              itemId: string;
-            };
-            admission: "earlier_controller" | "this_controller";
-          }) => Promise<{ readonly result: unknown; readonly isError?: boolean } | null>;
-        }
-      ).recoverSemanticToolInput;
-      expect(recoverSemanticToolInput).toEqual(expect.any(Function));
-
-      await expect(
-        recoverSemanticToolInput!({
-          callId: "call-plugin-prior-1",
-          operationId: "get_task_context",
-          input: {},
-          sourceEventId: "evt-plugin-prior-1",
-          sourceEventType: "semantic_tool.input",
-          correlation: {
-            runId: identity.runId,
-            normalizedSessionId: identity.normalizedSessionId,
-            turnId: identity.turnId,
-            itemId: identity.itemId,
+    it.each([
+      ["without release/resume", undefined],
+      ["with releaseResumeVersion=1", 1],
+    ] as const)(
+      "ignores prior-run semantic tool recovery on plugin-runner remoteWarmRecovery (%s) while enforcing epoch revocation",
+      async (_label, releaseResumeVersion) => {
+        state.createBackend.mockClear();
+        state.createTransport.mockClear();
+        const suffix = releaseResumeVersion === 1 ? "release-resume" : "legacy";
+        const previous = {
+          ...scopedNativeExecution(`plugin-warm-tool-authority-${suffix}`),
+          schema: "paperclip.native-execution-input.v5" as const,
+          executionMode: "default" as const,
+          planningContext: null,
+          runtimeContext: nativeRuntimeContextFixture(),
+          provider: { ...execution.provider, approvalPolicy: "never" as const },
+          session: {
+            ...execution.session,
+            normalizedSessionId: `session-plugin-warm-tool-authority-${suffix}`,
+            lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
           },
-          admission: "earlier_controller",
-        }),
-      ).resolves.toBeNull();
+        } as unknown as NativeExecutionInput;
+        parseNativeExecutionInput(previous);
+        const current = {
+          ...previous,
+          binding: { ...previous.binding, runId: `run-plugin-warm-next-${suffix}` },
+        };
+        const identity = {
+          runnerInstanceId: `runner-plugin-warm-prior-${suffix}`,
+          environmentLeaseId: `lease-plugin-warm-prior-${suffix}`,
+          runId: previous.binding.runId,
+          normalizedSessionId: previous.session.normalizedSessionId!,
+          turnId: "turn-plugin-warm-prior",
+          itemId: "item-plugin-warm-prior",
+        };
+        const task = vi.fn(async (operation: { kind: string }) => {
+          if (operation.kind === "describe") {
+            return {
+              kind: "description" as const,
+              taskId: `plugin-task-${suffix}`,
+              launchPreparationVersion: 1,
+              projectAuthCheckVersion: 1,
+              warmTaskVersion: 1,
+              ...(releaseResumeVersion === 1 ? { releaseResumeVersion: 1 } : {}),
+              runner: { version: "0.0.1", digest: `sha256:${"a".repeat(64)}` },
+            };
+          }
+          return { kind: "accepted" as const, taskId: `plugin-task-${suffix}` };
+        });
+        const home = await mkdtemp(join(tmpdir(), "paperclip-plugin-warm-auth-"));
+        onTestFinished(async () => { await rm(home, { recursive: true, force: true }); });
+        await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+        await createRunnerdBackend({
+          db: leaseDb(current),
+          execution: current,
+          runnerInstanceId: identity.runnerInstanceId,
+          runnerIngressAuthorized: true,
+          managedAiCredentialHome: home,
+          managedAiCredentialIdentity: "revision",
+          managedAiAccountIdentity: "account",
+          controllerPersistence: { bootId: `boot-plugin-warm-${suffix}` },
+          remoteWarmRecovery: {
+            identity,
+            reuseProcess: true,
+            previousExecution: previous,
+            checkpoint: {} as never,
+            remote: { providerLeaseId: `plugin-sandbox-${suffix}`, remoteCwd: "/workspace" },
+            revalidate: async () => undefined,
+          },
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: "/workspace",
+            environmentId: "environment",
+            leaseId: identity.environmentLeaseId,
+            runnerTask: task,
+          } as never,
+        });
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transportOptions = state.createTransport.mock.calls.at(-1)![0] as {
+          authorityRunId?: string;
+          recoverSemanticToolInput?: RecoverSemanticToolInputFn;
+        };
+        // With releaseResumeVersion=1, authorityRunId is pinned to the new run so the
+        // transport's #retainsSourceInputs() also guards prior-run recovery before the
+        // callback; without it, authorityRunId is undefined and this callback is reached.
+        expect(transportOptions.authorityRunId).toBe(
+          releaseResumeVersion === 1 ? current.binding.runId : undefined,
+        );
+        expect(transportOptions.recoverSemanticToolInput).toEqual(expect.any(Function));
 
-      await expect(
-        Promise.resolve().then(() =>
-          recoverSemanticToolInput!({
-            callId: "call-plugin-unrelated-1",
-            operationId: "get_task_context",
-            input: {},
-            sourceEventId: "evt-plugin-unrelated-1",
-            sourceEventType: "semantic_tool.input",
-            correlation: {
+        await expect(
+          transportOptions.recoverSemanticToolInput!(
+            semanticRecoveryCall({
+              callId: `plugin-prior-${suffix}`,
+              runId: identity.runId,
+              normalizedSessionId: identity.normalizedSessionId,
+              turnId: identity.turnId,
+              itemId: identity.itemId,
+              admission: "earlier_controller",
+            }),
+          ),
+        ).resolves.toBeNull();
+
+        await expect(
+          transportOptions.recoverSemanticToolInput!(
+            semanticRecoveryCall({
+              callId: `plugin-prior-live-${suffix}`,
+              runId: identity.runId,
+              normalizedSessionId: identity.normalizedSessionId,
+              turnId: identity.turnId,
+              itemId: identity.itemId,
+              admission: "this_controller",
+            }),
+          ),
+        ).rejects.toThrow("native_tool_authority_epoch_revoked");
+
+        await expect(
+          transportOptions.recoverSemanticToolInput!(
+            semanticRecoveryCall({
+              callId: `plugin-unrelated-${suffix}`,
               runId: "run-unrelated",
               normalizedSessionId: identity.normalizedSessionId,
-              turnId: "turn-unrelated",
-              itemId: "item-unrelated",
-            },
-            admission: "earlier_controller",
-          }),
-        ),
-      ).rejects.toThrow("native_tool_authority_epoch_revoked");
-    });
+            }),
+          ),
+        ).rejects.toThrow("native_tool_authority_epoch_revoked");
+      },
+    );
   });
 
   it.each(["failed", "timeout", "succeeded"] as const)("retains the local controller checkpoint until remote continuity archiving succeeds: %s", async mode => {
