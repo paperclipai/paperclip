@@ -15,7 +15,6 @@ import { getUIAdapter } from "@/adapters";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
 import { adaptersApi } from "@/api/adapters";
 import { agentsApi } from "@/api/agents";
-import { aiConnectionsApi } from "@/api/ai-connections";
 import { environmentsApi } from "@/api/environments";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useCompany } from "@/context/CompanyContext";
@@ -40,11 +39,10 @@ import { AgentCharacter } from "../AgentCharacter";
 import { defaultCreateValues } from "../agent-config-defaults";
 import { AiConnectionField } from "../ai-connections/AiConnectionField";
 import {
-  buildManagedAiHarnessAdapterConfig,
-  listManagedAiHarnesses,
-  managedAiHarnessBinding,
-} from "../ai-connections/managed-harness";
-import { AppLogo } from "@/pages/apps/AppLogo";
+  hireManagedAiHarnessAgent,
+  ManagedAiHarnessTiles,
+  useManagedAiHarnessChoices,
+} from "./ManagedAiHarnessTiles";
 import {
   isCoreProviderAdapter,
   isSameHarnessSetupDraft,
@@ -155,13 +153,6 @@ export function AgentBasicsDialog({
     queryFn: () => adaptersApi.list({ companyId: companyId! }),
     enabled: open && Boolean(companyId),
   });
-  const aiConnectionsQuery = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
-    enabled: open && Boolean(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
   const adaptersView = useQueryView(adaptersQuery);
   const adapters = adaptersView.data;
   const nativeRunner = adapters?.find(
@@ -215,10 +206,12 @@ export function AgentBasicsDialog({
     ],
     [adapters, antigravityAvailable, cloud, copilotAvailable, experimental.data?.enableNativeRunner, harnessPolicy, kimiAvailable, nativeRunner],
   );
-  const managedHarnesses = useMemo(() => {
-    const allowedBaseHarnesses = new Set(choices.map((adapter) => adapter.type));
-    return listManagedAiHarnesses(aiConnectionsQuery.data?.pluginProviders, allowedBaseHarnesses);
-  }, [aiConnectionsQuery.data?.pluginProviders, choices]);
+  const baseChoiceTypes = useMemo(() => choices.map((adapter) => adapter.type), [choices]);
+  const managedHarnesses = useManagedAiHarnessChoices({
+    companyId,
+    open,
+    availableBaseHarnesses: baseChoiceTypes,
+  });
   const selectedManagedHarness = useMemo(
     () => managedHarnesses.find((item) => item.choiceId === adapterType) ?? null,
     [adapterType, managedHarnesses],
@@ -533,31 +526,21 @@ export function AgentBasicsDialog({
       }
 
       if (selectedManagedHarness) {
-        const managedRuntimeConfig = {
-          ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
-          aiConnection: managedAiHarnessBinding(selectedManagedHarness),
-        };
-        const managedAdapterConfig = buildManagedAiHarnessAdapterConfig(selectedManagedHarness);
-        const hired = await agentsApi.hire(companyId, {
-          setupAgentId: agent.id,
-          name: name.trim() || agent.name,
+        const hiredAgent = await hireManagedAiHarnessAgent({
+          companyId,
+          draft: agent,
+          name,
           appearance: appearanceDraft.appearance,
-          role: agent.role,
-          ...(agent.reportsTo ? { reportsTo: agent.reportsTo } : {}),
-          adapterType: selectedManagedHarness.baseHarness,
-          adapterConfig: managedAdapterConfig,
-          runtimeConfig: managedRuntimeConfig,
+          managedHarness: selectedManagedHarness,
         });
-        const hiredAgent = hired.agent;
         saved.current = hiredAgent;
         cache.setQueryData(queryKeys.agents.detail(hiredAgent.id), hiredAgent);
         void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
         void cache.invalidateQueries({ queryKey: queryKeys.approvals.list(companyId) });
         appearanceDraft.clear();
         if (!active.current) return;
-        if (onComplete) {
-          onComplete(hiredAgent);
-        } else if (onContinue) {
+        if (onComplete) onComplete(hiredAgent);
+        else if (onContinue) {
           onContinue({
             name: hiredAgent.name,
             adapterType: selectedManagedHarness.baseHarness,
@@ -918,40 +901,12 @@ export function AgentBasicsDialog({
                       managedHarnesses.length + choices.length !== 4 && "sm:grid-cols-3",
                     )}
                   >
-                    {managedHarnesses.map((managed) => (
-                      <label key={managed.choiceId} className="relative cursor-pointer">
-                        <input
-                          type="radio"
-                          disabled={saving}
-                          name="new-agent-adapter"
-                          value={managed.choiceId}
-                          checked={adapterType === managed.choiceId}
-                          onChange={() => setAdapterType(managed.choiceId)}
-                          className="peer sr-only"
-                        />
-                        <span
-                          className={cn(
-                            "flex h-full flex-col items-center gap-2 rounded-lg border px-3 py-4 text-center peer-focus-visible:ring-2 peer-focus-visible:ring-ring hover:bg-accent/40",
-                            adapterType === managed.choiceId
-                              ? "border-foreground/40 bg-accent"
-                              : "border-border bg-card",
-                          )}
-                        >
-                          <AppLogo
-                            name={managed.label}
-                            brandKey={managed.slug}
-                            logoUrl={managed.logoUrl}
-                            darkLogoUrl={managed.darkLogoUrl}
-                            size={24}
-                            compact
-                          />
-                          <span className="text-sm font-medium">{managed.label}</span>
-                          {adapterType === managed.choiceId && (
-                            <Check className="absolute right-2 top-2 size-3.5" />
-                          )}
-                        </span>
-                      </label>
-                    ))}
+                    <ManagedAiHarnessTiles
+                      harnesses={managedHarnesses}
+                      selectedChoice={adapterType}
+                      disabled={saving}
+                      onSelect={setAdapterType}
+                    />
                     {choices.map((adapter) => {
                       const display = getAdapterDisplay(adapter.type);
                       return (

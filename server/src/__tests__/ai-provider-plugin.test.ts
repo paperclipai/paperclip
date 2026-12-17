@@ -4,11 +4,13 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   authUsers,
   closeRegisteredClients,
   companies,
   companyMemberships,
+  connectionGrants,
   createDb,
   plugins,
   toolConnections,
@@ -969,5 +971,82 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       agentId: isolatedAgentId,
       leaseId: "lease-managed-1",
     });
+
+    // Activity log recorded exactly one provisioning entry and no duplicate entries on unchanged reads
+    const initialLogs = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.companyId, isolatedCompanyId));
+    expect(initialLogs.filter((entry) => entry.action === "ai_connection.managed_provisioned")).toHaveLength(1);
+    await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    const afterReadLogs = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.companyId, isolatedCompanyId));
+    expect(afterReadLogs).toHaveLength(initialLogs.length);
+
+    // When hideModelSelector is true and worker omits model, prepareRuntime falls back to live catalog defaultModel
+    prepareHandler.mockResolvedValueOnce({
+      baseUrl: "https://gateway.example.test/v1",
+      apiKey: "managed-lease-key-2",
+      leaseId: "lease-managed-2",
+    });
+    const fallbackRuntime = await prepareManagedAiRuntime(db, {
+      companyId: isolatedCompanyId,
+      agentId: isolatedAgentId,
+      responsibleUserId: userId,
+      adapterType: "opencode_local",
+      binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
+      pluginWorkerManager: workerManager,
+      config: { model: "paperclip/retired-model" },
+    });
+    expect(fallbackRuntime.config.model).toBe("paperclip/default");
+    await fallbackRuntime.cleanup();
+
+    // When autoEnable is false, an existing active company-shared connection is still discovered
+    await db
+      .update(plugins)
+      .set({
+        manifestJson: {
+          ...managedManifest,
+          aiProvider: {
+            ...managedManifest.aiProvider!,
+            managedHarness: {
+              ...managedManifest.aiProvider!.managedHarness!,
+              autoEnable: false,
+            },
+          },
+        },
+      })
+      .where(eq(plugins.id, pluginId));
+    const manualDiscoverRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    expect(manualDiscoverRes.status).toBe(200);
+    const manualProvider = manualDiscoverRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    expect(manualProvider.managedConnection).toEqual({
+      connectionId,
+      grantId,
+      provider: "openai",
+      method: "api_key",
+    });
+
+    // Re-enable autoEnable, then explicitly revoke the grant: GET /ai-connections must NOT restore revoked access
+    await db.update(plugins).set({ manifestJson: managedManifest }).where(eq(plugins.id, pluginId));
+    await db
+      .update(connectionGrants)
+      .set({ status: "revoked", revokedAt: new Date() })
+      .where(eq(connectionGrants.id, grantId));
+    const afterRevokeRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    expect(afterRevokeRes.status).toBe(200);
+    const afterRevokeProvider = afterRevokeRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    expect(afterRevokeProvider.managedConnection).toBeUndefined();
+    const [recheckedGrant] = await db
+      .select()
+      .from(connectionGrants)
+      .where(eq(connectionGrants.id, grantId));
+    expect(recheckedGrant?.status).toBe("revoked");
   });
 });

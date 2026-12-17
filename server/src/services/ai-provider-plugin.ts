@@ -28,6 +28,7 @@ import {
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
+import { logActivity } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 const CATALOG_RPC_TIMEOUT_MS = 5_000;
@@ -127,6 +128,61 @@ export function aiProviderPluginService(
     }
   }
 
+  async function findExistingManagedConnection(
+    companyId: string,
+    pluginKey: string,
+    descriptor: AiProviderPluginDescriptor,
+  ): Promise<AiProviderPluginManagedConnection | null> {
+    if (!descriptor.managedHarness) return null;
+    const managedUid = managedPluginConnectionUid(pluginKey);
+    const provider = managedProviderForProtocol(descriptor.protocol);
+    const companyConnections = await db
+      .select()
+      .from(toolConnections)
+      .where(
+        and(
+          eq(toolConnections.companyId, companyId),
+          eq(toolConnections.connectionPurpose, "ai"),
+          eq(toolConnections.credentialPolicy, "shared"),
+          eq(toolConnections.status, "active"),
+          eq(toolConnections.enabled, true),
+        ),
+      );
+    const matchesPlugin = (row: typeof companyConnections[number]) => {
+      if (row.uid === managedUid) return true;
+      const parsed = aiConnectionMetadataSchema.safeParse((row.config as Record<string, unknown> | null)?.ai);
+      return parsed.success && parsed.data.routing?.kind === "plugin" && parsed.data.routing.pluginKey === pluginKey;
+    };
+    const matchingRows = companyConnections.filter(matchesPlugin);
+    const ordered = [
+      ...matchingRows.filter((row) => row.uid === managedUid),
+      ...matchingRows.filter((row) => row.uid !== managedUid),
+    ];
+    for (const connection of ordered) {
+      const [grant] = await db
+        .select()
+        .from(connectionGrants)
+        .where(
+          and(
+            eq(connectionGrants.companyId, companyId),
+            eq(connectionGrants.connectionId, connection.id),
+            eq(connectionGrants.kind, "organization"),
+            eq(connectionGrants.status, "active"),
+          ),
+        )
+        .limit(1);
+      if (grant) {
+        return {
+          connectionId: connection.id,
+          grantId: grant.id,
+          provider,
+          method: "api_key",
+        };
+      }
+    }
+    return null;
+  }
+
   async function ensureManagedConnection(
     companyId: string,
     pluginKey: string,
@@ -177,9 +233,22 @@ export function aiProviderPluginService(
         };
 
         const matchingRows = companyConnections.filter(matchesPlugin);
-        let connection =
-          matchingRows.find((row) => row.uid === managedUid)
-          ?? matchingRows.find((row) => row.status === "active" && row.enabled);
+        const managedRow = matchingRows.find((row) => row.uid === managedUid);
+        const activeManualRow = matchingRows.find((row) => row.uid !== managedUid && row.status === "active" && row.enabled);
+        let connection = managedRow ?? activeManualRow;
+
+        // Preserve explicit operator disable/archive instead of recreating or re-enabling access.
+        if (connection && (connection.status !== "active" || !connection.enabled)) {
+          return null;
+        }
+        if (!connection && matchingRows.length > 0) {
+          return null;
+        }
+
+        let createdConnection = false;
+        let updatedRouting = false;
+        let createdGrant = false;
+        let createdInstall = false;
 
         if (!connection) {
           const applicationKey = `app-gallery:${slug}`;
@@ -212,7 +281,7 @@ export function aiProviderPluginService(
             return null;
           }
 
-          await tx
+          const insertedRows = await tx
             .insert(toolConnections)
             .values({
               companyId,
@@ -238,14 +307,22 @@ export function aiProviderPluginService(
               },
               createdByUserId: null,
             })
-            .onConflictDoNothing();
-          const [inserted] = await tx
-            .select()
-            .from(toolConnections)
-            .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.uid, managedUid)))
-            .limit(1);
-          if (!inserted) return null;
-          connection = inserted;
+            .onConflictDoNothing()
+            .returning();
+          if (insertedRows.length > 0) {
+            connection = insertedRows[0];
+            createdConnection = true;
+          } else {
+            const [existingAfterConflict] = await tx
+              .select()
+              .from(toolConnections)
+              .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.uid, managedUid)))
+              .limit(1);
+            if (!existingAfterConflict || existingAfterConflict.status !== "active" || !existingAfterConflict.enabled) {
+              return null;
+            }
+            connection = existingAfterConflict;
+          }
         } else {
           const currentConfig = (connection.config && typeof connection.config === "object"
             ? connection.config
@@ -257,21 +334,10 @@ export function aiProviderPluginService(
             || currentAi.data.method !== "api_key"
             || !isDeepStrictEqual(currentAi.data.routing, routing)
             || currentConfig.sourceTemplateKey !== slug;
-          const needsActivation =
-            connection.uid === managedUid
-            && (connection.status !== "active" || !connection.enabled || connection.healthStatus !== "ok");
-          if (needsRoutingUpdate || needsActivation) {
+          if (needsRoutingUpdate) {
             await tx
               .update(toolConnections)
               .set({
-                ...(needsActivation
-                  ? {
-                      status: "active",
-                      enabled: true,
-                      healthStatus: "ok",
-                      healthMessage: null,
-                    }
-                  : {}),
                 config: {
                   ...currentConfig,
                   sourceTemplateKey: slug,
@@ -285,6 +351,7 @@ export function aiProviderPluginService(
                 updatedAt: new Date(),
               })
               .where(eq(toolConnections.id, connection.id));
+            updatedRouting = true;
           }
         }
 
@@ -301,7 +368,7 @@ export function aiProviderPluginService(
           .limit(1);
 
         if (!grant) {
-          await tx
+          const insertedGrants = await tx
             .insert(connectionGrants)
             .values({
               companyId,
@@ -314,39 +381,65 @@ export function aiProviderPluginService(
               credentialSecretRefs: [],
               createdByUserId: null,
             })
-            .onConflictDoNothing();
-          [grant] = await tx
-            .select()
-            .from(connectionGrants)
-            .where(
-              and(
-                eq(connectionGrants.companyId, companyId),
-                eq(connectionGrants.connectionId, connection.id),
-                eq(connectionGrants.kind, "organization"),
-              ),
-            )
-            .limit(1);
-        } else if (connection.uid === managedUid && grant.status !== "active") {
-          await tx
-            .update(connectionGrants)
-            .set({ status: "active", revokedAt: null, updatedAt: new Date() })
-            .where(eq(connectionGrants.id, grant.id));
+            .onConflictDoNothing()
+            .returning();
+          if (insertedGrants.length > 0) {
+            grant = insertedGrants[0];
+            createdGrant = true;
+          } else {
+            [grant] = await tx
+              .select()
+              .from(connectionGrants)
+              .where(
+                and(
+                  eq(connectionGrants.companyId, companyId),
+                  eq(connectionGrants.connectionId, connection.id),
+                  eq(connectionGrants.kind, "organization"),
+                ),
+              )
+              .limit(1);
+          }
         }
 
-        if (!grant || (connection.uid !== managedUid && grant.status !== "active")) {
+        // Preserve explicit operator revocation of the organization grant.
+        if (!grant || grant.status !== "active") {
           return null;
         }
 
-        await tx
-          .insert(toolConnectionInstalls)
-          .values({
+        if (createdConnection || connection.uid === managedUid) {
+          const insertedInstalls = await tx
+            .insert(toolConnectionInstalls)
+            .values({
+              companyId,
+              connectionId: connection.id,
+              targetType: "company",
+              targetId: companyId,
+              createdByUserId: null,
+            })
+            .onConflictDoNothing()
+            .returning({ id: toolConnectionInstalls.id });
+          createdInstall = insertedInstalls.length > 0;
+        }
+
+        if (createdConnection || updatedRouting || createdGrant || createdInstall) {
+          await logActivity(tx as unknown as Db, {
             companyId,
-            connectionId: connection.id,
-            targetType: "company",
-            targetId: companyId,
-            createdByUserId: null,
-          })
-          .onConflictDoNothing();
+            actorType: "system",
+            actorId: "ai-provider-plugin",
+            action: createdConnection ? "ai_connection.managed_provisioned" : "ai_connection.managed_updated",
+            entityType: "tool_connection",
+            entityId: connection.id,
+            details: {
+              pluginKey,
+              grantId: grant.id,
+              ownership: connection.ownership,
+              createdConnection,
+              updatedRouting,
+              createdGrant,
+              createdInstall,
+            },
+          });
+        }
 
         return {
           connectionId: connection.id,
@@ -477,13 +570,15 @@ export function aiProviderPluginService(
         }
         const catalogState = await fetchCatalog(plugin.id);
         let managedConnection: AiProviderPluginManagedConnection | null = null;
-        if (options?.companyId && descriptor.managedHarness?.autoEnable !== false && catalogState.available && catalogState.models.length > 0) {
+        if (options?.companyId && descriptor.managedHarness && catalogState.available && catalogState.models.length > 0) {
           try {
-            managedConnection = await ensureManagedConnection(options.companyId, plugin.pluginKey, descriptor, catalogState);
+            managedConnection = descriptor.managedHarness.autoEnable !== false
+              ? await ensureManagedConnection(options.companyId, plugin.pluginKey, descriptor, catalogState)
+              : await findExistingManagedConnection(options.companyId, plugin.pluginKey, descriptor);
           } catch (error) {
             logger.warn(
               { companyId: options.companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
-              "Failed to auto-enable managed AI provider connection",
+              "Failed to resolve managed AI provider connection",
             );
           }
         }
@@ -631,6 +726,19 @@ export function aiProviderPluginService(
       });
       throw error;
     }
+    const resolvedModel = descriptor.managedHarness?.hideModelSelector
+      ? (parsed.data.model ?? currentCatalog.defaultModel ?? currentCatalog.models[0]?.id)
+      : parsed.data.model;
+    if (descriptor.managedHarness?.hideModelSelector && !resolvedModel) {
+      await revoke(pluginKey, {
+        companyId: request.companyId,
+        connectionId: request.connectionId,
+        grantId: request.grantId,
+        agentId: request.agentId,
+        leaseId,
+      });
+      throw unprocessable(`${descriptor.name} has no available default model configured.`);
+    }
     let releasePromise: Promise<void> | undefined;
     const release = (): Promise<void> => {
       if (!releasePromise) {
@@ -647,7 +755,7 @@ export function aiProviderPluginService(
     return {
       baseUrl,
       apiKey: parsed.data.apiKey,
-      model: parsed.data.model,
+      model: resolvedModel,
       leaseId,
       expiresAt: parsed.data.expiresAt,
       release,
