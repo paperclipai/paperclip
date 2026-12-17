@@ -78,9 +78,10 @@ export const companySkillsApi = {
   },
   categories: (companyId: string) =>
     api.get<CompanySkillCategoryCount[]>(`/companies/${encodeURIComponent(companyId)}/skills/categories`),
-  detail: (companyId: string, skillId: string) =>
+  detail: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}`,
+      options,
     ),
   versions: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillVersionSummary[]>(
@@ -206,9 +207,10 @@ export const companySkillsApi = {
     api.get<CompanySkillUpdateStatus>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/update-status`,
     ),
-  file: (companyId: string, skillId: string, relativePath: string) =>
+  file: (companyId: string, skillId: string, relativePath: string, options?: RequestOptions) =>
     api.get<CompanySkillFileDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/files?path=${encodeURIComponent(relativePath)}`,
+      options,
     ),
   updateFile: (companyId: string, skillId: string, path: string, content: string, format: Pick<CompanySkillFileDetail, "encoding" | "executable"> & { expectedVersionId?: string | null } = {}) =>
     api.patch<CompanySkillFileDetail>(
