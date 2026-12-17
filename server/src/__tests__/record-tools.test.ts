@@ -540,9 +540,6 @@ describe("record tools", () => {
       [`PATCH /companies/${COMPANY}/records/${RECORD_ID}`]: {
         body: recDetail({ generation: 3, properties: { status: "active" } }),
       },
-      [`POST /companies/${COMPANY}/records/${RECORD_ID}/relations`]: {
-        body: recDetail({ generation: 4 }),
-      },
       [`DELETE /companies/${COMPANY}/records/${RECORD_ID}/issues/ACME-142`]: {
         body: recDetail({ generation: 4, linkedIssues: [] }),
       },
@@ -584,11 +581,97 @@ describe("record tools", () => {
       },
       api.fetcher,
     )) as Record<string, any>;
-    expect(api.calls[3]?.body).toMatchObject({ properties: { status: "active" }, expectedGeneration: 2 });
-    expect(api.calls[4]?.body).toMatchObject({ column: "assets", targetRecords: ["slack-hero-clip"], expectedGeneration: 3 });
-    expect(api.calls[5]?.method).toBe("DELETE");
-    expect(api.calls[6]?.path).toBe(`/companies/${COMPANY}/records/${RECORD_ID}/attachments/${ASSET_ID}?column=file&expectedGeneration=4`);
+    // Relation deltas ride in the field PATCH as relation patch objects: one
+    // request and one transaction instead of a request per delta.
+    expect(api.calls[3]?.body).toEqual({
+      properties: { status: "active", assets: { add: ["slack-hero-clip"] } },
+      expectedGeneration: 2,
+    });
+    expect(api.calls.some((call) => call.path.endsWith("/relations"))).toBe(false);
+    expect(api.calls[4]?.method).toBe("DELETE");
+    expect(api.calls[4]?.path).toBe(`/companies/${COMPANY}/records/${RECORD_ID}/issues/ACME-142`);
+    // The unlink bumped the generation to 4; the attachment removal must use it.
+    expect(api.calls[5]?.path).toBe(`/companies/${COMPANY}/records/${RECORD_ID}/attachments/${ASSET_ID}?column=file&expectedGeneration=4`);
+    expect(api.calls).toHaveLength(6);
     expect(updated.generation).toBe(5);
+  });
+
+  it("links plain upsert_record tasks inside the upsert request and keeps relationship links as separate requests", async () => {
+    const api = fakeApi({
+      [`POST /companies/${COMPANY}/record-databases/marketing%2Fcampaigns/records/upsert`]: {
+        body: { created: false, record: recDetail({ generation: 3 }) },
+      },
+    });
+    const result = (await callRecordTool(
+      {
+        ...base,
+        name: "upsert_record",
+        arguments: {
+          database: "marketing/campaigns",
+          recordKey: "slack-in-paperclip",
+          title: "Slack in Paperclip",
+          tasks: [{ issueId: "ACME-142" }, { issueId: ISSUE_ID }],
+        },
+      },
+      api.fetcher,
+    )) as Record<string, any>;
+    expect(api.calls).toHaveLength(1);
+    expect(api.calls[0]?.body).toEqual({
+      recordKey: "slack-in-paperclip",
+      title: "Slack in Paperclip",
+      issueIds: ["ACME-142", ISSUE_ID],
+    });
+    expect(result.record.generation).toBe(3);
+  });
+
+  it("keeps sequential relation requests when folding into properties could change the outcome", async () => {
+    const api = fakeApi({
+      [`PATCH /companies/${COMPANY}/records/${RECORD_ID}`]: { body: recDetail({ generation: 3 }) },
+      [`POST /companies/${COMPANY}/records/${RECORD_ID}/relations`]: { body: recDetail({ generation: 4 }) },
+      [`DELETE /companies/${COMPANY}/records/${RECORD_ID}/relations`]: { body: recDetail({ generation: 5 }) },
+    });
+    // The same target is both added and removed: sequential calls end with it removed.
+    await callRecordTool(
+      {
+        ...base,
+        name: "update_record",
+        arguments: {
+          record: RECORD_ID,
+          properties: { status: "active" },
+          relations: [{ column: "assets", add: ["Hero"], remove: ["hero"] }],
+          expectedGeneration: 2,
+        },
+      },
+      api.fetcher,
+    );
+    expect(api.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      `PATCH /companies/${COMPANY}/records/${RECORD_ID}`,
+      `POST /companies/${COMPANY}/records/${RECORD_ID}/relations`,
+      `DELETE /companies/${COMPANY}/records/${RECORD_ID}/relations`,
+    ]);
+    expect(api.calls[0]?.body).toEqual({ properties: { status: "active" }, expectedGeneration: 2 });
+    expect(api.calls[1]?.body).toMatchObject({ column: "assets", targetRecords: ["Hero"], expectedGeneration: 3 });
+    expect(api.calls[2]?.body).toMatchObject({ column: "assets", targetRecords: ["hero"], expectedGeneration: 4 });
+
+    // The relation column is also named in properties.
+    const second = fakeApi({
+      [`PATCH /companies/${COMPANY}/records/${RECORD_ID}`]: { body: recDetail({ generation: 3 }) },
+      [`POST /companies/${COMPANY}/records/${RECORD_ID}/relations`]: { body: recDetail({ generation: 4 }) },
+    });
+    await callRecordTool(
+      {
+        ...base,
+        name: "update_record",
+        arguments: {
+          record: RECORD_ID,
+          properties: { Assets: [] },
+          relations: [{ column: "assets", add: ["hero"] }],
+        },
+      },
+      second.fetcher,
+    );
+    expect(second.calls.map((call) => call.method)).toEqual(["PATCH", "POST"]);
+    expect(second.calls[0]?.body).toEqual({ properties: { Assets: [] } });
   });
 
   it("uploads workspace paths and artifactId copies via attach_record_file and propagates 403/409 HttpErrors", async () => {

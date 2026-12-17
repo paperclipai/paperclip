@@ -702,13 +702,19 @@ async function getRecord(ctx: RecordToolContext) {
 async function upsertRecord(ctx: RecordToolContext) {
   const parsed = upsertRecordToolInput.parse(ctx.arguments ?? {});
   const { database, tasks, ...upsertBody } = parsed;
+  // Plain task links (no relationship or note) match the upsert route's own
+  // `issueIds` semantics exactly, so link them inside the upsert transaction
+  // instead of one extra loopback request and record reload per task.
+  const foldTasks =
+    Boolean(tasks?.length) &&
+    tasks!.every((task) => task.relationship === undefined && task.note === undefined);
   const res = await ctx.call<UpsertCompanyRecordResponse>(
     "POST",
     recordDatabasePath(ctx.companyId, database, "/records/upsert"),
-    upsertBody,
+    foldTasks ? { ...upsertBody, issueIds: tasks!.map((task) => task.issueId) } : upsertBody,
   );
   let latestRecord = res.record;
-  for (const taskLink of tasks ?? []) {
+  for (const taskLink of foldTasks ? [] : (tasks ?? [])) {
     latestRecord = await ctx.call<CompanyRecordDetail>(
       "POST",
       recordApiPath(ctx.companyId, latestRecord.id, "/issues"),
@@ -725,6 +731,48 @@ async function upsertRecord(ctx: RecordToolContext) {
   };
 }
 
+/**
+ * Expresses `update_record` relation deltas as relation patch objects
+ * (`{ add, remove }`) in the PATCH properties, so the record route applies the
+ * field patch and every relation change in one transaction and one loopback
+ * request instead of one request (and full record reload) per delta.
+ *
+ * Returns null, keeping the sequential relation requests, whenever folding
+ * could change the outcome: a column named twice, a target both added and
+ * removed (sequential calls end with it removed), a column also set in
+ * `properties`, or a UUID column reference that cannot be matched against
+ * key-named properties client-side.
+ */
+function foldRelationDeltasIntoProperties(
+  properties: Record<string, unknown> | undefined,
+  relations: ReadonlyArray<{ column: string; add?: string[]; remove?: string[] }> | undefined,
+): Record<string, unknown> | null {
+  const deltas = (relations ?? []).filter(
+    (rel) => (rel.add?.length ?? 0) > 0 || (rel.remove?.length ?? 0) > 0,
+  );
+  if (deltas.length === 0) return null;
+  const propertyKeys = Object.keys(properties ?? {}).map((key) => key.trim().toLowerCase());
+  const usesUuidRefs =
+    propertyKeys.some((key) => RECORD_TOOL_UUID_RE.test(key)) ||
+    deltas.some((rel) => RECORD_TOOL_UUID_RE.test(rel.column.trim()));
+  if (propertyKeys.length > 0 && usesUuidRefs) return null;
+  const seen = new Set<string>(propertyKeys);
+  const folded: Record<string, unknown> = { ...(properties ?? {}) };
+  for (const rel of deltas) {
+    const columnRef = rel.column.trim();
+    const normalized = columnRef.toLowerCase();
+    if (seen.has(normalized)) return null;
+    seen.add(normalized);
+    const removed = new Set((rel.remove ?? []).map((target) => target.trim().toLowerCase()));
+    if ((rel.add ?? []).some((target) => removed.has(target.trim().toLowerCase()))) return null;
+    folded[columnRef] = {
+      ...(rel.add?.length ? { add: rel.add } : {}),
+      ...(rel.remove?.length ? { remove: rel.remove } : {}),
+    };
+  }
+  return folded;
+}
+
 async function updateRecord(ctx: RecordToolContext) {
   const parsed = updateRecordToolInput.parse(ctx.arguments ?? {});
   const restore = parsed.archived === false;
@@ -737,6 +785,8 @@ async function updateRecord(ctx: RecordToolContext) {
   for (const field of ["title", "recordKey", "properties", "body", "externalRef", "archived"] as const) {
     if (parsed[field] !== undefined) patchPayload[field] = parsed[field];
   }
+  const foldedRelations = foldRelationDeltasIntoProperties(parsed.properties, parsed.relations);
+  if (foldedRelations) patchPayload.properties = foldedRelations;
   if (Object.keys(patchPayload).length > 0) {
     if (expectedGen !== undefined) patchPayload.expectedGeneration = expectedGen;
     latest = await ctx.call<CompanyRecordDetail>(
@@ -747,7 +797,7 @@ async function updateRecord(ctx: RecordToolContext) {
     if (expectedGen !== undefined) expectedGen = latest.generation;
   }
 
-  for (const rel of parsed.relations ?? []) {
+  for (const rel of foldedRelations ? [] : (parsed.relations ?? [])) {
     if (rel.add && rel.add.length > 0) {
       latest = await ctx.call<CompanyRecordDetail>(
         "POST",
@@ -789,6 +839,10 @@ async function updateRecord(ctx: RecordToolContext) {
             ...(task.note !== undefined ? { note: task.note } : {}),
           },
         );
+    // Task links and unlinks bump the record generation too; keep threading it
+    // so a later expectedGeneration-guarded step does not conflict with this
+    // call's own writes.
+    if (expectedGen !== undefined) expectedGen = latest.generation;
   }
 
   for (const removal of parsed.removeAttachments ?? []) {

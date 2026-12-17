@@ -2224,8 +2224,10 @@ export class PaperclipRunnerToolAuthority {
       }
 
       if (this.binding.executionTargetKind === "remote") {
+        // `execute` re-bound the run immediately before dispatching this tool,
+        // so no bind is repeated before the transfer starts. The bind after
+        // the transfer stays: it catches revocation during a long upload.
         if (this.binding.streamRemoteApiFile) {
-          await this.#boundContext();
           const streamed = await this.binding.streamRemoteApiFile(
             file.path!,
             maxBytes,
@@ -2251,7 +2253,6 @@ export class PaperclipRunnerToolAuthority {
             code: "remote_workspace_file_upload_unavailable",
           });
         }
-        await this.#boundContext();
         const bytes = await this.binding.readRemoteApiFile(file.path!, RUNNER_API_MAX_BYTES);
         await this.#boundContext();
         if (bytes.length > RUNNER_API_MAX_BYTES) {
