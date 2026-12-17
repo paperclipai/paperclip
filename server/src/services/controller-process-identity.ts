@@ -129,7 +129,33 @@ export function currentControllerBootId(): string {
 }
 
 export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env): DatabaseClientOptions {
-  return { applicationName: `paperclip:${bootId}`, ...databaseClientOptionsFromEnv(env) };
+  const fromEnv = databaseClientOptionsFromEnv(env);
+  const options: DatabaseClientOptions = { applicationName: `paperclip:${bootId}`, ...fromEnv };
+
+  // When an explicit container-wide DB connection ceiling is set (without
+  // per-process overrides), partition this process's share strictly across
+  // primary pool + dedicated lock connections + private lease pools so
+  // aggregate open PostgreSQL sessions never exceed PAPERCLIP_CONTAINER_DB_POOL_MAX.
+  const hasContainerCap = Boolean(env.PAPERCLIP_CONTAINER_DB_POOL_MAX?.trim());
+  const hasProcessOverride = Boolean(env.PAPERCLIP_PROCESS_DB_POOL_MAX?.trim());
+  const hasDedicatedOverride = Boolean(env.DATABASE_DEDICATED_CONNECTION_MAX?.trim());
+  if (hasContainerCap && !hasProcessOverride && !hasDedicatedOverride && typeof options.maxConnections === "number") {
+    const processBudget = options.maxConnections;
+    const role = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase() || "all";
+    if (role === "web") {
+      options.dedicatedConnectionMax = 1;
+      options.maxConnections = Math.max(1, processBudget - 1);
+    } else {
+      // Reserve 2 connections for controller_instance_lease (1) + controller_lease (1).
+      const leaseReserve = processBudget >= 4 ? 2 : Math.max(0, processBudget - 2);
+      const remaining = Math.max(2, processBudget - leaseReserve);
+      const dedicatedMax = Math.max(1, Math.min(6, Math.floor(remaining / 3)));
+      options.dedicatedConnectionMax = dedicatedMax;
+      options.maxConnections = Math.max(1, remaining - dedicatedMax);
+    }
+  }
+
+  return options;
 }
 
 const stampListeners = new Set<() => void>();

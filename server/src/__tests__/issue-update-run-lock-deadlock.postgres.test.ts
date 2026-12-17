@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -202,4 +202,79 @@ describeEmbeddedPostgres("issueService.update run-lock deadlock", () => {
         drop sequence deadlock_once_${suffix};`));
     }
   }, 30_000);
+
+  it("does not self-deadlock a small DB pool when concurrent create and update calls run inside outer transactions", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Tight Pool Co",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Pool Worker",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "member",
+    });
+
+    // Pool of 2 connections with 6 concurrent outer transactions: any helper
+    // inside create() or update() that queries the root `tightDb` instead of
+    // threading `tx` immediately exhausts the 2-connection pool and deadlocks.
+    const tightDb = createDb(temporary.connectionString, { maxConnections: 2 });
+    const svc = issueService(tightDb);
+    try {
+      const created = await Promise.all(
+        Array.from({ length: 6 }, (_, index) =>
+          tightDb.transaction((tx) =>
+            svc.create(
+              companyId,
+              {
+                title: `Concurrent issue ${index}`,
+                status: "backlog",
+                priority: "medium",
+                assigneeAgentId: index % 2 === 0 ? agentId : null,
+                assigneeUserId: index % 2 === 1 ? userId : null,
+              },
+              tx,
+            ),
+          ),
+        ),
+      );
+      expect(created).toHaveLength(6);
+
+      const updated = await Promise.all(
+        created.map((issue, index) =>
+          tightDb.transaction((tx) =>
+            svc.update(
+              issue.id,
+              {
+                title: `Updated issue ${index}`,
+                assigneeAgentId: index % 2 === 1 ? agentId : null,
+                assigneeUserId: index % 2 === 0 ? userId : null,
+              },
+              tx,
+            ),
+          ),
+        ),
+      );
+      expect(updated.every((row) => row !== null)).toBe(true);
+    } finally {
+      await tightDb.$client.end({ timeout: 1 }).catch(() => {});
+    }
+  }, 15_000);
 });

@@ -16,6 +16,59 @@ describe("server database client options", () => {
   it("keeps an operator's DATABASE_APPLICATION_NAME", () => {
     expect(serverDatabaseClientOptions({ DATABASE_APPLICATION_NAME: "paperclip-web" }).applicationName).toBe("paperclip-web");
   });
+
+  it("partitions PAPERCLIP_CONTAINER_DB_POOL_MAX strictly across primary, dedicated, and private lease pools", () => {
+    for (const containerCap of [24, 32, 48]) {
+      // Split 1 web + 4 workers: aggregate (web primary + web dedicated) + 4 * (worker primary + worker dedicated + 2 leases) <= containerCap
+      const web = serverDatabaseClientOptions({
+        PAPERCLIP_PROCESS_ROLE: "web",
+        PAPERCLIP_WEB_COUNT: "1",
+        PAPERCLIP_WORKER_COUNT: "4",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: String(containerCap),
+      });
+      const worker = serverDatabaseClientOptions({
+        PAPERCLIP_PROCESS_ROLE: "worker",
+        PAPERCLIP_WEB_COUNT: "1",
+        PAPERCLIP_WORKER_COUNT: "4",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: String(containerCap),
+      });
+      expect(web.maxConnections).toBeGreaterThanOrEqual(1);
+      expect(web.dedicatedConnectionMax).toBe(1);
+      expect(worker.maxConnections).toBeGreaterThanOrEqual(1);
+      expect(worker.dedicatedConnectionMax).toBeGreaterThanOrEqual(1);
+      const aggregateTotal =
+        (web.maxConnections! + web.dedicatedConnectionMax!) +
+        4 * (worker.maxConnections! + worker.dedicatedConnectionMax! + 2);
+      expect(aggregateTotal).toBeLessThanOrEqual(containerCap);
+
+      // Single-process all-in-one with container cap: primary + dedicated + 2 leases <= containerCap
+      const all = serverDatabaseClientOptions({
+        PAPERCLIP_PROCESS_ROLE: "all",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: String(containerCap),
+      });
+      expect(all.maxConnections! + all.dedicatedConnectionMax! + 2).toBeLessThanOrEqual(containerCap);
+    }
+  });
+
+  it("respects explicit per-process or dedicated pool overrides without re-partitioning", () => {
+    const withProcessOverride = serverDatabaseClientOptions({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "4",
+      PAPERCLIP_CONTAINER_DB_POOL_MAX: "48",
+      PAPERCLIP_PROCESS_DB_POOL_MAX: "10",
+    });
+    expect(withProcessOverride.maxConnections).toBe(10);
+    expect(withProcessOverride.dedicatedConnectionMax).toBeUndefined();
+
+    const withDedicatedOverride = serverDatabaseClientOptions({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "4",
+      PAPERCLIP_CONTAINER_DB_POOL_MAX: "48",
+      DATABASE_DEDICATED_CONNECTION_MAX: "3",
+    });
+    expect(withDedicatedOverride.maxConnections).toBe(9);
+    expect(withDedicatedOverride.dedicatedConnectionMax).toBe(3);
+  });
 });
 
 describe("shared process identity proof", () => {
