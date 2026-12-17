@@ -142,6 +142,16 @@ describe("OpenCode MCP bridge", () => {
     });
   });
 
+  it("neither offers nor runs the completion tools when the controller did not authorize them", async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const bridge = await startOpenCodeMcpBridge({ secret: "session-secret", tools: [], completionTools: false, handler });
+    bridges.push(bridge);
+    expect(await (await rpc(bridge, { id: 1, method: "tools/list" })).json()).toMatchObject({ result: { tools: [] } });
+    const called = await rpc(bridge, { id: 2, method: "tools/call", params: { name: "paperclip_finish", arguments: {} } });
+    expect(await called.json()).toMatchObject({ result: { isError: true, content: [{ text: "Unsupported tool." }] } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it("advertises slimmer schemas for caller-supplied terminal tools and request_human_input while preserving full call validation", async () => {
     const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../../semantic-tools/catalog.js");
     const rhi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "request_human_input")!;

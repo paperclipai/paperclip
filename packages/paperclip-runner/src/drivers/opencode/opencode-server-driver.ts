@@ -234,6 +234,8 @@ export interface OpenCodeServerDriverOptions {
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
+  /** False when the controller did not authorize the completion tools. Defaults to true. */
+  completionTools?: boolean;
   dynamicToolHandler?: DynamicToolHandler;
   /** Internal native proxy capability: semantic calls have durable PRP ownership. */
   durableToolRequests?: boolean;
@@ -2699,6 +2701,7 @@ async function startRuntime(input: {
   }
   const bridge = await startOpenCodeMcpBridge({
     tools: input.options.dynamicTools,
+    completionTools: input.options.completionTools,
     handler: input.dispatch,
     onRejectedCall: input.onRejectedCall,
     onDiagnostic: input.options.onDiagnostic,

@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import { openCodeProxyCompletionFeedback } from "./opencode-proxy-input.js";
+import { openCodeProxyCompletionFeedback, openCodeProxyOffersCompletionTools } from "./opencode-proxy-input.js";
 import type { PrpStructuredRunResult } from "../protocol/replay-contract.js";
 
 const result = { reportedWorkDisposition: "done" } as PrpStructuredRunResult;
 const call = { tool: "paperclip_finish", callId: "call-finish", threadId: "thread", turnId: "turn" };
+
+describe("OpenCode completion tools", () => {
+  it("are offered only when the controller's catalog has them", () => {
+    expect(openCodeProxyOffersCompletionTools([])).toBe(false);
+    expect(openCodeProxyOffersCompletionTools([{ name: "request_human_input" }])).toBe(false);
+    expect(openCodeProxyOffersCompletionTools([{ name: "documents.read" }, { name: "paperclip_finish" }, { name: "paperclip_block" }])).toBe(true);
+    // A controller that sends no catalog keeps the earlier behavior.
+    expect(openCodeProxyOffersCompletionTools(undefined)).toBe(true);
+  });
+});
 
 describe("OpenCode controller completion feedback", () => {
   it.each(["paperclip_finish", "paperclip_block"])("preserves %s identity and exact accepted response text", async tool => {

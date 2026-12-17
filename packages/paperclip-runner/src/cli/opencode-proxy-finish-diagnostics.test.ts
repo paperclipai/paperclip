@@ -47,9 +47,9 @@ it("forwards from the actual proxy open callback instead of losing normal semant
   const source=await readFile(new URL("./opencode-app-server-proxy.ts",import.meta.url),"utf8");
   const body=stripTypeScriptTypes(source.slice(source.indexOf("async function open("),source.indexOf("function threadResponse(")));
   const frames:unknown[]=[],stderr:string[]=[],output=createOpenCodeProxyOutput(frame=>frames.push(frame));
-  let diagnostic:(message:string)=>void=()=>{};
+  let diagnostic:(message:string)=>void=()=>{},offersCompletionTools:boolean|undefined;
   class Driver {
-    constructor(options:{onDiagnostic:(message:string)=>void}) { diagnostic=options.onDiagnostic; }
+    constructor(options:{completionTools:boolean;onDiagnostic:(message:string)=>void}) { diagnostic=options.onDiagnostic; offersCompletionTools=options.completionTools; }
     async openSession() { diagnostic(JSON.stringify(offered));return {ids:()=>({driverSessionId:"actual-session",providerSessionId:"actual-session"})}; }
   }
   const invoke=new Function("OpenCodeServerDriver","createOpenCodeFinishDiagnosticForwarder","send","process",`
@@ -57,11 +57,12 @@ it("forwards from the actual proxy open callback instead of losing normal semant
     const openCodeProxyCompletionContract=()=>undefined;
     const activeRunId="run",launchBinding={},resolve=x=>x,text=(x,f="")=>typeof x==="string"?x:f,record=x=>x;
     const runtimeDirectory=()=>"/synthetic",withoutAmbientOpenCodeCommand=()=>({}),parseOpenCodeProxyPermissionMode=()=>"allow",openCodeProxyTaskEnvelope=()=>({});
-    const openCodeProxyCompletionFeedback=()=>()=>{},requestController=()=>{},pumpEvents=async()=>{},failProxy=()=>{},threadResponse=id=>({thread:{id}});
+    const openCodeProxyCompletionFeedback=()=>()=>{},openCodeProxyOffersCompletionTools=declared=>declared.length>0,requestController=()=>{},pumpEvents=async()=>{},failProxy=()=>{},threadResponse=id=>({thread:{id}});
     ${body}
-    return open({model:"provider/model",cwd:"/synthetic"},false);
+    return open({model:"provider/model",cwd:"/synthetic",dynamicTools:[]},false);
   `);
   await invoke(Driver,createOpenCodeFinishDiagnosticForwarder,output.send,{env:{},cwd:()=>"/synthetic",stderr:{write:(message:string)=>stderr.push(message)}});
+  expect(offersCompletionTools).toBe(false);
   expect(frames).toEqual([]);
   diagnostic(JSON.stringify(rejected));
   diagnostic("unrelated private diagnostic");
