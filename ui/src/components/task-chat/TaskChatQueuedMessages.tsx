@@ -27,6 +27,7 @@ import {
 import type {
   IssueQueuedCommentEntry,
   IssueQueuedCommentQueue,
+  IssueAttachment,
 } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import type { CompanyUserProfile } from "@/lib/company-members";
@@ -50,6 +51,9 @@ import {
 } from "@/components/ui/tooltip";
 import { extractImageRefs, stripStandaloneImageEmbeds } from "./task-chat-attachments";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
+import { TaskChatBubble } from "./TaskChatBubble";
+import { commentsToTaskChatItems } from "./task-chat-adapter";
+import type { TaskChatMessageItem } from "./task-chat-model";
 import {
   queuedMessageAutoSteerDeadline,
   queuedMessageAutoSteerEligible,
@@ -213,6 +217,9 @@ export interface TaskChatQueuedMessagesProps {
   editingCommentId?: string | null;
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
+  /** Agent chat keeps pending messages inside the transcript scroller. */
+  presentation?: "composer" | "conversation";
+  attachments?: IssueAttachment[];
 }
 
 function SortableQueuedMessage({
@@ -223,6 +230,8 @@ function SortableQueuedMessage({
   queueMutationDisabled,
   action,
   autoSteerSecondsLeft,
+  messageItem,
+  attachments,
   onEdit,
   onSteer,
   onInterrupt,
@@ -237,6 +246,8 @@ function SortableQueuedMessage({
   action: QueueAction;
   /** Seconds until this message is steered automatically, or null when it waits in the queue. */
   autoSteerSecondsLeft: number | null;
+  messageItem?: TaskChatMessageItem;
+  attachments?: IssueAttachment[];
   onEdit: () => void;
   onSteer: () => void;
   onInterrupt?: () => void;
@@ -270,12 +281,23 @@ function SortableQueuedMessage({
       ref={sortable.setNodeRef}
       style={style}
       className={cn(
-        "group flex min-h-11 min-w-0 flex-wrap items-center gap-1 border-b border-border/55 bg-card/95 px-2.5 py-1 text-sm last:border-b-0",
+        messageItem
+          ? "group flex min-w-0 flex-col gap-1"
+          : "group flex min-h-11 min-w-0 flex-wrap items-center gap-1 border-b border-border/55 bg-card/95 px-2.5 py-1 text-sm last:border-b-0",
         sortable.isDragging &&
           "relative z-20 rounded-lg border border-border shadow-lg",
       )}
       data-testid={`task-chat-queued-message-${entry.comment.id}`}
     >
+      {messageItem ? (
+        <TaskChatBubble
+          item={messageItem}
+          attachments={attachments}
+          animateEntry={false}
+          queuedLabel={entry.comment.id.startsWith("optimistic-") ? "Sending…" : "Waiting for agent…"}
+        />
+      ) : null}
+      <div className={messageItem ? cn("flex flex-wrap items-center gap-1", messageItem.isCurrentUser && "justify-end") : "contents"}>
       <button
         type="button"
         ref={sortable.setActivatorNodeRef}
@@ -288,7 +310,7 @@ function SortableQueuedMessage({
         <GripVertical className="h-3.5 w-3.5" aria-hidden />
       </button>
 
-      <CornerDownRight
+      {!messageItem ? <><CornerDownRight
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
       />
@@ -310,7 +332,7 @@ function SortableQueuedMessage({
           />)}
           {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
         </div> : null}
-      </div>
+      </div></> : null}
 
       {sender ? (
         <Tooltip>
@@ -433,11 +455,12 @@ function SortableQueuedMessage({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu> : null}
+      </div>
     </div>
   );
 }
 
-/** Compact production queue shown immediately above the default task composer. */
+/** Shared delivery controller for pending composer rows and Agent Chat bubbles. */
 export function TaskChatQueuedMessages({
   queue,
   currentUserId = null,
@@ -451,8 +474,17 @@ export function TaskChatQueuedMessages({
   onDiscard,
   editingCommentId = null,
   autoSteerDelayMs = null,
+  presentation = "composer",
+  attachments,
 }: TaskChatQueuedMessagesProps) {
   const [entries, setEntries] = useState(queue.entries);
+  const conversationMessages = useMemo(() => {
+    if (presentation !== "conversation") return new Map<string, TaskChatMessageItem>();
+    const items = commentsToTaskChatItems(entries.filter(entry => !entry.source).map(entry => ({
+      ...entry.comment, queueState: "queued" as const,
+    })), { currentUserId, userLabelMap, userProfileMap });
+    return new Map(items.flatMap(item => item.kind === "message" ? [[item.id, item] as const] : []));
+  }, [entries, presentation, currentUserId, userLabelMap, userProfileMap]);
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
@@ -687,10 +719,12 @@ export function TaskChatQueuedMessages({
 
   if (entries.length === 0 && !visibleError && !statusMessage) return null;
 
+  const Container = presentation === "conversation" ? "div" : TaskChatComposerBar;
   return (
-    <TaskChatComposerBar
+    <Container
       data-testid="task-chat-queued-messages"
       aria-label="Queued messages"
+      className={presentation === "conversation" ? "flex flex-col gap-4" : undefined}
     >
       <DndContext
         sensors={sensors}
@@ -700,7 +734,7 @@ export function TaskChatQueuedMessages({
         <SortableContext items={ids} strategy={verticalListSortingStrategy}>
           {/* Bounded so a long queue scrolls here instead of covering the conversation. */}
           <div
-            className="max-h-(--tc-queued-list-max-h) overflow-y-auto overscroll-contain"
+            className={presentation === "conversation" ? "flex flex-col gap-6" : "max-h-(--tc-queued-list-max-h) overflow-y-auto overscroll-contain"}
             data-testid="task-chat-queued-messages-list"
           >
           {entries.map((entry) => {
@@ -726,6 +760,8 @@ export function TaskChatQueuedMessages({
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
                 action={action}
+                messageItem={conversationMessages.get(entry.comment.id)}
+                attachments={attachments}
                 autoSteerSecondsLeft={(() => {
                   const deadline = autoSteerDeadlines.get(entry.comment.id);
                   return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
@@ -758,6 +794,6 @@ export function TaskChatQueuedMessages({
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {announcement}
       </div>
-    </TaskChatComposerBar>
+    </Container>
   );
 }

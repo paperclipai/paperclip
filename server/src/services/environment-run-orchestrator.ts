@@ -487,14 +487,20 @@ export function environmentRunOrchestrator(
               environment.config.driverKey !== lease.metadata?.driverKey ? "plugin_task" : null
             : lease.metadata?.runnerTaskLease !== true || lease.metadata?.runnerTaskDispatched !== true
               || lease.metadata?.runnerTaskExecutionStopped === true ? "plugin_task" : null
-        : environment.driver !== "sandbox" ? "environment_driver"
-        : lease.provider !== environment.config.provider ? "provider"
+        : environment.driver !== "sandbox" && environment.driver !== "ssh" ? "environment_driver"
+        : lease.provider !== (environment.driver === "ssh" ? "ssh" : environment.config.provider) ? "provider"
         : lease.providerLeaseId !== expected.providerLeaseId ? "provider_lease_id"
-        : lease.metadata?.remoteCwd !== expected.remoteCwd ? "remote_cwd" : null;
+        : lease.metadata?.remoteCwd !== expected.remoteCwd ? "remote_cwd"
+        : environment.driver === "ssh" && (lease.metadata?.driver !== "ssh" ||
+          lease.metadata.host !== environment.config.host || lease.metadata.username !== environment.config.username ||
+          Number(lease.metadata.port) !== Number(environment.config.port ?? 22) ||
+          lease.metadata.remoteWorkspacePath !== environment.config.remoteWorkspacePath) ? "target" : null;
       if (mismatch || !lease) {
         throw remoteRecoveryLeaseMismatch("environment_acquire", mismatch ?? "lease");
       }
-      if (expected.kind !== "plugin_task") {
+      // SSH keeps a host and workspace, with no sandbox lifecycle to resume.
+      // Its runner identity is verified on that same target by the executor.
+      if (expected.kind !== "plugin_task" && environment.driver === "sandbox") {
         // The provider may have archived this retained sandbox while its
         // controller was offline. Ready the exact lease under its lifecycle
         // budget before short preparation commands (such as project-auth

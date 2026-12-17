@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/adapter-utils/ssh";
 import {
   agents,
+  activityLog,
   companies,
   companySecretVersions,
   companySecrets,
@@ -26,6 +27,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import { environmentService } from "../services/environments.js";
 import { hasPendingRunCleanup } from "../services/execution-blocker.js";
 import { secretService } from "../services/secrets.js";
@@ -69,6 +71,7 @@ describeEmbeddedPostgres("environment runtime driver contract", () => {
       await stopSshEnvLabFixture(path.join(root, "state.json")).catch(() => undefined);
       await rm(root, { recursive: true, force: true }).catch(() => undefined);
     }
+    await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
@@ -168,6 +171,7 @@ describeEmbeddedPostgres("environment runtime driver contract", () => {
 
     return {
       companyId,
+      agentId,
       issueId: null,
       runId,
       environment: {
@@ -199,6 +203,26 @@ describeEmbeddedPostgres("environment runtime driver contract", () => {
     expect(released[0]?.lease).toMatchObject({ id: lease.id, status: "released", cleanupStatus: null });
     expect(released[0]?.lease.releasedAt).not.toBeNull();
     expect(await hasPendingRunCleanup(db, companyId, runId)).toBe(false);
+  });
+
+  it("reattaches a saved SSH lease through the real runtime without sandbox resume support", async () => {
+    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath: "/workspace" };
+    const { companyId, agentId, environment, runId } = await seedEnvironment({ driver: "ssh", config });
+    const lease = await environmentService(db).acquireLease({
+      companyId, environmentId: environment.id, heartbeatRunId: runId, provider: "ssh",
+      providerLeaseId: "ssh://worker@worker.example.test:22/workspace",
+      metadata: { ...config, agentId, driver: "ssh", remoteCwd: "/workspace/task" },
+    });
+    const result = await environmentRunOrchestrator(db).acquireForRun({
+      companyId, selectedEnvironmentId: environment.id, localEnvironmentId: "local",
+      agentId, adapterType: "paperclip_runner", issueId: null, heartbeatRunId: runId,
+      persistedExecutionWorkspace: null, executionWorkspaceSettings: null,
+      reattachRemoteLease: { leaseId: lease.id, providerLeaseId: lease.providerLeaseId!, remoteCwd: "/workspace/task" },
+    });
+    expect(result.lease.id).toBe(lease.id);
+    expect(result.executionTransport).toMatchObject({ host: config.host, port: config.port, username: config.username, remoteCwd: "/workspace/task" });
+    expect(result.sandboxLeaseAcquisition).toBeUndefined();
+    expect(await db.select().from(environmentLeases)).toHaveLength(1);
   });
 
   async function runContract(testCase: RuntimeContractCase) {
