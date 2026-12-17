@@ -222,24 +222,34 @@ export function Search() {
 
   // Pull external URL changes (e.g. browser back/forward) into local state without
   // clobbering typed operators written by our own setSearchParams updates.
+  const hasPendingUrlSync = serializedSearchParams !== lastWrittenSearchRef.current;
   useEffect(() => {
-    if (serializedSearchParams === lastWrittenSearchRef.current) return;
+    if (!hasPendingUrlSync) return;
     lastWrittenSearchRef.current = serializedSearchParams;
     setDraftQuery(urlQuery);
     setCommittedQuery(urlQuery);
     setUrlFilters(parsedUrlFilters);
-  }, [parsedUrlFilters, serializedSearchParams, urlQuery]);
+  }, [hasPendingUrlSync, parsedUrlFilters, serializedSearchParams, urlQuery]);
+
+  // Read the incoming URL's query/filters synchronously on external navigation
+  // (e.g. Back/Forward) so scope, query, and filters transition together without
+  // firing a transient request for the old query in the new scope.
+  const effectiveCommittedQuery = hasPendingUrlSync ? urlQuery : committedQuery;
+  const effectiveUrlFilters = hasPendingUrlSync ? parsedUrlFilters : urlFilters;
   const parsedDraftQuery = useMemo(() => parseSearchQuery(draftQuery, parserContext), [draftQuery, parserContext]);
-  const parsedCommittedQuery = useMemo(() => parseSearchQuery(committedQuery, parserContext), [committedQuery, parserContext]);
+  const parsedCommittedQuery = useMemo(
+    () => parseSearchQuery(effectiveCommittedQuery, parserContext),
+    [effectiveCommittedQuery, parserContext],
+  );
   const committedOperatorFilters = parsedCommittedQuery.filters;
   const draftOperatorFilters = parsedDraftQuery.filters;
   const activeFilters = useMemo(
-    () => mergeSearchFilters(urlFilters, committedOperatorFilters),
-    [committedOperatorFilters, urlFilters],
+    () => mergeSearchFilters(effectiveUrlFilters, committedOperatorFilters),
+    [committedOperatorFilters, effectiveUrlFilters],
   );
   const draftFilters = useMemo(
-    () => mergeSearchFilters(urlFilters, draftOperatorFilters),
-    [draftOperatorFilters, urlFilters],
+    () => mergeSearchFilters(effectiveUrlFilters, draftOperatorFilters),
+    [draftOperatorFilters, effectiveUrlFilters],
   );
 
   // Debounce the draft query into committedQuery and sync parsed filters to React Router searchParams.
@@ -318,7 +328,7 @@ export function Search() {
   }, [parsedCommittedQuery.query, scope, setSearchParams, sort]);
 
   const trimmedQuery = parsedCommittedQuery.query.trim();
-  const displayQuery = committedQuery.trim();
+  const displayQuery = effectiveCommittedQuery.trim();
   const queryEnabled = !!selectedCompanyId && (trimmedQuery.length > 0 || hasSearchFilters(activeFilters));
   const countsContextKey = useMemo(
     () => JSON.stringify([selectedCompanyId ?? "", trimmedQuery, activeFilters]),

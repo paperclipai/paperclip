@@ -3,7 +3,7 @@
 import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate as useRouterNavigate } from "react-router-dom";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanySearchResponse } from "@paperclipai/shared";
@@ -134,6 +134,12 @@ describe("Search page scope tab dedup and preserved counts", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
   let store: ConnectivityStore;
+  let routerNavigate: ReturnType<typeof useRouterNavigate> | null = null;
+
+  function RouterProbe() {
+    routerNavigate = useRouterNavigate();
+    return null;
+  }
 
   beforeEach(() => {
     container = document.createElement("div");
@@ -160,6 +166,7 @@ describe("Search page scope tab dedup and preserved counts", () => {
         <MemoryRouter initialEntries={[initialEntry]}>
           <ConnectivityProvider store={store}>
             <QueryClientProvider client={client}>
+              <RouterProbe />
               <Routes>
                 <Route path="/:companyPrefix/search" element={<Search />} />
               </Routes>
@@ -312,5 +319,54 @@ describe("Search page scope tab dedup and preserved counts", () => {
     });
     await renderSearch("/TST/search?q=performance&scope=issues", client);
     expect(searchCalls).toHaveLength(2);
+  });
+
+  it("restores query and scope together on Back navigation without firing a transient mismatched request", async () => {
+    const searchCalls: string[] = [];
+    vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path.includes("/search")) {
+        searchCalls.push(path);
+        return Promise.resolve(makeSearchResponse());
+      }
+      if (path.includes("/auth/get-session")) return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+
+    await renderSearch("/TST/search?q=alpha");
+    expect(searchCalls).toEqual(["/companies/company-1/search?q=alpha&scope=all&limit=20"]);
+
+    // Switch to Tasks (pushes history entry ?q=alpha&scope=issues).
+    await act(async () => {
+      clickTab("Tasks");
+    });
+    await flushReact();
+    expect(searchCalls).toEqual([
+      "/companies/company-1/search?q=alpha&scope=all&limit=20",
+      "/companies/company-1/search?q=alpha&scope=issues&limit=20",
+    ]);
+
+    // Simulate typing "beta" (updates committedQuery + replaces URL to ?q=beta&scope=issues).
+    const input = container.querySelector('input[aria-label="Search query"]') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      nativeSetter?.call(input, "beta");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+    await flushReact();
+    expect(searchCalls).toEqual([
+      "/companies/company-1/search?q=alpha&scope=all&limit=20",
+      "/companies/company-1/search?q=alpha&scope=issues&limit=20",
+      "/companies/company-1/search?q=beta&scope=issues&limit=20",
+    ]);
+
+    // Navigate Back to ?q=alpha (scope=all): must NOT fire a transient request for q=beta&scope=all!
+    await act(async () => {
+      routerNavigate?.(-1);
+    });
+    await flushReact();
+    expect(searchCalls.some((path) => path.includes("q=beta") && path.includes("scope=all"))).toBe(false);
+    expect(input.value).toBe("alpha");
   });
 });

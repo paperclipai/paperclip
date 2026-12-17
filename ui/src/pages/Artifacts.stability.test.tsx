@@ -13,6 +13,7 @@ import { Artifacts } from "./Artifacts";
 let initialSearchParams = new URLSearchParams("groupBy=none");
 let v1Enabled = false;
 const setBreadcrumbsMock = vi.hoisted(() => vi.fn());
+const setSearchParamsCalls: string[] = [];
 
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
@@ -31,7 +32,11 @@ vi.mock("@/lib/router", () => ({
   useSearchParams: () => {
     const [params, setParams] = useState(() => new URLSearchParams(initialSearchParams));
     const update = (updater: URLSearchParams | ((prev: URLSearchParams) => URLSearchParams)) => {
-      setParams((prev) => new URLSearchParams(typeof updater === "function" ? updater(prev) : updater));
+      setParams((prev) => {
+        const next = new URLSearchParams(typeof updater === "function" ? updater(prev) : updater);
+        setSearchParamsCalls.push(next.toString());
+        return next;
+      });
     };
     return [params, update] as const;
   },
@@ -112,6 +117,7 @@ describe("Artifacts infinite query stability", () => {
   beforeEach(() => {
     initialSearchParams = new URLSearchParams("groupBy=none");
     v1Enabled = false;
+    setSearchParamsCalls.length = 0;
     MockIntersectionObserver.instances = [];
     vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
     container = document.createElement("div");
@@ -367,5 +373,17 @@ describe("Artifacts infinite query stability", () => {
       expect(getSpy).toHaveBeenCalledTimes(i + 1);
       expect(getSpy.mock.calls[i]![0]).toBe(expectedPath);
     }
+
+    // Clicking the already-active view must not call setSearchParams / push a duplicate history entry.
+    const callsBeforeRepeat = setSearchParamsCalls.length;
+    const documentsButton = Array.from(container.querySelectorAll("button")).find(
+      (el) => el.textContent?.trim() === "Documents",
+    );
+    expect(documentsButton).toBeTruthy();
+    await act(async () => {
+      documentsButton!.click();
+    });
+    await flushReact();
+    expect(setSearchParamsCalls.length).toBe(callsBeforeRepeat);
   });
 });

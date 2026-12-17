@@ -110,13 +110,12 @@ export function Artifacts() {
 
   const updateParams = useCallback(
     (mutate: (next: URLSearchParams) => void) => {
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev);
-        mutate(next);
-        return next.toString() === prev.toString() ? prev : next;
-      });
+      const next = new URLSearchParams(searchParams);
+      mutate(next);
+      if (next.toString() === searchParams.toString()) return;
+      setSearchParams(next);
     },
-    [setSearchParams],
+    [searchParams, setSearchParams],
   );
 
   const selectKind = useCallback(
