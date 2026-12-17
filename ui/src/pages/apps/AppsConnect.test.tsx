@@ -132,6 +132,34 @@ function renderAppsConnect() {
   });
 }
 
+it("places Cancel after the OpenAI subscription fields and in the header for an API key", async () => {
+  const openai = getConnectableAppDefinition("openai")!;
+  vi.mocked(toolsApi.listGallery).mockResolvedValue({
+    apps: [openai],
+    capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+  } as never);
+  mocks.searchParams = new URLSearchParams({ source: "openai" });
+  renderAppsConnect();
+
+  const cancelButtons = () => Array.from(host.querySelectorAll("button"))
+    .filter((button) => button.textContent?.trim() === "Cancel");
+  const apiKeySwitch = () => host.querySelector<HTMLButtonElement>('button[aria-label="Use API key instead"]');
+  await vi.waitFor(() => expect(apiKeySwitch()).not.toBeNull());
+  expect(cancelButtons()).toHaveLength(1);
+  expect(apiKeySwitch()!.compareDocumentPosition(cancelButtons()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  flushSync(() => apiKeySwitch()!.click());
+  const subscriptionSwitch = host.querySelector<HTMLButtonElement>('button[aria-label="Use subscription instead"]')!;
+  expect(cancelButtons()).toHaveLength(1);
+  expect(cancelButtons()[0].compareDocumentPosition(subscriptionSwitch) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  flushSync(() => subscriptionSwitch.click());
+  expect(cancelButtons()).toHaveLength(1);
+  expect(apiKeySwitch()!.compareDocumentPosition(cancelButtons()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  flushSync(() => cancelButtons()[0].click());
+  expect(mocks.navigate).toHaveBeenCalledWith("/apps");
+});
+
 describe("AppsConnect Antigravity routing and branding", () => {
   it.each(["google", "google-ai"])("redirects legacy source=%s links to source=antigravity while preserving query params", async (legacySource) => {
     mocks.searchParams = new URLSearchParams({ source: legacySource, reconnect: "conn-123" });
