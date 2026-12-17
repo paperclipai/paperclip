@@ -9,6 +9,7 @@ import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { routinesApi } from "@/api/routines";
+import { queryKeys } from "@/lib/queryKeys";
 import { AuditRuns } from "./AuditRuns";
 
 let mockSearchParams = new URLSearchParams();
@@ -367,6 +368,140 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     });
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Beta 0");
+    });
+  });
+
+  it("disables background polling and guards Load more while runs are actively refetching", async () => {
+    const allRuns = Array.from({ length: 100 }, (_, idx) => makeRun(idx));
+    let resolveRefetch: ((rows: HeartbeatRun[]) => void) | undefined;
+    let callCount = 0;
+
+    vi.mocked(heartbeatsApi.list).mockImplementation(async (_companyId, _agentId, limit) => {
+      callCount += 1;
+      if (callCount === 2) {
+        return new Promise<HeartbeatRun[]>((resolve) => {
+          resolveRefetch = resolve;
+        });
+      }
+      return allRuns.slice(0, limit ?? 50);
+    });
+
+    const { container, queryClient } = await renderAuditRuns();
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(50);
+    });
+
+    const runsQuery = queryClient.getQueryCache().find({
+      queryKey: [...queryKeys.audit.runs("company-1", null), 50],
+    });
+    expect(
+      (runsQuery?.options as { refetchIntervalInBackground?: boolean } | undefined)
+        ?.refetchIntervalInBackground,
+    ).toBe(false);
+
+    const findLoadMore = () =>
+      Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Load more"),
+      );
+    expect(findLoadMore()?.disabled).toBe(false);
+
+    let refetchPromise: Promise<void> | undefined;
+    await act(async () => {
+      refetchPromise = queryClient.refetchQueries({
+        queryKey: [...queryKeys.audit.runs("company-1", null), 50],
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(heartbeatsApi.list).toHaveBeenCalledTimes(2);
+      expect(findLoadMore()?.disabled).toBe(true);
+    });
+
+    await act(async () => {
+      findLoadMore()!.click();
+    });
+    expect(heartbeatsApi.list).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveRefetch?.(allRuns.slice(0, 50));
+      await refetchPromise;
+    });
+
+    await vi.waitFor(() => {
+      expect(findLoadMore()?.disabled).toBe(false);
+    });
+    await act(async () => {
+      findLoadMore()!.click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(100);
+    });
+  });
+
+  it("disables background polling and guards Load more while routine runs are actively refetching", async () => {
+    const allRoutineRuns = Array.from({ length: 100 }, (_, idx) => makeRoutineRun(idx, "Alpha"));
+    let resolveRefetch: ((rows: RoutineRunSummary[]) => void) | undefined;
+    let callCount = 0;
+
+    vi.mocked(routinesApi.listRuns).mockImplementation(async (_routineId, limit) => {
+      callCount += 1;
+      if (callCount === 2) {
+        return new Promise<RoutineRunSummary[]>((resolve) => {
+          resolveRefetch = resolve;
+        });
+      }
+      return allRoutineRuns.slice(0, limit ?? 50);
+    });
+
+    const { container, queryClient } = await renderAuditRuns({ routineId: "routine-1" });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('ul[aria-label="Routine runs"] li')).toHaveLength(50);
+    });
+
+    const routineRunsQuery = queryClient.getQueryCache().find({
+      queryKey: [...queryKeys.routines.runs("routine-1"), "audit", 50],
+    });
+    expect(
+      (routineRunsQuery?.options as { refetchIntervalInBackground?: boolean } | undefined)
+        ?.refetchIntervalInBackground,
+    ).toBe(false);
+
+    const findLoadMore = () =>
+      Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Load more"),
+      );
+    expect(findLoadMore()?.disabled).toBe(false);
+
+    let refetchPromise: Promise<void> | undefined;
+    await act(async () => {
+      refetchPromise = queryClient.refetchQueries({
+        queryKey: [...queryKeys.routines.runs("routine-1"), "audit", 50],
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(routinesApi.listRuns).toHaveBeenCalledTimes(2);
+      expect(findLoadMore()?.disabled).toBe(true);
+    });
+
+    await act(async () => {
+      findLoadMore()!.click();
+    });
+    expect(routinesApi.listRuns).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveRefetch?.(allRoutineRuns.slice(0, 50));
+      await refetchPromise;
+    });
+
+    await vi.waitFor(() => {
+      expect(findLoadMore()?.disabled).toBe(false);
+    });
+    await act(async () => {
+      findLoadMore()!.click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('ul[aria-label="Routine runs"] li')).toHaveLength(100);
     });
   });
 });

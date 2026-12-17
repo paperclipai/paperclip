@@ -43,12 +43,14 @@ function RoutineScopedRuns({
   view,
   canLoadMore,
   loadingMore,
+  disableLoadMore,
   onLoadMore,
 }: {
   runs: RoutineRunSummary[];
   view: QueryViewState<RoutineRunSummary[]>;
   canLoadMore: boolean;
   loadingMore: boolean;
+  disableLoadMore: boolean;
   onLoadMore: () => void;
 }) {
   // A loaded list stays on screen through a failed refetch; an outage before
@@ -124,7 +126,12 @@ function RoutineScopedRuns({
           Showing {runs.length} most recent routine {runs.length === 1 ? "run" : "runs"}.
         </p>
         {canLoadMore ? (
-          <Button variant="outline" size="sm" onClick={onLoadMore} disabled={loadingMore}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onLoadMore}
+            disabled={loadingMore || disableLoadMore}
+          >
             {loadingMore ? "Loading more…" : "Load more"}
           </Button>
         ) : null}
@@ -185,6 +192,7 @@ export function AuditRuns({
         : undefined,
     staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     enabled: !routineId,
   });
@@ -196,6 +204,7 @@ export function AuditRuns({
       previousQuery?.queryKey[2] === (routineId ?? "") ? previousData : undefined,
     staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
   });
   const runsView = useQueryView(runs);
@@ -204,6 +213,7 @@ export function AuditRuns({
   const loadingMoreRuns = runs.isFetching && runs.isPlaceholderData;
   const hasMoreRuns = loadedRuns.length >= runLimit && runLimit < MAX_RUN_LIMIT;
   const loadMoreRuns = () => {
+    if (runs.isFetching) return;
     setRunLimitState((current) => ({
       scopeKey: runScopeKey,
       limit: Math.min(
@@ -257,15 +267,17 @@ export function AuditRuns({
         view={routineRunsView}
         canLoadMore={routineRunItems.length >= routineLimit && routineLimit < ROUTINE_RUN_MAX_LIMIT}
         loadingMore={routineRuns.isFetching && routineRuns.isPlaceholderData}
-        onLoadMore={() =>
+        disableLoadMore={routineRuns.isFetching}
+        onLoadMore={() => {
+          if (routineRuns.isFetching) return;
           setRoutineLimitState((current) => ({
             routineId,
             limit: Math.min(
               ROUTINE_RUN_MAX_LIMIT,
               (current.routineId === routineId ? current.limit : RUN_PAGE_SIZE) + RUN_PAGE_SIZE,
             ),
-          }))
-        }
+          }));
+        }}
       />
     );
   }
@@ -392,7 +404,7 @@ export function AuditRuns({
                 variant="outline"
                 size="sm"
                 onClick={loadMoreRuns}
-                disabled={loadingMoreRuns}
+                disabled={runs.isFetching}
               >
                 {loadingMoreRuns ? "Loading more…" : "Load more"}
               </Button>
