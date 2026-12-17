@@ -2335,10 +2335,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return;
-    const [listed, capabilities, isManager] = await Promise.all([
+    const [listed, capabilities, isManager, audienceMembers] = await Promise.all([
       svc.listConnectionGrants(connection.id, connection.companyId, connection),
       describeConnectionCapabilities(req, connection),
       isToolConnectionManagerQuiet(req, connection.companyId),
+      svc.listConnectionAudienceMembers(connection.companyId),
     ]);
     const membership = toolMembershipRole(req, connection.companyId);
     const grantContext = {
@@ -2346,9 +2347,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       isManager,
       mutationCapable: membership.unrestricted || (membership.isActive && !membership.isViewer),
     };
-    const members = capabilities.canConfigure
-      ? await svc.listConnectionAudienceMembers(connection.companyId)
-      : [];
+    const members = capabilities.canConfigure ? audienceMembers : [];
     // A regular member has no reason to browse coworkers' personal identities;
     // the manager kill switch does. Filtering here rather than in the UI keeps
     // the list itself — not just its controls — under server policy.
@@ -2549,9 +2548,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/installs", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/installs", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const connection = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return;
-    res.json({ connectionId: connection.id, installs: connection.installs ?? [] });
+    const installs = await svc.listConnectionInstalls(connection.id, connection.companyId, connection);
+    res.json({ connectionId: connection.id, installs });
   });
 
   router.put(
@@ -3067,7 +3067,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const existing = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
-    res.json({ catalog: await svc.listCatalog(existing.id, existing.companyId, getActorInfo(req), existing) });
+    res.json({
+      catalog: await svc.listCatalog(existing.id, existing.companyId, getActorInfo(req), existing, {
+        staleWhileRevalidate: true,
+      }),
+    });
   });
 
   // Provider tool icons for the task chat's tool rows. Same gate and
