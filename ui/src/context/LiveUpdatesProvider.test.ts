@@ -328,12 +328,14 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   });
   it("refreshes the source task activity for signed-in record events using top-level sourceIssueId without details", () => {
     const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("PAP-123"), { id: "issue-1", companyId: "company-1", identifier: "PAP-123" });
     const invalidate = vi.spyOn(client, "invalidateQueries");
     __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
       entityType: "record", entityId: "rec-1", action: "record.created",
       sourceIssueId: "issue-1",
-    }, { userId: "user-1", agentId: null });
+    }, { userId: "user-1", agentId: null }, { pathname: "/PAP/issues/PAP-123", isForegrounded: true });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("issue-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("PAP-123") });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.records.all("company-1") });
     client.clear();
   });

@@ -349,6 +349,21 @@ function selectTableColumns(
   return { columns, sourceColumns: chosen, statusCol, optionsIndex };
 }
 
+function formatMultiSelectLabels(
+  raw: unknown,
+  colOptions: Map<string, IndexedRecordOption> | undefined,
+): string | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const labels = raw
+    .map((item) => {
+      const resolved = resolveIndexedOption(colOptions, item);
+      if (resolved) return resolved.label;
+      return typeof item === "string" ? item : undefined;
+    })
+    .filter((label): label is string => Boolean(label));
+  return labels.length > 0 ? labels.join(", ") : undefined;
+}
+
 function buildTableRow(
   record: CompanyRecordDetail,
   mutation: RecordMutationKind,
@@ -377,6 +392,13 @@ function buildTableRow(
         cells[col.key] = { option: opt };
         continue;
       }
+    }
+    if (col.kind === "multi_select") {
+      const multiLabel = formatMultiSelectLabels(raw, optionsIndex.get(col.id));
+      if (multiLabel) {
+        cells[col.key] = { text: multiLabel };
+      }
+      continue;
     }
     const text = formatScalarText(raw, col);
     if (text) {
@@ -458,7 +480,10 @@ function buildUpdatedDiffs(
           continue;
         }
       }
-      const text = formatScalarText(raw, col);
+      const text =
+        col.kind === "multi_select"
+          ? formatMultiSelectLabels(raw, optionsIndex.get(col.id))
+          : formatScalarText(raw, col);
       const isCleared =
         raw === null ||
         raw === undefined ||

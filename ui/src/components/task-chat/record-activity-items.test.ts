@@ -683,4 +683,94 @@ describe("record-activity-items", () => {
       ]);
     }
   });
+
+  it("resolves multi_select option IDs to labels in both update diffs and table rows", () => {
+    const baseDb = dbs.get(DB_DELIVERABLES_ID)!;
+    const dbWithMultiSelect: RecordDatabaseDetail = {
+      ...baseDb,
+      columns: [
+        ...baseDb.columns,
+        {
+          id: "col-channels",
+          companyId: "co-1",
+          databaseId: DB_DELIVERABLES_ID,
+          key: "channels",
+          name: "Channels",
+          description: null,
+          kind: "multi_select",
+          required: false,
+          position: 4,
+          config: {
+            options: [
+              { id: "opt-x", key: "x", label: "X / Twitter" },
+              { id: "opt-li", key: "linkedin", label: "LinkedIn" },
+            ],
+          },
+          relationTargetDatabaseId: null,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: false,
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+    };
+    const rec1 = makeRecord({
+      id: "rec-ms-1",
+      title: "Launch Post",
+      databaseId: DB_DELIVERABLES_ID,
+      properties: { channels: ["opt-x", "opt-li"] },
+    });
+    const rec2 = makeRecord({
+      id: "rec-ms-2",
+      title: "Follow-up Post",
+      databaseId: DB_DELIVERABLES_ID,
+      properties: { channels: ["opt-li"] },
+    });
+
+    // Update diff
+    const updatedItems = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-ms-update",
+          action: "record.updated",
+          entityId: rec1.id,
+          details: { databaseId: DB_DELIVERABLES_ID, propertyKeys: ["channels"] },
+        }),
+      ],
+      new Map([[rec1.id, rec1]]),
+      new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
+    );
+    expect(updatedItems).toHaveLength(1);
+    expect(updatedItems[0]?.presentation.variant).toBe("updated");
+    if (updatedItems[0]?.presentation.variant === "updated") {
+      expect(updatedItems[0].presentation.diffs).toEqual([
+        {
+          key: "channels",
+          label: "Channels",
+          kind: "multi_select",
+          after: { text: "X / Twitter, LinkedIn", mono: false },
+        },
+      ]);
+    }
+
+    // Batch table
+    const tableItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-ms-1", entityId: rec1.id, details: { databaseId: DB_DELIVERABLES_ID } }),
+        makeEvent({ id: "evt-ms-2", entityId: rec2.id, details: { databaseId: DB_DELIVERABLES_ID } }),
+      ],
+      new Map([
+        [rec1.id, rec1],
+        [rec2.id, rec2],
+      ]),
+      new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
+    );
+    expect(tableItems).toHaveLength(1);
+    expect(tableItems[0]?.presentation.variant).toBe("table");
+    if (tableItems[0]?.presentation.variant === "table") {
+      expect(tableItems[0].presentation.rows[0]?.cells.channels?.text).toBe("X / Twitter, LinkedIn");
+      expect(tableItems[0].presentation.rows[1]?.cells.channels?.text).toBe("LinkedIn");
+    }
+  });
 });

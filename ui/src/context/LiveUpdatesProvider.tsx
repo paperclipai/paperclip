@@ -2745,10 +2745,15 @@ function invalidateActivityQueries(
   }
 
   if (entityType === "record") {
+    const details = readRecord(payload.details);
     const sourceIssueId =
       readString(payload.sourceIssueId) ??
-      readString((payload.details as Record<string, unknown> | undefined)?.sourceIssueId);
-    if (sourceIssueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(sourceIssueId) });
+      readString(details?.sourceIssueId);
+    if (sourceIssueId) {
+      for (const ref of resolveIssueActivityQueryRefs(queryClient, companyId, sourceIssueId, details, options)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
+      }
+    }
     queryClient.invalidateQueries({ queryKey: queryKeys.records.all(companyId) });
     return;
   }
