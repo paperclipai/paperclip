@@ -19,13 +19,13 @@ function selectorListValues(value: unknown): string[] {
 
 function selectorGovernsAgent(
   selector: Record<string, unknown> | null | undefined,
-  normalizedAgentId: string,
+  agentId: string,
 ): boolean {
   if (!selector) return true;
   const singleAgent = typeof selector.agentId === "string" ? selector.agentId.trim() : "";
-  if (singleAgent && singleAgent.toLowerCase() !== normalizedAgentId) return false;
+  if (singleAgent && singleAgent !== agentId) return false;
   const manyAgents = selectorListValues(selector.agentIds);
-  if (manyAgents.length > 0 && !manyAgents.some((id) => id.toLowerCase() === normalizedAgentId)) {
+  if (manyAgents.length > 0 && !manyAgents.includes(agentId)) {
     return false;
   }
   const singleActor = typeof selector.actorType === "string" ? selector.actorType.trim() : "";
@@ -37,9 +37,9 @@ function selectorGovernsAgent(
 
 /**
  * Returns true when a tool policy's selectors and actor/context conditions can
- * match the given agent. Mirrors the gateway's conjunctive singular+plural
- * selector semantics (`agentId` AND `agentIds`, `actorType` AND `actorTypes`)
- * across `selectors`, `conditions.actor`, and `conditions.context`.
+ * match the given agent. Mirrors the gateway's exact-match, conjunctive
+ * singular+plural selector semantics (`agentId` AND `agentIds`, `actorType` AND
+ * `actorTypes`) across `selectors`, `conditions.actor`, and `conditions.context`.
  */
 export function policyGovernsAgent(
   policy: {
@@ -48,7 +48,7 @@ export function policyGovernsAgent(
   },
   agentId: string,
 ): boolean {
-  const normalizedAgentId = agentId.trim().toLowerCase();
+  const normalizedAgentId = agentId.trim();
   if (!selectorGovernsAgent(selectorRecord(policy.selectors), normalizedAgentId)) return false;
   const conditions = selectorRecord(policy.conditions);
   if (conditions) {
