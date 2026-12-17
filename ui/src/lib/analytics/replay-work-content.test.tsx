@@ -35,6 +35,7 @@ import {
   PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   ReplayWorkContentVisibility,
+  _setReplayUrlMatcherProbeForTests,
   companyAllowsReplayWorkContent,
   connectionCarriesConnectedAccountData,
   isReplayWorkContentSourceChange,
@@ -170,9 +171,9 @@ describe("connectionCarriesConnectedAccountData", () => {
   it("lets a separately loaded external plugin supply extra gateway slugs and hosts via declarative HTML attributes", async () => {
     const linearConn = connection({ name: "Linear", config: { sourceTemplateKey: "linear" } });
     const hostedConn = connection({
-      name: "GitHub",
-      config: { sourceTemplateKey: "github-copilot" },
-      transportConfig: { url: "https://router.acme-gateway.example/mcp" },
+      name: "GitHub MCP",
+      config: { sourceTemplateKey: "github" },
+      transportConfig: { url: "https://api.githubcopilot.com/mcp/" },
     });
     expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
     expect(connectionCarriesConnectedAccountData(hostedConn)).toBe(false);
@@ -181,7 +182,7 @@ describe("connectionCarriesConnectedAccountData", () => {
     const externalPluginSource = `
       export function installPolicy() {
         document.documentElement.setAttribute("data-ph-plugin-replay-gateway-slugs", "linear");
-        document.documentElement.setAttribute("data-ph-plugin-replay-gateway-hosts", "acme-gateway.example");
+        document.documentElement.setAttribute("data-ph-plugin-replay-gateway-hosts", "githubcopilot.com");
       }
       export function clearPolicy() {
         document.documentElement.removeAttribute("data-ph-plugin-replay-gateway-slugs");
@@ -211,12 +212,13 @@ describe("connectionCarriesConnectedAccountData", () => {
 
   it("leaves reviewed non-gateway catalog connections alone", () => {
     expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: "linear" } }))).toBe(false);
+    expect(connectionCarriesConnectedAccountData(connection({ name: "GitHub Copilot", config: { sourceTemplateKey: "github-copilot" } }))).toBe(false);
     expect(
       connectionCarriesConnectedAccountData(
         connection({
           name: "GitHub",
-          config: { sourceTemplateKey: "github-copilot" },
-          transportConfig: { url: "https://api.githubcopilot.com/mcp" },
+          config: { sourceTemplateKey: "github" },
+          transportConfig: { url: "https://api.githubcopilot.com/mcp/" },
         }),
       ),
     ).toBe(false);
@@ -300,6 +302,25 @@ describe("connectionCarriesConnectedAccountData", () => {
           transportConfig: { url: "https://custom-proxy.example/mcp" },
         }),
       ),
+    ).toBe(true);
+    // Catalog entries with empty `urlPatterns` (such as runtime-auth `github-copilot`)
+    // fail closed whenever paired with a remote MCP endpoint or `mcp_remote` transport.
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Empty-pattern slug pointing to custom MCP URL",
+          config: { sourceTemplateKey: "github-copilot" },
+          transportConfig: { url: "https://router.acme-gateway.example/mcp" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData({
+        name: "Empty-pattern slug with mcp_remote transport",
+        transport: "mcp_remote",
+        config: { sourceTemplateKey: "github-copilot" },
+        transportConfig: {},
+      }),
     ).toBe(true);
   });
 });
@@ -660,5 +681,58 @@ describe("ReplayWorkContentVisibility", () => {
     });
     await settle();
     expect(visible()).toBe("visible");
+  });
+
+  it("evaluates 300 remote catalog connections in linear O(N) pattern checks without rescanning the catalog and memoizes across route re-renders", async () => {
+    const actualShared = await vi.importActual<typeof import("@paperclipai/shared")>("@paperclipai/shared");
+    const safeRemoteCatalogApps = actualShared.CONNECTABLE_APP_DEFINITIONS.filter((app) => {
+      if (app.urlPatterns.length === 0) return false;
+      if (/google|gmail|slack/i.test(`${app.slug} ${app.name} ${app.urlPatterns.join(" ")}`)) return false;
+      if (actualShared.isAppAggregator(app.slug)) return false;
+      if (["zapier", "make", "activepieces", "gsc-wizard", "windsor-ai"].includes(app.slug)) return false;
+      return app.urlPatterns[0]!.startsWith("https://") && !app.urlPatterns[0]!.includes("://*");
+    });
+    expect(safeRemoteCatalogApps.length).toBeGreaterThan(20);
+
+    const largeConnections = Array.from({ length: 300 }, (_, index) => {
+      const app = safeRemoteCatalogApps[index % safeRemoteCatalogApps.length]!;
+      const sampleUrl = app.urlPatterns[0]!.replace(/\*/g, "mcp");
+      return connection({
+        name: `${app.name} #${index}`,
+        config: { sourceTemplateKey: app.slug },
+        transportConfig: { url: sampleUrl },
+      });
+    });
+
+    document.documentElement.setAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE, "1");
+    mocks.connections.mockResolvedValue(connectionList(largeConnections));
+
+    // A quadratic O(N * M) scan across 300 connections x ~300 catalog apps would
+    // run tens of thousands of pattern checks; bound strictly to O(N) (`<= 6 * N`)
+    // and throw immediately if exceeded (`rules/ui-render-cost.mdc`).
+    const maxAllowedChecks = largeConnections.length * 6;
+    let urlMatcherChecks = 0;
+    _setReplayUrlMatcherProbeForTests(() => {
+      urlMatcherChecks += 1;
+      if (urlMatcherChecks > maxAllowedChecks) {
+        throw new Error(`Runaway catalog URL scan: ${urlMatcherChecks} > ${maxAllowedChecks}`);
+      }
+    });
+
+    try {
+      await render();
+      expect(visible()).toBe("visible");
+      expect(urlMatcherChecks).toBeGreaterThanOrEqual(largeConnections.length);
+      expect(urlMatcherChecks).toBeLessThanOrEqual(maxAllowedChecks);
+
+      // Re-rendering on an in-company route change hits `useMemo` and performs 0 extra checks.
+      const checksAfterFirstEvaluation = urlMatcherChecks;
+      mocks.pathname = "/ACME/issues/ACME-2";
+      await render();
+      expect(visible()).toBe("visible");
+      expect(urlMatcherChecks).toBe(checksAfterFirstEvaluation);
+    } finally {
+      _setReplayUrlMatcherProbeForTests(null);
+    }
   });
 });

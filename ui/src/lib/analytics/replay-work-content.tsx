@@ -10,17 +10,16 @@
 // server filtered) keeps it masked, and a new connection or chat channel masks
 // it again until the check reruns.
 
-import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
+  APP_DEFINITIONS,
   APP_STORE_HIDDEN_SLUGS,
   CONNECTABLE_APP_SLUGS,
   aiConnectionRouterPluginKey,
   aiConnectionRouterSlug,
   aiProviderPluginSlug,
   connectionSourceSlug,
-  getAppDefinitionForUrl,
-  getConnectableAppDefinition,
   isAppAggregator,
 } from "@paperclipai/shared";
 import { authApi } from "@/api/auth";
@@ -37,10 +36,12 @@ import {
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
   classifyConnectionWithPlugin,
+  readPluginReplayPolicy,
   readPluginReplayPolicySnapshot,
   readPluginReplayWorkContentEnabled,
   readServerPluginReplayPolicySnapshot,
   subscribePluginReplayPolicy,
+  type PluginReplayPolicy,
   type ReplayConnectionInput,
 } from "./plugin-replay-bridge";
 import { refreshSessionReplay } from "./product-analytics";
@@ -131,11 +132,47 @@ function isVerifiedPluginAiProviderConnection(
   return typeof pluginKey === "string" && pluginKey.length > 0 && slug === aiProviderPluginSlug(pluginKey);
 }
 
+function compileWildcardUrlPattern(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+/**
+ * Precompiled `O(1)` lookup from catalog slug to its URL matchers, built once
+ * at module load so evaluating a company's connection list never scans
+ * `APP_DEFINITIONS` or rebuilds `RegExp` instances per connection.
+ */
+const CATALOG_URL_MATCHERS_BY_SLUG: ReadonlyMap<string, readonly RegExp[]> = (() => {
+  const index = new Map<string, readonly RegExp[]>();
+  for (const app of APP_DEFINITIONS) {
+    if (!CONNECTABLE_APP_SLUGS.has(app.slug) && !APP_STORE_HIDDEN_SLUGS.has(app.slug)) continue;
+    if (app.urlPatterns.length === 0) continue;
+    index.set(app.slug, app.urlPatterns.map(compileWildcardUrlPattern));
+  }
+  return index;
+})();
+
+let urlMatcherProbeForTests: (() => void) | null = null;
+
+export function _setReplayUrlMatcherProbeForTests(probe: (() => void) | null): void {
+  urlMatcherProbeForTests = probe;
+}
+
 function remoteEndpointMatchesCatalogSlug(slug: string, endpointUrl: string): boolean {
-  if (!endpointUrl) return true;
-  const appDef = getConnectableAppDefinition(slug);
-  if (!appDef || appDef.urlPatterns.length === 0) return true;
-  return getAppDefinitionForUrl(endpointUrl)?.slug === slug;
+  const matchers = CATALOG_URL_MATCHERS_BY_SLUG.get(slug);
+  // Fail closed when the catalog entry is missing or defines no URL patterns
+  // (e.g. runtime-auth AI entries like `github-copilot` or `bedrock`).
+  if (!matchers || matchers.length === 0) return false;
+  let normalized: string;
+  try {
+    normalized = new URL(endpointUrl.trim()).toString();
+  } catch {
+    return false;
+  }
+  return matchers.some((matcher) => {
+    urlMatcherProbeForTests?.();
+    return matcher.test(normalized);
+  });
 }
 
 function isRecognizedNonGatewayConnection(
@@ -154,6 +191,8 @@ function isRecognizedNonGatewayConnection(
   if (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug)) return false;
   const isCatalogSlug = CONNECTABLE_APP_SLUGS.has(slug) || APP_STORE_HIDDEN_SLUGS.has(slug);
   if (!isCatalogSlug) return false;
+  if (!hasRemoteMcpEndpoint) return true;
+  if (endpointUrls.length === 0) return false;
   return endpointUrls.every((endpointUrl) => remoteEndpointMatchesCatalogSlug(slug, endpointUrl));
 }
 
@@ -167,8 +206,9 @@ function isRecognizedNonGatewayConnection(
  */
 export function connectionCarriesConnectedAccountData(
   connection: ReplayConnectionInput,
+  pluginPolicy: PluginReplayPolicy = readPluginReplayPolicy(),
 ): boolean {
-  if (classifyConnectionWithPlugin(connection)) return true;
+  if (classifyConnectionWithPlugin(connection, pluginPolicy)) return true;
   const slug = connectionSourceSlug(connection);
   if (slug && (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug))) return true;
   const transport = connection.transportConfig ?? {};
@@ -213,14 +253,17 @@ export function connectionCarriesConnectedAccountData(
  */
 export function companyAllowsReplayWorkContent(
   connectionList: {
-    connections: ReadonlyArray<Parameters<typeof connectionCarriesConnectedAccountData>[0]>;
+    connections: ReadonlyArray<ReplayConnectionInput>;
     hiddenCount?: number;
   } | undefined,
   chatEndpoints: ReadonlyArray<Pick<ChatEndpoint, "provider">> | undefined,
 ): boolean {
   if (!connectionList || !chatEndpoints) return false;
   if (connectionList.hiddenCount !== 0) return false;
-  if (connectionList.connections.some(connectionCarriesConnectedAccountData)) return false;
+  const pluginPolicy = readPluginReplayPolicy();
+  if (connectionList.connections.some((conn) => connectionCarriesConnectedAccountData(conn, pluginPolicy))) {
+    return false;
+  }
   if (chatEndpoints.some((endpoint) => endpoint.provider === "slack")) return false;
   return true;
 }
@@ -366,11 +409,17 @@ export function ReplayWorkContentVisibility() {
   // refresh is pending, when the latest fetch failed (even with older data
   // cached) and while the page shows another company, work content stays
   // masked.
+  const connectionsReady = isCurrentAnswer(connections);
+  const chatEndpointsReady = isCurrentAnswer(chatEndpoints);
+  const companyAllowsWorkContent = useMemo(
+    () => (connectionsReady && chatEndpointsReady
+      ? companyAllowsReplayWorkContent(connections.data, chatEndpoints.data)
+      : false),
+    [connectionsReady, chatEndpointsReady, connections.data, chatEndpoints.data, pluginPolicySnapshot],
+  );
   const visible = !!companyId
     && routeShowsCompany(pathname, selectedCompany?.issuePrefix)
-    && isCurrentAnswer(connections)
-    && isCurrentAnswer(chatEndpoints)
-    && companyAllowsReplayWorkContent(connections.data, chatEndpoints.data);
+    && companyAllowsWorkContent;
 
   // The company whose work content this recording already shows.
   const snapshotCompanyId = useRef<string | null>(null);

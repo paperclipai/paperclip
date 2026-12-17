@@ -41,14 +41,42 @@ export type ReplayConnectionInput =
     metadata?: Record<string, unknown> | null;
   };
 
-function parseCsvAttribute(attributeName: string): string[] {
-  if (typeof document === "undefined") return [];
-  const raw = document.documentElement.getAttribute(attributeName);
+export interface PluginReplayPolicy {
+  readonly blockedSlugs: ReadonlySet<string>;
+  readonly blockedHosts: readonly string[];
+}
+
+const EMPTY_PLUGIN_REPLAY_POLICY: PluginReplayPolicy = {
+  blockedSlugs: new Set<string>(),
+  blockedHosts: [],
+};
+
+let cachedPolicySnapshot: string | null = null;
+let cachedPolicy: PluginReplayPolicy = EMPTY_PLUGIN_REPLAY_POLICY;
+
+function parseCsvItems(raw: string | null): string[] {
   if (!raw) return [];
   return raw
     .split(",")
     .map((entry) => entry.trim().toLowerCase().replace(/^\.+/, ""))
     .filter(Boolean);
+}
+
+export function readPluginReplayPolicy(): PluginReplayPolicy {
+  if (typeof document === "undefined") return EMPTY_PLUGIN_REPLAY_POLICY;
+  const snapshot = readPluginReplayPolicySnapshot();
+  if (snapshot === cachedPolicySnapshot) return cachedPolicy;
+  const root = document.documentElement;
+  const slugs = parseCsvItems(root.getAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE));
+  const hosts = parseCsvItems(root.getAttribute(PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE));
+  cachedPolicySnapshot = snapshot;
+  cachedPolicy = slugs.length === 0 && hosts.length === 0
+    ? EMPTY_PLUGIN_REPLAY_POLICY
+    : {
+        blockedSlugs: new Set(slugs),
+        blockedHosts: hosts,
+      };
+  return cachedPolicy;
 }
 
 function matchesPluginGatewayHost(urlValue: unknown, gatewayHosts: readonly string[]): boolean {
@@ -62,18 +90,19 @@ function matchesPluginGatewayHost(urlValue: unknown, gatewayHosts: readonly stri
   return gatewayHosts.some((gatewayHost) => host === gatewayHost || host.endsWith(`.${gatewayHost}`));
 }
 
-export function classifyConnectionWithPlugin(connection: ReplayConnectionInput): boolean {
-  const blockedSlugs = parseCsvAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
-  if (blockedSlugs.length > 0) {
+export function classifyConnectionWithPlugin(
+  connection: ReplayConnectionInput,
+  policy: PluginReplayPolicy = readPluginReplayPolicy(),
+): boolean {
+  if (policy.blockedSlugs.size > 0) {
     const slug = (connectionSourceSlug(connection) || "").toLowerCase();
-    if (slug && blockedSlugs.includes(slug)) return true;
+    if (slug && policy.blockedSlugs.has(slug)) return true;
   }
-  const blockedHosts = parseCsvAttribute(PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE);
-  if (blockedHosts.length > 0) {
+  if (policy.blockedHosts.length > 0) {
     const transport = connection.transportConfig ?? {};
     if (
-      matchesPluginGatewayHost(transport.url, blockedHosts)
-      || matchesPluginGatewayHost(transport.serverUrl, blockedHosts)
+      matchesPluginGatewayHost(transport.url, policy.blockedHosts)
+      || matchesPluginGatewayHost(transport.serverUrl, policy.blockedHosts)
     ) {
       return true;
     }
