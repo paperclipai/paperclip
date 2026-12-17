@@ -8,20 +8,84 @@ import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
 const PLAN_DOCUMENT_STALE_TIME_MS = 30_000;
+const MAX_CACHED_ISSUE_ALIASES = 512;
+const ISSUE_DETAIL_QUERY_PREFIX = queryKeys.issues.detail("").slice(0, -1);
+
+const knownIssueAliasesByClient = new WeakMap<QueryClient, Map<string, string>>();
+
+function getAliasMap(queryClient: QueryClient): Map<string, string> {
+  let map = knownIssueAliasesByClient.get(queryClient);
+  if (!map) {
+    map = new Map();
+    knownIssueAliasesByClient.set(queryClient, map);
+  }
+  return map;
+}
+
+function recordIssueAlias(queryClient: QueryClient, id?: string, identifier?: string) {
+  if (!id || !identifier || id === identifier) return;
+  const map = getAliasMap(queryClient);
+  map.delete(id);
+  map.set(id, identifier);
+  map.delete(identifier);
+  map.set(identifier, id);
+  while (map.size > MAX_CACHED_ISSUE_ALIASES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function readIssueRefs(value: unknown): { id?: string; identifier?: string } | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const id = typeof record.id === "string" && record.id ? record.id : undefined;
+  const identifier = typeof record.identifier === "string" && record.identifier ? record.identifier : undefined;
+  return id || identifier ? { id, identifier } : null;
+}
 
 /**
- * Collect the issue's known refs (id and identifier) via direct O(1) cache key
- * lookups so callers never scan the full query cache while rendering.
+ * Collect the issue's known refs (id and identifier). Direct O(1) cache key
+ * and per-client alias lookups run first so hot renders and cache notifications
+ * with many cached issues never repeat full-cache scans. When a caller passes a
+ * UUID while detail is cached only under the issue identifier (or vice versa),
+ * a one-time fallback scans cached detail entries and memoizes the alias pair.
  */
 function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string> {
   const refs = new Set<string>([issueId]);
-  for (const key of [
-    queryKeys.issues.detail(issueId),
-    [...queryKeys.issues.detail(issueId), "core"],
-  ]) {
-    const data = queryClient.getQueryData<Pick<Issue, "id" | "identifier">>(key);
-    if (typeof data?.id === "string" && data.id) refs.add(data.id);
-    if (typeof data?.identifier === "string" && data.identifier) refs.add(data.identifier);
+  const cachedAlias = knownIssueAliasesByClient.get(queryClient)?.get(issueId);
+  if (cachedAlias) refs.add(cachedAlias);
+
+  let hasDirectMatch = Boolean(cachedAlias);
+  for (const ref of Array.from(refs)) {
+    for (const key of [
+      queryKeys.issues.detail(ref),
+      [...queryKeys.issues.detail(ref), "core"],
+    ]) {
+      const state = queryClient.getQueryState(key);
+      if (!state) continue;
+      if (state.fetchStatus === "fetching") hasDirectMatch = true;
+      const parsed = readIssueRefs(state.data);
+      if (!parsed) continue;
+      if (parsed.id) {
+        refs.add(parsed.id);
+        hasDirectMatch = true;
+      }
+      if (parsed.identifier) {
+        refs.add(parsed.identifier);
+        hasDirectMatch = true;
+      }
+      recordIssueAlias(queryClient, parsed.id, parsed.identifier);
+    }
+  }
+  if (!hasDirectMatch) {
+    for (const query of queryClient.getQueryCache().findAll({ queryKey: ISSUE_DETAIL_QUERY_PREFIX })) {
+      const parsed = readIssueRefs(query.state.data);
+      if (!parsed || (parsed.id !== issueId && parsed.identifier !== issueId)) continue;
+      if (parsed.id) refs.add(parsed.id);
+      if (parsed.identifier) refs.add(parsed.identifier);
+      recordIssueAlias(queryClient, parsed.id, parsed.identifier);
+    }
   }
   return refs;
 }
@@ -90,7 +154,10 @@ function hasLiveKnownMissingPlan(
       [...queryKeys.issues.detail(ref), "core"],
     ]) {
       if (!isFreshLiveRead(detailKey)) continue;
-      const cached = queryClient.getQueryData<Pick<Issue, "documentSummaries">>(detailKey);
+      const cached = queryClient.getQueryData<
+        Pick<Issue, "documentSummaries" | "planDocument">
+      >(detailKey);
+      if (cached?.planDocument != null) return false;
       if (!Array.isArray(cached?.documentSummaries)) continue;
       if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
       sawFreshAbsence = true;
