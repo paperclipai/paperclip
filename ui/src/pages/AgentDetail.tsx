@@ -10,7 +10,14 @@ import { findManagedAiHarnessForAgent } from "@/components/ai-connections/manage
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
-import { agentHarnessType, aiRuntimeConnectionBindingSchema, readProviderFailure, runFailureMessage } from "@paperclipai/shared";
+import {
+  AI_PROVIDER_PLUGIN_HARNESSES,
+  agentHarnessType,
+  aiRuntimeConnectionBindingSchema,
+  readProviderFailure,
+  runFailureMessage,
+  type AiRuntimeConnectionBinding,
+} from "@paperclipai/shared";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
 import { InstructionHistory } from "../components/InstructionHistory";
@@ -352,6 +359,39 @@ function agentViewDescription(view: AgentDetailView, name: string): string | nul
   }
 }
 
+const AI_PROVIDER_PLUGIN_HARNESS_SET = new Set<string>(AI_PROVIDER_PLUGIN_HARNESSES);
+const AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS = 30_000;
+
+export function agentDetailHeaderAiAccountsQueryOptions(input: {
+  companyId: string | null | undefined;
+  agentId: string | null | undefined;
+  adapterType: string | null | undefined;
+  adapterConfig?: Record<string, unknown> | null;
+  aiBinding: AiRuntimeConnectionBinding | undefined;
+  isRedirectingToDefaultTab: boolean;
+  listAiConnections?: typeof aiConnectionsApi.list;
+}) {
+  const listAiConnections = input.listAiConnections ?? aiConnectionsApi.list;
+  const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
+  const canMatchManagedHarness = Boolean(
+    !input.isRedirectingToDefaultTab
+    && input.companyId
+    && input.agentId
+    && harnessType
+    && AI_PROVIDER_PLUGIN_HARNESS_SET.has(harnessType)
+    && input.aiBinding
+    && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
+    && input.aiBinding.method === "api_key",
+  );
+  return {
+    queryKey: ["ai-connections", input.companyId ?? "__none__"] as const,
+    queryFn: () => listAiConnections(input.companyId!),
+    enabled: canMatchManagedHarness,
+    staleTime: AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
 export function AgentDetail() {
   const { companyPrefix, agentId, tab: urlTab, runId: urlRunId } = useParams<{
     companyPrefix?: string;
@@ -539,19 +579,16 @@ export function AgentDetail() {
     () => aiRuntimeConnectionBindingSchema.safeParse(asRecord(agent?.runtimeConfig)?.aiConnection).data,
     [agent?.runtimeConfig],
   );
-  const { data: headerAiAccounts } = useQuery({
-    queryKey: resolvedAgentId
-      ? ["ai-connections", resolvedCompanyId, resolvedAgentId]
-      : ["ai-connections", resolvedCompanyId],
-    queryFn: () => aiConnectionsApi.list(resolvedCompanyId!, resolvedAgentId ?? undefined),
-    enabled: Boolean(
-      resolvedCompanyId
-      && agentAiBinding
-      && (agentAiBinding.mode === "shared" || agentAiBinding.mode === "delegated"),
-    ),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: headerAiAccounts } = useQuery(
+    agentDetailHeaderAiAccountsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      adapterType: agent?.adapterType,
+      adapterConfig: asRecord(agent?.adapterConfig),
+      aiBinding: agentAiBinding,
+      isRedirectingToDefaultTab,
+    }),
+  );
   const headerManagedHarness = useMemo(
     () =>
       agent
