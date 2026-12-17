@@ -10,7 +10,7 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { REDACTED_EVENT_VALUE, sanitizeRecord } from "../redaction.js";
 import { normalizeAgentPermissions } from "./agent-permissions.js";
-import type { AgentReportingChainRow } from "./agent-reporting-chain.js";
+import { agentReportingChainJsonbSubquery, type AgentReportingChainRow } from "./agent-reporting-chain.js";
 import { builtInAgentMarkersEqual, readBuiltInAgentMarker } from "./built-in-agent-metadata.js";
 
 export function hashToken(token: string) {
@@ -457,50 +457,7 @@ export function agentRecordQueries(db: Db) {
     const result = await db
       .select({
         agent: agents,
-        reportingChain: sql<AgentReportingChainRow[] | string>`(
-          with recursive chain(id, company_id, name, reports_to, status, depth, path) as (
-            select
-              m.id,
-              m.company_id,
-              m.name,
-              m.reports_to,
-              m.status,
-              1,
-              array[m.id]
-            from (values (1)) as _seed
-            inner join ${agents} m
-              on m.company_id = ${outerCompanyId}
-             and m.id = ${outerReportsTo}
-            union all
-            select
-              m.id,
-              m.company_id,
-              m.name,
-              m.reports_to,
-              m.status,
-              c.depth + 1,
-              c.path || m.id
-            from chain c
-            inner join ${agents} m
-              on m.company_id = c.company_id
-             and m.id = c.reports_to
-             and not (m.id = any(c.path))
-          )
-          select coalesce(
-            jsonb_agg(
-              jsonb_build_object(
-                'id', chain.id::text,
-                'companyId', chain.company_id::text,
-                'name', chain.name,
-                'reportsTo', chain.reports_to::text,
-                'status', chain.status
-              )
-              order by chain.depth
-            ),
-            '[]'::jsonb
-          )
-          from chain
-        )`.as("reporting_chain"),
+        reportingChain: agentReportingChainJsonbSubquery(outerCompanyId, outerReportsTo).as("reporting_chain"),
         spentMonthlyCents: sql<number>`(
           select coalesce(sum(ce.cost_cents), 0)::double precision
           from (values (1)) as _spend
