@@ -1,9 +1,14 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import {
+  DiscoveryLoadMoreFooter,
+  useFolderLookupMap,
+  useProgressiveDiscoveryBatch,
+} from "./company-skills-discovery-batching";
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { useEffect, useMemo, useRef, useState, type SVGProps } from "react";
+import { memo, startTransition, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -809,9 +814,10 @@ function SkillCategoryChip({ label }: { label: string }) {
   );
 }
 
-function SkillCard({
+const SkillCard = memo(function SkillCard({
   card,
   folders,
+  foldersById,
   selected = false,
   selectMode = false,
   showFolderBadge = false,
@@ -823,6 +829,7 @@ function SkillCard({
 }: {
   card: DiscoveryCard;
   folders?: FolderListItem[];
+  foldersById?: ReadonlyMap<string, FolderListItem>;
   selected?: boolean;
   selectMode?: boolean;
   /** Show the card's folder so search results reveal where an item lives (user story 5). */
@@ -833,13 +840,24 @@ function SkillCard({
   onCreateFolderAndMove?: (card: DiscoveryCard) => void;
   onOpenMove?: (card: DiscoveryCard) => void;
 }) {
-  const badgeFolder = showFolderBadge && card.installed
-    ? (card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null)
-    : undefined;
-  const cardFolder = card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const cardFolder = card.folderId
+    ? (foldersById ? foldersById.get(card.folderId) ?? null : folders?.find((folder) => folder.id === card.folderId) ?? null)
+    : null;
+  const badgeFolder = showFolderBadge && card.installed ? cardFolder : undefined;
   const canMove = card.installed
     && !card.required
     && !(cardFolder && isBundledFolder(cardFolder));
+  const summary = useMemo(
+    () =>
+      resolveSkillSummaryText({
+        tagline: card.tagline,
+        description: card.description,
+        key: card.key,
+        name: card.name,
+      }) ?? "",
+    [card.tagline, card.description, card.key, card.name],
+  );
   return (
     <div
       onClick={() => onOpen(card)}
@@ -855,7 +873,7 @@ function SkillCard({
       className={cn(
         // Quiet interactive-card affordance (DECISION-SHEET: one recipe for
         // clickable cards): pointer cursor, border darkens, slight lift.
-        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:auto_var(--sz-11_5rem)]",
         card.required && "bg-muted/30",
       )}
     >
@@ -894,7 +912,7 @@ function SkillCard({
           );
         })()}
         {canMove && folders && onMove && onCreateFolderAndMove ? (
-          <DropdownMenu>
+          <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
             <DropdownMenuTrigger asChild>
               <Button
                 variant="ghost"
@@ -906,23 +924,25 @@ function SkillCard({
                 <MoreHorizontal className="h-4 w-4" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
-              {onOpenMove ? (
-                <>
-                  <DropdownMenuItem onSelect={() => onOpenMove(card)}>
-                    <FolderInput className="h-3.5 w-3.5" />
-                    Move to folder…
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </>
-              ) : null}
-              <MoveToMenu
-                folders={folders}
-                currentFolderId={card.folderId}
-                onMove={(folderId) => onMove(card, folderId)}
-                onCreateAndMove={() => onCreateFolderAndMove(card)}
-              />
-            </DropdownMenuContent>
+            {menuOpen ? (
+              <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+                {onOpenMove ? (
+                  <>
+                    <DropdownMenuItem onSelect={() => onOpenMove(card)}>
+                      <FolderInput className="h-3.5 w-3.5" />
+                      Move to folder…
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                  </>
+                ) : null}
+                <MoveToMenu
+                  folders={folders}
+                  currentFolderId={card.folderId}
+                  onMove={(folderId) => onMove(card, folderId)}
+                  onCreateAndMove={() => onCreateFolderAndMove(card)}
+                />
+              </DropdownMenuContent>
+            ) : null}
           </DropdownMenu>
         ) : null}
       </div>
@@ -936,12 +956,7 @@ function SkillCard({
 
       {/* Always reserve two lines so cards line up even without a description. */}
       <p className="mt-2 line-clamp-2 min-h-8 text-xs text-muted-foreground">
-        {resolveSkillSummaryText({
-          tagline: card.tagline,
-          description: card.description,
-          key: card.key,
-          name: card.name,
-        }) ?? ""}
+        {summary}
       </p>
 
       <div className="mt-auto pt-3">
@@ -980,7 +995,7 @@ function SkillCard({
       </div>
     </div>
   );
-}
+});
 
 export type DiscoveryCategory = { slug: string; count: number };
 
@@ -1156,11 +1171,21 @@ export function DiscoveryGrid({
   const showFolderRail = Boolean(
     folderResult && folderResult.folders.length > 0 && onFolderSelect && folderActionsReady,
   );
+  const foldersById = useFolderLookupMap(folderResult?.folders);
+  const selectedSkillIdSet = useMemo(() => new Set(selectedSkillIds), [selectedSkillIds]);
+  const batchResetKey = `${tab}\0${sourceBadgeFilter}\0${activeCategory ?? ""}\0${search}\0${sort}\0${folderSelection}`;
+  const {
+    visibleItems: visibleCards,
+    remainingCount,
+    gridRef,
+    setLoadMoreEl,
+    handleManualShowMore,
+  } = useProgressiveDiscoveryBatch(sourceFilteredCards, batchResetKey);
   const activeProjectFolder = useMemo(() => {
     if (!folderResult || folderSelection === "all" || folderSelection === "unfiled") return null;
-    const folder = folderResult.folders.find((candidate) => candidate.id === folderSelection);
+    const folder = foldersById.get(folderSelection);
     return folder?.systemKey?.startsWith("project:") ? folder : null;
-  }, [folderResult, folderSelection]);
+  }, [folderResult, folderSelection, foldersById]);
   const activeProjectId = activeProjectFolder?.systemKey?.slice("project:".length) || null;
 
   return (
@@ -1470,13 +1495,14 @@ export function DiscoveryGrid({
                 {sourceFilteredCards.length} {sourceFilteredCards.length === 1 ? "skill" : "skills"}
                 {activeCategory ? <span className="capitalize"> · {activeCategory}</span> : null}
               </p>
-              <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]">
-                {sourceFilteredCards.map((card) => (
+              <div ref={gridRef} className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]">
+                {visibleCards.map((card) => (
                   <SkillCard
                     key={card.key}
                     card={card}
                     folders={folderResult?.folders}
-                    selected={selectedSkillIds.includes(card.skillId ?? "")}
+                    foldersById={foldersById}
+                    selected={Boolean(card.skillId && selectedSkillIdSet.has(card.skillId))}
                     selectMode={selectMode}
                     showFolderBadge={Boolean(folderResult && search.trim())}
                     onOpen={onOpenCard}
@@ -1487,6 +1513,11 @@ export function DiscoveryGrid({
                   />
                 ))}
               </div>
+              <DiscoveryLoadMoreFooter
+                remainingCount={remainingCount}
+                sentinelRef={setLoadMoreEl}
+                onShowMore={handleManualShowMore}
+              />
             </>
           )}
         </div>
@@ -4159,7 +4190,9 @@ export function CompanySkills() {
   }, [discoveryTab, discoverySearch, discoveryCategory, sourceFilter, discoverySort]);
 
   function setDiscoveryTab(tab: DiscoveryTab) {
-    setSearchParams((current) => withDiscoveryTab(current, tab));
+    startTransition(() => {
+      setSearchParams((current) => withDiscoveryTab(current, tab));
+    });
   }
 
   function setFolderSelection(selection: FolderSelection) {

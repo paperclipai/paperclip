@@ -1,4 +1,10 @@
 import { CatalogTile } from "@/components/CatalogTile";
+import {
+  DiscoveryLoadMoreFooter,
+  INITIAL_VISIBLE_CARDS,
+  useFolderLookupMap,
+  useProgressiveDiscoveryBatch,
+} from "./company-skills-discovery-batching";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { SkillsNavigationTabs } from "@/components/skill-studio/SkillsNavigationTabs";
 import { SkillsToolbar, type DiscoverySort } from "@/components/skill-studio/SkillsToolbar";
@@ -1047,7 +1053,7 @@ const SkillCard = memo(function SkillCard({
   );
 });
 
-export const INITIAL_VISIBLE_CARDS = 48;
+export { INITIAL_VISIBLE_CARDS };
 
 export type DiscoveryCategory = { slug: string; count: number };
 
@@ -1248,71 +1254,16 @@ export function DiscoveryGrid({
   const showFolderRail = Boolean(
     showBrowseRails && folderResult && folderResult.folders.length > 0 && onFolderSelect && folderActionsReady,
   );
-  const foldersById = useMemo<ReadonlyMap<string, FolderListItem>>(() => {
-    const map = new Map<string, FolderListItem>();
-    for (const folder of folderResult?.folders ?? []) {
-      map.set(folder.id, folder);
-    }
-    return map;
-  }, [folderResult?.folders]);
+  const foldersById = useFolderLookupMap(folderResult?.folders);
   const selectedSkillIdSet = useMemo(() => new Set(selectedSkillIds), [selectedSkillIds]);
   const batchResetKey = `${collectionView ?? ""}\0${tab}\0${sourceBadgeFilter}\0${activeCategory ?? ""}\0${search}\0${sort}\0${folderSelection}`;
-  const [visibleBatch, setVisibleBatch] = useState<{ key: string; count: number }>(() => ({
-    key: batchResetKey,
-    count: INITIAL_VISIBLE_CARDS,
-  }));
-  const gridRef = useRef<HTMLDivElement | null>(null);
-  const focusNextCardIndexRef = useRef<number | null>(null);
-  useEffect(() => {
-    focusNextCardIndexRef.current = null;
-    setVisibleBatch((current) =>
-      current.key === batchResetKey && current.count === INITIAL_VISIBLE_CARDS
-        ? current
-        : { key: batchResetKey, count: INITIAL_VISIBLE_CARDS },
-    );
-  }, [batchResetKey]);
-  const visibleCount = visibleBatch.key === batchResetKey ? visibleBatch.count : INITIAL_VISIBLE_CARDS;
-  const showMoreCards = useCallback(() => {
-    setVisibleBatch((current) => ({
-      key: batchResetKey,
-      count: (current.key === batchResetKey ? current.count : INITIAL_VISIBLE_CARDS) + INITIAL_VISIBLE_CARDS,
-    }));
-  }, [batchResetKey]);
-  const visibleCards = useMemo(
-    () => sourceFilteredCards.slice(0, visibleCount),
-    [sourceFilteredCards, visibleCount],
-  );
-  const remainingCount = Math.max(0, sourceFilteredCards.length - visibleCards.length);
-  const handleManualShowMore = useCallback(() => {
-    focusNextCardIndexRef.current = visibleCards.length;
-    showMoreCards();
-  }, [showMoreCards, visibleCards.length]);
-  useEffect(() => {
-    const targetIndex = focusNextCardIndexRef.current;
-    if (targetIndex === null || visibleCards.length <= targetIndex) return;
-    focusNextCardIndexRef.current = null;
-    const cardEl = gridRef.current?.children.item(targetIndex) as HTMLElement | null;
-    if (!cardEl) return;
-    const focusTarget = cardEl.matches('button, [tabindex="0"]')
-      ? cardEl
-      : cardEl.querySelector<HTMLElement>('button, [tabindex="0"]');
-    focusTarget?.focus();
-  }, [visibleCards.length]);
-  const [loadMoreEl, setLoadMoreEl] = useState<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (remainingCount <= 0 || !loadMoreEl) return;
-    if (typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          showMoreCards();
-        }
-      },
-      { rootMargin: "400px 0px" },
-    );
-    observer.observe(loadMoreEl);
-    return () => observer.disconnect();
-  }, [loadMoreEl, remainingCount, showMoreCards]);
+  const {
+    visibleItems: visibleCards,
+    remainingCount,
+    gridRef,
+    setLoadMoreEl,
+    handleManualShowMore,
+  } = useProgressiveDiscoveryBatch(sourceFilteredCards, batchResetKey);
   const activeProjectFolder = useMemo(() => {
     if (!folderResult || folderSelection === "all" || folderSelection === "unfiled") return null;
     const folder = foldersById.get(folderSelection);
@@ -1527,18 +1478,11 @@ export function DiscoveryGrid({
                   />
                 ))}
               </div>
-              {remainingCount > 0 ? (
-                <div ref={setLoadMoreEl} className="mt-6 flex justify-center">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleManualShowMore}
-                  >
-                    Show more ({remainingCount} remaining)
-                  </Button>
-                </div>
-              ) : null}
+              <DiscoveryLoadMoreFooter
+                remainingCount={remainingCount}
+                sentinelRef={setLoadMoreEl}
+                onShowMore={handleManualShowMore}
+              />
             </>
           )}
         </div>
