@@ -131,7 +131,12 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     }
     return topTaskTargets(orderedConversationChats(), (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
   }, [chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
-  usePreloadTaskChats(companyId, preloadTargets, Boolean(companyId && chats.isSuccess && preloadTargets.length > 0));
+  usePreloadTaskChats(
+    companyId,
+    preloadTargets,
+    Boolean(companyId && chats.isSuccess && preloadTargets.length > 0),
+    { cooldownScope: "agent-conversations" },
+  );
 
   const agentByEncodedRef = useMemo(
     () =>

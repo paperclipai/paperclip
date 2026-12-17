@@ -2,13 +2,14 @@ import { useEffect, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   CHAT_BOOTSTRAP_PRELOAD_LIMIT,
+  hasBackgroundChatBootstrapWork,
   scheduleBackgroundIssueChatBootstrap,
   type ChatBootstrapTarget,
 } from "@/lib/issue-chat-bootstrap";
-import { hasFreshIssueChatFirstFrame } from "@/lib/issueChatBootstrapCache";
 import { queryKeys } from "@/lib/queryKeys";
 
 export const TASK_LIST_PRELOAD_COOLDOWN_MS = 60_000;
+const DEFAULT_PRELOAD_COOLDOWN_SCOPE = "task-list";
 
 const companyCooldownByClient = new WeakMap<QueryClient, Map<string, number>>();
 
@@ -26,58 +27,34 @@ function sessionAccountKey(queryClient: QueryClient): string {
   return typeof session?.user?.id === "string" ? session.user.id : "";
 }
 
-function companyCooldownKey(account: string, companyId: string): string {
-  return `${account}:${companyId}`;
-}
-
-function targetRefsOf(target: ChatBootstrapTarget): string[] {
-  if (typeof target === "string") return target ? [target] : [];
-  const refs: string[] = [];
-  if (target.id) refs.push(target.id);
-  if (target.identifier && target.identifier.trim().toLowerCase() !== target.id.trim().toLowerCase()) {
-    refs.push(target.identifier);
-  }
-  return refs;
+function companyCooldownKey(account: string, companyId: string, scope: string): string {
+  return `${account}:${companyId}:${scope}`;
 }
 
 function isCompanyOnPreloadCooldown(
   queryClient: QueryClient,
   companyId: string,
+  scope: string,
   now: number,
 ): boolean {
   const map = companyCooldownByClient.get(queryClient);
   if (!map) return false;
   const account = sessionAccountKey(queryClient);
-  const at = map.get(companyCooldownKey(account, companyId));
+  const at = map.get(companyCooldownKey(account, companyId, scope));
   return at !== undefined && now - at < TASK_LIST_PRELOAD_COOLDOWN_MS;
-}
-
-function filterColdTargets(
-  queryClient: QueryClient,
-  targets: readonly ChatBootstrapTarget[],
-  now: number,
-): ChatBootstrapTarget[] {
-  const result: ChatBootstrapTarget[] = [];
-  for (const target of targets) {
-    const refs = targetRefsOf(target);
-    if (refs.length === 0) continue;
-    if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) continue;
-    result.push(target);
-    if (result.length >= CHAT_BOOTSTRAP_PRELOAD_LIMIT) break;
-  }
-  return result;
 }
 
 function recordCompanyPreloadCooldown(
   queryClient: QueryClient,
   companyId: string,
+  scope: string,
   now: number,
 ): void {
   const map = getCompanyCooldownMap(queryClient);
   for (const [key, at] of map) {
     if (now - at >= TASK_LIST_PRELOAD_COOLDOWN_MS) map.delete(key);
   }
-  map.set(companyCooldownKey(sessionAccountKey(queryClient), companyId), now);
+  map.set(companyCooldownKey(sessionAccountKey(queryClient), companyId, scope), now);
 }
 
 /**
@@ -139,51 +116,64 @@ export function usePreloadTaskChats(
   companyId: string | null | undefined,
   targets: readonly ChatBootstrapTarget[],
   ready: boolean,
+  options?: { cooldownScope?: string },
 ) {
   const queryClient = useQueryClient();
+  const cooldownScope = options?.cooldownScope ?? DEFAULT_PRELOAD_COOLDOWN_SCOPE;
   const hasTargets = targets.length > 0;
   const latestTargets = useRef(targets);
   latestTargets.current = targets;
-  const scheduledRef = useRef<{ companyId: string; queryClient: QueryClient } | null>(null);
+  const scheduledRef = useRef<{ companyId: string; queryClient: QueryClient; cooldownScope: string } | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const prev = scheduledRef.current;
-    if (prev && (prev.companyId !== (companyId ?? null) || prev.queryClient !== queryClient)) {
+    if (
+      prev &&
+      (prev.companyId !== (companyId ?? null) ||
+        prev.queryClient !== queryClient ||
+        prev.cooldownScope !== cooldownScope)
+    ) {
       cleanupRef.current?.();
       cleanupRef.current = null;
       scheduledRef.current = null;
     }
     if (!ready || !companyId || !hasTargets || typeof window.requestAnimationFrame !== "function") return;
-    if (scheduledRef.current?.companyId === companyId && scheduledRef.current?.queryClient === queryClient) {
+    if (
+      scheduledRef.current?.companyId === companyId &&
+      scheduledRef.current?.queryClient === queryClient &&
+      scheduledRef.current?.cooldownScope === cooldownScope
+    ) {
       return;
     }
     const now = Date.now();
-    if (isCompanyOnPreloadCooldown(queryClient, companyId, now)) {
-      scheduledRef.current = { companyId, queryClient };
+    if (isCompanyOnPreloadCooldown(queryClient, companyId, cooldownScope, now)) {
+      scheduledRef.current = { companyId, queryClient, cooldownScope };
       return;
     }
-    if (filterColdTargets(queryClient, latestTargets.current, now).length === 0) {
-      scheduledRef.current = { companyId, queryClient };
+    const initialSlice = latestTargets.current.slice(0, CHAT_BOOTSTRAP_PRELOAD_LIMIT);
+    if (!hasBackgroundChatBootstrapWork(queryClient, initialSlice)) {
+      scheduledRef.current = { companyId, queryClient, cooldownScope };
       return;
     }
-    scheduledRef.current = { companyId, queryClient };
+    scheduledRef.current = { companyId, queryClient, cooldownScope };
     cleanupRef.current = scheduleBackgroundIssueChatBootstrap(queryClient, {
       companyId,
       priority: "page",
       getTargets: () => {
         const settleNow = Date.now();
-        if (isCompanyOnPreloadCooldown(queryClient, companyId, settleNow)) {
+        if (isCompanyOnPreloadCooldown(queryClient, companyId, cooldownScope, settleNow)) {
           return [];
         }
-        const needed = filterColdTargets(queryClient, latestTargets.current, settleNow);
-        if (needed.length > 0) {
-          recordCompanyPreloadCooldown(queryClient, companyId, settleNow);
+        const candidates = latestTargets.current.slice(0, CHAT_BOOTSTRAP_PRELOAD_LIMIT);
+        if (!hasBackgroundChatBootstrapWork(queryClient, candidates)) {
+          return [];
         }
-        return needed;
+        recordCompanyPreloadCooldown(queryClient, companyId, cooldownScope, settleNow);
+        return candidates;
       },
     });
-  }, [companyId, hasTargets, queryClient, ready]);
+  }, [companyId, cooldownScope, hasTargets, queryClient, ready]);
 
   useEffect(() => {
     return () => {

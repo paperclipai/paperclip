@@ -512,6 +512,81 @@ describe("useRecentTaskOpenWarmup", () => {
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(unrequestedPageIds);
   });
 
+  it("isolates usePreloadTaskChats cooldown by cooldownScope so agent conversations still warm within 60s of Tasks", async () => {
+    function TasksList() {
+      usePreloadTaskChats("company-1", tasks(10), true);
+      return null;
+    }
+    function ConversationsSidebar() {
+      usePreloadTaskChats("company-1", tasks(20).slice(10), true, { cooldownScope: "agent-conversations" });
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TasksList />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConversationsSidebar />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(tasks(20).slice(10).map((t) => t.id));
+  });
+
+  it("does not record a fresh cooldown when remounting after 60s with tasks still covered by the 5-minute background warm latch", async () => {
+    function AllTasksList({ listTasks }: { listTasks: RecentTaskOpenWarmupTask[] }) {
+      usePreloadTaskChats("company-1", listTasks, true);
+      return null;
+    }
+    function MineTasksList({ listTasks }: { listTasks: RecentTaskOpenWarmupTask[] }) {
+      usePreloadTaskChats("company-1", listTasks, true);
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AllTasksList listTasks={tasks(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.now() + 61_000);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AllTasksList listTasks={tasks(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MineTasksList listTasks={tasks(20).slice(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(tasks(20).slice(10).map((t) => t.id));
+  });
+
   it("does not re-fire sidebar Recents chat-bootstrap on route/tab hops when companyId, userId, and topTasksKey are unchanged", async () => {
     const recentTasks = tasks(10);
     const pageTasks = tasks(20).slice(10);
