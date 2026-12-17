@@ -31,6 +31,13 @@ afterEach(async () => {
 });
 
 describe("local process sandbox", () => {
+  it.runIf(process.platform === "linux")("classifies unsynchronized writable paths as configuration failures", async () => {
+    await expect(buildLocalProcessSandboxSpawnTarget({
+      executable: process.execPath, args: [], cwd: "/workspace",
+      options: { workspaceDir: "/workspace", filesystemScope: "workspace",
+        extraPaths: [{ path: "/outside", access: "rw" }] },
+    })).rejects.toMatchObject({ code: "sandbox_configuration_invalid" });
+  });
   it.runIf(process.platform !== "linux")("rejects sandbox scopes on unsupported hosts", async () => {
     await expect(buildLocalProcessSandboxSpawnTarget({
       executable: process.execPath, args: ["-e", "process.exit(0)"], cwd: process.cwd(),

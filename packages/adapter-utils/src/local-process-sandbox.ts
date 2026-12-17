@@ -7,6 +7,15 @@ import path from "node:path";
 export type LocalProcessSandboxAccess = "ro" | "rw";
 export type LocalProcessNetworkScope = "deny" | "allowlist";
 
+export class LocalProcessSandboxConfigurationError extends Error {
+  readonly code = "sandbox_configuration_invalid";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "LocalProcessSandboxConfigurationError";
+  }
+}
+
 export interface LocalProcessSandboxPath {
   path: string;
   access: LocalProcessSandboxAccess;
@@ -372,7 +381,7 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
         return !relative.startsWith("..") && !path.isAbsolute(relative);
       });
       if (!synchronized && !restored) {
-        throw new Error(
+        throw new LocalProcessSandboxConfigurationError(
           `Writable sandbox path "${normalizedExtraPath}" is outside synchronized workspace "${workspaceDir}" and has no outbound restore mapping.`,
         );
       }
