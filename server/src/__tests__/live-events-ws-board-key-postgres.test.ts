@@ -190,9 +190,10 @@ describe("live-events websocket with board API keys", () => {
 
   it("still accepts an agent key", async () => {
     const companyId = await seedCompany();
+    const userId = await seedUser([companyId]);
     const [agent] = await db.insert(agents).values({ companyId, name: "Agent", adapterType: "process" }).returning();
     const token = createAgentApiToken();
-    await db.insert(agentApiKeys).values({ agentId: agent.id, companyId, name: "agent", keyHash: hashBearerToken(token) });
+    await db.insert(agentApiKeys).values({ agentId: agent.id, companyId, name: "agent", keyHash: hashBearerToken(token), responsibleUserId: userId });
 
     const { messages, outcome } = connect(companyId, token);
 
