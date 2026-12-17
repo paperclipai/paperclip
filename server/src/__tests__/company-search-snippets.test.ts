@@ -249,4 +249,88 @@ describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
     expect(planText).toContain("Unique");
     expect(planText).not.toContain("Function Scan");
   });
+
+  it("falls back to full body when a Markdown link URL hides a later visible match beyond the SQL window", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 4, "Neutral link task");
+
+    const filler = "ordinary paragraph text without match ".repeat(140);
+    const longDocBody = `See [docs](https://example.com/hidden_url_needle) first. ${filler}Visible hit for hidden_url_needle near the end.`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Link Spec",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "link-spec",
+    });
+
+    const queryText = "hidden_url_needle";
+    const parsedSearch = parseTaskSearch(queryText);
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "Link Spec",
+      `Link Spec ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+    expect(result.snippets[0]?.highlights.length).toBeGreaterThan(0);
+  });
+
+  it("preserves substring token coverage parity for short terms when ranking comment vs document evidence", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 5, "API rollout task");
+
+    const docId = randomUUID();
+    const longDocBody = `Deploy through Capistrano for release automation. ${"padding words ".repeat(350)}`;
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Release Guide",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "deploy-doc",
+    });
+
+    await db.insert(issueComments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      body: "Deploy notes for the rollout.",
+    });
+
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: "api deploy", scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    expect(result.snippets[0]?.field).toBe("document");
+    expect(result.snippets[0]?.label).toBe("Release Guide");
+    expect(result.href).toContain("#document-deploy-doc");
+  });
 });

@@ -247,6 +247,7 @@ export interface RecordDetailContentProps {
     | (Pick<RecordDatabase, "id" | "path" | "name"> &
         Partial<Pick<RecordDatabase, "accessMode" | "effectivePermissions">>)
     | null;
+  databaseLoading?: boolean;
   columns: readonly RecordColumn[];
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
@@ -285,6 +286,7 @@ export function RecordDetailContent({
   companyId,
   record,
   database,
+  databaseLoading = false,
   columns,
   userLabels,
   agentLabels,
@@ -307,7 +309,7 @@ export function RecordDetailContent({
   onRestoreDocumentRevision,
   onToggleArchive,
 }: RecordDetailContentProps) {
-  usePageContentReady(Boolean(database), null, { enabled: mode === "page" });
+  usePageContentReady(Boolean(database) || !databaseLoading, null, { enabled: mode === "page" });
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);

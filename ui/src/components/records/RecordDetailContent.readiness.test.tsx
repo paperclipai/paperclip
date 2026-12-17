@@ -151,7 +151,7 @@ describe("RecordDetailContent page content readiness", () => {
   }
 
   it("signals page content readiness in page mode as soon as record and database schema are available", () => {
-    const renderWith = (database: typeof DATABASE | null) => {
+    const renderWith = (database: typeof DATABASE | null, databaseLoading: boolean) => {
       act(() => {
         root.render(
           <QueryClientProvider client={queryClient}>
@@ -161,6 +161,7 @@ describe("RecordDetailContent page content readiness", () => {
                 companyId="company-1"
                 record={RECORD}
                 database={database}
+                databaseLoading={databaseLoading}
                 columns={database ? COLUMNS : []}
                 onUpdateTitle={noop}
                 onUpdateProperty={noop}
@@ -176,7 +177,7 @@ describe("RecordDetailContent page content readiness", () => {
       });
     };
 
-    renderWith(null);
+    renderWith(null, true);
     expect(readPageContentGates()).toEqual({
       blockingCount: 0,
       contentCount: 1,
@@ -184,7 +185,41 @@ describe("RecordDetailContent page content readiness", () => {
       lastContentReadyAt: null,
     });
 
-    renderWith(DATABASE);
+    renderWith(DATABASE, false);
+    flushFrame();
+    flushFrame();
+
+    const readySnapshot = readPageContentGates();
+    expect(readySnapshot.contentCount).toBe(1);
+    expect(readySnapshot.pendingContentCount).toBe(0);
+    expect(typeof readySnapshot.lastContentReadyAt).toBe("number");
+  });
+
+  it("releases the page content gate when the database query settles with an error", () => {
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <RecordDetailContent
+              mode="page"
+              companyId="company-1"
+              record={RECORD}
+              database={null}
+              databaseLoading={false}
+              columns={[]}
+              onUpdateTitle={noop}
+              onUpdateProperty={noop}
+              onLinkRelation={noop}
+              onLinkTask={noop}
+              onUnlinkTask={noop}
+              onSaveDocumentBody={noop}
+              onToggleArchive={noop}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
     flushFrame();
     flushFrame();
 

@@ -1,5 +1,5 @@
-import { sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { documents, issueComments, type Db } from "@paperclipai/db";
 import {
   ISSUE_PRIORITIES,
   type CompanyArtifact,
@@ -210,6 +210,14 @@ function sqlPreviewImageUrlExpr(bodyCol: SQL): SQL {
   `;
 }
 
+function sqlSubstringCoverageExpr(textExpr: SQL, tokens: string[]): SQL {
+  if (tokens.length === 0) return sql`0::int`;
+  return sql`(${sql.join(
+    tokens.map((token) => sql`CASE WHEN strpos(lower(${textExpr}), ${token}) > 0 THEN 1 ELSE 0 END`),
+    sql` + `,
+  )})::int`;
+}
+
 export function buildCommentSnippetQuery(
   companyId: string,
   issueIds: string[],
@@ -217,7 +225,7 @@ export function buildCommentSnippetQuery(
   lowerTerms: string[],
 ): SQL {
   const singleToken = taskSearch.tokens.length <= 1;
-  const tokenCoverageExpr = singleToken
+  const rankCoverageExpr = singleToken
     ? sql`1::int`
     : sql`(${sql.join(
       taskSearch.tokens.map((_, index) => sql`CASE WHEN ${taskSearchTermMatch(sql`search_comments.body`, taskSearch, index)} THEN 1 ELSE 0 END`),
@@ -232,17 +240,18 @@ export function buildCommentSnippetQuery(
     : sql`
         search_comments.issue_id,
         CASE WHEN search_comments.body ILIKE ${taskSearch.containsPattern} THEN 0 ELSE 1 END,
-        "commentTokenCoverage" DESC,
+        "commentRankCoverage" DESC,
         search_comments.updated_at DESC,
         search_comments.id DESC
       `;
+  const substringCoverageExpr = sqlSubstringCoverageExpr(sql`coalesce(winner.body, '')`, taskSearch.tokens);
   return sql`
     WITH winner AS (
       SELECT DISTINCT ON (search_comments.issue_id)
         search_comments.issue_id AS "issueId",
         search_comments.id AS "commentId",
         search_comments.body,
-        ${tokenCoverageExpr} AS "commentTokenCoverage"
+        ${rankCoverageExpr} AS "commentRankCoverage"
       FROM issue_comments search_comments
       WHERE search_comments.company_id = ${companyId}
         AND search_comments.issue_id = ANY(${sqlUuidArray(issueIds)})
@@ -254,7 +263,8 @@ export function buildCommentSnippetQuery(
       winner."issueId",
       winner."commentId",
       ${sqlBoundedSnippetExpr(sql`winner.body`, lowerTerms)} AS "commentSnippet",
-      winner."commentTokenCoverage",
+      (winner.body IS NOT NULL AND char_length(winner.body) > ${SNIPPET_SQL_RAW_LIMIT}) AS "commentSnippetTruncated",
+      ${substringCoverageExpr} AS "commentTokenCoverage",
       ${sqlPreviewImageUrlExpr(sql`winner.body`)} AS "commentPreviewImageUrl"
     FROM winner
   `;
@@ -267,7 +277,7 @@ export function buildDocumentSnippetQuery(
   lowerTerms: string[],
 ): SQL {
   const singleToken = taskSearch.tokens.length <= 1;
-  const tokenCoverageExpr = singleToken
+  const rankCoverageExpr = singleToken
     ? sql`1::int`
     : sql`(${sql.join(
       taskSearch.tokens.map((_, index) => sql`CASE WHEN ${taskSearchTermMatch(sql`search_documents.title`, taskSearch, index)} OR ${taskSearchTermMatch(sql`search_documents.latest_body`, taskSearch, index)} THEN 1 ELSE 0 END`),
@@ -287,23 +297,28 @@ export function buildDocumentSnippetQuery(
           WHEN search_documents.latest_body ILIKE ${taskSearch.containsPattern} THEN 1
           ELSE 2
         END,
-        "documentTokenCoverage" DESC,
+        "documentRankCoverage" DESC,
         search_documents.updated_at DESC,
         search_documents.id DESC
       `;
   const titleMatchExpr = lowerTerms.length === 0
     ? sql`false`
     : sql`(${sql.join(lowerTerms.map((term) => sql`strpos(lower(coalesce(winner.title, '')), ${term}) > 0`), sql` OR `)})`;
+  const substringCoverageExpr = sqlSubstringCoverageExpr(
+    sql`coalesce(winner.title, '') || ' ' || coalesce(winner.latest_body, '')`,
+    taskSearch.tokens,
+  );
 
   return sql`
     WITH winner AS (
       SELECT DISTINCT ON (search_issue_documents.issue_id)
         search_issue_documents.issue_id AS "issueId",
         search_issue_documents.key AS "documentKey",
+        search_documents.id AS "documentId",
         search_documents.title AS "documentTitle",
         search_documents.title,
         search_documents.latest_body,
-        ${tokenCoverageExpr} AS "documentTokenCoverage"
+        ${rankCoverageExpr} AS "documentRankCoverage"
       FROM issue_documents search_issue_documents
       INNER JOIN documents search_documents
         ON search_documents.id = search_issue_documents.document_id
@@ -318,10 +333,12 @@ export function buildDocumentSnippetQuery(
     )
     SELECT
       winner."issueId",
+      winner."documentId",
       winner."documentKey",
       winner."documentTitle",
       ${sqlBoundedSnippetExpr(sql`winner.latest_body`, lowerTerms, titleMatchExpr)} AS "documentSnippet",
-      winner."documentTokenCoverage",
+      (winner.latest_body IS NOT NULL AND char_length(winner.latest_body) > ${SNIPPET_SQL_RAW_LIMIT}) AS "documentSnippetTruncated",
+      ${substringCoverageExpr} AS "documentTokenCoverage",
       ${sqlPreviewImageUrlExpr(sql`winner.latest_body`)} AS "documentPreviewImageUrl"
     FROM winner
   `;
@@ -355,6 +372,7 @@ export async function enrichIssueSnippets(
           issueId: string;
           commentId: string | null;
           commentSnippet: string | null;
+          commentSnippetTruncated: boolean;
           commentTokenCoverage: number | null;
           commentPreviewImageUrl: string | null;
         }>>)
@@ -362,14 +380,45 @@ export async function enrichIssueSnippets(
     documentIssueIds.length > 0
       ? (db.execute(buildDocumentSnippetQuery(companyId, documentIssueIds, taskSearch, lowerTerms)) as unknown as Promise<Array<{
           issueId: string;
+          documentId: string | null;
           documentKey: string | null;
           documentTitle: string | null;
           documentSnippet: string | null;
+          documentSnippetTruncated: boolean;
           documentTokenCoverage: number | null;
           documentPreviewImageUrl: string | null;
         }>>)
       : Promise.resolve([]),
   ]);
+
+  const fallbackCommentIds = commentRows
+    .filter((row) => row.commentSnippetTruncated && row.commentId && findFirstMatchIndex(plainText(row.commentSnippet), lowerTerms) < 0)
+    .map((row) => row.commentId!);
+  const fallbackDocumentIds = documentRows
+    .filter((row) =>
+      row.documentSnippetTruncated
+      && row.documentId
+      && findFirstMatchIndex(plainText([row.documentTitle, row.documentSnippet].filter(Boolean).join(" ")), lowerTerms) < 0,
+    )
+    .map((row) => row.documentId!);
+
+  const [fallbackComments, fallbackDocuments] = await Promise.all([
+    fallbackCommentIds.length > 0
+      ? db
+        .select({ id: issueComments.id, body: issueComments.body })
+        .from(issueComments)
+        .where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, fallbackCommentIds)))
+      : Promise.resolve([]),
+    fallbackDocumentIds.length > 0
+      ? db
+        .select({ id: documents.id, latestBody: documents.latestBody })
+        .from(documents)
+        .where(and(eq(documents.companyId, companyId), inArray(documents.id, fallbackDocumentIds)))
+      : Promise.resolve([]),
+  ]);
+
+  const fallbackCommentBodyById = new Map(fallbackComments.map((row) => [row.id, row.body]));
+  const fallbackDocumentBodyById = new Map(fallbackDocuments.map((row) => [row.id, row.latestBody]));
 
   const commentByIssueId = new Map(commentRows.map((row) => [row.issueId, row]));
   const documentByIssueId = new Map(documentRows.map((row) => [row.issueId, row]));
@@ -378,15 +427,21 @@ export async function enrichIssueSnippets(
     const comment = commentByIssueId.get(row.id);
     const document = documentByIssueId.get(row.id);
     if (!comment && !document) return row;
+    const commentSnippet = comment?.commentId && fallbackCommentBodyById.has(comment.commentId)
+      ? fallbackCommentBodyById.get(comment.commentId)!
+      : (comment?.commentSnippet ?? row.commentSnippet);
+    const documentSnippet = document?.documentId && fallbackDocumentBodyById.has(document.documentId)
+      ? fallbackDocumentBodyById.get(document.documentId)!
+      : (document?.documentSnippet ?? row.documentSnippet);
     return {
       ...row,
       commentId: comment?.commentId ?? row.commentId,
-      commentSnippet: comment?.commentSnippet ?? row.commentSnippet,
+      commentSnippet,
       commentTokenCoverage: comment?.commentTokenCoverage ?? row.commentTokenCoverage,
       commentPreviewImageUrl: comment?.commentPreviewImageUrl ?? row.commentPreviewImageUrl,
       documentKey: document?.documentKey ?? row.documentKey,
       documentTitle: document?.documentTitle ?? row.documentTitle,
-      documentSnippet: document?.documentSnippet ?? row.documentSnippet,
+      documentSnippet,
       documentTokenCoverage: document?.documentTokenCoverage ?? row.documentTokenCoverage,
       documentPreviewImageUrl: document?.documentPreviewImageUrl ?? row.documentPreviewImageUrl,
     };
