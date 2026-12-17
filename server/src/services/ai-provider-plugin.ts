@@ -114,14 +114,19 @@ export function aiProviderPluginService(
 
     const results = await Promise.all(
       matching.map(async ({ plugin, descriptor }): Promise<AiProviderPluginSummary> => {
+        const base = {
+          pluginKey: plugin.pluginKey,
+          slug: aiProviderPluginSlug(plugin.pluginKey),
+          name: descriptor.name,
+          description: descriptor.description,
+          protocol: descriptor.protocol,
+          ...(descriptor.logoUrl ? { logoUrl: descriptor.logoUrl } : {}),
+          ...(descriptor.darkLogoUrl ? { darkLogoUrl: descriptor.darkLogoUrl } : {}),
+          ...(descriptor.harnesses ? { harnesses: descriptor.harnesses } : {}),
+        };
         if (plugin.status !== "ready") {
           return {
-            pluginKey: plugin.pluginKey,
-            slug: aiProviderPluginSlug(plugin.pluginKey),
-            name: descriptor.name,
-            description: descriptor.description,
-            protocol: descriptor.protocol,
-            ...(descriptor.harnesses ? { harnesses: descriptor.harnesses } : {}),
+            ...base,
             available: false,
             reason: "Enable this AI provider plugin in Plugins.",
             models: [],
@@ -129,12 +134,7 @@ export function aiProviderPluginService(
         }
         if (!workerManager) {
           return {
-            pluginKey: plugin.pluginKey,
-            slug: aiProviderPluginSlug(plugin.pluginKey),
-            name: descriptor.name,
-            description: descriptor.description,
-            protocol: descriptor.protocol,
-            ...(descriptor.harnesses ? { harnesses: descriptor.harnesses } : {}),
+            ...base,
             available: false,
             reason: "The AI provider worker is currently unavailable.",
             models: [],
@@ -142,12 +142,7 @@ export function aiProviderPluginService(
         }
         const catalog = await fetchCatalog(plugin.id);
         return {
-          pluginKey: plugin.pluginKey,
-          slug: aiProviderPluginSlug(plugin.pluginKey),
-          name: descriptor.name,
-          description: descriptor.description,
-          protocol: descriptor.protocol,
-          ...(descriptor.harnesses ? { harnesses: descriptor.harnesses } : {}),
+          ...base,
           available: catalog.available,
           ...(catalog.reason ? { reason: catalog.reason } : {}),
           ...(catalog.defaultModel ? { defaultModel: catalog.defaultModel } : {}),

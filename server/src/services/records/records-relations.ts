@@ -648,7 +648,8 @@ export async function modifyRecordRelationsInTx(params: {
   newlySatisfiedIds?: string[];
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, action, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
+  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, database.id);
 
@@ -779,6 +780,8 @@ export async function modifyRecordRelationsInTx(params: {
     beforeRelations,
     afterRow: updatedRecord,
     activeColumns,
+    afterDocMeta: "unchanged",
+    afterRelations,
   });
   const targetUuids = input.targetRecords.filter((id) => isUuid(id));
   const targetDepRes =
@@ -801,5 +804,6 @@ export async function modifyRecordRelationsInTx(params: {
     recordRow: updatedRecord,
     activeColumns,
     actor,
+    permissionRows,
   });
 }
