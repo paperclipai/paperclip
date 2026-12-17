@@ -1,4 +1,5 @@
-import { and, desc, eq, getTableName, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
@@ -97,57 +98,60 @@ export function conversationDecisionReceiptsService(db: Db) {
   }) {
     const readable = options.readable ?? await issueReadSqlCondition(db, options.actor);
     const includeDirect = options.includeDirect ?? true;
-    const col = (tableName: string, column: { name: string }) =>
-      sql`${sql.identifier(tableName)}.${sql.identifier(column.name)}`;
-    const outerIssueId = col(getTableName(issues), issues.id);
-    const handoffTable = getTableName(chatTaskHandoffs);
-    const handoffCondition: SQL<boolean> = options.verifyLiveConversation
-      ? sql<boolean>`exists (
-          select 1
-          from ${chatTaskHandoffs}
-          inner join ${issues} ${sql.identifier("conversation_issue")}
-            on ${col("conversation_issue", issues.id)} = ${col(handoffTable, chatTaskHandoffs.conversationId)}
-            and ${col("conversation_issue", issues.companyId)} = ${col(handoffTable, chatTaskHandoffs.companyId)}
-          where ${col(handoffTable, chatTaskHandoffs.taskId)} = ${outerIssueId}
-            and ${col(handoffTable, chatTaskHandoffs.companyId)} = ${companyId}
-            and ${col(handoffTable, chatTaskHandoffs.conversationId)} = ${conversation.id}
-            and ${col(handoffTable, chatTaskHandoffs.agentId)} = ${col("conversation_issue", issues.conversationAgentId)}
-            and ${col(handoffTable, chatTaskHandoffs.sessionGeneration)} = ${col("conversation_issue", issues.conversationSessionGeneration)}
-            and ${col("conversation_issue", issues.conversationUserId)} = ${options.userId}
-        )`
-      : sql<boolean>`exists (
-          select 1
-          from ${chatTaskHandoffs}
-          where ${col(handoffTable, chatTaskHandoffs.taskId)} = ${outerIssueId}
-            and ${col(handoffTable, chatTaskHandoffs.companyId)} = ${companyId}
-            and ${col(handoffTable, chatTaskHandoffs.conversationId)} = ${conversation.id}
-            and ${col(handoffTable, chatTaskHandoffs.agentId)} = ${conversation.conversationAgentId!}
-            and ${col(handoffTable, chatTaskHandoffs.sessionGeneration)} = ${conversation.conversationSessionGeneration}
-        )`;
+    const handoffBase = db
+      .select({ id: issues.id, isHandoff: sql<boolean>`true`.as("is_handoff") })
+      .from(chatTaskHandoffs)
+      .innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)));
 
-    const directCondition = includeDirect
-      ? and(
-          isNull(issues.conversationAgentId),
-          eq(issues.createdByUserId, options.userId),
-          eq(issues.assigneeAgentId, conversation.conversationAgentId!),
-          // An older or different chat handoff must not re-enter through the
-          // direct-task branch and bypass its original session/audience scope.
-          sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${outerIssueId})`,
+    const handoffQuery = options.verifyLiveConversation
+      ? (() => {
+          const conversationIssue = alias(issues, "conversation_issue");
+          return handoffBase
+            .innerJoin(conversationIssue, and(
+              eq(conversationIssue.id, chatTaskHandoffs.conversationId),
+              eq(conversationIssue.companyId, chatTaskHandoffs.companyId),
+            ))
+            .where(and(
+              eq(chatTaskHandoffs.companyId, companyId),
+              eq(chatTaskHandoffs.conversationId, conversation.id),
+              eq(chatTaskHandoffs.agentId, conversationIssue.conversationAgentId),
+              eq(chatTaskHandoffs.sessionGeneration, conversationIssue.conversationSessionGeneration),
+              eq(conversationIssue.conversationUserId, options.userId),
+              readable,
+              options.extraIssueCondition,
+            ));
+        })()
+      : handoffBase.where(and(
+          eq(chatTaskHandoffs.companyId, companyId),
+          eq(chatTaskHandoffs.conversationId, conversation.id),
+          eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
+          eq(chatTaskHandoffs.sessionGeneration, conversation.conversationSessionGeneration),
+          readable,
+          options.extraIssueCondition,
+        ));
+
+    // Combine handoff and direct branches into one UNION ALL query so each arm
+    // drives from its own index (chat_task_handoffs_source_idx and
+    // issues_company_assignee_status_idx / issues_company_human_creator_idx)
+    // in a single database round-trip without OR-defeating index selection.
+    const rows = includeDirect
+      ? await handoffQuery.unionAll(
+          db
+            .select({ id: issues.id, isHandoff: sql<boolean>`false`.as("is_handoff") })
+            .from(issues)
+            .where(and(
+              eq(issues.companyId, companyId),
+              isNull(issues.conversationAgentId),
+              eq(issues.createdByUserId, options.userId),
+              eq(issues.assigneeAgentId, conversation.conversationAgentId!),
+              readable,
+              // An older or different chat handoff must not re-enter through the
+              // direct-task branch and bypass its original session/audience scope.
+              sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id})`,
+              options.extraIssueCondition,
+            )),
         )
-      : undefined;
-
-    const rows = await db
-      .select({
-        id: issues.id,
-        isHandoff: includeDirect ? handoffCondition : sql<boolean>`true`,
-      })
-      .from(issues)
-      .where(and(
-        eq(issues.companyId, companyId),
-        includeDirect ? or(handoffCondition, directCondition) : handoffCondition,
-        readable,
-        options.extraIssueCondition,
-      ));
+      : await handoffQuery;
 
     const handoffIds: string[] = [];
     const directIds: string[] = [];

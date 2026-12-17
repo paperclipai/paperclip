@@ -552,9 +552,10 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         receipts.listPendingQuestions(companyId, conversationId, { actor, userId }),
       );
       expect(new Set(activeCall.result.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
-      // Single issues scope query (no separate top-level chat_task_handoffs query).
-      expect(activeCall.queries.filter((q) => q.query.startsWith('select "id" from "chat_task_handoffs"'))).toHaveLength(0);
-      expect(activeCall.queries.filter((q) => q.query.includes('"chat_task_handoffs"'))).toHaveLength(1);
+      // Single UNION ALL scope query (1 round-trip combining handoff and direct arms).
+      const activeScopeQueries = activeCall.queries.filter((q) => q.query.includes('"chat_task_handoffs"'));
+      expect(activeScopeQueries).toHaveLength(1);
+      expect(activeScopeQueries[0]!.query.toLowerCase()).toContain("union all");
       // Pending-only interactions must still be pruned by list() (0 resolved receipts).
       const pendingOnlyHistoryCall = await captureClientQueries(planDb, () =>
         receipts.list(companyId, conversationId, { actor, userId }),
@@ -613,6 +614,61 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         `decision:${resolvedDecisionId}`,
         `approval:${resolvedApprovalId}`,
       ]));
+
+      // Seed 300 unrelated company tasks across another agent/user and prove with
+      // generic EXPLAIN plans that the combined UNION ALL taskScopes() query stays
+      // indexed (no Seq Scan on issues) on both the source() and preauthorized paths.
+      const unrelatedAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: unrelatedAgentId, companyId, name: "Unrelated Agent", role: "engineer", adapterType: "codex_local",
+      });
+      await db.insert(issues).values(
+        Array.from({ length: 300 }, (_, i) => ({
+          id: randomUUID(),
+          companyId,
+          identifier: `CSP-${i + 200}`,
+          title: `Unrelated company task ${i}`,
+          assigneeAgentId: unrelatedAgentId,
+          createdByUserId: `other-user-${i % 10}`,
+          status: "done",
+        })),
+      );
+      await planDb.execute(sql`analyze issues`);
+      await planDb.execute(sql`analyze chat_task_handoffs`);
+
+      const sourceListCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, { actor, userId }),
+      );
+      const sourceScopeQuery = sourceListCall.queries.find((q) => q.query.toLowerCase().includes("union all"));
+      expect(sourceScopeQuery).toBeDefined();
+      expect(sourceScopeQuery!.query).not.toContain("conversation_issue");
+      const sourcePlan = (await explainGenericPlan(planDb, sourceScopeQuery!)).join("\n");
+      expect(sourcePlan).not.toMatch(/Seq Scan on issues\b/);
+
+      const preauthListCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, {
+          actor,
+          userId,
+          conversation: {
+            id: conversationId,
+            companyId,
+            conversationAgentId: agentId,
+            conversationUserId: userId,
+            conversationSessionGeneration: 1,
+            conversationBoundaryCommentId: boundaryCommentId,
+            createdAt: boundaryAt,
+          },
+        }),
+      );
+      expect(new Set(preauthListCall.result.items.map((item) => item.id))).toEqual(new Set([
+        `issue_thread_interaction:${resolvedInteractionId}`,
+        `decision:${resolvedDecisionId}`,
+        `approval:${resolvedApprovalId}`,
+      ]));
+      const preauthScopeQuery = preauthListCall.queries.find((q) => q.query.toLowerCase().includes("union all"));
+      expect(preauthScopeQuery).toBeDefined();
+      const preauthPlan = (await explainGenericPlan(planDb, preauthScopeQuery!)).join("\n");
+      expect(preauthPlan).not.toMatch(/Seq Scan on issues\b/);
 
       // Passing a stale conversation snapshot (generation 0) while the live DB
       // row is already on generation 1 must still exclude old-generation handoffs.
