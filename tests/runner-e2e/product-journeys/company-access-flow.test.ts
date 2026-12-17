@@ -8,7 +8,14 @@ vi.mock("@playwright/test", () => ({ expect: Object.assign(
     async toContainText(value: string) { expect(locator.text).toContain(value); },
   }), { poll: (read: () => Promise<unknown>) => ({ async toBe(value: unknown) { expect(await read()).toBe(value); } }) },
 ) }));
-function system(options: { newPrimaryRun?: boolean; retryableHistorical?: boolean; changedHistorical?: boolean; detailUnavailable?: boolean; failedArrival?: "primary" | "secondary" } = {}) {
+function system(options: {
+  newPrimaryRun?: boolean;
+  retryableHistorical?: boolean;
+  changedHistorical?: boolean;
+  detailUnavailable?: boolean;
+  failedArrival?: "primary" | "secondary";
+  secondaryEntry?: "no_links" | "missing" | "duplicate" | "label" | "duplicate_on_rescan";
+} = {}) {
   const primary: IsolationWorkspace = { stackId: "one", stackSlug: "one", companyId: "company-one", origin: "https://one.example.test", displayName: "One", issuePrefix: "ONE" };
   const secondary: IsolationWorkspace = { stackId: "two", stackSlug: "two", companyId: "company-two", origin: "https://two.example.test", displayName: "Two", issuePrefix: "TWO" };
   const workspaces = { primary, secondary }, actors = { primary: { kind: "agent" as const, id: "agent-one", companyId: primary.companyId }, secondary: { kind: "agent" as const, id: "agent-two", companyId: secondary.companyId } };
@@ -49,6 +56,7 @@ function system(options: { newPrimaryRun?: boolean; retryableHistorical?: boolea
       return structuredClone(row);
     },
   }])) as unknown as { primary: JourneyContext["api"]; secondary: JourneyContext["api"] };
+  let secondaryMenuReads = 0;
   const page = {
     async goto(url: string) { current = new URL(url); }, url: () => current.href, async reload() {},
     async waitForURL(accept: (url: URL) => boolean) {
@@ -62,10 +70,19 @@ function system(options: { newPrimaryRun?: boolean; retryableHistorical?: boolea
       return { visible: role === "button" ? options.name === `Open ${workspace.displayName} organization switcher`
         : [...tasks.values()].some(row => row.companyId === workspace.companyId && row.title === options.name), async click() { menu = true; } };
     },
-    locator() { return { async all() { return !menu ? [] : Object.values(workspaces).map(workspace => ({ visible: true, text: workspace.displayName,
-      async isVisible() { return true; }, async getAttribute() { return `https://portal.example.test/stacks/${workspace.stackSlug}/enter`; },
-      async click() { current = new URL(workspace.origin); menu = false; },
-    })); } }; },
+    locator() { return { async all() {
+      if (!menu || options.secondaryEntry === "no_links") return [];
+      const duplicateOnRescan = options.secondaryEntry === "duplicate_on_rescan"
+        && current.origin === primary.origin && ++secondaryMenuReads === 2;
+      const rows = options.secondaryEntry === "missing" ? [primary]
+        : options.secondaryEntry === "duplicate" || duplicateOnRescan ? [primary, secondary, secondary]
+          : [primary, secondary];
+      return rows.map(workspace => ({
+        visible: true, text: workspace === secondary && options.secondaryEntry === "label" ? "Private unexpected label" : workspace.displayName,
+        async isVisible() { return true; }, async getAttribute() { return `https://portal.example.test/stacks/${workspace.stackSlug}/enter`; },
+        async click() { current = new URL(workspace.origin); menu = false; },
+      }));
+    } }; },
   } as unknown as JourneyContext["page"];
   const fixture: CompanyAccessFixture = {
     portalOrigin: "https://portal.example.test", primary, secondary, secondaryApi: apis.secondary, restrictedActors: actors,
@@ -86,6 +103,21 @@ function system(options: { newPrimaryRun?: boolean; retryableHistorical?: boolea
   return { context, evidence, session };
 }
 describe("isolation workspace switch diagnostics", () => {
+  it("continues with the entry from the successful observation", async () => {
+    const f = system({ secondaryEntry: "duplicate_on_rescan" });
+    await companyAccessIsolation(f.context, f.session, "journey-123-abcd1234", f.evidence);
+    expect(f.evidence.checks).toContainEqual({ id: "cloud-workspace-switch-and-return", passed: true });
+  });
+  it.each(["no_links", "missing", "duplicate", "label"] as const)("diagnoses a secondary entry failure with %s", async secondaryEntry => {
+    const f = system({ secondaryEntry });
+    const code = `isolation_secondary_switch_entry_${secondaryEntry}_failed`;
+    await expect(companyAccessIsolation(f.context, f.session, "journey-123-abcd1234", f.evidence)).rejects.toMatchObject({
+      outcome: "failed",
+      code,
+      message: code,
+    });
+    expect(f.evidence.checks).toEqual([{ id: "isolation-owner-resource-controls", passed: true }]);
+  });
   it.each(["primary", "secondary"] as const)("identifies a failed arrival at the %s workspace", async destination => {
     const f = system({ failedArrival: destination });
     await expect(companyAccessIsolation(f.context, f.session, "journey-123-abcd1234", f.evidence)).rejects.toMatchObject({

@@ -13,7 +13,7 @@ import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
 import { heartbeatService } from "../heartbeat.js";
 import { sameRunResumeClaimEntry } from "../native-runtime/scheduled-resume-continuation.js";
-import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
+import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, automaticFollowUpPacing, createAutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { automaticRunBrake } from "./automatic-run-brake.js";
 import { requestTaskRetry } from "../task-retry.js";
 
@@ -21,6 +21,22 @@ const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
 const TICK_MS = 5_000;
 const AGENTS = 10;
+
+describe("the follow-up limit", () => {
+  it("gives a start back only once, also when other starts have the same time", () => {
+    const pacing = createAutomaticFollowUpPacing();
+    const at = new Date(1_000_000);
+    const reservations = Array.from({ length: AUTOMATIC_FOLLOW_UPS_PER_MINUTE }, () => pacing.reserve(at));
+    const first = reservations[0]!;
+    if (first.heldUntil) throw new Error("The first start was held.");
+
+    first.release();
+    first.release();
+
+    expect(pacing.reserve(at).heldUntil).toBeNull();
+    expect(pacing.reserve(at).heldUntil).not.toBeNull();
+  });
+});
 
 suite("pacing of the first follow-up after a failed same-run retry", () => {
   type Database = ReturnType<typeof createDb>;
