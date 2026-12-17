@@ -37,7 +37,7 @@ const listRoutinesQuerySchema = z.object({
   responsibleUserId: z.string().trim().min(1).max(200).optional(),
   responsibilityId: z.string().guid().optional(),
   unfiled: z.enum(["true", "false"]).optional(),
-  view: z.enum(["autocomplete"]).optional(),
+  view: z.enum(["autocomplete", "list"]).optional(),
 });
 
 export function routineRoutes(
@@ -222,7 +222,7 @@ export function routineRoutes(
       res.json(result);
       return;
     }
-    const result = await svc.list(companyId, listFilters);
+    const result = await svc.list(companyId, { ...listFilters, ...(view ? { view } : {}) });
     res.json(result);
   });
 
