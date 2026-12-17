@@ -17,9 +17,8 @@ import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
-import { useAttentionCloseActions, useAttentionEveryoneAccess, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt, type SharedAttentionSummaryCounts } from "@/hooks/useAttentionViews";
+import { ATTENTION_VIEW_FEED_STALE_TIME_MS, useAttentionCloseActions, useAttentionEveryoneAccess, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt, type SharedAttentionSummaryCounts } from "@/hooks/useAttentionViews";
 import { useNavigate, useSearchParams } from "@/lib/router";
-import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batcher";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAttentionSummaryQueryKey, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
@@ -179,7 +178,8 @@ export function CoordinatorNeedsYou() {
     queryKey: coordinatorAttentionSummaryQueryKey(selectedCompanyId ?? "", userId),
     queryFn: ({ signal }) => attentionApi.summary(selectedCompanyId!, { signal }),
     enabled: Boolean(selectedCompanyId && userId && historyOpen && typeof attentionApi.summary === "function"),
-    staleTime: OFF_SURFACE_ATTENTION_SPACING_MS,
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   useEffect(() => {
     setSavedIds(current => {

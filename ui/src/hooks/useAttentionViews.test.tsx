@@ -510,4 +510,143 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
       dateNowSpy.mockRestore();
     }
   });
+
+  it("keeps seeded summary fresh for the full 60s window across off-surface navigation, advances dataUpdatedAt on fresh same-timestamp feed reads, and rejects out-of-order older payloads", async () => {
+    let nowMs = Date.parse("2026-12-15T12:00:00.000Z");
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const navClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const summaryKey = coordinatorAttentionSummaryQueryKey("company", "scott");
+
+    const makeFeed = (generatedAt: string, deskBadgeCount: number) => ({
+      companyId: "company",
+      generatedAt,
+      totalCount: deskBadgeCount,
+      deskBadgeCount,
+      waitingCount: 0,
+      nextSnoozeAt: null,
+      viewCounts: { mine: deskBadgeCount, unassigned: 0, company: 0, archived: 0, all: deskBadgeCount },
+      countsBySourceKind: {},
+      nextCursor: null,
+      items: [],
+      receipts: [],
+    });
+
+    fixture.list
+      .mockResolvedValueOnce(makeFeed("2026-12-15T12:00:00.000Z", 3))
+      .mockResolvedValueOnce(makeFeed("2026-12-15T12:00:00.000Z", 3))
+      .mockResolvedValueOnce(makeFeed("2026-12-15T11:59:00.000Z", 99));
+    fixture.summary.mockResolvedValue({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:05:00.000Z",
+      totalCount: 7,
+      deskBadgeCount: 7,
+      waitingCount: 0,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 7, unassigned: 0, company: 0, archived: 0, all: 7 },
+      countsBySourceKind: {},
+    });
+
+    function SidebarAndDecisions({ onDecisions, view = "mine" }: { onDecisions: boolean; view?: "mine" | "all" }) {
+      const badge = useCoordinatorAttentionCount("company", true, { refetchInterval: 60_000 });
+      useAttentionViewFeed("company", view, { enabled: onDecisions });
+      return <span data-badge>{badge}</span>;
+    }
+
+    try {
+      // 1. Mounting Sidebar badge + Decisions together fires 1x full feed and 0x /attention/summary.
+      fixture.location = { pathname: "/DEMO/decisions", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={true} />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("3"));
+      expect(fixture.list).toHaveBeenCalledTimes(1);
+      expect(fixture.summary).not.toHaveBeenCalled();
+
+      // 2. Navigating off-surface (Decisions -> Project -> Workspaces) at +50s (between 45s and 60s)
+      //    reuses the seeded summary with 0x /attention/summary and 0x full feed fetches.
+      nowMs += 50_000;
+      fixture.location = { pathname: "/DEMO/projects/proj-1/workspaces", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={false} />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(container.querySelector("[data-badge]")?.textContent).toBe("3");
+      expect(fixture.list).toHaveBeenCalledTimes(1);
+      expect(fixture.summary).not.toHaveBeenCalled();
+
+      // 3. A fresh feed read with the same generatedAt timestamp advances summary's dataUpdatedAt
+      //    so another off-surface navigation 50s later still reuses the seeded summary (0x summary).
+      fixture.location = { pathname: "/DEMO/decisions", search: "?view=all" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={true} view="all" />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledTimes(2));
+      expect(navClient.getQueryState(summaryKey)?.dataUpdatedAt).toBe(nowMs);
+
+      nowMs += 50_000;
+      fixture.location = { pathname: "/DEMO/projects/proj-1/workspaces", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={false} />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(fixture.summary).not.toHaveBeenCalled();
+
+      // 4. Out-of-order older feed payload (generatedAt < existing) must NOT overwrite newer summary.
+      navClient.setQueryData(summaryKey, {
+        companyId: "company",
+        generatedAt: "2026-12-15T12:03:00.000Z",
+        deskBadgeCount: 1,
+        waitingCount: 0,
+        nextSnoozeAt: null,
+        viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 1 },
+      }, { updatedAt: nowMs });
+      fixture.location = { pathname: "/DEMO/decisions", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={true} view="mine" />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledTimes(3));
+      expect((navClient.getQueryData(summaryKey) as { deskBadgeCount?: number } | undefined)?.deskBadgeCount).toBe(1);
+      expect(fixture.summary).not.toHaveBeenCalled();
+
+      // 5. Cold off-surface Sidebar badge fetches lightweight /attention/summary (with AbortSignal)
+      //    and NEVER fetches the full /attention?all=true&view=mine feed.
+      const offSurfaceClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      fixture.list.mockClear();
+      fixture.summary.mockClear();
+      fixture.location = { pathname: "/DEMO/dashboard", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={offSurfaceClient}>
+            <SidebarAndDecisions key="off-surface" onDecisions={false} />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("7"));
+      expect(fixture.summary).toHaveBeenCalledTimes(1);
+      expect(fixture.summary.mock.calls[0]?.[1]).toEqual(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+      expect(fixture.list).not.toHaveBeenCalled();
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
 });

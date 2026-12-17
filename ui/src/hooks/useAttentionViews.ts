@@ -47,11 +47,27 @@ function seedSummaryCacheFromFeed(
   updatedAt?: number,
 ) {
   const summaryKey = coordinatorAttentionSummaryQueryKey(companyId, userId);
-  const existing = queryClient.getQueryData<SharedAttentionSummaryCounts>(summaryKey);
+  const existingState = queryClient.getQueryState<SharedAttentionSummaryCounts>(summaryKey);
+  const existing = existingState?.data;
   const incomingTime = Date.parse(feed.generatedAt ?? "") || 0;
   const existingTime = Date.parse(existing?.generatedAt ?? "") || 0;
-  if (existing && (updatedAt !== undefined ? incomingTime <= existingTime : incomingTime < existingTime)) {
-    return;
+  const existingUpdatedAt = existingState?.dataUpdatedAt ?? 0;
+  const targetUpdatedAt = updatedAt ?? Date.now();
+  if (existing) {
+    if (incomingTime < existingTime) {
+      return;
+    }
+    if (existingState?.isInvalidated && updatedAt !== undefined && targetUpdatedAt <= existingUpdatedAt) {
+      return;
+    }
+    if (
+      !existingState?.isInvalidated &&
+      incomingTime === existingTime &&
+      existingUpdatedAt >= targetUpdatedAt &&
+      !(view === "all" && existing.totalCount === undefined)
+    ) {
+      return;
+    }
   }
   const sharedSummary: SharedAttentionSummaryCounts = {
     companyId: feed.companyId,
@@ -67,7 +83,7 @@ function seedSummaryCacheFromFeed(
   queryClient.setQueryData<SharedAttentionSummaryCounts>(
     summaryKey,
     sharedSummary,
-    updatedAt !== undefined ? { updatedAt } : undefined,
+    { updatedAt: targetUpdatedAt },
   );
 }
 
@@ -106,6 +122,7 @@ export function useAttentionViewFeed(
     staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     refetchInterval: options.refetchInterval,
+    refetchIntervalInBackground: false,
   });
   useEffect(() => {
     if (companyId && userId && query.data && !query.isPlaceholderData) {
