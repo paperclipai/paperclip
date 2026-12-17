@@ -135,6 +135,9 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       activeRuns: [],
       activeWakes: [],
       livenessEscalationIssues: [],
+      strandedRecoveryIssues: [],
+      undeliveredToolDeliveries: [],
+      runLinkedToolWakes: [],
       activeChatEndpoints: [],
     });
   });
@@ -467,5 +470,103 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     ]);
     await runPromise;
     expect(mocks.loadNewestSettledConfirmationAt).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards strandedRecoveryIssues, undeliveredToolDeliveries, runLinkedToolWakes, and skipUserNames to listReviewAttention", async () => {
+    const suspectReview = {
+      id: "issue-suspect-1",
+      companyId: "company-1",
+      identifier: "DEMO-9",
+      title: "Suspect agent review",
+      status: "in_review",
+      priority: "medium",
+      reviewPolicy: null,
+      assigneeAgentId: "agent-1",
+      assigneeUserId: null,
+      createdByAgentId: null,
+      lastStatusDecisionId: null,
+      executionState: null,
+      executionPolicy: null,
+      monitorNextCheckAt: null,
+      monitorAttemptCount: 0,
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const strandedRow = {
+      id: "rec-1",
+      companyId: "company-1",
+      originKind: "stranded_issue_recovery",
+      originId: "issue-suspect-1",
+      status: "todo",
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const deliveryRow = {
+      id: "req-1",
+      companyId: "company-1",
+      issueId: "issue-suspect-1",
+      agentId: "agent-1",
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const runLinkedWakeRow = {
+      id: "wake-1",
+      runId: "run-1",
+      idempotencyKey: "tool-action-response:00000000-0000-0000-0000-000000000001",
+      issueId: "issue-suspect-1",
+    };
+    mocks.loadSharedAttentionLivenessFacts.mockResolvedValue({
+      activeRuns: [],
+      activeWakes: [],
+      livenessEscalationIssues: [],
+      strandedRecoveryIssues: [strandedRow],
+      undeliveredToolDeliveries: [deliveryRow],
+      runLinkedToolWakes: [runLinkedWakeRow],
+      activeChatEndpoints: [],
+    });
+
+    const readDb = {
+      select: (fields?: Record<string, unknown>) => {
+        const rows = fields && "reviewPolicy" in fields
+          ? [suspectReview]
+          : fields && "reportsTo" in fields
+            ? [{ id: "agent-1", companyId: "company-1", name: "Worker", role: "engineer", reportsTo: null, status: "idle" }]
+            : [];
+        const promise = Promise.resolve(rows);
+        const builder: Record<string, unknown> = {
+          from: () => builder,
+          innerJoin: () => builder,
+          leftJoin: () => builder,
+          where: () => builder,
+          orderBy: () => builder,
+          limit: () => builder,
+          then: promise.then.bind(promise),
+          catch: promise.catch.bind(promise),
+          finally: promise.finally.bind(promise),
+        };
+        return builder;
+      },
+      selectDistinct: () => createFakeReadDb().selectDistinct(),
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    await loadAttentionSourceLanes({
+      readDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    expect(mocks.listReviewAttention).toHaveBeenCalledTimes(1);
+    const callOptions = mocks.listReviewAttention.mock.calls[0]?.[3];
+    expect(callOptions?.preloaded?.strandedRecoveryIssues).toEqual([strandedRow]);
+    expect(callOptions?.preloaded?.undeliveredToolDeliveries).toEqual([deliveryRow]);
+    expect(callOptions?.preloaded?.runLinkedToolWakes).toEqual([runLinkedWakeRow]);
+    expect(callOptions?.preloaded?.skipUserNames).toBe(true);
   });
 });

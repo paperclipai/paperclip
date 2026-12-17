@@ -850,7 +850,11 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
             activeRuns: shared?.activeRuns ?? [],
             activeWakes: shared?.activeWakes ?? [],
             livenessEscalationIssues: shared?.livenessEscalationIssues ?? [],
+            strandedRecoveryIssues: shared?.strandedRecoveryIssues ?? [],
+            undeliveredToolDeliveries: shared?.undeliveredToolDeliveries ?? [],
+            runLinkedToolWakes: shared?.runLinkedToolWakes ?? [],
             activeChatEndpoints: hasExternalWaitSuspects ? shared?.activeChatEndpoints : undefined,
+            skipUserNames: true,
           },
         });
       });

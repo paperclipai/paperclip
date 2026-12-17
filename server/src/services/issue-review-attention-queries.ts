@@ -90,6 +90,7 @@ export type ToolDeliveryCandidateFact = {
   id: string;
   companyId: string;
   issueId: string;
+  requestIssueId?: string | null;
   agentId: string | null;
   createdAt: Date;
 };
@@ -98,6 +99,7 @@ export type RunLinkedToolWakeFact = {
   id: string;
   runId: string | null;
   idempotencyKey: string | null;
+  issueId?: string | null;
 };
 
 export type InteractionFact = {
@@ -402,26 +404,29 @@ export async function loadSharedAttentionLivenessFacts(
     .select({
       activeRuns: sql<unknown>`_shared."activeRuns"`,
       activeWakes: sql<unknown>`_shared."activeWakes"`,
-      livenessEscalationIssues: sql<unknown>`_shared."livenessEscalationIssues"`,
+      recoveryIssues: sql<unknown>`_shared."recoveryIssues"`,
+      undeliveredToolDeliveries: sql<unknown>`_shared."undeliveredToolDeliveries"`,
+      runLinkedToolWakes: sql<unknown>`_shared."runLinkedToolWakes"`,
       activeChatEndpoints: sql<unknown>`_shared."activeChatEndpoints"`,
     })
     .from(sql`(
+      with _shared_live_runs as materialized (
+        select
+          ${heartbeatRuns.id} as "id",
+          ${heartbeatRuns.companyId} as "companyId",
+          ${activeRunIssueIdExpr} as "issueId",
+          ${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' as "recoveryActionId",
+          ${heartbeatRuns.agentId} as "agentId",
+          ${heartbeatRuns.status} as "status",
+          ${heartbeatRuns.createdAt} as "createdAt"
+        from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${companyId}
+          and ${heartbeatRuns.status} IN ('queued', 'running')
+      )
       select
         (
           select coalesce(json_agg(t), '[]'::json)
-          from (
-            select
-              ${heartbeatRuns.id} as "id",
-              ${heartbeatRuns.companyId} as "companyId",
-              ${activeRunIssueIdExpr} as "issueId",
-              ${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' as "recoveryActionId",
-              ${heartbeatRuns.agentId} as "agentId",
-              ${heartbeatRuns.status} as "status",
-              ${heartbeatRuns.createdAt} as "createdAt"
-            from ${heartbeatRuns}
-            where ${heartbeatRuns.companyId} = ${companyId}
-              and ${heartbeatRuns.status} IN ('queued', 'running')
-          ) t
+          from _shared_live_runs t
         ) as "activeRuns",
         (
           select coalesce(json_agg(t), '[]'::json)
@@ -460,14 +465,86 @@ export async function loadSharedAttentionLivenessFacts(
               ${issues.createdAt} as "createdAt"
             from ${issues}
             where ${issues.companyId} = ${companyId}
-              and ${issues.originKind} = 'harness_liveness_escalation'
+              and ${issues.originKind} IN ('harness_liveness_escalation', 'stranded_issue_recovery')
               and ${issues.originId} is not null
               and ${visibleIssueCondition()}
               and ${issues.status} NOT IN ('done', 'cancelled')
           ) t
-        ) as "livenessEscalationIssues",
+        ) as "recoveryIssues",
+        (
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select
+              tool_action_deliveries.action_request_id as "id",
+              tool_action_deliveries.company_id as "companyId",
+              tool_action_deliveries.issue_id as "issueId",
+              tool_action_requests.issue_id as "requestIssueId",
+              tool_action_requests.requested_by_agent_id as "agentId",
+              tool_action_deliveries.created_at as "createdAt"
+            from tool_action_deliveries
+            inner join tool_action_requests
+              on tool_action_requests.id = tool_action_deliveries.action_request_id
+              and tool_action_requests.company_id = ${companyId}
+            inner join issue_thread_interactions
+              on issue_thread_interactions.id = tool_action_deliveries.interaction_id
+              and issue_thread_interactions.company_id = ${companyId}
+            inner join issues
+              on issues.id = tool_action_deliveries.issue_id
+              and issues.company_id = ${companyId}
+              and issues.status = 'in_review'
+              and issues.assignee_agent_id = tool_action_requests.requested_by_agent_id
+            inner join agents
+              on agents.id = tool_action_requests.requested_by_agent_id
+              and agents.company_id = ${companyId}
+            where tool_action_deliveries.company_id = ${companyId}
+              and tool_action_deliveries.delivered_at is null
+              and issue_thread_interactions.status <> 'pending'
+              and agents.status NOT IN ('paused', 'terminated', 'pending_approval')
+          ) t
+        ) as "undeliveredToolDeliveries",
+        (
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select
+              w."id",
+              w."runId",
+              w."idempotencyKey",
+              tool_action_requests.issue_id as "issueId"
+            from (
+              select
+                agent_wakeup_requests.id as "id",
+                agent_wakeup_requests.run_id as "runId",
+                agent_wakeup_requests.idempotency_key as "idempotencyKey",
+                ${toolActionRequestIdFromKeyExpr(sql`agent_wakeup_requests.idempotency_key`)} as "toolActionRequestId"
+              from _shared_live_runs r
+              inner join agent_wakeup_requests
+                on agent_wakeup_requests.company_id = ${companyId}
+                and agent_wakeup_requests.run_id = r."id"
+                and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
+                and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
+            ) w
+            inner join tool_action_requests
+              on tool_action_requests.id = w."toolActionRequestId"
+              and tool_action_requests.company_id = ${companyId}
+            where w."toolActionRequestId" is not null
+          ) t
+        ) as "runLinkedToolWakes",
         ${activeChatEndpointsExpr} as "activeChatEndpoints"
     ) as _shared`);
+
+  const recoveryIssues = parseJsonArray<RawWithDate<RecoveryIssueFact>>(bundle?.recoveryIssues).map((row) => ({
+    ...row,
+    createdAt: parseJsonDate(row.createdAt),
+  }));
+  const livenessEscalationIssues: RecoveryIssueFact[] = [];
+  const strandedRecoveryIssues: RecoveryIssueFact[] = [];
+  for (const row of recoveryIssues) {
+    if (row.originKind === "harness_liveness_escalation") {
+      livenessEscalationIssues.push(row);
+    } else if (row.originKind === "stranded_issue_recovery") {
+      strandedRecoveryIssues.push(row);
+    }
+  }
 
   return {
     activeRuns: parseJsonArray<RawWithDate<ActiveRunFact>>(bundle?.activeRuns).map((row) => ({
@@ -478,12 +555,15 @@ export async function loadSharedAttentionLivenessFacts(
       ...row,
       createdAt: parseJsonDate(row.createdAt),
     })),
-    livenessEscalationIssues: parseJsonArray<RawWithDate<RecoveryIssueFact>>(
-      bundle?.livenessEscalationIssues,
+    livenessEscalationIssues,
+    strandedRecoveryIssues,
+    undeliveredToolDeliveries: parseJsonArray<RawWithDate<ToolDeliveryCandidateFact>>(
+      bundle?.undeliveredToolDeliveries,
     ).map((row) => ({
       ...row,
       createdAt: parseJsonDate(row.createdAt),
     })),
+    runLinkedToolWakes: parseJsonArray<RunLinkedToolWakeFact>(bundle?.runLinkedToolWakes),
     activeChatEndpoints: options.loadActiveChatEndpoints
       ? parseJsonArray<ActiveChatEndpointFact>(bundle?.activeChatEndpoints)
       : undefined,
@@ -504,9 +584,12 @@ export async function loadConsolidatedReviewAttentionFacts(
     loadRunLinkedToolWakes?: boolean;
     activeRunIds?: string[];
     toolActionReviewIds?: string[];
+    loadUndeliveredToolDeliveries?: boolean;
     undeliveredToolDeliveryIssueIds?: string[];
     loadInteractions?: boolean;
+    loadStrandedRecoveryIssues?: boolean;
     loadLivenessEscalations?: boolean;
+    skipUserNames?: boolean;
     knownUserIds?: string[];
   },
 ) {
@@ -515,6 +598,7 @@ export async function loadConsolidatedReviewAttentionFacts(
   const uuidTargetReviewIds = targetReviewIds.filter((id) => CANONICAL_UUID_RE.test(id));
   const hasUuidTargets = uuidTargetReviewIds.length > 0;
   const loadIssues = options.loadIssues && hasUuidTargets;
+  const loadAgents = options.loadAgents;
   const loadActiveRuns = options.loadActiveRuns !== false && hasTargets;
   const loadActiveWakes = options.loadActiveWakes !== false && hasTargets;
   const toolActionKeyIssueIds = (options.toolActionReviewIds ?? targetReviewIds).filter((id) =>
@@ -536,14 +620,35 @@ export async function loadConsolidatedReviewAttentionFacts(
     options.undeliveredToolDeliveryIssueIds ?? targetReviewIds
   ).filter((id) => CANONICAL_UUID_RE.test(id));
   const loadUndeliveredToolDeliveries =
-    hasTargets && undeliveredToolDeliveryIssueIds.length > 0;
+    options.loadUndeliveredToolDeliveries !== false &&
+    hasTargets &&
+    undeliveredToolDeliveryIssueIds.length > 0;
   const loadInteractions = options.loadInteractions !== false && hasUuidTargets;
   const loadApprovals = options.loadApprovals && hasUuidTargets;
   const loadRecoveryActions = options.loadRecoveryActions && hasUuidTargets;
+  const loadStrandedRecoveryIssues = options.loadStrandedRecoveryIssues !== false && hasTargets;
   const loadLivenessEscalations = options.loadLivenessEscalations !== false && hasTargets;
-  const hasKnownUsers = !loadIssues && Boolean(options.knownUserIds && options.knownUserIds.length > 0);
+  const hasKnownUsers =
+    !options.skipUserNames &&
+    !loadIssues &&
+    Boolean(options.knownUserIds && options.knownUserIds.length > 0);
+  const loadUsers = !options.skipUserNames && (loadIssues || hasKnownUsers);
 
-  if (!hasTargets && !options.loadAgents && !hasKnownUsers) {
+  const needsQuery =
+    loadIssues ||
+    loadAgents ||
+    loadActiveRuns ||
+    loadActiveWakes ||
+    loadRunLinkedToolWakes ||
+    loadUndeliveredToolDeliveries ||
+    loadInteractions ||
+    loadApprovals ||
+    loadRecoveryActions ||
+    loadStrandedRecoveryIssues ||
+    loadLivenessEscalations ||
+    loadUsers;
+
+  if (!needsQuery) {
     return {
       reviewIssues: [],
       activeRuns: [],
@@ -915,62 +1020,63 @@ export async function loadConsolidatedReviewAttentionFacts(
       and ${issues.status} NOT IN ('done', 'cancelled')
   `;
 
-  const recoveryIssuesExpr = !hasTargets
-    ? emptyJson
-    : loadLivenessEscalations
-    ? sql`(
-          select coalesce(json_agg(t), '[]'::json)
-          from (
-            (${strandedRecoverySelect})
-            union all
-            (
-              select
-                ${issues.id} as "id",
-                ${issues.companyId} as "companyId",
-                ${issues.originKind} as "originKind",
-                ${issues.originId} as "originId",
-                ${issues.status} as "status",
-                ${issues.createdAt} as "createdAt"
-              from ${issues}
-              where ${issues.companyId} = ${companyId}
-                and ${issues.originKind} = 'harness_liveness_escalation'
-                and ${issues.originId} is not null
-                and ${visibleIssueCondition()}
-                and ${issues.status} NOT IN ('done', 'cancelled')
-            )
-          ) t
-        )`
-    : sql`(select coalesce(json_agg(t), '[]'::json) from (${strandedRecoverySelect}) t)`;
+  const livenessEscalationSelect = sql`
+    select
+      ${issues.id} as "id",
+      ${issues.companyId} as "companyId",
+      ${issues.originKind} as "originKind",
+      ${issues.originId} as "originId",
+      ${issues.status} as "status",
+      ${issues.createdAt} as "createdAt"
+    from ${issues}
+    where ${issues.companyId} = ${companyId}
+      and ${issues.originKind} = 'harness_liveness_escalation'
+      and ${issues.originId} is not null
+      and ${visibleIssueCondition()}
+      and ${issues.status} NOT IN ('done', 'cancelled')
+  `;
 
-  const usersExpr = loadIssues
-    ? sql`(
-        select coalesce(json_agg(t), '[]'::json)
-        from (
-          select ${authUsers.id} as "id", ${authUsers.name} as "name"
-          from ${authUsers}
-          where ${authUsers.id} in (
-            select "assigneeUserId"
-            from _review_issues
-            where "assigneeUserId" is not null
-            union
-            select "executionState" -> 'currentParticipant' ->> 'userId'
-            from _review_issues
-            where jsonb_typeof("executionState") = 'object'
-              and jsonb_typeof("executionState" -> 'currentParticipant') = 'object'
-              and jsonb_typeof("executionState" -> 'currentParticipant' -> 'userId') = 'string'
-          )
-        ) t
-      )`
-    : options.knownUserIds && options.knownUserIds.length > 0
+  const recoveryIssuesExpr =
+    !loadStrandedRecoveryIssues && !loadLivenessEscalations
+      ? emptyJson
+      : loadStrandedRecoveryIssues && loadLivenessEscalations
+        ? sql`(
+              select coalesce(json_agg(t), '[]'::json)
+              from ((${strandedRecoverySelect}) union all (${livenessEscalationSelect})) t
+            )`
+        : loadStrandedRecoveryIssues
+          ? sql`(select coalesce(json_agg(t), '[]'::json) from (${strandedRecoverySelect}) t)`
+          : sql`(select coalesce(json_agg(t), '[]'::json) from (${livenessEscalationSelect}) t)`;
+
+  const usersExpr = !loadUsers
+    ? emptyJson
+    : loadIssues
       ? sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
             select ${authUsers.id} as "id", ${authUsers.name} as "name"
             from ${authUsers}
-            where ${authUsers.id} = any(${sql.param(options.knownUserIds)}::text[])
+            where ${authUsers.id} in (
+              select "assigneeUserId"
+              from _review_issues
+              where "assigneeUserId" is not null
+              union
+              select "executionState" -> 'currentParticipant' ->> 'userId'
+              from _review_issues
+              where jsonb_typeof("executionState") = 'object'
+                and jsonb_typeof("executionState" -> 'currentParticipant') = 'object'
+                and jsonb_typeof("executionState" -> 'currentParticipant' -> 'userId') = 'string'
+            )
           ) t
         )`
-      : emptyJson;
+      : sql`(
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select ${authUsers.id} as "id", ${authUsers.name} as "name"
+            from ${authUsers}
+            where ${authUsers.id} = any(${sql.param(options.knownUserIds!)}::text[])
+          ) t
+        )`;
 
   const undeliveredToolDeliveriesExpr = loadUndeliveredToolDeliveries
     ? sql`(
