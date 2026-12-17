@@ -22,6 +22,7 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
 import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
+import { readAwsSecretsManagerOutage } from "../secrets/aws-secrets-manager-provider.js";
 import { isTransientUpgradeReadinessCensusMiss } from "../services/heartbeat/upgrade-readiness-census-miss.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
@@ -29,6 +30,8 @@ import { isRemoteSecretProviderOutage } from "../secrets/remote-provider-outage.
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { isStorageCredentialRejection, isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+
+const SECRET_PROVIDER_UNAVAILABLE_CODE = "secret_provider_unavailable";
 
 export interface ErrorContext {
   error: {
@@ -421,6 +424,21 @@ export function errorHandler(
     if (!res.headersSent) {
       res.set("Retry-After", "30");
       res.status(503).json({ error: STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, code: STORAGE_UNAVAILABLE_CODE });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
+  const secretVaultOutage = readAwsSecretsManagerOutage(rootError);
+  if (secretVaultOutage) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, provider: "aws_secrets_manager", operation: secretVaultOutage.operation },
+      "Secret provider vault was unreachable for a request",
+    );
+    if (!res.headersSent) {
+      res.set("Retry-After", "30");
+      res.status(503).json({ error: secretVaultOutage.message, code: SECRET_PROVIDER_UNAVAILABLE_CODE });
     } else {
       res.end();
     }
