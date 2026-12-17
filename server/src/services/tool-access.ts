@@ -4749,8 +4749,9 @@ export function toolAccessService(
               "github.code"
           ) {
             if (allowPersisted) {
+              const allowStale = !(options?.requiredRepositoryIds?.length);
               const catalogState = classifyPersistedGitHubGrantCatalog(initialGrant, nowMs);
-              if (catalogState === "fresh" || catalogState === "stale_reusable") {
+              if (catalogState === "fresh" || (allowStale && catalogState === "stale_reusable")) {
                 return {
                   task,
                   rows: initialGrant.providerTenant!.github!.repositories!,

@@ -788,7 +788,7 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
     expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
   });
 
-  it("synchronously awaits refresh when stale persisted catalog misses requiredRepositoryIds", async () => {
+  it("synchronously awaits refresh when requiredRepositoryIds is provided on a stale persisted catalog (even if stale snapshot still contains the ID)", async () => {
     const baseMs = 50_000_000;
     const now = () => new Date(baseMs);
     const db = createManagedGitHubDb({
@@ -817,11 +817,13 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
       },
     });
 
+    // Even when required ID "201" appears in the stale snapshot, synchronous refresh
+    // must run so upstream removal of "201" is observed immediately.
     const result = await toolAccessService(db, { now }).listProjectRepositories(
       "company-1",
       "user-1",
       false,
-      { requiredRepositoryIds: ["203"] },
+      { requiredRepositoryIds: ["201"] },
     );
     expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
     expect(result.repositories.map((repo) => repo.id)).toEqual(["203"]);
