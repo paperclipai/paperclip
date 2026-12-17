@@ -124,6 +124,15 @@ export type FastResponseExternalAuthorization = (
   request: Request,
 ) => Promise<FastResponsePromptInput>;
 
+const isOpenAiDotAgent = sql<boolean>`coalesce(
+  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' = 'openai_dot',
+  false
+)`;
+
+function isPersonalAgentChat(source: Pick<FastResponseSource, "endpointId" | "sessionGeneration">) {
+  return source.endpointId == null && source.sessionGeneration != null;
+}
+
 function runClaimsComment(
   run: {
     id: string;
@@ -353,6 +362,15 @@ export async function enqueueFastResponse(
         return;
       if (await isQueuedBehindActiveIssueRun(dbTx, source))
         return;
+      // Dot owns the conversational reply. Starting a separate inference turn
+      // here can post the answer before Dot starts, even when the run is stopped.
+      if (source.agentId && isPersonalAgentChat(source)) {
+        const [agent] = await dbTx.select({ dot: isOpenAiDotAgent }).from(agents).where(and(
+          eq(agents.id, source.agentId),
+          eq(agents.companyId, source.companyId),
+        ));
+        if (agent?.dot) return;
+      }
       await notifyDeliveryWork(dbTx, DELIVERY_QUEUES.fastResponse);
       if (source.endpointId && source.deliveryId) {
         await notifyChatResponseAvailability(dbTx, {
@@ -420,7 +438,7 @@ export async function fastResponseSourceCurrent(
     .where(eq(companies.id, request.companyId));
   const [agent] = request.agentId
     ? await tx
-        .select({ status: agents.status })
+        .select({ status: agents.status, dot: isOpenAiDotAgent })
         .from(agents)
         .where(
           and(
@@ -432,7 +450,8 @@ export async function fastResponseSourceCurrent(
   if (
     company?.status !== "active" ||
     (request.agentId &&
-      (!agent || ["paused", "terminated"].includes(agent.status)))
+      (!agent || ["paused", "terminated"].includes(agent.status))) ||
+    (agent?.dot && isPersonalAgentChat(request))
   )
     return false;
   const [issue] = await tx
