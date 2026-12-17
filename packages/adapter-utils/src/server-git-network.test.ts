@@ -318,6 +318,49 @@ describe("network commands of the server", { timeout: 60_000 }, () => {
     expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
   });
 
+  it.each(["the main folder", "a worktree", "a worktree during a rebase", "a worktree during a bisect"])("change nothing when they would move the branch that is checked out in %s", async (place) => {
+    await prepare("sha1", ["--depth=3"]);
+    let folder = repository;
+    let branch = "main";
+    if (place !== "the main folder") {
+      [folder, branch] = [path.join(home, "instances/default/projects/company-a/project/worktree"), "old"];
+      await git(repository, "fetch", "-q", "--depth=3", origin, "old:old");
+      await git(repository, "worktree", "add", "-q", folder, "old");
+    }
+    if (place.endsWith("rebase")) {
+      await commit(folder, "mine");
+      await git(folder, "rebase", "--exec", "false", "HEAD~1").catch(() => {});
+      expect(await git(folder, "branch", "--show-current")).toBe("");
+    }
+    if (place.endsWith("bisect")) {
+      await git(folder, "bisect", "start");
+      await git(folder, "checkout", "-q", "--detach");
+    }
+    await git(origin, "checkout", "-q", branch);
+    await commit(origin, "later");
+    await git(repository, "config", "remote.origin.fetch", `+refs/heads/${branch}:refs/heads/${branch}`);
+    const look = async () => [await refsOf(repository), await git(folder, "status", "--porcelain"), await git(folder, "rev-parse", "HEAD"), await fs.readFile(path.join(folder, "file-1"), "utf8"), await fs.readFile(path.join(repository, ".git/shallow"), "utf8")];
+    const before = await look();
+    await expect(fetchAs(["fetch", "--depth=1", "origin"])).rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("refusing to fetch into branch") });
+    expect(await look()).toEqual(before);
+    await git(repository, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+    await fetchAs(["fetch", "origin"]);
+    expect(await git(repository, "rev-parse", `origin/${branch}`)).toBe(await git(origin, "rev-parse", branch));
+  });
+
+  it("move a local branch that is not checked out, and do not delete one that is", async () => {
+    await prepare();
+    await git(repository, "branch", "old", "origin/old");
+    await git(origin, "checkout", "-q", "old");
+    await commit(origin, "later");
+    await fetchAs(["fetch", "origin", "+refs/heads/old:refs/heads/old"]);
+    expect(await git(repository, "rev-parse", "old")).toBe(await git(origin, "rev-parse", "old"));
+    const before = await refsOf(repository);
+    await git(origin, "branch", "-D", "main");
+    await expect(fetchAs(["fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"])).rejects.toMatchObject({ code: 128 });
+    expect(await refsOf(repository)).toBe(before);
+  });
+
   it.each([["below", false], ["over", true]])("also work when the references in the form reftable are %s the limit, and over it they are not listed", async (_name, isOver) => {
     await prepare();
     await fs.rm(path.join(repository, ".git/logs"), { recursive: true });

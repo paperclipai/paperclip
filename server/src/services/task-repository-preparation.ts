@@ -10,6 +10,7 @@ import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
 import { RestorePointRestoreFailure, importRestorePoint } from "./git-restore-point.js";
 import { loadGitRestorePoint, validateGitRestorePointRef, type GitRestorePointRef } from "./git-restore-point-storage.js";
 import { GitCacheRestorationFailure } from "./git-workspace-restoration.js";
+import { projectRepositoryIdentity } from "./managed-project-checkout-name.js";
 import { hostCommandsRestricted, assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { serverGit } from "./server-git.js";
@@ -75,6 +76,7 @@ export async function prepareTaskRepository(input: TaskRepositoryInput): Promise
   if (!(await fs.stat(input.cwd).catch(() => null))?.isDirectory()) return;
   await prepareServerRepository({
     cwd: input.cwd, repoUrl: input.repoUrl,
+    isSameAddress: (left, right) => projectRepositoryIdentity(left) === projectRepositoryIdentity(right),
     create: (folder, signal) => createRepository(folder, signal, input),
     own: input.own ? { ...input.own, ...(input.own.saved ? { addSaved: (folder: string, signal: AbortSignal) => addOwnSave(folder, signal, input) } : {}) } : null,
   });

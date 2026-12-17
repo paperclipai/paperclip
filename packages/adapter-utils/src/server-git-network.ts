@@ -93,6 +93,27 @@ async function applyShallow(repository: ServerRepository, before: string, folder
   }, LEFT_SHALLOW_LOCK_MS);
 }
 
+async function checkedOutBranches(repository: ServerRepository, directory: string, options: RepositoryLockOptions): Promise<Set<string>> {
+  const list = await withServerGit({ args: ["-C", directory, "worktree", "list", "--porcelain"] }, (args, env) => readGit(args, env, directory), options);
+  const found = new Set([...list.matchAll(/^branch (refs\/heads\/.+)$/gm)].map((match) => match[1]!));
+  for (const folder of await new RepositoryRecords(repository.commonFolder).gitFolders()) {
+    for (const name of ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs", "BISECT_START"]) {
+      for (const line of (await readLimited(path.join(folder, name), MAX_SHALLOW_BYTES))?.split("\n").filter(Boolean) ?? []) found.add(name === "BISECT_START" ? `refs/heads/${line}` : line);
+    }
+  }
+  return found;
+}
+
+async function assertNoCheckedOutBranchMoves(repository: ServerRepository, directory: string, before: Refs, after: Refs, options: RepositoryLockOptions): Promise<void> {
+  const moved = [...new Set([...before.keys(), ...after.keys()])].filter((name) => name.startsWith("refs/heads/") && (before.get(name)?.commit !== after.get(name)?.commit || before.get(name)?.target !== after.get(name)?.target));
+  if (moved.length === 0) return;
+  const checkedOut = await checkedOutBranches(repository, directory, options);
+  const branch = moved.find((name) => checkedOut.has(name));
+  if (!branch) return;
+  const stderr = `fatal: refusing to fetch into branch '${branch}', because it is checked out\n`;
+  throw Object.assign(new Error(`Command failed: git fetch\n${stderr}`), { code: 128, stdout: "", stderr });
+}
+
 async function applyRefs(directory: string, before: Refs, after: Refs, options: RepositoryLockOptions): Promise<void> {
   const changed = [...new Set([...before.keys(), ...after.keys()])].filter((name) => before.get(name)?.commit !== after.get(name)?.commit || before.get(name)?.target !== after.get(name)?.target);
   if (changed.length === 0) return;
@@ -160,6 +181,7 @@ export async function withServerGitNetwork<T>(
     const after = parseRefs(await readGit([...LIST_REFS], prepared.env, directory));
     await withRepositoriesInUse([repository.commonFolder], async () => {
       await duringChecks(() => assertOwnGitFolder(repository));
+      await assertNoCheckedOutBranchMoves(repository, directory, before, after, options);
       await applyShallow(repository, shallow, folder);
       await applyRefs(directory, before, after, options);
     }, options);

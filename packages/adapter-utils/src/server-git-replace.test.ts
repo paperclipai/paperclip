@@ -26,7 +26,7 @@ const clone = (folder: string) => run("git", ["clone", "-q", "--no-checkout", or
 const noClone = async () => { throw new Error("a new clone was not expected"); };
 const prepare = (cwd: string, create: (folder: string) => Promise<void> = clone, { branchName = null, addSaved, ...more }: Partial<ServerRepositorySource & OwnRepository> = {}) =>
   withRepositoryNotices((message) => { messages.push(message); }, () => prepareServerRepository({
-    cwd, repoUrl: origin, create, own: branchName || addSaved ? { folder: cwd, branchName, addSaved } : null, ...more }));
+    cwd, repoUrl: origin, isSameAddress: (left, right) => left.replace(/\.git$/, "") === right.replace(/\.git$/, ""), create, own: branchName || addSaved ? { folder: cwd, branchName, addSaved } : null, ...more }));
 const commit = async (cwd: string, name: string, text = `${name}\n`) => {
   await fs.writeFile(path.join(cwd, name), text);
   await git(cwd, "add", name);
@@ -138,7 +138,7 @@ describe("a repository that Git cannot use", () => {
     await git(project, "init", "-q", "-b", "main", `--ref-format=${form}`, `--object-format=${names}`);
     const head = await commit(project, "b.txt");
     await fs.writeFile(path.join(project, ".git/config"), "[broken");
-    await prepare(project, noClone);
+    await prepare(project, noClone, { repoUrl: null });
     expect(await server(project, "rev-parse", "refs/heads/main")).toBe(head);
     expect(await server(project, "status", "--porcelain")).toBe("");
   });
@@ -425,6 +425,69 @@ describe("a repository that Git cannot use", () => {
     }
     expect(messages.join("")).toContain("too many old repositories");
     expect(await fs.readdir(replaced())).toHaveLength(2);
+  });
+
+  describe("that comes from another address than the requested one", () => {
+    const requested = "https://example.test/org-b/repo.git";
+    const lose = () => fs.writeFile(path.join(project, ".git/config"), "[broken");
+
+    it.each(["files", "reftable"])("keeps its own address when its settings are lost (history in the form %s)", async (form) => {
+      if (form === "reftable") {
+        await fs.rm(project, { recursive: true });
+        await run("git", ["clone", "-q", "--ref-format=reftable", origin, project], { env: plainEnv });
+      }
+      const head = await commit(project, "b.txt");
+      await lose();
+      await prepare(project, noClone, { repoUrl: requested });
+      expect(await server(project, "config", "remote.origin.url")).toBe(origin);
+      expect(await server(project, "rev-parse", "HEAD")).toBe(head);
+    });
+
+    it.each(["lost", "readable"])("gets nothing from the requested one when a file is missing and its settings are %s", async (settings) => {
+      await removeObject(await commit(project, "b.txt"));
+      await (settings === "lost" ? lose() : useNewFormat());
+      const before = await stateOf(project);
+      const create = vi.fn(clone);
+      await expect(prepare(project, create, { repoUrl: requested })).rejects.toMatchObject({ code: "workspace_repository_unreadable", isOtherRepository: true });
+      expect(create).not.toHaveBeenCalled();
+      expect(await stateOf(project)).toBe(before);
+    });
+
+    it("stays unchanged when its settings are lost and no record names its address", async () => {
+      await lose();
+      await fs.rm(path.join(project, ".git/logs"), { recursive: true });
+      const before = await stateOf(project);
+      await expect(prepare(project, noClone)).rejects.toMatchObject({ code: "workspace_repository_unreadable", isOtherRepository: false });
+      expect(messages.join("")).toContain("the address of its remote repository is not known");
+      expect(await stateOf(project)).toBe(before);
+    });
+
+    it("is the same one when only the ending of the address is different", async () => {
+      await lose();
+      await prepare(project, noClone, { repoUrl: `${origin}.git` });
+      expect(await server(project, "config", "remote.origin.url")).toBe(`${origin}.git`);
+    });
+
+    it.each([["ssh://git@example.test/org/repo", "ssh://example.test/org/repo"], ["git@example.test:org/repo", "example.test:org/repo"]])("is the same one when Git recorded %s without its user", async (address, recorded) => {
+      const log = path.join(project, ".git/logs/HEAD");
+      await fs.writeFile(log, (await fs.readFile(log, "utf8")).replace(`clone: from ${origin}`, `clone: from ${recorded}`));
+      await lose();
+      await prepare(project, noClone, { repoUrl: address });
+      expect(await server(project, "config", "remote.origin.url")).toBe(address);
+    });
+
+    it("can take a missing file from the requested one after the task named another address", async () => {
+      await removeObject(await commit(project, "b.txt"));
+      await git(project, "update-ref", "refs/heads/main", await git(project, "rev-parse", "origin/main"));
+      await removeObject(await git(project, "rev-parse", "origin/main"));
+      await git(project, "config", "remote.origin.url", "https://example.test/fork/repo.git");
+      await fs.rm(path.join(project, ".git/logs/refs"), { recursive: true });
+      await fs.writeFile(path.join(project, ".git/logs/HEAD"), (await fs.readFile(path.join(project, ".git/logs/HEAD"), "utf8")).split("\n")[0] + "\n");
+      await useNewFormat();
+      await prepare(project, clone);
+      expect(await server(project, "config", "remote.origin.url")).toBe("https://example.test/fork/repo.git");
+      expect(await server(project, "rev-parse", "HEAD")).toBe(await git(origin, "rev-parse", "main"));
+    });
   });
 
   it.each(["a clone that takes too long", "a save that takes too long", "a Git program that cannot start"])("can be tried again after %s, and nothing changes", async (what) => {

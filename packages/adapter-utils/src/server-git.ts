@@ -26,6 +26,7 @@ const PROBLEMS = {
 export type RepositoryProblem = keyof typeof PROBLEMS;
 
 export class RepositoryUnreadableError extends Error {
+  isOtherRepository = false;
   readonly code = REPOSITORY_UNREADABLE_CODE;
   constructor(readonly repository: ServerRepository, readonly problem: RepositoryProblem) {
     super(`Paperclip cannot use this task's Git repository, because ${PROBLEMS[problem]}.`);

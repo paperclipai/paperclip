@@ -1,4 +1,4 @@
-import { ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { RepositoryUnreadableError, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
 import type { UnusedSavedFolder } from "./unused-saved-settings.js";
@@ -465,12 +465,17 @@ export async function ensureManagedProjectWorkspace(input: {
     repoName: deriveRepoNameFromRepoUrl(input.repoUrl),
   });
   let cwd = defaultCwd;
-  await prepareTaskRepository({ ...input, cwd });
-  if (input.repoUrl && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
+  const folderForAddress = () => `${defaultCwd}-${createHash("sha256").update(input.repoUrl!).digest("hex").slice(0, 12)}`;
+  await prepareTaskRepository({ ...input, cwd }).catch(async (error: unknown) => {
+    if (!(error instanceof RepositoryUnreadableError) || !error.isOtherRepository) throw error;
+    cwd = folderForAddress();
+    await prepareTaskRepository({ ...input, cwd });
+  });
+  if (input.repoUrl && cwd === defaultCwd && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
     const origin = await serverGit(["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
       .then((result) => result.stdout.trim()).catch(ifGitFails(() => null));
     if (origin && origin !== input.repoUrl) {
-      cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
+      cwd = folderForAddress();
       await prepareTaskRepository({ ...input, cwd });
     }
   }

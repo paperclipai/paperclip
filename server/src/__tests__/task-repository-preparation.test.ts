@@ -13,6 +13,7 @@ import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { addRepositoryWhenFolderHasNone, materializeManagedProjectWorkspace } from "../services/managed-repository-checkout.js";
 import { collectRepositoryNotices, ownTaskRepository, prepareTaskRepository } from "../services/task-repository-preparation.js";
 import { serverGit } from "../services/server-git.js";
+import { ensureManagedProjectWorkspace } from "../services/heartbeat/workspaces.js";
 import { ensurePersistedExecutionWorkspaceAvailable } from "../services/workspace-runtime.js";
 import { db, describeEmbeddedPostgres, fixture, git, useGitWorkspaceExpirationHarness } from "./helpers/git-workspace-expiration-harness.js";
 
@@ -359,6 +360,41 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     else expect(await materializeManagedProjectWorkspace(f.baseCwd, { repoUrl: "https://example.test/made/repo.git" })).toEqual({ cwd: f.baseCwd, warning: null });
     isRestricted = false;
     expect(() => git(f.baseCwd, "cat-file", "-e", local)).not.toThrow();
+  });
+
+  it.each([["lost settings", false], ["lost settings and a missing commit", true]])("a project that changes to another repository with the same name never continues in the old one (%s)", async (_name, isCommitMissing) => {
+    const f = await fixture(false, true);
+    const addresses = await Promise.all(["org-a", "org-b"].map(async (owner) => {
+      const folder = path.join(f.baseCwd, "..", `remotes-${f.projectId}`, owner, "repo.git");
+      await fs.mkdir(folder, { recursive: true });
+      git(folder, "init", "-b", "main");
+      await fs.writeFile(path.join(folder, "owner.txt"), owner);
+      git(folder, "add", ".");
+      git(folder, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", owner);
+      return `file://${folder}`;
+    }));
+    const project = { companyId: f.companyId, projectId: randomUUID() };
+    const first = await ensureManagedProjectWorkspace({ ...project, repoUrl: addresses[0]! });
+    await fs.writeFile(path.join(first.cwd, "local.txt"), "local");
+    git(first.cwd, "add", ".");
+    git(first.cwd, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "local");
+    const local = git(first.cwd, "rev-parse", "HEAD");
+    const object = path.join(first.cwd, ".git/objects", local.slice(0, 2), local.slice(2));
+    if (isCommitMissing) await fs.rm(object);
+    await fs.writeFile(path.join(first.cwd, ".git/config"), "[broken");
+    isRestricted = true;
+    const second = await ensureManagedProjectWorkspace({ ...project, repoUrl: addresses[1]! });
+    const again = await ensureManagedProjectWorkspace({ ...project, repoUrl: addresses[1]! });
+    isRestricted = false;
+    expect(second.cwd).not.toBe(first.cwd);
+    expect(again.cwd).toBe(second.cwd);
+    expect(await fs.readFile(path.join(second.cwd, "owner.txt"), "utf8")).toBe("org-b");
+    expect(git(second.cwd, "remote", "get-url", "origin")).toBe(addresses[1]);
+    if (isCommitMissing) expect(await fs.readFile(path.join(first.cwd, ".git/config"), "utf8")).toBe("[broken");
+    else {
+      expect(git(first.cwd, "remote", "get-url", "origin")).toBe(addresses[0]);
+      expect(git(first.cwd, "rev-parse", "HEAD")).toBe(local);
+    }
   });
 
   it("changes nothing while the storage of the save is not available", async () => {

@@ -25,11 +25,12 @@ const KEPT_EXTENSIONS = new Set(["extensions.objectformat", "extensions.partialc
 export type ServerRepositorySource = {
   cwd: string;
   repoUrl: string | null;
+  isSameAddress: (left: string, right: string) => boolean;
   create: (folder: string, signal: AbortSignal) => Promise<void>;
   own?: OwnRepository | null;
 };
 export type OwnRepository = { folder: string; branchName: string | null; addSaved?: (folder: string, signal: AbortSignal) => Promise<string | null> };
-type Work = { source: ServerRepositorySource; own: OwnRepository | null; hasLostHead: boolean; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean; hasLostBranches: boolean; workingFolders: Array<[file: string, setting: RepositorySetting]> };
+type Work = { source: ServerRepositorySource; own: OwnRepository | null; hasLostHead: boolean; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean; hasLostBranches: boolean; isFromRequested: boolean; isFromOther: boolean; workingFolders: Array<[file: string, setting: RepositorySetting]> };
 
 export class SaveUnusableError extends Error {
   constructor(readonly outcome: Error) {
@@ -54,6 +55,8 @@ const ask = (work: Pick<Work, "signal">, folder: string, args: readonly string[]
   if (typeof error.code !== "number") throw error;
   return null;
 });
+
+const withoutUser = (address: string) => address.replace(/^([a-z][a-z0-9+.-]*:\/\/)?[^/@]*@/i, "$1");
 
 async function identify(file: string): Promise<string | null> {
   const stats = await lstat(file);
@@ -92,6 +95,15 @@ async function usesSha256(objects: string): Promise<boolean> {
   return false;
 }
 
+async function readCloneAddress(next: string, work: Work): Promise<string | null> {
+  const address = (text: string | null) => /(?:^|\t)clone: from (.+)$/m.exec(text ?? "")?.[1] ?? null;
+  for (const name of ["HEAD", "refs/remotes/origin/HEAD"]) {
+    const found = address(await readLimited(path.join(next, "logs", name), MAX_HISTORY_BYTES)) ?? address(await ask(work, next, ["reflog", "show", "--format=%gs", name]));
+    if (found) return found;
+  }
+  return null;
+}
+
 async function writeSettings(repository: ServerRepository, old: string, next: string, work: Work): Promise<void> {
   const { repoUrl } = work.source;
   const read = async (file: string) => {
@@ -113,7 +125,6 @@ async function writeSettings(repository: ServerRepository, old: string, next: st
   const settings = found ? kept(found) : [
     { key: "core.bare", value: "false" }, { key: "core.logallrefupdates", value: "true" },
     ...await usesSha256(path.join(next, "objects")) ? [{ key: "extensions.objectformat", value: "sha256" }] : [],
-    ...repoUrl ? [{ key: "remote.origin.url", value: repoUrl }, { key: "remote.origin.fetch", value: "+refs/heads/*:refs/remotes/origin/*" }] : [],
   ];
   if (await lstat(path.join(next, "reftable"))) settings.push({ key: "extensions.refstorage", value: "reftable" });
   const write = async () => {
@@ -121,6 +132,18 @@ async function writeSettings(repository: ServerRepository, old: string, next: st
     await fs.writeFile(path.join(next, "config"), formatRepositorySettings([{ key: "core.repositoryformatversion", value: version }, ...settings]));
   };
   await write();
+  if (repoUrl) {
+    const isRequested = (address: string | null | undefined) => Boolean(address) && work.source.isSameAddress(withoutUser(address!), withoutUser(repoUrl));
+    const recorded = found?.findLast(({ key }) => key === "remote.origin.url")?.value;
+    const cloned = isRequested(recorded) ? null : await readCloneAddress(next, work);
+    const isUnnamed = !recorded && !cloned;
+    work.isFromRequested = isRequested(recorded) || isRequested(cloned) || isUnnamed;
+    work.isFromOther = !work.isFromRequested;
+    if (!found) {
+      if (!cloned) throw new CannotReplaceError("the address of its remote repository is not known");
+      settings.push({ key: "remote.origin.url", value: work.isFromRequested ? repoUrl : cloned }, { key: "remote.origin.fetch", value: "+refs/heads/*:refs/remotes/origin/*" });
+    }
+  }
   for (const folder of await new RepositoryRecords(next).gitFolders()) {
     const name = path.relative(next, folder);
     const file = path.join(old, name, "config.worktree");
@@ -234,6 +257,7 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   let saved: string | null = null;
   let damage: SaveUnusableError | null = null;
   if (work.source.repoUrl) {
+    if (!work.isFromRequested) throw new CannotReplaceError("some of its files or commits are missing, and it does not come from the remote repository of this project");
     const clone = path.join(folder, "clone");
     await work.source.create(clone, work.signal);
     saved = await work.own?.addSaved?.(clone, work.signal).catch((error: unknown) => {
@@ -314,7 +338,7 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
   const before = await identify(target);
   await withRepositoryToItself(target, async () => {
     if (await identify(target) !== before) return;
-    const work: Work = { source, own, hasLostHead: false, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false, hasLostBranches: false, workingFolders: [] };
+    const work: Work = { source, own, hasLostHead: false, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false, hasLostBranches: false, isFromRequested: false, isFromOther: false, workingFolders: [] };
     const folder = path.join(repositoryStateFolder("replaced-repositories"), company, `${Date.now()}-${createHash("sha256").update(target).digest("hex").slice(0, 16)}`);
     const next = path.join(folder, "new", ".git");
     try {
@@ -336,7 +360,7 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
       if (!await lstat(path.join(folder, "old"))) await fs.rm(folder, { recursive: true, force: true });
       if (cause instanceof CannotReplaceError || cause instanceof SaveUnusableError) {
         await say(`[paperclip] ${error.message} Paperclip did not change it, because ${cause.message}.\n`);
-        throw cause instanceof SaveUnusableError ? cause.outcome : error;
+        throw cause instanceof SaveUnusableError ? cause.outcome : Object.assign(error, { isOtherRepository: work.isFromOther });
       }
       if (work.signal.aborted) throw new RepositoryBusyError(0);
       const { syscall } = cause as NodeJS.ErrnoException;
