@@ -263,6 +263,40 @@ describe("plugin install and upgrade authz", () => {
     expect(loader.installPlugin).not.toHaveBeenCalled();
   }, 20_000);
 
+  it.each([
+    ["skill_test", { kind: "skill_test", issueId: "33333333-3333-4333-8333-333333333333" }],
+    ["task_bridge", { kind: "task_bridge", parentIssueId: "33333333-3333-4333-8333-333333333333" }],
+  ])("rejects plugin installation for a %s key even with an admin-saved plugins:install grant", async (_label, keyScope) => {
+    mockDecidePrincipalGrant.mockResolvedValue({ allowed: true, reason: "allow_explicit_grant" });
+    mockListPrincipalGrants.mockResolvedValue([{ permissionKey: "plugins:install", grantedByUserId: "admin-1" }]);
+    mockIsInstanceAdmin.mockImplementation(async (userId: string | null) => userId === "admin-1");
+    const { app, loader } = await createApp(agentActor({ keyScope }));
+
+    const res = await request(app)
+      .post("/api/plugins/install")
+      .send({ packageName: "paperclip-plugin-example" });
+
+    expect(res.status).toBe(403);
+    expect(loader.installPlugin).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("rejects plugin installation when the agent's responsible user is not an instance admin", async () => {
+    mockDecidePrincipalGrant.mockResolvedValue({ allowed: true, reason: "allow_explicit_grant" });
+    mockListPrincipalGrants.mockResolvedValue([{ permissionKey: "plugins:install", grantedByUserId: "admin-1" }]);
+    mockIsInstanceAdmin.mockImplementation(async (userId: string | null) => userId === "admin-1");
+    const { app, loader } = await createApp(
+      agentActor({ keyScope: { kind: "standard" }, onBehalfOfUserId: "member-1" }),
+    );
+
+    const res = await request(app)
+      .post("/api/plugins/install")
+      .send({ packageName: "paperclip-plugin-example" });
+
+    expect(res.status).toBe(403);
+    expect(mockIsInstanceAdmin).toHaveBeenCalledWith("member-1");
+    expect(loader.installPlugin).not.toHaveBeenCalled();
+  }, 20_000);
+
   it("allows an agent with an explicit plugins:install grant to install a plugin", async () => {
     mockDecidePrincipalGrant.mockResolvedValue({ allowed: true, reason: "allow_explicit_grant" });
     mockListPrincipalGrants.mockResolvedValue([{ permissionKey: "plugins:install", grantedByUserId: "admin-1" }]);
@@ -281,7 +315,7 @@ describe("plugin install and upgrade authz", () => {
       version: "1.0.0",
     });
     mockLifecycle.load.mockResolvedValue(undefined);
-    const { app, loader } = await createApp(agentActor(), {
+    const { app, loader } = await createApp(agentActor({ keyScope: { kind: "standard" }, onBehalfOfUserId: "admin-1" }), {
       installPlugin: vi.fn().mockResolvedValue({ manifest: { id: pluginKey } }),
     });
 
