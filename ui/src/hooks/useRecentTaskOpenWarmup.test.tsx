@@ -557,7 +557,7 @@ describe("useRecentTaskOpenWarmup", () => {
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <AllTasksList listTasks={tasks(10)} />
+          <AllTasksList key="initial" listTasks={tasks(10)} />
         </QueryClientProvider>,
       );
     });
@@ -568,7 +568,7 @@ describe("useRecentTaskOpenWarmup", () => {
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <AllTasksList listTasks={tasks(10)} />
+          <AllTasksList key="remount" listTasks={tasks(10)} />
         </QueryClientProvider>,
       );
     });
