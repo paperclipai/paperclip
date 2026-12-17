@@ -1,0 +1,137 @@
+// @vitest-environment jsdom
+import { act, type ComponentProps } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Issue } from "@paperclipai/shared";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { api } from "@/api/client";
+import type { TaskChatThread } from "@/components/TaskChatThread";
+import { TaskConversationPanel } from "./TaskConversationPanel";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type ThreadProps = ComponentProps<typeof TaskChatThread>;
+const thread = vi.hoisted(() => ({ props: null as null | Record<string, unknown> }));
+
+vi.mock("@/lib/router", () => ({
+  Link: ({ children }: { children: unknown }) => <a>{children as never}</a>,
+  useLocation: () => ({ pathname: "/task", search: "", hash: "", state: null }),
+}));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [{ id: "company", issuePrefix: "SRC" }] }) }));
+vi.mock("@/components/TaskChatThread", () => ({
+  TaskChatThread: (props: ThreadProps) => {
+    thread.props = props as unknown as Record<string, unknown>;
+    const brief = props.issueBrief;
+    const files = [
+      ...(props.attachments ?? []).map(file => file.originalFilename),
+      ...(props.workProducts ?? []).map(product => product.title),
+    ];
+    return (
+      <div data-testid="thread">
+        {brief && <div data-testid="brief">{brief.description}</div>}
+        {files.map(name => <div key={name} data-testid="file">{name}</div>)}
+        {!brief && !props.comments?.length && <p>No messages yet.</p>}
+      </div>
+    );
+  },
+}));
+
+const source = {
+  id: "source",
+  companyId: "company",
+  identifier: "SRC-7",
+  title: "Related task",
+  status: "todo",
+  description: "Read the brief before replying.",
+  schemaBlocks: [],
+  createdByAgentId: null,
+  createdByUserId: "user",
+  createdAt: "2026-12-01T00:00:00.000Z",
+  assigneeAgentId: null,
+} as unknown as Issue;
+
+const attachment = {
+  id: "attachment",
+  companyId: "company",
+  issueId: "source",
+  issueCommentId: "comment",
+  assetId: "asset",
+  provider: "local",
+  objectKey: "key",
+  contentType: "text/plain",
+  byteSize: 3,
+  sha256: "abc",
+  originalFilename: "evidence.txt",
+  createdByAgentId: "agent",
+  createdByUserId: null,
+  createdAt: "2026-12-01T00:00:00.000Z",
+  updatedAt: "2026-12-01T00:00:00.000Z",
+  contentPath: "/api/attachments/attachment/content",
+};
+
+const workProduct = {
+  id: "product",
+  companyId: "company",
+  issueId: "source",
+  type: "artifact",
+  provider: "paperclip",
+  title: "Published report",
+  status: "active",
+  reviewState: "none",
+  isPrimary: true,
+  metadata: null,
+  createdAt: "2026-12-01T00:00:00.000Z",
+  updatedAt: "2026-12-01T00:00:00.000Z",
+};
+
+const responses: Array<[RegExp, unknown]> = [
+  [/\/issues\/source\/attachments$/, [attachment]],
+  [/\/issues\/source\/work-products/, [workProduct]],
+  [/\/issues\/source\/recent-comments$/, { comments: [], hasMore: false, oldestCommentId: null }],
+  [/\/issues\/source\/tree-control-state/, { activePauseHold: null }],
+  [/\/issues\/source$/, source],
+];
+
+let root: Root;
+let container: HTMLDivElement;
+let client: QueryClient;
+
+beforeEach(() => {
+  thread.props = null;
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  vi.spyOn(api, "get").mockImplementation(async (path: string) => {
+    const match = responses.find(([pattern]) => pattern.test(path.split("?")[0]!));
+    return (match ? match[1] : []) as never;
+  });
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  client.clear();
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+async function renderPanel() {
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <TaskConversationPanel issue={source} currentUserId="user" />
+      </QueryClientProvider>,
+    );
+  });
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  }
+}
+
+it("shows the related task's own attachments and work products", async () => {
+  await renderPanel();
+
+  const files = [...container.querySelectorAll('[data-testid="file"]')].map(node => node.textContent);
+  expect(files).toEqual(["evidence.txt", "Published report"]);
+  expect(thread.props?.issueId).toBe("source");
+});
