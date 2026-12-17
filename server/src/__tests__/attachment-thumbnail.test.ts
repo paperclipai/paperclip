@@ -413,4 +413,64 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(headRes.headers["accept-ranges"]).toBe("none");
     expect(Number(headRes.headers["content-length"])).toBe(Buffer.from(responses[0]!.body).byteLength);
   });
+
+  it("supports 1024 and 1600 modal preview buckets and caches thumbnails up to 1 MiB", async () => {
+    const { ATTACHMENT_THUMBNAIL_MAX_ENTRY_BYTES } = await import("../services/attachment-thumbnail.js");
+    expect(ATTACHMENT_THUMBNAIL_MAX_ENTRY_BYTES).toBe(1024 * 1024);
+
+    // Build a noisy 2000x1200 WebP/PNG raster large enough that a 1600px preview stays >512 KiB (or tests 1600px bucket resizing & caching).
+    const width = 2000;
+    const height = 1200;
+    const raw = Buffer.allocUnsafe(width * height * 3);
+    let seed = 0x13579bdf;
+    for (let i = 0; i < raw.length; i += 3) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      raw[i] = seed & 0xff;
+      raw[i + 1] = (seed >>> 8) & 0xff;
+      raw[i + 2] = (seed >>> 16) & 0xff;
+    }
+    const largeWebp = await sharp(raw, { raw: { width, height, channels: 3 } })
+      .webp({ quality: 92 })
+      .toBuffer();
+    const sha = sha256Hex(largeWebp);
+    const attachment = makeAttachment({
+      id: "att-modal-webp",
+      objectKey: "company-1/issues/issue-1/modal.webp",
+      contentType: "image/webp",
+      byteSize: largeWebp.byteLength,
+      sha256: sha,
+      originalFilename: "modal.webp",
+    });
+    mockIssueService.getAttachmentById.mockResolvedValue(attachment);
+
+    const storage = createStorage(
+      new Map([[attachment.objectKey, { body: largeWebp, contentType: "image/webp" }]]),
+    );
+    const app = await createApp(storage);
+
+    const res1024 = await request(app).get("/api/attachments/att-modal-webp/content?size=1024").expect(200);
+    expect(res1024.headers["etag"]).toBe(`"${sha}-s1024"`);
+    expect(res1024.headers["content-type"]).toBe("image/webp");
+    const meta1024 = await sharp(Buffer.from(res1024.body)).metadata();
+    expect(meta1024.width).toBe(1024);
+    expect(meta1024.height).toBeLessThanOrEqual(1024);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    const res1600 = await request(app).get("/api/attachments/att-modal-webp/content?size=1600").expect(200);
+    expect(res1600.headers["etag"]).toBe(`"${sha}-s1600"`);
+    expect(res1600.headers["content-type"]).toBe("image/webp");
+    const body1600 = Buffer.from(res1600.body);
+    expect(body1600.byteLength).toBeGreaterThan(512 * 1024);
+    expect(body1600.byteLength).toBeLessThanOrEqual(1024 * 1024);
+    const meta1600 = await sharp(body1600).metadata();
+    expect(meta1600.width).toBe(1600);
+    expect(meta1600.height).toBeLessThanOrEqual(1600);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    // Second ?size=1600 request hits the 1 MiB-per-entry LRU cache with 0 extra storage reads.
+    const cached1600 = await request(app).get("/api/attachments/att-modal-webp/content?size=1600").expect(200);
+    expect(cached1600.headers["etag"]).toBe(`"${sha}-s1600"`);
+    expect(Buffer.from(cached1600.body)).toEqual(body1600);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+  });
 });

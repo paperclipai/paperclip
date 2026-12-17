@@ -37,7 +37,10 @@ describe("agent appearance", () => {
     expect(resolveAssetThumbnailSize(16)).toBe(32);
     expect(resolveAssetThumbnailSize(53)).toBe(64);
     expect(resolveAssetThumbnailSize(128)).toBe(128);
-    expect(resolveAssetThumbnailSize(2048)).toBe(512);
+    expect(resolveAssetThumbnailSize(900)).toBe(1024);
+    expect(resolveAssetThumbnailSize(1024)).toBe(1024);
+    expect(resolveAssetThumbnailSize(1200)).toBe(1600);
+    expect(resolveAssetThumbnailSize(2048)).toBe(1600);
     expect(withAssetThumbnailSize("/api/assets/asset-1/content", 53)).toBe("/api/assets/asset-1/content?size=64");
     expect(withAssetThumbnailSize("/api/assets/asset-1/content?foo=1", 80)).toBe("/api/assets/asset-1/content?foo=1&size=96");
     expect(withAssetThumbnailSize("/api/assets/asset-1/content?size=128", 64)).toBe("/api/assets/asset-1/content?size=128");
