@@ -3,6 +3,7 @@ import { Dialog as DialogPrimitive } from "radix-ui";
 import { ChevronLeft, ChevronRight, Download, ExternalLink, X, ZoomIn, ZoomOut } from "lucide-react";
 import { attachmentDownloadPath, attachmentFilename, attachmentOpenPath } from "@/lib/issue-attachments";
 import { isVideoLikeOutput } from "@/lib/issue-output";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { cn } from "@/lib/utils";
 
 const MIN_ZOOM = 0.25;
@@ -302,6 +303,10 @@ export function ImageGalleryModal({
   const downloadable = Boolean(current.downloadPath || current.contentPath);
   const zoomPercent = Math.round(transform.zoom * 100);
 
+  const previewSrc = transform.zoom <= 1
+    ? (withArtifactThumbnailSize(current.contentPath, 1600) ?? current.contentPath)
+    : current.contentPath;
+
   const mediaNode = content ?? (isVideo ? (
     <video
       ref={setMediaRef}
@@ -313,8 +318,9 @@ export function ImageGalleryModal({
   ) : (
     <img
       ref={setMediaRef}
-      src={current.contentPath}
+      src={previewSrc}
       alt={filename}
+      decoding="async"
       className="max-w-full max-h-full object-contain select-none rounded-lg"
       draggable={false}
     />

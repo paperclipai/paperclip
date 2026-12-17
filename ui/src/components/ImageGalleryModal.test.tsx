@@ -311,4 +311,37 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(document.body.querySelector('[aria-label="Zoom controls"]')).toBeNull();
     expect(document.body.querySelector("[data-gallery-zoom-stage]")).toBeNull();
   });
+
+  it("uses ?size=1600 preview thumbnails at zoom <= 1, switches to full-res at zoom > 1, and preserves original Open/Download links", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+    expect(img.getAttribute("decoding")).toBe("async");
+
+    const openLink = document.body.querySelector<HTMLAnchorElement>('a[title="Open original"]')!;
+    const downloadLink = document.body.querySelector<HTMLAnchorElement>('a[title="Download"]')!;
+    expect(openLink.getAttribute("href")).toBe("/api/attachments/1/content");
+    expect(downloadLink.getAttribute("href")).toBe("/api/attachments/1/content?download=1");
+
+    // Zoom in (> 100%) switches preview image to full-resolution original URL.
+    const zoomInBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    await act(() => {
+      zoomInBtn.click();
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+
+    // Resetting zoom back to 100% returns to the ?size=1600 preview URL.
+    await act(() => {
+      getResetButton().click();
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+  });
 });
