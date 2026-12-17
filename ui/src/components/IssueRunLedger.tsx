@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AgentQueueWait } from "./AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "../lib/agent-queue-wait";
@@ -101,7 +102,7 @@ type LivenessCopy = {
 const LIVENESS_COPY: Record<RunLivenessState, LivenessCopy> = {
   completed: {
     label: "Completed",
-    tone: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    tone: uiStyle("border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
     description: "Task reached a terminal state.",
   },
   advanced: {
@@ -111,27 +112,27 @@ const LIVENESS_COPY: Record<RunLivenessState, LivenessCopy> = {
   },
   plan_only: {
     label: "Plan only",
-    tone: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    tone: uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
     description: "Run described future work without concrete action evidence.",
   },
   empty_response: {
     label: "Empty response",
-    tone: "border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-300",
+    tone: uiStyle("border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-300", "border-warning/30 bg-warning-surface text-warning"),
     description: "Run finished without useful output.",
   },
   blocked: {
     label: "Blocked",
-    tone: "border-yellow-500/30 bg-yellow-500/10 text-yellow-700 dark:text-yellow-300",
+    tone: uiStyle("border-yellow-500/30 bg-yellow-500/10 text-yellow-700 dark:text-yellow-300", "border-warning/30 bg-warning-surface text-warning"),
     description: "Run or task declared a blocker.",
   },
   failed: {
     label: "Failed",
-    tone: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+    tone: uiStyle("border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive"),
     description: "Run ended unsuccessfully.",
   },
   needs_followup: {
     label: "Needs follow-up",
-    tone: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+    tone: uiStyle("border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300", "border-info/30 bg-info-surface text-info"),
     description:
       "Run produced useful output but did not prove concrete progress.",
   },
@@ -145,7 +146,7 @@ const PENDING_LIVENESS_COPY: LivenessCopy = {
 
 const RETRY_PENDING_LIVENESS_COPY: LivenessCopy = {
   label: "Retry pending",
-  tone: "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+  tone: uiStyle("border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300", "border-info/30 bg-info-surface text-info"),
   description: "Paperclip queued an automatic retry that has not started yet.",
 };
 
@@ -172,11 +173,11 @@ const RUN_OUTPUT_SILENCE_COPY: Partial<
 > = {
   suspicious: {
     label: "Output silence",
-    tone: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    tone: uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
   },
   critical: {
     label: "Critical silence",
-    tone: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+    tone: uiStyle("border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive"),
   },
   snoozed: {
     label: "Silence snoozed",
@@ -760,8 +761,8 @@ export function IssueRunLedgerContent({
           className={cn(
             "rounded-md border px-3 py-2 text-xs",
             latestSilentRun.outputSilence.level === "critical"
-              ? "border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200"
-              : "border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200",
+              ? uiStyle("border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200", "border-destructive/30 bg-danger-surface text-destructive")
+              : uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning"),
           )}
         >
           <p className="font-medium">
@@ -848,7 +849,7 @@ export function IssueRunLedgerContent({
             </div>
           ) : null}
           {watchdogDecisionError ? (
-            <p className="mt-2 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-(length:--text-micro) text-red-900 dark:text-red-200">
+            <p className={`mt-2 rounded-md border ${uiStyle("border-red-500/30 bg-red-500/10 px-2 py-1 text-(length:--text-micro) text-red-900 dark:text-red-200", "border-destructive/30 bg-danger-surface px-2 py-1 text-(length:--text-micro) text-destructive")}`}>
               {watchdogDecisionError}
             </p>
           ) : null}
@@ -922,8 +923,8 @@ export function IssueRunLedgerContent({
                     {statusLabel(run.status)}
                   </span>
                   {run.isLive && !isWaitingToStart(run) ? (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-(length:--text-micro) text-blue-700 dark:text-blue-300">
-                      <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
+                    <span className={`inline-flex items-center gap-1 rounded-md border ${uiStyle("border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-(length:--text-micro) text-blue-700 dark:text-blue-300", "border-info/30 bg-info-surface px-1.5 py-0.5 text-(length:--text-micro) text-info")}`}>
+                      <span className={uiStyle("h-1.5 w-1.5 rounded-full bg-blue-500", "h-1.5 w-1.5 rounded-full bg-interactive")} />
                       live
                     </span>
                   ) : null}
@@ -942,7 +943,7 @@ export function IssueRunLedgerContent({
                     {liveness.label}
                   </span>
                   {exhausted ? (
-                    <span className="rounded-md border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-red-700 dark:text-red-300">
+                    <span className={uiStyle("rounded-md border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-red-700 dark:text-red-300", "rounded-md border border-destructive/30 bg-danger-surface px-1.5 py-0.5 text-(length:--text-micro) font-medium text-destructive")}>
                       Exhausted
                     </span>
                   ) : null}

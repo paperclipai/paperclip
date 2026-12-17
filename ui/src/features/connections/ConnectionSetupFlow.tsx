@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { useAwsRoleSetupStep } from "./useAwsRoleSetupStep";
 import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
@@ -5265,8 +5266,8 @@ export function ConnectionSetupCompletionScreen({
 }) {
   return (
     <div className="mx-auto max-w-md py-10 text-center">
-      <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 border-emerald-500 bg-emerald-500/10">
-        <Check className="h-9 w-9 text-emerald-600 dark:text-emerald-400" />
+      <div className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 ${uiStyle("border-emerald-500 bg-emerald-500/10", "border-success/30 bg-success-surface")}`}>
+        <Check className={uiStyle("h-9 w-9 text-emerald-600 dark:text-emerald-400", "h-9 w-9 text-success")} />
       </div>
       <div className="mt-6 flex items-center justify-center gap-2">
         <AppLogo name={appName} logoUrl={logoUrl} darkLogoUrl={darkLogoUrl} size={28} />

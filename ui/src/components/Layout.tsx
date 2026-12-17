@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -727,7 +728,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         <button
           type="button"
           data-slot="mobile-drawer-backdrop"
-          className="fixed inset-0 z-40 bg-black/50"
+          className={uiStyle("fixed inset-0 z-40 bg-black/50", "fixed inset-0 z-40 bg-scrim")}
           onClick={() => setSidebarOpen(false)}
           aria-label="Close sidebar"
         />

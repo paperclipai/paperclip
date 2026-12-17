@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -160,7 +161,7 @@ function SidebarAgentItem({
     <SidebarNavItem
       to={href}
       label={agent.name}
-      iconNode={<AgentAvatar agent={agent} size={16} className="shrink-0 h-4 w-4"/>}
+      iconNode={<AgentAvatar agent={agent} size={uiRefresh ? 24 : 16} className={uiRefresh ? undefined : "shrink-0 h-4 w-4"} />}
       active={isActive}
       liveCount={runCount}
       labelClassName={showBuiltInLifecycle ? "min-w-(--sz-4_5rem) flex-initial" : undefined}
@@ -175,7 +176,7 @@ function SidebarAgentItem({
           <span className="ml-1 flex shrink-0 items-center gap-1">
             {showBuiltInLifecycle ? <BuiltInLifecycleChip status={builtInStatus} compact /> : null}
             {hasInvalidOrgChain ? (
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-label="Invalid reporting chain" />
+              <AlertTriangle className={uiStyle("h-3.5 w-3.5 shrink-0 text-amber-500", "h-3.5 w-3.5 shrink-0 text-warning")} aria-label="Invalid reporting chain" />
             ) : null}
           </span>
         ) : undefined
@@ -234,7 +235,7 @@ function SidebarAgentItem({
                 {starPending ? (
                   <Loader2 className="size-4 motion-safe:animate-spin" />
                 ) : (
-                  <Star className={cn("size-4", starred && "fill-amber-500 text-amber-500")} />
+                  <Star className={cn("size-4", starred && uiStyle("fill-amber-500 text-amber-500", "fill-current text-warning"))} />
                 )}
                 <span>{starred ? "Remove from starred" : "Star agent"}</span>
               </DropdownMenuItem>

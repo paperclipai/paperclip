@@ -1,3 +1,5 @@
+import { CatalogTile } from "@/components/CatalogTile";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { SkillsNavigationTabs } from "@/components/skill-studio/SkillsNavigationTabs";
 import { SkillsToolbar, type DiscoverySort } from "@/components/skill-studio/SkillsToolbar";
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
@@ -105,6 +107,7 @@ import {
 import { SkillCardIcon } from "../components/SkillCardIcon";
 import { ImportSkillsFromProjectDialog } from "./skills/ImportSkillsFromProjectDialog";
 import { Button } from "@/components/ui/button";
+import { ColorSwatch } from "@/components/ui/color-swatch";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
@@ -400,12 +403,12 @@ function SourceFilterMenu({
         <Button
           variant="ghost"
           size="icon-sm"
-          className={cn("relative shrink-0", activeFilterCount > 0 && "text-blue-600 dark:text-blue-400")}
+          className={cn("relative shrink-0", activeFilterCount > 0 && uiStyle("text-blue-600 dark:text-blue-400", "text-info"))}
           title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
         >
           <Filter className="h-3.5 w-3.5" />
           {activeFilterCount > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">
+            <span className={`absolute -right-0.5 -top-0.5 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>
               {activeFilterCount}
             </span>
           ) : null}
@@ -446,12 +449,12 @@ function CatalogFilterMenu({
         <Button
           variant="ghost"
           size="icon-sm"
-          className={cn("relative shrink-0", activeFilterCount > 0 && "text-blue-600 dark:text-blue-400")}
+          className={cn("relative shrink-0", activeFilterCount > 0 && uiStyle("text-blue-600 dark:text-blue-400", "text-info"))}
           title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
         >
           <Filter className="h-3.5 w-3.5" />
           {activeFilterCount > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">
+            <span className={`absolute -right-0.5 -top-0.5 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>
               {activeFilterCount}
             </span>
           ) : null}
@@ -497,7 +500,7 @@ function TrustChip({ level }: { level: CompanySkillTrustLevel }) {
       icon: AlertTriangle,
       label: "Includes scripts",
       tooltip: "Ships executable scripts. Review before installing.",
-      className: "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200",
+      className: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning"),
     },
   } as const;
   const config = map[level] ?? map.markdown_only;
@@ -522,7 +525,7 @@ function CompatChip({ compatibility }: { compatibility: CompanySkillCompatibilit
       icon: HelpCircle,
       label: "Unknown format",
       tooltip: "Paperclip could not validate this skill as Agent Skills markdown. Install at your own risk.",
-      className: "border-yellow-500/40 bg-yellow-500/10 text-yellow-800 dark:text-yellow-200",
+      className: uiStyle("border-yellow-500/40 bg-yellow-500/10 text-yellow-800 dark:text-yellow-200", "border-warning/30 bg-warning-surface text-warning"),
     },
     invalid: {
       icon: XOctagon,
@@ -842,6 +845,107 @@ function SkillCard({
   const canMove = card.installed
     && !card.required
     && !(cardFolder && isBundledFolder(cardFolder));
+  const checkbox = selectMode && canMove ? (
+    <input
+      type="checkbox"
+      className={uiStyle("mt-1 h-4 w-4 rounded border-border", "relative z-10 size-4 shrink-0 rounded border-border")}
+      checked={selected}
+      aria-label={`Select ${card.name}`}
+      onClick={(event) => event.stopPropagation()}
+      onChange={(event) => onSelectChange?.(card, event.target.checked)}
+    />
+  ) : null;
+  const menu = canMove && folders && onMove && onCreateFolderAndMove ? (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          className={uiStyle("-mr-1 -mt-1 opacity-70 group-hover:opacity-100", "relative z-10 size-8 rounded-lg bg-foreground/5 hover:bg-foreground/10")}
+          aria-label={`More actions for ${card.name}`}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <MoreHorizontal className="h-4 w-4" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+        {onOpenMove ? (
+          <>
+            <DropdownMenuItem onSelect={() => onOpenMove(card)}>
+              <FolderInput className="h-3.5 w-3.5" />
+              Move to folder…
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
+        <MoveToMenu
+          folders={folders}
+          currentFolderId={card.folderId}
+          onMove={(folderId) => onMove(card, folderId)}
+          onCreateAndMove={() => onCreateFolderAndMove(card)}
+        />
+      </DropdownMenuContent>
+    </DropdownMenu>
+  ) : null;
+  const folder = badgeFolder !== undefined ? (
+    <div className={cn("flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground", !uiRefresh && "mt-1")}>
+      <FolderSwatch color={badgeFolder?.color} className="h-2 w-2" />
+      <span className="truncate">{badgeFolder ? badgeFolder.name : "Unfiled"}</span>
+    </div>
+  ) : null;
+  const summary = resolveSkillSummaryText({
+    tagline: card.tagline,
+    description: card.description,
+    key: card.key,
+    name: card.name,
+  }) ?? "";
+  const enablement = card.installed
+    ? card.agentCount > 0
+      ? `Enabled for ${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}`
+      : "Not enabled for any agents"
+    : "Available to install";
+
+  if (uiRefresh) {
+    const credit = [source.label, card.author !== source.label && card.author, card.version].filter(Boolean).join(" · ");
+    return (
+      <CatalogTile
+        name={card.name}
+        icon={<SkillCardIcon card={card} size={32} />}
+        onOpen={() => onOpen(card)}
+        description={summary}
+        actions={<>
+          {checkbox}
+          {menu}
+          {card.installed && !menu && (
+            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-(--status-task-done)/15 text-(--status-task-icon-done)" title="Installed">
+              <Check className="size-4" aria-hidden />
+              <span className="sr-only">Installed</span>
+            </span>
+          )}
+        </>}
+      >
+        <div className="mt-auto flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+          <span className="flex min-w-0 items-center gap-1" title={credit}>
+            <SourceIcon className="size-3 shrink-0" aria-hidden />
+            <span className="truncate">{credit}</span>
+          </span>
+          <span className="ml-auto shrink-0">{enablement}</span>
+        </div>
+        {(folder || card.forkedFrom || card.starCount > 0 || card.forkCount > 0 || card.categories.length > 0 || card.required || card.sourceKind === "optional") && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            {folder}
+            {card.forkedFrom && <span>Forked</span>}
+            {card.starCount > 0 && <SkillStat icon={Star} value={String(card.starCount)} />}
+            {card.forkCount > 0 && <SkillStat icon={GitFork} value={String(card.forkCount)} />}
+            {card.categories.slice(0, 2).map(category => <SkillCategoryChip key={category} label={category} />)}
+            {card.required ? <span className="inline-flex items-center gap-1"><Lock className="size-3" aria-hidden />Bundled</span>
+              : card.sourceKind === "optional" && <span>Optional</span>}
+          </div>
+        )}
+      </CatalogTile>
+    );
+  }
+
   return (
     <div
       onClick={() => onOpen(card)}
@@ -862,61 +966,16 @@ function SkillCard({
       )}
     >
       <div className="flex items-start gap-3">
-        {selectMode && canMove ? (
-          <input
-            type="checkbox"
-            className="mt-1 h-4 w-4 rounded border-border"
-            checked={selected}
-            aria-label={`Select ${card.name}`}
-            onClick={(event) => event.stopPropagation()}
-            onChange={(event) => onSelectChange?.(card, event.target.checked)}
-          />
-        ) : null}
+        {checkbox}
         <SkillCardIcon card={card} />
         <div className="min-w-0 flex-1">
           <div className="truncate font-mono text-sm font-medium text-foreground">{card.name}</div>
           <div className="truncate text-xs text-muted-foreground">
             by {card.author}{card.version ? ` · ${card.version}` : ""}
           </div>
-          {badgeFolder !== undefined ? (
-            <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-              <FolderSwatch color={badgeFolder?.color} className="h-2 w-2" />
-              <span className="truncate">{badgeFolder ? badgeFolder.name : "Unfiled"}</span>
-            </div>
-          ) : null}
+          {folder}
         </div>
-        {canMove && folders && onMove && onCreateFolderAndMove ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="-mr-1 -mt-1 opacity-70 group-hover:opacity-100"
-                aria-label={`More actions for ${card.name}`}
-                onClick={(event) => event.stopPropagation()}
-              >
-                <MoreHorizontal className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
-              {onOpenMove ? (
-                <>
-                  <DropdownMenuItem onSelect={() => onOpenMove(card)}>
-                    <FolderInput className="h-3.5 w-3.5" />
-                    Move to folder…
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </>
-              ) : null}
-              <MoveToMenu
-                folders={folders}
-                currentFolderId={card.folderId}
-                onMove={(folderId) => onMove(card, folderId)}
-                onCreateAndMove={() => onCreateFolderAndMove(card)}
-              />
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
+        {menu}
       </div>
 
       {card.forkedFrom ? (
@@ -928,23 +987,14 @@ function SkillCard({
 
       {/* Always reserve two lines so cards line up even without a description. */}
       <p className="mt-2 line-clamp-2 min-h-8 text-xs text-muted-foreground">
-        {resolveSkillSummaryText({
-          tagline: card.tagline,
-          description: card.description,
-          key: card.key,
-          name: card.name,
-        }) ?? ""}
+        {summary}
       </p>
 
       <div className="mt-auto pt-3">
         {/* Installation and agent enablement are separate states. */}
         <div className="flex items-center gap-2 text-(length:--text-micro) text-muted-foreground">
           <span>
-            {card.installed
-              ? card.agentCount > 0
-                ? `Enabled for ${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}`
-                : "Not enabled for any agents"
-              : "Available to install"}
+            {enablement}
           </span>
           {card.starCount > 0 ? (
             <>
@@ -1379,7 +1429,10 @@ export function DiscoveryGrid({
                 {sourceFilteredCards.length} {sourceFilteredCards.length === 1 ? "skill" : "skills"}
                 {activeCategory ? <span className="capitalize"> · {activeCategory}</span> : null}
               </p>
-              <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]">
+              <div
+                role={uiRefresh ? "list" : undefined}
+                className={uiStyle("grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]", "grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(min(100%,19rem),1fr))]")}
+              >
                 {sourceFilteredCards.map((card) => (
                   <SkillCard
                     key={card.key}
@@ -1529,19 +1582,17 @@ function NewSkillWizard({
             <label className="mb-2 block text-xs font-medium uppercase tracking-wide text-muted-foreground">Color</label>
             <div className="flex flex-wrap gap-2">
               {SKILL_CREATE_ACCENTS.map((color) => (
-                <button
+                <ColorSwatch
+                  variant="skill"
                   key={color}
-                  type="button"
-                  onClick={() => patchDraft({ color })}
-                  className={cn(
-                    "h-7 w-7 rounded-md border",
-                    draft.color === color ? "border-foreground" : "border-border",
-                  )}
-                  style={{ backgroundColor: color }}
-                  aria-label={`Use ${color}`}
+                  color={color}
+                  selected={draft.color === color}
+                  label={`Use ${color}`}
+                  onSelect={() => patchDraft({ color })}
                 />
               ))}
               <Input
+                aria-label={uiRefresh ? "Hex color" : undefined}
                 value={draft.color}
                 onChange={(event) => patchDraft({ color: event.target.value })}
                 className="h-7 w-28 font-mono text-xs"
@@ -1840,7 +1891,7 @@ function CatalogDetailPane({
     );
   } else if (hashOutOfSync) {
     cta = (
-      <Button onClick={onUpdate} disabled={loadingPrimaryAction} className="border-amber-500/40 bg-amber-500/20 text-amber-900 dark:text-amber-100 hover:bg-amber-500/30">
+      <Button onClick={onUpdate} disabled={loadingPrimaryAction} className={uiStyle("border-amber-500/40 bg-amber-500/20 text-amber-900 dark:text-amber-100 hover:bg-amber-500/30", "border-warning/30 bg-warning-surface text-warning hover:bg-warning/15")}>
         <ArrowUpCircle className="mr-1.5 h-3.5 w-3.5" />
         Update from catalog
       </Button>
@@ -1883,7 +1934,7 @@ function CatalogDetailPane({
           {hashOutOfSync ? (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-(length:--text-micro) text-amber-800 dark:text-amber-200">
+                <Badge variant="outline" className={uiStyle("border-amber-500/40 bg-amber-500/10 text-(length:--text-micro) text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-(length:--text-micro) text-warning")}>
                   <ArrowUpCircle className="h-3 w-3" aria-hidden="true" />
                   Update available
                 </Badge>
@@ -2052,7 +2103,7 @@ export function InstallPreviewDialog({
                 {skill.trustLevel === "markdown_only" ? (
                   <span className="text-muted-foreground">Safe</span>
                 ) : skill.trustLevel === "scripts_executables" ? (
-                  <span className="text-amber-800 dark:text-amber-200">Review required</span>
+                  <span className={uiStyle("text-amber-800 dark:text-amber-200", "text-warning")}>Review required</span>
                 ) : (
                   <span className="text-muted-foreground">Non-script assets</span>
                 )}
@@ -2096,7 +2147,7 @@ export function InstallPreviewDialog({
           </div>
 
           {conflict ? (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+            <div className={uiStyle("rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200", "rounded-md border border-warning/30 bg-warning-surface p-3 text-xs text-warning")}>
               An existing skill with key <span className="font-mono">{conflict.key}</span> is installed (
               {conflict.sourceLabel ?? conflict.sourceType}). Installing will {defaultAction === "update" ? "overwrite the catalog content" : "replace the existing skill"}.
             </div>
@@ -2240,7 +2291,7 @@ function AttachAgentsPopover({
           <select
             value={draftVersionId ?? "__latest__"}
             onChange={(event) => setDraftVersionId(event.target.value === "__latest__" ? null : event.target.value)}
-            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+            className={`h-8 min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs text-foreground`}
           >
             <option value="__latest__">Latest</option>
             {sortedVersions.map((version) => (
@@ -2261,7 +2312,7 @@ function AttachAgentsPopover({
         return `${option.adapterType}${option.required ? " · required" : ""}${!option.supportsSkills ? " · skills not supported" : ""}`;
       }}
       renderNameSuffix={(agent) => (agent as AttachAgentOption).paused ? (
-        <Badge variant="outline" className="[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500">
+        <Badge variant="outline" className={uiStyle("[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500", "[&>svg]:size-2.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) uppercase tracking-wide text-warning")}>
           <Pause className="h-2.5 w-2.5" aria-hidden="true" />
           Paused
         </Badge>
@@ -2571,8 +2622,8 @@ function SkillVersionDiffDialog({
   );
   const lineClassesByKind: Record<DiffRow["kind"], string> = {
     context: "bg-transparent",
-    removed: "bg-red-500/10 text-red-900 dark:text-red-100",
-    added: "bg-green-500/10 text-green-900 dark:text-green-100",
+    removed: uiStyle("bg-red-500/10 text-red-900 dark:text-red-100", "bg-danger-surface text-destructive"),
+    added: uiStyle("bg-green-500/10 text-green-900 dark:text-green-100", "bg-success-surface text-success"),
   };
   const markerByKind: Record<DiffRow["kind"], string> = {
     context: " ",
@@ -2597,11 +2648,11 @@ function SkillVersionDiffDialog({
           </DialogHeader>
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <label className="flex min-w-0 items-center gap-2">
-              <Badge variant="outline" className="border-red-500/30 bg-red-500/10 uppercase tracking-wider text-red-400">Old</Badge>
+              <Badge variant="outline" className={uiStyle("border-red-500/30 bg-red-500/10 uppercase tracking-wider text-red-400", "border-destructive/30 bg-danger-surface uppercase tracking-wider text-destructive")}>Old</Badge>
               <select
                 value={leftVersionId ?? ""}
                 onChange={(event) => onLeftVersionChange(event.target.value || null)}
-                className="h-8 w-full max-w-44 rounded-md border border-border bg-background px-2 text-xs sm:w-44"
+                className={`h-8 w-full max-w-44 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs sm:w-44`}
               >
                 <option value="">Initial</option>
                 {sorted.map((version) => (
@@ -2610,11 +2661,11 @@ function SkillVersionDiffDialog({
               </select>
             </label>
             <label className="flex min-w-0 items-center gap-2">
-              <Badge variant="outline" className="border-green-500/30 bg-green-500/10 uppercase tracking-wider text-green-400">New</Badge>
+              <Badge variant="outline" className={uiStyle("border-green-500/30 bg-green-500/10 uppercase tracking-wider text-green-400", "border-success/30 bg-success-surface uppercase tracking-wider text-success")}>New</Badge>
               <select
                 value={right?.id ?? ""}
                 onChange={(event) => onRightVersionChange(event.target.value || null)}
-                className="h-8 w-full max-w-44 rounded-md border border-border bg-background px-2 text-xs sm:w-44"
+                className={`h-8 w-full max-w-44 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs sm:w-44`}
               >
                 {sorted.map((version) => (
                   <option key={version.id} value={version.id}>{versionLabel(version)}</option>
@@ -2631,7 +2682,7 @@ function SkillVersionDiffDialog({
                 aria-label="Diff file"
                 value={effectivePath}
                 onChange={(event) => setSelectedPath(event.target.value)}
-                className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground"
+                className={`h-8 min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 font-mono text-xs text-foreground`}
               >
                 {allPaths.map((path) => (
                   <option key={path} value={path}>{path}</option>
@@ -3227,7 +3278,7 @@ export function SkillDetailPage({
                     <div className="flex items-center gap-1.5">
                       <span className="truncate font-medium">{agent.name}</span>
                       {meta?.paused ? (
-                        <Badge variant="outline" className="[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500">
+                        <Badge variant="outline" className={uiStyle("[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500", "[&>svg]:size-2.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) uppercase tracking-wide text-warning")}>
                           <Pause className="h-2.5 w-2.5" aria-hidden="true" />
                           Paused
                         </Badge>
@@ -3355,7 +3406,7 @@ export function SkillDetailPage({
                 className="inline-flex items-center gap-1.5 border-l border-border px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
                 title={detail.starredByCurrentActor ? "Unstar this skill" : "Star this skill"}
               >
-                <Star className={cn("h-3.5 w-3.5", detail.starredByCurrentActor && "fill-current text-yellow-400")} />
+                <Star className={cn("h-3.5 w-3.5", detail.starredByCurrentActor && uiStyle("fill-current text-yellow-400", "fill-current text-warning"))} />
                 <span className="hidden sm:inline">{detail.starredByCurrentActor ? "Starred" : "Star"}</span>
                 <span className="font-medium text-foreground">{detail.starCount}</span>
               </button>
@@ -3435,7 +3486,7 @@ export function SkillDetailPage({
                         <AgentAvatar agent={meta} size={16} className="h-4 w-4 shrink-0 text-muted-foreground"/>
                         <span className="min-w-0 flex-1 truncate text-foreground">{agent.name}</span>
                         {meta?.paused ? (
-                          <Pause className="h-3 w-3 shrink-0 text-amber-500" aria-label="Paused" />
+                          <Pause className={uiStyle("h-3 w-3 shrink-0 text-amber-500", "h-3 w-3 shrink-0 text-warning")} aria-label="Paused" />
                         ) : null}
                       </Link>
                     );

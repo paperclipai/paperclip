@@ -1,3 +1,5 @@
+import { uiRefresh } from "@/lib/ui-refresh";
+import { Badge } from "@/components/ui/badge";
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -509,7 +511,12 @@ export function CoordinatorNeedsYou() {
     <nav className="flex gap-1" aria-label="Inbox views">{inboxFolders.map(({ value, label }) => {
       const selected = value === activeFolder?.value;
       return <Button key={value} size="sm" variant={selected ? "secondary" : "ghost"} aria-current={selected ? "page" : undefined}
-        onClick={() => changeFolder(value)}>{label}{value === "waiting" && waitingCount ? ` · ${waitingCount}` : ""}</Button>;
+        onClick={() => changeFolder(value)}>
+        {label}
+        {value === "waiting" && waitingCount
+          ? uiRefresh ? <Badge variant="secondary">{waitingCount}</Badge> : ` · ${waitingCount}`
+          : null}
+      </Button>;
     })}</nav>
     {activeFolder?.description && <p className="text-sm text-muted-foreground">{activeFolder.description}</p>}
   </div>;

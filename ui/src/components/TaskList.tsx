@@ -201,7 +201,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
         <div aria-label={`${density} task list`}>
           {[...groups].map(([label, groupRoots]) => groupRoots.some(issue => renderedIds.has(issue.id)) ? (
             <Fragment key={label}>
-              {label ? <IssueGroupHeader label={label} className="task-list-group-heading" trailing={<span className="text-xs text-muted-foreground">{groupRoots.length}</span>} /> : null}
+              {label ? <IssueGroupHeader label={label} className="task-list-group-heading" trailing={<span className="count-badge text-xs text-muted-foreground">{groupRoots.length}</span>} /> : null}
               {groupRoots.filter(issue => renderedIds.has(issue.id)).map(issue => <TaskRowGroup key={issue.id} role="rowgroup" aria-label={`${issue.title} task group`}
                 data-density={density} className={childMap.get(issue.id)?.length ? undefined : "task-row-deferred"}>{renderBranch(issue, 0)}</TaskRowGroup>)}
             </Fragment>
