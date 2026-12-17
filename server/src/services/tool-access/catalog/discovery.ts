@@ -2,6 +2,7 @@ import { assertSupportedConnection } from "../connections/setup-policy.js";
 import { isAwsMcpConnection } from "../../connectors/aws/mcp-credentials.js";
 import { usesClientCredentials } from "../oauth/client-credentials.js";
 import { vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
+import { destinationsAfterDiscovery, lockConnectionAddress } from "../../connection-credential-destination.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthDiscovery } from "../oauth/discovery.js";
@@ -10,7 +11,7 @@ import { projectedConnectionHeaders } from "../connection-methods.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { googleWorkspaceCatalogToolTitle, listGoogleWorkspaceRest, probeGoogleWorkspaceRest } from "../../google-workspace-rest-dispatch.js";
-import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, type GoogleWorkspaceService } from "@paperclipai/shared";
+import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug, type GoogleWorkspaceService } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "../../connection-permission-errors.js";
 import { mcpDiscoveryHttpFailure, withMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import { BROWSER_USE_TOOLS, MCP_SKILLS_EXTENSION_ID } from "@paperclipai/shared";
@@ -161,7 +162,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       ...projectedConnectionHeaders(connection),
       ...(await resolveCredentialHeaders(connection, actor)),
     };
-    if (connection.config.sourceTemplateKey === "google-workspace" && !workspaceEndpoint) {
+    if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey) && !workspaceEndpoint) {
       const grant = await vaultGrantForConnection(connection, actor);
       const scopes = googleWorkspaceGrantedScopes(grant);
       const services = (Object.keys(GOOGLE_WORKSPACE_SERVICES) as GoogleWorkspaceService[])
@@ -462,41 +463,49 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
           authenticate,
         );
         if (endpoints) {
-          const nextConfig = {
-            ...connection.config,
-            oauth: {
-              ...oauthConfig(connection),
-              provider: endpoints.provider,
-              authorizationUrl: endpoints.authorizationUrl,
-              tokenUrl: endpoints.tokenUrl,
-              registrationUrl: endpoints.registrationUrl ?? null,
-              metadataUrl: endpoints.metadataUrl ?? null,
-              scopes: endpoints.scopes,
-              codeChallengeMethodsSupported:
-                endpoints.codeChallengeMethodsSupported ?? [],
-              tokenEndpointAuthMethodsSupported:
-                endpoints.tokenEndpointAuthMethodsSupported ?? [],
-              grantType: endpoints.grantType ?? "authorization_code",
-              issuer: endpoints.issuer ?? null,
-              resource: endpoints.resource ?? null,
-              clientIdMetadataDocumentSupported:
-                endpoints.clientIdMetadataDocumentSupported === true,
-              issParameterSupported: endpoints.issParameterSupported === true,
-              discoveredAt: new Date().toISOString(),
-            },
-          };
-          await db
-            .update(toolConnections)
-            .set({
-              // Record the discovered auth kind now, so a URL-only connection that
-              // is waiting on sign-in reads as OAuth everywhere rather than
-              // falling back to `authKind: none` semantics.
-              authKind: "oauth",
-              config: nextConfig,
-              transportConfig: nextConfig,
-              updatedAt: new Date(),
-            })
-            .where(eq(toolConnections.id, connection.id));
+          await db.transaction(async (tx) => {
+            const locked = await lockConnectionAddress(tx, connection);
+            if (!locked) return;
+            const nextConfig = {
+              ...locked.config,
+              oauth: {
+                ...oauthConfig(locked),
+                provider: endpoints.provider,
+                authorizationUrl: endpoints.authorizationUrl,
+                tokenUrl: endpoints.tokenUrl,
+                registrationUrl: endpoints.registrationUrl ?? null,
+                metadataUrl: endpoints.metadataUrl ?? null,
+                scopes: endpoints.scopes,
+                codeChallengeMethodsSupported:
+                  endpoints.codeChallengeMethodsSupported ?? [],
+                tokenEndpointAuthMethodsSupported:
+                  endpoints.tokenEndpointAuthMethodsSupported ?? [],
+                grantType: endpoints.grantType ?? "authorization_code",
+                issuer: endpoints.issuer ?? null,
+                resource: endpoints.resource ?? null,
+                clientIdMetadataDocumentSupported:
+                  endpoints.clientIdMetadataDocumentSupported === true,
+                issParameterSupported: endpoints.issParameterSupported === true,
+                discoveredAt: new Date().toISOString(),
+              },
+            };
+            // Refuses a sign-in server that may not receive this connection's
+            // tokens, and records an accepted one so later use still matches.
+            const credentialDestinations = await destinationsAfterDiscovery(tx, locked, nextConfig);
+            await tx
+              .update(toolConnections)
+              .set({
+                credentialDestinations,
+                // Record the discovered auth kind now, so a URL-only connection that
+                // is waiting on sign-in reads as OAuth everywhere rather than
+                // falling back to `authKind: none` semantics.
+                authKind: "oauth",
+                config: nextConfig,
+                transportConfig: nextConfig,
+                updatedAt: new Date(),
+              })
+              .where(eq(toolConnections.id, locked.id));
+          });
         }
         throw unprocessable("This app needs you to sign in.", {
           code: "oauth_challenge",
@@ -712,7 +721,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     actor?: ActorInfo,
   ): Promise<{ entries: unknown[]; fresh: boolean } | null> {
     if (connection.transport !== "mcp_remote" || isRailwayConnection(connection)
-      || connection.config.sourceTemplateKey === "google-workspace") return null;
+      || isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)) return null;
     const endpoint = await resolvedRemoteEndpoint(connection, actor);
     const eraKey = mcpEraKey(connection.id, endpoint);
     const saved = asRecord(connection.config).mcpProtocolVersion;

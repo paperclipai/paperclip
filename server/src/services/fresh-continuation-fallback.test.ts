@@ -178,6 +178,43 @@ suite("fresh-continuation fallback", () => {
     await expectOneFreshSuccessor(f);
   }, 60_000);
 
+  // paperclip.staging, 2026-12-13: a replacement GitHub review
+  // cancelled the task's run, and saved-work recovery of that run's unsaved
+  // files ended with the files permanently lost (its sandbox was gone). The
+  // task's next run then ended in a restart, and Paperclip recorded its fresh
+  // continuation, but the older run's lost-files hold withheld that
+  // continuation: no run and no Retry for days.
+  it("delivers a newer run's continuation past an older run's lost-files hold", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked",
+      error: "native_interruption_deadline_exceeded" });
+    const [newer] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const olderRunId = randomUUID(), leaseId = randomUUID();
+    const createdAt = new Date(newer!.createdAt.getTime() - 8 * 60_000), finishedAt = new Date(createdAt.getTime() + 5 * 60_000);
+    await db.insert(heartbeatRuns).values({ id: olderRunId, companyId, agentId, invocationSource: "assignment", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "cancelled", errorCode: "github_review_superseded",
+      createdAt, startedAt: new Date(createdAt.getTime() + 60_000), finishedAt, responsibleUserId: userId,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned" },
+      resultJson: { stopReason: "cancelled", workspaceRestoreFailure: "restore_failed",
+        nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId: olderRunId, companyId, dispatchState: "acknowledged" } } });
+    const lost = "Paperclip cannot recover the unsaved files from the previous run: the saved files are no longer available where the run recorded them.";
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      status: "resolved", outcome: "blocked", resolvedAt: finishedAt, ownerType: "board",
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${olderRunId}`, nextAction: lost,
+      createdAt: finishedAt,
+      evidence: { runId: olderRunId, originalFailureCode: "github_review_superseded", continuationDelivery: "invalidated",
+        systemRecovery: { ...createSystemRecovery(olderRunId), state: "exhausted", attempts: 1, revision: 2,
+          firstFailureAt: finishedAt.getTime(),
+          failure: { code: "source_unavailable", retryClass: "use_alternative_strategy", evidenceFingerprint: "a".repeat(64) } },
+        automaticRecovery: { runId: olderRunId, policy: "preserve_without_replay_v1", replay: "blocked",
+          recordedAt: finishedAt.toISOString(), actionOutcome: "unknown" },
+        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: olderRunId, stage: "verifying_stop", status: "blocked",
+          attempt: 1, attemptLimit: 6, retryable: true, requestIds: [], message: lost },
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] } } });
+    await settleUnrecoverableExecutions(db);
+    await expectOneFreshSuccessor(f);
+  }, 60_000);
+
   // The only native swap failure left on a later staging swap: the Runner
   // resumed a harness that was not suspended or was gone.
   // Exact resume is fixed elsewhere; whatever still fails must fall back.
@@ -693,6 +730,46 @@ suite("fresh-continuation fallback", () => {
     await deliver();
     expect(await pendingRecord(f.issueId)).toBeUndefined();
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.issueId))).toHaveLength(2);
+  }, 60_000);
+
+  // A refused resume recorded its fresh-session successor, but the
+  // execution gate cancelled that successor before it started (the failed
+  // restore's hold still blocked the task). That successor never continued the
+  // task, so the fallback must still continue it rather than wait on it.
+  it("continues a task whose recorded successor the execution gate cancelled before it started", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_provider_state_incompatible", hold: "settled_blocked" });
+    const source = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
+    const refusedAt = new Date(source.finishedAt!.getTime() + 1_000);
+    const [cancelled] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      runtimeMode: "legacy", status: "cancelled", errorCode: "execution_reconciliation_required", error: "Saved work recovered.",
+      retryOfRunId: f.runId, scheduledRetryReason: "native_resume_refused_continuation", scheduledRetryAttempt: 1,
+      createdAt: refusedAt, finishedAt: refusedAt, responsibleUserId: userId,
+      resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" },
+      contextSnapshot: { issueId: f.issueId, livenessContinuationSourceRunId: f.runId,
+        livenessContinuationReason: "native_resume_refused_continuation" } }).returning();
+    await db.update(nativeRunFinalizations).set({ failureDetail: { successorRunId: cancelled!.id } })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued" });
+    // The task is no longer held, and the continuation is delivered as a new run.
+    expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+    await occupySlot();
+    await deliver();
+    const delivered = (await successors(f.runId)).filter(run => run.id !== cancelled!.id);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ status: "queued" });
+  }, 60_000);
+
+  it("still waits on a recorded successor that can run", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_provider_state_incompatible", hold: "settled_blocked" });
+    const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      runtimeMode: "native", nativeIssueId: f.issueId, status: "queued", retryOfRunId: f.runId,
+      scheduledRetryReason: "native_resume_refused_continuation", responsibleUserId: userId,
+      contextSnapshot: { issueId: f.issueId } }).returning();
+    await db.update(nativeRunFinalizations).set({ failureDetail: { successorRunId: queued!.id } })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toEqual({ kind: "successor_exists" });
   }, 60_000);
 
   it("starts no run for a task that finished while its continuation was pending", async () => {
@@ -1850,5 +1927,58 @@ suite("fresh-continuation fallback", () => {
       },
     });
     expect(Buffer.byteLength(JSON.stringify(compacted.recoveryOutcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
+  }, 60_000);
+
+  it.each([
+    { errorCode: "runner_revision_mismatch", retryReason: "runner_revision_wait" },
+    { errorCode: "workspace_runtime_updating", retryReason: "runtime_update_wait" },
+    { errorCode: "storage_unavailable", retryReason: "storage_unavailable_wait" },
+  ])("does not override exhausted $errorCode bounded wait retries with fresh continuation", async ({ errorCode, retryReason }) => {
+    const f = await unfinishedRun({
+      runtime: "native",
+      errorCode,
+      error: "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying",
+      hold: "settled_blocked",
+    });
+    const priorRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: priorRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      issueId: f.issueId,
+      nativeIssueId: f.issueId,
+      runtimeMode: "native",
+      status: "failed",
+      errorCode,
+      error: "previous attempt",
+      startedAt: new Date(Date.now() - 15 * 60_000),
+      finishedAt: new Date(Date.now() - 14 * 60_000),
+      createdAt: new Date(Date.now() - 16 * 60_000),
+      responsibleUserId: userId,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "runner_revision_retry" },
+      nativePhase: "terminal_failure",
+    });
+    await db.update(heartbeatRuns).set({
+      retryOfRunId: priorRunId,
+      scheduledRetryReason: retryReason,
+      scheduledRetryAttempt: 10,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, f.runId));
+
+    const now = new Date();
+    const candidates = await heldExecutionsAwaitingFreshContinuation(db, now, 10);
+    expect(candidates.filter(candidate => candidate.runId === f.runId)).toEqual([]);
+
+    const pass = await continueHeldExecutions(db, now);
+    expect(pass).toEqual({ checked: 0, continued: 0 });
+
+    const direct = await ensureFreshContinuation(db, {
+      companyId,
+      runId: f.runId,
+      trigger: "held_recovery",
+      now,
+    });
+    expect(direct).toEqual({ kind: "person_owned", reason: errorCode });
   }, 60_000);
 });

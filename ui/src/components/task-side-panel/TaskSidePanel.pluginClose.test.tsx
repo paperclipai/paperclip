@@ -119,3 +119,58 @@ it("omits the run for an idle task and closes the tab even when the request fail
   expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
   expect(warn).toHaveBeenCalledTimes(1);
 });
+
+it("unmounts plugin views and clears active ownership when hidden, and handles repeated dock/return requests without calling closePath", async () => {
+  seed([other], "plugin:example.other-view:screen:agent");
+  const onActive = vi.fn();
+  const onOpenHandled = vi.fn();
+  const onCloseHandled = vi.fn();
+  const panelId = "plugin:example.live-view:screen:agent";
+
+  async function renderWith(props: {
+    visible?: boolean;
+    openPluginPanelRequest?: { panelId: string; requestId: number } | null;
+    closePluginPanelRequest?: { panelId: string; requestId: number } | null;
+  }) {
+    await act(async () => root.render(<QueryClientProvider client={client}><TooltipProvider>
+      <TaskSidePanel
+        issue={issue}
+        accountScope="account"
+        pluginPanels={[live, other]}
+        fileTabsEnabled={false}
+        streamlinedTabs
+        onUpdate={() => undefined}
+        onActivePluginPanelChange={onActive}
+        onPluginPanelRequestHandled={onOpenHandled}
+        onClosePluginPanelRequestHandled={onCloseHandled}
+        {...props}
+      />
+    </TooltipProvider></QueryClientProvider>));
+  }
+
+  // Dock #1
+  await renderWith({ visible: true, openPluginPanelRequest: { panelId, requestId: 1 } });
+  expect(onOpenHandled).toHaveBeenCalledWith(1);
+  expect(container.querySelector("[data-testid=plugin-view]")?.textContent).toBe("Live view");
+  expect(onActive).toHaveBeenLastCalledWith(panelId);
+
+  // Hiding the side panel unmounts the live plugin view and relinquishes ownership.
+  await renderWith({ visible: false, openPluginPanelRequest: null });
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+  expect(onActive).toHaveBeenLastCalledWith(null);
+
+  // Re-showing and returning to chat closes the Live view tab locally without calling closePath.
+  await renderWith({ visible: true, closePluginPanelRequest: { panelId, requestId: 1 } });
+  expect(onCloseHandled).toHaveBeenCalledWith(1);
+  expect(container.querySelector("[data-testid=plugin-view]")?.textContent).toBe("Other view");
+  expect(post).not.toHaveBeenCalled();
+
+  // Dock #2 with monotonic requestId succeeds again.
+  await renderWith({ visible: true, openPluginPanelRequest: { panelId, requestId: 2 } });
+  expect(onOpenHandled).toHaveBeenCalledWith(2);
+  expect(container.querySelector("[data-testid=plugin-view]")?.textContent).toBe("Live view");
+
+  // Docking an unavailable panelId (e.g. earlier agent) acknowledges the request once panels are loaded.
+  await renderWith({ visible: true, openPluginPanelRequest: { panelId: "plugin:example.live-view:screen:other-agent", requestId: 3 } });
+  expect(onOpenHandled).toHaveBeenCalledWith(3);
+});

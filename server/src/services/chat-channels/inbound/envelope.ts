@@ -11,6 +11,7 @@ import {
   telegramMessageSentAt,
 } from "../telegram/messages.js";
 import {
+  slackMessageMentionedBot,
   slackMessageSentAt,
 } from "../slack/messages.js";
 import {
@@ -99,15 +100,23 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
     }
     const providerEventId = `${durableExternalThreadIdentity(thread.id)}:${message.id}`;
     const surfaceKind = chatSurfaceKind(endpoint.provider, thread);
+    const slackMentionedBot =
+      endpoint.provider === "slack"
+        ? slackMessageMentionedBot(endpoint, trigger, message)
+        : null;
+    const effectiveTrigger: ChatSdkMessageCallbackEvent["trigger"] =
+      slackMentionedBot === false && trigger === "mention"
+        ? "unaddressed_message"
+        : trigger;
     const addressed =
       endpoint.provider === "imessage-photon" ||
-      trigger === "mention" ||
-      trigger === "direct_message" ||
-      message.isMention === true;
+      effectiveTrigger === "mention" ||
+      effectiveTrigger === "direct_message" ||
+      (slackMentionedBot ?? message.isMention === true);
     const eventKind: ChatEventKind =
-      trigger === "direct_message"
+      effectiveTrigger === "direct_message"
         ? "direct_message"
-        : trigger === "mention"
+        : effectiveTrigger === "mention"
           ? "mention"
           : "message";
     // A callback remains tied to the runtime that authenticated and parsed it.
@@ -222,7 +231,7 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
     const normalized = {
       providerEventId,
       kind: eventKind,
-      trigger,
+      trigger: effectiveTrigger,
       ...(teamsPersonalRecipient ? { teamsPersonalRecipient } : {}),
       ...(slackSlashControl
         ? { admission: { origin: "slack_slash_control" } }
@@ -291,7 +300,7 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
         providerUpdateId:
           endpoint.provider === "telegram" ? (providerUpdateId ?? null) : null,
         text: message.text.slice(0, MAX_INBOUND_TEXT),
-        mentionedBot: message.isMention === true,
+        mentionedBot: slackMentionedBot ?? message.isMention === true,
         providerSentAt: providerSentAt?.toISOString() ?? null,
         ...(providerSentAtSource ? { providerSentAtSource } : {}),
         ...((endpoint.provider === "github" ||
@@ -330,7 +339,7 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
     const redactedDestinationNormalized = {
       providerEventId,
       kind: eventKind,
-      trigger,
+      trigger: effectiveTrigger,
       ...(runtimeContext
         ? {
             runtimeContext: {

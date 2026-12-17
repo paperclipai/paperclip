@@ -1,3 +1,4 @@
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -219,6 +220,7 @@ export async function restoreGitWorkspaceContents(input: Identity & { cwd: strin
   try {
     for (const checkout of input.contents.checkouts) {
       await input.authorizeSource(checkout.source);
+      await assertRepositorySourceAllowed(checkout.source.repoUrl);
       const localSource = localRepositoryPath(checkout.source.repoUrl);
       if (localSource && !input.prepareLocalSource) throw new GitCacheRestorationFailure();
       const recheck = localSource ? await input.prepareLocalSource!(localSource) : undefined;

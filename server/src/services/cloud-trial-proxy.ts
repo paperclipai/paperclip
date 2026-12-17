@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/shared";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
+import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import {
   CloudTrialExhaustedError,
@@ -613,6 +614,12 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       requestId: string;
     },
   ): Promise<PreparedCloudTrialFastResponse> {
+    await assertCompanyAiBillingPolicyAllowsConnection(
+      db,
+      input.companyId,
+      { method: "api_key", provider: "openrouter" },
+      { forRunAdmission: true },
+    );
     const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
     if (!effective.trialInferenceEnabled) {
       throw unprocessable("Cloud starter inference is not enabled on this instance.", {

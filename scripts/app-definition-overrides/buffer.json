@@ -70,7 +70,7 @@
       "ownershipModes": [
         "customer"
       ],
-      "whenToUse": "Recommended on hosted and self-hosted Paperclip deployments. Connect to Buffer's official MCP server with a personal Buffer API key from Settings → API (includes all 24 tools and post analytics).",
+      "whenToUse": "Connect to Buffer's official MCP server with a personal Buffer API key from Settings → API (includes all 24 tools and post analytics).",
       "defaults": {
         "serverUrl": "https://mcp.buffer.com/mcp"
       },
@@ -98,48 +98,6 @@
       "consoleLinks": {
         "keys": "https://publish.buffer.com/settings/api",
         "docs": "https://developers.buffer.com/guides/integrations/other-ai-tools.html"
-      },
-      "riskTier": "S4",
-      "capabilityProfile": {
-        "key": "write",
-        "label": "Read, draft, and schedule",
-        "description": "Inspect channels, queue, drafts, ideas, templates, and aggregated metrics, and create, edit, or delete posts, ideas, and templates."
-      }
-    },
-    {
-      "key": "mcp-oauth",
-      "label": "Sign in with Buffer (local OAuth)",
-      "transport": "mcp_remote",
-      "auth": "oauth",
-      "ownershipModes": [
-        "dcr"
-      ],
-      "whenToUse": "Use browser sign-in via Buffer dynamic client registration on local (localhost) installs or Buffer-allowlisted domains. Buffer's automatic OAuth registration rejects non-allowlisted HTTPS callback domains.",
-      "defaults": {
-        "serverUrl": "https://mcp.buffer.com/mcp",
-        "scopesHint": [
-          "account:read",
-          "posts:read",
-          "posts:write",
-          "ideas:read",
-          "ideas:write",
-          "insights:read",
-          "offline_access"
-        ],
-        "oauthAuthorizationParams": {
-          "prompt": "consent"
-        }
-      },
-      "guidanceMd": "Sign in to Buffer and approve access for your account using Buffer's dynamic client registration. This method accepts localhost callbacks and Buffer-allowlisted domains only; on hosted Paperclip deployments, use a Buffer API key instead.",
-      "warnings": [
-        "Buffer's dynamic OAuth registration (https://auth.buffer.com/reg) rejects non-allowlisted HTTPS callback domains with invalid_client_metadata; use a Buffer API key on hosted deployments.",
-        "The connection reaches every organization and channel in the signed-in Buffer account; Buffer does not support per-organization OAuth scoping.",
-        "create_post can publish immediately (shareNow) and delete_post, delete_post_template, or delete_tag cannot be undone. Discovered read, write, and delete actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined on refresh until reviewed."
-      ],
-      "consoleLinks": {
-        "docs": "https://developers.buffer.com/guides/integrations/mcp.html",
-        "register": "https://publish.buffer.com/settings/api",
-        "settings": "https://publish.buffer.com/settings/api"
       },
       "riskTier": "S4",
       "capabilityProfile": {

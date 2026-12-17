@@ -7843,13 +7843,18 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       ownerAgentId: null,
       recoveryIssueId: null,
     });
-    expect(recoveryAction?.nextAction).toContain("A secret this agent needs is not set");
+    expect(recoveryAction?.nextAction).toContain(
+      "UNBOUND_API_KEY (agent environment variables)",
+    );
+    expect(recoveryAction?.nextAction).toContain("replace its secret");
 
     const configurationComment = await waitForValue(async () => {
       const rows = await selectRecoveryCommentsForIssue(issueId);
       return (
-        rows.find((comment) =>
-          comment.body.includes("a secret it needs is not set"),
+        rows.find(
+          (comment) =>
+            comment.body.includes("unavailable secret") &&
+            comment.body.includes("UNBOUND_API_KEY (agent environment variables)"),
         ) ?? null
       );
     });
@@ -10841,7 +10846,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     const cancelled = await heartbeat.cancelRun(
       runId,
-      "Interrupted by board comment",
+      "Interrupted by a user comment",
       {
         errorCode: "operator_interrupted",
         resultJson: {
@@ -10849,7 +10854,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: issueId,
         },
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
         eventPayload: {
           issueId,
           source: "issue_comment_interrupt",
@@ -10859,7 +10864,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     expect(cancelled?.status).toBe("cancelled");
     expect(cancelled?.errorCode).toBe("operator_interrupted");
-    expect(cancelled?.error).toBe("Interrupted by board comment");
+    expect(cancelled?.error).toBe("Interrupted by a user comment");
     expect(cancelled?.resultJson).toMatchObject({
       stopReason: "cancelled",
       operatorInterrupted: true,
@@ -10876,7 +10881,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       eventType: "lifecycle",
       stream: "system",
       level: "info",
-      message: "run interrupted by board comment",
+      message: "run interrupted by a user comment",
       payload: expect.objectContaining({
         issueId,
         source: "issue_comment_interrupt",
@@ -12720,10 +12725,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(failureSummary).toMatchObject({
       type: "key_value",
       label: "Failure summary",
+      value: "The failure details are kept with the run.",
     });
-    expect(
-      failureSummary?.type === "key_value" ? failureSummary.value : "",
-    ).toContain("Authorization");
+    expect(JSON.stringify(comments[0]?.metadata)).not.toContain("Authorization");
     expect(comments[0]?.presentation).toMatchObject({
       kind: "system_notice",
       tone: "danger",

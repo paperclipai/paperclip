@@ -2,7 +2,7 @@ function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-export function createAcpxConfigAdmission(expected: string, options: { label: string; configId: string; supportedValues: readonly string[]; restoring?: boolean; sessionMode?: boolean; reselectsRestoredMode?: boolean }) {
+export function createAcpxConfigAdmission(expected: string, options: { label: string; configId: string; supportedValues: readonly string[]; restoring?: boolean; sessionMode?: boolean; reselectsRestoredMode?: boolean; admitsInitialMatch?: boolean }) {
   type State = { sessionId: string | null; mode: string | null; error: Error | null; admitted: boolean };
   let current: State | null = null;
   let selectedOnce = options.restoring === true;
@@ -83,7 +83,7 @@ export function createAcpxConfigAdmission(expected: string, options: { label: st
           const mode = readMode(result, session);
           if (session && drifts(state, mode)) throw failure("restored native mode drifted from the selected mode");
           if (!session && mode !== expected && (request.selectsMode || drifts(state, mode))) throw failure("configuration did not apply the selected mode");
-          if (!session && request.selectsMode) selectedOnce = true;
+          if ((!session && request.selectsMode) || (session && options.admitsInitialMatch === true && mode === expected)) selectedOnce = true;
           state.sessionId = sessionId; state.mode = mode;
           if (selectedOnce && mode === expected) state.admitted = true;
         } catch (error) {

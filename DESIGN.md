@@ -1,8 +1,133 @@
+---
+name: Paperclip
+description: A compact workspace for following tasks, talking to agents and making decisions.
+colors:
+  foreground: "#21221f"
+  background: "#ffffff"
+  interactive: "oklch(54.6% 0.245 262.881)"
+  liveness-blue: "#2563eb"
+typography:
+  label: { fontSize: "0.8125rem", fontWeight: 545, lineHeight: 1.5 }
+  copy: { fontSize: "0.9375rem", lineHeight: 1.58 }
+  section: { fontSize: "1.4375rem", fontWeight: 615, lineHeight: 1.16, letterSpacing: "-0.04em" }
+rounded:
+  md: "0.5625rem"
+  nav: "0.5rem"
+  dialog: "1.25rem"
+components:
+  button-primary: { backgroundColor: "{colors.foreground}", textColor: "{colors.background}", rounded: "{rounded.md}", typography: "{typography.label}" }
+  button-outline: { backgroundColor: "{colors.background}", rounded: "{rounded.md}" }
+  button-destructive: { textColor: "{colors.background}", rounded: "{rounded.md}" }
+  button-secondary: { textColor: "{colors.foreground}", rounded: "{rounded.md}" }
+  button-ghost: { rounded: "{rounded.md}", typography: "{typography.label}" }
+  button-link: { rounded: "{rounded.md}", typography: "{typography.label}" }
+  input: { rounded: "{rounded.md}", height: "2.25rem" }
+  navigation-item: { rounded: "{rounded.nav}" }
+  viewer-message: { backgroundColor: "{colors.liveness-blue}", typography: "{typography.copy}" }
+---
+
 # Paperclip Design Principles
 
-**Status:** v0.3 — anchor document for design-language simplification. Governs structure, not brand. Brand values (color, type, iconography) are intentionally unspecified: they are being redesigned and will land as token values only. Nothing in `ui/` may hardcode them. Spacing/radius scales are likewise TBD pending the token audit (see Principle 3).
+## Overview
 
-Changes from v0.2: token layer location corrected to the repo's real source (`ui/src/index.css`); existing token tiers inventoried; snapshot-coverage scope bounded for Run 1; the issue→task copy rename moved out of the zero-visual-change run.
+**v0.4 · Paperclip blue**
+
+Enable **Settings → Experimental → UI Refresh** to review this system. The switch is off by default and saves a browser preference independent of theme and workspace layout. Changing it reloads the page so startup colors, component variants and overlays use the same setting. Reload other open tabs to apply the change there.
+
+Keep shared visual overrides under `[data-ui-refresh]` in the token sheet. When the class list itself must change, use `uiStyle(production, refresh)`. Check the original appearance with the switch off. Keep data, actions and permissions independent of the preference.
+
+Warm neutral rails frame a compact work area. Gray highlights show where the operator is working. Blue helps them follow live work and recognize their own messages. Primary actions use the strongest neutral contrast in either theme.
+
+The frontmatter and `.impeccable/design.json` describe the light defaults for design tools. Edit the production tokens in [index.css](ui/src/index.css) and its imports. Check both themes in the [Design Guide](ui/src/pages/DesignGuide.tsx). The Storybook proposals below describe scoped experiments.
+
+## Colors
+
+Use `--background` for the work area, `--sidebar` for the rail and `--border` for shared edges. In dark mode the rail is deeper than the work area. Keep the current sidebar destination on a neutral `--sidebar-accent`.
+
+**Interaction highlights.** In both themes, use `--selected` with `--foreground` for the highlighted command, menu option, picker item, tab or row. This token follows the warm gray `--muted-highlight`. When hover and selection can coexist, use `--muted` for hover or keep a distinct selection marker. The current checklist step uses a stronger gray. Use `--selection` for text ranges and search matches so they remain visible inside highlighted rows. Reserve `--info-surface` for informational content.
+
+**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use the theme's `--interactive` for carets and focus rings, and `--info` for small blue text and links.
+
+Use [status-colors.ts](ui/src/lib/status-colors.ts) for labels, badges and glyphs. Pair color with text or a distinct shape.
+
+| Meaning | Examples | Role |
+| --- | --- | --- |
+| Quiet | Backlog, cancelled, idle | `--muted-foreground` |
+| Pending or paused | To do, paused, awaiting approval | `--warning` |
+| Live | In progress, running | `--interactive` glyph, `--info` label |
+| Review | In review | `--review` |
+| Success | Done, approved | `--success` |
+| Problem | Blocked, failed, rejected | `--destructive` |
+
+Task glyphs use saturated `--status-task-icon-*` colors. Pair them with `issueStatusText` for legible labels on tinted surfaces. Keep monitoring blue with its clock glyph.
+
+Priority is independent of status. From low to critical, use muted, amber, orange (`--priority-high`) and destructive red.
+
+With UI Refresh, use `brandChipBadge` for semantic chips and badges. The task icon supplies the tint and 1px border, and its companion label color keeps small text readable. Use neutral gray for metadata and blue for unread counts. Use `count-badge` for single-digit circles and wider capsules.
+
+Use the matching surface token behind a tinted message. Errors pair `--destructive` with `--danger-surface`. A manual budget pause uses the pause icon and warning color. Reserve the red stop indicator for a hard limit. Follow the same roles in activity logs, transcript diffs, progress segments and board columns.
+
+## Typography
+
+Use Inter for reading and controls. Task titles in rows use 14px body type with semibold for unread work. Use `text-label font-label` for controls, `text-copy` for conversation text and `text-section font-semibold tracking-title` for page headings. Keep the page and drawer sizes in [detailTypography.ts](ui/src/lib/detailTypography.ts). Paper Mono sets IDs, times and machine values with normal tracking.
+
+When adding a named type size or weight, register it in [the class merger](ui/src/lib/utils.ts) so a component can change its ink without losing its type scale.
+
+## Layout
+
+Build from the 4px spacing unit. Task rows keep an 8px gap and 16px horizontal padding in both compact (32px) and comfortable (44px) density. Preserve the mobile navigation and touch field rules below.
+
+In the refreshed sidebar, use the production uppercase group style for Recents and the task Properties section headings. Unselected navigation labels and navigation icons share the Connect apps foreground. Keep the selected label at full contrast and preserve status and avatar colors. Center a 24px agent portrait in the 16px navigation slot to match the visible size of a task icon. In dark mode, use a white switch thumb on gray and green tracks.
+
+Fit the company mark inside a rounded square. In mixed task header pairs, overlap the agent avatar on the right, above the user avatar. Use `--muted-foreground` for the animated page-loading paperclip in both themes.
+
+With UI Refresh on, Skills and Plugins share `CatalogTile`. Align the icon, title and corner action above a two-line description. Keep skill source and agent usage in a quiet footer.
+
+Keep each refreshed dashboard entry on one line. Reserve space for the assignee, task ID and time. Reveal truncated titles on hover or keyboard focus. Open added and removed task references from their count. Stack the lists when they cannot each fit at 28rem.
+
+Use the shared input and select components for forms. A native field with specialized sizing can pair `border` and `field-outline` for the same edge, placeholder, invalid and focus states. On touch screens, keep color swatches square inside larger tap targets and show the choice with a ring and pressed state.
+
+### List headers with UI Refresh
+
+Use the shared `data-canonical-toolbar` and `ToolbarSearch` components for list views. Keep scope and search together, then layout and filter controls. Place the neutral create action at the trailing edge. Use `--selected` and `--foreground` for the active layout and sort direction. Keep search muted at rest, with a blue focus ring. Use the same field in split panes. Clearing a query with Escape or the clear button keeps the field focused.
+
+Use 36px controls for a fine pointer and 44px controls on small or touch screens. Allow search to resize before wrapping and keep DOM order on narrow panes. Separate the toolbar from column labels by 16px. Labels use the shared list heading size and weight, aligned with their data. Keep the 44px column header and horizontal scrolling for additional columns.
+
+Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
+
+## Elevation & Depth
+
+Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--shadow-task-composer` for the composer and `--shadow-menu` for floating menus. Dialogs sit on a `--scrim` with `--shadow-dialog`.
+
+Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
+
+With UI Refresh enabled, keep pending questions anchored above the composer while the conversation scrolls independently. Only the collapse and expand controls should toggle the card between its full form and compact header.
+
+Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral and the focus outline blue.
+
+## Shapes
+
+Keep task rows square. Use `rounded-nav` for navigation, `rounded-md` for fields and buttons, `rounded-lg` for decision cards and `rounded-dialog` for dialogs. The composer and message bubbles share the larger `2xl` radius. A small `rounded-br-tail` corner points to the viewer's side of the thread.
+
+## Components
+
+- **Buttons and fields.** Use the neutral `--primary` pair for the main action, `--primary-hover` on hover and the destructive pair for destructive actions. Shared buttons and inputs halve opacity when disabled. Invalid fields keep a destructive border and a readable error. Keep keyboard focus visible via `--ring`.
+- **Icons and identity.** Default Lucide strokes use `--icon-stroke`. Use `AgentAvatar` for the angled 3D character in the agent's saved palette. In UI Refresh, static portraits look up and to the right, including in mentions and the work timeline. Compact slots use a 48px portrait source because smaller renders can lose shading and rotation. Preserve uploaded images, muted palettes, poses and explicit camera choices. In the chat list, only the selected agent follows the page cursor. Use `AgentCharacter` for its built-in reduced-motion and visibility handling.
+- **Badges.** Use `Badge` for labels and totals. A numeric child, including a capped total like `99+`, gets the shared `count-badge` style. Use the same class for existing inline counters. Single digits fill a 20px circle. Wider totals expand into a capsule. Use `count-compact` for 16px overlays, `count-unread` for unread items and `count-filter` for active filters. Status counts inherit their column hue.
+
+## Do's and Don'ts
+
+### Do
+
+- **Do** check that hover, selection and keyboard focus remain distinguishable in both themes.
+
+### Don't
+
+- **Don't** infer message ownership from an author's display name or an agent's palette.
+
+### Version history
+
+v0.3 documented the production token layer, bounded snapshot coverage for Run 1 and moved the issue→task copy rename out of the zero-visual-change run.
 
 ## What this document is for
 
@@ -20,7 +145,7 @@ Tailwind v4 gotcha: `@theme inline` bakes literal values at build time. Any toke
 
 Existing tiers already in index.css (~80+ tokens) — extraction maps to these on **exact value match** before minting anything new:
 
-1. **Semantic tier** — shadcn core set: `--background`, `--foreground`, `--card`, `--primary`, `--secondary`, `--muted`, `--accent`, `--destructive`, `--border`, `--input`, `--ring`, `--sidebar-*`, `--chart-1..5` (OKLCH, light/dark overrides).
+1. **Semantic tier** — shadcn core set including `--background`, `--foreground`, `--card`, `--primary`, `--secondary`, `--muted`, `--accent`, `--destructive`, `--border`, `--input`, `--ring`, `--sidebar-*`, `--chart-1..5` with light and dark overrides.
 2. **Brand tier** — agent gradients `--agent-1a/1b..10a/10b` (fixed hex) and status hues `--status-task-*` / `--status-agent-*` (WCAG-tuned; see inline comments).
 3. **Domain tier** — match-chip tokens `--chip-match-*`, annotation highlights `--paperclip-doc-annotation-highlight-*`, plus motion/typography tokens.
 
@@ -28,12 +153,13 @@ Existing tiers already in index.css (~80+ tokens) — extraction maps to these o
 
 1. **One way to say each thing.** One component per job. One Button, one Card, one Badge, one Table, one EmptyState. Variants are props, not new components. Before creating a component, prove no existing one covers the job.
 2. **Tokens are the only source of visual values.** All color, spacing, radius, type size/weight, shadow, and motion values come from the token layer. No hex, no raw px, no ad-hoc Tailwind arbitrary values (`p-[13px]`) in components. If a needed value doesn't exist, add a token — don't inline it. Tailwind palette classes (`bg-red-500`, `text-zinc-400`, etc.) ARE hardcoded values in spirit: they name a literal color, not a semantic role. They are in-scope debt scheduled for a dedicated future run (Run 4, cluster-by-cluster mapping to semantic tokens per doc/design/DECISION-SHEET.md B2) and are not currently gated by check-token-gates. Exception (doc/design/DECISION-SHEET.md B1 user ruling): first-party intentional one-off decoration on demo/UX-lab surfaces stays inline and allowlisted rather than minted as singleton tokens.
-3. **Spacing routes through tokens; the scale comes later.** During simplification, extract every spacing and radius value verbatim into tokens — do not normalize, round, or invent a scale. The final scale is a design decision made by a human after reviewing the token audit. Structural rules apply now: vertical rhythm within a container uses one gap value, not per-element margins, and siblings never carry both margin and gap.
+3. **Spacing routes through tokens.** Use the shared spacing and radius scales above. Preserve existing density when extracting a legacy value. Set one gap on the container and avoid adding margins between those same siblings.
 4. **Hierarchy through structure, not decoration.** Prefer position, size, and weight over borders, backgrounds, and dividers. Every border, divider, and background fill must justify itself; when in doubt, remove it. A screen should survive the removal of one visual layer.
 5. **Status is systematic.** States like running / paused / blocked / awaiting-approval / over-budget map to a single semantic status token set used identically everywhere (badge, row, chart, log). An operator learns the vocabulary once.
 6. **Machine values look machine-made.** IDs, costs, token counts, timestamps, and log output use the monospace token and consistent formatting helpers. Never format these ad hoc per screen.
 7. **Words are part of the system.** One name per concept across the entire UI — the canonical term is *task* (never *issue* or *ticket* in copy, labels, or empty states). Buttons name the action ("Approve hire," not "Submit"). Errors say what happened and what to do. Empty states say what to do first. **Note:** enforcing the task rename is a visible change and is explicitly OUT of the zero-visual-change extraction run; it happens in its own follow-up run.
 8. **Agent-modifiable by design.** The system must be changeable via instructions: single token source, lint rules that enforce it, and this document kept current. A correct change should be expressible as "edit tokens + run checks," not "visit 40 files."
+9. **Use links for destinations and buttons for actions.** When a control takes someone to a URL, render an anchor with a real `href`, even if it looks like a button. Use the app’s `Link` for internal routes and `<a href="…">` for external URLs. Preserve browser actions such as copying the link and opening it in a new tab. When a control performs an action without a navigation destination, such as saving a form or copying a code, render a `<button>`.
 
 ## Form and wizard footers
 
@@ -122,12 +248,16 @@ historical preparation sentence as a fallback. Authored progress text stays visi
 ## Contextual feedback
 
 The Coordinator inbox follows the Paper **A · Compact cards · All 15 types**
-reference. Cards have 20px padding, 12px spacing, a 16px medium ask, an inset
-context panel, and 32px actions, expressed through the existing tokens. The
-header puts the imperative at the left and the requester, time, and menu at the
-right. Prefix another assignee's name before the imperative; omit the viewer's
-own name. Keep the task status icon and link at the footer's left and the primary
-action at its far right. Keep 20px above, below, and to the right of the primary
+reference. Cards have 20px padding, 12px spacing, a 16px semibold prompt, an inset
+context panel and actions at least 32px high (44px for coarse pointers). The
+header groups the action and requester on the left, and the recipient, time, and
+menu on the right. Use the same header type style for the recipient: “For you,”
+“For [name],” or “No owner yet.” Do not label a company notice as unassigned.
+On mobile, start with ownership, with time and the menu on the right. Put the
+action and requester together on the next row. Keep claim or assignment controls
+available and let them wrap if needed. Give the menu a 44px touch target.
+Keep the task status icon and link at the footer's left and the primary action at
+its far right. Keep 20px above, below, and to the right of the primary
 action, including on cards with nested forms. Decisions stay neutral; problem
 context uses the shared error icon and semantic destructive color. Opening an
 artifact highlights its
@@ -211,7 +341,9 @@ Completing or cancelling a task hides its old execution notices. A newer attempt
 the same agent or an explicit successor supersedes earlier run notices; an
 unresolved execution hold remains visible. Historical turns keep their responses,
 files, questions and inspectable activity without a Worked/Stopped status label.
-Run history retains the full diagnostic record. Session reset boundaries remain
+Run history retains the full diagnostic record; intermediate failed attempts that
+later succeeded on an automatic retry fold behind a calm disclosure under the
+succeeding run so diagnostics stay one click away. Session reset boundaries remain
 in the conversation. Time passing or a new human comment alone does not resolve
 an error. Stored notices need run or recovery provenance before they can be hidden;
 child-task relays and other unrelated system updates stay visible.
@@ -239,7 +371,7 @@ results in place; keep failures actionable inline. Notifications for other work
 remain useful. Repeated delivery of the same run outcome must refresh cached state
 without repeating its toast, including after reconnecting. A terminal outcome
 delivered more than five minutes after the run finished is historical and should
-refresh state silently. Expected cancellation is neutral gray, not an error. A busy workspace is a transient system wait with no user action. Show it only as a quiet status in the composer strip and the Workspace property row, never as a pinned banner, conversation notice or toast. The composer's Stop action stops the current response and leaves the composer available for a new message. Pause work is a separate explicit task or subtree action. A paused task replaces the composer with an amber takeover. It says “Task is
+refresh state silently. Expected cancellation is neutral gray, not an error. Failed runs with an active automatic retry keep the agent idle and suppress failure toasts until automatic retries are exhausted or user action is required. A busy workspace is a transient system wait with no user action. Show it only as a quiet status in the composer strip and the Workspace property row, never as a pinned banner, conversation notice or toast. The composer's Stop action stops the current response and leaves the composer available for a new message. Pause work is a separate explicit task or subtree action. A paused task replaces the composer with an amber takeover. It says “Task is
 paused.” and “Resume this task to send a message.” with a “Resume task” action.
 Subtrees use “Subtree is paused.” and “Resume subtree.” The takeover cannot be
 dismissed, retains drafts, and hides message inputs until the pause is released.
@@ -316,10 +448,8 @@ Text & interaction. The palette comes from the [Paper Dark mode frame](https://a
 and the designer's usage rules. Dark mode retains these proposed values. Light mode inherits the existing
 production semantic palette from `:root`, including foreground, background,
 border, input, accent, status and ring colors. Proposal-only `--muted-alt`
-aliases production `--secondary`; the proposed light sidebar uses `--primary-sidebar-background`, the same
-border/background blend rendered by the production primary sidebar. Light
-navigation uses production foreground at 80% opacity and sidebar-accent for
-selected/hovered items, rather than the dark proposal’s muted mapping.
+aliases production `--secondary`. The light sidebar uses `--primary-sidebar-background`,
+production foreground and sidebar-accent for selected or hovered items.
 Storybook proposals follow the theme toolbar instead of locking dark mode. It remains
 proposed until visual approval.
 
@@ -338,8 +468,8 @@ components/stories. The token-reference story reads values from the active CSS.
 | `dark-color-muted-foreground` | `--muted-foreground` | Default text, secondary labels, metadata, read task titles |
 | `dark-color-border` | `--border` | Shared dividers, input outlines and card borders |
 
-Focus indicators use `--ring: var(--foreground)`, matching `dark-color-foreground`.
-A 1px bright edge and a 3px outer halo at 20% opacity give focus two levels of
+The dark proposal uses `--ring: var(--foreground)`, matching `dark-color-foreground`.
+A 2px bright edge and a 3px outer halo at 20% opacity give focus two levels of
 emphasis, using `--focus-ring-stroke-width`, `--focus-ring-halo-width`, and
 `--focus-ring-halo`. Inputs, buttons and the proposed custom focus indicators
 share this treatment. This additional reference also supplies sidebar focus. Resize controls
@@ -849,7 +979,7 @@ Added/removed issue references remain in a detail block below that row rather
 than being dropped or clipped to fit. Narrow containers hide task ID first,
 then timestamp in the smallest layout, matching task summaries.
 
-Dashboard's Recent Activity opts in only while the design sandbox is on. The
+With UI Refresh off, Dashboard's Recent Activity opts in only while the design sandbox is on. The
 sandbox also provides the same single-initial avatar policy as Design proposals
 in Storybook, including account menus and other shared fallback avatars.
 Turning proposals off restores the original rows and avatar policy.
@@ -893,7 +1023,7 @@ column settings and collection state. Container queries hide Task ID below
 28rem and Last updated below 20rem while keeping status/title readable without
 horizontal scrolling. Existing row, spacing, type and divider tokens are reused.
 
-Dashboard's Recent Tasks opts into this composition only while the design
+With UI Refresh off, Dashboard's Recent Tasks opts into this composition only while the design
 sandbox is on. Data, ordering, limit and empty-state behavior stay with Dashboard;
 the ordinary presentation remains available with the toggle off.
 Agent overview's Recent Tasks uses the same summary in the sandbox, retaining
@@ -1039,8 +1169,11 @@ How-to guide for day-to-day UI changes: see `doc/design/CHANGING-THE-UI.md`.
 
 Mobile task panels fill the viewport within the safe area. Their top toolbar shows the current tab title, an open-tab count and selector, an add action, and an X to return to the feed. The selector lists tabs vertically with wrapping titles, an explicit current-tab check, and visible close controls. Each touch control uses the 44px size token. Desktop tabs keep their horizontal layout. Document links within the current task open through the router and retain the feed's reading position and query cache.
 
-The redesigned task thread (flag `enableTaskChatRedesign`) is the first surface to
-tokenize motion. Principles — reasoning only; values live in `ui/src/index.css`:
+Shared timing lives in [motion-tokens.css](ui/src/motion-tokens.css) and its
+importer [index.css](ui/src/index.css). Use the fast duration and standard
+easing for control feedback, the base duration for content and the slow duration
+for pane reveals. Theme switches skip transitions so text stays legible as the
+foreground and background swap.
 
 - **One home, and it is `:root`, not `@theme inline`.** `@theme inline` bakes literals
   at build time, so a value placed there cannot be moved at runtime. The dev tweak panel
@@ -1056,9 +1189,6 @@ tokenize motion. Principles — reasoning only; values live in `ui/src/index.css
   the redesigned thread must reference these tokens; a check script rejects raw `ms` /
   `cubic-bezier` values outside `ui/src/index.css`. This discipline is what makes the
   tweak panel structurally possible.
-- **Values are placeholders.** The committed numbers are sensible starting points, tuned
-  live by a human and pasted back from the tweak panel's export — never treated as final
-  during the baseline build.
 - **Reduced motion is honored at the token layer.** A `prefers-reduced-motion: reduce`
   block collapses the duration/stagger tokens to zero, cascading to every scoped token,
   in addition to each animation's own component-level guard.

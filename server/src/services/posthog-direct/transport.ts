@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/shared";
 import {
   cloudTrialInferenceCohort,
+  normalizeCloudStackUrl,
   type CloudPostHogConfig,
 } from "../cloud-posthog-config.js";
 import {
@@ -120,10 +121,17 @@ export function createPostHogDirectTransport(
   let announcedCohort: boolean | null = null;
   let announcedVariant: OnboardingVariant | null = null;
   let announcedVariantResolved = false;
-  let announcedIdentity: { stackSlug: string | null; primaryHost: string | null } | null = null;
-  let latestIdentity: { stackSlug: string; primaryHost: string } | null = null;
+  let announcedIdentity: { stackSlug: string | null; primaryHost: string | null; stackUrl: string | null } | null = null;
+  let latestIdentity: { stackSlug: string; primaryHost: string; stackUrl: string } | null = null;
   let explicitCloudTrialInferenceEnabled: boolean | null = null;
   let explicitOnboardingVariant: OnboardingVariant | null = null;
+  const configuredStackUrl = normalizeCloudStackUrl(config.stackUrl);
+
+  const activeStackUrl = (fallbackPrimaryHost?: string | null): string | null =>
+    latestIdentity?.stackUrl ??
+    configuredStackUrl ??
+    normalizeCloudStackUrl(fallbackPrimaryHost ?? announcedIdentity?.primaryHost) ??
+    null;
 
   const effectiveCloudTrialInferenceEnabled = (): boolean =>
     explicitCloudTrialInferenceEnabled ??
@@ -243,6 +251,7 @@ export function createPostHogDirectTransport(
       {
         stack_slug: identity.stackSlug,
         primary_host: identity.primaryHost,
+        ...(activeConfig.stackUrl ? { stack_url: activeConfig.stackUrl } : {}),
         environment: activeConfig.environment,
         cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
         cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
@@ -254,19 +263,26 @@ export function createPostHogDirectTransport(
     );
   };
 
-  const syncWorkspaceGroupIdentity = (stackId: string, stackSlug: string, primaryHost: string) => {
+  const syncWorkspaceGroupIdentity = (
+    stackId: string,
+    stackSlug: string,
+    primaryHost: string,
+    stackUrl: string,
+  ) => {
     if (stackId !== config.stackId) return;
     // Always record the latest claimed identity so an in-flight or retried
-    // startup announcement uses it instead of stale warm-pool values.
-    latestIdentity = { stackSlug, primaryHost };
+    // startup announcement and future events use it instead of stale warm-pool values.
+    latestIdentity = { stackSlug, primaryHost, stackUrl };
     if (
       !announcedIdentity ||
-      (announcedIdentity.stackSlug === stackSlug && announcedIdentity.primaryHost === primaryHost) ||
+      (announcedIdentity.stackSlug === stackSlug &&
+        announcedIdentity.primaryHost === primaryHost &&
+        announcedIdentity.stackUrl === stackUrl) ||
       !clientPromise
     ) {
       return;
     }
-    announcedIdentity = { stackSlug, primaryHost };
+    announcedIdentity = { stackSlug, primaryHost, stackUrl };
     const activeConfig = currentConfig();
     void clientPromise
       .then(async (client) => {
@@ -280,23 +296,38 @@ export function createPostHogDirectTransport(
 
   const unsubscribeIdentityChange = onCloudRuntimeIdentityChange((identity) => {
     let primaryHost: string;
+    let stackUrl: string;
     try {
-      primaryHost = new URL(identity.canonicalOrigin).hostname;
+      const parsed = new URL(identity.canonicalOrigin);
+      primaryHost = parsed.hostname;
+      stackUrl = parsed.origin;
     } catch {
       return;
     }
-    syncWorkspaceGroupIdentity(identity.stackId, identity.stackSlug, primaryHost);
+    syncWorkspaceGroupIdentity(identity.stackId, identity.stackSlug, primaryHost, stackUrl);
   });
 
   const currentConfig = (): CloudPostHogConfig => {
     const enabled = effectiveCloudTrialInferenceEnabled();
     const onboardingVariant = effectiveOnboardingVariant();
     const onboardingVariantResolved = isVariantResolved();
-    return enabled === config.cloudTrialInferenceEnabled &&
+    const stackUrl = activeStackUrl() ?? undefined;
+    if (
+      enabled === config.cloudTrialInferenceEnabled &&
       onboardingVariant === config.onboardingVariant &&
-      onboardingVariantResolved === Boolean(config.onboardingVariantResolved)
-      ? config
-      : { ...config, cloudTrialInferenceEnabled: enabled, onboardingVariant, onboardingVariantResolved };
+      onboardingVariantResolved === Boolean(config.onboardingVariantResolved) &&
+      stackUrl === config.stackUrl
+    ) {
+      return config;
+    }
+    const { stackUrl: _ignoredStackUrl, ...restConfig } = config;
+    return {
+      ...restConfig,
+      ...(stackUrl ? { stackUrl } : {}),
+      cloudTrialInferenceEnabled: enabled,
+      onboardingVariant,
+      onboardingVariantResolved,
+    };
   };
 
   const getClient = () => {
@@ -330,15 +361,19 @@ export function createPostHogDirectTransport(
     client: PostHogNodeClient,
     { startup, occurredAt }: { startup: WorkspaceStartup; occurredAt: string },
   ) {
-    const activeConfig = currentConfig();
     const identity = latestIdentity ?? {
       stackSlug: startup.stackSlug,
       primaryHost: startup.primaryHost,
     };
+    announcedIdentity = {
+      stackSlug: identity.stackSlug,
+      primaryHost: identity.primaryHost,
+      stackUrl: activeStackUrl(identity.primaryHost),
+    };
+    const activeConfig = currentConfig();
     announcedCohort = activeConfig.cloudTrialInferenceEnabled;
     announcedVariant = normalizeOnboardingVariant(activeConfig.onboardingVariant);
     announcedVariantResolved = activeConfig.onboardingVariantResolved === true;
-    announcedIdentity = { ...identity };
     identifyWorkspaceGroup(client, activeConfig, identity);
     capture(
       client,
@@ -450,6 +485,8 @@ export function createPostHogDirectTransport(
               ...(reqCtx ?? {}),
               ...(input.contextOverride?.userId ? { userId: input.contextOverride.userId } : {}),
               ...(input.contextOverride?.companyId ? { companyId: input.contextOverride.companyId } : {}),
+              ...(input.contextOverride?.taskId ? { taskId: input.contextOverride.taskId } : {}),
+              ...(input.contextOverride?.runId ? { runId: input.contextOverride.runId } : {}),
               ...(input.contextOverride?.sessionId ? { sessionId: input.contextOverride.sessionId } : {}),
               ...(input.contextOverride?.windowId ? { windowId: input.contextOverride.windowId } : {}),
             }

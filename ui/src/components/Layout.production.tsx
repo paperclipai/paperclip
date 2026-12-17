@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
@@ -50,6 +51,7 @@ import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
 import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
 import { healthApi } from "../api/health";
+import { healthQueryRefetchInterval, healthQueryStaleTime } from "../lib/root-shell-query-defaults";
 import {
   resolveArchivedCompanyBounce,
   shouldSyncCompanySelectionFromRoute,
@@ -72,6 +74,7 @@ import {
   resolveRouteSidebarSlot,
   usePluginSlots,
 } from "../plugins/slots";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 function getCompanyRouteSegment(
   pathname: string,
@@ -228,11 +231,8 @@ export function Layout() {
   const { data: health } = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
-    refetchInterval: (query) => {
-      const data = query.state.data as
-        { devServer?: { enabled?: boolean } } | undefined;
-      return data?.devServer?.enabled ? 2000 : false;
-    },
+    staleTime: healthQueryStaleTime,
+    refetchInterval: healthQueryRefetchInterval,
     refetchIntervalInBackground: false,
   });
 
@@ -495,7 +495,7 @@ export function Layout() {
             <button
               type="button"
               data-slot="mobile-drawer-backdrop"
-              className="fixed inset-0 z-40 bg-black/50"
+              className={uiStyle("fixed inset-0 z-40 bg-black/50", "fixed inset-0 z-40 bg-scrim")}
               onClick={() => setSidebarOpen(false)}
               aria-label="Close sidebar"
             />
@@ -522,7 +522,7 @@ export function Layout() {
             <SidebarShell
               open={sidebarOpen}
               resizable
-              storageKey={designSandbox ? "paperclip.design-proposals.sandbox.sidebar-width" : undefined}
+              storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : undefined}
             >
               {designSandbox ? <DesignSandboxSidebar /> : <>
                 <div className="flex flex-1 min-h-0">
@@ -585,7 +585,7 @@ export function Layout() {
                     : undefined
                 }
                 className={cn(
-                  "flex-1 p-4 outline-none md:p-6",
+                  "flex-1 p-(--main-content-gutter) outline-none",
                   // Reserve the scrollbar gutter on desktop so pages whose height
                   // changes (e.g. switching skill-detail tabs) don't widen/shift
                   // when the vertical scrollbar appears or disappears (PAP-10907).

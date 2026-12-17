@@ -203,6 +203,12 @@ export interface PluginEnvironmentDriverDeclaration {
   creationOperationVersion?: 1;
   /** Codex task retention and authorized run attachment, version 1. */
   warmTaskVersion?: 1;
+  /**
+   * Harnesses (the `supportedAdapters` names) this driver has proven it keeps
+   * warm, in addition to Claude and Codex. Core runs any other harness one turn
+   * at a time on a Runner task driver.
+   */
+  warmAdapters?: string[];
   sessionHandoffVersion?: 1;
   protectedEnvironmentKeys?: string[];
   /** Stable driver key, unique within the plugin. Namespaced by plugin ID at runtime. */
@@ -487,6 +493,15 @@ export interface PluginManagedSkillResolution {
   } | null;
 }
 
+export interface IssuePluginChatEmbed {
+  runId: string;
+  agentId: string;
+  pluginKey: string;
+  slotId: string;
+  lastSeq: number;
+  recordedAt: string;
+}
+
 /**
  * Declares a UI extension slot the plugin fills with a React component.
  *
@@ -520,6 +535,20 @@ export interface PluginUiSlotDeclaration {
     closePath?: string;
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };
+  };
+  /**
+   * Also render this agent detail tab inline below the agent's reply in task
+   * and agent chat threads whenever a run records the declared runtime activity.
+   * GET `availabilityPath` with `:entityId` replaced by the run's agent ID
+   * (plus `runId` and `issueId` query parameters) returns `{ available: boolean }`.
+   */
+  chatEmbed?: {
+    availabilityPath: string;
+    closePath?: string;
+    /** Runtime activity that attaches this embed to a turn in chat. */
+    activation: { namespace: string; activityKey: string };
+    /** When true, prefer inline chat embedding over auto-opening TaskSidePanel. */
+    preferInline?: boolean;
   };
 
   /**
@@ -745,6 +774,8 @@ export interface PaperclipPluginManifestV1 {
   resourceLifecycle?: Array<"agent" | "project" | "agent_runtime">;
   /** Opt into the native pooled-connection catalog, setup, and management UI. */
   aiConnectionRouter?: { name: string; description: string };
+  /** Opt into the native AI Connections catalog and dynamic runtime auth for a plugin-managed AI provider. */
+  aiProvider?: import("../ai-provider-plugin.js").AiProviderPluginDescriptor;
   /** Entrypoint paths relative to the package root. */
   entrypoints: {
     /** Path to the worker entrypoint (required). */

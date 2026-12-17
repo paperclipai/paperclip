@@ -8,7 +8,16 @@ import {
   RotateCcw,
   XCircle,
 } from "lucide-react";
-import { AI_CONNECTION_CAPABILITIES, aiProviderSchema, type AiAuthMethod, type ConnectionIntentInteraction } from "@paperclipai/shared";
+import {
+  AI_CONNECTION_CAPABILITIES,
+  aiProviderSchema,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
+  type AiAuthMethod,
+  type ConnectionIntentInteraction,
+  type Issue,
+} from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -112,13 +121,41 @@ export function ConnectionIntentInteractionBody({
               : candidate,
           ),
       );
+      if (
+        Boolean(updatedInteraction.sourceRunId)
+        && isSatisfiedConnectionIntent(updatedInteraction, { purpose: "ai", excludeAgentSetup: true })
+      ) {
+        queryClient.setQueriesData<Issue>(
+          { queryKey: ["issues", "detail"] },
+          (current) => {
+            if (
+              !current
+              || !current.interruption
+              || current.id !== updatedInteraction.issueId
+              || current.interruption.observedRunId !== updatedInteraction.sourceRunId
+            ) {
+              return current;
+            }
+            return {
+              ...current,
+              interruption: projectRepairedAiAuthInterruption(current.interruption),
+            };
+          },
+        );
+      }
     }
     await Promise.all([
       // Task routes may key these caches by either UUID or human identifier.
       // Prefix invalidation reaches the mounted task without requiring that
       // routing identity to leak into the reusable interaction card.
+      queryClient.invalidateQueries({ queryKey: ["connection-intent", interaction.id, "setup-options"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "detail"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "live-runs"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "active-run"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "runs"] }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.allRecoveryActions(interaction.issueId) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(interaction.companyId) }),
     ]);
   };
   const returnFocusToCard = () => {
@@ -143,6 +180,7 @@ export function ConnectionIntentInteractionBody({
     queryKey: ["connection-intent", interaction.id, "setup-options"],
     queryFn: () => connectionIntentsApi.setupOptions(interaction.id),
     enabled: isAddressee && isPending,
+    staleTime: 30_000,
     refetchInterval: isPending && (open || interaction.payload.phase === "authorizing") ? 2_000 : false,
   });
   const setupView = useQueryView(setupQuery);
@@ -173,7 +211,11 @@ export function ConnectionIntentInteractionBody({
       interaction.payload.requestingAgentId, interaction.id, connectionId, interaction.companyId,
     ),
     onSuccess: async (updatedInteraction) => {
-      await invalidateTask(updatedInteraction);
+      await Promise.all([
+        invalidateTask(updatedInteraction),
+        queryClient.invalidateQueries({ queryKey: ["agents"] }),
+        queryClient.invalidateQueries({ queryKey: ["ai-connections", interaction.companyId] }),
+      ]);
       setAdoptionConnectionId(null);
       setOpen(false);
       returnFocusToCard();

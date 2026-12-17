@@ -4,6 +4,9 @@ import { DEFAULT_OWNERSHIP_AVAILABILITY, getConnectableAppDefinition } from "@pa
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { aiConnectionsApi } from "@/api/ai-connections";
+import { environmentsApi } from "@/api/environments";
+import { healthApi } from "@/api/health";
 import { toolsApi } from "@/api/tools";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { AppsConnect } from "./AppsConnect";
@@ -134,6 +137,85 @@ function renderAppsConnect() {
   });
 }
 
+describe("AppsConnect OpenAI Cancel", () => {
+  const cancelButtons = () => Array.from(host.querySelectorAll("button"))
+    .filter((button) => button.textContent?.trim() === "Cancel");
+  const apiKeySwitch = () => host.querySelector<HTMLButtonElement>('button[aria-label="Use API key instead"]');
+
+  beforeEach(() => {
+    vi.mocked(toolsApi.listGallery).mockResolvedValueOnce({
+      apps: [getConnectableAppDefinition("openai")!],
+      capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "openai" });
+  });
+
+  it.each([
+    { state: "preparing", prompt: {} },
+    { state: "code ready", prompt: { authorizationUrl: "https://example.test/device", code: "TEST-0000" } },
+  ])("keeps one Cancel below the subscription controls when sign-in is $state", async ({ state, prompt }) => {
+    vi.mocked(healthApi.get).mockResolvedValueOnce({
+      status: "ok",
+      deploymentMode: "local_trusted",
+      localAiLoginSupported: true,
+    });
+    vi.mocked(environmentsApi.list).mockResolvedValueOnce([{
+      id: "local-env",
+      name: "Local",
+      description: null,
+      driver: "local",
+      status: "active",
+      config: {},
+      envVars: {},
+      metadata: { defaultForInstance: true },
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+    }]);
+    vi.mocked(aiConnectionsApi.startLocalLogin).mockResolvedValueOnce({
+      sessionId: "openai-attempt",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+    vi.mocked(aiConnectionsApi.checkLocalLogin).mockResolvedValueOnce({ status: "sign_in_required", ...prompt });
+    renderAppsConnect();
+
+    await vi.waitFor(() => {
+      expect(aiConnectionsApi.checkLocalLogin).toHaveBeenCalledWith("company-1", expect.objectContaining({
+        provider: "openai",
+        localSessionId: "openai-attempt",
+      }));
+      if (state === "preparing") {
+        expect(host.querySelector('[role="status"][aria-label="Preparing the sign-in"]')).not.toBeNull();
+      } else {
+        expect(host.querySelector('a[href="https://example.test/device"]')?.textContent).toContain("Sign in");
+        expect(host.textContent).toContain(prompt.code);
+      }
+    });
+    expect(cancelButtons()).toHaveLength(1);
+    const [cancel] = cancelButtons();
+    expect(cancel.disabled).toBe(false);
+    expect(apiKeySwitch()!.compareDocumentPosition(cancel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    flushSync(() => cancel.click());
+    expect(mocks.navigate).toHaveBeenCalledWith("/apps");
+    expect(aiConnectionsApi.cancelLocalLogin).not.toHaveBeenCalled();
+  });
+
+  it("moves the single Cancel between the form and header when the method changes", async () => {
+    renderAppsConnect();
+    await vi.waitFor(() => expect(apiKeySwitch()).not.toBeNull());
+    expect(cancelButtons()).toHaveLength(1);
+    expect(apiKeySwitch()!.compareDocumentPosition(cancelButtons()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    flushSync(() => apiKeySwitch()!.click());
+    const subscriptionSwitch = host.querySelector<HTMLButtonElement>('button[aria-label="Use subscription instead"]')!;
+    expect(cancelButtons()).toHaveLength(1);
+    expect(cancelButtons()[0].compareDocumentPosition(subscriptionSwitch) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    flushSync(() => subscriptionSwitch.click());
+    expect(cancelButtons()).toHaveLength(1);
+    expect(apiKeySwitch()!.compareDocumentPosition(cancelButtons()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
 describe("AppsConnect Antigravity routing and branding", () => {
   it.each(["google", "google-ai"])("redirects legacy source=%s links to source=antigravity while preserving query params", async (legacySource) => {
     mocks.searchParams = new URLSearchParams({ source: legacySource, reconnect: "conn-123" });
@@ -161,15 +243,16 @@ describe("AppsConnect Antigravity routing and branding", () => {
       expect(host.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).not.toBeNull();
     });
     const buttons = () => Array.from(host.querySelectorAll("button")).map((button) => button.textContent?.trim());
+    const links = () => Array.from(host.querySelectorAll("a")).map((link) => link.textContent?.trim());
     expect(host.querySelector('img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
     expect(host.textContent).toContain("Connection name");
-    expect(buttons()).toContain("Sign in");
+    expect(links()).toContain("Sign in");
     expect(buttons()).not.toContain("Sign in to Antigravity");
     expect(buttons()).not.toContain("Back");
     expect(host.textContent).not.toContain("Connect Google");
   });
 
-  it("defaults Buffer setup directly to Use a Buffer API key, omits agent instructions, and allows switching to local DCR OAuth", async () => {
+  it("shows only Use a Buffer API key on Buffer setup with no sign-in unavailable message or OAuth option", async () => {
     const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [buffer],
@@ -189,6 +272,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Connect with Paperclip");
     expect(host.querySelector('a[href="https://publish.buffer.com/settings/api"]')).not.toBeNull();
     expect(host.textContent).not.toContain("Continue to sign in");
+    expect(host.textContent).not.toContain("Sign in with Buffer");
     expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
     expect(host.textContent).not.toContain("Tell agents to use Buffer");
 
@@ -199,22 +283,11 @@ describe("AppsConnect Antigravity routing and branding", () => {
     flushSync(() => {
       changeButton!.click();
     });
-    const localOAuthOption = Array.from(host.querySelectorAll("button, label, [role='radio']")).find(
-      (el) => el.textContent?.includes("Sign in with Buffer (local OAuth)"),
-    ) as HTMLElement | undefined;
-    expect(localOAuthOption).toBeDefined();
-    flushSync(() => {
-      localOAuthOption!.click();
-    });
-
-    await vi.waitFor(() => {
-      expect(host.textContent).toContain("Continue to sign in");
-    });
+    expect(host.textContent).not.toContain("Sign in with Buffer");
     expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
-    expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).toBeNull();
   });
 
-  it("does not reuse a stale managed OAuth draft when connecting Buffer via local DCR OAuth", async () => {
+  it.each(["managed", "mcp-oauth"])("falls back directly to Buffer API key when a legacy ?method=%s param is requested", async (legacyMethod) => {
     const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [buffer],
@@ -223,91 +296,16 @@ describe("AppsConnect Antigravity routing and branding", () => {
         canSetCompanyInstall: true,
       },
     } as never);
-    vi.mocked(toolsApi.listApplications).mockResolvedValue({
-      applications: [
-        {
-          id: "app-buffer-stale",
-          companyId: "company-1",
-          applicationKey: "app-gallery:buffer:stale",
-          status: "draft",
-          metadata: { sourceTemplateKey: "buffer" },
-        },
-      ],
-    } as never);
-    vi.mocked(toolsApi.listConnections).mockResolvedValue({
-      connections: [
-        {
-          id: "conn-buffer-stale-managed",
-          companyId: "company-1",
-          applicationId: "app-buffer-stale",
-          name: "Buffer for the organization",
-          status: "draft",
-          authKind: "oauth",
-          ownership: "platform_shared",
-          credentialPolicy: "shared",
-          config: {
-            sourceTemplateKey: "buffer",
-            connectionMethodKey: "managed",
-            oauth: { strategy: "paperclip_cloud_connector", connectorProfile: "buffer.mcp" },
-          },
-          transportConfig: {
-            sourceTemplateKey: "buffer",
-            connectionMethodKey: "managed",
-            oauth: { strategy: "paperclip_cloud_connector", connectorProfile: "buffer.mcp" },
-          },
-        },
-      ],
-    } as never);
-    vi.mocked(toolsApi.connectApp).mockResolvedValue({
-      connectionId: "conn-buffer-dcr-new",
-      connection: { id: "conn-buffer-dcr-new", status: "draft" },
-      auth: { kind: "oauth", startUrl: "https://auth.buffer.com/auth?state=new" },
-    } as never);
-    mocks.searchParams = new URLSearchParams({ source: "buffer", method: "mcp-oauth" });
-    renderAppsConnect();
-
-    let continueButton: HTMLButtonElement | undefined;
-    await vi.waitFor(() => {
-      continueButton = Array.from(host.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "Continue to sign in",
-      );
-      expect(continueButton).toBeDefined();
-    });
-
-    flushSync(() => {
-      continueButton!.click();
-    });
-
-    await vi.waitFor(() => {
-      expect(toolsApi.connectApp).toHaveBeenCalledWith(
-        "company-1",
-        expect.objectContaining({
-          galleryKey: "buffer",
-          connectionMethodKey: "mcp-oauth",
-        }),
-      );
-    });
-    expect(toolsApi.startOAuth).not.toHaveBeenCalledWith("conn-buffer-stale-managed", expect.anything());
-  });
-
-  it("reaches Buffer local DCR OAuth directly via ?method=mcp-oauth", async () => {
-    const buffer = getConnectableAppDefinition("buffer")!;
-    vi.mocked(toolsApi.listGallery).mockResolvedValue({
-      apps: [buffer],
-      capabilities: {
-        canCreateOrganizationGrant: true,
-        canSetCompanyInstall: true,
-      },
-    } as never);
-    mocks.searchParams = new URLSearchParams({ source: "buffer", method: "mcp-oauth" });
+    mocks.searchParams = new URLSearchParams({ source: "buffer", method: legacyMethod });
     renderAppsConnect();
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Connect Buffer");
-      expect(host.textContent).toContain("Continue to sign in");
+      expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).not.toBeNull();
     });
     expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
     expect(host.textContent).not.toContain("Connect with Paperclip");
+    expect(host.textContent).not.toContain("Continue to sign in");
   });
 
   it("offers GitHub personal access token fallback when managed GitHub is withheld", async () => {

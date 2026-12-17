@@ -124,6 +124,32 @@ describeEmbeddedPostgres("reportRunFailure remote workspace environment gaps", (
     expect(mockCaptureRunFailure).toHaveBeenCalledTimes(1);
   });
 
+  // Staging run 4e4e5067: the SSH user could not create
+  // the environment's remote workspace path before dispatch.
+  const sshWorkspacePathRun = (overrides: Partial<typeof heartbeatRuns.$inferSelect> = {}) => remoteWorkspaceEnvironmentRun({
+    error: "Environment \"Operator SSH host\" (ssh) cannot prepare its remote workspace path \"/Users/coder/Paperclip\": "
+      + "mkdir: cannot create directory '/Users/coder': Permission denied",
+    resultJson: {
+      configurationIncomplete: { reason: "ssh_workspace_path_unavailable", environmentId: randomUUID(), environmentDriver: "ssh" },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    },
+    ...overrides,
+  });
+
+  it("keeps an SSH workspace path the SSH user cannot create on the task before dispatch", async () => {
+    await reportRunFailure(db, sshWorkspacePathRun(), { phase: "setup" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { errorCode: "setup_failed" }, { executionStage: "executing" },
+    { resultJson: { configurationIncomplete: { reason: "ssh_workspace_path_unavailable" },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } },
+  ])("reports SSH workspace path markers without an exact pre-dispatch outcome: %j", async (overrides) => {
+    await reportRunFailure(db, sshWorkspacePathRun(overrides), { phase: "setup" });
+    expect(mockCaptureRunFailure).toHaveBeenCalledTimes(1);
+  });
+
   it("reports the remote workspace environment gap when every run failure is reported", async () => {
     vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
     await reportRunFailure(db, remoteWorkspaceEnvironmentRun(), { phase: "setup" });

@@ -689,21 +689,38 @@ export function externalObjectService(
   }
 
   async function listForIssue(issueId: string) {
-    if (!(await isEnabled())) return [];
-    const issue = await issueById(issueId);
-    if (!issue) throw notFound("Issue not found");
-    const rows = await db
-      .select({
-        mention: externalObjectMentions,
-        object: externalObjects,
-      })
-      .from(externalObjectMentions)
-      .leftJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
-      .where(and(
-        eq(externalObjectMentions.companyId, issue.companyId),
-        eq(externalObjectMentions.sourceIssueId, issue.id),
-      ))
-      .orderBy(asc(externalObjectMentions.sourceKind), asc(externalObjectMentions.createdAt));
+    if (opts.enabled === false) return [];
+    const [enabled, rowsResult] = await Promise.all([
+      isEnabled(),
+      db
+        .select({
+          issueId: issues.id,
+          companyId: issues.companyId,
+          mention: externalObjectMentions,
+          object: externalObjects,
+        })
+        .from(issues)
+        .leftJoin(
+          externalObjectMentions,
+          and(
+            eq(externalObjectMentions.companyId, issues.companyId),
+            eq(externalObjectMentions.sourceIssueId, issues.id),
+          ),
+        )
+        .leftJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
+        .where(eq(issues.id, issueId))
+        .orderBy(asc(externalObjectMentions.sourceKind), asc(externalObjectMentions.createdAt))
+        .then(
+          (rows) => ({ ok: true as const, rows }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+    ]);
+    if (!enabled) return [];
+    if (!rowsResult.ok) throw rowsResult.error;
+    if (rowsResult.rows.length === 0) throw notFound("Issue not found");
+    const rows = rowsResult.rows.filter(
+      (row): row is typeof row & { mention: ExternalObjectMentionRecord } => row.mention !== null,
+    );
     const now = new Date();
     const grouped = new Map<string, {
       object: ReturnType<typeof toObjectPayload> | null;

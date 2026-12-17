@@ -88,7 +88,7 @@ describe.skipIf(!runControlPostgresSupport.supported)(
 
       const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(
         run.id,
-        "Cancelled by a board operator",
+        "Cancelled by a user",
         { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator-1" } },
       );
 
@@ -118,7 +118,7 @@ describe.skipIf(!runControlPostgresSupport.supported)(
 
       const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(
         run.id,
-        "Cancelled by a board operator",
+        "Cancelled by a user",
         { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator-1" } },
       );
 
@@ -141,7 +141,7 @@ describe.skipIf(!runControlPostgresSupport.supported)(
 
       const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(
         run.id,
-        "Cancelled by a board operator",
+        "Cancelled by a user",
         { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator-1" } },
       );
 
@@ -163,7 +163,7 @@ describe.skipIf(!runControlPostgresSupport.supported)(
 
       const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(
         run.id,
-        "Cancelled by a board operator",
+        "Cancelled by a user",
         { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator-1" } },
       );
 
@@ -180,7 +180,7 @@ describe.skipIf(!runControlPostgresSupport.supported)(
       const { company, issue, run, lease } = await createChatStartupRun({
         status: "cancelled",
         errorCode: "cancelled",
-        error: "Cancelled by a board operator",
+        error: "Cancelled by a user",
         finishedAt: new Date(),
       });
 

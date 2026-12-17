@@ -458,6 +458,22 @@ it.each([true, false])("coordinates compact cards before first reveal and retain
   expect(container.querySelector('[data-testid="mock-editor"]')).toBe(editor);
 });
 
+it("reveals immediately on frame 0 on SPA navigation when history is already cached and fonts are ready", () => {
+  render(
+    <TaskChatThread
+      issueId="warm-cached-issue"
+      comments={createLongThreadComments()}
+      threadHeader={<h2>Cached task title</h2>}
+      initialHistoryPending={false}
+      preferImmediateReveal
+      onAdd={async () => {}}
+    />,
+  );
+  expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
+  expect(container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')).not.toBeNull();
+  expect(container.textContent).toContain("Cached task title");
+});
+
 it.each([false, true])("waits for fonts but bounds a stalled request (stalled=%s)", async (stalled) => {
   const original = Object.getOwnPropertyDescriptor(document, "fonts");
   const fonts = { status: "loading" };
@@ -1029,6 +1045,7 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     const onAdd = async () => {};
     const indexSpy = vi.spyOn(runAnswerVisibility, "indexVisibleAgentCommentIdsByRun");
     const lookupSpy = vi.spyOn(runAnswerVisibility, "hasIndexedVisibleRunAnswer");
+    vi.useFakeTimers();
     try {
       const props = {
         issueId: "bulk-saved-chat",
@@ -1039,7 +1056,10 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
         comments,
       };
       render(<TaskChatThread {...props} />);
-      await settleThreadLayout();
+      for (let frame = 0; frame < 3; frame++) {
+        await act(async () => { vi.advanceTimersToNextFrame(); });
+      }
+      expect(container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')).not.toBeNull();
       expect(transcriptHookRuns.native.at(-1)).toEqual([]);
       expect(transcriptHookRuns.legacy.at(-1)).toEqual([]);
       expect(indexSpy).toHaveBeenCalledTimes(1);
@@ -1052,6 +1072,7 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     } finally {
       indexSpy.mockRestore();
       lookupSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 
@@ -4621,7 +4642,11 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     await act(async () => takeover()!.querySelector<HTMLButtonElement>('[aria-label^="Dismiss "]')!.click());
   };
   const click = async (text: string) => {
-    const button = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent?.trim() === text);
+    const button = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        'button, [role="radio"], [role="checkbox"]',
+      ),
+    ).find(button => button.textContent?.trim() === text);
     expect(button).toBeTruthy();
     await act(async () => button!.click());
   };
@@ -5997,6 +6022,46 @@ describe("TaskChatThread Paperclip Runner queue", () => {
 });
 
 describe("TaskChatThread mobile composer dock", () => {
+  it.each(["interaction", "document"])("keeps the linked mobile request in the message scroller (%s)", kind => {
+    sidebarState.isMobile = true;
+    const review = genericPendingRequestConfirmationInteraction;
+    const anchor = `interaction-${review.id}`;
+    const hash = kind === "interaction" ? `#${anchor}` : `#document-plan&interaction=${review.id}`;
+    render(
+      <TaskChatScrollNavigation.Provider value={{ key: "review", hash, restore: false }}>
+        <TaskChatThread issueId={review.issueId} comments={[]} interactions={[review]} onAdd={vi.fn()} />
+      </TaskChatScrollNavigation.Provider>,
+    );
+
+    const targets = container.querySelectorAll(`[id="${anchor}"]`);
+    expect(targets).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-scroller"]')?.contains(targets[0])).toBe(true);
+  });
+
+  it("opens the reviewed revision on its owning task from the mobile composer", () => {
+    sidebarState.isMobile = true;
+    const review = genericPendingRequestConfirmationInteraction;
+    renderThread({
+      issueId: review.issueId, comments: [], onAdd: vi.fn(),
+      interactions: [{
+        ...review,
+        payload: { ...review.payload, target: {
+          type: "issue_document", key: "pilot-findings", issueId: "owner-task",
+          label: "Pilot findings", revisionId: "reviewed-revision", revisionNumber: 2,
+        } },
+      }],
+    });
+
+    const card = container.querySelector('[data-testid="task-chat-composer-takeover"]');
+    expect(container.querySelectorAll(`[id="interaction-${review.id}"]`)).toHaveLength(1);
+    expect(card?.id).toBe(`interaction-${review.id}`);
+    const link = card?.querySelector<HTMLAnchorElement>('a[href^="#document-pilot-findings"]');
+    expect(link?.textContent).toContain("Pilot findings");
+    expect(link?.getAttribute("href")).toBe(
+      `#document-pilot-findings&revision=reviewed-revision&interaction=${review.id}&documentIssue=owner-task`,
+    );
+  });
+
   it("scrolls messages independently of the composer on mobile", () => {
     sidebarState.isMobile = true;
 
@@ -6415,7 +6480,9 @@ describe("TaskChatThread live transcript", () => {
       />,
     );
 
-    const option = Array.from(container.querySelectorAll("button")).find(
+    const option = Array.from(
+      container.querySelectorAll<HTMLElement>('[role="radio"], [role="checkbox"]'),
+    ).find(
       (button) => button.textContent?.includes("Starter API"),
     );
     await act(async () => option?.click());

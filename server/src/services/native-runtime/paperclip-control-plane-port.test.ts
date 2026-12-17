@@ -345,7 +345,7 @@ describe("PaperclipControlPlanePort conformance", () => {
       kind: "ask_user_questions", title: "Choose the format", resolverPolicy: "human_only", continuationPolicy: "none",
       sourceRunId: identity.runId, payload: { version: 1, title: "Choose the format", questions: [{ id: "format",
         prompt: "Which format?", required: true, selectionMode: "single", options: [{ id: "onsite", label: "On site" }] }] },
-    }, { agentId: identity.agentId, runId: identity.runId });
+    }, { agentId: identity.agentId, runId: identity.runId }, { allowAgentHumanOnlyQuestion: true });
     let releaseObserver!: () => void;
     const observerGate = new Promise<void>(resolve => { releaseObserver = resolve; });
     let terminalWasRecorded = false;
@@ -914,6 +914,114 @@ describe("PaperclipControlPlanePort conformance", () => {
       terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL })).resolves.toBeUndefined();
   });
 
+  it("defers non-authoritative onEventPersistence off appendEvent ack while preserving FIFO order and draining before completeRun", async () => {
+    const identity = { ...CONTROL_PLANE_CONFORMANCE_OPEN.identity, runId: randomUUID(), sessionId: randomUUID() };
+    const runnerId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: identity.runId, companyId: identity.companyId, agentId: identity.agentId,
+      status: "running", runtimeMode: "native", nativeIssueId: identity.issueId,
+      nativeSessionId: identity.sessionId, runnerInstanceId: runnerId,
+      completionContractId: contractId, completionContractSha256: contractSha,
+      contextSnapshot: { issueId: identity.issueId },
+    });
+    const binding = { ...identity, completionContractId: contractId, completionContractSha256: contractSha,
+      sourceInstanceId: runnerId, controlPlaneSourceInstanceId: `obs-${identity.runId}` };
+    const observed: string[] = [];
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>(resolve => { releaseFirst = resolve; });
+    let firstEntered!: () => void;
+    const firstStarted = new Promise<void>(resolve => { firstEntered = resolve; });
+    const port = new PaperclipControlPlanePort(db, binding, {
+      onEventPersistence: async (event) => {
+        observed.push(event.eventType);
+        if (event.eventType === "turn.submitted") {
+          firstEntered();
+          await firstBlocked;
+        }
+        if (event.eventType === "turn.started") {
+          throw new Error("transient_trace_error");
+        }
+      },
+    });
+    await port.openRun({ identity, backendKind: "mock", sourceInstanceId: runnerId });
+    const makeEvent = (seq: number, eventType: "turn.submitted" | "turn.started" | "turn.accepted") => ({
+      schema: "paperclip.prp.event.v1" as const,
+      sourceEventId: `${runnerId}:${seq}`,
+      sourceSeq: seq,
+      sourceInstanceId: runnerId,
+      sourceKind: "runner" as const,
+      runId: identity.runId,
+      normalizedSessionId: identity.sessionId,
+      turnId: "turn-1",
+      eventType,
+      schemaVersion: 1 as const,
+      priority: 0 as const,
+      emittedAt: new Date().toISOString(),
+      payload: {},
+    });
+    const signal = new AbortController().signal;
+    const r1 = await port.appendEvent(makeEvent(1, "turn.submitted"), { signal });
+    await firstStarted;
+    const r2 = await port.appendEvent(makeEvent(2, "turn.started"), { signal });
+    const r3 = await port.appendEvent(makeEvent(3, "turn.accepted"), { signal });
+    expect([r1.highestContiguousSourceSeq, r2.highestContiguousSourceSeq, r3.highestContiguousSourceSeq]).toEqual([1, 2, 3]);
+    expect(observed).toEqual(["turn.submitted"]);
+
+    let completed = false;
+    const completing = port.completeRun({
+      result: CONTROL_PLANE_CONFORMANCE_RESULT,
+      terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+    }, { signal }).then(() => { completed = true; });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(completed).toBe(false);
+
+    releaseFirst();
+    await completing;
+    expect(completed).toBe(true);
+    expect(observed).toEqual(["turn.submitted", "turn.started", "turn.accepted"]);
+  });
+
+  it("aborts flushEventPersistenceObservers cleanly when signal fires while an observer is pending", async () => {
+    const identity = { ...CONTROL_PLANE_CONFORMANCE_OPEN.identity, runId: randomUUID(), sessionId: randomUUID() };
+    const runnerId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: identity.runId, companyId: identity.companyId, agentId: identity.agentId,
+      status: "running", runtimeMode: "native", nativeIssueId: identity.issueId,
+      nativeSessionId: identity.sessionId, runnerInstanceId: runnerId,
+      completionContractId: contractId, completionContractSha256: contractSha,
+      contextSnapshot: { issueId: identity.issueId },
+    });
+    const binding = { ...identity, completionContractId: contractId, completionContractSha256: contractSha,
+      sourceInstanceId: runnerId, controlPlaneSourceInstanceId: `obs-abort-${identity.runId}` };
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const port = new PaperclipControlPlanePort(db, binding, {
+      onEventPersistence: async () => { await gate; },
+    });
+    await port.openRun({ identity, backendKind: "mock", sourceInstanceId: runnerId });
+    await port.appendEvent({
+      schema: "paperclip.prp.event.v1",
+      sourceEventId: `${runnerId}:1`,
+      sourceSeq: 1,
+      sourceInstanceId: runnerId,
+      sourceKind: "runner",
+      runId: identity.runId,
+      normalizedSessionId: identity.sessionId,
+      turnId: "turn-1",
+      eventType: "turn.submitted",
+      schemaVersion: 1,
+      priority: 0 as const,
+      emittedAt: new Date().toISOString(),
+      payload: {},
+    }, { signal: new AbortController().signal });
+    const controller = new AbortController();
+    const flushing = port.flushEventPersistenceObservers({ signal: controller.signal });
+    controller.abort(new Error("flush_cancelled"));
+    await expect(flushing).rejects.toThrow("flush_cancelled");
+    release();
+    await port.flushEventPersistenceObservers();
+  });
+
   it("persists panel activation under the authenticated run and recovers it across source replay", async () => {
     await db.insert(plugins).values({ pluginKey: "example.live-view", packageName: "example-live-view", version: "1.0.0", status: "ready",
       manifestJson: { ui: { slots: [{ type: "detailTab", id: "screen", entityTypes: ["agent"], taskSidePanel: { availabilityPath: "/agents/:entityId/ready", activation: { namespace: "example.runtime", activityKey: "desktop.used" } } }] } } as never });
@@ -1266,7 +1374,7 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(result.data.credentials).toBe("private-history-fixture-value");
   });
 
-  it.each(["call_api", "create_case"])("retains bounded %s schema-denial guidance through persistence and replay", async operationId => {
+  it.each(["call_api", "save_api_response"])("retains bounded %s schema-denial guidance through persistence and replay", async operationId => {
     const identity = { ...CONTROL_PLANE_CONFORMANCE_OPEN.identity, runId: randomUUID(), sessionId: randomUUID() };
     const runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({

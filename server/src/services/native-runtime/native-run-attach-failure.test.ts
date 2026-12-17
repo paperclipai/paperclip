@@ -39,6 +39,8 @@ describe("deterministic run.attach failure classification", () => {
     "run.attach tool contract could not be rebound: schema mismatch",
     "managed run.attach changed the session identity",
     "Kimi run.attach requires exact trusted candidate admission",
+    "OpenCode run.prepare launch does not match the runner-owned qualified profile",
+    "OpenCode runner launch profile changed across durable recovery",
   ])("classifies profile/session run.attach refusal as permanent native_provider_state_incompatible: %s", (message) => {
     const code = nativeSessionFailureSourceCode(runAttachFailure(message));
     expect(code).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);

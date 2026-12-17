@@ -19,6 +19,7 @@ const recoveryActionId = "77777777-7777-4777-8777-777777777777";
 const mockIssueService = vi.hoisted(() => ({
   addComment: vi.fn(),
   assertCheckoutOwner: vi.fn(),
+  checkout: vi.fn(),
   create: vi.fn(),
   createChild: vi.fn(),
   decomposeAcceptedPlan: vi.fn(),
@@ -61,8 +62,9 @@ const mockBudgetService = vi.hoisted(() => ({
 }));
 
 const mockProjectService = vi.hoisted(() => ({
-  getById: vi.fn(async () => null),
+  getById: vi.fn(async (): Promise<unknown> => null),
 }));
+const mockEnsurePersonalPrivateProject = vi.hoisted(() => vi.fn());
 
 const mockDocumentService = vi.hoisted(() => ({
   upsertIssueDocument: vi.fn(),
@@ -255,6 +257,14 @@ function registerRouteMocks() {
     RunnerGoalConflictError: class RunnerGoalConflictError extends Error {},
   }));
 
+  vi.doMock("../services/projects.js", async () => {
+    const actual = await vi.importActual<typeof import("../services/projects.js")>("../services/projects.js");
+    return {
+      ...actual,
+      ensurePersonalPrivateProject: mockEnsurePersonalPrivateProject,
+    };
+  });
+
   vi.doMock("../services/index.js", () => ({
     issueTreeControlService: () => mockIssueTreeControlService,
     ISSUE_LIST_DEFAULT_LIMIT: 100,
@@ -357,12 +367,6 @@ function makeAgent(id: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
-function emptyCaseHandoffQuery() {
-  return { where: vi.fn(() => ({
-    orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
-  })) };
-}
-
 function createRunContextDb(
   contextSnapshot: Record<string, unknown> = {},
   runAgentOrRows: string | Record<string, unknown>[] = ownerAgentId,
@@ -450,7 +454,6 @@ function createRunContextDb(
               ? [{ id: "inbox-member" }] : []),
           })) };
         }
-        if (getTableName(table) === "case_handoffs") return emptyCaseHandoffQuery();
         if (emptyWakeQueue && getTableName(table) === "agent_wakeup_requests") {
           return buildQuery({}, false, true);
         }
@@ -589,8 +592,10 @@ describe("agent issue mutation checkout ownership", () => {
     mockBudgetService.getInvocationBlock.mockResolvedValue(null);
     mockProjectService.getById.mockReset();
     mockProjectService.getById.mockResolvedValue(null);
+    mockEnsurePersonalPrivateProject.mockReset();
     mockIssueService.addComment.mockReset();
     mockIssueService.assertCheckoutOwner.mockReset();
+    mockIssueService.checkout.mockReset();
     mockIssueService.create.mockReset();
     mockIssueService.createChild.mockReset();
     mockIssueService.decomposeAcceptedPlan.mockReset();
@@ -1701,6 +1706,258 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it("passes board actorUserId on issue assignment and checkout, but omits it for agent checkout", async () => {
+    const unassignedIssue = makeIssue({
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      status: "todo",
+      responsibleUserId: "original-creator",
+    });
+    mockAgentService.resolveByReference.mockResolvedValue({
+      ambiguous: false,
+      agent: makeAgent(ownerAgentId),
+    });
+    mockIssueService.getById.mockResolvedValue(unassignedIssue);
+    mockIssueService.update.mockResolvedValue({
+      ...unassignedIssue,
+      assigneeAgentId: ownerAgentId,
+      responsibleUserId: "board-user",
+      changes: {
+        assigneeAgentId: { from: null, to: ownerAgentId },
+        responsibleUserId: { from: "original-creator", to: "board-user" },
+      },
+    });
+    mockIssueService.checkout.mockResolvedValue({
+      ...unassignedIssue,
+      assigneeAgentId: ownerAgentId,
+      status: "in_progress",
+      responsibleUserId: "board-user",
+      checkoutChanges: {
+        responsibleUserId: { from: "original-creator", to: "board-user" },
+      },
+    });
+
+    const boardApp = await createApp(boardActor());
+    await request(boardApp)
+      .patch(`/api/issues/${issueId}`)
+      .send({ assigneeAgentId: ownerAgentId })
+      .expect(200);
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      issueId,
+      expect.objectContaining({
+        assigneeAgentId: ownerAgentId,
+        actorUserId: "board-user",
+        actorAgentId: null,
+      }),
+    );
+    expect(mockIssueService.update.mock.calls.at(-1)?.[1]?.workflowControlledAssignment).toBeUndefined();
+
+    const boardCheckoutRes = await request(boardApp)
+      .post(`/api/issues/${issueId}/checkout`)
+      .send({ agentId: ownerAgentId, expectedStatuses: ["todo"] })
+      .expect(200);
+    expect(boardCheckoutRes.body).not.toHaveProperty("checkoutChanges");
+    expect(mockIssueService.checkout).toHaveBeenCalledWith(
+      issueId,
+      ownerAgentId,
+      ["todo"],
+      null,
+      { actorUserId: "board-user" },
+    );
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "issue.checked_out",
+        entityId: issueId,
+        details: expect.objectContaining({
+          agentId: ownerAgentId,
+          status: "in_progress",
+          responsibleUserId: "board-user",
+          changes: {
+            responsibleUserId: { from: "original-creator", to: "board-user" },
+          },
+          _previous: {
+            status: "todo",
+            responsibleUserId: "original-creator",
+          },
+        }),
+      }),
+    );
+
+    mockLogActivity.mockClear();
+    mockIssueService.checkout.mockResolvedValueOnce({
+      ...unassignedIssue,
+      assigneeAgentId: ownerAgentId,
+      status: "in_progress",
+      responsibleUserId: "other-board-user",
+    });
+    await request(boardApp)
+      .post(`/api/issues/${issueId}/checkout`)
+      .send({ agentId: ownerAgentId, expectedStatuses: ["todo", "in_progress"] })
+      .expect(200);
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "issue.checked_out",
+        entityId: issueId,
+        details: {
+          agentId: ownerAgentId,
+          status: "in_progress",
+          _previous: { status: "todo" },
+        },
+      }),
+    );
+
+    mockLogActivity.mockClear();
+    mockIssueService.checkout.mockResolvedValueOnce({
+      ...unassignedIssue,
+      assigneeAgentId: ownerAgentId,
+      status: "in_progress",
+      responsibleUserId: "original-creator",
+    });
+    const agentApp = await createApp(ownerActor());
+    await request(agentApp)
+      .post(`/api/issues/${issueId}/checkout`)
+      .send({ agentId: ownerAgentId, expectedStatuses: ["todo"] })
+      .expect(200);
+    expect(mockIssueService.checkout).toHaveBeenLastCalledWith(
+      issueId,
+      ownerAgentId,
+      ["todo"],
+      ownerRunId,
+    );
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "issue.checked_out",
+        entityId: issueId,
+        details: {
+          agentId: ownerAgentId,
+          status: "in_progress",
+          _previous: { status: "todo" },
+        },
+      }),
+    );
+  });
+
+  it("keeps the original responsible user's personal project when a private patch triggers a workflow-controlled assignment", async () => {
+    const stageId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const personalProjectId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const workflowIssue = makeIssue({
+      projectId: null,
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      status: "todo",
+      responsibleUserId: "original-creator",
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: false,
+        stages: [
+          {
+            id: stageId,
+            type: "review",
+            approvalsNeeded: 1,
+            participants: [
+              { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaf", type: "agent", agentId: ownerAgentId, userId: null },
+            ],
+          },
+        ],
+      },
+    });
+    mockAgentService.resolveByReference.mockResolvedValue({
+      ambiguous: false,
+      agent: makeAgent(ownerAgentId),
+    });
+    mockIssueService.getById.mockResolvedValue(workflowIssue);
+    mockEnsurePersonalPrivateProject.mockResolvedValue({
+      id: personalProjectId,
+      companyId,
+    });
+    mockProjectService.getById.mockResolvedValue({
+      id: personalProjectId,
+      companyId,
+      visibility: "private",
+    });
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...workflowIssue,
+      ...patch,
+    }));
+
+    const boardApp = await createApp(boardActor());
+    const res = await request(boardApp)
+      .patch(`/api/issues/${issueId}`)
+      .send({ visibility: "private", status: "done", assigneeAgentId: ownerAgentId });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockEnsurePersonalPrivateProject).toHaveBeenCalledWith(
+      expect.anything(),
+      companyId,
+      "original-creator",
+    );
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      issueId,
+      expect.objectContaining({
+        projectId: personalProjectId,
+        workflowControlledAssignment: true,
+        expectedPersonalProjectResponsibleUserId: "original-creator",
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("forwards workflowControlledAssignment when recovery resolution enters an agent review stage", async () => {
+    const stageId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const blockedIssue = makeIssue({
+      status: "blocked",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      responsibleUserId: "original-creator",
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: false,
+        stages: [
+          {
+            id: stageId,
+            type: "review",
+            approvalsNeeded: 1,
+            participants: [
+              { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaf", type: "agent", agentId: ownerAgentId, userId: null },
+            ],
+          },
+        ],
+      },
+    });
+    mockIssueService.getById.mockResolvedValue(blockedIssue);
+    mockIssueService.getByIdForUpdate.mockResolvedValue(blockedIssue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...blockedIssue,
+      ...patch,
+    }));
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      status: "active",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: null,
+    });
+
+    const res = await request(await createApp(boardActor()))
+      .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+      .send({ actionId: recoveryActionId, outcome: "restored", sourceIssueStatus: "in_review" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      issueId,
+      expect.objectContaining({
+        status: "in_review",
+        assigneeAgentId: ownerAgentId,
+        workflowControlledAssignment: true,
+      }),
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
   it("rejects retired issue assignee profile overrides", async () => {
     const app = await createApp(boardActor());
 
@@ -1757,7 +2014,7 @@ describe("agent issue mutation checkout ownership", () => {
   it("preserves board mutations on active checkouts", async () => {
     const app = await createApp(boardActor());
 
-    await request(app).patch(`/api/issues/${issueId}`).send({ title: "Board update" }).expect(200);
+    await request(app).patch(`/api/issues/${issueId}`).send({ title: "Task update" }).expect(200);
     await request(app)
       .put(`/api/issues/${issueId}/documents/plan`)
       .send({ format: "markdown", body: "# board" })
@@ -3682,7 +3939,7 @@ describe("agent issue mutation checkout ownership", () => {
               || (getTableName(table) === "agents" && Object.keys(selection).sort().join(",") === "companyId,id,permissions")) {
               return policyDb.select(selection).from(table);
             }
-            return getTableName(table) === "case_handoffs" ? emptyCaseHandoffQuery() : buildQuery(selection);
+            return buildQuery(selection);
           }),
         })),
       };
@@ -3997,7 +4254,7 @@ describe("agent issue mutation checkout ownership", () => {
         outcomeEvidence: "Original-host containment and external action outcomes were reviewed." },
     });
     expect(response.status, JSON.stringify(response.body)).toBe(403);
-    if (actorKind === "owner-agent") expect(response.body.error).toBe("Board access required");
+    if (actorKind === "owner-agent") expect(response.body.error).toBe("User access required");
     expect(mockIssueRecoveryActionService.resolveActiveForIssue).not.toHaveBeenCalled();
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
