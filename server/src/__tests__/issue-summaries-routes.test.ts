@@ -899,8 +899,13 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       relationBlocked!, interactionChildBlocked!, approvalChildBlocked!, doneRelationBlocked!,
     ];
 
-    // 1. Exact parity against full listBlockerAttention across every case.
-    const oracle = await issueServices.issueService(ctx.db).listBlockerAttention(f.companyId, allBlocked);
+    // 1. Exact parity against full canonical listBlockerAttention traversal (preloaded: {} bypasses the fast-path probe).
+    const oracle = await issueServices.issueService(ctx.db).listBlockerAttention(
+      f.companyId,
+      allBlocked,
+      undefined,
+      { preloaded: {} },
+    );
     const res = await request(app(f.actor))
       .get(url(f.companyId))
       .query({ ids: allBlocked.map((r) => r.id).join(",") })

@@ -7,6 +7,26 @@ export type BlockedRootProbeRow = {
   has_active_work: boolean;
 };
 
+/** Canonical explicit-blocker candidate predicate shared between the probe and BFS. */
+export function explicitBlockerCandidateCondition() {
+  return sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`;
+}
+
+/** Canonical open non-hidden child-blocker predicate shared between the probe and BFS. */
+export function openChildBlockerCondition() {
+  return sql`${issues.hiddenAt} is null and ${issues.status} not in ('done', 'cancelled')`;
+}
+
+/** Canonical live heartbeat-run status predicate shared between the probe and evidence queries. */
+export function activeBlockerRunStatusCondition() {
+  return sql`${heartbeatRuns.status} in ('queued', 'running')`;
+}
+
+/** Canonical active wake status predicate shared between the probe and evidence queries. */
+export function blockerAttentionActiveWakeStatusCondition() {
+  return sql`${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution')`;
+}
+
 /**
  * Single-query pre-probe for blocked roots when `listBlockerAttention` is
  * called without preloaded company-wide run/wake facts. Identifies which
@@ -40,21 +60,20 @@ export async function probeBlockedRootsFastPath(
         (
           exists (
             select 1
-            from ${issueRelations} ir
-            inner join ${issues} bi on bi.id = ir.issue_id
-            where ir.company_id = ${companyId}
-              and ir.type = 'blocks'
-              and ir.related_issue_id = b.id
-              and bi.company_id = ${companyId}
-              and (bi.status <> 'done' or bi.execution_workspace_id is not null)
+            from ${issueRelations}
+            inner join ${issues} on ${issues.id} = ${issueRelations.issueId}
+            where ${issueRelations.companyId} = ${companyId}
+              and ${issueRelations.type} = 'blocks'
+              and ${issueRelations.relatedIssueId} = b.id
+              and ${issues.companyId} = ${companyId}
+              and ${explicitBlockerCandidateCondition()}
           )
           or exists (
             select 1
-            from ${issues} child
-            where child.company_id = ${companyId}
-              and child.parent_id = b.id
-              and child.hidden_at is null
-              and child.status not in ('done', 'cancelled')
+            from ${issues}
+            where ${issues.companyId} = ${companyId}
+              and ${issues.parentId} = b.id
+              and ${openChildBlockerCondition()}
           )
         ) as has_blocker_edge
       from blocked_roots b
@@ -69,22 +88,22 @@ export async function probeBlockedRootsFastPath(
             p.execution_run_id is not null
             and exists (
               select 1
-              from ${heartbeatRuns} hr
-              where hr.company_id = ${companyId}
-                and hr.id = p.execution_run_id
-                and hr.status in ('queued', 'running')
+              from ${heartbeatRuns}
+              where ${heartbeatRuns.companyId} = ${companyId}
+                and ${heartbeatRuns.id} = p.execution_run_id
+                and ${activeBlockerRunStatusCondition()}
             )
           )
           or exists (
             select 1
-            from ${agentWakeupRequests} awr
-            left join ${heartbeatRuns} hr
-              on hr.id = awr.run_id
-              and hr.company_id = ${companyId}
-            where awr.company_id = ${companyId}
-              and awr.status in ('queued', 'deferred_issue_execution')
-              and (awr.run_id is null or hr.status in ('queued', 'running'))
-              and (awr.payload ->> 'issueId') = p.id::text
+            from ${agentWakeupRequests}
+            left join ${heartbeatRuns}
+              on ${heartbeatRuns.id} = ${agentWakeupRequests.runId}
+              and ${heartbeatRuns.companyId} = ${companyId}
+            where ${agentWakeupRequests.companyId} = ${companyId}
+              and ${blockerAttentionActiveWakeStatusCondition()}
+              and (${agentWakeupRequests.runId} is null or ${activeBlockerRunStatusCondition()})
+              and (${agentWakeupRequests.payload} ->> 'issueId') = p.id::text
           )
         )
       end as has_active_work
