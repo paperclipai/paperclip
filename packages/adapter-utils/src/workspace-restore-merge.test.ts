@@ -100,6 +100,24 @@ describe("workspace restore merge", () => {
     ).toBeNull();
   });
 
+  it("flushes a restored read-only file and preserves the mode of both copies", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-mode-"));
+    cleanupDirs.push(root);
+    const sourceDir = path.join(root, "source"), targetDir = path.join(root, "target");
+    await mkdir(sourceDir);
+    await mkdir(targetDir);
+    const source = path.join(sourceDir, "read-only.txt");
+    await writeFile(source, "unchanged");
+    await chmod(source, 0o444);
+    const baseline = await captureDirectorySnapshot(targetDir);
+    await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir });
+    for (const file of [source, path.join(targetDir, "read-only.txt")]) {
+      expect(await readFile(file, "utf8")).toBe("unchanged");
+      expect((await stat(file)).mode & 0o200).toBe(0);
+    }
+    expect(await readdir(targetDir)).toEqual(["read-only.txt"]);
+  });
+
   it("preserves sibling files when sequential stale-baseline restores create the same nested directory tree", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-merge-"));
     cleanupDirs.push(rootDir);
@@ -517,12 +535,18 @@ describe("workspace restore merge", () => {
         entriesDuringLock = await readdir(lockRootDir);
       });
 
-      expect((await stat(lockRootDir)).mode & 0o777).toBe(0o700);
+      const directory = await lstat(lockRootDir);
+      expect(directory.isDirectory()).toBe(true);
       expect(entriesDuringLock.filter((name) => name.endsWith(".owner.json"))).toHaveLength(1);
       const entriesAfterRelease = await readdir(lockRootDir);
       expect(entriesAfterRelease).toHaveLength(1);
       expect(entriesAfterRelease[0]).toMatch(/\.lock\.sqlite$/);
-      expect((await stat(path.join(lockRootDir, entriesAfterRelease[0]!))).mode & 0o777).toBe(0o600);
+      const database = await lstat(path.join(lockRootDir, entriesAfterRelease[0]!));
+      expect(database.isFile()).toBe(true);
+      if (process.platform !== "win32") {
+        expect(directory.mode & 0o777).toBe(0o700);
+        expect(database.mode & 0o777).toBe(0o600);
+      }
     });
 
     it("classifies the real lock-timeout error by its stable code, never by the message text", async () => {

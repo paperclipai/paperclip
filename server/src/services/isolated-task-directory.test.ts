@@ -127,32 +127,42 @@ describe("isolated task directories", () => {
   it("round-trips sandbox output into the task directory and stages it on the next turn", async () => {
     const identity = await setup();
     const cwd = await materializeIsolatedTaskDirectory(identity);
+    const windows = process.platform === "win32";
+    const shell = windows ? (await execFile("git", ["var", "GIT_SHELL_PATH"])).stdout.trim() : "sh";
+    const run = async (command: string) => {
+      await execFile(shell, ["-c", windows ? `PATH=/usr/bin:$PATH\n${command}` : command]);
+    };
+    const remoteRoot = windows ? (await execFile(shell, ["-c", "pwd"], { cwd: root! })).stdout.trim() : root!;
+    const local = (file: string) => windows && file.startsWith(remoteRoot + "/")
+      ? path.join(root!, path.posix.relative(remoteRoot, file))
+      : file;
     // Only provider I/O is emulated. Production archive, ignore, sync-back and
     // merge logic runs against distinct host and remote filesystem roots.
     const transfer = async (operations: SandboxSyncOperation[]) => ({
       operations: await Promise.all(operations.map(async (operation) => {
         for (const file of operation.files) {
-          await mkdir(path.dirname(file.targetPath), { recursive: true });
-          await cp(file.sourcePath, file.targetPath, { recursive: true, dereference: file.followSymlinks ?? false });
+          await mkdir(path.dirname(local(file.targetPath)), { recursive: true });
+          await cp(local(file.sourcePath), local(file.targetPath), { recursive: true, dereference: file.followSymlinks ?? false });
         }
         for (const command of operation.postUploadCommands ?? []) {
-          await execFile("sh", ["-c", command.command]);
+          await run(command.command);
         }
         return { operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred: 0 };
       })),
     });
     const client: SandboxManagedRuntimeClient = {
-      makeDir: async (target) => { await mkdir(target, { recursive: true }); },
-      writeFile: async (target, bytes) => { await writeFile(target, Buffer.from(bytes)); },
-      readFile: async (target) => readFile(target),
-      listFiles: async (target) => readdir(target),
-      remove: async (target) => { await rm(target, { recursive: true, force: true }); },
-      run: async (command) => { await execFile("sh", ["-c", command]); },
+      makeDir: async (target) => { await mkdir(local(target), { recursive: true }); },
+      writeFile: async (target, bytes) => { await writeFile(local(target), Buffer.from(bytes)); },
+      readFile: async (target) => readFile(local(target)),
+      listFiles: async (target) => readdir(local(target)),
+      remove: async (target) => { await rm(local(target), { recursive: true, force: true }); },
+      run,
       syncIn: transfer,
       syncOut: transfer,
     };
     for (let turn = 0; turn < 2; turn += 1) {
-      const remoteCwd = path.join(root!, `sandbox-${turn}`);
+      const remoteCwd = path.posix.join(remoteRoot, `sandbox-${turn}`);
+      const result = path.join(local(remoteCwd), "result.txt");
       const runtime = await prepareSandboxManagedRuntime({
         spec: { transport: "sandbox", provider: "test", sandboxId: `turn-${turn}`, remoteCwd, timeoutMs: 30_000, apiKey: null },
         adapterKey: "test",
@@ -160,10 +170,10 @@ describe("isolated task directories", () => {
         workspaceLocalDir: cwd,
       });
       if (turn === 0) {
-        await writeFile(path.join(remoteCwd, "result.txt"), "created in sandbox");
+        await writeFile(result, "created in sandbox");
       } else {
-        expect(await readFile(path.join(remoteCwd, "result.txt"), "utf8")).toBe("created in sandbox");
-        await writeFile(path.join(remoteCwd, "result.txt"), "continued in a new sandbox");
+        expect(await readFile(result, "utf8")).toBe("created in sandbox");
+        await writeFile(result, "continued in a new sandbox");
       }
       await runtime.restoreWorkspace();
     }

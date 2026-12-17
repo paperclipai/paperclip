@@ -3,6 +3,7 @@ import { withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 import path from "node:path";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { COMPACT_SEED_DIRECTORY } from "./git-workspace-paths.js";
 import { canonicalRepositoryRoot } from "./execution-workspace-source-roots.js";
 import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
@@ -147,7 +148,7 @@ export async function managedProjectSourceIdentity(companyId: string, cwd: strin
 export async function isolatedTaskSourceIdentity(companyId: string, cwd: string): Promise<string | null> {
   const root = await canonicalRepositoryRoot(resolvePaperclipInstanceRoot());
   const relative = path.relative(root, await canonicalRepositoryRoot(cwd)).split(path.sep);
-  if (!["isolated-workspaces", "isolated-workspace-attempts", "isolated-repository-sources"].includes(relative[0])) return null;
+  if (!["isolated-workspaces", "isolated-workspace-attempts", COMPACT_SEED_DIRECTORY, "isolated-repository-sources"].includes(relative[0])) return null;
   if (relative[0] === "isolated-repository-sources" && relative[3] !== "checkout") return null;
   if (relative[1] !== companyId) throw new Error("workspace_source_company_mismatch");
   return relative[2] && /^[a-f0-9-]{36}$/.test(relative[2]) ? relative[2] : null;

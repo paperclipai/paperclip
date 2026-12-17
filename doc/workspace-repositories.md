@@ -2,6 +2,15 @@
 
 How task workspaces get their directories and repository checkouts, and how caches and finished worktrees are cleaned up.
 
+## Windows repository recovery
+
+New repository recovery attempts on Windows use `wa/<company>/<issue>/<base36-run-id>` under the instance root.
+The seed receipt retains the full run ID. Paperclip reuses an existing standard path and stops if both layouts exist for one attempt.
+Before a downgrade, check active attempts for compact paths. Earlier versions do not recognize their source ownership.
+
+Git commands during workspace preparation enable long paths without changing the repository configuration.
+Other tools can still impose path limits. A retry still needs an isolated workspace when the previous writer's exit is uncertain.
+
 ## Workspace metadata reads
 
 Task detail, heartbeat context, and closed-workspace admission guards read stored

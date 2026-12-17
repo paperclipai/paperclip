@@ -670,9 +670,13 @@ async function copySnapshotEntry(
     else await fs.copyFile(sourcePath, temporary, fsConstants.COPYFILE_FICLONE).catch(async () => {
       await fs.copyFile(sourcePath, temporary);
     });
-    await fs.chmod(temporary, entry.mode);
-    const file = await fs.open(temporary, "r");
-    try { await file.sync(); } finally { await file.close(); }
+    const windows = process.platform === "win32";
+    await fs.chmod(temporary, windows ? entry.mode | 0o200 : entry.mode);
+    const file = await fs.open(temporary, windows ? "r+" : "r");
+    try {
+      if (windows && !(entry.mode & 0o200)) await file.chmod(entry.mode);
+      await file.sync();
+    } finally { await file.close(); }
     const existing = await fs.lstat(targetPath).catch(() => null);
     if (existing?.isDirectory()) await fs.rm(targetPath, { recursive: true, force: true });
     await fs.rename(temporary, targetPath);

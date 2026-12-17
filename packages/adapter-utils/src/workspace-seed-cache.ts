@@ -279,7 +279,7 @@ export async function publishWorkspaceSeedGeneration(
             if (cached.dev === recovery.dev && cached.ino === recovery.ino) throw new Error("workspace_seed_cache_recovery_alias");
           }
           if (flush) await measure("workspace.seed_cache_sync", async () => {
-            const file = await fs.open(target, "r");
+            const file = await fs.open(target, process.platform === "win32" ? "r+" : "r");
             try { await file.sync(); } finally { await file.close(); }
           });
           return measure("workspace.seed_cache_hash", () => digest(target));
