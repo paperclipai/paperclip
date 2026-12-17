@@ -16,7 +16,7 @@ import { ensureNativeCompletionContract } from "./completion-contracts.js";
 import * as nativeControllerRecovery from "./native-controller-recovery.js";
 import * as harnessStorage from "./native-harness-backup-storage.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { findNativeSessionResumeRun } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { buildNativeHarnessBackupManifest, migrateRunnerdStateRootForExecution, priorLeaseReleaseWait,
   resolveNativeHarnessPersistenceProfile, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -163,7 +163,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       beforeCreatedAt: at(50) });
     const connectedCheckpoint = async (runId: string) => (await controllerState(identity(runId), "never opened", "connected")).checkpoint;
     const owner = async () => JSON.parse(await readFile(join(root, "control-plane/control-plane-state.json"), "utf8")).identity.runId;
-    return { companyId, agentId, issueId, sessionId, sourceId, cutId, currentId, root, follow, selected, owner, download, at, writeOwnState, lastRefusedId, connectedCheckpoint };
+    return { companyId, agentId, issueId, sessionId, sourceId, cutId, currentId, root, follow, selected, owner, download, at, writeOwnState, lastRefusedId, connectedCheckpoint, current };
   }
 
   const archives = async (root: string) => existsSync(join(root, "continuity-breaks")) ? readdir(join(root, "continuity-breaks")) : [];
@@ -217,15 +217,25 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     expect(f.download).not.toHaveBeenCalled();
   });
 
-  it("continues the saved session when an automatic run in a new session came first", async () => {
-    const f = await history(1);
-    await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId,
-      nativeSessionId: randomUUID(), runtimeMode: "native", status: "succeeded", createdAt: f.at(40), finishedAt: f.at(45), runnerProfileJson: {} });
-    await db.update(heartbeatRuns).set({ resultJson: { freshContinuationSupersededAt: f.at(40).toISOString() } }).where(eq(heartbeatRuns.id, f.cutId));
-    expect((await f.selected())?.id).toBe(f.sourceId);
-    await f.follow();
-    expect(await f.owner()).toBe(f.sourceId);
-  });
+  it.each([
+    { failures: 1, replaced: true }, { failures: 2, replaced: true }, { failures: 3, replaced: true },
+    { failures: 1, replaced: false }, { failures: 2, replaced: false },
+  ] as const)("chooses the session after a successful run in a new session ($failures refused runs, first one replaced: $replaced)",
+    async ({ failures, replaced }) => {
+      const f = await history(failures);
+      await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId,
+        nativeSessionId: randomUUID(), runtimeMode: "native", status: "succeeded", createdAt: f.at(45), finishedAt: f.at(48), runnerProfileJson: {} });
+      if (replaced) await db.update(heartbeatRuns).set({ resultJson: { freshContinuationSupersededAt: f.at(45).toISOString() } }).where(eq(heartbeatRuns.id, f.cutId));
+      const selected = await f.selected();
+      const { binding } = f.current;
+      const continued = rebindNativeSessionCheckpoint({ previousRun: selected!, currentExecution: f.current, currentRunId: binding.runId,
+        companyId: binding.companyId, agentId: binding.agentId, issueId: binding.issueId } as Parameters<typeof rebindNativeSessionCheckpoint>[0]);
+      expect(selected?.id).toBe(replaced ? f.cutId : f.sourceId);
+      if (replaced) return expect(continued).toBeNull();
+      expect(continued).toMatchObject({ providerSessionId: "provider-thread" });
+      await f.follow();
+      expect(await f.owner()).toBe(f.sourceId);
+    });
 
   it("moves the refused state aside once when two starts run at the same time", async () => {
     const f = await history(1);

@@ -165,7 +165,9 @@ start, the same run starts again and gets its own sandbox back.
 A run that ends this way can leave its two start commands open. A later follow-up
 skips that run only when `native-never-opened-run.ts` proves that no Runner received
 the commands. If a part of the proof is missing or cannot be read, the follow-up is
-refused. The skipped state moves to `continuity-breaks/`. The session backup stays in
+refused. If a new run in another session already replaced a refused run, the follow-up
+starts a fresh session with the full task context, because the original session does
+not know that work. The skipped state moves to `continuity-breaks/`. The session backup stays in
 its place, so a server stop during the move loses nothing.
 
 ### Recovering a deploy blocked by missing process metadata
