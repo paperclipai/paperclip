@@ -171,7 +171,6 @@ export function useRecordActivityItems(
               }
               return match;
             },
-            retry: false,
             refetchOnMount: false,
             refetchOnWindowFocus: false,
             refetchOnReconnect: false,
