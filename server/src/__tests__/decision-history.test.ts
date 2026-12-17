@@ -484,14 +484,21 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const receipts = conversationDecisionReceiptsService(planDb);
 
       // With zero pending questions across 40+ historical direct tasks, listPendingQuestions
-      // must filter via EXISTS in SQL and short-circuit without running attention queries.
+      // must drive from the partial-indexed issue_thread_interactions query and short-circuit
+      // without scanning handoff/direct task scopes or running attention queries.
       const emptyCall = await captureClientQueries(planDb, () =>
         receipts.listPendingQuestions(companyId, conversationId, { actor, userId }),
       );
       expect(emptyCall.result).toEqual([]);
-      const scopeQueries = emptyCall.queries.filter((q) => q.query.includes('from "issues"') || q.query.includes('from "chat_task_handoffs"'));
-      expect(scopeQueries.some((q) => q.query.includes('from "chat_task_handoffs" inner join "issues"'))).toBe(true);
-      expect(scopeQueries.some((q) => q.query.includes("exists (select 1 from \"issue_thread_interactions\""))).toBe(true);
+      expect(
+        emptyCall.queries.some(
+          (q) =>
+            q.query.includes('from "issue_thread_interactions"') &&
+            q.query.includes(`"status" = 'pending'`),
+        ),
+      ).toBe(true);
+      expect(emptyCall.queries.some((q) => q.query.includes('from "chat_task_handoffs"'))).toBe(false);
+      expect(emptyCall.queries.filter((q) => q.query.includes('from "issues"'))).toHaveLength(1);
       expect(emptyCall.queries.some((q) => q.query.includes('from "inbox_dismissals"'))).toBe(false);
 
       // Decision receipts after reset with missing boundary fail closed for direct tasks,
