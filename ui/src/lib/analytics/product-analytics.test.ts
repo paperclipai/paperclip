@@ -346,18 +346,17 @@ describe("product analytics", () => {
         "paperclip:refresh-session-replay",
       ]);
 
-      // A throwing plugin refresh listener is isolated so Core recording still restarts.
-      const { subscribePluginSessionReplayRefresh } = await import("./plugin-replay-bridge");
-      const unsubscribeFaulty = subscribePluginSessionReplayRefresh(() => {
-        throw new Error("plugin listener boom");
+      // A throwing window listener on the refresh event is isolated so Core recording still restarts.
+      const faultyWindowListener = () => {
+        throw new Error("plugin window listener boom");
+      };
+      vi.spyOn(window, "dispatchEvent").mockImplementationOnce(() => {
+        faultyWindowListener();
+        return true;
       });
-      try {
-        expect(() => refreshSessionReplay()).not.toThrow();
-        expect(stopSessionRecording).toHaveBeenCalledTimes(2);
-        expect(startSessionRecording).toHaveBeenCalledTimes(2);
-      } finally {
-        unsubscribeFaulty();
-      }
+      expect(() => refreshSessionReplay()).not.toThrow();
+      expect(stopSessionRecording).toHaveBeenCalledTimes(2);
+      expect(startSessionRecording).toHaveBeenCalledTimes(2);
     } finally {
       window.removeEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
     }

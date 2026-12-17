@@ -1,24 +1,17 @@
-// Shared, typed bridge between Core session-replay visibility and an external
-// analytics plugin that manages PostHog outside `session.browserAnalytics`.
+// Shared, declarative DOM bridge between Core session-replay visibility and an
+// external analytics plugin that manages PostHog outside `session.browserAnalytics`.
 //
-// Runtime reachability across isolated bundles:
-// - Host startup (`initPluginBridge` in `ui/src/plugins/bridge-init.ts`) exposes
-//   `setReplayConnectionClassifier`, `setPluginReplayWorkContentEnabled`, and
-//   `subscribePluginSessionReplayRefresh` on `globalThis.__paperclipPluginBridge__.sdkUi`,
-//   and the plugin loader (`ui/src/plugins/slots.tsx`) re-exports them through
-//   the `@paperclipai/plugin-sdk/ui` (`sdk-ui`) module shim.
-// - Live state is also stored on `globalThis.__paperclipReplayBridge__`, so even
-//   a standalone or multi-bundle script shares the same singleton state with Core.
-//
-// Ordering contract for external producers:
-// 1. Register any custom `ReplayConnectionClassifier` (or set the declarative
-//    `data-ph-plugin-replay-gateway-slugs` attribute on `<html>`) BEFORE calling
-//    `setPluginReplayWorkContentEnabled(true)` / setting
-//    `data-ph-plugin-replay-work-content-enabled="1"`, so the initial replay
-//    eligibility evaluation and snapshot never race a late classifier.
-// 2. Listener callbacks are isolated in `try/catch`, and a throwing classifier
-//    fails closed (`true`) so an external plugin fault can never unmask replay
-//    content or disrupt Core UI effects.
+// Cross-bundle contract (uses standard browser DOM APIs so an external plugin
+// in any separate bundle can participate without `@paperclipai/plugin-sdk/ui`
+// imports or shared module state):
+// 1. Optional extra connection policy attributes on `<html>` (set BEFORE
+//    enabling work-content checks so the initial snapshot never races):
+//    - `data-ph-plugin-replay-gateway-slugs`: comma-separated connection slugs
+//    - `data-ph-plugin-replay-gateway-hosts`: comma-separated server host suffixes
+// 2. Work-content eligibility opt-in attribute on `<html>`:
+//    - `data-ph-plugin-replay-work-content-enabled="1"` (or `"true"`)
+// 3. Replay snapshot refresh notification dispatched on `window`:
+//    - `CustomEvent("paperclip:refresh-session-replay")`
 
 import { connectionSourceSlug, type ToolConnection } from "@paperclipai/shared";
 
@@ -30,135 +23,88 @@ export const PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE = "1";
 export const PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE =
   "data-ph-plugin-replay-gateway-slugs";
 
+export const PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE =
+  "data-ph-plugin-replay-gateway-hosts";
+
 export const REFRESH_SESSION_REPLAY_EVENT = "paperclip:refresh-session-replay";
+
+const OBSERVED_PLUGIN_ATTRIBUTES = [
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+  PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
+  PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE,
+];
 
 export type ReplayConnectionInput =
   Pick<ToolConnection, "name" | "config" | "transportConfig">
-  & { metadata?: Record<string, unknown> | null };
-
-export type ReplayConnectionClassifier = (connection: ReplayConnectionInput) => boolean;
-
-export interface PaperclipReplayBridgeGlobal {
-  classifier: ReplayConnectionClassifier | null;
-  version: number;
-  classifierListeners: Set<() => void>;
-  replayRefreshListeners: Set<() => void>;
-  setReplayConnectionClassifier: (classifier: ReplayConnectionClassifier | null) => void;
-  setPluginReplayWorkContentEnabled: (enabled: boolean) => void;
-  subscribePluginSessionReplayRefresh: (listener: () => void) => () => void;
-}
-
-declare global {
-  // eslint-disable-next-line no-var
-  var __paperclipReplayBridge__: PaperclipReplayBridgeGlobal | undefined;
-}
-
-function getReplayBridgeState(): PaperclipReplayBridgeGlobal {
-  const existing = globalThis.__paperclipReplayBridge__;
-  if (existing) return existing;
-  const created: PaperclipReplayBridgeGlobal = {
-    classifier: null,
-    version: 0,
-    classifierListeners: new Set<() => void>(),
-    replayRefreshListeners: new Set<() => void>(),
-    setReplayConnectionClassifier,
-    setPluginReplayWorkContentEnabled,
-    subscribePluginSessionReplayRefresh,
+  & {
+    transport?: string | null;
+    metadata?: Record<string, unknown> | null;
   };
-  globalThis.__paperclipReplayBridge__ = created;
-  return created;
-}
 
-export function setReplayConnectionClassifier(classifier: ReplayConnectionClassifier | null): void {
-  const bridge = getReplayBridgeState();
-  bridge.classifier = classifier;
-  bridge.version += 1;
-  for (const listener of [...bridge.classifierListeners]) {
-    try {
-      listener();
-    } catch {
-      // Isolate faulty external plugin listeners from Core state updates.
-    }
-  }
-}
-
-export function setPluginReplayWorkContentEnabled(enabled: boolean): void {
-  if (typeof document === "undefined") return;
-  if (enabled) {
-    document.documentElement.setAttribute(
-      PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
-      PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
-    );
-  } else {
-    document.documentElement.removeAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE);
-  }
-}
-
-function readDeclarativePluginGatewaySlugs(): ReadonlySet<string> | null {
-  if (typeof document === "undefined") return null;
-  const raw = document.documentElement.getAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
-  if (!raw) return null;
-  const slugs = raw
+function parseCsvAttribute(attributeName: string): string[] {
+  if (typeof document === "undefined") return [];
+  const raw = document.documentElement.getAttribute(attributeName);
+  if (!raw) return [];
+  return raw
     .split(",")
-    .map((entry) => entry.trim().toLowerCase())
+    .map((entry) => entry.trim().toLowerCase().replace(/^\.+/, ""))
     .filter(Boolean);
-  return slugs.length > 0 ? new Set(slugs) : null;
+}
+
+function matchesPluginGatewayHost(urlValue: unknown, gatewayHosts: readonly string[]): boolean {
+  if (typeof urlValue !== "string" || !urlValue || gatewayHosts.length === 0) return false;
+  let host: string;
+  try {
+    host = new URL(urlValue).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return gatewayHosts.some((gatewayHost) => host === gatewayHost || host.endsWith(`.${gatewayHost}`));
 }
 
 export function classifyConnectionWithPlugin(connection: ReplayConnectionInput): boolean {
-  const declarativeSlugs = readDeclarativePluginGatewaySlugs();
-  if (declarativeSlugs) {
+  const blockedSlugs = parseCsvAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
+  if (blockedSlugs.length > 0) {
     const slug = (connectionSourceSlug(connection) || "").toLowerCase();
-    if (slug && declarativeSlugs.has(slug)) return true;
+    if (slug && blockedSlugs.includes(slug)) return true;
   }
-  const classifier = getReplayBridgeState().classifier;
-  if (!classifier) return false;
-  try {
-    return classifier(connection) === true;
-  } catch {
-    // Fail closed if an external classifier throws.
-    return true;
+  const blockedHosts = parseCsvAttribute(PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE);
+  if (blockedHosts.length > 0) {
+    const transport = connection.transportConfig ?? {};
+    if (
+      matchesPluginGatewayHost(transport.url, blockedHosts)
+      || matchesPluginGatewayHost(transport.serverUrl, blockedHosts)
+    ) {
+      return true;
+    }
   }
+  return false;
 }
 
-export function subscribePluginConnectionClassifier(onStoreChange: () => void): () => void {
-  const bridge = getReplayBridgeState();
-  if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
-    const observer = new MutationObserver(onStoreChange);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: [PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE],
-    });
-    bridge.classifierListeners.add(onStoreChange);
-    return () => {
-      observer.disconnect();
-      bridge.classifierListeners.delete(onStoreChange);
-    };
-  }
-  bridge.classifierListeners.add(onStoreChange);
-  return () => {
-    bridge.classifierListeners.delete(onStoreChange);
-  };
-}
-
-export function readPluginConnectionClassifierVersion(): string {
-  const bridge = getReplayBridgeState();
-  const attr = typeof document !== "undefined"
-    ? document.documentElement.getAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE) ?? ""
-    : "";
-  return `${bridge.version}:${attr}`;
-}
-
-export function subscribePluginReplayWorkContentEnabled(onStoreChange: () => void): () => void {
+export function subscribePluginReplayPolicy(onStoreChange: () => void): () => void {
   if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
     return () => {};
   }
   const observer = new MutationObserver(onStoreChange);
   observer.observe(document.documentElement, {
     attributes: true,
-    attributeFilter: [PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE],
+    attributeFilter: OBSERVED_PLUGIN_ATTRIBUTES,
   });
   return () => observer.disconnect();
+}
+
+export function readPluginReplayPolicySnapshot(): string {
+  if (typeof document === "undefined") return "";
+  const root = document.documentElement;
+  return [
+    root.getAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE) ?? "",
+    root.getAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE) ?? "",
+    root.getAttribute(PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE) ?? "",
+  ].join("|");
+}
+
+export function readServerPluginReplayPolicySnapshot(): string {
+  return "";
 }
 
 export function readPluginReplayWorkContentEnabled(): boolean {
@@ -170,35 +116,12 @@ export function readPluginReplayWorkContentEnabled(): boolean {
   return raw === PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE || raw === "true";
 }
 
-export function readServerPluginReplayWorkContentEnabled(): boolean {
-  return false;
-}
-
-export function subscribePluginSessionReplayRefresh(listener: () => void): () => void {
-  const bridge = getReplayBridgeState();
-  bridge.replayRefreshListeners.add(listener);
-  return () => {
-    bridge.replayRefreshListeners.delete(listener);
-  };
-}
-
 export function notifyPluginSessionReplayRefresh(): void {
-  const bridge = getReplayBridgeState();
-  for (const listener of [...bridge.replayRefreshListeners]) {
-    try {
-      listener();
-    } catch {
-      // Isolate faulty external plugin listeners so Core replay refresh still runs.
-    }
-  }
   if (typeof window !== "undefined" && typeof CustomEvent === "function") {
     try {
       window.dispatchEvent(new CustomEvent(REFRESH_SESSION_REPLAY_EVENT));
     } catch {
-      // Isolate faulty window event listeners from Core layout effects.
+      // Isolate faulty external window event listeners from Core layout effects.
     }
   }
 }
-
-// Eagerly register the global bridge handle whenever Core loads this module.
-getReplayBridgeState();

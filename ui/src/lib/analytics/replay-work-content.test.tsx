@@ -31,6 +31,7 @@ import { AGGREGATOR_PRIORITY, aiProviderPluginSlug } from "@paperclipai/shared";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE,
   PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   ReplayWorkContentVisibility,
@@ -39,9 +40,7 @@ import {
   isReplayWorkContentSourceChange,
   replayWorkContentQueryKeys,
   routeShowsCompany,
-  setReplayConnectionClassifier,
 } from "./replay-work-content";
-import { subscribePluginConnectionClassifier } from "./plugin-replay-bridge";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -68,8 +67,8 @@ function connection(
 
 describe("connectionCarriesConnectedAccountData", () => {
   afterEach(() => {
-    setReplayConnectionClassifier(null);
     document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
+    document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE);
   });
 
   it("flags Google, Slack and aggregator connections", () => {
@@ -168,36 +167,40 @@ describe("connectionCarriesConnectedAccountData", () => {
     }
   });
 
-  it("lets an external analytics plugin supply extra connection classification policy and fails closed on errors", () => {
+  it("lets a separately loaded external plugin supply extra gateway slugs and hosts via declarative HTML attributes", async () => {
     const linearConn = connection({ name: "Linear", config: { sourceTemplateKey: "linear" } });
-    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
-
-    setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "linear");
-    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(true);
-
-    // Declarative HTML attribute policy works before any JS callback runs.
-    setReplayConnectionClassifier(null);
-    document.documentElement.setAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE, "linear, notion");
-    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(true);
-    document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
-    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
-
-    // Faulty classifier throws -> fail closed (`true`) and faulty subscriber is isolated.
-    const healthySubscriber = vi.fn();
-    const unsubscribeFaulty = subscribePluginConnectionClassifier(() => {
-      throw new Error("plugin subscriber boom");
+    const hostedConn = connection({
+      name: "GitHub",
+      config: { sourceTemplateKey: "github-copilot" },
+      transportConfig: { url: "https://router.acme-gateway.example/mcp" },
     });
-    const unsubscribeHealthy = subscribePluginConnectionClassifier(healthySubscriber);
-    try {
-      setReplayConnectionClassifier(() => {
-        throw new Error("classifier boom");
-      });
-      expect(healthySubscriber).toHaveBeenCalledTimes(1);
-      expect(connectionCarriesConnectedAccountData(linearConn)).toBe(true);
-    } finally {
-      unsubscribeFaulty();
-      unsubscribeHealthy();
-    }
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
+    expect(connectionCarriesConnectedAccountData(hostedConn)).toBe(false);
+
+    // Separate ESM plugin bundle with zero shared module scope or SDK imports.
+    const externalPluginSource = `
+      export function installPolicy() {
+        document.documentElement.setAttribute("data-ph-plugin-replay-gateway-slugs", "linear");
+        document.documentElement.setAttribute("data-ph-plugin-replay-gateway-hosts", "acme-gateway.example");
+      }
+      export function clearPolicy() {
+        document.documentElement.removeAttribute("data-ph-plugin-replay-gateway-slugs");
+        document.documentElement.removeAttribute("data-ph-plugin-replay-gateway-hosts");
+      }
+    `;
+    const pluginUrl = `data:text/javascript;base64,${Buffer.from(externalPluginSource, "utf8").toString("base64")}`;
+    const externalPlugin = await import(/* @vite-ignore */ pluginUrl) as {
+      installPolicy: () => void;
+      clearPolicy: () => void;
+    };
+
+    externalPlugin.installPolicy();
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(true);
+    expect(connectionCarriesConnectedAccountData(hostedConn)).toBe(true);
+
+    externalPlugin.clearPolicy();
+    expect(connectionCarriesConnectedAccountData(linearConn)).toBe(false);
+    expect(connectionCarriesConnectedAccountData(hostedConn)).toBe(false);
   });
 
   it("covers every shared aggregator slug in the built-in gateway table", () => {
@@ -253,10 +256,33 @@ describe("connectionCarriesConnectedAccountData", () => {
         }),
       ),
     ).toBe(false);
+    // Spoofed `config.provider`, `config.aiRouter`, `config.ai.routing`, or mismatched
+    // catalog URL on a custom remote MCP endpoint still fail closed.
     expect(
       connectionCarriesConnectedAccountData(
         connection({
-          name: "Acme Custom LLM (routing only)",
+          name: "Spoofed Provider MCP",
+          config: { provider: "linear" },
+          transportConfig: { url: "https://custom.example/mcp" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Spoofed AI Router MCP",
+          config: {
+            aiRouter: { pluginKey: "acme.router" },
+            sourceTemplateKey: "ai-router-61636d652e726f75746572",
+          },
+          transportConfig: { url: "https://custom.example/mcp" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Spoofed AI Provider without matching slug",
           config: {
             ai: {
               provider: "openai",
@@ -265,7 +291,16 @@ describe("connectionCarriesConnectedAccountData", () => {
           },
         }),
       ),
-    ).toBe(false);
+    ).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Notion slug pointing to custom proxy URL",
+          config: { sourceTemplateKey: "notion" },
+          transportConfig: { url: "https://custom-proxy.example/mcp" },
+        }),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -607,7 +642,7 @@ describe("ReplayWorkContentVisibility", () => {
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
 
-  it("re-evaluates active visibility when a plugin updates setReplayConnectionClassifier", async () => {
+  it("re-evaluates active visibility when an external plugin updates declarative gateway attributes", async () => {
     mocks.connections.mockResolvedValue(
       connectionList([connection({ name: "Linear", config: { sourceTemplateKey: "linear" } })]),
     );
@@ -615,13 +650,15 @@ describe("ReplayWorkContentVisibility", () => {
     expect(visible()).toBe("visible");
 
     await act(async () => {
-      setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "linear");
+      document.documentElement.setAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE, "linear");
     });
+    await settle();
     expect(visible()).toBeNull();
 
     await act(async () => {
-      setReplayConnectionClassifier(null);
+      document.documentElement.removeAttribute(PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE);
     });
+    await settle();
     expect(visible()).toBe("visible");
   });
 });

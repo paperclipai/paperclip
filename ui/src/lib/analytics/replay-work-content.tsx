@@ -16,9 +16,12 @@ import {
   APP_STORE_HIDDEN_SLUGS,
   CONNECTABLE_APP_SLUGS,
   aiConnectionRouterPluginKey,
+  aiConnectionRouterSlug,
+  aiProviderPluginSlug,
   connectionSourceSlug,
+  getAppDefinitionForUrl,
+  getConnectableAppDefinition,
   isAppAggregator,
-  type ToolConnection,
 } from "@paperclipai/shared";
 import { authApi } from "@/api/auth";
 import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
@@ -29,27 +32,24 @@ import { queryKeys } from "@/lib/queryKeys";
 import { useLocation } from "@/lib/router";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
 import {
+  PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE,
   PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
   classifyConnectionWithPlugin,
-  readPluginConnectionClassifierVersion,
+  readPluginReplayPolicySnapshot,
   readPluginReplayWorkContentEnabled,
-  readServerPluginReplayWorkContentEnabled,
-  setReplayConnectionClassifier,
-  subscribePluginConnectionClassifier,
-  subscribePluginReplayWorkContentEnabled,
-  type ReplayConnectionClassifier,
+  readServerPluginReplayPolicySnapshot,
+  subscribePluginReplayPolicy,
   type ReplayConnectionInput,
 } from "./plugin-replay-bridge";
 import { refreshSessionReplay } from "./product-analytics";
 
 export {
+  PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE,
   PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
-  setReplayConnectionClassifier,
-  type ReplayConnectionClassifier,
   type ReplayConnectionInput,
 };
 
@@ -98,26 +98,63 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function isPluginAiProviderConnection(
+/** Non-Slack chat/email channel providers stored in `config.provider` without a catalog `sourceTemplateKey`. */
+const NON_CONNECTED_CHANNEL_PROVIDERS = new Set([
+  "telegram",
+  "discord",
+  "github",
+  "whatsapp",
+  "teams",
+  "agentmail",
+]);
+
+function isVerifiedAiRouterConnection(
   slug: string | null,
   connection: { config?: Record<string, unknown> | null },
 ): boolean {
-  if (slug && /^ai-provider-[0-9a-f]+$/i.test(slug)) return true;
+  const pluginKey = aiConnectionRouterPluginKey(connection);
+  return Boolean(pluginKey && slug === aiConnectionRouterSlug(pluginKey));
+}
+
+function isVerifiedPluginAiProviderConnection(
+  slug: string | null,
+  connection: { config?: Record<string, unknown> | null },
+): boolean {
+  if (!slug || !/^ai-provider-[0-9a-f]+$/i.test(slug)) return false;
   const ai = connection.config?.ai;
   if (!ai || typeof ai !== "object") return false;
   const routing = (ai as Record<string, unknown>).routing;
-  return Boolean(routing && typeof routing === "object" && (routing as Record<string, unknown>).kind === "plugin");
+  if (!routing || typeof routing !== "object" || (routing as Record<string, unknown>).kind !== "plugin") {
+    return false;
+  }
+  const pluginKey = (routing as Record<string, unknown>).pluginKey;
+  return typeof pluginKey === "string" && pluginKey.length > 0 && slug === aiProviderPluginSlug(pluginKey);
 }
 
-function isRecognizedNonGatewayCatalogSlug(
+function remoteEndpointMatchesCatalogSlug(slug: string, endpointUrl: string): boolean {
+  if (!endpointUrl) return true;
+  const appDef = getConnectableAppDefinition(slug);
+  if (!appDef || appDef.urlPatterns.length === 0) return true;
+  return getAppDefinitionForUrl(endpointUrl)?.slug === slug;
+}
+
+function isRecognizedNonGatewayConnection(
   slug: string | null,
+  provider: string,
+  hasRemoteMcpEndpoint: boolean,
+  endpointUrls: readonly string[],
   connection: { config?: Record<string, unknown> | null },
 ): boolean {
-  if (aiConnectionRouterPluginKey(connection) !== null) return true;
-  if (isPluginAiProviderConnection(slug, connection)) return true;
+  if (!hasRemoteMcpEndpoint) {
+    if (isVerifiedAiRouterConnection(slug, connection)) return true;
+    if (isVerifiedPluginAiProviderConnection(slug, connection)) return true;
+    if (!slug && NON_CONNECTED_CHANNEL_PROVIDERS.has(provider)) return true;
+  }
   if (!slug || slug === "custom") return false;
   if (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug)) return false;
-  return CONNECTABLE_APP_SLUGS.has(slug) || APP_STORE_HIDDEN_SLUGS.has(slug);
+  const isCatalogSlug = CONNECTABLE_APP_SLUGS.has(slug) || APP_STORE_HIDDEN_SLUGS.has(slug);
+  if (!isCatalogSlug) return false;
+  return endpointUrls.every((endpointUrl) => remoteEndpointMatchesCatalogSlug(slug, endpointUrl));
 }
 
 /**
@@ -135,14 +172,16 @@ export function connectionCarriesConnectedAccountData(
   const slug = connectionSourceSlug(connection);
   if (slug && (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug))) return true;
   const transport = connection.transportConfig ?? {};
-  if (isGatewaySourceUrl(stringValue(transport.url)) || isGatewaySourceUrl(stringValue(transport.serverUrl))) return true;
+  const transportUrl = stringValue(transport.url);
+  const transportServerUrl = stringValue(transport.serverUrl);
+  if (isGatewaySourceUrl(transportUrl) || isGatewaySourceUrl(transportServerUrl)) return true;
   if (GATEWAY_SOURCE_NAME.test(connection.name)) return true;
   const provider = stringValue(connection.config?.provider);
   const haystack = [
     slug ?? "",
     connection.name,
-    stringValue(transport.url),
-    stringValue(transport.serverUrl),
+    transportUrl,
+    transportServerUrl,
     stringValue(transport.sourceTemplateKey),
     stringValue(connection.config?.sourceTemplateKey),
     // Chat channel connections (Slack and others) store their provider here,
@@ -150,8 +189,15 @@ export function connectionCarriesConnectedAccountData(
     provider,
   ].join(" ");
   if (CONNECTED_ACCOUNT_PATTERN.test(haystack)) return true;
-  const catalogSlug = slug || provider || null;
-  return !isRecognizedNonGatewayCatalogSlug(catalogSlug, connection);
+  const endpointUrls = [transportUrl, transportServerUrl].filter(Boolean);
+  const hasRemoteMcpEndpoint = endpointUrls.length > 0 || connection.transport === "mcp_remote";
+  return !isRecognizedNonGatewayConnection(
+    slug,
+    provider,
+    hasRemoteMcpEndpoint,
+    endpointUrls,
+    connection,
+  );
 }
 
 /**
@@ -289,17 +335,13 @@ function isCurrentAnswer(query: { status: string; isStale: boolean }): boolean {
 export function ReplayWorkContentVisibility() {
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { pathname } = useLocation();
-  const pluginWorkContentEnabled = useSyncExternalStore(
-    subscribePluginReplayWorkContentEnabled,
-    readPluginReplayWorkContentEnabled,
-    readServerPluginReplayWorkContentEnabled,
+  const pluginPolicySnapshot = useSyncExternalStore(
+    subscribePluginReplayPolicy,
+    readPluginReplayPolicySnapshot,
+    readServerPluginReplayPolicySnapshot,
   );
-  const classifierVersion = useSyncExternalStore(
-    subscribePluginConnectionClassifier,
-    readPluginConnectionClassifierVersion,
-    readPluginConnectionClassifierVersion,
-  );
-  void classifierVersion;
+  void pluginPolicySnapshot;
+  const pluginWorkContentEnabled = readPluginReplayWorkContentEnabled();
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),

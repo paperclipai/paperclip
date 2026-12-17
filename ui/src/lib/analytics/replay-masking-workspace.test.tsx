@@ -539,10 +539,11 @@ describe("session replay masking across workspace content surfaces and portals",
       document.body.innerHTML = renderTitles("co-other");
       expect(replayLeaks("Fwd: Globex quicklook title")).toEqual({ rendered: true, recorded: false });
 
-      // NeedsYouTaskLink inside a strict-masked interaction card (`insideStrictMask`)
-      // inherits the parent strict mask instead of unmasking when work content is visible.
+      // NeedsYouTaskLink for strict-masked interaction/decision cards (`insideStrictMask`)
+      // carries ANALYTICS_MASK_CLASS directly so it stays masked both inside the strict
+      // card AND inside unmasked loading/unavailable fallback shells.
       document.body.innerHTML = renderToStaticMarkup(
-        <div className={ANALYTICS_MASK_CLASS}>
+        <div className="space-y-3">
           <NeedsYouTaskLink
             task={{
               kind: "issue",
