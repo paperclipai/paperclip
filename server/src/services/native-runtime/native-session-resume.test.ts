@@ -45,6 +45,7 @@ import {
   defaultCapabilityRunnerdBinary,
   executeNativeSession,
   parseNativeExecutionInput,
+  recoverToolCallback,
   type NativeExecutionInput,
   type NativeSession,
 } from "../../vendor/paperclip-runner/index.js";
@@ -55,10 +56,12 @@ import {
 import {
   appendRetainedNativeCleanupEvent,
   createRunnerdBackend,
+  nativeControllerMigrationDescriptor,
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
   retainedNativeCleanupJournalMatches,
 } from "./native-session-executor.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import {
@@ -2369,11 +2372,155 @@ const recoveryFakeCodex = resolve(
         await db.update(heartbeatRuns).set({ resultJson: { workspaceRestoreFailure: "restore_failed" } })
           .where(eq(heartbeatRuns.id, previousRunId));
         const unreplaced = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId,
-          currentRunId, beforeCreatedAt: at(50) });
+          currentRunId, beforeCreatedAt: at(10) });
         expect(unreplaced).toMatchObject({ id: previousRunId, supersededByFreshContinuation: false });
         expect(buildNativeExecutionWithCheckpoint({ previousRun: unreplaced, normalizedSessionId, buildExecution }).checkpoint)
           .not.toBeNull();
       } finally {
+        await database.cleanup();
+      }
+    }, 60_000);
+
+    it("upgrades an interrupted in-flight v21 run without repeating completed scriptToolReceipts across v22 restart", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-v21-in-flight-cutover-");
+      const db = createDb(database.connectionString);
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "v21-in-flight-cutover-secret");
+      try {
+        const deployedV21Fingerprint = "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445";
+        const inFlightRunId = randomUUID();
+        const followUpId = randomUUID();
+        await db.insert(companies).values({ id: companyId, name: "v21 in-flight cutover", issuePrefix: "V21" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner", status: "running", adapterType: "paperclip_runner" });
+        await db.insert(issues).values({
+          id: issueId,
+          companyId,
+          title: "Preserve in-flight v21 run",
+          assigneeAgentId: agentId,
+          status: "in_progress",
+        });
+        const inFlightExecution = execution(inFlightRunId);
+        const inFlightCheckpoint = {
+          ...(previousRun().runnerProfileJson.sessionCheckpoint as Record<string, unknown>),
+          sessionId: "provider-thread-v21",
+          providerSessionId: "provider-thread-v21",
+          identity: { companyId, agentId, issueId, runId: inFlightRunId, sessionId: normalizedSessionId },
+          activeTurnId: "turn-v21-active",
+          pendingRuntimeRequests: [],
+        };
+        await db.insert(heartbeatRuns).values({
+          id: inFlightRunId,
+          companyId,
+          agentId,
+          status: "running",
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          runnerInstanceId: randomUUID(),
+          createdAt: new Date(Date.UTC(2026, 11, 16, 12, 0, 0)),
+          runnerProfileJson: {
+            nativeExecutionInput: inFlightExecution,
+            nativeToolContractFingerprint: deployedV21Fingerprint,
+            sessionCheckpoint: inFlightCheckpoint,
+          },
+        });
+        await db.update(issues).set({ executionRunId: inFlightRunId }).where(eq(issues.id, issueId));
+
+        // Pre-deploy v21 executes run_paperclip_script and commits a task + encrypted receipt.
+        const v21Authority = new PaperclipRunnerToolAuthority(db, {
+          companyId,
+          agentId,
+          issueId,
+          runId: inFlightRunId,
+          codeModeEnabled: true,
+        });
+        const scriptArgs = {
+          idempotencyKey: "v21-in-flight-cutover-key",
+          code: `
+            const child = await paperclip.create_task({
+              title: "Created before v22 restart",
+              idempotencyKey: "v21-child-task-1",
+            });
+            return { childTitle: child.title ?? "Created before v22 restart" };
+          `,
+        };
+        const firstResult = await v21Authority.execute({
+          tool: "run_paperclip_script",
+          callId: "v21-call-1",
+          arguments: scriptArgs,
+        });
+        expect(firstResult).toMatchObject({ result: { childTitle: "Created before v22 restart" } });
+        expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(2);
+
+        // Server restarts onto v22 (enableCodeMode defaults to false). Recovery preserves
+        // the saved v21 session descriptor and replays completed scriptToolReceipts without repeating work.
+        const [savedInFlight] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, inFlightRunId));
+        const profile = savedInFlight!.runnerProfileJson as Record<string, unknown>;
+        expect(profile.nativeToolContractFingerprint).toBe(deployedV21Fingerprint);
+        expect(() =>
+          nativeControllerMigrationDescriptor(inFlightExecution, profile.nativeToolContractFingerprint),
+        ).not.toThrow();
+
+        const restartedAuthority = new PaperclipRunnerToolAuthority(db, {
+          companyId,
+          agentId,
+          issueId,
+          runId: inFlightRunId,
+          codeModeEnabled: false,
+        });
+        await expect(
+          recoverToolCallback({
+            runId: inFlightRunId,
+            call: { tool: "run_paperclip_script", callId: "restarted-retry-call", arguments: scriptArgs },
+            admission: "earlier_controller",
+            recover: () =>
+              restartedAuthority.recover({
+                tool: "run_paperclip_script",
+                callId: "restarted-retry-call",
+                arguments: scriptArgs,
+              }),
+          }),
+        ).resolves.toEqual({ result: firstResult });
+        expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(2);
+
+        // Once the upgraded run completes cleanly, the next follow-up turn rotates to v22.
+        await db
+          .update(heartbeatRuns)
+          .set({ status: "succeeded", finishedAt: new Date(Date.UTC(2026, 11, 16, 12, 1, 0)) })
+          .where(eq(heartbeatRuns.id, inFlightRunId));
+        await db.insert(heartbeatRuns).values({
+          id: followUpId,
+          companyId,
+          agentId,
+          status: "running",
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          createdAt: new Date(Date.UTC(2026, 11, 16, 12, 2, 0)),
+          runnerProfileJson: {},
+        });
+        const selected = await findNativeSessionResumeRun(db, {
+          companyId,
+          agentId,
+          issueId,
+          normalizedSessionId,
+          currentRunId: followUpId,
+          beforeCreatedAt: new Date(Date.UTC(2026, 11, 16, 12, 2, 0)),
+        });
+        expect(selected?.id).toBe(inFlightRunId);
+        const nextTurn = buildNativeExecutionWithCheckpoint({
+          previousRun: selected,
+          normalizedSessionId,
+          codeModeEnabled: false,
+          buildExecution: ({ normalizedSessionId: nextSessionId }) => {
+            const nextExecution = execution(followUpId);
+            return { ...nextExecution, session: { ...nextExecution.session, normalizedSessionId: nextSessionId } };
+          },
+        });
+        expect(nextTurn.checkpoint).toBeNull();
+        expect(nextTurn.normalizedSessionId).not.toBe(normalizedSessionId);
+      } finally {
+        vi.unstubAllEnvs();
         await database.cleanup();
       }
     }, 60_000);
