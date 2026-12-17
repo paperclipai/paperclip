@@ -6306,7 +6306,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
       const exitProbeDeadline = this.#core.activeRunnerConnectionCount() > 0
         ? Math.min(preparationDeadline, Date.now() + RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS) : preparationDeadline;
-      if (!(await this.#runnerExitObservedWithin(exitProbeDeadline, "exitProbe"))) {
+      const runnerExitedBeforeClose = await this.#runnerExitObservedWithin(exitProbeDeadline, "exitProbe");
+      if (!runnerExitedBeforeClose) {
         const stopStartedAt = Date.now();
         const stopProvider = async () => {
           try {
@@ -6357,8 +6358,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // suspend would stay pending in the saved control-plane state and reach
       // the next runnerd on this root as a stale terminal command.
       // A remote Runner that already completed a suspend may still prove it from its saved state.
-      const lostRunner = this.#handle !== null && this.#lostRunnerHandle === this.#handle && !adoptedRunner
-        && !(this.options.runnerProcessLauncher && this.#core.store.state.commands.some(
+      const runnerAlreadyGone =
+        runnerExitedBeforeClose || (this.#handle !== null && this.#lostRunnerHandle === this.#handle);
+      const lostRunner = runnerAlreadyGone
+        && !((this.options.runnerProcessLauncher || adoptedRunner) && this.#core.store.state.commands.some(
           command => command.type === "runner.suspend" && command.status === "completed"));
       // Quiesce before the authority acknowledges a completed suspend: the
       // Runner exits on that acknowledgement, possibly while the barrier is
@@ -6409,7 +6412,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : suspensionProofRefutation === "identity" ? "wrong_identity"
             : suspensionProofRefutation === "lifecycle" ? "not_suspended_after_settle" : "unreadable_after_window";
       }
-      runnerLost = !runnerSuspended && this.#handle !== null && this.#lostRunnerHandle === this.#handle;
+      runnerLost = !runnerSuspended && runnerAlreadyGone;
       if (!runnerSuspended) {
         const command = [...this.#core.store.state.commands].reverse().find(
           (candidate) => candidate.type === "runner.suspend",

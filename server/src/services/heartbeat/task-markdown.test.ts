@@ -358,4 +358,62 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).not.toContain("Implement the accepted plan");
     expect(markdown).not.toContain("old-approved-revision");
   });
+
+  it("renders the Code Mode directive only for eligible nativeRunner runs with codeModeEnabled and tailors write advice by workMode", () => {
+    const standard = buildPaperclipTaskMarkdown({
+      issue: { ...issue, workMode: "standard" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(standard).toContain("Code Mode directive:");
+    expect(standard).toContain("Code Mode (`run_paperclip_script`) is enabled.");
+    expect(standard).toContain("batch-updating");
+    expect(standard).toContain("`await paperclip.<toolName>(...)`");
+    expect(standard).toContain("`Promise.all`");
+
+    const chat = buildPaperclipTaskMarkdown({
+      issue: { ...issue, conversationAgentId: "agent-1" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(chat).toContain("Code Mode directive:");
+    expect(chat).toContain("batch-updating");
+
+    for (const workMode of ["planning", "ask"] as const) {
+      const readOnlyMarkdown = buildPaperclipTaskMarkdown({
+        issue: { ...issue, workMode },
+        nativeRunner: true,
+        codeModeEnabled: true,
+      })!;
+      expect(readOnlyMarkdown).toContain("Code Mode directive:");
+      expect(readOnlyMarkdown).toContain("enabled in read-only mode");
+      expect(readOnlyMarkdown).toContain("`readOnly: true`");
+      expect(readOnlyMarkdown).not.toContain("batch-updating");
+    }
+
+    const askChat = buildPaperclipTaskMarkdown({
+      issue: { ...issue, workMode: "ask", conversationAgentId: "agent-1" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(askChat).toContain("enabled in read-only mode");
+    expect(askChat).not.toContain("batch-updating");
+
+    for (const omitted of [
+      { issue, nativeRunner: true },
+      { issue, nativeRunner: true, codeModeEnabled: false },
+      { issue, nativeRunner: false, codeModeEnabled: true },
+      { issue, codeModeEnabled: true },
+      { issue, nativeRunner: true, codeModeEnabled: true, codeModeToolAvailable: false },
+      { issue: { ...issue, workMode: "skill_test" }, nativeRunner: true, codeModeEnabled: true },
+      {
+        issue: { ...issue, conversationAgentId: "agent-1" },
+        nativeRunner: true,
+        codeModeEnabled: true,
+        onboardingGreeting: true,
+      },
+    ]) {
+      expect(buildPaperclipTaskMarkdown(omitted)).not.toContain("Code Mode directive:");
+    }
+  });
 });

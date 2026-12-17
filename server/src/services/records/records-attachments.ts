@@ -24,6 +24,7 @@ import {
   decodeRefParam,
   evaluateEffectivePermissions,
   isUuid,
+  loadDatabasePermissionRows,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
   toAuthorizationActorForRecords,
@@ -516,7 +517,8 @@ export async function attachUploadedAssetToRecord(params: {
       recordId,
       { forUpdate: true },
     );
-    await assertDatabasePermission(tx, databaseRow, actor, "update");
+    const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
+    await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
 
     const activeColumns = await loadActiveColumnsForDatabase(
       tx,
@@ -625,6 +627,7 @@ export async function attachUploadedAssetToRecord(params: {
         beforeRow: recordRow,
         afterRow: updatedInlineRow,
         activeColumns,
+        afterDocMeta: "unchanged",
       });
       newlySatisfiedIds.push(...inlineCoord.newlySatisfiedRecordRequirementIds);
 
@@ -635,6 +638,7 @@ export async function attachUploadedAssetToRecord(params: {
         recordRow: updatedInlineRow,
         activeColumns,
         actor,
+        permissionRows,
       });
 
       return {
@@ -782,6 +786,7 @@ export async function attachUploadedAssetToRecord(params: {
       beforeRow: recordRow,
       afterRow: updatedRow,
       activeColumns,
+      afterDocMeta: "unchanged",
     });
     newlySatisfiedIds.push(...colCoord.newlySatisfiedRecordRequirementIds);
 
@@ -792,6 +797,7 @@ export async function attachUploadedAssetToRecord(params: {
       recordRow: updatedRow,
       activeColumns,
       actor,
+      permissionRows,
     });
 
     return {
@@ -833,7 +839,8 @@ export async function removeAttachmentFromRecord(params: {
       recordId,
       { forUpdate: true },
     );
-    await assertDatabasePermission(tx, databaseRow, actor, "update");
+    const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
+    await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
 
     const activeColumns = await loadActiveColumnsForDatabase(
       tx,
@@ -1004,6 +1011,7 @@ export async function removeAttachmentFromRecord(params: {
         beforeRow: recordRow,
         afterRow: finalRow,
         activeColumns,
+        afterDocMeta: "unchanged",
       });
       newlySatisfiedIds.push(...removeCoord.newlySatisfiedRecordRequirementIds);
     }
@@ -1015,6 +1023,7 @@ export async function removeAttachmentFromRecord(params: {
       recordRow: finalRow,
       activeColumns,
       actor,
+      permissionRows,
     });
   });
   await flushCoordinationUnblocksAfterRecordTx({

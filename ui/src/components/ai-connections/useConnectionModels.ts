@@ -1,10 +1,110 @@
 import { useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { aiRoutingModel, type AiConnectionBinding, type AiProviderRouting } from "@paperclipai/shared";
+import {
+  aiRoutingModel,
+  isAiConnectionCompatible,
+  type AiConnectionBinding,
+  type AiConnectionList,
+  type AiProviderRouting,
+  type AiRuntimeConnectionBinding,
+} from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
 import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
+import { isAiConnectionCompatibleForSelection } from "./model";
+
+export type ConnectionModelResolution =
+  | { status: "keep" }
+  | { status: "pending" }
+  | { status: "update"; model: string };
+
+/**
+ * Resolve whether the current model must change when a user selects an AI
+ * connection. Compatible models stay intact; incompatible models are replaced
+ * with the connection's preferred declared model or cleared so the user picks
+ * a compatible one.
+ */
+export function resolveModelForAiConnectionChange({
+  binding,
+  harness,
+  currentModel,
+  accounts,
+}: {
+  binding: AiRuntimeConnectionBinding | undefined;
+  harness: string;
+  currentModel: string;
+  accounts: AiConnectionList | undefined;
+}): ConnectionModelResolution {
+  if (!binding || binding.mode === "router") {
+    return { status: "keep" };
+  }
+  const trimmedModel = currentModel.trim();
+  const account = accounts?.connections.find((c) =>
+    binding.mode === "responsible_user"
+      ? c.provider === binding.provider &&
+        c.isDefault &&
+        c.ownerUserId === accounts.currentUserId &&
+        c.ownership === "personal"
+      : c.id === binding.connectionId && c.grantId === binding.grantId,
+  );
+  if (!account && binding.mode !== "responsible_user" && binding.method === "api_key") {
+    // Fixed API bindings do not carry routing metadata; wait for the accounts
+    // list to include the selected or newly created connection before deciding.
+    return { status: "pending" };
+  }
+  if (!isAiConnectionCompatibleForSelection(account ?? binding, harness)) {
+    return { status: "keep" };
+  }
+
+  const routing = account?.routing;
+  const openRouter =
+    routing?.kind === "openrouter" || (!routing && binding.provider === "openrouter");
+
+  if (routing) {
+    const declaredModels = routing.models.map((m) => aiRoutingModel(routing, harness, m.id));
+    if (declaredModels.length > 0) {
+      if (trimmedModel && declaredModels.includes(trimmedModel)) {
+        return { status: "keep" };
+      }
+      if (routing.kind === "plugin" && routing.pluginKey) {
+        const pluginProvider = accounts?.pluginProviders?.find(
+          (p) => p.pluginKey === routing.pluginKey,
+        );
+        if (pluginProvider?.defaultModel) {
+          const preferred = aiRoutingModel(routing, harness, pluginProvider.defaultModel);
+          if (declaredModels.includes(preferred)) {
+            return { status: "update", model: preferred };
+          }
+        }
+      }
+      return { status: "update", model: declaredModels[0]! };
+    }
+    if (openRouter && ["opencode_local", "pi_local"].includes(harness)) {
+      return trimmedModel && !trimmedModel.startsWith("openrouter/")
+        ? { status: "update", model: "" }
+        : { status: "keep" };
+    }
+    if (harness === "opencode_local") {
+      return trimmedModel && !trimmedModel.startsWith("paperclip/")
+        ? { status: "update", model: "" }
+        : { status: "keep" };
+    }
+    return { status: "keep" };
+  }
+
+  if (openRouter && ["opencode_local", "pi_local"].includes(harness)) {
+    return trimmedModel && !trimmedModel.startsWith("openrouter/")
+      ? { status: "update", model: "" }
+      : { status: "keep" };
+  }
+
+  if (trimmedModel && !isAiConnectionCompatible(account ?? binding, harness, trimmedModel)) {
+    return { status: "update", model: "" };
+  }
+
+  return { status: "keep" };
+}
 
 export function useConnectionModelsState(
   companyId: string | null | undefined,

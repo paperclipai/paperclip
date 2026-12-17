@@ -178,9 +178,9 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   identity: Record<string, unknown>;
   readControlState: () => Record<string, unknown>;
-  matchesExecution: (previous: NativeExecutionInput) => boolean;
-  loadCheckpoint: (previous: NativeExecutionInput) => PersistedNativeSession | null;
-  canReuseProcess: (previous: NativeExecutionInput) => boolean;
+  matchesExecution: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => boolean;
+  loadCheckpoint: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => PersistedNativeSession | null;
+  canReuseProcess: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => boolean;
   portableSourceTaskId?: string;
 }): Promise<RemoteWarmSessionRecovery | null> {
   const { binding } = input.execution;
@@ -221,8 +221,9 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId)));
   if (!prior || prior.run.status !== "succeeded" || !prior.owner.resultId || !prior.owner.controllerPid ||
       !prior.owner.controllerProcessStartedAt || !prior.owner.controllerBootId) return deny("owner_unsettled");
-  const previous = parseNativeExecutionInput(prior.run.runnerProfileJson?.nativeExecutionInput);
-  if (previous.binding.runId !== identity.runId || !input.matchesExecution(previous)) return deny("execution_mismatch");
+  const previousProfile = prior.run.runnerProfileJson ?? undefined;
+  const previous = parseNativeExecutionInput(previousProfile?.nativeExecutionInput);
+  if (previous.binding.runId !== identity.runId || !input.matchesExecution(previous, previousProfile)) return deny("execution_mismatch");
   if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
@@ -233,7 +234,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
   }
   if (sourceProviderLeaseId === providerLeaseId) settledPredecessor = { runId: identity.runId, providerLeaseId };
-  const checkpoint = input.loadCheckpoint(previous);
+  const checkpoint = input.loadCheckpoint(previous, previousProfile);
   if (!checkpoint || checkpoint.identity.runId !== identity.runId ||
       checkpoint.identity.companyId !== binding.companyId || checkpoint.identity.issueId !== binding.issueId ||
       checkpoint.identity.agentId !== binding.agentId || checkpoint.identity.sessionId !== identity.normalizedSessionId ||
@@ -262,7 +263,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     return deny("prior_lease_mismatch");
   }
   return {
-    identity, checkpoint, previousExecution: previous, reuseProcess: input.canReuseProcess(previous),
+    identity, checkpoint, previousExecution: previous, reuseProcess: input.canReuseProcess(previous, previousProfile),
     portableSourceTaskId: input.portableSourceTaskId,
     remote: { providerLeaseId, remoteCwd: target.remoteCwd },
     revalidate: async leaseOwner => {

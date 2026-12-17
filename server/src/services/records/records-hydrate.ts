@@ -477,10 +477,19 @@ export async function hydrateCompanyRecordDetailInTx(params: {
   recordRow: CompanyRecordRow;
   activeColumns?: readonly RecordColumnRow[];
   actor?: RecordServiceActor;
+  /** Permission rows for `database` the caller already loaded in this transaction. */
+  permissionRows?: readonly RecordDatabasePermissionRow[];
+  /** The record's current document summary when the caller just wrote or read it. */
+  documentSummary?: RecordDocumentSummary | null;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, actor } = params;
   const activeColumns =
     params.activeColumns ?? (await loadActiveColumnsForDatabase(tx, companyId, database.id));
+  const preloadedDocument =
+    params.documentSummary !== undefined &&
+    (params.documentSummary?.documentId ?? null) === (recordRow.documentId ?? null)
+      ? params.documentSummary
+      : undefined;
 
   const [relationsByRecordId, attachmentsResult, permRows, documentSummary, issueRows] =
     await Promise.all([
@@ -498,9 +507,13 @@ export async function hydrateCompanyRecordDetailInTx(params: {
         activeColumns,
       }),
       database.accessMode
-        ? loadDatabasePermissionRows(tx, companyId, database.id)
+        ? params.permissionRows
+          ? Promise.resolve(params.permissionRows)
+          : loadDatabasePermissionRows(tx, companyId, database.id)
         : Promise.resolve(undefined),
-      recordRow.documentId
+      preloadedDocument !== undefined
+        ? Promise.resolve<RecordDocumentSummary | null>(preloadedDocument)
+        : recordRow.documentId
         ? tx
             .select({
               id: documents.id,
@@ -949,7 +962,8 @@ export async function linkIssueToRecordInTx(params: {
   actor?: RecordServiceActor;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
+  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const now = new Date();
   const { added, updated } = await linkIssuesToRecordInTx({
@@ -1006,6 +1020,7 @@ export async function linkIssueToRecordInTx(params: {
     database,
     recordRow: effectiveRecordRow,
     actor,
+    permissionRows,
   });
 }
 
@@ -1018,7 +1033,8 @@ export async function unlinkIssueFromRecordInTx(params: {
   actor?: RecordServiceActor;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, issueRef, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
+  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
   const deleted = await tx
@@ -1077,6 +1093,7 @@ export async function unlinkIssueFromRecordInTx(params: {
     database,
     recordRow: effectiveRecordRow,
     actor,
+    permissionRows,
   });
 }
 
