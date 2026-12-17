@@ -223,6 +223,19 @@ describe("a repository that Git cannot use", () => {
     expect(await fs.readFile(path.join((await oldFolders())[0]!, "objects/info/alternates"), "utf8")).toBe(`${foreign}\n`);
   });
 
+  it.each(["refs/heads", "HEAD"])("leaves out %s when it is a link that leads outside, and the branch keeps its name", async (name) => {
+    const pushed = await git(origin, "rev-parse", "main");
+    await git(project, "tag", "v1");
+    await fs.rm(path.join(project, ".git", name), { recursive: true });
+    await fs.symlink("/made-up/place", path.join(project, ".git", name));
+    const files = await filesOf(project);
+    await prepare(project, clone, { branchName: "main" });
+    expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/main");
+    expect(await server(project, "rev-parse", "HEAD", "v1")).toBe(`${pushed}\n${pushed}`);
+    expect(await filesOf(project)).toEqual(files);
+    expect(messages.join("")).toContain(`Links that are not in the new one: ${name}.`);
+  });
+
   it("takes a missing commit from the save, and the branch keeps its name", async () => {
     const save = path.join(home, "save");
     const lost = await commit(project, "b.txt");
