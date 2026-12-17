@@ -43,7 +43,6 @@ export async function companyAccessIsolation(context: JourneyContext, session: T
       try {
         return await operation();
       } catch {
-        // Browser errors can contain private URLs and page text. Retain only the fixed operation code.
         throw new JourneyError("failed", `isolation_${destination}_switch_${stage}_failed`);
       }
     };
