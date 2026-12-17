@@ -128,6 +128,7 @@ export async function resolveAttentionCardAudience(
         type: approvals.type,
         payload: approvals.payload,
         requestedByUserId: approvals.requestedByUserId,
+        requestedByAgentId: approvals.requestedByAgentId,
         issueId: firstApprovalIssueId(),
         updatedAt: approvals.updatedAt,
       })
@@ -135,7 +136,11 @@ export async function resolveAttentionCardAudience(
       .where(and(eq(approvals.companyId, companyId), eq(approvals.id, source.sourceId)))
       .limit(1);
     if (!row) return null;
-    input = { issueId: row.issueId ?? null, requestedByUserId: row.requestedByUserId };
+    input = {
+      issueId: row.issueId ?? null,
+      requestedByUserId: row.requestedByUserId,
+      agentRequestedApproval: row.requestedByAgentId !== null,
+    };
     title = approvalTitle(row.type, row.payload);
     since = row.updatedAt;
     required = true;
@@ -172,14 +177,10 @@ export async function resolveAttentionCardAudience(
     since = row.createdAt;
     required = false;
   }
-  const [contexts, config] = await Promise.all([
+  const [contexts, companyConfig] = await Promise.all([
     resolveIssueAudienceContextMap(db, companyId, [input.issueId]),
     loadCompanyAttentionConfig(db, companyId),
   ]);
-  const companyConfig = {
-    defaultDecisionOwnerUserId: config.defaultDecisionOwnerUserId,
-    budgetOwnerUserId: config.budgetOwnerUserId,
-  };
   const ctx = input.issueId ? contexts.get(input.issueId) ?? null : null;
   const audience = escalateStaleAudience({
     audience: resolveAttentionAudience(input, ctx, companyConfig),
