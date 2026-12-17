@@ -154,13 +154,14 @@ export function PluginChatEmbedProvider({
 
   const { data: liveRuns } = useQuery({
     queryKey: queryKeys.issues.liveRuns(liveRunsQueryRef),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       readFromIssueChatBootstrap(
         queryClient,
         queryKeys.issues.liveRuns(liveRunsQueryRef),
         liveRunsQueryRef,
         (item) => item.liveRuns,
-        () => heartbeatsApi.liveRunsForIssue(liveRunsQueryRef),
+        (options) => heartbeatsApi.liveRunsForIssue(liveRunsQueryRef, options),
+        { signal },
       ),
     enabled: slotsReady,
     refetchInterval: connected ? false : 3000,
