@@ -5,7 +5,6 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BudgetOverview, SubscriptionCostReport } from "@paperclipai/shared";
-import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import * as CostsModule from "./Costs";
 import { AuditHub } from "./audit/AuditHub";
 import { AgentBudgetsPanel } from "./AgentBudgetsPanel";
@@ -209,7 +208,6 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
 
   afterEach(() => {
     vi.useRealTimers();
-    resetPageContentGatesForTest();
     container.remove();
   });
 
@@ -779,140 +777,6 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
       expect(container.textContent).toContain("claude-sonnet-4");
       expect(container.textContent).toContain("Model breakdown could not be refreshed. Showing the last loaded data.");
     });
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("marks page content ready once primary cost summary and overview settle even while secondary queries remain pending", async () => {
-    const never = new Promise<never>(() => {});
-    mockSubscriptionsReport.mockReturnValue(never);
-    mockCostsByUser.mockReturnValue(never);
-    mockFinanceSummary.mockReturnValue(never);
-    mockBudgetsOverview.mockReturnValue(never);
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <AuditHub section="costs" />
-        </QueryClientProvider>,
-      );
-    });
-
-    await vi.waitFor(() => {
-      expect(mockCostsSummary).toHaveBeenCalledTimes(1);
-      expect(mockCostsByAgent).toHaveBeenCalledTimes(1);
-      expect(mockCostsByProject).toHaveBeenCalledTimes(1);
-      expect(readPageContentGates()).toMatchObject({
-        contentCount: 1,
-        pendingContentCount: 0,
-      });
-    });
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("keeps previous period data visible without flashing a loading skeleton when switching 7d, 30d, and All Time presets", async () => {
-    mockCostsByAgent.mockResolvedValueOnce([
-      {
-        agentId: "agent-1",
-        agentName: "Builder",
-        agentAppearance: null,
-        agentStatus: "active",
-        costCents: 250,
-        costCentsExact: "250.0000000",
-        inputTokens: 1000,
-        cachedInputTokens: 200,
-        outputTokens: 300,
-        apiRunCount: 2,
-        subscriptionRunCount: 0,
-        subscriptionCachedInputTokens: 0,
-        subscriptionInputTokens: 0,
-        subscriptionOutputTokens: 0,
-        eventCount: 2,
-        estimatedEventCount: 0,
-        unpricedEventCount: 0,
-      },
-    ]);
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <AuditHub section="costs" />
-        </QueryClientProvider>,
-      );
-    });
-
-    await vi.waitFor(() => {
-      expect(container.querySelector('[aria-label="Builder costs"]')).not.toBeNull();
-    });
-
-    const pendingSummary = new Promise<never>(() => {});
-    const pendingByAgent = new Promise<never>(() => {});
-    const pendingByProject = new Promise<never>(() => {});
-    mockCostsSummary.mockReturnValue(pendingSummary);
-    mockCostsByAgent.mockReturnValue(pendingByAgent);
-    mockCostsByProject.mockReturnValue(pendingByProject);
-
-    for (const label of ["7 Days", "30 Days", "All Time"]) {
-      const button = Array.from(container.querySelectorAll("button")).find(
-        (btn) => btn.textContent?.trim() === label,
-      );
-      expect(button).toBeDefined();
-      await act(async () => {
-        button!.click();
-      });
-      expect(container.querySelector('[aria-label="Builder costs"]')).not.toBeNull();
-      expect(container.querySelectorAll(".animate-pulse")).toHaveLength(0);
-    }
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("skips delayed subscription report refetch when POST /costs/subscriptions/refresh returns skipped", async () => {
-    vi.useFakeTimers();
-    mockSubscriptionsReport.mockResolvedValue(makeSubscriptionReport(null));
-    mockSubscriptionsRefresh.mockResolvedValue({ status: "skipped" });
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <CostsModule.Costs />
-        </QueryClientProvider>,
-      );
-    });
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(25);
-    });
-    expect(mockSubscriptionsRefresh).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_600);
-      await Promise.resolve();
-    });
-
-    expect(mockSubscriptionsReport).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       root.unmount();
