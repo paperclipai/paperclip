@@ -1086,19 +1086,19 @@ describe("run_paperclip_script sandbox runtime", () => {
             void paperclip.upsert_record({ recordKey: "slow-detached" });
             return "early-should-timeout";
           `,
-          timeoutMs: 2_000,
+          timeoutMs: 1_000,
         },
         checkNotStopped: async () => {
           await new Promise((resolve) => setTimeout(resolve, 40));
         },
         dispatchToolCall: async ({ signal }) => {
           await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 5_000);
-            signal.addEventListener("abort", () => {
+            const onAbort = () => {
               earlyTimeoutAborted = true;
-              clearTimeout(timer);
               resolve();
-            }, { once: true });
+            };
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
           });
           return { ok: true };
         },
