@@ -579,22 +579,6 @@ export function workTimelineService(db: Db) {
         .from(heartbeatRuns)
         .where(and(armCondition, runMatchesReadableIssues));
 
-    const activityRunPairs = db
-      .selectDistinct({
-        runId: activityLog.runId,
-        issueId: activityLog.entityId,
-      })
-      .from(activityLog)
-      .where(
-        and(
-          eq(activityLog.companyId, input.companyId),
-          eq(activityLog.entityType, "issue"),
-          isNotNull(activityLog.runId),
-          sql`${activityLog.entityId} = any(${sql.param(readableIssueIds)}::text[])`,
-        ),
-      )
-      .as("activity_run_pairs");
-
     const [contextRunRows, activityRunRows, commentRows, approvalRows, interactionRows, logRows] = await runBounded([
       () =>
         unionAll(
@@ -602,12 +586,30 @@ export function workTimelineService(db: Db) {
           selectContextRunArm(liveRunArm),
           selectContextRunArm(otherUnfinishedRunArm),
         ),
-      () =>
-        db
+      async () => {
+        const pairs = await db
+          .select({
+            runId: activityLog.runId,
+            issueId: activityLog.entityId,
+          })
+          .from(activityLog)
+          .where(
+            and(
+              eq(activityLog.companyId, input.companyId),
+              eq(activityLog.entityType, "issue"),
+              isNotNull(activityLog.runId),
+              inArray(activityLog.entityId, readableIssueIds),
+              gte(activityLog.createdAt, from),
+              lte(activityLog.createdAt, to),
+            ),
+          )
+          .groupBy(activityLog.runId, activityLog.entityId);
+        const runIds = maybeUuidList(pairs.map((pair) => pair.runId ?? ""));
+        if (runIds.length === 0) return [];
+        const runs = await db
           .select({
             runId: heartbeatRuns.id,
             agentId: heartbeatRuns.agentId,
-            issueId: activityRunPairs.issueId,
             status: heartbeatRuns.status,
             startedAt: heartbeatRuns.startedAt,
             finishedAt: heartbeatRuns.finishedAt,
@@ -617,15 +619,20 @@ export function workTimelineService(db: Db) {
             invocationSource: heartbeatRuns.invocationSource,
             usageJson: heartbeatRuns.usageJson,
           })
-          .from(activityRunPairs)
-          .innerJoin(
-            heartbeatRuns,
+          .from(heartbeatRuns)
+          .where(
             and(
-              eq(heartbeatRuns.id, activityRunPairs.runId),
               eq(heartbeatRuns.companyId, input.companyId),
+              inArray(heartbeatRuns.id, runIds),
+              runOverlapsWindow(from, to),
             ),
-          )
-          .where(runOverlapsWindow(from, to)),
+          );
+        const runById = new Map(runs.map((run) => [run.runId, run]));
+        return pairs.flatMap((pair) => {
+          const run = pair.runId ? runById.get(pair.runId) : undefined;
+          return run ? [{ ...run, issueId: pair.issueId }] : [];
+        });
+      },
       () =>
         db
           .select({
