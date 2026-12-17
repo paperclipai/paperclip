@@ -412,9 +412,24 @@ export function activityRoutes(db: Db) {
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
-    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
-    const result = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle);
-    res.json(await svc.withActorNames(result));
+    if (rows.length === 0) {
+      res.json([]);
+      return;
+    }
+    const [redacted, named] = await Promise.all([
+      withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows).then((withoutGoogle) =>
+        redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle),
+      ),
+      svc.withActorNames(rows),
+    ]);
+    res.json(
+      redacted === rows
+        ? named
+        : redacted.map((row, index) => ({
+            ...row,
+            actorName: named[index]?.actorName ?? row.actorId,
+          })),
+    );
   });
 
   router.get("/issues/:id/runs", async (req, res) => {
@@ -446,7 +461,7 @@ export function activityRoutes(db: Db) {
   });
 
   router.get("/issues/:id/context-usage", async (req, res) => {
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(req.params.id as string), "Issue not found");
+    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(req.params.id as string), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     if (!issue.assigneeAgentId) {

@@ -57,9 +57,9 @@ import {
 import {
   assertChannelAccess,
   buildSqlIssueLabelFilterCondition,
-  canAccessChannel,
   channelSubtreeCondition,
   enforceHeadlessScopes,
+  findInaccessibleChannelIds,
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
   loadHeadlessIssueViews,
@@ -90,18 +90,6 @@ export {
   validateWritableKvLabelsOrThrow,
   type EnsureChannelInput,
 };
-
-function isChannelAllowedByScopes(
-  actor: Pick<HeadlessActorContext, "scopes">,
-  channelPath: string,
-): boolean {
-  try {
-    enforceHeadlessScopes(actor, { channelPath });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export async function buildChannelViews(
   dbOrTx: DbOrTx,
@@ -398,6 +386,8 @@ export async function listChannelThreads(
       ),
     );
 
+  let accessibleChannelIds: string[];
+  let snapshotCursor: string;
   if (!normalized.isSubtreePrefix) {
     const exact = matchedChannels[0];
     if (!exact) {
@@ -408,14 +398,24 @@ export async function listChannelThreads(
         cursor: await getLatestCompanyEventCursor(db, companyId),
       };
     }
-    await assertChannelAccess(db, exact, actor);
-  }
-
-  const accessibleChannelIds: string[] = [];
-  for (const ch of matchedChannels) {
-    if (!isChannelAllowedByScopes(actor, ch.path)) continue;
-    if (!(await canAccessChannel(db, ch, actor))) continue;
-    accessibleChannelIds.push(ch.id);
+    [, snapshotCursor] = await Promise.all([
+      assertChannelAccess(db, exact, actor),
+      getLatestCompanyEventCursor(db, companyId),
+    ]);
+    accessibleChannelIds = [exact.id];
+  } else {
+    const companyScopedChannels = matchedChannels.filter(
+      (ch) => ch.companyId === actor.companyId,
+    );
+    const [inaccessibleChannelIds, cursor] = await Promise.all([
+      findInaccessibleChannelIds(db, companyId, actor, companyScopedChannels),
+      getLatestCompanyEventCursor(db, companyId),
+    ]);
+    const inaccessibleSet = new Set(inaccessibleChannelIds);
+    accessibleChannelIds = companyScopedChannels
+      .filter((ch) => !inaccessibleSet.has(ch.id))
+      .map((ch) => ch.id);
+    snapshotCursor = cursor;
   }
 
   if (accessibleChannelIds.length === 0) {
@@ -423,7 +423,7 @@ export async function listChannelThreads(
       kind: "channel",
       channel: channelDisplay,
       items: [],
-      cursor: await getLatestCompanyEventCursor(db, companyId),
+      cursor: snapshotCursor,
     };
   }
 
@@ -462,7 +462,7 @@ export async function listChannelThreads(
           kind: "channel",
           channel: channelDisplay,
           items: [],
-          cursor: await getLatestCompanyEventCursor(db, companyId),
+          cursor: snapshotCursor,
         };
       }
       issueConditions.push(inArray(issues.id, matchingIds));
@@ -501,8 +501,6 @@ export async function listChannelThreads(
     }
   }
 
-  const snapshotCursor = await getLatestCompanyEventCursor(db, companyId);
-
   const candidateRows = await db
     .select()
     .from(issues)
@@ -510,42 +508,45 @@ export async function listChannelThreads(
     .orderBy(desc(issues.createdAt), desc(issues.issueNumber), desc(issues.id))
     .limit(sqlPositiveIntLiteral(limit) as unknown as number);
 
-  const pageViews = await loadHeadlessIssueViews(db, candidateRows);
-  const pageIssueIds = pageViews.map((v) => v.id);
+  const candidateIssueIds = candidateRows.map((r) => r.id);
+  const [pageViews, latestCommentRows] = await Promise.all([
+    loadHeadlessIssueViews(db, candidateRows),
+    candidateIssueIds.length > 0
+      ? db
+          .selectDistinctOn([issueComments.issueId], {
+            replyCount: sql<number>`count(*) OVER (PARTITION BY ${issueComments.issueId})::int`,
+            id: issueComments.id,
+            issueId: issueComments.issueId,
+            body: issueComments.body,
+            authorType: issueComments.authorType,
+            authorUserId: issueComments.authorUserId,
+            authorAgentId: issueComments.authorAgentId,
+            actorProfile: issueComments.actorProfile,
+            kvLabels: issueComments.kvLabels,
+            schemaBlocks: issueComments.schemaBlocks,
+            noSync: issueComments.noSync,
+            createdAt: issueComments.createdAt,
+          })
+          .from(issueComments)
+          .where(
+            and(
+              eq(issueComments.companyId, companyId),
+              inArray(issueComments.issueId, candidateIssueIds),
+              isNull(issueComments.deletedAt),
+            ),
+          )
+          .orderBy(
+            issueComments.issueId,
+            desc(issueComments.createdAt),
+            desc(issueComments.id),
+          )
+      : Promise.resolve([]),
+  ]);
 
   const replyCounts = new Map<string, number>();
   const latestReplies = new Map<string, CommentView>();
 
-  if (pageIssueIds.length > 0) {
-    const latestCommentRows = await db
-      .selectDistinctOn([issueComments.issueId], {
-        replyCount: sql<number>`count(*) OVER (PARTITION BY ${issueComments.issueId})::int`,
-        id: issueComments.id,
-        issueId: issueComments.issueId,
-        body: issueComments.body,
-        authorType: issueComments.authorType,
-        authorUserId: issueComments.authorUserId,
-        authorAgentId: issueComments.authorAgentId,
-        actorProfile: issueComments.actorProfile,
-        kvLabels: issueComments.kvLabels,
-        schemaBlocks: issueComments.schemaBlocks,
-        noSync: issueComments.noSync,
-        createdAt: issueComments.createdAt,
-      })
-      .from(issueComments)
-      .where(
-        and(
-          eq(issueComments.companyId, companyId),
-          inArray(issueComments.issueId, pageIssueIds),
-          isNull(issueComments.deletedAt),
-        ),
-      )
-      .orderBy(
-        issueComments.issueId,
-        desc(issueComments.createdAt),
-        desc(issueComments.id),
-      );
-
+  if (latestCommentRows.length > 0) {
     const identifierByIssueId = new Map(
       pageViews.map((v) => [v.id, v.identifier]),
     );

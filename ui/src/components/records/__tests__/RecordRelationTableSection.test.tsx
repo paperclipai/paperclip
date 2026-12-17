@@ -794,4 +794,54 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
   });
+
+  it("forwards AbortSignal to getDatabase and queryRecords and aborts in-flight requests on unmount", async () => {
+    let dbSignal: AbortSignal | undefined;
+    let querySignal: AbortSignal | undefined;
+
+    mockRecordsApi.getDatabase.mockImplementation(
+      (_companyId: string, _dbRef: string, params?: { signal?: AbortSignal }) => {
+        dbSignal = params?.signal;
+        return Promise.resolve(WAVES_DATABASE);
+      },
+    );
+    mockRecordsApi.queryRecords.mockImplementation(
+      (_companyId: string, _dbRef: string, _body: unknown, options?: { signal?: AbortSignal }) => {
+        querySignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    const freshClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={freshClient}>
+          <MemoryRouter>
+            <RecordRelationTableSection
+              companyId="company-1"
+              record={CAMPAIGN_RECORD}
+              column={CAMPAIGN_COLUMNS[1]!}
+              items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+              onLink={vi.fn()}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(querySignal).toBeInstanceOf(AbortSignal);
+    });
+
+    expect(dbSignal).toBeInstanceOf(AbortSignal);
+    expect(querySignal?.aborted).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+    expect(querySignal?.aborted).toBe(true);
+  });
 });

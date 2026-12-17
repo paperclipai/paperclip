@@ -11,6 +11,7 @@ import { linkPreviewQueryOptions, type LinkPreviewLoader } from "./link-preview-
 export const MAX_PAGE_LINK_PREVIEWS = 200;
 const PAGE_CONCURRENCY = 3;
 const VIEWPORT_ROOT_MARGIN = "200px";
+const SWR_FOLLOWUP_DELAY_MS = 2_000;
 
 export type LinkPreviewRegistrationTarget = LinkPreviewTarget & {
   readonly knownState?: LinkPreviewState;
@@ -155,6 +156,7 @@ type RegisteredLinkEntry = {
   staleConflict: boolean;
   hydrated: boolean;
   attempted: boolean;
+  swrFollowupAttempted: boolean;
 };
 
 /** One registry per authenticated company. Work is proportional to mounted unique links. */
@@ -162,14 +164,58 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
   readCached(targets: LinkPreviewTarget[]): Promise<LinkPreviewBatchResult>;
 }, environment: LinkPreviewPageEnvironment = browserLinkPreviewEnvironment) {
   const links = new Map<string, RegisteredLinkEntry>();
+  const pendingFollowups = new Set<string>();
   let disposed = false;
   let hydrationTimer: ReturnType<typeof setTimeout> | undefined;
+  let followupTimer: ReturnType<typeof setTimeout> | undefined;
   let hydrating = false;
   let active = 0;
   let cancelIdle: (() => void) | undefined;
 
   const shouldRefreshOnIdle = (link: RegisteredLinkEntry) =>
     link.hydrated && !link.attempted && (link.eagerCount > 0 || link.staleConflict);
+
+  function scheduleSwrFollowup(canonicalUrl: string) {
+    if (disposed) return;
+    const link = links.get(canonicalUrl);
+    if (!link || link.swrFollowupAttempted) return;
+    link.swrFollowupAttempted = true;
+    pendingFollowups.add(canonicalUrl);
+    if (followupTimer !== undefined) return;
+    followupTimer = setTimeout(() => {
+      followupTimer = undefined;
+      if (disposed) {
+        pendingFollowups.clear();
+        return;
+      }
+      const urls = [...pendingFollowups];
+      pendingFollowups.clear();
+      const targets: LinkPreviewTarget[] = [];
+      for (const url of urls) {
+        const mounted = links.get(url);
+        if (mounted) targets.push(mounted.target);
+      }
+      if (!targets.length) return;
+      const startedAt = Date.now();
+      for (let i = 0; i < targets.length; i += LINK_PREVIEW_BATCH_LIMIT) {
+        const batchTargets = targets.slice(i, i + LINK_PREVIEW_BATCH_LIMIT);
+        void context.readCached(batchTargets).then(({ results }) => {
+          if (disposed) return;
+          for (const target of batchTargets) {
+            if (!links.has(target.canonicalUrl)) continue;
+            const saved = results[target.canonicalUrl];
+            if (!saved) continue;
+            const options = linkPreviewQueryOptions(context, target);
+            const state = client.getQueryState<LinkPreviewResult>(options.queryKey);
+            if (state?.fetchStatus !== "fetching" && (!state || state.dataUpdatedAt <= startedAt)
+              && (!state?.data || state.dataUpdatedAt + state.data.maxAgeMs <= Date.now() + saved.maxAgeMs)) {
+              client.setQueryData(options.queryKey, saved);
+            }
+          }
+        }).catch(() => {});
+      }
+    }, SWR_FOLLOWUP_DELAY_MS);
+  }
 
   const busy = () => client.isFetching({ predicate: query => query.queryKey[0] !== "link-preview" }) > 0;
   function scheduleIdle() {
@@ -247,7 +293,23 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
     }, 0);
   }
   const unsubscribe = client.getQueryCache().subscribe(event => {
-    if (event.query.queryKey[0] !== "link-preview") scheduleIdle();
+    if (event.query.queryKey[0] !== "link-preview") {
+      scheduleIdle();
+      return;
+    }
+    if (
+      event.type === "updated"
+      && event.action.type === "success"
+      && event.query.queryKey.length === 4
+      && event.query.queryKey[1] === context.companyId
+      && event.query.queryKey[2] === context.userId
+      && typeof event.query.queryKey[3] === "string"
+    ) {
+      const data = event.query.state.data as LinkPreviewResult | undefined;
+      if (data?.preview && data.maxAgeMs <= 0) {
+        scheduleSwrFollowup(event.query.queryKey[3]);
+      }
+    }
   });
   const offLoad = environment.onLoad(scheduleIdle);
   return {
@@ -263,6 +325,7 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
           staleConflict: false,
           hydrated: false,
           attempted: false,
+          swrFollowupAttempted: false,
         };
         links.set(cleanTarget.canonicalUrl, link);
       }
@@ -281,13 +344,23 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
       if (shouldRefreshOnIdle(link)) scheduleIdle();
       return () => {
         if (eager && link.eagerCount > 0) link.eagerCount--;
-        if (--link.count === 0) links.delete(cleanTarget.canonicalUrl);
+        if (--link.count === 0) {
+          links.delete(cleanTarget.canonicalUrl);
+          pendingFollowups.delete(cleanTarget.canonicalUrl);
+          if (pendingFollowups.size === 0 && followupTimer !== undefined) {
+            clearTimeout(followupTimer);
+            followupTimer = undefined;
+          }
+        }
         if (!links.size) { cancelIdle?.(); cancelIdle = undefined; }
       };
     },
     dispose() {
       disposed = true;
       clearTimeout(hydrationTimer);
+      clearTimeout(followupTimer);
+      followupTimer = undefined;
+      pendingFollowups.clear();
       cancelIdle?.();
       unsubscribe(); offLoad(); links.clear();
     },

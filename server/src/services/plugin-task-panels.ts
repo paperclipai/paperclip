@@ -1,14 +1,45 @@
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import { union } from "drizzle-orm/pg-core";
+import { and, eq, is, ne, sql } from "drizzle-orm";
+import { PgTransaction, union } from "drizzle-orm/pg-core";
 import { heartbeatRunEvents, heartbeatRuns, plugins, type Db } from "@paperclipai/db";
 import type { IssuePluginChatEmbed, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 
 export const RUNTIME_ACTIVITY_EVENT = "runtime.activity.recorded";
+export const DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS = 10_000;
 export interface TaskPanelActivation { pluginKey: string; slotId: string }
+export interface ReadDeclaredAgentSlotOptions { cacheTtlMs?: number }
+
+type DeclaredSlotKind = "taskSidePanel" | "chatEmbed";
+type DeclaredUiSlots = NonNullable<NonNullable<PaperclipPluginManifestV1["ui"]>["slots"]>;
 
 interface DeclaredActivity {
   namespace: string;
   activityKey: string;
+}
+
+interface DeclaredAgentSlotActivations {
+  byActivation: Map<string, TaskPanelActivation[]>;
+  declaredPayloads: DeclaredActivity[];
+}
+
+interface DeclaredActivationsCacheEntry {
+  generation: number;
+  expiresAt: number;
+  value?: DeclaredAgentSlotActivations;
+  pending?: Promise<DeclaredAgentSlotActivations>;
+}
+
+let declaredActivationsCacheGeneration = 0;
+const declaredActivationsCache = new WeakMap<
+  Db,
+  Map<DeclaredSlotKind, DeclaredActivationsCacheEntry>
+>();
+
+export function clearDeclaredAgentSlotActivationsCache(db?: Db): void {
+  if (db) {
+    declaredActivationsCache.delete(db);
+    return;
+  }
+  declaredActivationsCacheGeneration += 1;
 }
 
 function activationLookupKey(namespace: string, activityKey: string): string {
@@ -25,17 +56,14 @@ function matchesDeclaredActivitiesSql(
   )})`;
 }
 
-async function loadDeclaredAgentSlotActivations(
+async function queryDeclaredAgentSlotActivations(
   db: Db,
-  kind: "taskSidePanel" | "chatEmbed",
-): Promise<{
-  byActivation: Map<string, TaskPanelActivation[]>;
-  declaredPayloads: DeclaredActivity[];
-}> {
+  kind: DeclaredSlotKind,
+): Promise<DeclaredAgentSlotActivations> {
   const installedPlugins = await db
     .select({
       pluginKey: plugins.pluginKey,
-      manifest: plugins.manifestJson,
+      slots: sql<DeclaredUiSlots | null>`${plugins.manifestJson}->'ui'->'slots'`,
     })
     .from(plugins)
     .where(ne(plugins.status, "uninstalled"));
@@ -43,7 +71,9 @@ async function loadDeclaredAgentSlotActivations(
   const byActivation = new Map<string, TaskPanelActivation[]>();
   const declaredPayloads: DeclaredActivity[] = [];
   for (const plugin of installedPlugins) {
-    const slots = (plugin.manifest as PaperclipPluginManifestV1 | null | undefined)?.ui?.slots ?? [];
+    const slots = Array.isArray(plugin.slots)
+      ? plugin.slots
+      : ((plugin as { manifest?: PaperclipPluginManifestV1 | null }).manifest?.ui?.slots ?? []);
     for (const slot of slots) {
       if (slot.type !== "detailTab" || !slot.entityTypes?.includes("agent")) continue;
       const activation = kind === "taskSidePanel" ? slot.taskSidePanel?.activation : slot.chatEmbed?.activation;
@@ -65,6 +95,63 @@ async function loadDeclaredAgentSlotActivations(
   return { byActivation, declaredPayloads };
 }
 
+async function loadDeclaredAgentSlotActivations(
+  db: Db,
+  kind: DeclaredSlotKind,
+  cacheTtlMs = 0,
+): Promise<DeclaredAgentSlotActivations> {
+  if (cacheTtlMs <= 0 || is(db, PgTransaction)) {
+    return queryDeclaredAgentSlotActivations(db, kind);
+  }
+
+  let byKind = declaredActivationsCache.get(db);
+  if (!byKind) {
+    byKind = new Map();
+    declaredActivationsCache.set(db, byKind);
+  }
+
+  const now = Date.now();
+  const current = byKind.get(kind);
+  if (current && current.generation === declaredActivationsCacheGeneration) {
+    if (current.value && now < current.expiresAt) {
+      return current.value;
+    }
+    if (current.pending) {
+      return current.pending;
+    }
+  }
+
+  const startedGeneration = declaredActivationsCacheGeneration;
+  const entry: DeclaredActivationsCacheEntry = {
+    generation: startedGeneration,
+    expiresAt: now + cacheTtlMs,
+  };
+  const pending = queryDeclaredAgentSlotActivations(db, kind);
+  entry.pending = pending;
+  byKind.set(kind, entry);
+
+  try {
+    const value = await pending;
+    if (byKind.get(kind) === entry) {
+      if (declaredActivationsCacheGeneration === startedGeneration) {
+        byKind.set(kind, {
+          generation: startedGeneration,
+          expiresAt: Date.now() + cacheTtlMs,
+          value,
+        });
+      } else {
+        byKind.delete(kind);
+      }
+    }
+    return value;
+  } catch (error) {
+    if (byKind.get(kind) === entry) {
+      byKind.delete(kind);
+    }
+    throw error;
+  }
+}
+
 export function runtimeActivity(payload: Record<string, unknown> | null): { namespace: string; activityKey: string } | null {
   const valid = (value: unknown): value is string => typeof value === "string" && value.length > 0
     && Array.from(value).length <= 160 && !/[\u0000-\u001f\u007f]/.test(value);
@@ -73,8 +160,17 @@ export function runtimeActivity(payload: Record<string, unknown> | null): { name
 }
 
 /** Core maps authenticated runtime facts to installed UI declarations. */
-export async function readTaskPanelActivations(db: Db, companyId: string, runId: string): Promise<TaskPanelActivation[]> {
-  const { byActivation, declaredPayloads } = await loadDeclaredAgentSlotActivations(db, "taskSidePanel");
+export async function readTaskPanelActivations(
+  db: Db,
+  companyId: string,
+  runId: string,
+  options?: ReadDeclaredAgentSlotOptions,
+): Promise<TaskPanelActivation[]> {
+  const { byActivation, declaredPayloads } = await loadDeclaredAgentSlotActivations(
+    db,
+    "taskSidePanel",
+    options?.cacheTtlMs ?? 0,
+  );
   if (byActivation.size === 0) return [];
 
   const activityExpr = sql<Record<string, unknown>>`${heartbeatRunEvents.payload}->'prpEvent'->'payload'`;
@@ -120,53 +216,55 @@ export async function readIssuePluginChatEmbeds(
   db: Db,
   companyId: string,
   issueId: string,
+  options?: ReadDeclaredAgentSlotOptions,
 ): Promise<IssuePluginChatEmbed[]> {
-  const { byActivation, declaredPayloads } = await loadDeclaredAgentSlotActivations(db, "chatEmbed");
+  const { byActivation, declaredPayloads } = await loadDeclaredAgentSlotActivations(
+    db,
+    "chatEmbed",
+    options?.cacheTtlMs ?? 0,
+  );
   if (byActivation.size === 0) return [];
 
-  const matchingRuns = await union(
-    db
-      .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-      .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId))),
-    db
-      .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-      .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId))),
-    db
-      .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-      .from(heartbeatRuns)
-      .where(and(
-        eq(heartbeatRuns.companyId, companyId),
-        sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}`,
-      )),
+  const matchingRuns = db.$with("matching_runs").as(
+    union(
+      db
+        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId))),
+      db
+        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId))),
+      db
+        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId),
+          sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}`,
+        )),
+    ),
   );
-  if (matchingRuns.length === 0) return [];
-
-  const agentIdByRunId = new Map<string, string>();
-  for (const run of matchingRuns) {
-    agentIdByRunId.set(run.id, run.agentId);
-  }
-  const runIds = [...agentIdByRunId.keys()];
 
   const activityExpr = sql<Record<string, unknown>>`${heartbeatRunEvents.payload}->'prpEvent'->'payload'`;
   const rows = await db
+    .with(matchingRuns)
     .select({
       runId: heartbeatRunEvents.runId,
+      agentId: matchingRuns.agentId,
       payload: activityExpr,
       lastSeq: sql<number>`max(${heartbeatRunEvents.seq})::double precision`,
       recordedAt: sql<Date | string>`max(${heartbeatRunEvents.createdAt})`,
     })
     .from(heartbeatRunEvents)
+    .innerJoin(matchingRuns, eq(heartbeatRunEvents.runId, matchingRuns.id))
     .where(and(
       eq(heartbeatRunEvents.companyId, companyId),
-      inArray(heartbeatRunEvents.runId, runIds),
       eq(heartbeatRunEvents.eventType, RUNTIME_ACTIVITY_EVENT),
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'`,
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}`,
       matchesDeclaredActivitiesSql(activityExpr, declaredPayloads),
     ))
-    .groupBy(heartbeatRunEvents.runId, activityExpr)
+    .groupBy(heartbeatRunEvents.runId, matchingRuns.agentId, activityExpr)
     .orderBy(sql`max(${heartbeatRunEvents.createdAt}) desc`, sql`max(${heartbeatRunEvents.seq}) desc`)
     .limit(256);
 
@@ -174,8 +272,6 @@ export async function readIssuePluginChatEmbeds(
   for (const row of [...rows].reverse()) {
     const activity = runtimeActivity(row.payload);
     if (!activity) continue;
-    const agentId = agentIdByRunId.get(row.runId);
-    if (!agentId) continue;
     const matches = byActivation.get(activationLookupKey(activity.namespace, activity.activityKey));
     if (!matches) continue;
     const lastSeq = Number(row.lastSeq) || 0;
@@ -188,7 +284,7 @@ export async function readIssuePluginChatEmbeds(
       if (!existing || lastSeq >= existing.lastSeq) {
         deduped.set(key, {
           runId: row.runId,
-          agentId,
+          agentId: row.agentId,
           pluginKey: match.pluginKey,
           slotId: match.slotId,
           lastSeq,

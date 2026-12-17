@@ -98,4 +98,53 @@ describe("DecisionHistoryPanel caching and abort propagation", () => {
       dateNowSpy.mockRestore();
     }
   });
+
+  it("debounces search typing by 200ms and clears search immediately", async () => {
+    vi.useFakeTimers();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <DecisionHistoryPanel companyId="company-1" agents={[]} />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      expect(mocks.history).toHaveBeenCalledTimes(1);
+      expect(mocks.history.mock.calls[0]?.[1]).toMatchObject({ search: "" });
+
+      const input = container.querySelector<HTMLInputElement>('input[aria-label="Search decision history"]');
+      expect(input).not.toBeNull();
+      const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      const typeValue = async (next: string) => {
+        await act(async () => {
+          setNativeValue.call(input!, next);
+          input!.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+      };
+
+      for (const prefix of ["r", "re", "rev", "revi", "revie", "review"]) {
+        await typeValue(prefix);
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      }
+      // Still within the 200ms debounce window after the last keystroke -> no intermediate fetches.
+      expect(mocks.history).toHaveBeenCalledTimes(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      expect(mocks.history).toHaveBeenCalledTimes(2);
+      expect(mocks.history.mock.calls[1]?.[1]).toMatchObject({ search: "review" });
+
+      // Advance past the 60s staleTime so clearing search must trigger a fresh fetch,
+      // and verify it fires immediately without waiting for the 200ms debounce.
+      await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+      await typeValue("");
+      await act(async () => { await Promise.resolve(); });
+      expect(mocks.history).toHaveBeenCalledTimes(3);
+      expect(mocks.history.mock.calls[2]?.[1]).toMatchObject({ search: "" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

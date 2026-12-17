@@ -2,6 +2,15 @@ import { notifyExternalConversationSettlement } from "../external-conversation-s
 import { preservedAccountRuntimeState } from "../agent-provider-rate-limits.js";
 import { readRuntimeAccountingTotals } from "../runtime-accounting-totals.js";
 import { conversationEventCondition, conversationEventColumns } from "./conversation-events.js";
+import {
+  buildContextSnapshotLateral,
+  buildResultJsonLateral,
+  lateralContextColumns,
+  lateralCostUsdColumn,
+  lateralListResultColumns,
+  lateralRedactionColumn,
+  lateralSummaryResultColumns,
+} from "./run-list-lateral.js";
 import { deriveTaskKey } from "./run-preparation.js";
 import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
@@ -1516,6 +1525,21 @@ export function createHeartbeatRunState(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
+  async function readLatestTaskSession(companyId: string, agentId: string) {
+    return db
+      .select()
+      .from(agentTaskSessions)
+      .where(
+        and(
+          eq(agentTaskSessions.companyId, companyId),
+          eq(agentTaskSessions.agentId, agentId),
+        ),
+      )
+      .orderBy(desc(agentTaskSessions.updatedAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+  }
+
   async function getLatestAgentConfigRevision(
     companyId: string,
     agentId: string,
@@ -2029,7 +2053,9 @@ export function createHeartbeatRunState(db: Db) {
     });
   }
 
-  async function ensureRuntimeState(agent: typeof agents.$inferSelect) {
+  async function ensureRuntimeState(
+    agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType">,
+  ) {
     const existing = await getRuntimeState(agent.id);
     if (existing) return existing;
 
@@ -2119,6 +2145,30 @@ export function createHeartbeatRunState(db: Db) {
               ...heartbeatRunListResultColumns,
               ...heartbeatRunListRedactionColumn,
             };
+      const lateralSelectColumns = summary
+        ? {
+            ...heartbeatRunSummaryListColumns,
+            costUsd: lateralCostUsdColumn,
+            ...lateralContextColumns,
+            ...(safeForLegacyEncoding ? {} : lateralSummaryResultColumns),
+            ...(safeForLegacyEncoding ? {} : lateralRedactionColumn),
+          }
+        : safeForLegacyEncoding
+          ? {
+              ...heartbeatRunListColumns,
+              costUsd: lateralCostUsdColumn,
+              error: sql<string | null>`NULL`.as("error"),
+              ...lateralContextColumns,
+            }
+          : {
+              ...heartbeatRunListColumns,
+              costUsd: lateralCostUsdColumn,
+              ...lateralContextColumns,
+              ...lateralListResultColumns,
+              ...lateralRedactionColumn,
+            };
+      const contextLateral = buildContextSnapshotLateral(safeForLegacyEncoding);
+      const resultLateral = buildResultJsonLateral(summary, safeForLegacyEncoding);
       const limitLiteral = sqlPositiveIntLiteral(boundedLimit);
       const offsetClause = offset > 0 ? sql` offset ${sqlPositiveIntLiteral(offset)}` : sql``;
       const rows = await retryIdempotentDatabaseOperation(async () => {
@@ -2126,7 +2176,7 @@ export function createHeartbeatRunState(db: Db) {
           // Window the latest `boundedLimit` runs using a deterministic total order
           // (`created_at DESC, id DESC`) over narrow scalar columns in a materialized
           // CTE with an inline literal LIMIT so TOASTed JSONB blobs are detoasted
-          // only for the winning failed/timed-out runs.
+          // once per winning failed/timed-out run via lateral projection.
           const latestFailuresSubquery = sql`(
             with "bounded_runs" as materialized (
               select
@@ -2151,7 +2201,7 @@ export function createHeartbeatRunState(db: Db) {
             where "agent_rank" = 1 and "status" in ('failed', 'timed_out')
           ) as "latest_failures"`;
           return await db
-            .select(selectColumns)
+            .select(lateralSelectColumns)
             .from(heartbeatRuns)
             .innerJoin(
               latestFailuresSubquery,
@@ -2160,6 +2210,8 @@ export function createHeartbeatRunState(db: Db) {
                 sql`${heartbeatRuns.id} = "latest_failures"."id"`,
               ),
             )
+            .leftJoin(contextLateral, sql`true`)
+            .leftJoin(resultLateral, sql`true`)
             .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
         }
 
@@ -2177,7 +2229,7 @@ export function createHeartbeatRunState(db: Db) {
             select "id", "created_at" from "paged_runs_cte"
           ) as "paged_runs"`;
           return await db
-            .select(selectColumns)
+            .select(lateralSelectColumns)
             .from(heartbeatRuns)
             .innerJoin(
               materializedPagedRuns,
@@ -2186,6 +2238,8 @@ export function createHeartbeatRunState(db: Db) {
                 sql`${heartbeatRuns.id} = "paged_runs"."id"`,
               ),
             )
+            .leftJoin(contextLateral, sql`true`)
+            .leftJoin(resultLateral, sql`true`)
             .orderBy(sql`"paged_runs"."created_at" desc`, sql`"paged_runs"."id" desc`);
         }
 
@@ -2342,26 +2396,48 @@ export function createHeartbeatRunState(db: Db) {
       });
     },
 
-    getRuntimeStateWithSessions: async (agentId: string) => {
-      const state = await getRuntimeState(agentId);
-      const agent = await getAgent(agentId);
-      if (!agent) return null;
-      const ensured = state ?? (await ensureRuntimeState(agent));
-      const latestTaskSession = await db
-        .select()
-        .from(agentTaskSessions)
-        .where(
-          and(
-            eq(agentTaskSessions.companyId, agent.companyId),
-            eq(agentTaskSessions.agentId, agent.id),
-          ),
-        )
-        .orderBy(desc(agentTaskSessions.updatedAt))
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
+    getRuntimeStateWithSessions: async (
+      agentId: string,
+      opts?: {
+        preloadedAgent?: Pick<
+          typeof agents.$inferSelect,
+          "id" | "companyId" | "adapterType"
+        > | null;
+      },
+    ) => {
+      const preloadedAgent =
+        opts?.preloadedAgent && opts.preloadedAgent.id === agentId
+          ? opts.preloadedAgent
+          : null;
+      let ensured: typeof agentRuntimeState.$inferSelect;
+      let latestTaskSession: typeof agentTaskSessions.$inferSelect | null;
+      let accountingTotals: Awaited<ReturnType<typeof readRuntimeAccountingTotals>>;
+
+      if (preloadedAgent) {
+        const [state, session, totals] = await Promise.all([
+          getRuntimeState(agentId),
+          readLatestTaskSession(preloadedAgent.companyId, preloadedAgent.id),
+          readRuntimeAccountingTotals(db, preloadedAgent.companyId, agentId),
+        ]);
+        ensured = state ?? (await ensureRuntimeState(preloadedAgent));
+        latestTaskSession = session;
+        accountingTotals = totals;
+      } else {
+        const [state, agent] = await Promise.all([
+          getRuntimeState(agentId),
+          getAgent(agentId),
+        ]);
+        if (!agent) return null;
+        [ensured, latestTaskSession, accountingTotals] = await Promise.all([
+          state ? Promise.resolve(state) : ensureRuntimeState(agent),
+          readLatestTaskSession(agent.companyId, agent.id),
+          readRuntimeAccountingTotals(db, agent.companyId, agentId),
+        ]);
+      }
+
       return {
         ...ensured,
-        ...await readRuntimeAccountingTotals(db, agent.companyId, agentId),
+        ...accountingTotals,
         sessionDisplayId:
           latestTaskSession?.sessionDisplayId ?? ensured.sessionId,
         sessionParamsJson: latestTaskSession?.sessionParamsJson ?? null,

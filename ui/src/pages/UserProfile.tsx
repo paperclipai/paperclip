@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertCircle, UserRound, UserRoundPen } from "lucide-react";
@@ -129,7 +130,7 @@ function UsageChart({ points }: { points: UserProfileDailyPoint[] }) {
               />
               {completedPct > 0 ? (
                 <div
-                  className="mt-1 w-full rounded-full bg-emerald-500/80"
+                  className={uiStyle("mt-1 w-full rounded-full bg-emerald-500/80", "mt-1 w-full rounded-full bg-success")}
                   style={{ height: 2, opacity: Math.min(1, 0.35 + completedPct / 100) }}
                 />
               ) : null}
@@ -149,7 +150,7 @@ function UsageChart({ points }: { points: UserProfileDailyPoint[] }) {
           <span className="h-2 w-2 bg-foreground/80" /> tokens / day
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="h-(--sz-3px) w-4 rounded-full bg-emerald-500/80" /> completions
+          <span className={uiStyle("h-(--sz-3px) w-4 rounded-full bg-emerald-500/80", "h-(--sz-3px) w-4 rounded-full bg-success")} /> completions
         </span>
       </div>
     </section>
@@ -179,7 +180,7 @@ function UsageList({
     <section>
       <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
         <h2 className="text-sm font-semibold">{title}</h2>
-        <span className="text-xs text-muted-foreground tabular-nums">{rows.length}</span>
+        <span className="count-badge text-xs text-muted-foreground tabular-nums">{rows.length}</span>
       </div>
       {rows.length === 0 ? (
         <div className="pt-4 text-sm text-muted-foreground">{empty}</div>
@@ -328,7 +329,7 @@ export function UserProfile() {
         <section>
           <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
             <h2 className="text-sm font-semibold">Recent tasks</h2>
-            <span className="text-xs text-muted-foreground tabular-nums">{data.recentIssues.length}</span>
+            <span className="count-badge text-xs text-muted-foreground tabular-nums">{data.recentIssues.length}</span>
           </div>
           {data.recentIssues.length === 0 ? (
             <div className="pt-4 text-sm text-muted-foreground">No touched tasks yet.</div>
@@ -356,7 +357,7 @@ export function UserProfile() {
         <section>
           <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
             <h2 className="text-sm font-semibold">Recent activity</h2>
-            <span className="text-xs text-muted-foreground tabular-nums">{data.recentActivity.length}</span>
+            <span className="count-badge text-xs text-muted-foreground tabular-nums">{data.recentActivity.length}</span>
           </div>
           {data.recentActivity.length === 0 ? (
             <div className="pt-4 text-sm text-muted-foreground">No direct user actions recorded yet.</div>

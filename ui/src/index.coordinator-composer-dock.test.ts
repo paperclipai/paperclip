@@ -21,6 +21,13 @@ function readMediaBlocks(source: string, condition: string): string[] {
   return blocks;
 }
 
+describe("question card appearance", () => {
+  it("uses the muted search surface for refreshed light-mode answers", () => {
+    const rule = css.match(/:where\(\[data-ui-refresh\]\) \.coordinator-workspace \[data-question-answer\][^{]*\{([^}]*)\}/);
+    expect(rule?.[1]).toContain("background: var(--muted);");
+  });
+});
+
 describe("coordinator overlaid composer dock", () => {
   const desktop = readMediaBlocks(css, "min-width:\\s*768px").join("\n");
 

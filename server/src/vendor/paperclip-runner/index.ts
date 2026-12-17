@@ -134,6 +134,7 @@ export const NativeSessionCleanupQuarantinedError =
 export const NativeSessionProtocolIntegrityError =
   runner.NativeSessionProtocolIntegrityError;
 export const NativeEnvironmentProbeCleanupError = runner.NativeEnvironmentProbeCleanupError;
+export const NativeEnvironmentProbeInterruptedError = runner.NativeEnvironmentProbeInterruptedError;
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;

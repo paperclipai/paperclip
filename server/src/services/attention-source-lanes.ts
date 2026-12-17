@@ -252,7 +252,7 @@ type ActiveRecoveryActionFact = {
 };
 
 async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
+  const { readDb, companyId, summaryOnly, dismissals, includeAllSources, timing } = options;
   if (!includeAllSources) {
     return {
       recoveryRows: [] as RecoveryLaneRow[],
@@ -260,32 +260,42 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       activeRecoveryActionFacts: [] as ActiveRecoveryActionFact[],
     };
   }
-  const allRows = await timing.time("lane_recovery", () =>
-    readDb
-      .select({
-        id: issueRecoveryActions.id,
-        sourceIssueId: issueRecoveryActions.sourceIssueId,
-        recoveryIssueId: issueRecoveryActions.recoveryIssueId,
-        kind: issueRecoveryActions.kind,
-        status: issueRecoveryActions.status,
-        ownerType: issueRecoveryActions.ownerType,
-        ownerAgentId: issueRecoveryActions.ownerAgentId,
-        ownerUserId: issueRecoveryActions.ownerUserId,
-        cause: issueRecoveryActions.cause,
-        fingerprint: issueRecoveryActions.fingerprint,
-        evidence: summaryOnly
-          ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
-          : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
-        nextAction: sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.nextAction} else '' end`,
-        createdAt: issueRecoveryActions.createdAt,
-        updatedAt: issueRecoveryActions.updatedAt,
+  const dismissedRecoveryIssueIds = summaryOnly
+    ? [...dismissals.keys()].flatMap((k) => {
+        const id = k.startsWith("attention:recovery:") ? k.slice("attention:recovery:".length).split(":")[1] : undefined;
+        return id && UUID_RE.test(id) ? [id] : [];
       })
-      .from(issueRecoveryActions)
-      .where(and(
-        eq(issueRecoveryActions.companyId, companyId),
-        sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
-      ))
-      .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
+    : [];
+  const baseQuery = readDb
+    .select({
+      id: issueRecoveryActions.id,
+      sourceIssueId: issueRecoveryActions.sourceIssueId,
+      recoveryIssueId: issueRecoveryActions.recoveryIssueId,
+      kind: issueRecoveryActions.kind,
+      status: issueRecoveryActions.status,
+      ownerType: issueRecoveryActions.ownerType,
+      ownerAgentId: issueRecoveryActions.ownerAgentId,
+      ownerUserId: issueRecoveryActions.ownerUserId,
+      cause: issueRecoveryActions.cause,
+      fingerprint: issueRecoveryActions.fingerprint,
+      evidence: summaryOnly
+        ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
+        : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
+      nextAction: summaryOnly
+        ? dismissedRecoveryIssueIds.length > 0
+          ? sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and (${issueRecoveryActions.cause} = 'native_provider_usage_limit' or ${inUuidArray(issueRecoveryActions.sourceIssueId, dismissedRecoveryIssueIds)}) then ${issueRecoveryActions.nextAction} else '' end`
+          : sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.nextAction} else '' end`
+        : sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.nextAction} else '' end`,
+      createdAt: issueRecoveryActions.createdAt,
+      updatedAt: issueRecoveryActions.updatedAt,
+    })
+    .from(issueRecoveryActions)
+    .where(and(
+      eq(issueRecoveryActions.companyId, companyId),
+      sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
+    ));
+  const allRows = await timing.time("lane_recovery", () =>
+    summaryOnly ? baseQuery : baseQuery.orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
   );
   const allActiveRecoveryIssueIds = new Set<string>();
   const recoveryRows: RecoveryLaneRow[] = [];
@@ -760,11 +770,11 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
   } = options;
 
   return timing.time("sources", async () => {
-    const idleExternalChatIssueIdsPromise = timing.time("lane_idle_chat", async (setAttrs) => {
-      const ids = await loadIdleExternalChatIssueIds(readDb, companyId);
-      setAttrs({ "attention.read.idle_chat_issue_count": ids.length });
-      return ids;
-    });
+    const idleExternalChatIssueIdsPromise: Promise<readonly string[]> = includeApprovals || includeAllSources
+      ? timing.time("lane_idle_chat", async (setAttrs) => {
+          const ids = await loadIdleExternalChatIssueIds(readDb, companyId);
+          setAttrs({ "attention.read.idle_chat_issue_count": ids.length }); return ids;
+        }) : Promise.resolve([]);
     const approvalsPromise = loadApprovalLane(options, idleExternalChatIssueIdsPromise);
     const interactionsPromise = loadInteractionLane(options);
     const recoveryPromise = loadRecoveryLane(options);
@@ -788,16 +798,18 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       ? new Promise<Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>> | null>((resolve, reject) => {
           let settled = false;
           let remaining = 2;
-          const start = (loadActiveChatEndpoints: boolean) => {
+          let reviewsEmpty = false;
+          void reviewsPromise.then((rows) => { if (rows.length === 0) reviewsEmpty = true; }, () => undefined);
+          const start = (loadActiveChatEndpoints: boolean, loadReviewFacts: boolean) => {
             if (settled) return;
             settled = true;
-            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints }).then(resolve, reject);
+            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints, loadReviewFacts }).then(resolve, reject);
           };
           const doneEmpty = () => { if (!settled && --remaining === 0) { settled = true; resolve(null); } };
           const fail = (err: unknown) => { if (!settled) { settled = true; reject(err); } };
-          fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true) : doneEmpty(), fail);
+          fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true, !reviewsEmpty) : doneEmpty(), fail);
           reviewAndInteractionPrePromise.then((pre) => pre.suspectReviewRows.length > 0
-            ? start(pre.suspectReviewRows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null))
+            ? start(pre.suspectReviewRows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null), true)
             : doneEmpty(), fail);
         })
       : Promise.resolve(null);
@@ -837,10 +849,14 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
             activeRecoveryActions: pre.activeRecoveryActionFacts,
             pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
             pendingInteractions: pre.pendingInteractionFacts,
-            activeRuns: shared?.activeRuns ?? [],
-            activeWakes: shared?.activeWakes ?? [],
+            activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
             livenessEscalationIssues: shared?.livenessEscalationIssues ?? [],
+            strandedRecoveryIssues: shared?.strandedRecoveryIssues,
+            undeliveredToolDeliveries: shared?.undeliveredToolDeliveries,
+            runLinkedToolWakes: shared?.runLinkedToolWakes,
+            deliveredToolContinuationCandidates: shared?.deliveredToolContinuationCandidates,
             activeChatEndpoints: hasExternalWaitSuspects ? shared?.activeChatEndpoints : undefined,
+            skipUserNames: true,
           },
         });
       });

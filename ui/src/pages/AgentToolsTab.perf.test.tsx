@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-
 import type { AgentDetail as AgentDetailRecord } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "@/lib/router";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentAllowedConnectors } from "./agent-detail/AgentAllowedConnectors";
 import { AgentToolsTab } from "./AgentToolsTab";
 
@@ -150,6 +151,10 @@ describe("AgentToolsTab & AgentAllowedConnectors cache reuse and AbortSignal", (
     await flushReact();
 
     expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listConnections).toHaveBeenCalledWith(companyId, {
+      view: "permissions",
+      signal: expect.any(AbortSignal),
+    });
     expect(mockToolsApi.listApplications).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
 
@@ -169,6 +174,10 @@ describe("AgentToolsTab & AgentAllowedConnectors cache reuse and AbortSignal", (
     expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.getEffectiveProfilesForAgent).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.listPolicies).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listPolicies).toHaveBeenCalledWith(companyId, {
+      agentId: agent.id,
+      signal: expect.any(AbortSignal),
+    });
     expect(mockToolsApi.listConnectionGrants).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.listCatalog).toHaveBeenCalledTimes(1);
 
@@ -209,6 +218,10 @@ describe("AgentToolsTab & AgentAllowedConnectors cache reuse and AbortSignal", (
     await flushReact();
 
     expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listConnections).toHaveBeenCalledWith(companyId, {
+      view: "permissions",
+      signal: expect.any(AbortSignal),
+    });
     expect(mockToolsApi.listApplications).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.getEffectiveProfilesForAgent).toHaveBeenCalledTimes(1);
@@ -248,6 +261,10 @@ describe("AgentToolsTab & AgentAllowedConnectors cache reuse and AbortSignal", (
     });
 
     expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listConnections).toHaveBeenCalledWith(companyId, {
+      view: "permissions",
+      signal: expect.any(AbortSignal),
+    });
     expect(mockToolsApi.listApplications).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.getEffectiveProfilesForAgent).toHaveBeenCalledTimes(1);
@@ -268,6 +285,10 @@ describe("AgentToolsTab & AgentAllowedConnectors cache reuse and AbortSignal", (
     });
 
     expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listConnections).toHaveBeenCalledWith(companyId, {
+      view: "permissions",
+      signal: expect.any(AbortSignal),
+    });
     expect(mockToolsApi.listApplications).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
     expect(mockToolsApi.getEffectiveProfilesForAgent).toHaveBeenCalledTimes(1);
@@ -439,6 +460,11 @@ describe("AgentToolsTab & AgentAllowedConnectors cache reuse and AbortSignal", (
     await flushReact();
 
     expect(mockToolsApi.listConnections).toHaveBeenCalledWith(companyId, {
+      view: "permissions",
+      signal: expect.any(AbortSignal),
+    });
+    expect(mockToolsApi.listPolicies).toHaveBeenCalledWith(companyId, {
+      agentId: agent.id,
       signal: expect.any(AbortSignal),
     });
     expect(primarySignals).toHaveLength(2);
@@ -456,5 +482,64 @@ describe("AgentToolsTab & AgentAllowedConnectors cache reuse and AbortSignal", (
     for (const signal of [...primarySignals, ...secondarySignals]) {
       expect(signal!.aborted).toBe(true);
     }
+  });
+
+  it("isolates permissions connections cache from full /apps cache, preserves server policy order, and responds to prefix invalidation", async () => {
+    const companyId = "company-1";
+    const agent = makeAgent("agent-1");
+    setupDefaultMocks(companyId, agent.id);
+    mockToolsApi.listPolicies.mockResolvedValue({
+      policies: [
+        {
+          id: "policy-3",
+          companyId,
+          name: "Allow GitHub reads",
+          description: "Scoped rule",
+          policyType: "allow",
+          priority: 300,
+          enabled: true,
+          selectors: { agentId: agent.id },
+          order: 3,
+        },
+      ],
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Pre-seed the full /apps connections cache to verify the permissions sub-key never overwrites it.
+    const fullSentinel = {
+      connections: [{ id: "full-conn", name: "Full Apps Entry", agentInstructions: { enabled: true, text: "keep" } }],
+    };
+    queryClient.setQueryData(queryKeys.tools.connections(companyId), fullSentinel);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AgentToolsTab companyId={companyId} agent={agent} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    // Full /apps cache entry is untouched by the slim permissions query.
+    expect(queryClient.getQueryData(queryKeys.tools.connections(companyId))).toBe(fullSentinel);
+    // Server-supplied 1-based company order (#3) is preserved.
+    expect(container.textContent).toContain("#3 Allow GitHub reads");
+
+    // Prefix invalidation of policies refreshes the agent-scoped sub-key automatically.
+    expect(mockToolsApi.listPolicies).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.tools.policies(companyId) });
+    });
+    await flushReact();
+    expect(mockToolsApi.listPolicies).toHaveBeenCalledTimes(2);
   });
 });

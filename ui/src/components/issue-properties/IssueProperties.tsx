@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
 import { IssuePullRequestLinks } from "../IssuePullRequestLinks";
@@ -482,18 +483,24 @@ export function IssueProperties({
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId;
 
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(companyId!),
-    queryFn: () => agentsApi.list(companyId!),
+    queryFn: ({ signal }) => agentsApi.list(companyId!, { signal }),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: companyMembers } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId!),
-    queryFn: () => accessApi.listUserDirectory(companyId!),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId!, { signal }),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: projects } = useQuery({
     ...companyProjectsQuery(companyId!, { includeArchived: true }),
@@ -513,6 +520,8 @@ export function IssueProperties({
     queryKey: queryKeys.issues.labels(companyId!),
     queryFn: () => issuesApi.listLabels(companyId!),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const { data: allIssues, isFetching: isFetchingIssuePickerIssues } = useQuery({
@@ -1642,13 +1651,13 @@ export function IssueProperties({
       <div className="flex flex-col gap-2 md:flex-row">
         <input
           type="datetime-local"
-          className="rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           value={monitorAtInput}
           onChange={(e) => setMonitorAtInput(e.target.value)}
         />
         <input
           type="text"
-          className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           placeholder="What should the agent re-check?"
           value={monitorNotesInput}
           onChange={(e) => setMonitorNotesInput(e.target.value)}
@@ -1657,7 +1666,7 @@ export function IssueProperties({
       <div className="flex flex-col gap-2 md:flex-row">
         <input
           type="text"
-          className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           placeholder="External service"
           value={monitorServiceInput}
           onChange={(e) => setMonitorServiceInput(e.target.value)}

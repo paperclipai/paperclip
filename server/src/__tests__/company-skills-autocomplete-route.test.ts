@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   companySkills,
@@ -13,8 +13,12 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import {
+  BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS,
   companySkillRoutes,
+  findMissingVersionedBundledKeys,
   formatSkillAutocompleteDescription,
+  isBundledRefreshCooledDown,
+  recordBundledRefreshCooldown,
   SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
   SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
 } from "../routes/company-skills.js";
@@ -549,5 +553,182 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
       .expect(200);
     const repairedKeys = (repairedRes.body as Array<{ key: string }>).map((item) => item.key);
     expect(repairedKeys).toContain("paperclipai/paperclip/first-task");
+  }, 60_000);
+
+  it("does not trigger synchronous refreshInventory loop when bundled skills are hidden by visibilityCondition", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Restricted Bundled");
+    const adminApp = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    // Seed bundled skills once via board admin
+    const initialRes = await request(adminApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const initialKeys = (initialRes.body as Array<{ key: string }>).map((item) => item.key);
+    expect(initialKeys).toContain("paperclipai/paperclip/first-task");
+
+    // Restrict a bundled skill to a private project so non-member actors cannot see it
+    const [privateProject] = await ctx.db
+      .insert(projects)
+      .values({
+        companyId: company.companyId,
+        name: "Private Bundled Project",
+        status: "in_progress",
+        visibility: "private",
+      })
+      .returning();
+
+    const [restrictedSource] = await ctx.db
+      .insert(companySkillSources)
+      .values({
+        companyId: company.companyId,
+        repositoryUrl: "https://github.com/example/private-bundled",
+        fullName: "example/private-bundled",
+        trackingRef: "main",
+        accessScope: "projects",
+        enabled: true,
+        automaticUpdates: false,
+      })
+      .returning();
+
+    await ctx.db.insert(projectSkillSources).values({
+      companyId: company.companyId,
+      projectId: privateProject!.id,
+      sourceId: restrictedSource!.id,
+      repositoryUrl: restrictedSource!.repositoryUrl,
+      trackingRef: restrictedSource!.trackingRef,
+      active: true,
+      status: "ready",
+    });
+
+    await ctx.db
+      .update(companySkills)
+      .set({ accessSourceId: restrictedSource!.id })
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/first-task"),
+        ),
+      );
+
+    const restrictedMemberActor = {
+      type: "board" as const,
+      userId: "member-without-bundled-access",
+      source: "session" as const,
+      isInstanceAdmin: false,
+      companyIds: [company.companyId],
+      memberships: [{ companyId: company.companyId, membershipRole: "member", status: "active" }],
+    };
+    const restrictedApp = routeApp(ctx.db, restrictedMemberActor, (db) => companySkillRoutes(db));
+
+    const restrictedRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const restrictedKeys = (restrictedRes.body as Array<{ key: string }>).map((item) => item.key);
+    expect(restrictedKeys).not.toContain("paperclipai/paperclip/first-task");
+    expect(restrictedRes.headers["server-timing"]).toContain("skills_refresh;dur=0.0");
+
+    // Second request also skips refreshInventory cleanly
+    const secondRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect(secondRes.headers["server-timing"]).toContain("skills_refresh;dur=0.0");
+  }, 60_000);
+
+  it("enforces per-Db bundled refresh cooldown, bypasses for a newly missing key, and retries after expiry", async () => {
+    // Unit-level cooldown semantics
+    const fakeDb = {};
+    const t0 = 1_000_000;
+    expect(
+      findMissingVersionedBundledKeys(
+        [{ key: "paperclipai/paperclip/first-task", currentVersionId: null }],
+        ["paperclipai/paperclip/first-task"],
+      ),
+    ).toEqual(["paperclipai/paperclip/first-task"]);
+
+    recordBundledRefreshCooldown(fakeDb, "company-a", ["paperclipai/paperclip/first-task"], t0);
+    expect(isBundledRefreshCooledDown(fakeDb, "company-a", ["paperclipai/paperclip/first-task"], t0 + 1_000)).toBe(true);
+    expect(
+      isBundledRefreshCooledDown(
+        fakeDb,
+        "company-a",
+        ["paperclipai/paperclip/first-task", "paperclipai/paperclip/paperclip"],
+        t0 + 1_000,
+      ),
+    ).toBe(false);
+    expect(
+      isBundledRefreshCooledDown(
+        fakeDb,
+        "company-a",
+        ["paperclipai/paperclip/first-task"],
+        t0 + BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS,
+      ),
+    ).toBe(false);
+
+    // End-to-end HTTP route verification
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Refresh Cooldown");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    // Seed company initially
+    await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+
+    // Remove first-task and record active cooldown (simulating a refresh that left it missing/unversioned)
+    await ctx.db
+      .delete(companySkills)
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/first-task"),
+        ),
+      );
+    recordBundledRefreshCooldown(ctx.db, company.companyId, ["paperclipai/paperclip/first-task"], Date.now());
+
+    // 1. Repeated request for the same cooled-down key skips refreshInventory
+    const cooledRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect(cooledRes.headers["server-timing"]).toContain("skills_refresh;dur=0.0");
+    expect((cooledRes.body as Array<{ key: string }>).map((s) => s.key)).not.toContain(
+      "paperclipai/paperclip/first-task",
+    );
+
+    // 2. Deleting a DIFFERENT bundled key bypasses the cooldown and repairs immediately
+    await ctx.db
+      .delete(companySkills)
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/paperclip"),
+        ),
+      );
+    const bypassedRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const bypassedKeys = (bypassedRes.body as Array<{ key: string }>).map((s) => s.key);
+    expect(bypassedKeys).toContain("paperclipai/paperclip/first-task");
+    expect(bypassedKeys).toContain("paperclipai/paperclip/paperclip");
+
+    // 3. Expired cooldown allows another refresh attempt and repairs the missing key
+    await ctx.db
+      .delete(companySkills)
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/first-task"),
+        ),
+      );
+    recordBundledRefreshCooldown(
+      ctx.db,
+      company.companyId,
+      ["paperclipai/paperclip/first-task"],
+      Date.now() - BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS - 1,
+    );
+    const expiredRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect((expiredRes.body as Array<{ key: string }>).map((s) => s.key)).toContain(
+      "paperclipai/paperclip/first-task",
+    );
   }, 60_000);
 });

@@ -348,7 +348,8 @@ describe("agent file restore locking", () => {
     await fs.writeFile(path.join(root, "docs"), "stale file", "utf8");
     const staleConflictTools = await instructions.readFile(agentRow!, "docs/TOOLS.md");
     expect(staleConflictTools).toEqual(warmTools);
-    expect(objects.downloads).toEqual([{ objectKey: objectKeyOf("docs/TOOLS.md"), agentRowLocked: false }]);
+    // Unchanged durable object bytes are served from the content-addressed byte cache.
+    expect(objects.downloads).toEqual([]);
 
     // 7. getBundleLocation still restores the local projection so callers receiving rootPath get current files on disk.
     objects.downloads.length = 0;

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
 import {
   normalizeSubmittedBrowserCode,
@@ -300,7 +301,7 @@ export function subtractPersistedOverlay(
 
 /* ---- Shared input class ---- */
 const inputClass =
-  "w-full rounded-md border border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40";
+  `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
 
 function parseCommaArgs(value: string): string[] {
   return value
@@ -2051,7 +2052,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     }}
                   />
                 </Field>
-                <div className="rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100">
+                <div className={uiStyle("rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100", "rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-warning")}>
                   Prompt template is replayed on every heartbeat. Keep it compact and dynamic to avoid recurring token cost and cache churn.
                 </div>
               </>
@@ -2080,7 +2081,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   {kubernetesEnvironment.name} · Kubernetes sandbox
                 </div>
               ) : (
-                <div className="rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                <div className={uiStyle("rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200", "rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-warning")}>
                   This instance requires the Kubernetes sandbox, but no managed Kubernetes
                   environment is available for this organization yet. Configure one before creating
                   agents; execution will not fall back to local.
@@ -2411,7 +2412,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   {adapterType === "codex_local" &&
                     codexSearchEnabled &&
                     currentThinkingEffort === "minimal" && (
-                      <p className="text-xs text-amber-400">
+                      <p className={uiStyle("text-xs text-amber-400", "text-xs text-warning")}>
                         Codex may reject `minimal` thinking when search is enabled.
                       </p>
                     )}
@@ -2451,7 +2452,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                       }}
                     />
                   </Field>
-                  <div className="rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                  <div className={uiStyle("rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200", "rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-warning")}>
                     Bootstrap prompt is legacy and will be removed in a future release. Consider moving this content into the agent&apos;s prompt template or instructions file instead.
                   </div>
                 </>
@@ -4270,7 +4271,7 @@ function SubmittedBrowserCodeLoginPanel({
             the card tidy would remove a warning about a code travelling in
             clear text. */}
         {transportInsecure && (
-          <p className="flex items-start gap-2 pl-2 text-xs text-amber-700 dark:text-amber-200">
+          <p className={`flex items-start gap-2 pl-2 text-xs ${uiStyle("text-amber-700 dark:text-amber-200", "text-warning")}`}>
             <TriangleAlert className="mt-0.5 size-3 shrink-0" />
             This connection is not encrypted. The login code travels in clear text on this
             network. Continue only on a network you trust.
@@ -4394,7 +4395,7 @@ function SubmittedBrowserCodeLoginPanel({
           <div className="space-y-2">
             {transportInsecure && (
               <div
-                className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-(length:--text-micro) text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
+                className={`flex items-start gap-2 rounded-md border ${uiStyle("border-amber-300 bg-amber-50 px-2 py-1.5 text-(length:--text-micro) text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200", "border-warning/30 bg-warning-surface px-2 py-1.5 text-(length:--text-micro) text-warning")}`}
               >
                 <TriangleAlert className="size-3 shrink-0 mt-0.5" />
                 <span>
@@ -4448,7 +4449,7 @@ function SubmittedBrowserCodeLoginPanel({
                       handleSubmit();
                     }
                   }}
-                  className="flex-1 min-w-0 rounded-md border border-border bg-background px-2 py-1 font-mono text-xs text-foreground"
+                  className={`flex-1 min-w-0 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 py-1 font-mono text-xs text-foreground`}
                 />
                 <Button
                   type="button"
@@ -4502,10 +4503,10 @@ export function AdapterEnvironmentResult({ result }: { result: AdapterEnvironmen
     result.status === "pass" ? "Passed" : result.status === "warn" ? "Warnings" : "Failed";
   const statusClass =
     result.status === "pass"
-      ? "text-green-700 dark:text-green-300 border-green-300 dark:border-green-500/40 bg-green-50 dark:bg-green-500/10"
+      ? uiStyle("text-green-700 dark:text-green-300 border-green-300 dark:border-green-500/40 bg-green-50 dark:bg-green-500/10", "text-success border-success/30 bg-success-surface")
       : result.status === "warn"
-        ? "text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10"
-        : "text-red-700 dark:text-red-300 border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10";
+        ? uiStyle("text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10", "text-warning border-warning/30 bg-warning-surface")
+        : uiStyle("text-red-700 dark:text-red-300 border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10", "text-destructive border-destructive/30 bg-danger-surface");
 
   return (
     <div className={`rounded-md border px-3 py-2 text-xs ${statusClass}`}>
@@ -4579,7 +4580,7 @@ export function AdapterTypeDropdown({
 
 function ExperimentalBadge() {
   return (
-    <span className="shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-(length:--text-nano) font-medium leading-none text-amber-700 dark:text-amber-200">
+    <span className={`shrink-0 rounded border ${uiStyle("border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-(length:--text-nano) font-medium leading-none text-amber-700 dark:text-amber-200", "border-warning/30 bg-warning-surface px-1.5 py-0.5 text-(length:--text-nano) font-medium leading-none text-warning")}`}>
       Experimental
     </span>
   );
@@ -4838,7 +4839,7 @@ export function ModelDropdown({
               <span className="block w-full text-left truncate font-mono text-xs" title={value}>
                 {models.find((m) => m.id === value)?.label ?? value}
               </span>
-              <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-green-500/15 text-green-400 border-green-500/20">
+              <Badge variant="outline" className={`ml-auto text-(length:--text-nano) px-1.5 ${uiStyle("bg-green-500/15 text-green-400 border-green-500/20", "bg-success-surface text-success border-success/30")}`}>
                 current
               </Badge>
             </button>
@@ -4858,7 +4859,7 @@ export function ModelDropdown({
               <span className="block w-full text-left truncate font-mono text-xs" title={detectedModel}>
                 {models.find((m) => m.id === detectedModel)?.label ?? detectedModel}
               </span>
-              <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-blue-500/15 text-blue-400 border-blue-500/20">
+              <Badge variant="outline" className={`ml-auto text-(length:--text-nano) px-1.5 ${uiStyle("bg-blue-500/15 text-blue-400 border-blue-500/20", "bg-info-surface text-info border-info/30")}`}>
                 detected
               </Badge>
             </button>
@@ -4883,7 +4884,7 @@ export function ModelDropdown({
                   <span className="block w-full text-left truncate font-mono text-xs" title={candidate}>
                     {entry?.label ?? candidate}
                   </span>
-                  <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-sky-500/15 text-sky-400 border-sky-500/20">
+                  <Badge variant="outline" className={`ml-auto text-(length:--text-nano) px-1.5 ${uiStyle("bg-sky-500/15 text-sky-400 border-sky-500/20", "bg-info-surface text-info border-info/30")}`}>
                     config
                   </Badge>
                 </button>

@@ -461,6 +461,18 @@ export function agentRecordQueries(db: Db) {
     return normalizeAgentRow(hydrated, chainRows);
   }
 
+  async function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
+    return db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+      })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+  }
+
   async function getIdentityById(id: string) {
     const row = await db
       .select({
@@ -546,5 +558,5 @@ export function agentRecordQueries(db: Db) {
   }
 
   return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyOrgAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+    getById, getScopeById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

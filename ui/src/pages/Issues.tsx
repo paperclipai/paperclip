@@ -362,6 +362,8 @@ function OrganizationIssues({
     getNextPageParam: (lastPage, _allPages, lastPageParam) =>
       getNextIssuesPageOffset(lastPage.length, lastPageParam, issuePageSize),
     enabled: !!selectedCompanyId && (archiveView !== "archived" || !!userId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey.at(-1) === archiveQueryScope ? previousData : undefined,
   });

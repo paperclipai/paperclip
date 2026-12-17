@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { aiRoutingModel, type AiConnectionBinding, type AiProviderRouting } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -25,12 +26,19 @@ export function useConnectionModelsState(
   const routing = connection?.routing;
   const openRouter = routing?.kind === "openrouter" || (!routing && binding?.provider === "openrouter");
   const discover = openRouter && !routing?.models.length;
+  const pendingManualRefreshCountRef = useRef(0);
   // Reuse the existing public catalog and its query cache. It returns OpenCode IDs;
   // strip only that transport prefix for other harnesses (openrouter/auto is
   // itself a valid upstream model ID).
   const catalog = useQuery({
     queryKey: queryKeys.agents.adapterModels(companyId ?? "none", "opencode_local", null, "openrouter"),
-    queryFn: () => agentsApi.adapterModels(companyId!, "opencode_local", { provider: "openrouter" }),
+    queryFn: () => {
+      const refresh = pendingManualRefreshCountRef.current > 0;
+      return agentsApi.adapterModels(companyId!, "opencode_local", {
+        provider: "openrouter",
+        ...(refresh ? { refresh: true } : {}),
+      });
+    },
     enabled: Boolean(companyId && discover),
     staleTime: 60_000,
   });
@@ -50,7 +58,17 @@ export function useConnectionModelsState(
         isLoading: discover && (catalog.isLoading || catalogView.kind === "reconnecting"),
         error: discover && catalogView.kind === "error" ? catalog.error : null,
         refreshing: discover && catalog.isFetching,
-        refreshModels: discover ? async () => { await catalog.refetch(); } : undefined,
+        refreshModels: discover
+          ? async () => {
+              if (!companyId) return;
+              pendingManualRefreshCountRef.current += 1;
+              try {
+                await catalog.refetch();
+              } finally {
+                pendingManualRefreshCountRef.current = Math.max(0, pendingManualRefreshCountRef.current - 1);
+              }
+            }
+          : undefined,
         resolveModel: (model: string) =>
           aiRoutingModel(effectiveRouting, harness, model),
       }

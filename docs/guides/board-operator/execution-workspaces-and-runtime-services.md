@@ -158,6 +158,9 @@ Code state moves between runs through the local execution-workspace cwd alone â€
 - If Paperclip cannot follow all include entries, it also checks the other changed files. A file stays out only if Git can read it as settings and it contains a setting that Paperclip does not recognize, or if there is no time to check it. A changed link to a folder, to such a file or to a place outside the workspace also stays out. All other files come back, and the run log says so.
 - All other files are restored.
 - If the workspace changes during the check, Paperclip starts the check again, up to three times. If it still cannot confirm the result, the restore stops before it changes a file.
+- A change can be in a folder that is read-only, for example in a Go module cache. Then Paperclip makes the folder writable, makes the change and gives the folder its permissions back. If the server stops in between, the next restore of the same workspace gives them back. Paperclip does this only for folders in the workspace, and not through a symbolic link.
+- If Paperclip has no permission to change a file, the local version stays, and Paperclip restores all other files. The run log names the files that it could not change. The restore stops instead when such a file belongs to a Git repository, because a partly restored repository would not be safe to use. It also stops before it completes a new repository if it could not change another file.
+- If a folder has to become a file or a link, but has files that Paperclip does not copy (for example `node_modules`) or cannot be emptied, the folder stays complete. The run log names it.
 - Adapters must never `git push` from runtime code, and must never assume a remote exists.
 - A failed restore is a run-level error and records `workspace_finalize=failed` on the execution workspace, which gates dependent issue wakes until the next successful finalize.
 

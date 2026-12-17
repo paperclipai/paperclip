@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
@@ -230,6 +231,13 @@ function isAggregatorGatewayRelevantToPlugin(
   return lookupKeys.some((value) =>
     AGGREGATOR_PROVIDERS_BY_IDENTITY.get(aggregatorAppIdentity(value))?.has(provider as AppCatalogAggregator) === true,
   );
+}
+
+function shouldAutoSyncAggregatorForPlugin(pluginKey: string | undefined): boolean {
+  if (!pluginKey) return true;
+  if (pluginKey.startsWith("aggregator:")) return true;
+  const gallerySlug = pluginKey.match(/^gallery:(.+)$/)?.[1];
+  return gallerySlug !== undefined && isAppAggregator(gallerySlug);
 }
 
 function aggregatorAccountsRefetchInterval(query: { state: { data?: AggregatorAppsResponse } }): number {
@@ -671,7 +679,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       const accountQuery = aggregatorAccountsQueries[index];
       const data = accountQuery?.data;
       const enabled =
-        isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
+        shouldAutoSyncAggregatorForPlugin(pluginKey)
+        && isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
         && identitySettled
         && accountQuery?.isSuccess === true
         && data?.discovery.availability === "available"
@@ -1948,7 +1957,7 @@ function ConnectionStatusIcon({ state }: { state: ConnectionState }) {
   if (state.kind === "connected") {
     return (
       <span
-        className="mt-0.5 text-emerald-600 dark:text-emerald-400"
+        className={uiStyle("mt-0.5 text-emerald-600 dark:text-emerald-400", "mt-0.5 text-success")}
         title={state.label}
       >
         <Check className="h-4 w-4" aria-hidden="true" />
@@ -1967,7 +1976,7 @@ function ConnectionStatusIcon({ state }: { state: ConnectionState }) {
   if (state.kind === "draft") {
     return (
       <span
-        className="mt-0.5 text-amber-600 dark:text-amber-400"
+        className={uiStyle("mt-0.5 text-amber-600 dark:text-amber-400", "mt-0.5 text-warning")}
         title={state.label}
       >
         <Clock3 className="h-4 w-4" aria-hidden="true" />

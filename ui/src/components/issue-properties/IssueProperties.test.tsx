@@ -316,4 +316,27 @@ describe("IssueProperties lazy query gating", () => {
 
     expect(container.querySelector('[data-testid="plans-tab-stub"]')).not.toBeNull();
   });
+
+  it("does not refetch warm company-level queries when Show properties mounts", async () => {
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-1" }, session: { userId: "user-1" } });
+    queryClient.setQueryData(queryKeys.agents.list("company-1"), []);
+    queryClient.setQueryData(queryKeys.access.companyUserDirectory("company-1"), { users: [] });
+    queryClient.setQueryData(queryKeys.issues.labels("company-1"), []);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} sidePanelContentOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(authApi.getSession).not.toHaveBeenCalled();
+    expect(agentsApi.list).not.toHaveBeenCalled();
+    expect(accessApi.listUserDirectory).not.toHaveBeenCalled();
+    expect(issuesApi.listLabels).not.toHaveBeenCalled();
+  });
 });

@@ -781,4 +781,86 @@ describe("Browse progressive render and aggregator poll stability", () => {
     });
     expect(toolsApi.listAggregatorApps).toHaveBeenCalledWith("conn-arcade-1", expect.anything());
   });
+
+  it("does not auto-POST aggregator/apps/sync on native gallery plugin detail pages like gallery:github even when cached sync is stale", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway()],
+    } as never);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [getConnectableAppDefinition("github"), getConnectableAppDefinition("composio")].filter(Boolean),
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "composio",
+      apps: [
+        {
+          provider: "composio",
+          connectionId: "conn-composio-1",
+          connectionName: "Work Composio",
+          toolkit: "github",
+          appSlug: "github",
+          appName: "GitHub",
+          accounts: [
+            {
+              id: "acct-gh-1",
+              alias: "octocat-work",
+              status: "active",
+              externalId: "ext-gh-1",
+              isDefault: true,
+              connectedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+            },
+          ],
+          freshness: "stale",
+        },
+      ],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        error: null,
+      },
+    } as unknown as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps/plugin/gallery%3Agithub");
+
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+      expect(host.textContent).toContain("octocat-work");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
+
+    // Gateway detail pages (gallery:composio) still auto-sync when stale.
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(host);
+    vi.mocked(toolsApi.listAggregatorApps).mockClear();
+    vi.mocked(toolsApi.syncAggregatorApps).mockClear();
+
+    await renderBrowse("/APP/apps/plugin/gallery%3Acomposio");
+    await vi.waitFor(() => {
+      expect(toolsApi.syncAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+    expect(toolsApi.syncAggregatorApps).toHaveBeenCalledWith("conn-composio-1");
+
+    // Aggregator app detail pages (aggregator:salesforce) still auto-sync when stale.
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(host);
+    vi.mocked(toolsApi.listAggregatorApps).mockClear();
+    vi.mocked(toolsApi.syncAggregatorApps).mockClear();
+
+    await renderBrowse("/APP/apps/plugin/aggregator%3Asalesforce");
+    await vi.waitFor(() => {
+      expect(toolsApi.syncAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+    expect(toolsApi.syncAggregatorApps).toHaveBeenCalledWith("conn-composio-1");
+  });
 });

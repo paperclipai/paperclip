@@ -28,8 +28,10 @@ export function AgentChat() {
   const client = useQueryClient();
   const agents = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    queryFn: ({ signal }) => agentsApi.list(selectedCompanyId!, { signal }),
     enabled: !!selectedCompanyId,
+    staleTime: AGENT_CHAT_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const session = useQuery({
     queryKey: queryKeys.auth.session,
@@ -43,9 +45,10 @@ export function AgentChat() {
   );
   const historyAgent = useQuery({
     queryKey: queryKeys.agents.detail(agentRef),
-    queryFn: () => agentsApi.get(agentRef, selectedCompanyId!),
+    queryFn: ({ signal }) => agentsApi.get(agentRef, selectedCompanyId!, { signal }),
     enabled: enabled && !!selectedCompanyId && (agentsView.kind === "ready" || agentsView.kind === "stale")
       && !rosterAgent && isUuidLike(agentRef),
+    refetchOnWindowFocus: false,
   });
   const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined);
   // Start resolving the chat by route ref immediately in parallel with the
@@ -107,6 +110,7 @@ export function AgentChat() {
   const chat = useQuery({
     queryKey: chatKey,
     staleTime: AGENT_CHAT_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     queryFn: async () => {
       const existingDetail = client.getQueryState(chatKey);
       const canReuseSpeculativeByRef =
@@ -180,18 +184,24 @@ export function AgentChat() {
     enabled: enabled && !!agent && session.isFetched,
   });
   // As soon as the conversation issue id is known, start the single
-  // chat-bootstrap request so TaskDetailSurface's first-frame reads share it
-  // instead of fanning out individually.
-  if (
+  // chat-bootstrap request once per conversation so TaskDetailSurface's
+  // first-frame reads share it without re-triggering on subsequent renders.
+  const bootstrappedChatKeyRef = useRef<string | null>(null);
+  const bootstrapKey =
     enabled &&
     selectedCompanyId &&
     chat.data?.id &&
     chat.data.companyId === selectedCompanyId
-  ) {
-    startIssueChatBootstrap(client, selectedCompanyId, chat.data.id, [
-      chat.data.id,
-      chat.data.identifier,
-    ]);
+      ? `${selectedCompanyId}:${chat.data.id}`
+      : null;
+  if (bootstrapKey !== bootstrappedChatKeyRef.current) {
+    bootstrappedChatKeyRef.current = bootstrapKey;
+    if (bootstrapKey && selectedCompanyId && chat.data?.id) {
+      startIssueChatBootstrap(client, selectedCompanyId, chat.data.id, [
+        chat.data.id,
+        chat.data.identifier,
+      ]);
+    }
   }
   const sessionView = useQueryView(session);
   const historyView = useQueryView(historyAgent);

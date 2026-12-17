@@ -1,7 +1,12 @@
 import { useLayoutEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { agentsApi } from "../api/agents";
-import { agentLifecycleQueryKey, getInFlightAgentDetailFetch } from "../lib/agent-detail-query";
+import {
+  AGENT_DETAIL_STALE_TIME_MS,
+  agentLifecycleQueryKey,
+  getFreshSeededAgentDetail,
+  getInFlightAgentDetailFetch,
+} from "../lib/agent-detail-query";
 import type { Agent, AgentLifecycleState } from "@paperclipai/shared";
 import { Loader2, Pause } from "lucide-react";
 import { Badge } from "./ui/badge";
@@ -38,16 +43,22 @@ export function agentLifecycleRefetchInterval(state?: AgentLifecycleState) {
 export function useAgentLifecycleStatus(agent?: Agent, options?: { initialDataUpdatedAt?: number }) {
   const queryClient = useQueryClient();
   const initialDataUpdatedAt = options?.initialDataUpdatedAt;
-  const hasFreshSeed = Boolean(agent && typeof initialDataUpdatedAt === "number" && initialDataUpdatedAt > 0);
+  const explicitSeed = typeof initialDataUpdatedAt === "number" && initialDataUpdatedAt > 0;
+  const seededDetail = agent && !explicitSeed ? getFreshSeededAgentDetail(queryClient, agent) : undefined;
+  const resolvedInitialDataUpdatedAt = explicitSeed ? initialDataUpdatedAt : seededDetail?.dataUpdatedAt;
+  const hasFreshSeed = Boolean(
+    agent && typeof resolvedInitialDataUpdatedAt === "number" && resolvedInitialDataUpdatedAt > 0,
+  );
   return useQuery({
     queryKey: agentLifecycleQueryKey(agent?.id ?? "", agent?.companyId),
     queryFn: () => getInFlightAgentDetailFetch(queryClient, agent!) ?? agentsApi.get(agent!.id, agent!.companyId),
     enabled: Boolean(agent),
-    staleTime: query => agentLifecycleRefetchInterval(query.state.data?.lifecycleState ?? agent?.lifecycleState),
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     ...(hasFreshSeed
       ? {
-          initialData: agent,
-          initialDataUpdatedAt,
+          initialData: seededDetail?.data ?? agent,
+          initialDataUpdatedAt: resolvedInitialDataUpdatedAt,
         }
       : {}),
     select: current => ({ status: current.status, pauseReason: current.pauseReason, pausedAt: current.pausedAt, lifecycleState: current.lifecycleState,

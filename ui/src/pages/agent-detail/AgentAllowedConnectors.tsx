@@ -18,8 +18,8 @@ export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string
     refetchOnWindowFocus: false,
   });
   const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { signal }),
+    queryKey: [...queryKeys.tools.connections(companyId), "permissions"],
+    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { view: "permissions", signal }),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });

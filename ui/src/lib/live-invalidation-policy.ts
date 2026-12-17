@@ -3,6 +3,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Agent, type InboxMineSnapshot }
 import { toCompanyRelativePath } from "./company-routes";
 import { isLiveReconciledQuery, startsWithQueryKey } from "./live-reconcile";
 import { parseMineOlderPageKey, queryKeys } from "./queryKeys";
+import { runWithVisibleRowDetailInvalidationDispatch } from "./visible-row-details-invalidation";
 
 /**
  * Company-scoped query families whose data is a company-wide list or
@@ -455,17 +456,37 @@ export function invalidateVisibleRowDetails(
   issueId?: string | null,
 ) {
   const prefix = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
-  if (!issueId) {
-    queryClient.invalidateQueries({ queryKey: prefix });
-    return;
-  }
-  const matches = queryClient.getQueryCache().findAll({ queryKey: prefix });
-  for (const query of matches) {
-    const visibleIds = query.queryKey[3];
-    if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
-      queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  runWithVisibleRowDetailInvalidationDispatch(queryClient, companyId, issueId, () => {
+    if (!issueId) {
+      queryClient.invalidateQueries({ queryKey: prefix });
+      return;
     }
+    for (const query of queryClient.getQueryCache().findAll({ queryKey: prefix })) {
+      const visibleIds = query.queryKey[3];
+      if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
+        queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+      }
+    }
+  });
+}
+
+function hasCachedCompanyIssues(queryClient: Pick<QueryClient, "getQueriesData">, companyId: string): boolean {
+  if (typeof queryClient.getQueriesData !== "function") return false;
+  const skipped = [
+    queryKeys.issues.labels(companyId),
+    queryKeys.issues.onboardingFirstTask(companyId),
+    queryKeys.issues.starPromptDone(companyId),
+    [...queryKeys.issues.list(companyId), "visible-row-details"] as const,
+  ];
+  for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: queryKeys.issues.list(companyId) })) {
+    if (skipped.some((prefix) => startsWithQueryKey(queryKey, prefix))) continue;
+    if (Array.isArray(data) && data.length > 0) return true;
+    const record = readRecord(data);
+    if (!record) continue;
+    if (Array.isArray(record.issues) && record.issues.length > 0) return true;
+    if (Array.isArray(record.pages) && record.pages.some((p) => Array.isArray(p) && p.length > 0)) return true;
   }
+  return false;
 }
 
 export function shouldRefreshOnboardingFirstTask(
@@ -477,7 +498,9 @@ export function shouldRefreshOnboardingFirstTask(
     queryKeys.issues.onboardingFirstTask(companyId),
   );
   if (!cached) return false;
-  if (cached.length === 0) return action === "issue.created";
+  if (cached.length === 0) {
+    return action === "issue.created" && !hasCachedCompanyIssues(queryClient, companyId);
+  }
   const hasUnfinished = cached.some(
     (issue) =>
       issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&

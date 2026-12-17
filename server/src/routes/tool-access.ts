@@ -24,11 +24,13 @@ import {
   isAgentStatusAssignableToWork,
   isGitHubConnectorProfileId,
   isGoogleWorkspaceConnectorProfileId,
+  isUuidLike,
   TOOL_ACTION_REQUEST_STATUSES,
   type DeploymentExposure,
   type DeploymentMode,
   type PermissionKey,
   type ToolConnection,
+  type ToolConnectionPermissionsView,
   type ToolConnectionCreateCapabilities,
   connectToolAppSchema,
   probeGenericMcpSchema,
@@ -81,6 +83,7 @@ import { validate } from "../middleware/validate.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
+import { filterPoliciesForAgent } from "../services/tool-access-policy.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import { authorizationService } from "../services/authorization.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
@@ -2238,11 +2241,21 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const rawView = req.query.view;
+    if (rawView !== undefined && rawView !== "permissions") {
+      throw badRequest("Unsupported connections view");
+    }
+    const permissionsView = rawView === "permissions";
     const [{ connections, total }, canManageConnections] = await Promise.all([
-      svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
+      permissionsView
+        ? svc.listConnectionsPermissionsWithTotal(companyId)
+        : svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
       isToolConnectionManagerQuiet(req, companyId),
     ]);
-    let visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
+    let visible = filterVisibleToolConnections<ToolConnection | ToolConnectionPermissionsView>(
+      connections,
+      { userId: connectionRequestUserId(req), canManageConnections },
+    );
     if (req.actor.type === "agent") {
       const management = connectionManagementService(db);
       const allowed = await Promise.all(visible.map(connection => management.capability(req.actor, "connections:read", {
@@ -2255,9 +2268,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
       res.json({ connections: visible });
       return;
     }
-    if (isCloudSupportSession(req.actor)) {
+    if (!permissionsView && isCloudSupportSession(req.actor)) {
       // Support can see that Google is connected, never Google's own words
-      // about the owner's account.
+      // about the owner's account. (Permissions view already omits healthMessage/lastError.)
       const google = await googleConnectionIdsAmong(db, companyId, visible.map(connection => connection.id));
       visible = visible.map(connection => google.has(connection.id) ? { ...connection, healthMessage: null, lastError: null } : connection);
     }
@@ -2322,19 +2335,25 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return;
-    const [listed, capabilities, isManager] = await Promise.all([
+    const membership = toolMembershipRole(req, connection.companyId);
+    const likelyCanConfigure =
+      membership.unrestricted
+      || (membership.isActive && (membership.role === "owner" || membership.role === "admin"));
+    const [listed, capabilities, isManager, prefetchedAudienceMembers] = await Promise.all([
       svc.listConnectionGrants(connection.id, connection.companyId, connection),
       describeConnectionCapabilities(req, connection),
       isToolConnectionManagerQuiet(req, connection.companyId),
+      likelyCanConfigure
+        ? svc.listConnectionAudienceMembers(connection.companyId)
+        : Promise.resolve<Awaited<ReturnType<typeof svc.listConnectionAudienceMembers>> | null>(null),
     ]);
-    const membership = toolMembershipRole(req, connection.companyId);
     const grantContext = {
       userId: connectionRequestUserId(req) ?? null,
       isManager,
       mutationCapable: membership.unrestricted || (membership.isActive && !membership.isViewer),
     };
     const members = capabilities.canConfigure
-      ? await svc.listConnectionAudienceMembers(connection.companyId)
+      ? (prefetchedAudienceMembers ?? await svc.listConnectionAudienceMembers(connection.companyId))
       : [];
     // A regular member has no reason to browse coworkers' personal identities;
     // the manager kill switch does. Filtering here rather than in the UI keeps
@@ -2536,9 +2555,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/installs", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/installs", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const connection = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return;
-    res.json({ connectionId: connection.id, installs: connection.installs ?? [] });
+    const installs = await svc.listConnectionInstalls(connection.id, connection.companyId, connection);
+    res.json({ connectionId: connection.id, installs });
   });
 
   router.put(
@@ -3054,7 +3074,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const existing = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
-    res.json({ catalog: await svc.listCatalog(existing.id, existing.companyId, getActorInfo(req), existing) });
+    res.json({
+      catalog: await svc.listCatalog(existing.id, existing.companyId, getActorInfo(req), existing, {
+        staleWhileRevalidate: true,
+      }),
+    });
   });
 
   // Provider tool icons for the task chat's tool rows. Same gate and
@@ -3376,12 +3400,27 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.json({ trustRules: await filterConnectionManagementPolicies(db, req, await policySvc.listTrustRules(companyId)) });
   });
 
-  router.get("/companies/:companyId/tools/policies", managementGuard("connections:profiles", "GET /companies/:companyId/tools/policies", { personal: true }), async (req, res) => {
-    assertBoardOrAgent(req);
-    const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    res.json({ policies: await filterConnectionManagementPolicies(db, req, await policySvc.listPolicies(companyId)) });
-  });
+  router.get(
+    "/companies/:companyId/tools/policies",
+    (req, _res, next) => {
+      const rawAgentId = req.query.agentId;
+      if (rawAgentId !== undefined) {
+        if (typeof rawAgentId !== "string" || rawAgentId !== rawAgentId.trim() || !isUuidLike(rawAgentId)) {
+          throw badRequest("Invalid agentId");
+        }
+      }
+      next();
+    },
+    managementGuard("connections:profiles", "GET /companies/:companyId/tools/policies", { personal: true }),
+    async (req, res) => {
+      assertBoardOrAgent(req);
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      const agentId = typeof req.query.agentId === "string" ? req.query.agentId.toLowerCase() : undefined;
+      const visible = await filterConnectionManagementPolicies(db, req, await policySvc.listPolicies(companyId));
+      res.json({ policies: agentId ? filterPoliciesForAgent(visible, agentId) : visible });
+    },
+  );
 
   // Rules UI sentence slots map exactly onto policy selectors:
   // capability -> riskLevel, app -> applicationId, actions -> toolNames.
