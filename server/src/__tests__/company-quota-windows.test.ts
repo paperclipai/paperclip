@@ -259,15 +259,17 @@ describe("connected account quotas", () => {
     expect(signal.aborted).toBe(true);
   });
 
-  it("limits account probes to four concurrent requests and preserves account order", async () => {
+  it("limits account probes to four concurrent requests and preserves account order for both foreground and stale background refreshes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T03:00:00.000Z"));
     mocks.accounts.mockResolvedValue(
       Array.from({ length: 9 }, (_, i) => account(`parallel-${i}`)),
     );
     mocks.credential.mockResolvedValue(
       JSON.stringify({ accessToken: "private", accountId: "actual" }),
     );
-    let active = 0,
-      maximum = 0;
+    let active = 0;
+    let maximum = 0;
     mocks.codex.mockImplementation(async () => {
       active++;
       maximum = Math.max(maximum, active);
@@ -275,11 +277,27 @@ describe("connected account quotas", () => {
       active--;
       return [];
     });
-    const results = await fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    const pending = fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    await vi.advanceTimersByTimeAsync(50);
+    const results = await pending;
     expect(maximum).toBe(4);
     expect(results.map((row) => row.accountLabel)).toEqual(
       Array.from({ length: 9 }, (_, i) => `parallel-${i}`),
     );
+
+    // Advance into the stale-while-revalidate window (180s-300s): all 9 stale
+    // accounts return immediately while their background refreshes stay capped at 4.
+    active = 0;
+    maximum = 0;
+    mocks.codex.mockClear();
+    await vi.advanceTimersByTimeAsync(181_000);
+    const staleResults = await fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    expect(staleResults.map((row) => row.accountLabel)).toEqual(
+      Array.from({ length: 9 }, (_, i) => `parallel-${i}`),
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mocks.codex).toHaveBeenCalledTimes(9);
+    expect(maximum).toBe(4);
   });
 
   it("caches successful quota for 180s fresh, serves stale-while-revalidate up to 300s with coalesced refresh, and blocks after 300s", async () => {
@@ -374,5 +392,41 @@ describe("connected account quotas", () => {
     expect(rotated[0].accountKey).not.toBe(first[0].accountKey);
     expect(rotated[0].windows[0]?.usedPercent).toBe(0.7);
     expect(mocks.codex).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the last good quota snapshot during the remaining stale window when a background SWR refresh fails", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T04:00:00.000Z"));
+    mocks.accounts.mockResolvedValue([account("swr-fail-codex")]);
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.4, resetsAt: null, valueLabel: null },
+    ]);
+
+    const initial = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(initial[0].ok).toBe(true);
+    expect(initial[0].windows[0]?.usedPercent).toBe(0.4);
+
+    // Enter SWR window (180s-300s) and fail the background refresh.
+    mocks.codex.mockRejectedValueOnce(new Error("transient provider outage"));
+    await vi.advanceTimersByTimeAsync(181_000);
+    const stale = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(stale[0].ok).toBe(true);
+    expect(stale[0].windows[0]?.usedPercent).toBe(0.4);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Still within the 300s stale window: the last good snapshot is still served
+    // instead of being overwritten by the failed background refresh.
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.55, resetsAt: null, valueLabel: null },
+    ]);
+    await vi.advanceTimersByTimeAsync(10_000); // 191s total
+    const stillStale = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(stillStale[0].ok).toBe(true);
+    expect(stillStale[0].windows[0]?.usedPercent).toBe(0.4);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const recovered = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(recovered[0].ok).toBe(true);
+    expect(recovered[0].windows[0]?.usedPercent).toBe(0.55);
   });
 });

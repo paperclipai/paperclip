@@ -259,7 +259,7 @@ export function runnerGoalService(
           ? and(eq(agents.id, requestedAgentId), eq(agents.companyId, issues.companyId))
           : sql`false`)
       : and(eq(agents.id, issues.assigneeAgentId), eq(agents.companyId, issues.companyId));
-    const [row] = await db
+    const fromIssues = db
       .select({
         issueId: issues.id,
         issueCompanyId: issues.companyId,
@@ -269,7 +269,29 @@ export function runnerGoalService(
         agentAdapterType: agents.adapterType,
         agentAdapterConfig: agents.adapterConfig,
       })
-      .from(issues)
+      .from(issues);
+    if (typeof (fromIssues as { leftJoin?: unknown }).leftJoin !== "function") {
+      const [issue] = await db
+        .select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId })
+        .from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+        .limit(1);
+      if (!issue) return null;
+      const agentId = requestedAgentId ?? issue.assigneeAgentId;
+      if (!agentId) return { issue, agent: null };
+      const [agent] = await db
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          adapterType: agents.adapterType,
+          adapterConfig: agents.adapterConfig,
+        })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
+        .limit(1);
+      return { issue, agent: agent ?? null };
+    }
+    const [row] = await fromIssues
       .leftJoin(agents, agentJoinCondition)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
       .limit(1);

@@ -14,6 +14,7 @@ const QUOTA_SUCCESS_FRESH_TTL_MS = 180_000;
 const QUOTA_SUCCESS_STALE_TTL_MS = 300_000;
 const QUOTA_ERROR_TTL_MS = 30_000;
 const MAX_ACCOUNT_CACHE_ENTRIES = 500;
+const MAX_CONCURRENT_QUOTA_PROBES = 4;
 
 type AccountQuotaCacheEntry = {
   result: Promise<ProviderQuotaResult>;
@@ -25,6 +26,27 @@ type AccountQuotaCacheEntry = {
 
 const accountRequests = new Map<string, AccountQuotaCacheEntry>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
+
+let activeBackgroundProbes = 0;
+const backgroundProbeQueue: Array<() => void> = [];
+
+function enqueueBackgroundProbe(run: () => Promise<ProviderQuotaResult>): Promise<ProviderQuotaResult> {
+  return new Promise<ProviderQuotaResult>((resolve, reject) => {
+    const start = () => {
+      activeBackgroundProbes += 1;
+      void run().then(resolve, reject).finally(() => {
+        activeBackgroundProbes -= 1;
+        const next = backgroundProbeQueue.shift();
+        if (next) next();
+      });
+    };
+    if (activeBackgroundProbes < MAX_CONCURRENT_QUOTA_PROBES) {
+      start();
+    } else {
+      backgroundProbeQueue.push(start);
+    }
+  });
+}
 
 function setAccountCacheEntry(cacheKey: string, entry: AccountQuotaCacheEntry) {
   if (!accountRequests.has(cacheKey) && accountRequests.size >= MAX_ACCOUNT_CACHE_ENTRIES) {
@@ -69,7 +91,10 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
     const key = `${userId}:${accountKey}`;
-    const startAccountProbe = (targetEntry: AccountQuotaCacheEntry): Promise<ProviderQuotaResult> => {
+    const startAccountProbe = (
+      targetEntry: AccountQuotaCacheEntry,
+      isBackgroundRefresh = false,
+    ): Promise<ProviderQuotaResult> => {
       let probeBase = base;
       const controller = new AbortController();
       // The HTTP deadline can expire while an OAuth exchange still needs to
@@ -141,11 +166,17 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
             revalidating: null,
           });
         } else if (accountRequests.get(key) === targetEntry) {
-          targetEntry.settled = observation;
-          targetEntry.result = Promise.resolve(observation);
-          targetEntry.revalidating = null;
-          targetEntry.freshUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_FRESH_TTL_MS : QUOTA_ERROR_TTL_MS);
-          targetEntry.staleUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_STALE_TTL_MS : QUOTA_ERROR_TTL_MS);
+          if (isBackgroundRefresh && !observation.ok && targetEntry.settled?.ok) {
+            // Preserve the last good snapshot and its remaining stale window on
+            // a failed background SWR refresh; only clear the in-flight marker.
+            targetEntry.revalidating = null;
+          } else {
+            targetEntry.settled = observation;
+            targetEntry.result = Promise.resolve(observation);
+            targetEntry.revalidating = null;
+            targetEntry.freshUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_FRESH_TTL_MS : QUOTA_ERROR_TTL_MS);
+            targetEntry.staleUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_STALE_TTL_MS : QUOTA_ERROR_TTL_MS);
+          }
         }
         return observation;
       });
@@ -158,7 +189,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
     }
     if (existing && existing.settled?.ok && now < existing.staleUntil) {
       if (!existing.revalidating) {
-        const refreshPromise = startAccountProbe(existing);
+        const refreshPromise = enqueueBackgroundProbe(() => startAccountProbe(existing, true));
         existing.revalidating = refreshPromise;
         void refreshPromise.catch(() => {});
       }
@@ -181,7 +212,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
   }
   const results: ProviderQuotaResult[] = new Array(accounts.length);
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(4, accounts.length) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_QUOTA_PROBES, accounts.length) }, async () => {
     while (next < accounts.length) {
       const index = next++;
       results[index] = await readAccount(accounts[index]);

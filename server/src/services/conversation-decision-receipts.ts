@@ -1,8 +1,10 @@
-import { and, desc, eq, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { chatCompletionDeliveries, chatTaskHandoffs, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { attentionService } from "./attention.js";
+import { PENDING_INTERACTION_STATUSES } from "./attention-source-lanes.js";
 import { decisionHistoryService, pageDecisionHistory } from "./decision-history.js";
 import { badRequest, notFound } from "../errors.js";
 import { z } from "zod";
@@ -43,15 +45,21 @@ export function conversationDecisionReceiptsService(db: Db) {
   }) {
     const readable = await issueReadSqlCondition(db, options.actor);
     const includeDirect = options.includeDirect ?? true;
+    const conversationIssue = alias(issues, "conversation_issue");
     const [handoffTasks, directTasks] = await Promise.all([
       db.select({ id: issues.id })
         .from(chatTaskHandoffs)
         .innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)))
+        .innerJoin(conversationIssue, and(
+          eq(conversationIssue.id, chatTaskHandoffs.conversationId),
+          eq(conversationIssue.companyId, chatTaskHandoffs.companyId),
+        ))
         .where(and(
           eq(chatTaskHandoffs.companyId, companyId),
           eq(chatTaskHandoffs.conversationId, conversation.id),
-          eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
-          eq(chatTaskHandoffs.sessionGeneration, conversation.conversationSessionGeneration),
+          eq(chatTaskHandoffs.agentId, conversationIssue.conversationAgentId),
+          eq(chatTaskHandoffs.sessionGeneration, conversationIssue.conversationSessionGeneration),
+          eq(conversationIssue.conversationUserId, options.userId),
           readable,
           options.extraIssueCondition,
         )),
@@ -78,8 +86,11 @@ export function conversationDecisionReceiptsService(db: Db) {
       const conversation = await source(companyId, conversationId, options);
       // Filter candidate tasks in SQL to those with at least one pending
       // ask_user_questions interaction so historical tasks without open
-      // questions are never fetched or hydrated.
-      const hasPendingQuestion = sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = "issues"."id" and ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.kind} = 'ask_user_questions')`;
+      // questions are never fetched or hydrated. Qualify the outer issues.id
+      // column explicitly so Drizzle's single-table directTasks query cannot
+      // resolve it against issue_thread_interactions.id.
+      const outerIssueId = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
+      const hasPendingQuestion = sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${outerIssueId} and ${issueThreadInteractions.status} = ${PENDING_INTERACTION_STATUSES[0]} and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`;
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {
         ...options,
         extraIssueCondition: hasPendingQuestion,

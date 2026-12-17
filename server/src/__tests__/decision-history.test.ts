@@ -541,6 +541,23 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
 
       const activeItems = await receipts.listPendingQuestions(companyId, conversationId, { actor, userId });
       expect(new Set(activeItems.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
+
+      // Passing a stale conversation snapshot (generation 0) while the live DB
+      // row is already on generation 1 must still exclude old-generation handoffs.
+      const staleSnapshotItems = await receipts.listPendingQuestions(companyId, conversationId, {
+        actor,
+        userId,
+        conversation: {
+          id: conversationId,
+          companyId,
+          conversationAgentId: agentId,
+          conversationUserId: userId,
+          conversationSessionGeneration: 0,
+          conversationBoundaryCommentId: null,
+          createdAt: new Date(),
+        },
+      });
+      expect(new Set(staleSnapshotItems.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
