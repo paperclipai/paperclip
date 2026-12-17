@@ -466,4 +466,122 @@ describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
     expect(result.snippet).toBe(expectedSnippet?.text ?? null);
     expect(result.snippets[0]).toEqual(expectedSnippet);
   });
+
+  it("does not trigger full-body fallback for plain [TODO] or [1] brackets later in a >10KB right-truncated body", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 9, "Plain bracket task");
+
+    const earlyHit = "Intro sentence with early_bracket_token right near the start of the document. ";
+    const middlePadding = "ordinary prose filler words ".repeat(80);
+    const tailPadding = "more trailing notes ".repeat(450);
+    const longDocBody = `${earlyHit}${middlePadding}[TODO] follow up on item [1] later. ${tailPadding}`;
+    expect(longDocBody.length).toBeGreaterThan(10_000);
+
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Bracket Notes",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "bracket-notes",
+    });
+
+    const parsedSearch = parseTaskSearch("early_bracket_token");
+    const row: IssueSearchRow = {
+      id: issueId,
+      identifier: `${company.issuePrefix}-9`,
+      title: "Plain bracket task",
+      description: null,
+      status: "todo",
+      displayStatus: "todo",
+      priority: "medium",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      projectId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      score: 2000,
+      matchedFields: ["document"],
+      commentSnippet: null,
+      commentId: null,
+      documentSnippet: null,
+      documentTitle: null,
+      documentKey: null,
+    };
+
+    const { result: enriched, queries } = await captureClientQueries(db, () =>
+      enrichIssueSnippets(db, company.id, [row], parsedSearch),
+    );
+
+    expect(queries).toHaveLength(1);
+    expect(enriched[0]!.documentSnippet).not.toBeNull();
+    expect(enriched[0]!.documentSnippet!.length).toBeLessThanOrEqual(4096);
+
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const actualSnippet = createSnippet(
+      "document",
+      "Bracket Notes",
+      `Bracket Notes ${enriched[0]!.documentSnippet}`,
+      terms,
+    );
+    const expectedSnippet = createSnippet(
+      "document",
+      "Bracket Notes",
+      `Bracket Notes ${longDocBody}`,
+      terms,
+    );
+    expect(actualSnippet).toEqual(expectedSnippet);
+  });
+
+  it("falls back to full body when a parenthesized >1,024-char link destination crosses the left window boundary", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 10, "Parenthesized URL task");
+
+    const urlPadding = "a".repeat(1100);
+    const trailingProse = "regular prose context ".repeat(160);
+    const longDocBody = `Leading intro before link. [docs](https://example.com/${urlPadding}/wiki_(bar)/paren_url_needle) ${trailingProse}Visible paren_url_needle in prose.`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Paren URL Doc",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "paren-url",
+    });
+
+    const queryText = "paren_url_needle";
+    const parsedSearch = parseTaskSearch(queryText);
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "Paren URL Doc",
+      `Paren URL Doc ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+  });
 });

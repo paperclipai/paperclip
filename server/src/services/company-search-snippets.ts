@@ -14,6 +14,8 @@ const SNIPPET_SQL_BEFORE_CHARS = 1024;
 const SNIPPET_SQL_WINDOW_CHARS = 3072;
 const MARKDOWN_IMAGE_PATTERN = /!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/;
 const SQL_MARKDOWN_IMAGE_PATTERN = '!\\[[^]]*\\]\\([[:space:]]*([^)[:space:]]+)(?:[[:space:]]+"[^"]*")?[[:space:]]*\\)';
+const SQL_CLIPPED_LEFT_MARKDOWN_PATTERN = '(\\[[^]]*\\]\\([^)]*$|\\[[^]]*$|```)';
+const CLIPPED_RIGHT_MARKDOWN_PATTERN = /\[[^\]]*\]\([^)]*$|\[[^\]]*$/;
 
 export type IssueSearchRow = {
   id: string;
@@ -169,37 +171,9 @@ function sqlRankCoverageExpr(
   )})::int`;
 }
 
-function hasClippedMarkdownBoundary(
-  rawWindow: string,
-  truncatedLeft: boolean,
-  truncatedRight: boolean,
-): boolean {
-  if (truncatedLeft) {
-    const firstCloseLink = rawWindow.indexOf("](");
-    const firstOpenBracket = rawWindow.indexOf("[");
-    if (firstCloseLink >= 0 && (firstOpenBracket < 0 || firstCloseLink < firstOpenBracket)) {
-      return true;
-    }
-    const firstCloseParen = rawWindow.indexOf(")");
-    const firstOpenParen = rawWindow.indexOf("(");
-    if (firstCloseParen >= 0 && (firstOpenParen < 0 || firstCloseParen < firstOpenParen)) {
-      return true;
-    }
-    if (rawWindow.includes("```")) return true;
-  }
-  if (truncatedRight) {
-    const lastOpenBracket = rawWindow.lastIndexOf("[");
-    const lastCloseParen = rawWindow.lastIndexOf(")");
-    if (lastOpenBracket >= 0 && lastOpenBracket > lastCloseParen) {
-      return true;
-    }
-    const lastCloseLink = rawWindow.lastIndexOf("](");
-    if (lastCloseLink >= 0 && lastCloseLink > lastCloseParen) {
-      return true;
-    }
-    if (rawWindow.includes("```")) return true;
-  }
-  return false;
+function hasClippedRightMarkdown(rawWindow: string, truncatedRight: boolean): boolean {
+  if (!truncatedRight) return false;
+  return CLIPPED_RIGHT_MARKDOWN_PATTERN.test(rawWindow) || rawWindow.includes("```");
 }
 
 function needsFullBodyFallback(
@@ -207,11 +181,12 @@ function needsFullBodyFallback(
   combinedSource: string | null,
   truncatedLeft: boolean,
   truncatedRight: boolean,
+  clippedLeftMarkdown: boolean,
   lowerTerms: string[],
 ): boolean {
   if (!truncatedLeft && !truncatedRight) return false;
   if (!rawWindow) return false;
-  if (hasClippedMarkdownBoundary(rawWindow, truncatedLeft, truncatedRight)) {
+  if (clippedLeftMarkdown || hasClippedRightMarkdown(rawWindow, truncatedRight)) {
     return true;
   }
   const cleaned = plainText(combinedSource);
@@ -248,6 +223,7 @@ function buildSnippetWinnerQuery(spec: {
   snippetAlias: string;
   truncatedLeftAlias: string;
   truncatedRightAlias: string;
+  clippedLeftAlias: string;
   coverageAlias: string;
   previewImageAlias: string;
   tokens: string[];
@@ -293,6 +269,11 @@ function buildSnippetWinnerQuery(spec: {
       END AS ${sql.identifier(spec.snippetAlias)},
       (bounded._text_body IS NOT NULL AND bounded._slice_start > 1) AS ${sql.identifier(spec.truncatedLeftAlias)},
       (bounded._text_body IS NOT NULL AND bounded._slice_start + ${SNIPPET_SQL_WINDOW_CHARS} - 1 < char_length(bounded._text_body)) AS ${sql.identifier(spec.truncatedRightAlias)},
+      (
+        bounded._text_body IS NOT NULL
+        AND bounded._slice_start > 1
+        AND left(bounded._text_body, bounded._slice_start - 1) ~ ${SQL_CLIPPED_LEFT_MARKDOWN_PATTERN}
+      ) AS ${sql.identifier(spec.clippedLeftAlias)},
       ${sqlSubstringCoverageExpr(spec.coverageTextExpr, spec.tokens)} AS ${sql.identifier(spec.coverageAlias)},
       ${sqlPreviewImageUrlExpr(spec.boundedBodyCol)} AS ${sql.identifier(spec.previewImageAlias)}
     FROM bounded
@@ -347,6 +328,7 @@ export function buildCommentSnippetQuery(
     snippetAlias: "commentSnippet",
     truncatedLeftAlias: "commentSnippetTruncatedLeft",
     truncatedRightAlias: "commentSnippetTruncatedRight",
+    clippedLeftAlias: "commentSnippetClippedLeft",
     coverageAlias: "commentTokenCoverage",
     previewImageAlias: "commentPreviewImageUrl",
     tokens: taskSearch.tokens,
@@ -420,6 +402,7 @@ export function buildDocumentSnippetQuery(
     snippetAlias: "documentSnippet",
     truncatedLeftAlias: "documentSnippetTruncatedLeft",
     truncatedRightAlias: "documentSnippetTruncatedRight",
+    clippedLeftAlias: "documentSnippetClippedLeft",
     coverageAlias: "documentTokenCoverage",
     previewImageAlias: "documentPreviewImageUrl",
     tokens: taskSearch.tokens,
@@ -458,6 +441,7 @@ export async function enrichIssueSnippets(
           commentSnippet: string | null;
           commentSnippetTruncatedLeft: boolean;
           commentSnippetTruncatedRight: boolean;
+          commentSnippetClippedLeft: boolean;
           commentTokenCoverage: number | null;
           commentPreviewImageUrl: string | null;
         }>>)
@@ -471,6 +455,7 @@ export async function enrichIssueSnippets(
           documentSnippet: string | null;
           documentSnippetTruncatedLeft: boolean;
           documentSnippetTruncatedRight: boolean;
+          documentSnippetClippedLeft: boolean;
           documentTokenCoverage: number | null;
           documentPreviewImageUrl: string | null;
         }>>)
@@ -485,6 +470,7 @@ export async function enrichIssueSnippets(
         row.commentSnippet,
         row.commentSnippetTruncatedLeft,
         row.commentSnippetTruncatedRight,
+        row.commentSnippetClippedLeft,
         lowerTerms,
       ),
     )
@@ -497,6 +483,7 @@ export async function enrichIssueSnippets(
         [row.documentTitle, row.documentSnippet].filter(Boolean).join(" "),
         row.documentSnippetTruncatedLeft,
         row.documentSnippetTruncatedRight,
+        row.documentSnippetClippedLeft,
         lowerTerms,
       ),
     )
