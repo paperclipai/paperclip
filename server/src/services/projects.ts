@@ -453,17 +453,28 @@ async function loadProjectWorkspaceAttachments(
   });
 }
 
-/** Batch-load workspace refs for a set of projects. */
-async function attachWorkspaces(
+/** Hydrate project rows with goals and workspace attachments in parallel. */
+async function hydrateProjects(
   db: Db,
-  rows: ProjectWithGoals[],
+  rows: ProjectRow[],
   options: { workspaceProvider?: boolean } = {},
 ): Promise<ProjectWithGoals[]> {
   if (rows.length === 0) return [];
-  const attachments = await loadProjectWorkspaceAttachments(db, rows, options);
-  return rows.map((row, index) => ({
-    ...row,
-    ...attachments[index]!,
+  const [withGoals, workspaceAttachments] = await Promise.all([
+    attachGoals(db, rows),
+    loadProjectWorkspaceAttachments(
+      db,
+      rows.map((row) => ({
+        id: row.id,
+        companyId: row.companyId,
+        executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy),
+      })),
+      options,
+    ),
+  ]);
+  return withGoals.map((project, index) => ({
+    ...project,
+    ...workspaceAttachments[index]!,
   }));
 }
 
@@ -744,8 +755,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await syncGoalLinks(txDb, row.id, companyId, ids);
       }
       await recordResourceCreationEvent(txDb, companyId, "project", row.id);
-      const [withGoals] = await attachGoals(txDb, [row]);
-      const [enriched] = withGoals ? await attachWorkspaces(txDb, [withGoals]) : [];
+      const [enriched] = await hydrateProjects(txDb, [row]);
       return enriched!;
     });
   };
@@ -761,20 +771,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       .where(eq(projects.id, id))
       .then((rows) => rows[0] ?? null);
     if (!row) return null;
-    const executionWorkspacePolicy = parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy);
-    const [[withGoals], [workspaceAttachments]] = await Promise.all([
-      attachGoals(db, [row]),
-      loadProjectWorkspaceAttachments(
-        db,
-        [{ id: row.id, companyId: row.companyId, executionWorkspacePolicy }],
-        options,
-      ),
-    ]);
-    if (!withGoals || !workspaceAttachments) return null;
-    return {
-      ...withGoals,
-      ...workspaceAttachments,
-    };
+    const [hydrated] = await hydrateProjects(db, [row], options);
+    return hydrated ?? null;
   };
 
   return {
@@ -850,24 +848,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         .select()
         .from(projects)
         .where(and(eq(projects.companyId, companyId), inArray(projects.id, dedupedIds)));
-      if (rows.length === 0) return [];
-      const [withGoals, workspaceAttachments] = await Promise.all([
-        attachGoals(db, rows),
-        loadProjectWorkspaceAttachments(
-          db,
-          rows.map((row) => ({
-            id: row.id,
-            companyId: row.companyId,
-            executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy),
-          })),
-        ),
-      ]);
-      const byId = new Map(
-        withGoals.map((project, index) => [
-          project.id,
-          { ...project, ...workspaceAttachments[index]! },
-        ]),
-      );
+      const hydrated = await hydrateProjects(db, rows);
+      const byId = new Map(hydrated.map((project) => [project.id, project]));
       return dedupedIds.map((id) => byId.get(id)).filter((project): project is ProjectWithGoals => Boolean(project));
     },
 
@@ -1176,12 +1158,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await recordProjectLifecycleEvent(db, row.companyId, id, "archive");
       }
 
-      const executionWorkspacePolicy = parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy);
-      const [[withGoals], [workspaceAttachments]] = await Promise.all([
-        attachGoals(db, [row]),
-        loadProjectWorkspaceAttachments(db, [{ id: row.id, companyId: row.companyId, executionWorkspacePolicy }]),
-      ]);
-      return withGoals && workspaceAttachments ? { ...withGoals, ...workspaceAttachments } : null;
+      const [hydrated] = await hydrateProjects(db, [row]);
+      return hydrated ?? null;
     }),
 
     clearExecutionWorkspaceEnvironmentSelection: async (companyId: string, environmentId: string) => {

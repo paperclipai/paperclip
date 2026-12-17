@@ -6,9 +6,9 @@ import { queryKeys } from "@/lib/queryKeys";
 export const COMPANY_AGENTS_STALE_TIME_MS = 60_000;
 
 /**
- * Shared company agent roster query. Consumers across Inbox, Agents, and
- * pickers share one cache entry and avoid redundant `GET /agents` refetches on
- * route switches or window focus while `LiveUpdatesProvider` invalidates
+ * Shared company agent roster query used by Inbox and Agents so navigating
+ * between those pages reuses the warm cache entry with a 60s staleTime and
+ * AbortSignal forwarding while `LiveUpdatesProvider` invalidates
  * `queryKeys.agents.list(companyId)` on live agent events.
  */
 export function companyAgentsQuery(companyId: string) {
