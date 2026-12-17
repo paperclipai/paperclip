@@ -232,22 +232,32 @@ describe("AuditFeed infinite query stability", () => {
         ?.refetchOnWindowFocus,
     ).toBe(false);
 
-    // Simulate a window focus change; refetchOnWindowFocus: false + staleTime should prevent refetches.
-    await act(async () => {
-      focusManager.setFocused(false);
-      focusManager.setFocused(true);
+    await act(() => {
+      root.unmount();
     });
-    await flushReact();
+    await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />, client);
     expect(getSpy).toHaveBeenCalledTimes(1);
     expect(listAgentsMock).toHaveBeenCalledTimes(1);
     expect(listUserDirectoryMock).toHaveBeenCalledTimes(1);
     expect(getCurrentBoardAccessMock).toHaveBeenCalledTimes(1);
 
-    // Unmount and remount with the same QueryClient within staleTime: directory and feed stay cached.
-    await act(() => {
-      root.unmount();
+    await client.invalidateQueries({
+      queryKey: queryKeys.agents.list("company-1"),
+      refetchType: "none",
     });
-    await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />, client);
+    await client.invalidateQueries({
+      queryKey: queryKeys.access.companyUserDirectory("company-1"),
+      refetchType: "none",
+    });
+    await client.invalidateQueries({
+      queryKey: queryKeys.access.currentBoardAccess,
+      refetchType: "none",
+    });
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await flushReact();
     expect(getSpy).toHaveBeenCalledTimes(1);
     expect(listAgentsMock).toHaveBeenCalledTimes(1);
     expect(listUserDirectoryMock).toHaveBeenCalledTimes(1);
@@ -285,7 +295,6 @@ describe("AuditFeed infinite query stability", () => {
 
     expect(findLoadMoreButton()?.disabled).toBe(false);
 
-    // Start an active refetch of the feed while Load more is visible.
     let refetchPromise: Promise<void> | undefined;
     await act(async () => {
       refetchPromise = client.refetchQueries({
@@ -303,7 +312,6 @@ describe("AuditFeed infinite query stability", () => {
     expect(loadMoreDuringRefetch).toBeTruthy();
     expect(loadMoreDuringRefetch?.disabled).toBe(true);
 
-    // Clicking while disabled must not fire fetchNextPage or abort the in-flight refetch.
     await act(async () => {
       loadMoreDuringRefetch!.click();
     });
@@ -311,7 +319,6 @@ describe("AuditFeed infinite query stability", () => {
     expect(getSpy).toHaveBeenCalledTimes(2);
     expect(refetchSignal?.aborted).toBe(false);
 
-    // Once the refetch resolves, Load more re-enables and fetches cursor-2.
     await act(async () => {
       resolveRefetch?.({
         items: [sampleAuditAction("act-1")],
