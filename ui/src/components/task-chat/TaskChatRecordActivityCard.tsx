@@ -128,14 +128,16 @@ export function TaskChatRecordActivityCard({
     }
   })();
 
-  if (!item.supplementaryNotices || item.supplementaryNotices.length === 0) {
-    return primaryCard;
-  }
+  const supplementaryNotices = item.supplementaryNotices ?? [];
+  const hasSupplementaryNotices = supplementaryNotices.length > 0;
 
   return (
-    <div className="space-y-2" data-testid="chat-record-activity-group">
+    <div
+      className={hasSupplementaryNotices ? "space-y-2" : undefined}
+      data-testid={hasSupplementaryNotices ? "chat-record-activity-group" : undefined}
+    >
       {primaryCard}
-      {item.supplementaryNotices.map((supp, idx) =>
+      {supplementaryNotices.map((supp, idx) =>
         supp.variant === "redacted" ? (
           <RecordEdgeNoticeCard key={`redacted-${idx}`} notice={supp.notice} />
         ) : (

@@ -574,7 +574,6 @@ describe("useRecordActivityItems", () => {
       }),
     ]);
 
-    // Simulate clicking Retry on the failed record.
     failTemp = false;
     await act(async () => {
       await queryClient.refetchQueries({
@@ -583,7 +582,6 @@ describe("useRecordActivityItems", () => {
     });
     await flushMicrotasks(10);
 
-    // Recovered record joins the readable table; restricted notice stays without leaking details.
     expect(latestItems).toHaveLength(1);
     expect(latestItems[0]?.presentation.variant).toBe("table");
     if (latestItems[0]?.presentation.variant === "table") {

@@ -168,8 +168,6 @@ export function mergeBurstByRecord(
       if (r.mutation === "created") {
         existing.wasCreated = true;
       }
-      // Track archive and restore transitions chronologically so a restore after
-      // archive in the same burst ends as active (`created` or `updated`).
       if (r.archivedChange === true) {
         existing.mutation = "archived";
       } else if (r.archivedChange === false) {

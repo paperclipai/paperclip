@@ -477,4 +477,70 @@ describe("ChatRecordCards", () => {
       queryKey: queryKeys.records.detail("comp-1", "rec-failed-1"),
     });
   });
+
+  it("preserves primary card local state when supplementary notices clear after retry", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const baseItem = {
+      id: "record-activity:run:run-2:evt-1",
+      kind: "record_activity" as const,
+      timestamp: "2026-12-16T01:00:00.000Z",
+      presentation: {
+        variant: "table" as const,
+        database: DB,
+        columns: COLUMNS,
+        rows: ROWS,
+        totalCount: 5,
+        headline: "Created 5 deliverables",
+        chipLabel: "+5 created",
+        chipCssVar: "--status-task-done",
+        showMutationBadge: false,
+      },
+    };
+
+    const el = mount(
+      <QueryClientProvider client={queryClient}>
+        <TaskChatRecordActivityCard
+          companyId="comp-1"
+          item={{
+            ...baseItem,
+            supplementaryNotices: [
+              {
+                variant: "error",
+                recordIds: ["rec-failed-6"],
+                notice: {
+                  kind: "error",
+                  databasePath: "marketing/deliverables",
+                  message: "Couldn’t load record",
+                  detail: "Temporary 503 error",
+                },
+              },
+            ],
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(el.textContent).toContain("Showing 4 of 5");
+    const expandButton = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Show 1 more"),
+    );
+    expect(expandButton).toBeDefined();
+    act(() => {
+      expandButton!.click();
+    });
+    expect(el.textContent).toContain("Showing 5 of 5");
+
+    act(() => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <TaskChatRecordActivityCard companyId="comp-1" item={baseItem} />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(el.querySelector('[data-testid="chat-record-edge-error"]')).toBeNull();
+    expect(el.textContent).toContain("Showing 5 of 5");
+  });
 });

@@ -838,6 +838,8 @@ describe("record-activity-items", () => {
       new Map([[rec1.id, rec1]]),
       new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
     );
+    expect(updatedItems).toHaveLength(1);
+    expect(updatedItems[0]?.presentation.variant).toBe("updated");
     if (updatedItems[0]?.presentation.variant === "updated") {
       expect(updatedItems[0].presentation.diffs[0]?.after?.text).toBe("X / Twitter, opt-legacy");
     }
@@ -853,6 +855,8 @@ describe("record-activity-items", () => {
       ]),
       new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
     );
+    expect(tableItems).toHaveLength(1);
+    expect(tableItems[0]?.presentation.variant).toBe("table");
     if (tableItems[0]?.presentation.variant === "table") {
       expect(tableItems[0].presentation.rows[0]?.cells.channels?.text).toBe("X / Twitter, opt-legacy");
       expect(tableItems[0].presentation.rows[1]?.cells.channels?.text).toBe("opt-legacy");
@@ -969,7 +973,6 @@ describe("record-activity-items", () => {
       },
     );
     expect(items).toHaveLength(1);
-    // Primary card reflects only the 1 readable record (not falsely counting the failed one).
     expect(items[0]?.presentation.variant).toBe("single");
     if (items[0]?.presentation.variant === "single") {
       expect(items[0].presentation.record.id).toBe("rec-ok-1");

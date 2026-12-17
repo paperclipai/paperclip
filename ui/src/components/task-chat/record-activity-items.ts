@@ -498,7 +498,6 @@ function buildReadablePresentation(
   hydrated: readonly { entry: MergedRecordMutation; record: CompanyRecordDetail }[],
   databasesById: ReadonlyMap<string, RecordDatabaseDetail>,
 ): TaskChatRecordActivityPresentation {
-  // 1. All archived -> CleanupArchiveCard (requires hydrated items)
   if (hydrated.length > 0 && readableEntries.every((entry) => entry.mutation === "archived")) {
     return {
       variant: "cleanup",
@@ -518,7 +517,6 @@ function buildReadablePresentation(
     };
   }
 
-  // 2. Single record -> SingleRecordCard (created) or UpdatedRecordDiffCard (updated)
   if (readableEntries.length === 1 && hydrated.length === 1) {
     const { entry, record } = hydrated[0]!;
     const db = databasesById.get(record.databaseId);
@@ -540,8 +538,6 @@ function buildReadablePresentation(
     };
   }
 
-  // 3. Multiple records (or unhydrated limited-preview records): group by database
-  // so totals remain accurate even when a large burst exceeds the hydration cap.
   const hydratedByDb = new Map<
     string,
     Array<{ entry: MergedRecordMutation; record: CompanyRecordDetail }>
@@ -608,7 +604,6 @@ function buildReadablePresentation(
     };
   }
 
-  // 4. Multiple databases (or 0-hydrated limited-preview batch) -> BulkMutationSummaryCard
   const groups: ChatRecordBulkGroup[] = Array.from(allEntriesByDb.entries()).map(
     ([dbId, allEntries]) => {
       const pairs = hydratedByDb.get(dbId) ?? [];
@@ -681,7 +676,6 @@ export function buildRecordActivityItems(
       ? `record-activity:run:${burst[0]!.runId}:${burst[0]!.eventId}`
       : `record-activity:event:${burst[0]!.eventId}`;
 
-    // Partition explicitly into redacted, hydrated, failed, omitted (>cap), and pending.
     const hydrated: Array<{ entry: MergedRecordMutation; record: CompanyRecordDetail }> = [];
     const redacted: MergedRecordMutation[] = [];
     const failedEntries: MergedRecordMutation[] = [];
@@ -710,14 +704,10 @@ export function buildRecordActivityItems(
       }
     }
 
-    // If nothing has hydrated yet and non-redacted reads are still in flight,
-    // wait until they settle before showing an error or fallback summary.
     if (hydrated.length === 0 && pendingEntries.length > 0) {
       continue;
     }
 
-    // Readable entries for the primary card: hydrated + omitted (+ any unhydrated
-    // entries when callers don't pass omittedRecordIds explicitly).
     const readableEntries: MergedRecordMutation[] =
       hydrated.length > 0
         ? [...hydrated.map((pair) => pair.entry), ...omittedEntries, ...pendingEntries]
