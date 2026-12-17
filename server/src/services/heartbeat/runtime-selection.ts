@@ -1189,11 +1189,21 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         })),
       ]);
+      const clearStaleSessionIdBefore =
+        !lockedProfile.nativeExecutionInput &&
+        nativeResumeCheckpoint === null &&
+        lockedProfile.sessionCheckpoint == null &&
+        lockedRun.processPid === null &&
+        lockedRun.processGroupId === null &&
+        lockedRun.processStartedAt === null &&
+        lockedRun.sessionIdAfter === null &&
+        !nativeBootstrapHasProviderEvidence;
       await Promise.all([
         measureRunPhase("runtime_selection.run_write", () => tx
           .update(heartbeatRuns)
           .set({
             runtimeMode: "native",
+            ...(clearStaleSessionIdBefore ? { sessionIdBefore: null } : {}),
             legacyProcessSettlement: null,
             controllerBootId: null,
             controllerLeaseExpiresAt: null,

@@ -1855,6 +1855,10 @@ export async function claimNativeRestartRecoveries(input: {
       const continuedSessionOnly = hasCheckpoint && checkpointIdentityMatches && providerEvents.length === 0
         && !pendingInheritedRequests && checkpointRecord.activeTurnId == null && checkpointRecord.semanticResult == null
         && checkpointRecord.terminal == null;
+      // A run admitted to start a fresh native session (no checkpoint and no
+      // provider evidence) may still carry queue-time sessionIdBefore from
+      // agentTaskSessions when rebindNativeSessionCheckpoint declined to resume.
+      const unlaunchedFreshSession = !hasCheckpoint && !hasProviderEvidence;
       // Admission of a continued-session follow-up records the previous turn's
       // provider session as sessionIdBefore and rebinds that turn's checkpoint
       // to this run. Before any executor claims the run, both are inherited,
@@ -1876,14 +1880,14 @@ export async function claimNativeRestartRecoveries(input: {
         (!row.coordinator.leaseExpiresAt || row.coordinator.leaseExpiresAt <= now) &&
         !row.coordinator.failureDetail?.successorRunId &&
         (inheritedRunnerIdentity || (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt)) &&
-        (!row.run.sessionIdBefore || unclaimedContinuedSessionCandidate) &&
+        (!row.run.sessionIdBefore || unclaimedContinuedSessionCandidate || unlaunchedFreshSession) &&
         !row.run.sessionIdAfter &&
         Boolean(row.run.nativeSessionId && row.run.runnerInstanceId) &&
         (!hasCheckpoint || inheritedCheckpointOnly) &&
         (!hasProviderEvidence || inheritedCheckpointOnly);
       // Only a session that a settled earlier run of this session saved is
       // inherited; any other carried session keeps its existing recovery decision.
-      if (unclaimedBootstrap && row.run.sessionIdBefore) {
+      if (unclaimedBootstrap && row.run.sessionIdBefore && !unlaunchedFreshSession) {
         unclaimedBootstrap = await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId);
       }
       if (unclaimedBootstrap) {
@@ -1925,11 +1929,12 @@ export async function claimNativeRestartRecoveries(input: {
         && !row.coordinator.failureDetail?.successorRunId
         && ((row.coordinator.attempt === 0 && inheritedRunnerIdentity)
           || (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt))
-        && (!row.run.sessionIdBefore || (row.coordinator.attempt === 0 ? unlaunchedContinuedSession : continuedSessionOnly))
+        && (!row.run.sessionIdBefore || unlaunchedFreshSession
+          || (row.coordinator.attempt === 0 ? unlaunchedContinuedSession : continuedSessionOnly))
         && !row.run.sessionIdAfter
         && Boolean(row.run.nativeSessionId && row.run.runnerInstanceId)
         && ((row.coordinator.attempt === 0 ? unlaunchedContinuedSession : continuedSessionOnly)
-          || (!hasCheckpoint && !hasProviderEvidence))
+          || unlaunchedFreshSession)
         && !(await hasNativeExecutionStartEvidence(tx, row.run));
       // A settled retry starts new work, so it needs the same current
       // admission as the resumption reconciler: task pause, agent status,
@@ -1954,7 +1959,7 @@ export async function claimNativeRestartRecoveries(input: {
             && settledFailure?.runnerExitConfirmed === true))
         && settledFailure?.providerSessionEstablished === false && settledFailure?.providerEventsExist === false
         && settledFailure?.checkpointExists === false && !settledFailure?.successorRunId
-        && !row.run.sessionIdBefore && !row.run.sessionIdAfter
+        && (!row.run.sessionIdBefore || unlaunchedFreshSession) && !row.run.sessionIdAfter
         && Boolean(row.run.nativeSessionId && row.run.runnerInstanceId)
         && !hasCheckpoint && !hasProviderEvidence
         // Fresh evidence wins over the saved failure: any event the runner or
@@ -1987,7 +1992,7 @@ export async function claimNativeRestartRecoveries(input: {
         && bootstrapRestartWatermark !== null
         && providerEvents.length === 0 && (!hasCheckpoint || continuedSessionOnly)
         && (inheritedRunnerIdentity || (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt))
-        && (!row.run.sessionIdBefore || continuedSessionOnly) && !row.run.sessionIdAfter
+        && (!row.run.sessionIdBefore || unlaunchedFreshSession || continuedSessionOnly) && !row.run.sessionIdAfter
         && Boolean(row.run.nativeSessionId && row.run.runnerInstanceId)
         && !(await nativeExecutionStartedSince(tx, row.run.id, bootstrapRestartWatermark))
         && !(await hasNativeRunEvent(tx, row.run, PROCESS_IDENTITY_RECORDED));
@@ -2045,7 +2050,7 @@ export async function claimNativeRestartRecoveries(input: {
         // A follow-up may carry its predecessor's settled runner identity and
         // session; neither is this run's runner or provider work.
         && (inheritedRunnerIdentity || (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt))
-        && (!row.run.sessionIdBefore || continuedSessionOnly) && !row.run.sessionIdAfter
+        && (!row.run.sessionIdBefore || unlaunchedFreshSession || continuedSessionOnly) && !row.run.sessionIdAfter
         && Boolean(row.run.nativeSessionId && row.run.runnerInstanceId)
         && !(await hasNativeRunnerOriginatedEvidence(tx, row.run))
         && !(await hasNativeRunEvent(tx, row.run, PROCESS_IDENTITY_RECORDED));

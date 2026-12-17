@@ -1321,4 +1321,73 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await coordinators(f.run.id)).toHaveLength(1);
   });
 
+  it("clears queue-time sessionIdBefore when starting a fresh native session without a rebound checkpoint", async () => {
+    const { input, run, agent, issue } = await fixture();
+    const priorSessionId = randomUUID();
+    const priorProviderSession = "ses_d7c42404dffe2BNLenXCwr36EQ";
+    const prior = await selectHeartbeatRuntime(db, input);
+    if (!prior.selected || !prior.nativeExecution) throw new Error("Expected prior native selection");
+    const priorInput = {
+      ...prior.nativeExecution,
+      session: { ...prior.nativeExecution.session, normalizedSessionId: priorSessionId },
+    };
+    const priorProfile = (await read(run.id)).runnerProfileJson;
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "native_restart_recovery_blocked",
+      nativeSessionId: priorSessionId,
+      sessionIdAfter: priorProviderSession,
+      runnerProfileJson: {
+        ...priorProfile,
+        nativeExecutionInput: priorInput,
+        sessionCheckpoint: {
+          backendKind: "runner",
+          driverKind: "codex_app_server",
+          sessionId: priorProviderSession,
+          providerSessionId: priorProviderSession,
+          identity: { ...priorInput.binding, sessionId: priorSessionId },
+        },
+      },
+    }).where(eq(heartbeatRuns.id, run.id));
+
+    const [freshRun] = await db.insert(heartbeatRuns).values({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      scopeKind: "issue",
+      status: "running",
+      sessionIdBefore: priorProviderSession,
+      createdAt: new Date(run.createdAt.getTime() + 1000),
+    }).returning();
+    input.run = freshRun!;
+    input.session.taskResumeSessionId = priorSessionId;
+    const selected = await selectHeartbeatRuntime(db, input);
+    expect(selected.selected).toBe(true);
+    const savedFresh = await read(freshRun!.id);
+    expect(savedFresh.nativeSessionId).not.toBe(priorSessionId);
+    expect(savedFresh.runnerProfileJson?.sessionCheckpoint).toBeUndefined();
+    expect(savedFresh.sessionIdBefore).toBeNull();
+
+    // Sibling success path: when the prior run is compatible and its checkpoint
+    // rebinds, sessionIdBefore is preserved.
+    await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null }).where(eq(heartbeatRuns.id, run.id));
+    const [resumedRun] = await db.insert(heartbeatRuns).values({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      scopeKind: "issue",
+      status: "running",
+      sessionIdBefore: priorProviderSession,
+      createdAt: new Date(run.createdAt.getTime() + 2000),
+    }).returning();
+    input.run = resumedRun!;
+    input.session.taskResumeSessionId = priorSessionId;
+    const resumed = await selectHeartbeatRuntime(db, input);
+    expect(resumed.selected).toBe(true);
+    const savedResumed = await read(resumedRun!.id);
+    expect(savedResumed.nativeSessionId).toBe(priorSessionId);
+    expect(savedResumed.runnerProfileJson?.sessionCheckpoint).toBeDefined();
+    expect(savedResumed.sessionIdBefore).toBe(priorProviderSession);
+  });
+
 });
