@@ -367,7 +367,7 @@ describe("task navigation prefetch", () => {
   });
 
   describe("isColdIssueChat", () => {
-    it("is true when no verified in-session chat history is cached, and false once cached under any alias even if stale or invalidated", () => {
+    it("is true when chat history is absent or only partially cached, and false once all five history keys are verified in-session under any alias", () => {
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const issue = createIssue();
       try {
@@ -379,8 +379,15 @@ describe("task navigation prefetch", () => {
         });
         expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(true);
 
-        // Once verified in-session chat history exists under either alias, avoid redundant chat-bootstrap.
+        // Partial in-session cache (only 2 of 5 history keys) remains cold so chat-bootstrap fills the rest in one request.
         client.setQueryData(recentIssueActivityQueryKey(issue.id), [], { updatedAt: 1 });
+        client.setQueryData(queryKeys.issues.liveRuns(issue.id), [], { updatedAt: 1 });
+        expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(true);
+
+        // Once all five verified in-session chat history keys exist under an alias, avoid redundant chat-bootstrap.
+        client.setQueryData(recentIssueRunWindowQueryKey(issue.id), { runs: [], hasEarlierRuns: false }, { updatedAt: 1 });
+        client.setQueryData(queryKeys.issues.interactions(issue.id), [], { updatedAt: 1 });
+        client.setQueryData(queryKeys.issues.attachments(issue.id), [], { updatedAt: 1 });
         expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(false);
         expect(isColdIssueChat(client, [issue.identifier, issue.id])).toBe(false);
 

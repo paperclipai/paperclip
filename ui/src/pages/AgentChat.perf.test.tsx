@@ -1322,8 +1322,11 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     client.setQueryData(queryKeys.agents.list(COMPANY_ID), [agentA, agentB]);
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [chatA, chatB]);
 
-    // Simulate chatA already loaded earlier in this session (stale timestamp = 1, >30s old).
+    // Simulate chatA already loaded earlier in this session (all 5 history keys cached with stale timestamp = 1, >30s old).
     client.setQueryData([...queryKeys.issues.activity(chatA.id), "recent"], [], { updatedAt: 1 });
+    client.setQueryData([...queryKeys.issues.runs(chatA.id), "recent-window"], { runs: [], hasEarlierRuns: false }, { updatedAt: 1 });
+    client.setQueryData(queryKeys.issues.interactions(chatA.id), [], { updatedAt: 1 });
+    client.setQueryData(queryKeys.issues.attachments(chatA.id), [], { updatedAt: 1 });
     client.setQueryData(queryKeys.issues.liveRuns(chatA.id), [], { updatedAt: 1 });
 
     await act(async () => {

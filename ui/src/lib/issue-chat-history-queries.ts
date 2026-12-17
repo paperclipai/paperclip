@@ -49,6 +49,21 @@ export function recentIssueRunWindowQueryKey(issueRef: string) {
   return [...queryKeys.issues.runs(issueRef), "recent-window"] as const;
 }
 
+/**
+ * The five per-task chat-history reads that `chat-bootstrap` seeds alongside
+ * core issue and recent comments. Shared across bootstrap freshness, cold-chat
+ * gating, and navigation prefetch so they never drift.
+ */
+export function chatHistoryReadKeys(issueRef: string) {
+  return [
+    recentIssueActivityQueryKey(issueRef),
+    recentIssueRunWindowQueryKey(issueRef),
+    queryKeys.issues.interactions(issueRef),
+    queryKeys.issues.attachments(issueRef),
+    queryKeys.issues.liveRuns(issueRef),
+  ] as const;
+}
+
 /** Base key of the batched input facts for the comments in the chat window. */
 export function issueCommentInputFactsQueryKey(issueRef: string) {
   return ["issues", "comment-inputs", issueRef] as const;
@@ -142,25 +157,24 @@ export async function fetchRecentIssueRunWindow(
       );
   let previous = previousWindow?.runs ?? [];
   let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
+  const previousKnown = [...previous, ...previousOmitted];
   let reconciledFullHistory = false;
-  if (previous.some((run) =>
+  if (previousKnown.some((run) =>
     (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
   )) {
     // After a reconnect, several turns may have completed beyond the small
-    // window. Reconcile watched runs once against authoritative summaries.
+    // window. Reconcile watched runs (including bounded omitted recent runs)
+    // once against authoritative summaries.
+    const reconciledIds = [...new Set([...previousKnown.map(run => run.runId), ...recent.map(run => run.runId)])];
     recent = options.conversationMode
       ? await (requestOptions
-          ? activityApi.runsByIdsForIssue(issueRef, [...new Set([...previous.map(run => run.runId), ...recent.map(run => run.runId)])], requestOptions)
-          : activityApi.runsByIdsForIssue(issueRef, [...new Set([...previous.map(run => run.runId), ...recent.map(run => run.runId)])]))
+          ? activityApi.runsByIdsForIssue(issueRef, reconciledIds, requestOptions)
+          : activityApi.runsByIdsForIssue(issueRef, reconciledIds))
       : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
     reconciledFullHistory = true;
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
-    // Only drop omitted runs when we fetched the full authoritative run list;
-    // conversation-mode reconciliation queries only `previous` + `recent` ids.
-    if (!options.conversationMode) {
-      previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));
-    }
+    previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));
   }
   return buildRecentIssueRunWindow(
     recent,
