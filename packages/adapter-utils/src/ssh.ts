@@ -2268,8 +2268,9 @@ const SSH_WORKSPACE_PATH_UNAVAILABLE_EXIT = 73;
  * The remote script that creates and enters the workspace path. It runs under
  * LC_ALL=C, so `mkdir` reports its reason in stable English on glibc, musl and
  * BSD hosts. It marks the failure only when the path itself is unusable for the
- * SSH user: `mkdir` refuses it for permission, a read-only file system or a
- * file in its place, or `cd` cannot enter an existing path that is not a
+ * SSH user: `mkdir` refuses it for permission (including a protected macOS
+ * folder or an immutable Linux folder), a read-only file system or a file in
+ * its place, or `cd` cannot enter an existing path that is not a
  * searchable folder (dash's `cd` names no reason). Any other failure, such as
  * an I/O error, a stale mount or a full disk, exits 1 without the marker and
  * stays an unexpected setup failure.
@@ -2282,7 +2283,7 @@ export function buildSshWorkspaceProbeCommand(remoteWorkspacePath: string): stri
     'if ! refusal=$(mkdir -p "$workspace" 2>&1); then',
     '  printf \'%s\\n\' "$refusal" >&2',
     '  case $refusal in',
-    `    *"Permission denied"*|*"Read-only file system"*|*"Not a directory"*|*"File exists"*) ${mark} ;;`,
+    `    *"Permission denied"*|*"Operation not permitted"*|*"Read-only file system"*|*"Not a directory"*|*"File exists"*) ${mark} ;;`,
     "  esac",
     "  exit 1",
     "fi",

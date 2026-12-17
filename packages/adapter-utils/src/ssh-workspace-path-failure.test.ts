@@ -107,7 +107,10 @@ describe("readSshWorkspacePathRefusal", () => {
   it.each([
     "mkdir: /srv/paperclip: Permission denied",
     "mkdir: /srv/paperclip/workspace: Read-only file system",
-  ])("recognizes the BSD and macOS spelling of a refusal: %j", async (stderr) => {
+    // A protected macOS folder or an immutable Linux folder refuses with EPERM.
+    "mkdir: /Users/coder/Documents/workspace: Operation not permitted",
+    "mkdir: cannot create directory '/srv/paperclip/workspace': Operation not permitted",
+  ])("recognizes a permission or read-only refusal in BSD, macOS or GNU spelling: %j", async (stderr) => {
     expect(readSshWorkspacePathRefusal(await probeWithFailingMkdir(stderr))).toBe(stderr);
   });
 
