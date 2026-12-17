@@ -943,6 +943,169 @@ function researchSources(
   });
 }
 
+function codexDelegationStatus(
+  raw: string,
+  fallback: "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed",
+): "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed" {
+  switch (raw) {
+    case "completed":
+    case "done":
+    case "succeeded":
+      return "completed";
+    case "failed":
+    case "error":
+      return "failed";
+    case "cancelled":
+    case "interrupted":
+      return "interrupted";
+    case "closed":
+      return "closed";
+    case "waiting":
+      return "waiting";
+    case "inProgress":
+    case "in_progress":
+    case "running":
+    case "pending":
+    case "started":
+      return "running";
+    default:
+      return fallback;
+  }
+}
+
+function codexAgentPathSummary(agentPath: string): {
+  role: string | null;
+  summary: string | null;
+} {
+  const cleaned = agentPath
+    .trim()
+    .replace(/^\/root\//, "")
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "");
+  if (!cleaned) return { role: null, summary: null };
+  const segments = cleaned.split("/").filter(Boolean);
+  const last = segments.at(-1) ?? cleaned;
+  return {
+    role: last.slice(0, 160) || null,
+    summary: cleaned.slice(0, 4000) || null,
+  };
+}
+
+function codexDelegationEvent(
+  item: Record<string, unknown>,
+  itemId: string,
+  completed: boolean,
+): CanonicalProviderEvent {
+  if (text(item.type) === "subAgentActivity") {
+    const agentThreadId = text(item.agentThreadId);
+    const delegationId = safeId(agentThreadId, itemId);
+    const childStatus = codexDelegationStatus(
+      text(item.kind),
+      completed ? "completed" : "running",
+    );
+    const eventType =
+      childStatus === "running"
+        ? "delegation.started"
+        : childStatus === "waiting"
+          ? "delegation.updated"
+          : "delegation.completed";
+    const { role, summary: pathSummary } = codexAgentPathSummary(text(item.agentPath));
+    const promptText = text(item.prompt).slice(0, 4000) || null;
+    const summary =
+      (text(item.summary) || pathSummary || promptText || role)?.slice(0, 4000) ?? null;
+    const model = text(item.model).slice(0, 240) || null;
+    const activitySummary =
+      text(item.activitySummary, text(item.message)).slice(0, 4000) || null;
+    const resultText = text(item.result).slice(0, 4000) || null;
+    const children = agentThreadId
+      ? [
+          {
+            childId: delegationId,
+            role,
+            model,
+            status: childStatus,
+            summary,
+            activitySummary,
+            ...(promptText ? { prompt: promptText } : {}),
+            ...(resultText ? { result: resultText } : {}),
+          },
+        ]
+      : [];
+    return {
+      eventType,
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId,
+        action: "spawn",
+        status: childStatus,
+        children,
+      },
+      itemId: delegationId,
+    };
+  }
+
+  const tool = text(item.tool, "spawnAgent");
+  const action =
+    tool === "sendInput"
+      ? "message"
+      : tool === "resumeAgent"
+        ? "resume"
+        : tool === "closeAgent"
+          ? "close"
+          : tool === "wait"
+            ? "wait"
+            : "spawn";
+  const status = codexDelegationStatus(
+    text(item.status),
+    completed ? "completed" : "running",
+  );
+  const itemPrompt = text(item.prompt).slice(0, 4000) || null;
+  const itemModel = text(item.model).slice(0, 240) || null;
+  const agentsStates = record(item.agentsStates);
+  const childIds: string[] = [];
+  const seen = new Set<string>();
+  const pushChildId = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed) || childIds.length >= 64) return;
+    seen.add(trimmed);
+    childIds.push(trimmed);
+  };
+  if (Array.isArray(item.receiverThreadIds)) {
+    for (const id of item.receiverThreadIds) pushChildId(id);
+  }
+  for (const id of Object.keys(agentsStates)) pushChildId(id);
+
+  const children = childIds.map((rawId) => {
+    const state = record(agentsStates[rawId]);
+    const childStatus = codexDelegationStatus(text(state.status), status);
+    const resultText = text(state.result).slice(0, 4000) || null;
+    return {
+      childId: safeId(rawId, "codex-child"),
+      role: text(state.role, text(state.nickname)).slice(0, 160) || null,
+      model: text(state.model, itemModel ?? "").slice(0, 240) || null,
+      status: childStatus,
+      summary: text(state.summary, itemPrompt ?? "").slice(0, 4000) || null,
+      activitySummary:
+        text(state.activitySummary, text(state.message)).slice(0, 4000) || null,
+      ...(itemPrompt ? { prompt: itemPrompt } : {}),
+      ...(resultText ? { result: resultText } : {}),
+    };
+  });
+
+  return {
+    eventType: completed ? "delegation.completed" : "delegation.started",
+    payload: {
+      schema: "paperclip.delegation.v1",
+      delegationId: itemId,
+      action,
+      status,
+      children,
+    },
+    itemId,
+  };
+}
+
 /** Maps qualified Codex app-server notifications to bounded canonical PRP events. */
 export function canonicalProviderEventsFromCodex(
   method: string,
@@ -1144,23 +1307,7 @@ export function canonicalProviderEventsFromCodex(
     (method === "item/started" || completed) &&
     (type === "collabAgentToolCall" || type === "subAgentActivity")
   ) {
-    return [
-      {
-        eventType: completed ? "delegation.completed" : "delegation.started",
-        payload: {
-          schema: "paperclip.delegation.v1",
-          delegationId: itemId,
-          action: text(item.tool, "spawnAgent")
-            .replace("spawnAgent", "spawn")
-            .replace("sendInput", "message")
-            .replace("resumeAgent", "resume")
-            .replace("closeAgent", "close"),
-          status: completed ? "completed" : "running",
-          children: [],
-        },
-        itemId,
-      },
-    ];
+    return [codexDelegationEvent(item, itemId, completed)];
   }
   if (method === "model/rerouted") {
     return [
