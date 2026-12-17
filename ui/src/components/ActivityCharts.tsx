@@ -4,9 +4,11 @@ import type { DashboardRunActivityDay, HeartbeatRun } from "@paperclipai/shared"
 /* ---- Utilities ---- */
 
 export function getLast14Days(): string[] {
+  // Match the UTC keys used to group tasks and runs, even across local clock changes.
+  const now = new Date();
   return Array.from({ length: 14 }, (_, i) => {
-    const d = new Date();
-    d.setDate(d.getDate() - (13 - i));
+    const d = new Date(now);
+    d.setUTCDate(now.getUTCDate() - (13 - i));
     return d.toISOString().slice(0, 10);
   });
 }
