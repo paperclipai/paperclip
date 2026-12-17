@@ -1,0 +1,180 @@
+import { spawn } from "node:child_process";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describeUnwrittenFiles } from "./read-only-folders.js";
+import { captureDirectorySnapshot, mergeDirectoryWithBaseline, type DirectorySnapshot } from "./workspace-restore-merge.js";
+
+const isRestricted = process.platform !== "win32" && process.getuid?.() !== 0;
+
+describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
+  let root: string;
+  let local: string;
+  let incoming: string;
+  let baseline: DirectorySnapshot;
+  let notices: string[];
+  const put = async (directory: string, relative: string, text: string) => {
+    await fs.mkdir(path.dirname(path.join(directory, relative)), { recursive: true });
+    await fs.writeFile(path.join(directory, relative), text);
+  };
+  const read = (relative: string) => fs.readFile(path.join(local, relative), "utf8").catch((error: NodeJS.ErrnoException) => error.code);
+  const modeOf = async (file: string) => ((await fs.stat(file)).mode & 0o7777).toString(8);
+  const lock = (relative: string, mode = 0o555) => fs.chmod(path.join(local, relative), mode);
+  const restore = (options: { conflictPolicy?: "reject" } = {}) => mergeDirectoryWithBaseline({
+    baseline, sourceDir: incoming, targetDir: local, checkRepositories: true, onFilesNotWritten: (message) => { notices.push(message); }, ...options,
+  });
+  const journals = async () => (await fs.readdir(root, { recursive: true })).filter((name) => name.endsWith(".folders"));
+
+  beforeEach(async () => {
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "read-only-folders-")));
+    vi.stubEnv("PAPERCLIP_HOME", path.join(root, "home"));
+    [local, incoming] = ["local", "incoming"].map((name) => path.join(root, name)) as [string, string];
+    notices = [];
+    for (const name of ["a/locked/one", "a/locked/two", "a/locked/deep/three", "a/open", "z"]) await put(local, name, "before");
+    await fs.cp(local, incoming, { recursive: true });
+    await put(incoming, "z", "after");
+    baseline = await captureDirectorySnapshot(local, { exclude: [] });
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    for (const name of ["local/a/locked/deep", "local/a/locked", "local/a", "local", "outside"]) await fs.chmod(path.join(root, name), 0o755).catch(() => {});
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it.each([0o555, 0o500, 0o2555])("changes, adds and deletes files, and the permissions stay %o", async (mode) => {
+    await put(incoming, "a/locked/one", "after");
+    await put(incoming, "a/locked/new", "after");
+    await put(incoming, "a/locked/folder/new", "after");
+    await fs.rm(path.join(incoming, "a/locked/two"));
+    await lock("a/locked", mode);
+    const before = await modeOf(path.join(local, "a/locked"));
+    await restore();
+    expect(await Promise.all(["a/locked/one", "a/locked/new", "a/locked/folder/new", "a/locked/two", "z"].map(read))).toEqual(["after", "after", "after", "ENOENT", "after"]);
+    expect(await modeOf(path.join(local, "a/locked"))).toBe(before);
+    expect(notices).toEqual([]);
+    expect(await journals()).toEqual([]);
+  });
+
+  it.each(["", "a", "a/locked", "a/locked/deep"])("works when %j and all folders below it are read-only", async (top) => {
+    await put(incoming, "a/locked/deep/three", "after");
+    await put(incoming, "a/locked/one", "after");
+    const folders = ["a/locked/deep", "a/locked", "a", ""].filter((folder) => folder.startsWith(top));
+    for (const folder of folders) await lock(folder);
+    await restore();
+    expect(await Promise.all(["a/locked/deep/three", "a/locked/one", "z"].map(read))).toEqual(["after", "after", "after"]);
+    for (const folder of folders) expect(await modeOf(path.join(local, folder))).toBe("555");
+  });
+
+  it.each(["is deleted", "becomes a file", "becomes a link"])("works when a read-only folder %s", async (kind) => {
+    await fs.rm(path.join(incoming, "a/locked"), { recursive: true });
+    if (kind === "becomes a file") await put(incoming, "a/locked", "after");
+    if (kind === "becomes a link") await fs.symlink("open", path.join(incoming, "a/locked"));
+    for (const folder of ["a/locked/deep", "a/locked", "a"]) await lock(folder);
+    await restore();
+    expect(await read("a/locked")).toBe(kind === "is deleted" ? "ENOENT" : kind === "becomes a file" ? "after" : "before");
+    expect(await modeOf(path.join(local, "a"))).toBe("555");
+    expect(await read("z")).toBe("after");
+  });
+
+  it("does not open a folder that has no changes", async () => {
+    await put(incoming, "a/locked/deep/three", "after");
+    await lock("a/locked");
+    const open = vi.spyOn(fs, "open");
+    await restore();
+    expect(open.mock.calls.map(([file]) => String(file)).filter((file) => file.endsWith(".folders"))).toEqual([]);
+    expect(await read("a/locked/deep/three")).toBe("after");
+  });
+
+  it("notes the permissions once for many files in one folder", async () => {
+    for (let index = 0; index < 200; index += 1) await put(incoming, `a/locked/many-${index}`, "after");
+    await lock("a/locked");
+    const open = vi.spyOn(fs, "open");
+    await restore();
+    expect(open.mock.calls.map(([file]) => String(file)).filter((file) => file.endsWith(".folders"))).toHaveLength(1);
+    expect(await read("a/locked/many-199")).toBe("after");
+  });
+
+  it("never changes the permissions of a folder behind a link, names the file and restores the others", async () => {
+    await put(incoming, "a/locked/one", "after");
+    await put(root, "outside/one", "outside");
+    await fs.chmod(path.join(root, "outside"), 0o555);
+    await fs.rm(path.join(local, "a/locked"), { recursive: true });
+    await fs.symlink("../../outside", path.join(local, "a/locked"));
+    const chmod = vi.spyOn(fs, "chmod");
+    await restore();
+    expect(chmod.mock.calls.filter(([file]) => String(file).includes("outside"))).toEqual([]);
+    expect(await modeOf(path.join(root, "outside"))).toBe("555");
+    expect(await fs.readFile(path.join(root, "outside/one"), "utf8")).toBe("outside");
+    expect(await read("z")).toBe("after");
+    expect(notices).toEqual([expect.stringContaining('"a/locked/one"')]);
+  });
+
+  it.each([undefined, "reject"] as const)("keeps the other files when one cannot be written at all, but not in a strict restore (%s)", async (conflictPolicy) => {
+    for (const name of ["a/locked/one", "a/locked/two"]) await put(incoming, name, "after");
+    await lock("a/locked");
+    const rename = fs.rename;
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (String(to).endsWith("a/locked/one")) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      await rename(from, to);
+    });
+    const result = restore({ conflictPolicy });
+    if (conflictPolicy) await expect(result).rejects.toMatchObject({ code: "EPERM" });
+    else {
+      await result;
+      expect(await Promise.all(["a/locked/one", "a/locked/two", "z"].map(read))).toEqual(["before", "after", "after"]);
+      expect(notices).toEqual([expect.stringContaining('"a/locked/one". The local versions stay.')]);
+    }
+    expect(await modeOf(path.join(local, "a/locked"))).toBe("555");
+    expect((await fs.readdir(path.join(local, "a/locked"))).filter((name) => name.startsWith(".paperclip-merge-"))).toEqual([]);
+  });
+
+  it("puts the permissions back when the restore stops with another error", async () => {
+    await put(incoming, "a/locked/one", "after");
+    await lock("a/locked");
+    vi.spyOn(fs, "rename").mockRejectedValue(Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }));
+    await expect(restore()).rejects.toMatchObject({ code: "ENOSPC" });
+    expect(await modeOf(path.join(local, "a/locked"))).toBe("555");
+    expect(await journals()).toEqual([]);
+  });
+
+  it.each(["the same changes", "no changes"])("puts the permissions back after a crash, in the next restore with %s", async (next) => {
+    await put(incoming, "a/locked/one", "after");
+    await lock("a/locked");
+    const script = path.join(root, "crash.mts");
+    await fs.writeFile(script, `
+      import { promises as fs } from "node:fs";
+      const { captureDirectorySnapshot, mergeDirectoryWithBaseline } = await import(${JSON.stringify(fileURLToPath(new URL("./workspace-restore-merge.ts", import.meta.url)))});
+      const baseline = await captureDirectorySnapshot(${JSON.stringify(local)}, { exclude: [] });
+      const rename = fs.rename;
+      fs.rename = async (from, to) => { if (String(to).endsWith("a/locked/one")) process.kill(process.pid, "SIGKILL"); await rename(from, to); };
+      await mergeDirectoryWithBaseline({ baseline, sourceDir: ${JSON.stringify(incoming)}, targetDir: ${JSON.stringify(local)}, checkRepositories: true });
+    `);
+    const signal = await new Promise((resolve) => {
+      spawn(process.execPath, ["--import", import.meta.resolve("tsx"), script], { stdio: "inherit" }).on("exit", (_code, reason) => resolve(reason));
+    });
+    expect(signal).toBe("SIGKILL");
+    expect(await modeOf(path.join(local, "a/locked"))).toBe("755");
+    expect(await journals()).toHaveLength(1);
+    if (next === "no changes") {
+      await fs.rm(incoming, { recursive: true });
+      await fs.cp(local, incoming, { recursive: true });
+      baseline = await captureDirectorySnapshot(local, { exclude: [] });
+    }
+    await restore();
+    expect(await modeOf(path.join(local, "a/locked"))).toBe("555");
+    expect(await read("a/locked/one")).toBe(next === "no changes" ? "before" : "after");
+    expect(await journals()).toEqual([]);
+  }, 30_000);
+});
+
+describe("the message about files that cannot be written", () => {
+  it("names 100 files, counts the others and stays short", () => {
+    const message = describeUnwrittenFiles(Array.from({ length: 5_000 }, (_, index) => `${index}/${"文".repeat(2_000)}`))!;
+    expect(message).toContain(" and 4900 more. The local versions stay.");
+    expect(Buffer.byteLength(message)).toBeLessThan(64 * 1024);
+    expect(describeUnwrittenFiles([])).toBeNull();
+  });
+});

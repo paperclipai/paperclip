@@ -2190,6 +2190,7 @@ async function restoreWorkspaceRootFromSsh(input: {
         checkRepositories: true,
         runDir: remoteDir,
         onRepositoryFilesLeftOut: (message) => (input.onNotice ?? input.onProgress)?.(message),
+        onFilesNotWritten: (message) => (input.onNotice ?? input.onProgress)?.(message),
         // Git history advances via integrateImportedGitHead; the working tree
         // still comes from the remote file snapshot so dirty remote edits win.
         beforeApply: importedHead
@@ -2249,6 +2250,7 @@ async function restoreWorkspaceRootFromSsh(input: {
       checkRepositories: true,
       runDir: remoteDir,
       onRepositoryFilesLeftOut: (message) => (input.onNotice ?? input.onProgress)?.(message),
+      onFilesNotWritten: (message) => (input.onNotice ?? input.onProgress)?.(message),
     });
   } finally {
     await disposeDirectorySnapshot(baseline);

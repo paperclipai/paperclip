@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createWorkspaceManifest, WorkspaceManifestMap, workspacePathMatcher, type PathManifest, type WorkspacePaths, type WorkspaceManifestWriter } from "./workspace-manifest.js";
 import { describeRestoredRepositories, listRestoredRepositoryChanges, planRestoredRepositories, writeOrdinarySettings, opensRepository, type RestoredRepositoryChanges, type RestoredSettingsLimits } from "./restored-repositories.js";
+import { ReadOnlyFolders, describeUnwrittenFiles, isNotPermitted } from "./read-only-folders.js";
 import { shouldExcludePath } from "./exclude-patterns.js";
 import { runSnapshotThread } from "./workspace-snapshot-thread.js";
 import type { WorkspaceRestoreDiagnostic } from "./workspace-restore-diagnostics.js";
@@ -627,13 +628,10 @@ async function copySnapshotEntry(
   targetDir: string,
   relative: string,
   entry: SnapshotEntry,
-  exclude: readonly string[],
   text?: string,
 ): Promise<void> {
   const sourcePath = path.join(sourceDir, relative);
   const targetPath = path.join(targetDir, relative);
-
-  if (entry.kind !== "dir" && await replacementWouldDiscardExcludedEntry(targetPath, relative, exclude)) return;
 
   if (entry.kind === "dir") {
     const existing = await fs.lstat(targetPath).catch(() => null);
@@ -641,7 +639,7 @@ async function copySnapshotEntry(
       return;
     }
     if (existing) {
-      await fs.rm(targetPath, { recursive: true, force: true }).catch(() => undefined);
+      await fs.rm(targetPath, { recursive: true, force: true });
     }
     await fs.mkdir(targetPath, { recursive: true });
     return;
@@ -803,12 +801,15 @@ export async function mergeDirectoryWithBaseline(input: {
   publishedDir?: string;
   repositoryLimits?: Partial<RestoredSettingsLimits>;
   onRepositoryFilesLeftOut?: (message: string, changes: RestoredRepositoryChanges) => void | Promise<void>;
+  onFilesNotWritten?: (message: string) => void | Promise<void>;
 }): Promise<void> {
   const capture = input.workspaceSnapshotIsolation === "worker" ? captureDirectorySnapshotOffThread : captureDirectorySnapshot;
   const options = { exclude: input.baseline.exclude, ignoredPaths: input.baseline.ignoredPaths, diskBacked: true };
   const source = input.snapshots?.source ?? await capture(input.sourceDir, options);
   try {
     await withDirectoryMergeLock(input.targetDir, async (canonicalTargetDir) => {
+      const folders = new ReadOnlyFolders(canonicalTargetDir, path.join(await resolveDirectoryMergeLockRoot(process.env), `${createHash("sha256").update(canonicalTargetDir).digest("hex")}.folders`));
+      await folders.restoreEarlier();
       if (!input.snapshots?.current && directorySnapshotsMatch(input.baseline, source)) {
         await input.beforeApply?.();
         await input.afterApply?.();
@@ -834,31 +835,46 @@ export async function mergeDirectoryWithBaseline(input: {
           if (message) await input.onRepositoryFilesLeftOut(message, changes);
         }
         await input.beforeApply?.();
+        const notWritten: string[] = [];
+        const write = async (relative: string, work: () => Promise<void>) => {
+          if (notWritten.some((name) => relative.startsWith(`${name}/`))) return;
+          await folders.write(relative, work).catch((error: unknown) => {
+            if (input.conflictPolicy === "reject" || !isNotPermitted(error)) throw error;
+            notWritten.push(relative);
+          });
+        };
         for (const [relative, baselineEntry] of orderedEntries(input.baseline)) {
           if (baselineEntry.kind === "dir" || source.entries.has(relative) || plan?.staysLocal(relative)) continue;
           if (!entriesMatch(current.entries.get(relative), baselineEntry)) continue;
-          await fs.rm(path.join(canonicalTargetDir, relative), { recursive: true, force: true });
+          await write(relative, () => fs.rm(path.join(canonicalTargetDir, relative), { recursive: true, force: true }));
         }
         // Reverse path order visits descendants before their parent directory.
         for (const [relative, entry] of orderedEntries(input.baseline, true)) {
-          if (entry.kind === "dir" && !source.entries.has(relative) && !plan?.staysLocal(relative)) await fs.rmdir(path.join(canonicalTargetDir, relative)).catch((error: NodeJS.ErrnoException) => {
+          if (entry.kind === "dir" && !source.entries.has(relative) && !plan?.staysLocal(relative)) await write(relative, () => fs.rmdir(path.join(canonicalTargetDir, relative)).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "ENOTDIR") throw error;
-          });
+          }));
         }
         const apply = async (relative: string, entry: SnapshotEntry) => {
           if (plan?.staysLocal(relative)) return;
-          if (!entriesMatch(input.baseline.entries.get(relative), entry) &&
-              !(input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, input.baseline.exclude, plan?.rewritten.get(relative));
+          if (entriesMatch(input.baseline.entries.get(relative), entry) ||
+              (input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) return;
+          if (entry.kind !== "dir" && await replacementWouldDiscardExcludedEntry(path.join(canonicalTargetDir, relative), relative, input.baseline.exclude)) return;
+          await write(relative, () => copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, plan?.rewritten.get(relative)));
         }
         const last: Array<[string, SnapshotEntry]> = [];
         for (const [relative, entry] of orderedEntries(source)) {
           if (plan && opensRepository(relative, entry.kind)) last.push([relative, entry]);
           else await apply(relative, entry);
         }
-        if (plan) await writeOrdinarySettings(plan, canonicalTargetDir);
+        if (plan) await writeOrdinarySettings(plan, canonicalTargetDir, write);
         for (const [relative, entry] of last) await apply(relative, entry);
+        await folders.close();
+        const message = describeUnwrittenFiles(notWritten);
+        if (message) await input.onFilesNotWritten?.(message);
         await input.afterApply?.();
-      } finally { await disposeDirectorySnapshot(current); }
+      } finally {
+        await folders.close().finally(() => disposeDirectorySnapshot(current));
+      }
     });
   } finally { await disposeDirectorySnapshot(source); }
 }

@@ -215,7 +215,8 @@ export async function materializeManagedProjectWorkspace(
       try {
         baseline = await captureDirectorySnapshot(cloneTmpDir, { exclude: [".git", ".paperclip-runtime", PROJECT_REPOSITORIES_DIR], ignoredPaths: snapshot.ignoredPaths, diskBacked: true });
         await mergeDirectoryWithBaseline({ baseline, sourceDir: input.localSource, targetDir: cloneTmpDir, checkRepositories: true, runDir: input.localSource, publishedDir: path.resolve(cwd),
-          onRepositoryFilesLeftOut: (message) => { logger.warn({ source: input.localSource, checkout: cwd }, message.trim()); } });
+          onRepositoryFilesLeftOut: (message) => { logger.warn({ source: input.localSource, checkout: cwd }, message.trim()); },
+          onFilesNotWritten: (message) => { logger.warn({ source: input.localSource, checkout: cwd }, message.trim()); } });
       } finally {
         if (baseline) await disposeDirectorySnapshot(baseline);
         await disposeGitWorkspaceSnapshot(snapshot);

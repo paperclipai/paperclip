@@ -906,11 +906,11 @@ export function opensRepository(relative: string, kind: string): boolean {
   return kind === "symlink" || kind !== "dir" && ["head", "commondir", ".git"].includes(baseName(relative).toLowerCase());
 }
 
-export async function writeOrdinarySettings(plan: RestoredRepositoryPlan, directory: string): Promise<void> {
+export async function writeOrdinarySettings(plan: RestoredRepositoryPlan, directory: string, write: (relative: string, work: () => Promise<void>) => Promise<void>): Promise<void> {
   for (const [relative, text] of plan.ordinarySettings) {
-    await fs.writeFile(path.join(directory, relative), text, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
+    await write(relative, () => fs.writeFile(path.join(directory, relative), text, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
-    });
+    }));
   }
 }
 
