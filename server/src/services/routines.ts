@@ -2036,7 +2036,7 @@ export function routineService(
     const conditions: SQL[] = [eq(routines.companyId, companyId)];
     if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
     if (filters?.query) {
-      const terms = [...new Set(filters.query.trim().split(/\s+/).filter(Boolean))].slice(0, 10);
+      const terms = [...new Set(filters.query.trim().split(/\s+/).filter(Boolean))];
       for (const term of terms) {
         const pattern = `%${term.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
         conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);

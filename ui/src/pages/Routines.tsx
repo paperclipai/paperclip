@@ -262,7 +262,6 @@ export function Routines() {
     queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: debouncedQuery }),
     enabled: !!selectedCompanyId && debouncedQuery.length > 0,
     staleTime: 15_000,
-    placeholderData: (previous) => previous,
   });
   const searchRoutinesView = useQueryView(searchRoutinesQuery);
   const { data: routines, isLoading } = routinesQuery;
