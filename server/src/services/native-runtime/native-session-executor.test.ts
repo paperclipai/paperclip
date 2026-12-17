@@ -24945,6 +24945,8 @@ describe("runnerd provider runtime wiring", () => {
     });
     const task = vi.fn(async (operation: any) => {
       environmentTaskOperationSchema.parse(operation);
+      // A sandbox admits a new task when it is described, and refuses every earlier operation.
+      if (task.mock.calls[0]![0].kind !== "describe") throw new Error("Sandbox Launcher has not been admitted");
       if (operation.kind === "read_state") return { kind: "state", taskId: "next-task", state: {
         ...durableRunnerState(identity, "ready"), ...(mode.endsWith("wrong-state") ? { itemId: "other" } : {}),
       } };

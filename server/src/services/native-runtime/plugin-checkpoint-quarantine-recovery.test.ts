@@ -15,7 +15,7 @@ import {
 } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
-function makeExecution(runId: string) {
+function makeExecution(runId: string, mode: "warm" | "per_turn" = "warm") {
   return buildNativeExecutionInput({
     companyId: "10000000-0000-4000-8000-000000000001",
     runId,
@@ -33,7 +33,7 @@ function makeExecution(runId: string) {
     provider: "acpx",
     acpxAgent: "antigravity",
     model: "gemini-4-neon-medium",
-    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+    lifecyclePolicy: mode === "warm" ? { mode, idleTimeoutMs: 300_000 } : { mode, idleTimeoutMs: null },
     completionContract: {
       id: "70000000-0000-4000-8000-000000000007",
       sha256: `sha256:${"a".repeat(64)}`,
@@ -109,13 +109,13 @@ describe("recoverPluginRunnerCheckpoint on quarantined prior roots", () => {
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  function setupQuarantinedPriorRoot(priorRunId: string, nextRunId: string) {
+  function setupQuarantinedPriorRoot(priorRunId: string, nextRunId: string, mode: "warm" | "per_turn" = "warm") {
     const stateDir = mkdtempSync(join(tmpdir(), "paperclip-quarantine-checkpoint-"));
     tempDirs.push(stateDir);
     process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDir;
 
-    const priorExecution = makeExecution(priorRunId);
-    const execution = makeExecution(nextRunId);
+    const priorExecution = makeExecution(priorRunId, mode);
+    const execution = makeExecution(nextRunId, mode);
     const scoped = scopedRunnerdStateRoot(execution);
     const quarantineDir = join(stateDir, "quarantine");
     const quarantinedRoot = join(quarantineDir, `${basename(scoped)}.identity_indeterminate.1700000000000.1234.00000000-0000-4000-8000-000000000099`);
@@ -190,6 +190,38 @@ describe("recoverPluginRunnerCheckpoint on quarantined prior roots", () => {
     );
     expect(second).toBeUndefined();
     expect(runnerTask).toHaveBeenCalledTimes(1);
+  });
+
+  // A sandbox admits a new task when it is described, and refuses every earlier operation. A task that is still
+  // kept after a short break is the same task, so no other task's checkpoint is read.
+  it.each([
+    { mode: "per_turn", turn: "first run", outcome: "created", saved: false, breakMs: 0, expected: [] },
+    { mode: "per_turn", turn: "follow-up after a short break", outcome: "created", saved: true, breakMs: 60_000, expected: ["describe", "read_state"] },
+    { mode: "per_turn", turn: "follow-up after a long break", outcome: "created", saved: true, breakMs: 3 * 3_600_000, expected: ["describe", "read_state"] },
+    { mode: "warm", turn: "first run", outcome: "created", saved: false, breakMs: 0, expected: [] },
+    { mode: "warm", turn: "follow-up after a short break", outcome: "resumed", saved: true, breakMs: 60_000, expected: [] },
+    { mode: "warm", turn: "follow-up after a long break", outcome: "created", saved: true, breakMs: 3 * 3_600_000, expected: ["describe", "read_state"] },
+  ] as const)("describes a new task before it reads the prior checkpoint: $mode, $turn", async ({ mode, outcome, saved, breakMs, expected }) => {
+    const { priorExecution, execution, scoped, quarantinedRoot } = setupQuarantinedPriorRoot(
+      "60000000-0000-4000-8000-000000000021", "60000000-0000-4000-8000-000000000022", mode);
+    if (!saved) rmSync(quarantinedRoot, { recursive: true });
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + breakMs);
+    const db = await makeFakeDb(priorExecution);
+    vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("prior-task");
+    const operations: string[] = [];
+    const runnerTask = vi.fn(async (operation: { kind: string }) => {
+      operations.push(operation.kind);
+      if (operation.kind === "describe") return { kind: "description", taskId: "next-task", runner: { version: "1", digest: `sha256:${"a".repeat(64)}` } };
+      if (operations[0] !== "describe") throw new Error("Sandbox Launcher has not been admitted");
+      throw environmentTaskRuntime.createUnconfirmedPluginCheckpointError({ executionStopped: true, sessionStateAvailable: false });
+    });
+    const onPluginTaskDescribed = vi.fn();
+    const target = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: ".", leaseId: "next-lease", runnerTask,
+      sandboxLeaseAcquisition: { outcome, providerLeaseId: "next-task" } };
+    const recovered = await recoverPluginRunnerCheckpoint({ db, execution, runnerExecutionTarget: target as never, onPluginTaskDescribed }, scoped);
+    expect(recovered).toEqual(expected.length ? { checkpointUnavailable: true, quarantinedOwnerRetired: true } : undefined);
+    expect(operations).toEqual(expected);
+    expect(onPluginTaskDescribed).toHaveBeenCalledTimes(expected.length ? 1 : 0);
   });
 
   it("propagates quarantined retirement to priorOwnerRetired in migrateRunnerdStateRootForExecution and expires retired evidence after retention window", async () => {
