@@ -33,7 +33,6 @@ import { useLocation } from "@/lib/router";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 
 type RangePreset = "today" | "7d" | "30d" | "custom";
-const TIMELINE_PAGE_LIMIT = 500;
 const TIMELINE_INITIAL_PAGE_LIMIT = 200;
 
 interface DateRangeState {
@@ -90,41 +89,6 @@ export function mergeTimelinePages(pages: WorkTimelineResult[]): WorkTimelineRes
     window: {
       ...firstPage.window,
       capped,
-    },
-  };
-}
-
-export async function loadTimelineWindow(
-  companyId: string,
-  params: WorkTimelineParams,
-  signal?: AbortSignal,
-): Promise<WorkTimelineResult> {
-  const pages: WorkTimelineResult[] = [];
-  let offset = 0;
-
-  while (true) {
-    const page = await workTimelineApi.get(companyId, {
-      ...params,
-      limit: TIMELINE_PAGE_LIMIT,
-      offset,
-    }, { signal });
-    pages.push(page);
-
-    if (!page.pagination.hasMore) break;
-    const nextOffset = page.pagination.offset + page.pagination.limit;
-    if (nextOffset <= offset) throw new Error("Timeline pagination did not advance");
-    offset = nextOffset;
-  }
-
-  const merged = mergeTimelinePages(pages);
-  if (!merged) throw new Error("Timeline response was empty");
-  return {
-    ...merged,
-    pagination: {
-      limit: TIMELINE_PAGE_LIMIT,
-      offset: 0,
-      totalIssues: merged.pagination.totalIssues,
-      hasMore: false,
     },
   };
 }
