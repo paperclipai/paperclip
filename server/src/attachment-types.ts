@@ -171,6 +171,14 @@ export function isAllowedContentType(contentType: string): boolean {
 export const MAX_ATTACHMENT_BYTES =
   Number(process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES) || 10 * 1024 * 1024;
 
+/**
+ * Record attachments (images, demo videos, PDFs, archives on Record `files`
+ * columns and pages) stream to disk and object storage rather than buffering
+ * in memory, so their default ceiling is 1 GB.
+ */
+export const MAX_RECORD_ATTACHMENT_BYTES =
+  Number(process.env.PAPERCLIP_RECORD_ATTACHMENT_MAX_BYTES) || 1024 * 1024 * 1024;
+
 const ATTACHMENT_SIZE_UNITS: readonly string[] = ["KB", "MB", "GB"];
 
 /**

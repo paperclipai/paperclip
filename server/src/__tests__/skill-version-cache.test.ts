@@ -4,12 +4,12 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.js";
-import { skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { publishSkillDirectoryAtomically, SkillCacheBusy, skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 
 import { skillVersionRetentionService } from "../services/skill-version-retention.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -540,5 +540,177 @@ describePostgres("immutable skill version cache", () => {
     await fs.symlink(outside, old.source);
     expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).skipped.unsafe_or_unavailable).toBe(1);
     expect(await fs.readFile(path.join(outside, "unique.txt"), "utf8")).toBe("keep");
+  });
+
+  it("allows 6 concurrent shared readers/materializers in parallel and race-free on the same skill version", async () => {
+    const f = await fixture();
+    const versionId = f.versions[0]!.id;
+    const paths = skillVersionCachePaths(f.companyId, f.skillId, versionId);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+
+    // Prove 6 concurrent shared locks enter simultaneously (barrier would deadlock if serialized)
+    // and measure real wall-clock speedup vs 6 exclusive locks holding 80ms each.
+    const holdMs = 80;
+    const allSixEntered = Promise.withResolvers<void>();
+    let inFlight = 0;
+    let peak = 0;
+    const sharedStart = performance.now();
+    await Promise.all(Array.from({ length: 6 }, () =>
+      withSkillVersionCacheLock(db, f.companyId, async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        if (inFlight === 6) allSixEntered.resolve();
+        await allSixEntered.promise;
+        await new Promise(resolve => setTimeout(resolve, holdMs));
+        inFlight -= 1;
+      }, false, "shared"),
+    ));
+    const sharedElapsedMs = performance.now() - sharedStart;
+    expect(peak).toBe(6);
+
+    const exclusiveStart = performance.now();
+    await Promise.all(Array.from({ length: 6 }, () =>
+      withSkillVersionCacheLock(db, f.companyId, async () => {
+        await new Promise(resolve => setTimeout(resolve, holdMs));
+      }, false, "exclusive"),
+    ));
+    const exclusiveElapsedMs = performance.now() - exclusiveStart;
+    expect(sharedElapsedMs).toBeLessThan(exclusiveElapsedMs * 0.6);
+
+    // 6 concurrent cold materializations of the exact same skill version succeed race-free.
+    const results = await Promise.all(Array.from({ length: 6 }, () =>
+      companySkillService(db).listRuntimeSkillEntries(f.companyId, {
+        onlyKeys: new Set([f.key]),
+        versionSelections: new Map([[f.key, versionId]]),
+      }),
+    ));
+    for (const entries of results) {
+      expect(entries).toHaveLength(1);
+      expect(entries[0]!.sourceStatus).toBe("available");
+      expect(entries[0]!.source).toBe(paths.directory);
+    }
+    expect(await fs.readFile(path.join(paths.directory, "SKILL.md"), "utf8")).toContain("Saved revision 1");
+  });
+
+  it("excludes exclusive eviction while shared holders are active and blocks shared readers during exclusive locks", async () => {
+    const f = await fixture();
+    const sharedEntered = Promise.withResolvers<void>();
+    const releaseShared = Promise.withResolvers<void>();
+
+    const sharedHolder = withSkillVersionCacheLock(db, f.companyId, async () => {
+      sharedEntered.resolve();
+      // Nested exclusive upgrade from a shared holder must fail fast, never deadlock.
+      await expect(withSkillVersionCacheLock(db, f.companyId, async () => "nope", true, "exclusive"))
+        .rejects.toBeInstanceOf(SkillCacheBusy);
+      await expect(withSkillVersionCacheLock(db, f.companyId, async () => "nope", false, "exclusive"))
+        .rejects.toThrow("Cannot upgrade shared skill version cache lock to exclusive");
+      await releaseShared.promise;
+    }, false, "shared");
+
+    await sharedEntered.promise;
+    // Try-only exclusive (used by eviction/trim) must fail with SkillCacheBusy while shared is held.
+    await expect(withSkillVersionCacheLock(db, f.companyId, async () => "evict", true, "exclusive"))
+      .rejects.toBeInstanceOf(SkillCacheBusy);
+
+    let exclusiveAcquired = false;
+    const exclusiveWaiter = withSkillVersionCacheLock(db, f.companyId, async () => {
+      exclusiveAcquired = true;
+    }, false, "exclusive");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(exclusiveAcquired).toBe(false);
+
+    releaseShared.resolve();
+    await sharedHolder;
+    await exclusiveWaiter;
+    expect(exclusiveAcquired).toBe(true);
+
+    // Conversely, an exclusive holder blocks shared readers until released.
+    const exclusiveEntered = Promise.withResolvers<void>();
+    const releaseExclusive = Promise.withResolvers<void>();
+    const exclusiveHolder = withSkillVersionCacheLock(db, f.companyId, async () => {
+      exclusiveEntered.resolve();
+      await releaseExclusive.promise;
+    }, false, "exclusive");
+    await exclusiveEntered.promise;
+    await expect(withSkillVersionCacheLock(db, f.companyId, async () => "read", true, "shared"))
+      .rejects.toBeInstanceOf(SkillCacheBusy);
+
+    let sharedAcquired = false;
+    const sharedWaiter = withSkillVersionCacheLock(db, f.companyId, async () => {
+      sharedAcquired = true;
+    }, false, "shared");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(sharedAcquired).toBe(false);
+
+    releaseExclusive.resolve();
+    await exclusiveHolder;
+    await sharedWaiter;
+    expect(sharedAcquired).toBe(true);
+  });
+
+  it("serializes concurrent corrupt-directory repair and never moves a freshly repaired valid directory", async () => {
+    const parent = await fs.mkdtemp(path.join(home, "repair-race-"));
+    const target = path.join(parent, "target");
+    const stagingA = path.join(parent, ".staging-a");
+    const stagingB = path.join(parent, ".staging-b");
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, "SKILL.md"), "corrupt");
+    await fs.mkdir(stagingA);
+    await fs.writeFile(path.join(stagingA, "SKILL.md"), "valid-repaired-content");
+    await fs.mkdir(stagingB);
+    await fs.writeFile(path.join(stagingB, "SKILL.md"), "valid-repaired-content");
+
+    // Force both publishers to observe the initial corrupt target before either
+    // enters the serialized repair lock.
+    let initialChecks = 0;
+    const bothSawCorrupt = Promise.withResolvers<void>();
+    const verify = async () => {
+      const content = await fs.readFile(path.join(target, "SKILL.md"), "utf8").catch(() => "");
+      if (content !== "valid-repaired-content") {
+        initialChecks += 1;
+        if (initialChecks === 2) bothSawCorrupt.resolve();
+        if (initialChecks <= 2) await bothSawCorrupt.promise;
+        return false;
+      }
+      return true;
+    };
+
+    const [publishedA, publishedB] = await Promise.all([
+      publishSkillDirectoryAtomically(db, stagingA, target, verify),
+      publishSkillDirectoryAtomically(db, stagingB, target, verify),
+    ]);
+    // Exactly one publisher repairs the target; the delayed publisher rechecks
+    // inside the per-directory advisory lock and leaves the valid target intact.
+    expect([publishedA, publishedB].filter(Boolean)).toHaveLength(1);
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("valid-repaired-content");
+    await fs.rm(parent, { recursive: true, force: true });
+  });
+
+  it("keeps the repair lock alive across a slow verification check under a short idle_in_transaction_session_timeout", async () => {
+    const parent = await fs.mkdtemp(path.join(home, "repair-keepalive-"));
+    const target = path.join(parent, "target");
+    const staging = path.join(parent, ".staging");
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, "SKILL.md"), "corrupt");
+    await fs.mkdir(staging);
+    await fs.writeFile(path.join(staging, "SKILL.md"), "valid-repaired-content");
+
+    const [{ name: dbName }] = await db.execute<{ name: string }>(sql`select current_database() as name`);
+    const dbIdent = sql.identifier(dbName);
+    try {
+      await db.execute(sql`alter database ${dbIdent} set idle_in_transaction_session_timeout = '200ms'`);
+      let checks = 0;
+      const published = await publishSkillDirectoryAtomically(db, staging, target, async () => {
+        checks += 1;
+        // Second check runs inside the repair transaction; outlast the 200ms timeout.
+        if (checks === 2) await new Promise(resolve => setTimeout(resolve, 450));
+        return false;
+      });
+      expect(published).toBe(true);
+      expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("valid-repaired-content");
+    } finally {
+      await db.execute(sql`alter database ${dbIdent} reset idle_in_transaction_session_timeout`).catch(() => undefined);
+      await fs.rm(parent, { recursive: true, force: true });
+    }
   });
 });

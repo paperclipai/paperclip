@@ -1,3 +1,4 @@
+import { ownRemoteCommandEnvironment } from "./remote-command-environment.js";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
@@ -20,7 +21,7 @@ import {
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
-import { mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
+import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 import {
   createRuntimeProgressReporter,
   type RuntimeProgressDirection,
@@ -390,7 +391,7 @@ async function runLocalGit(
     maxBuffer?: number;
   } = {},
 ): Promise<SshCommandResult> {
-  return await execFileText("git", ["-C", localDir, ...args], options);
+  return await execFileText("git", ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-C", localDir, ...args], options);
 }
 
 async function commandExists(command: string): Promise<boolean> {
@@ -647,27 +648,9 @@ async function runSshScript(
   );
 }
 
-async function clearLocalDirectory(
-  localDir: string,
-  preserveEntries: string[] = [],
-  preserveNamesAtAnyDepth: string[] = [],
-): Promise<void> {
+async function clearLocalDirectory(localDir: string): Promise<void> {
   await fs.mkdir(localDir, { recursive: true });
-  const preserve = new Set([...preserveEntries, ...preserveNamesAtAnyDepth]);
-  const entries = await fs.readdir(localDir, { withFileTypes: true });
-  await Promise.all(
-    entries
-      .filter((entry) => !preserve.has(entry.name))
-      .map(async (entry) => {
-        const entryPath = path.join(localDir, entry.name);
-        if (preserveNamesAtAnyDepth.length > 0 && entry.isDirectory()) {
-          await clearLocalDirectory(entryPath, [], preserveNamesAtAnyDepth);
-          if ((await fs.readdir(entryPath)).length === 0) await fs.rmdir(entryPath);
-          return;
-        }
-        await fs.rm(entryPath, { recursive: true, force: true });
-      }),
-  );
+  for (const name of await fs.readdir(localDir)) await fs.rm(path.join(localDir, name), { recursive: true, force: true });
 }
 
 async function copyDirectoryContents(sourceDir: string, targetDir: string): Promise<void> {
@@ -678,6 +661,7 @@ async function copyDirectoryContents(sourceDir: string, targetDir: string): Prom
       recursive: true,
       force: true,
       preserveTimestamps: true,
+      verbatimSymlinks: true,
     });
   }));
 }
@@ -1709,7 +1693,7 @@ export async function runSshCommand(
     const auth = await createSshAuthArgs(config);
     cleanup = auth.cleanup;
     const sshArgs = [...auth.args];
-    const envEntries = Object.entries(options.env ?? {})
+    const envEntries = Object.entries(ownRemoteCommandEnvironment(options.env, "ssh command") ?? {})
       .filter((entry): entry is [string, string] => typeof entry[1] === "string");
     for (const [key] of envEntries) {
       if (!isValidShellEnvKey(key)) {
@@ -1764,14 +1748,15 @@ export async function buildSshSpawnTarget(input: {
   stdinPrefix: string;
   cleanup: () => Promise<void>;
 }> {
-  for (const key of Object.keys(input.env)) {
+  const env = ownRemoteCommandEnvironment(input.env, "ssh command");
+  for (const key of Object.keys(env)) {
     if (!isValidShellEnvKey(key)) {
       throw new Error(`Invalid SSH environment variable key: ${key}`);
     }
   }
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [...auth.args];
-  const envArgs = Object.entries(input.env)
+  const envArgs = Object.entries(env)
     .filter((entry): entry is [string, string] => typeof entry[1] === "string")
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
   const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
@@ -1937,8 +1922,6 @@ export async function syncDirectoryFromSsh(input: {
   remoteDir: string;
   localDir: string;
   exclude?: string[];
-  preserveLocalEntries?: string[];
-  preserveLocalNamesAtAnyDepth?: string[];
   onProgress?: RuntimeProgressSink;
   progressLabel?: string;
 }): Promise<void> {
@@ -2039,7 +2022,7 @@ export async function syncDirectoryFromSsh(input: {
     });
     await progress?.finish();
 
-    await clearLocalDirectory(input.localDir, input.preserveLocalEntries, input.preserveLocalNamesAtAnyDepth);
+    await clearLocalDirectory(input.localDir);
     await copyDirectoryContents(stagingDir, input.localDir);
   } catch (error) {
     await progress?.fail();
@@ -2116,6 +2099,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
   baselineSnapshot?: DirectorySnapshot;
   restoreGitHistory?: boolean;
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   repositories?: Array<{ path: string; baselineSnapshot?: DirectorySnapshot }>;
 }): Promise<void> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
@@ -2146,6 +2130,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
       baselineSnapshot: repository.baselineSnapshot,
       restoreGitHistory: input.restoreGitHistory,
       onProgress: input.onProgress,
+      onNotice: input.onNotice,
       progressLabel: repository.path,
     });
   }
@@ -2156,6 +2141,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
     baselineSnapshot: input.baselineSnapshot,
     restoreGitHistory: input.restoreGitHistory,
     onProgress: input.onProgress,
+    onNotice: input.onNotice,
     progressLabel: "workspace",
     hasProjectRepositories: repositories.length > 0,
   });
@@ -2168,6 +2154,7 @@ async function restoreWorkspaceRootFromSsh(input: {
   baselineSnapshot?: DirectorySnapshot;
   restoreGitHistory?: boolean;
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   progressLabel: string;
   hasProjectRepositories?: boolean;
 }): Promise<void> {
@@ -2200,6 +2187,10 @@ async function restoreWorkspaceRootFromSsh(input: {
         baseline: input.baselineSnapshot,
         sourceDir: stagingDir,
         targetDir: input.localDir,
+        checkRepositories: true,
+        runDir: remoteDir,
+        onRepositoryFilesLeftOut: (message) => (input.onNotice ?? input.onProgress)?.(message),
+        onFilesNotWritten: (message) => (input.onNotice ?? input.onProgress)?.(message),
         // Git history advances via integrateImportedGitHead; the working tree
         // still comes from the remote file snapshot so dirty remote edits win.
         beforeApply: importedHead
@@ -2229,37 +2220,42 @@ async function restoreWorkspaceRootFromSsh(input: {
     }
     return;
   }
-  const gitSnapshot = await readLocalGitWorkspaceSnapshot(input.localDir);
-
-  if (gitSnapshot) {
-    const projectRepositoryEntries = input.hasProjectRepositories ? [PROJECT_REPOSITORIES_DIR] : [];
+  const excluded = [".paperclip-runtime"];
+  if (await readLocalGitWorkspaceSnapshot(input.localDir)) {
+    excluded.push(".git");
+    if (input.hasProjectRepositories) excluded.push(PROJECT_REPOSITORIES_DIR);
     await exportGitWorkspaceFromSsh({
       spec: input.spec,
       remoteDir,
       localDir: input.localDir,
       onProgress: input.onProgress,
     });
+  }
+  await fs.mkdir(input.localDir, { recursive: true });
+  const baseline = await captureDirectorySnapshot(input.localDir, { exclude: excluded.map((name) => `*/${name}`), diskBacked: true });
+  const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-sync-back-"));
+  try {
     await syncDirectoryFromSsh({
       spec: input.spec,
       remoteDir,
-      localDir: input.localDir,
-      exclude: [".git", ".paperclip-runtime", ...projectRepositoryEntries],
-      preserveLocalEntries: projectRepositoryEntries,
-      preserveLocalNamesAtAnyDepth: [".git"],
+      localDir: stagingDir,
+      exclude: excluded,
       onProgress: input.onProgress,
       progressLabel: input.progressLabel,
     });
-    return;
+    await mergeDirectoryWithBaseline({
+      baseline,
+      sourceDir: stagingDir,
+      targetDir: input.localDir,
+      checkRepositories: true,
+      runDir: remoteDir,
+      onRepositoryFilesLeftOut: (message) => (input.onNotice ?? input.onProgress)?.(message),
+      onFilesNotWritten: (message) => (input.onNotice ?? input.onProgress)?.(message),
+    });
+  } finally {
+    await disposeDirectorySnapshot(baseline);
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
   }
-
-  await syncDirectoryFromSsh({
-    spec: input.spec,
-    remoteDir,
-    localDir: input.localDir,
-    exclude: [".paperclip-runtime"],
-    onProgress: input.onProgress,
-    progressLabel: input.progressLabel,
-  });
 }
 
 export async function ensureSshWorkspaceReady(
@@ -2272,6 +2268,32 @@ export async function ensureSshWorkspaceReady(
   return {
     remoteCwd: result.stdout.trim(),
   };
+}
+
+// OpenSSH exits 255 for its own failures. These client messages name a host
+// that could not be reached or a session that the host or network dropped.
+const SSH_TRANSPORT_FAILURE_OUTPUT =
+  /connection refused|connection timed out|operation timed out|no route to host|network is unreachable|connection reset|connection closed by|closed by remote host|kex_exchange_identification|broken pipe/i;
+// Credentials, host keys and host names do not change on a retry.
+const SSH_PERMANENT_FAILURE_OUTPUT =
+  /permission denied|host key verification failed|remote host identification has changed|could not resolve hostname|bad configuration option|load key/i;
+
+/**
+ * Whether a failed `runSshCommand` shows that the local ssh client could not
+ * reach the host or lost its session: exit status 255 with no output, or with
+ * a connection-level client message. Use it only for a remote command that
+ * cannot exit 255 itself, such as `ensureSshWorkspaceReady`. Authentication,
+ * host key, name resolution and local configuration failures do not count,
+ * and neither does a command that this module stopped at its deadline.
+ */
+export function isSshTransportFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as { code?: unknown; killed?: unknown; stderr?: unknown; stdout?: unknown };
+  if (failure.code !== 255 || failure.killed === true) return false;
+  const stderr = typeof failure.stderr === "string" ? failure.stderr.trim() : "";
+  const stdout = typeof failure.stdout === "string" ? failure.stdout.trim() : "";
+  if (stderr.length === 0) return stdout.length === 0;
+  return !SSH_PERMANENT_FAILURE_OUTPUT.test(stderr) && SSH_TRANSPORT_FAILURE_OUTPUT.test(stderr);
 }
 
 const SSH_ENV_LAB_FIXTURE_PATH_FIELDS = [

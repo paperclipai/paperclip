@@ -148,6 +148,7 @@ export function ConnectionIntentInteractionBody({
       // Task routes may key these caches by either UUID or human identifier.
       // Prefix invalidation reaches the mounted task without requiring that
       // routing identity to leak into the reusable interaction card.
+      queryClient.invalidateQueries({ queryKey: ["connection-intent", interaction.id, "setup-options"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "detail"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "live-runs"] }),
@@ -179,6 +180,7 @@ export function ConnectionIntentInteractionBody({
     queryKey: ["connection-intent", interaction.id, "setup-options"],
     queryFn: () => connectionIntentsApi.setupOptions(interaction.id),
     enabled: isAddressee && isPending,
+    staleTime: 30_000,
     refetchInterval: isPending && (open || interaction.payload.phase === "authorizing") ? 2_000 : false,
   });
   const setupView = useQueryView(setupQuery);

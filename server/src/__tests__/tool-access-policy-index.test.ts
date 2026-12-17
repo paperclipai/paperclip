@@ -452,6 +452,96 @@ describe("tool profile entry index", () => {
     expect(totalPermitted).toBeGreaterThan(100);
     expect(totalDenied).toBeGreaterThan(20);
   });
+
+  it("preserves exact parity for null selectors, empty conditions, unknown selector types, mixed conditional rules, and plain Map fallback", () => {
+    const nullCtx: ToolAccessContext = {
+      ...randomContext(seeded(91)),
+      applicationId: null,
+      connectionId: null,
+      catalogEntryId: null,
+      riskLevel: null,
+      toolName: "null_selector_tool",
+      arguments: { mode: "dry_run" },
+    };
+    const matchCtx: ToolAccessContext = {
+      ...nullCtx,
+      applicationId: applicationIds[0]!,
+      connectionId: connectionIds[0]!,
+      catalogEntryId: catalogIds[0]!,
+      riskLevel: "write",
+      toolName: "exact_tool",
+      arguments: { mode: "dry_run" },
+    };
+    const nonDryCtx: ToolAccessContext = {
+      ...matchCtx,
+      arguments: { mode: "live" },
+    };
+
+    const pNullApp = profileRow(10, { defaultAction: "deny" });
+    const pMixedCond = profileRow(11, { defaultAction: "deny" });
+    const pSmall = profileRow(12, { defaultAction: "deny" });
+    const pUnknown = profileRow(13, { defaultAction: "deny" });
+    const pAllowCondExclude = profileRow(14, { defaultAction: "allow" });
+    const profiles = [pNullApp, pMixedCond, pSmall, pUnknown, pAllowCondExclude];
+
+    const entries: ProfileEntryRow[] = [
+      profileEntryRow(0, pNullApp.id, { selectorType: "application", applicationId: null, effect: "include", conditions: {} }),
+      profileEntryRow(1, pNullApp.id, { selectorType: "connection", connectionId: connectionIds[1]!, effect: "include" }),
+      profileEntryRow(2, pNullApp.id, { selectorType: "tool_name", toolName: "other_a", effect: "exclude" }),
+      profileEntryRow(3, pNullApp.id, { selectorType: "tool_name", toolName: "other_b", effect: "exclude" }),
+
+      profileEntryRow(4, pMixedCond.id, { selectorType: "catalog_entry", catalogEntryId: catalogIds[0]!, effect: "include" }),
+      profileEntryRow(5, pMixedCond.id, {
+        selectorType: "catalog_entry",
+        catalogEntryId: catalogIds[0]!,
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "live" } } },
+      }),
+      profileEntryRow(6, pMixedCond.id, { selectorType: "tool_name", toolName: "other_c", effect: "include" }),
+      profileEntryRow(7, pMixedCond.id, { selectorType: "risk_level", riskLevel: "read", effect: "include" }),
+
+      profileEntryRow(8, pSmall.id, { selectorType: "tool_name", toolName: "exact_tool", effect: "include" }),
+      profileEntryRow(9, pSmall.id, {
+        selectorType: "tool_name",
+        toolName: "exact_tool",
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "live" } } },
+      }),
+
+      profileEntryRow(10, pUnknown.id, { selectorType: "unknown_kind" as ProfileEntryRow["selectorType"], toolName: "exact_tool", effect: "include" }),
+      profileEntryRow(11, pUnknown.id, { selectorType: "unknown_kind" as ProfileEntryRow["selectorType"], catalogEntryId: catalogIds[0]!, effect: "include" }),
+      profileEntryRow(12, pUnknown.id, { selectorType: "unknown_kind" as ProfileEntryRow["selectorType"], connectionId: connectionIds[0]!, effect: "include" }),
+
+      profileEntryRow(13, pAllowCondExclude.id, {
+        selectorType: "risk_level",
+        riskLevel: "write",
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "never" } } },
+      }),
+      profileEntryRow(14, pAllowCondExclude.id, {
+        selectorType: "risk_level",
+        riskLevel: "write",
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "dry_run" } } },
+      }),
+      profileEntryRow(15, pAllowCondExclude.id, { selectorType: "tool_name", toolName: "other_d", effect: "exclude" }),
+    ];
+
+    const indexed = indexProfileEntriesByProfile(entries);
+    const plainMap = new Map<string, ProfileEntryRow[]>();
+    for (const entry of entries) {
+      const list = plainMap.get(entry.profileId);
+      if (list) list.push(entry);
+      else plainMap.set(entry.profileId, [entry]);
+    }
+
+    for (const ctx of [nullCtx, matchCtx, nonDryCtx]) {
+      const expected = unindexedPermittingProfiles(profiles, entries, ctx).map((p) => p.id);
+      expect(selectPermittingProfiles(profiles, indexed, ctx).map((p) => p.id)).toEqual(expected);
+      expect(selectPermittingProfiles(profiles, indexed, ctx).map((p) => p.id)).toEqual(expected);
+      expect(selectPermittingProfiles(profiles, plainMap, ctx).map((p) => p.id)).toEqual(expected);
+    }
+  });
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -694,5 +784,70 @@ describeEmbeddedPostgres("tool policy index decisions", () => {
     } finally {
       vi.useRealTimers();
     }
+  }, 30_000);
+
+  it("invalidates MRU and effective-profile cache entries when the caller clears the cache", async () => {
+    const fixture = await createListingFixture(db, 8);
+    const readTargets = fixture.entries.filter((entry, index) => entry.riskLevel === "read" && index !== 1 && index !== 2);
+    const [profileTarget, policyTarget] = [readTargets[0]!, readTargets[1]!];
+    const policy = toolAccessPolicyService(db);
+    const cache = createToolAccessDecisionCache();
+    const profileInput = {
+      ...decisionInput(fixture, profileTarget),
+      request: {
+        ...decisionInput(fixture, profileTarget).request,
+        arguments: {},
+      },
+    };
+    const policyInput = {
+      ...decisionInput(fixture, policyTarget),
+      request: {
+        ...decisionInput(fixture, policyTarget).request,
+        arguments: {},
+      },
+    };
+
+    const beforeProfile = await policy.decide(profileInput, { cache });
+    expect(beforeProfile.decision).toBe("allow");
+    expect(beforeProfile.reasonCode).toBe("allow_profile");
+    expect(beforeProfile.effectiveProfileIds.length).toBeGreaterThan(0);
+
+    await db.insert(toolProfileEntries).values({
+      companyId: fixture.company.id,
+      profileId: beforeProfile.effectiveProfileIds[0]!,
+      selectorType: "catalog_entry",
+      catalogEntryId: profileTarget.id,
+      effect: "exclude",
+    });
+
+    const staleProfileHit = await policy.decide(profileInput, { cache });
+    expect(staleProfileHit.decision).toBe("allow");
+    expect(staleProfileHit.reasonCode).toBe("allow_profile");
+
+    cache.clear();
+    const afterProfileClear = await policy.decide(profileInput, { cache });
+    expect(afterProfileClear.decision).toBe("deny");
+    expect(afterProfileClear.reasonCode).toBe("deny_default");
+
+    const beforePolicy = await policy.decide(policyInput, { cache });
+    expect(beforePolicy.decision).toBe("allow");
+    expect(beforePolicy.reasonCode).toBe("allow_profile");
+
+    await db.insert(toolPolicies).values({
+      companyId: fixture.company.id,
+      name: `Late block ${randomUUID()}`,
+      description: "Blocked after initial batch",
+      policyType: "block",
+      priority: 1,
+      selectors: { catalogEntryId: policyTarget.id },
+    });
+
+    const stalePolicyHit = await policy.decide(policyInput, { cache });
+    expect(stalePolicyHit.decision).toBe("allow");
+
+    cache.clear();
+    const afterPolicyClear = await policy.decide(policyInput, { cache });
+    expect(afterPolicyClear.decision).toBe("deny");
+    expect(afterPolicyClear.reasonCode).toBe("deny_policy_block");
   }, 30_000);
 });

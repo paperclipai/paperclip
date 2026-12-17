@@ -88,10 +88,20 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
 }
 export function PromptInjectionPreventionSettingsSection({ companyId }: { companyId: string }) {
   const client = useQueryClient(), key = ["prompt-injection-prevention", companyId];
-  const query = useQuery({ queryKey: key, queryFn: () => promptInjectionPreventionApi.settings(companyId) });
+  const query = useQuery({
+    queryKey: key,
+    queryFn: () => promptInjectionPreventionApi.settings(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
   const [adding, setAdding] = useState(false), [newlyConnectedId, setNewlyConnectedId] = useState<string | null>(null), [connectionId, setConnectionId] = useState<string | null>(null);
-  const models = useQuery({ queryKey: ["prompt-injection-models", companyId, connectionId],
-    queryFn: () => promptInjectionPreventionApi.models(companyId, connectionId!), enabled: Boolean(connectionId) });
+  const models = useQuery({
+    queryKey: ["prompt-injection-models", companyId, connectionId],
+    queryFn: () => promptInjectionPreventionApi.models(companyId, connectionId!),
+    enabled: Boolean(connectionId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
   const revision = JSON.stringify(query.data?.settings ?? { companyId });
   const test = useMutation({ mutationFn: (_revision: string) => promptInjectionPreventionApi.test(companyId),
     onSettled: () => { void client.invalidateQueries({ predicate: q => String(q.queryKey[0]).includes("cost") }); } });
