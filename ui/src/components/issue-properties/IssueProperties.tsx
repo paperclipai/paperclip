@@ -7,7 +7,7 @@ import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationCont
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { normalizeLegacyRunnerProvider } from "@paperclipai/adapter-utils";
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { createPortal } from "react-dom";
 import { PROPERTIES_PANE_HEADER_SLOT_ID } from "../PropertiesPanel";
 import { issueStatusText } from "@/lib/status-colors";
@@ -252,6 +252,7 @@ export interface IssuePropertiesDocumentDeepLink {
 
 const ISSUE_BLOCKER_SEARCH_LIMIT = 50;
 const ISSUE_PROPERTY_RELATION_PREVIEW_COUNT = 5;
+const ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS = 30_000;
 const STREAMLINED_PANE_TAB_CLASS =
   "task-detail-pane-tab h-7 rounded-md text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
@@ -315,6 +316,7 @@ export function IssueProperties({
   // boundary. Streamlined UI layers new relationship tabs and visual treatment
   // onto master's tabbed task-chat pane without changing that boundary.
   const taskChatShellEnabled = experimentalSettings?.enableClassicTaskInterface !== true;
+  const ownsPaneTabs = taskChatShellEnabled && !sidePanelContentOnly;
   const streamlinedPropertiesEnabled = streamlinedUiEnabled && taskChatShellEnabled;
   // When hosted by the resizable PropertiesPanel, the tab strip portals into
   // the pane's header bar (left of the window controls). The slot only exists
@@ -322,26 +324,51 @@ export function IssueProperties({
   // keep the tab strip in place.
   const [paneHeaderSlot, setPaneHeaderSlot] = useState<HTMLElement | null>(null);
   useEffect(() => {
-    if (!taskChatShellEnabled || inline) {
+    if (!ownsPaneTabs || inline) {
       setPaneHeaderSlot(null);
       return;
     }
     setPaneHeaderSlot(document.getElementById(PROPERTIES_PANE_HEADER_SLOT_ID));
-  }, [taskChatShellEnabled, inline]);
+  }, [ownsPaneTabs, inline]);
   // A Plan tab represents materialized plan content, not merely planning mode.
   // Same query keys as the tab bodies, so these share their cached fetches.
+  // Skip these tab-only queries when a parent (e.g. TaskSidePanel) owns the
+  // side-panel tabs and IssueProperties only renders the Properties body.
   const { data: paneTabPlanDocument } = useIssuePlanDocument(
-    taskChatShellEnabled ? issue.id : null,
+    ownsPaneTabs ? issue.id : null,
   );
+  const { data: paneTabDocuments } = useIssueDocuments(
+    ownsPaneTabs ? issue.id : null,
+    { enabled: ownsPaneTabs && issue.documentSummaries === undefined },
+  );
+  // Proxy `artifact-review-*` documents surface only through their Work
+  // product row, so they must not summon the Plan or Documents surfaces.
+  const issueDocumentsList = paneTabDocuments ?? issue.documentSummaries;
+  const paneTabStandaloneDocuments = (issueDocumentsList ?? []).filter(
+    (doc) => !isArtifactReviewDocumentKey(doc.key),
+  );
+  const hasKnownPlanDocument =
+    Boolean(paneTabPlanDocument)
+    || Boolean(issue.planDocument)
+    || Boolean(issue.legacyPlanDocument)
+    || Boolean(issueDocumentsList?.some((doc) => doc.key === "plan"));
+  const [paneTab, setPaneTab] = useState<IssuePaneTab>(() => (
+    ownsPaneTabs && (hasKnownPlanDocument || paneTabStandaloneDocuments.length > 0)
+      ? "plans"
+      : "properties"
+  ));
+  const [closedPaneTabs, setClosedPaneTabs] = useState<Set<IssuePaneTab>>(() => new Set());
   const { data: paneTabAcceptedPlans } = useQuery({
     queryKey: queryKeys.issues.acceptedPlanDecompositions(issue.id),
     queryFn: () => issuesApi.listAcceptedPlanDecompositions(issue.id),
-    enabled: taskChatShellEnabled,
+    enabled: ownsPaneTabs && (paneTab === "plans" || hasKnownPlanDocument),
+    staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const { data: paneTabAttachments } = useQuery({
     queryKey: queryKeys.issues.attachments(issue.id),
     queryFn: () => issuesApi.listAttachments(issue.id),
-    enabled: taskChatShellEnabled,
+    enabled: ownsPaneTabs,
   });
   const { data: paneTabWorkProducts, isError: workProductsError, refetch: refetchWorkProducts } = useIssueWorkProducts(
     issue.id,
@@ -352,15 +379,6 @@ export function IssueProperties({
     const identities = new Set(pullRequests.map((product) => pullRequestIdentity(pullRequestHref(product))).filter(Boolean));
     return externalObjects?.filter((entry) => !identities.has(pullRequestIdentity(entry.pill.url)));
   }, [externalObjects, pullRequests]);
-  const { data: paneTabDocuments } = useIssueDocuments(
-    taskChatShellEnabled ? issue.id : null,
-    { enabled: taskChatShellEnabled && issue.documentSummaries === undefined },
-  );
-  // Proxy `artifact-review-*` documents surface only through their Work
-  // product row, so they must not summon the Plan or Documents surfaces.
-  const paneTabStandaloneDocuments = (paneTabDocuments ?? issue.documentSummaries ?? []).filter(
-    (doc) => !isArtifactReviewDocumentKey(doc.key),
-  );
   const hasPlanTab =
     Boolean(paneTabPlanDocument)
     || (paneTabAcceptedPlans?.length ?? 0) > 0
@@ -372,8 +390,6 @@ export function IssueProperties({
     (paneTabWorkProducts?.length ?? 0) > 0
     || paneTabStandaloneDocuments.length > 0
     || selectArtifactAttachments(paneTabAttachments, paneTabWorkProducts).length > 0;
-  const [paneTab, setPaneTab] = useState<IssuePaneTab>("properties");
-  const [closedPaneTabs, setClosedPaneTabs] = useState<Set<IssuePaneTab>>(() => new Set());
   // Once a plan document exists, surface it: switch the pane to the Plan tab so
   // the write-up is exposed alongside the plan-approval card, instead of leaving
   // the user on Properties. Only auto-switch until the user picks a tab by hand —
@@ -387,10 +403,10 @@ export function IssueProperties({
     setClosedPaneTabs(new Set());
   }, [issue.id]);
   useEffect(() => {
-    if (hasPlanTab && !paneTabUserChosenRef.current) {
+    if (ownsPaneTabs && hasPlanTab && !paneTabUserChosenRef.current) {
       setPaneTab("plans");
     }
-  }, [hasPlanTab]);
+  }, [ownsPaneTabs, hasPlanTab]);
   useEffect(() => {
     if (!documentDeepLink) return;
     const targetTab = documentDeepLink.tab;
@@ -466,16 +482,6 @@ export function IssueProperties({
     queryFn: () => agentsApi.list(companyId!),
     enabled: !!companyId,
   });
-  const assigneeRuntimeAgentId = issue.assigneeAgentId ?? null;
-  const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(assigneeRuntimeAgentId ?? ""),
-    queryFn: () => agentsApi.runtimeState(assigneeRuntimeAgentId!, companyId ?? undefined),
-    // Optional detail: a 403 for board users without agent management access
-    // is not retried by the shared policy and simply hides the row.
-    enabled: !!assigneeRuntimeAgentId && !!companyId,
-  });
-  const assigneeRateLimits = readProviderRateLimits(assigneeRuntimeState?.stateJson);
-  const assigneeRateLimitAgent = assigneeRuntimeAgentId ? agents?.find((agent) => agent.id === assigneeRuntimeAgentId) : null;
   const { data: companyMembers } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId!),
     queryFn: () => accessApi.listUserDirectory(companyId!),
@@ -731,6 +737,58 @@ export function IssueProperties({
     })) ?? [],
     [issue.relatedWork?.inbound],
   );
+  const hasSubtasksTab = streamlinedPropertiesEnabled && childIssues.length > 0;
+  const hasReferencesTab = streamlinedPropertiesEnabled
+    && (panelReferencedTasks.length > 0 || panelMentionedInTasks.length > 0);
+  const activePaneTab: IssuePaneTab =
+    (paneTab === "plans" && !hasPlanTab)
+    || (paneTab === "artifacts" && !hasArtifactsTab)
+    || (paneTab === "subtasks" && !hasSubtasksTab)
+    || (paneTab === "references" && !hasReferencesTab)
+    || closedPaneTabs.has(paneTab)
+      ? "properties"
+      : paneTab;
+  const propertiesTabActive = !ownsPaneTabs || activePaneTab === "properties";
+  const propertiesBodyRef = useRef<HTMLDivElement | null>(null);
+  const [panelSurfaceVisible, setPanelSurfaceVisible] = useState(() => Boolean(inline));
+  useLayoutEffect(() => {
+    if (inline) {
+      setPanelSurfaceVisible(true);
+      return;
+    }
+    if (!propertiesTabActive) {
+      setPanelSurfaceVisible(false);
+      return;
+    }
+    const node = propertiesBodyRef.current;
+    if (!node) {
+      setPanelSurfaceVisible(false);
+      return;
+    }
+    const aside = node.closest("aside");
+    const isAsideVisible = () =>
+      !aside || (!aside.hasAttribute("inert") && aside.getAttribute("aria-hidden") !== "true");
+    setPanelSurfaceVisible(isAsideVisible());
+    if (!aside || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => {
+      setPanelSurfaceVisible(isAsideVisible());
+    });
+    observer.observe(aside, { attributes: true, attributeFilter: ["inert", "aria-hidden"] });
+    return () => observer.disconnect();
+  }, [inline, propertiesTabActive]);
+  const assigneeRuntimeAgentId = issue.assigneeAgentId ?? null;
+  const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery({
+    queryKey: queryKeys.agents.runtimeState(assigneeRuntimeAgentId ?? ""),
+    queryFn: () => agentsApi.runtimeState(assigneeRuntimeAgentId!, companyId ?? undefined),
+    // Optional detail: a 403 for board users without agent management access
+    // is not retried by the shared policy and simply hides the row. Defer
+    // until the Properties body is actually visible to the user.
+    enabled: !!assigneeRuntimeAgentId && !!companyId && propertiesTabActive && panelSurfaceVisible,
+    staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
+  const assigneeRateLimits = readProviderRateLimits(assigneeRuntimeState?.stateJson);
+  const assigneeRateLimitAgent = assigneeRuntimeAgentId ? agents?.find((agent) => agent.id === assigneeRuntimeAgentId) : null;
   const projectLink = (id: string | null) => {
     if (!id) return null;
     const project = projects?.find((p) => p.id === id) ?? null;
@@ -2260,7 +2318,7 @@ export function IssueProperties({
   );
 
   const propertiesBody = (
-    <div className={cn(streamlinedPropertiesEnabled && "task-detail-properties pl-4")}>
+    <div ref={propertiesBodyRef} className={cn(streamlinedPropertiesEnabled && "task-detail-properties pl-4")}>
       <PropertySection
         title={streamlinedPropertiesEnabled ? "Work" : "Triage"}
         first
@@ -3018,11 +3076,8 @@ export function IssueProperties({
   );
 
   // Classic Task Interface ON: the legacy stacked pane, byte-for-byte.
-  if (!taskChatShellEnabled || sidePanelContentOnly) return propertiesBody;
+  if (!ownsPaneTabs) return propertiesBody;
 
-  const hasSubtasksTab = streamlinedPropertiesEnabled && childIssues.length > 0;
-  const hasReferencesTab = streamlinedPropertiesEnabled
-    && (panelReferencedTasks.length > 0 || panelMentionedInTasks.length > 0);
   const availablePaneTabs: IssuePaneTabDescriptor[] = [
     { value: "properties", label: "Properties", closable: false },
     ...(hasSubtasksTab
@@ -3077,14 +3132,6 @@ export function IssueProperties({
   // portals keep React context, so the Tabs root still drives it.
   // Fall back to Properties if the selected tab's content went away (or the
   // selection was made on another issue).
-  const activePaneTab =
-    (paneTab === "plans" && !hasPlanTab)
-    || (paneTab === "artifacts" && !hasArtifactsTab)
-    || (paneTab === "subtasks" && !hasSubtasksTab)
-    || (paneTab === "references" && !hasReferencesTab)
-    || closedPaneTabs.has(paneTab)
-      ? "properties"
-      : paneTab;
   const closePaneTab = (value: IssuePaneTab) => {
     if (value === "properties") return;
     paneTabUserChosenRef.current = true;

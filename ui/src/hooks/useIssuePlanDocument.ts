@@ -10,18 +10,39 @@ import { queryKeys } from "@/lib/queryKeys";
 const PLAN_DOCUMENT_STALE_TIME_MS = 30_000;
 
 /**
- * Collect the issue's known refs (id and identifier) via direct O(1) cache key
- * lookups so callers never scan the full query cache while rendering.
+ * Collect the issue's known refs (id and identifier). Direct O(1) cache key
+ * lookups run first so hot renders with many cached issues never scan the
+ * query cache; when the caller passes a UUID while detail is cached only under
+ * the issue identifier (or vice versa), fall back to matching cached
+ * `["issues", "detail"]` entries so UUID <-> identifier aliases stay in sync.
  */
 function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string> {
   const refs = new Set<string>([issueId]);
+  let hasDirectMatch = false;
   for (const key of [
     queryKeys.issues.detail(issueId),
     [...queryKeys.issues.detail(issueId), "core"],
   ]) {
-    const data = queryClient.getQueryData<Pick<Issue, "id" | "identifier">>(key);
-    if (typeof data?.id === "string" && data.id) refs.add(data.id);
-    if (typeof data?.identifier === "string" && data.identifier) refs.add(data.identifier);
+    const state = queryClient.getQueryState<Pick<Issue, "id" | "identifier">>(key);
+    if (!state) continue;
+    if (state.fetchStatus === "fetching") hasDirectMatch = true;
+    const data = state.data;
+    if (typeof data?.id === "string" && data.id) {
+      refs.add(data.id);
+      hasDirectMatch = true;
+    }
+    if (typeof data?.identifier === "string" && data.identifier) {
+      refs.add(data.identifier);
+      hasDirectMatch = true;
+    }
+  }
+  if (!hasDirectMatch) {
+    for (const query of queryClient.getQueryCache().findAll({ queryKey: ["issues", "detail"] })) {
+      const data = query.state.data as Pick<Issue, "id" | "identifier"> | undefined;
+      if (!data || (data.id !== issueId && data.identifier !== issueId)) continue;
+      if (typeof data.id === "string" && data.id) refs.add(data.id);
+      if (typeof data.identifier === "string" && data.identifier) refs.add(data.identifier);
+    }
   }
   return refs;
 }
@@ -90,7 +111,10 @@ function hasLiveKnownMissingPlan(
       [...queryKeys.issues.detail(ref), "core"],
     ]) {
       if (!isFreshLiveRead(detailKey)) continue;
-      const cached = queryClient.getQueryData<Pick<Issue, "documentSummaries">>(detailKey);
+      const cached = queryClient.getQueryData<
+        Pick<Issue, "documentSummaries" | "legacyPlanDocument" | "planDocument">
+      >(detailKey);
+      if (cached?.planDocument != null || cached?.legacyPlanDocument != null) return false;
       if (!Array.isArray(cached?.documentSummaries)) continue;
       if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
       sawFreshAbsence = true;

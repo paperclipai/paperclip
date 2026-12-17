@@ -306,3 +306,61 @@ it("falls back to fetching plan if an in-flight detail query errors", async () =
     expect(host.textContent).toBe("Saved plan");
   });
 });
+
+it("skips a cold 404 plan fetch when mounted with issue id and live detail is cached only under issue identifier with no plan", async () => {
+  const identifierIssue = {
+    ...issue,
+    id: "issue-uuid-1",
+    identifier: "ABC-123",
+    documentSummaries: [],
+    legacyPlanDocument: null,
+  } as Issue;
+  client.setQueryData(queryKeys.issues.detail("ABC-123"), identifierIssue);
+
+  await mount("issue-uuid-1");
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.textContent).toBe("No plan");
+});
+
+it("fetches the plan when mounted with issue id and live detail cached under issue identifier lists plan in documentSummaries", async () => {
+  const identifierIssue = {
+    ...issue,
+    id: "issue-uuid-2",
+    identifier: "ABC-124",
+    documentSummaries: [{ key: "plan" }],
+    legacyPlanDocument: null,
+  } as Issue;
+  client.setQueryData(queryKeys.issues.detail("ABC-124"), identifierIssue);
+
+  await mount("issue-uuid-2");
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith("issue-uuid-2", "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
+
+it("fetches the plan when mounted with issue id and live detail cached under issue identifier has legacyPlanDocument", async () => {
+  const identifierIssue = {
+    ...issue,
+    id: "issue-uuid-3",
+    identifier: "ABC-125",
+    documentSummaries: [],
+    legacyPlanDocument: {
+      key: "plan",
+      title: "Legacy plan",
+      body: "Legacy plan body",
+      format: "markdown",
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+    },
+  } as unknown as Issue;
+  client.setQueryData(queryKeys.issues.detail("ABC-125"), identifierIssue);
+
+  await mount("issue-uuid-3");
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith("issue-uuid-3", "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
