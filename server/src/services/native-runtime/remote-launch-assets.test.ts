@@ -741,6 +741,7 @@ fs.mkdirSync = function (p, ...rest) {
       );
 
       const beforeMkdir = deferred();
+      let preloadTriggered = false;
       let raceInjected = false;
       const realStageDirectory = f.input.stageDirectory;
       f.input.stageDirectory = vi.fn(async (asset) => {
@@ -773,7 +774,10 @@ fs.mkdirSync = function (p, ...rest) {
             child.stdout?.on("data", (chunk) => { stdout += chunk.toString(); });
             child.stderr?.on("data", (chunk) => { stderr += chunk.toString(); });
             child.on("message", (msg: { event?: string }) => {
-              if (msg?.event === "before_mkdir") beforeMkdir.resolve();
+              if (msg?.event === "before_mkdir") {
+                preloadTriggered = true;
+                beforeMkdir.resolve();
+              }
             });
             child.on("close", (code, signal) => {
               beforeMkdir.resolve();
@@ -808,12 +812,14 @@ fs.mkdirSync = function (p, ...rest) {
 
       if (raceKind === "directory") {
         await stageRemoteLaunchAssets(f.input);
+        expect(preloadTriggered).toBe(true);
         expect(raceInjected).toBe(true);
         expect(lstatSync(remoteFilesystemRoot).isSymbolicLink()).toBe(false);
         expect(readFileSync(join(remoteCodexHome, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
         expect(readFileSync(join(remoteContextRoot, "instructions", "AGENTS.md"), "utf8")).toContain("Agent instructions");
       } else {
         await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow(/runner_remote_codex_skills_reset_failed.*unsafe_codex_home/s);
+        expect(preloadTriggered).toBe(true);
         expect(raceInjected).toBe(true);
         expect(lstatSync(remoteFilesystemRoot).isSymbolicLink()).toBe(true);
         expect(readFileSync(join(outside, "sentinel"), "utf8")).toBe("untouched");
@@ -822,8 +828,9 @@ fs.mkdirSync = function (p, ...rest) {
     },
   );
 
-  it("includes bounded redacted diagnostics when a remote codex skills command fails", async () => {
+  it("includes bounded redacted diagnostics and ENOSPC tagging when a remote codex skills command fails", async () => {
     const f = await filesystemFixture();
+    const longPrefix = "HEAD_MARKER_".padEnd(1_500, "x");
     f.input.runner.execute = vi.fn(async () => ({
       exitCode: 1,
       signal: null,
@@ -831,7 +838,7 @@ fs.mkdirSync = function (p, ...rest) {
       startedAt: null,
       timedOut: false,
       stdout: "",
-      stderr: "Error: EEXIST: Authorization: Bearer super-secret-token-123",
+      stderr: `${longPrefix}\nError: EEXIST: Authorization: Bearer super-secret-token-123`,
     }));
     let caught: unknown;
     try {
@@ -845,6 +852,28 @@ fs.mkdirSync = function (p, ...rest) {
     expect(message).toContain("exitCode=1");
     expect(message).toContain("timedOut=false");
     expect(message).toContain("EEXIST");
+    expect(message).not.toContain("HEAD_MARKER_");
     expect(message).not.toContain("super-secret-token-123");
+    expect(message.length).toBeLessThan(1_150);
+
+    const diskFullFixture = await filesystemFixture();
+    diskFullFixture.input.runner.execute = vi.fn(async () => ({
+      exitCode: 1,
+      signal: null,
+      pid: null,
+      startedAt: null,
+      timedOut: false,
+      stdout: "",
+      stderr: "Error: ENOSPC: no space left on device, mkdir",
+    }));
+    let diskFullError: unknown;
+    try {
+      await stageRemoteLaunchAssets(diskFullFixture.input);
+    } catch (err) {
+      diskFullError = err;
+    }
+    expect(diskFullError).toBeInstanceOf(Error);
+    expect((diskFullError as NodeJS.ErrnoException).code).toBe("ENOSPC");
+    expect((diskFullError as Error).message).toContain("no space left on device");
   });
 });
