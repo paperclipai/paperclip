@@ -149,6 +149,27 @@ describe("a repository that Git cannot use", () => {
     await prepare(project, noClone, { repoUrl: null });
     expect(await server(project, "rev-parse", "refs/heads/main")).toBe(head);
     expect(await server(project, "status", "--porcelain")).toBe("");
+    expect(messages.join("")).toContain("It has the same branches, commits and staged changes.");
+  });
+
+  it.each([["attached", "readable"], ["detached", "readable"], ["attached", "damaged"], ["detached", "damaged"]])("keeps all its branches when it also has an unused folder for another form (HEAD %s, settings %s)", async (head, settings) => {
+    await git(project, "branch", "other");
+    await commit(project, "b.txt");
+    if (head === "detached") await git(project, "checkout", "-q", "--detach");
+    const before = await git(project, "for-each-ref");
+    await fs.mkdir(path.join(project, ".git/reftable"));
+    if (settings === "readable") await fs.writeFile(path.join(project, ".git/reftable/tables.list"), "");
+    await (settings === "readable" ? useNewFormat() : fs.writeFile(path.join(project, ".git/config"), "[broken"));
+    await prepare(project, noClone);
+    expect(await server(project, "for-each-ref")).toBe(before);
+  });
+
+  it("stays unchanged when its branches are in a form that Git does not know", async () => {
+    await git(project, "config", "core.repositoryformatversion", "1");
+    await fs.appendFile(path.join(project, ".git/config"), "[extensions]\n\trefStorage = made-up\n");
+    const before = await stateOf(project);
+    await expect(prepare(project, noClone)).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+    expect(await stateOf(project)).toBe(before);
   });
 
   it.each(["kept", "damaged"])("does not show files as deleted that a sparse checkout leaves out (settings of the worktree: %s)", async (state) => {
@@ -670,6 +691,23 @@ describe("a repository that Git cannot use", () => {
       expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/task");
       expect(await server(project, "rev-parse", "refs/remotes/origin/main", "refs/remotes/origin/HEAD")).toBe(`${pushed}\n${pushed}`);
       expect(await fs.readFile(path.join(project, "b.txt"), "utf8")).toBe("b.txt\n");
+    });
+
+    it.each(["the save", "the remote branch", "its own commit"])("the task's branch comes back from %s when HEAD names a commit, and HEAD stays there", async (from) => {
+      await git(project, "checkout", "-qb", "task");
+      const saved = await commit(project, "b.txt");
+      const local = await commit(project, "c.txt");
+      await git(project, "checkout", "-q", "--detach");
+      let remote = "";
+      if (from === "the remote branch") {
+        await git(origin, "checkout", "-qb", "task");
+        remote = await commit(origin, "pushed.txt");
+        await git(origin, "checkout", "-q", "main");
+      }
+      await linkRefs();
+      await prepare(project, clone, { branchName: "task", addSaved: async () => from === "the save" ? saved : null });
+      expect(await server(project, "rev-parse", "HEAD", "task")).toBe(`${local}\n${from === "the save" ? saved : remote || local}`);
+      await expect(server(project, "symbolic-ref", "-q", "HEAD")).rejects.toThrow();
     });
 
     it("every branch and worktree continues from its own history", async () => {

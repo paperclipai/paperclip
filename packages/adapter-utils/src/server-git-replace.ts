@@ -126,7 +126,9 @@ async function writeSettings(repository: ServerRepository, old: string, next: st
     { key: "core.bare", value: "false" }, { key: "core.logallrefupdates", value: "true" },
     ...await usesSha256(path.join(next, "objects")) ? [{ key: "extensions.objectformat", value: "sha256" }] : [],
   ];
-  if (await lstat(path.join(next, "reftable"))) settings.push({ key: "extensions.refstorage", value: "reftable" });
+  const form = found ? found.findLast(({ key }) => key === "extensions.refstorage")?.value ?? "files" : await lstat(path.join(next, "reftable/tables.list")) ? "reftable" : "files";
+  if (form !== "files" && form !== "reftable") throw new CannotReplaceError("its branches are in a form that Paperclip's Git does not know");
+  if (form === "reftable") settings.push({ key: "extensions.refstorage", value: form });
   const write = async () => {
     const version = settings.some(({ key }) => key.startsWith("extensions.")) ? "1" : "0";
     await fs.writeFile(path.join(next, "config"), formatRepositorySettings([{ key: "core.repositoryformatversion", value: version }, ...settings]));
@@ -167,17 +169,23 @@ async function writeSettings(repository: ServerRepository, old: string, next: st
   await write();
 }
 
+const readsCommit = async (folder: string, name: string, work: Work) => await ask(work, folder, ["rev-parse", "--verify", "--quiet", `${name}^{commit}`]);
+
+async function startBranch(folder: string, branch: string, starts: ReadonlyArray<string | null>, work: Work): Promise<void> {
+  for (const start of starts) {
+    const commit = start && await readsCommit(folder, start, work);
+    if (!commit) continue;
+    await git(work, folder, ["update-ref", `refs/heads/${branch}`, commit]);
+    return;
+  }
+}
+
 async function pointHead(folder: string, saved: string | null, work: Work, isCopy: boolean): Promise<void> {
   const named = await ask(work, folder, ["symbolic-ref", "--short", "HEAD"]);
   const usual = work.hasLostHead ? (await ask(work, folder, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]))?.replace(/^origin\//, "") : null;
   const branch = work.own?.branchName ?? (usual || named || "main");
-  const isKept = isCopy && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
-  if (!isKept) for (const start of [saved, `refs/remotes/origin/${branch}`, "refs/remotes/origin/HEAD", "HEAD"]) {
-    const commit = start && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `${start}^{commit}`]);
-    if (!commit) continue;
-    await git(work, folder, ["update-ref", `refs/heads/${branch}`, commit]);
-    break;
-  }
+  const isKept = isCopy && await readsCommit(folder, `refs/heads/${branch}`, work);
+  if (!isKept) await startBranch(folder, branch, [saved, `refs/remotes/origin/${branch}`, "refs/remotes/origin/HEAD", "HEAD"], work);
   await git(work, folder, ["symbolic-ref", "HEAD", `refs/heads/${branch}`]);
 }
 
@@ -253,7 +261,9 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   await restoreBranches(old, next, work);
   const isWhole = await isComplete(next, work);
   work.hasLostHistory = !isWhole && !borrowsFromOutside && await isComplete(next, work, ["--no-reflogs"]);
-  if ((isWhole || work.hasLostHistory) && (!work.hasLostBranches || await everyHeadReads(next, work))) return;
+  const ownBranch = work.own?.branchName;
+  const isOwnBranchLost = Boolean(work.hasLostBranches && ownBranch && !await readsCommit(next, `refs/heads/${ownBranch}`, work));
+  if ((isWhole || work.hasLostHistory) && !isOwnBranchLost && (!work.hasLostBranches || await everyHeadReads(next, work))) return;
   let saved: string | null = null;
   let damage: SaveUnusableError | null = null;
   if (work.source.repoUrl) {
@@ -276,6 +286,9 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   if (!await readsHead(next, work)) {
     if (damage) throw damage;
     await pointHead(next, saved, work, true);
+  } else if (isOwnBranchLost) {
+    if (damage) throw damage;
+    await startBranch(next, ownBranch!, [saved, `refs/remotes/origin/${ownBranch}`, "HEAD"], work);
   }
   if (!await everyHeadReads(next, work) && !await hasNoObjects(next, work)) throw new CannotReplaceError("its branches cannot be read, and no other place has a commit for this task");
   if (!await isComplete(next, work, ["--no-reflogs"])) throw new CannotReplaceError("some of its files or commits are missing");
