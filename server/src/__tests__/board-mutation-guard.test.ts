@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
-import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
+import * as guardModule from "../middleware/board-mutation-guard.js";
+const { boardMutationGuard } = guardModule;
 
 function createApp(
   actorType: "board" | "agent",
@@ -158,5 +159,80 @@ describe("boardMutationGuard", () => {
 
     expect(next).toHaveBeenCalledOnce();
     expect(res.status).not.toHaveBeenCalled();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("rejects DEFAULT_DEV_ORIGINS and cleartext http:// host downgrade when PAPERCLIP_PUBLIC_URL is https://", async () => {
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://app.paperclip.example");
+    const app = createApp("board");
+
+    const devOriginRes = await request(app)
+      .post("/mutate")
+      .set("Host", "app.paperclip.example")
+      .set("Origin", "http://localhost:3100")
+      .send({ ok: true });
+    expect(devOriginRes.status).toBe(403);
+
+    const httpDowngradeRes = await request(app)
+      .post("/mutate")
+      .set("Host", "app.paperclip.example")
+      .set("Origin", "http://app.paperclip.example")
+      .send({ ok: true });
+    expect(httpDowngradeRes.status).toBe(403);
+
+    const httpsAllowedRes = await request(app)
+      .post("/mutate")
+      .set("Host", "app.paperclip.example")
+      .set("Origin", "https://app.paperclip.example")
+      .send({ ok: true });
+    expect(httpsAllowedRes.status).toBe(204);
+  });
+
+  it("rejects DEFAULT_DEV_ORIGINS and http:// host downgrade when request arrives over trusted HTTPS proxy", async () => {
+    const app = createApp("board");
+    app.set("trust proxy", "loopback");
+
+    const devOriginRes = await request(app)
+      .post("/mutate")
+      .set("Host", "127.0.0.1")
+      .set("X-Forwarded-Host", "board.paperclip.example")
+      .set("X-Forwarded-Proto", "https")
+      .set("Origin", "http://127.0.0.1:3100")
+      .send({ ok: true });
+    expect(devOriginRes.status).toBe(403);
+
+    const downgradeRes = await request(app)
+      .post("/mutate")
+      .set("Host", "127.0.0.1")
+      .set("X-Forwarded-Host", "board.paperclip.example")
+      .set("X-Forwarded-Proto", "https")
+      .set("Origin", "http://board.paperclip.example")
+      .send({ ok: true });
+    expect(downgradeRes.status).toBe(403);
+  });
+
+  it("validates WebSocket upgrade Origin with trustedWebSocketUpgradeOrigin", () => {
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://app.paperclip.example");
+    const checkWsOrigin = (guardModule as Record<string, unknown>).trustedWebSocketUpgradeOrigin as
+      | ((req: unknown, opts?: { allowedHostnames?: readonly string[] }) => string | null)
+      | undefined;
+    expect(checkWsOrigin).toEqual(expect.any(Function));
+    expect(
+      checkWsOrigin!({ headers: { host: "app.paperclip.example", origin: "https://app.paperclip.example" } }),
+    ).toBe("https://app.paperclip.example");
+    expect(
+      checkWsOrigin!({ headers: { host: "app.paperclip.example", origin: "http://localhost:3100" } }),
+    ).toBeNull();
+    expect(
+      checkWsOrigin!({ headers: { host: "app.paperclip.example", origin: "http://app.paperclip.example" } }),
+    ).toBeNull();
+    expect(
+      checkWsOrigin!({ headers: { host: "internal:3100", origin: "https://custom.paperclip.example" } }, {
+        allowedHostnames: ["custom.paperclip.example"],
+      }),
+    ).toBe("https://custom.paperclip.example");
   });
 });

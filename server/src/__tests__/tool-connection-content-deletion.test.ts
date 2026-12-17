@@ -954,4 +954,230 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
       expect(pending!.status).toBe("pending");
     });
   });
+
+  it("scrubs request_decision_view, ask_user_questions, and request_item_verdicts interactions from tainted runs while keeping historical cards readable", async () => {
+    const [{ issueThreadInteractionService }, { chatInteractionPresentation }, { requestDecisionViewPayloadSchema, requestDecisionViewResultSchema }] = await Promise.all([
+      import("../services/issue-thread-interactions.js"),
+      import("../services/chat-interaction-presentation.js"),
+      import("@paperclipai/shared"),
+    ]);
+    const runLogs = memoryRunLogs();
+    const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    const seed = await seedCompany(runLogs);
+    const [issue] = await db.insert(issues).values({ companyId: seed.company.id, title: "Decision view scrub" }).returning();
+    await db.update(heartbeatRuns).set({ sessionIdAfter: "tainted-decision-session" }).where(eq(heartbeatRuns.id, seed.settledRun.id));
+    const [continuationRun, interactionOnlyRun] = await db.insert(heartbeatRuns).values([
+      {
+        companyId: seed.company.id,
+        agentId: seed.agent.id,
+        issueId: issue!.id,
+        status: "succeeded",
+        finishedAt: new Date(Date.now() - 30_000),
+        sessionIdBefore: "tainted-decision-session",
+        sessionIdAfter: "tainted-decision-session",
+      },
+      {
+        companyId: seed.company.id,
+        agentId: seed.agent.id,
+        issueId: issue!.id,
+        status: "succeeded",
+        finishedAt: new Date(Date.now() - 30_000),
+      },
+    ]).returning();
+    await db.insert(toolInvocations).values({
+      companyId: seed.company.id,
+      connectionId: seed.connection.id,
+      runId: interactionOnlyRun!.id,
+      toolName: "read_doc",
+      status: "succeeded",
+      createdAt: new Date(Date.now() - 20_000),
+    });
+
+    const mediaUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const [decisionView, interactionOnlyDecisionView, askQuestions, itemVerdicts, untaintedDecisionView] = await db.insert(issueThreadInteractions).values([
+      {
+        companyId: seed.company.id,
+        issueId: issue!.id,
+        kind: "request_decision_view",
+        status: "answered",
+        sourceRunId: seed.settledRun.id,
+        title: `Title: ${SECRET}`,
+        summary: `Summary: ${SECRET}`,
+        payload: {
+          version: 1,
+          prompt: `Review ${SECRET}`,
+          html: `<main><h1>${SECRET}</h1><img data-media="preview" /></main>`,
+          data: { threadSnippet: SECRET, nested: [SECRET] },
+          media: { preview: mediaUri },
+          submitLabel: `Send ${SECRET}`,
+          cancelLabel: `Skip ${SECRET}`,
+          requireDraft: true,
+          defaultHeight: 420,
+          target: { type: "custom", key: "gmail-draft-1", label: SECRET, href: "https://docs.google.com/document/d/secret-doc" },
+        } as never,
+        result: {
+          version: 1,
+          outcome: "submitted",
+          value: { approvedBody: SECRET },
+          summary: `Chosen: ${SECRET}`,
+          reason: `Reason: ${SECRET}`,
+        } as never,
+      },
+      {
+        companyId: seed.company.id,
+        issueId: issue!.id,
+        kind: "request_decision_view",
+        status: "pending",
+        sourceRunId: interactionOnlyRun!.id,
+        payload: {
+          version: 1,
+          prompt: `Pending ${SECRET}`,
+          html: `<section>${SECRET}</section>`,
+          data: { draft: SECRET },
+          media: { preview: mediaUri },
+          requireDraft: true,
+        } as never,
+      },
+      {
+        companyId: seed.company.id,
+        issueId: issue!.id,
+        kind: "ask_user_questions",
+        status: "answered",
+        sourceRunId: seed.settledRun.id,
+        title: `Questions: ${SECRET}`,
+        payload: {
+          version: 1,
+          title: `Header ${SECRET}`,
+          submitLabel: `Answer ${SECRET}`,
+          questions: [
+            {
+              id: "q1",
+              prompt: `Question about ${SECRET}?`,
+              helpText: `Context: ${SECRET}`,
+              selectionMode: "single",
+              required: true,
+              allowOther: true,
+              options: [{ id: "opt1", label: `Option ${SECRET}`, description: `Detail ${SECRET}` }],
+            },
+          ],
+          questionSet: {
+            schema: "paperclip.question_set.v1",
+            title: `Set ${SECRET}`,
+            description: `Desc ${SECRET}`,
+            questions: [
+              {
+                id: "q1",
+                header: `Hdr ${SECRET}`,
+                prompt: `Question about ${SECRET}?`,
+                helpText: `Context: ${SECRET}`,
+                required: true,
+                answerMode: "single_select",
+                options: [{ id: "opt1", label: `Option ${SECRET}`, description: `Detail ${SECRET}` }],
+                customAnswer: { enabled: true, label: `Other ${SECRET}`, placeholder: `Type ${SECRET}` },
+              },
+            ],
+          },
+        } as never,
+        result: {
+          version: 1,
+          answers: [{ questionId: "q1", optionIds: ["opt1"], otherText: `Typed ${SECRET}` }],
+          summaryMarkdown: `Summary ${SECRET}`,
+          reason: `Reason ${SECRET}`,
+        } as never,
+      },
+      {
+        companyId: seed.company.id,
+        issueId: issue!.id,
+        kind: "request_item_verdicts",
+        status: "resolved",
+        sourceRunId: continuationRun!.id,
+        payload: {
+          version: 1,
+          prompt: `Approve items from ${SECRET}`,
+          detailsMarkdown: `Details ${SECRET}`,
+          reasonLabel: `Why ${SECRET}`,
+          verdicts: ["approve", "reject"],
+          requireReasonOn: ["reject"],
+          allowBulkApprove: true,
+          items: [
+            {
+              id: "item-1",
+              label: `Row ${SECRET}`,
+              description: `Desc ${SECRET}`,
+              previewMarkdown: `Preview ${SECRET}`,
+              href: "https://docs.google.com/spreadsheets/d/secret-sheet",
+            },
+          ],
+        } as never,
+        result: {
+          version: 1,
+          outcome: "resolved",
+          complete: true,
+          reason: `Overall ${SECRET}`,
+          items: [
+            {
+              id: "item-1",
+              verdict: "approve",
+              reason: `Item ${SECRET}`,
+              resolvedByUserId: "board-user",
+              resolvedAt: "2026-01-01T00:00:00.000Z",
+            },
+          ],
+        } as never,
+      },
+      {
+        companyId: seed.company.id,
+        issueId: issue!.id,
+        kind: "request_decision_view",
+        status: "pending",
+        sourceRunId: seed.otherRun.id,
+        payload: {
+          version: 1,
+          prompt: `Keep ${SECRET}`,
+          html: `<p>${SECRET}</p>`,
+          requireDraft: true,
+        } as never,
+      },
+    ]).returning();
+
+    const { deletion } = await service.request(seed.connection, { actorType: "user", actorId: "board-user" });
+    await service.process(deletion.id, new AbortController().signal);
+
+    const rowsById = new Map(
+      (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue!.id)))
+        .map((row) => [row.id, row]),
+    );
+    for (const taintedId of [decisionView!.id, interactionOnlyDecisionView!.id, askQuestions!.id, itemVerdicts!.id]) {
+      const row = rowsById.get(taintedId)!;
+      expect(row.title).toBeNull();
+      expect(row.summary).toBeNull();
+      const serialized = JSON.stringify({ payload: row.payload, result: row.result });
+      expect(serialized).not.toContain(SECRET);
+      expect(serialized).not.toContain("iVBORw0KGgo");
+      expect(serialized).not.toContain("docs.google.com");
+    }
+
+    const scrubbedDecisionRow = rowsById.get(decisionView!.id)!;
+    expect(() => requestDecisionViewPayloadSchema.parse(scrubbedDecisionRow.payload)).not.toThrow();
+    expect(() => requestDecisionViewResultSchema.parse(scrubbedDecisionRow.result)).not.toThrow();
+
+    const untaintedRow = rowsById.get(untaintedDecisionView!.id)!;
+    expect(JSON.stringify(untaintedRow.payload)).toContain(SECRET);
+
+    const hydrated = await issueThreadInteractionService(db).listForIssue(issue!.id);
+    expect(hydrated).toHaveLength(5);
+    const hydratedDecision = hydrated.find((item) => item.id === decisionView!.id)!;
+    expect(hydratedDecision.kind).toBe("request_decision_view");
+    if (hydratedDecision.kind === "request_decision_view") {
+      expect(hydratedDecision.payload.prompt).toBe(DELETED_TEXT);
+      expect(hydratedDecision.payload.data).toBeNull();
+      expect(hydratedDecision.payload.media).toBeNull();
+      expect(hydratedDecision.result?.value).toBeUndefined();
+      expect(hydratedDecision.result?.summary).toBeNull();
+    }
+    for (const taintedId of [decisionView!.id, interactionOnlyDecisionView!.id, askQuestions!.id, itemVerdicts!.id]) {
+      const card = hydrated.find((item) => item.id === taintedId)!;
+      expect(JSON.stringify(chatInteractionPresentation(card))).not.toContain(SECRET);
+    }
+  });
 });

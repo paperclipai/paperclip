@@ -1,3 +1,4 @@
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import type { Request, RequestHandler } from "express";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -16,44 +17,148 @@ function parseOrigin(value: string | undefined) {
   }
 }
 
+function firstHeaderValue(value: string | string[] | undefined): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value[0];
+  return undefined;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === "localhost"
+    || normalized === "127.0.0.1"
+    || normalized === "::1"
+    || normalized === "[::1]"
+  );
+}
+
+function parseHostHeader(host: string | undefined): { hostname: string; port: string } | null {
+  if (!host) return null;
+  try {
+    const parsed = new URL(`http://${host}`);
+    return { hostname: parsed.hostname.toLowerCase(), port: parsed.port };
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHostHeader(host: string | undefined): boolean {
+  const parsed = parseHostHeader(host);
+  return parsed ? isLoopbackHostname(parsed.hostname) : false;
+}
+
+type OriginCheckRequestLike = {
+  headers?: IncomingHttpHeaders;
+  header?: (name: string) => string | undefined;
+  secure?: boolean;
+  socket?: { encrypted?: boolean; remoteAddress?: string };
+  app?: { get?: (name: string) => unknown };
+};
+
+function readHeader(req: OriginCheckRequestLike, name: string): string | undefined {
+  if (typeof req.header === "function") return req.header(name);
+  const raw = req.headers?.[name.toLowerCase()];
+  return firstHeaderValue(raw);
+}
+
+function isTrustedProxyPeer(req: OriginCheckRequestLike): boolean {
+  const remoteAddress = req.socket?.remoteAddress;
+  const trustProxy = req.app?.get?.("trust proxy fn") as
+    | ((address: string, hop: number) => boolean)
+    | undefined;
+  return Boolean(
+    remoteAddress
+      && typeof trustProxy === "function"
+      && trustProxy(remoteAddress, 0),
+  );
+}
+
 /**
  * Resolve the host used for same-origin checks without letting a direct client
  * promote its own X-Forwarded-Host value into the trusted-origin set. Express
  * compiles the operator's TRUST_PROXY setting into `trust proxy fn`; only a
  * trusted immediate peer may supply the forwarded host.
  */
-function requestHost(req: Request): string | undefined {
-  const host = req.header("host")?.trim();
-  const remoteAddress = req.socket?.remoteAddress;
-  const trustProxy = req.app?.get("trust proxy fn") as
-    | ((address: string, hop: number) => boolean)
-    | undefined;
-
-  if (
-    remoteAddress
-    && typeof trustProxy === "function"
-    && trustProxy(remoteAddress, 0)
-  ) {
-    return req.header("x-forwarded-host")?.split(",")[0]?.trim() || host;
+function requestHost(req: OriginCheckRequestLike): string | undefined {
+  const host = readHeader(req, "host")?.trim();
+  if (isTrustedProxyPeer(req)) {
+    return readHeader(req, "x-forwarded-host")?.split(",")[0]?.trim() || host;
   }
-
   return host;
 }
 
-function trustedOriginsForRequest(req: Request) {
-  const origins = new Set(DEFAULT_DEV_ORIGINS.map((value) => value.toLowerCase()));
+function isHttpsRequestOrDeployment(req: OriginCheckRequestLike, publicUrlOrigin: string | null): boolean {
+  if (publicUrlOrigin?.startsWith("https://")) return true;
+  if (req.secure === true || req.socket?.encrypted === true) return true;
+  if (isTrustedProxyPeer(req)) {
+    const forwardedProto = readHeader(req, "x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+    if (forwardedProto === "https") return true;
+  }
+  return false;
+}
+
+function trustedOriginsForRequest(
+  req: OriginCheckRequestLike,
+  opts?: { allowedHostnames?: readonly string[] },
+) {
+  const publicUrl = parseOrigin(process.env.PAPERCLIP_PUBLIC_URL?.trim());
   const host = requestHost(req);
+  const httpsRequired = isHttpsRequestOrDeployment(req, publicUrl);
+  const origins = new Set<string>();
+
+  if (!httpsRequired && (!host || isLoopbackHostHeader(host))) {
+    for (const devOrigin of DEFAULT_DEV_ORIGINS) {
+      origins.add(devOrigin.toLowerCase());
+    }
+  }
+
   if (host) {
-    origins.add(`http://${host}`.toLowerCase());
+    if (!httpsRequired) {
+      origins.add(`http://${host}`.toLowerCase());
+    }
     origins.add(`https://${host}`.toLowerCase());
   }
+
   // Behind some reverse proxies the Host / X-Forwarded-Host header may
   // not match the public URL (for example when TLS terminates at the
   // edge and the inbound Host is an internal service name). Trust the
   // explicitly-configured PAPERCLIP_PUBLIC_URL when it's set.
-  const publicUrl = parseOrigin(process.env.PAPERCLIP_PUBLIC_URL?.trim());
   if (publicUrl) origins.add(publicUrl);
+
+  if (opts?.allowedHostnames?.length) {
+    const parsedHost = parseHostHeader(host);
+    const portSuffix =
+      parsedHost?.port && parsedHost.port !== "80" && parsedHost.port !== "443"
+        ? `:${parsedHost.port}`
+        : "";
+    for (const rawHostname of opts.allowedHostnames) {
+      const hostname = rawHostname.trim().toLowerCase();
+      if (!hostname) continue;
+      origins.add(`https://${hostname}`);
+      if (portSuffix) origins.add(`https://${hostname}${portSuffix}`);
+      if (!httpsRequired) {
+        origins.add(`http://${hostname}`);
+        if (portSuffix) origins.add(`http://${hostname}${portSuffix}`);
+      }
+    }
+  }
+
   return origins;
+}
+
+/**
+ * Validate the browser `Origin` header on an authenticated session-cookie
+ * WebSocket upgrade against the same origin policy as `boardMutationGuard`.
+ */
+export function trustedWebSocketUpgradeOrigin(
+  req: Pick<IncomingMessage, "headers"> & { socket?: { encrypted?: boolean; remoteAddress?: string } },
+  opts?: { allowedHostnames?: readonly string[] },
+): string | null {
+  const allowedOrigins = trustedOriginsForRequest(req, opts);
+  const origin = parseOrigin(firstHeaderValue(req.headers?.origin));
+  if (origin && allowedOrigins.has(origin)) return origin;
+  return null;
 }
 
 /**
