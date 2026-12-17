@@ -806,29 +806,39 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
         },
       ],
     });
-    continuityMocks.refreshManagedGitHubGrantAccess.mockResolvedValueOnce({
-      id: "grant-swr-req",
-      connectionId: "conn-1",
-      providerTenant: {
-        github: {
-          repositories: [{ id: "203", fullName: "acme/new-repo", installationId: "101" }],
-          lastAccessRefreshAt: new Date(baseMs).toISOString(),
+    // First warm the 60s in-memory cache with a non-required stale SWR read whose
+    // background refresh fails (leaving the stale entry in cache).
+    continuityMocks.refreshManagedGitHubGrantAccess
+      .mockRejectedValueOnce(new Error("GitHub 503"))
+      .mockResolvedValueOnce({
+        id: "grant-swr-req",
+        connectionId: "conn-1",
+        providerTenant: {
+          github: {
+            repositories: [{ id: "203", fullName: "acme/new-repo", installationId: "101" }],
+            lastAccessRefreshAt: new Date(baseMs).toISOString(),
+          },
         },
-      },
-    });
+      });
 
-    // Even when required ID "201" appears in the stale snapshot, synchronous refresh
-    // must run so upstream removal of "201" is observed immediately.
-    const result = await toolAccessService(db, { now }).listProjectRepositories(
+    const svc = toolAccessService(db, { now });
+    const warmed = await svc.listProjectRepositories("company-1", "user-1", false);
+    expect(warmed.repositories.map((repo) => repo.id)).toEqual(["201"]);
+    await awaitPendingGitHubCatalogRevalidationsForTests(db);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+
+    // Even when required ID "201" is in the warmed stale cache entry, synchronous
+    // refresh must bypass the stale cache so upstream removal of "201" is observed.
+    const result = await svc.listProjectRepositories(
       "company-1",
       "user-1",
       false,
       { requiredRepositoryIds: ["201"] },
     );
-    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(2);
     expect(result.repositories.map((repo) => repo.id)).toEqual(["203"]);
     await awaitPendingGitHubCatalogRevalidationsForTests(db);
-    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(1);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(2);
   });
 
   it("handles background refresh failures without unhandled rejections and allows subsequent retry", async () => {

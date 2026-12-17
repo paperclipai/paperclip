@@ -798,6 +798,7 @@ interface GitHubRepositoryCatalogResult {
 interface GitHubRepositoryCatalogCacheEntry {
   companyId: string;
   expiresAt: number;
+  stale: boolean;
   value: GitHubRepositoryCatalogResult;
 }
 
@@ -4598,6 +4599,7 @@ export function toolAccessService(
     options?: {
       requiredRepositoryIds?: readonly string[];
       preferPersistedCatalog?: boolean;
+      onStaleReused?: () => void;
     },
   ): Promise<GitHubRepositoryCatalogResult> => measureRunPhase("connectors.github.catalog", async () => {
       const [connections, grants, members, memberships] = await Promise.all([
@@ -4849,6 +4851,7 @@ export function toolAccessService(
 
       for (const outcome of outcomes) {
         if (outcome.staleReused && outcome.task.initialGrant) {
+          options?.onStaleReused?.();
           scheduleBackgroundGitHubGrantRefresh(
             outcome.task.connection,
             outcome.task.initialGrant,
@@ -4901,10 +4904,13 @@ export function toolAccessService(
     const cached = cache.entries.get(cacheKey);
     if (cached) {
       if (cached.expiresAt > nowMs) {
-        const cachedRepoIds = requiredIds?.length
+        const allowCachedEntry = !(requiredIds?.length && cached.stale);
+        const cachedRepoIds = allowCachedEntry && requiredIds?.length
           ? new Set(cached.value.repositories.map((repository) => repository.id))
           : null;
-        const satisfiesRequired = !requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id));
+        const satisfiesRequired =
+          allowCachedEntry &&
+          (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
         if (satisfiesRequired) {
           // Refresh LRU recency on cache hit.
           cache.entries.delete(cacheKey);
@@ -4925,9 +4931,13 @@ export function toolAccessService(
     }
 
     const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
+    let usedStalePersisted = false;
     const pending = listGitHubRepositories(companyId, userId, localTrusted, {
       ...options,
       preferPersistedCatalog: true,
+      onStaleReused: () => {
+        usedStalePersisted = true;
+      },
     }).then((result) => {
       if (
         result.failedConnectionCount === 0 &&
@@ -4937,6 +4947,7 @@ export function toolAccessService(
         cache.entries.set(cacheKey, {
           companyId,
           expiresAt: now().getTime() + GITHUB_REPOSITORY_CATALOG_TTL_MS,
+          stale: usedStalePersisted,
           value: result,
         });
         while (cache.entries.size > GITHUB_REPOSITORY_CATALOG_MAX_ENTRIES) {
