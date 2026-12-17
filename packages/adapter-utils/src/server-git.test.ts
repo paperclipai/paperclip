@@ -487,6 +487,11 @@ describe("a repository that a command reaches from a task", () => {
     await fs.rm(from, { recursive: true, force: true });
     await fs.symlink(to, from);
   };
+  const nameWorkingFolder = async (folder: string) => {
+    await fs.rm(path.join(folder, ".git"), { recursive: true, force: true });
+    await fs.writeFile(path.join(folder, ".git"), `gitdir: ${repository}/.git\n`);
+    await git(repository, "config", "core.worktree", folder);
+  };
   const ways: Array<[way: string, reach: () => Promise<string | void>, atOther: "stops" | "leaves it out"]> = [
     ["a submodule that is a link", async () => {
       await addSubmodule("sub");
@@ -558,6 +563,7 @@ describe("a repository that a command reaches from a task", () => {
       return tree;
     }, "stops"],
     ["the working folder in a setting", () => git(repository, "config", "core.worktree", other).then(() => {}), "leaves it out"],
+    ["a working folder in a setting that leads back to the repository", () => nameWorkingFolder(other), "leaves it out"],
     ["an included file in a setting", () => git(repository, "config", "include.path", path.join(other, ".git/config")).then(() => {}), "leaves it out"],
     ["the address in a setting", () => git(repository, "config", "remote.origin.url", other).then(() => {}), "leaves it out"],
   ];
@@ -643,6 +649,32 @@ describe("a repository that a command reaches from a task", () => {
       expect(outcome, way).toBe(atOther === "stops" ? "workspace_repository_unreadable" : "leaves it out");
       expect(await stateOf(other)).toEqual(before);
     });
+
+  it("uses a working folder only if it belongs to the same company", async () => {
+    for (const [folder, isUsed] of [["instances/default/projects/company-a/files", true], ["instances/default/projects/company-b/files", false], ["files", false]] as const) {
+      const place = path.join(home, folder);
+      await fs.mkdir(place, { recursive: true });
+      await fs.writeFile(path.join(place, "made.txt"), "made up\n");
+      await nameWorkingFolder(place);
+      const before = await stateOf(place);
+      expect((await server(repository, "status", "--porcelain")).includes("made.txt"), folder).toBe(isUsed);
+      await server(repository, "checkout", "--force", "HEAD");
+      if (!isUsed) expect(await stateOf(place)).toEqual(before);
+      expect((await settingsOf(repository)).includes("worktree = "), folder).toBe(isUsed);
+      await git(repository, "config", "core.worktree", repository);
+    }
+  });
+
+  it("keeps the working folder of a repository outside Paperclip's folders", async () => {
+    const [outside, files] = [path.join(home, "outside"), path.join(home, "outside-files")];
+    await makeRepository(outside);
+    await fs.mkdir(files);
+    await fs.writeFile(path.join(files, "made.txt"), "made up\n");
+    await fs.writeFile(path.join(files, ".git"), `gitdir: ${outside}/.git\n`);
+    await git(outside, "config", "core.worktree", files);
+    expect(await server(outside, "status", "--porcelain")).toContain("made.txt");
+    expect(await settingsOf(outside)).toContain("worktree = ");
+  });
 
   it("is stopped by a link that was added after an earlier check", async () => {
     const folder = path.join(repository, ".git/refs/heads/team");

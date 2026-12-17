@@ -533,7 +533,8 @@ Git folder. It leaves out all other links, unknown settings, and borrowed files
 from outside the company. Git then checks the copy. If something is missing, the
 server takes it from a new clone of the project. If it cannot read a branch, the
 branch starts from the last commit in its history. If something is still missing,
-the server changes nothing, and the run log says why. The new folder takes the
+or if a worktree has no `HEAD` that Git can read, the server changes nothing, and
+the run log says why. The new folder takes the
 place of the old one only after the check. Branches keep their names.
 
 The save of a task goes only into a repository that belongs to this task alone:
@@ -552,7 +553,8 @@ completes it. Code that makes a repository in a folder calls
 `finishServerReplacements` first. There is a limit
 for the size of one copy, for everything that the server keeps, and for the time
 of a replacement. The new Git folder keeps `core.worktree` if it names a working
-folder of this repository. If it names another folder, the server changes nothing.
+folder of this repository in the same company. If it names another folder, the
+server changes nothing.
 The server does not change a submodule that Git cannot use. The run log names it,
 and commands such as `status` stop, so that unsaved work in it is never hidden.
 The check of submodules has a time limit. After that, the task continues, and the

@@ -439,7 +439,7 @@ const settingsFiles = (repository: ServerRepository) => [...new Set([
 export async function isOwnWorkingFolder(repository: ServerRepository, value: string): Promise<boolean> {
   const folder = path.resolve(repository.gitFolder, value);
   const actual = await fs.realpath(folder).catch(() => null);
-  const found = actual ? await findServerRepository(actual, repository.company) : null;
+  const found = actual && await isOwn(actual, repository.company) ? await findServerRepository(actual, repository.company) : null;
   return found !== null && found.top === actual && found.gitFolder === repository.gitFolder;
 }
 

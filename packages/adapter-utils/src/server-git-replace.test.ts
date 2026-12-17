@@ -205,6 +205,74 @@ describe("a repository that Git cannot use", () => {
     expect(messages.join("")).toContain("its settings name a working folder that is not its own");
   });
 
+  it.each(["no company", "another company"])("changes nothing when its working folder belongs to %s, because a working folder must belong to the same company", async (owner) => {
+    const folder = path.join(owner === "no company" ? home : path.join(instance(), "projects/company-b/project"), "files");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, ".git"), `gitdir: ${project}/.git\n`);
+    await git(project, "config", "core.worktree", folder);
+    await fs.symlink("/made-up/place", path.join(project, ".git/another"));
+    const before = [await stateOf(path.join(project, ".git")), await stateOf(folder)];
+    await expect(prepare(project, noClone)).rejects.toThrow("a link that leads outside");
+    expect([await stateOf(path.join(project, ".git")), await stateOf(folder)]).toEqual(before);
+    expect(messages.join("")).toContain("its settings name a working folder that is not its own");
+  });
+
+  it("keeps the working folder of a worktree's settings when its other settings are damaged", async () => {
+    const folder = path.join(project, "files");
+    await fs.mkdir(folder);
+    await fs.writeFile(path.join(folder, ".git"), `gitdir: ${project}/.git\n`);
+    await fs.writeFile(path.join(folder, "a.txt"), "changed\n");
+    await git(project, "config", "extensions.worktreeConfig", "true");
+    await git(project, "config", "--worktree", "core.worktree", folder);
+    await fs.writeFile(path.join(project, ".git/config"), "[broken");
+    await prepare(project, noClone);
+    expect(await server(project, "rev-parse", "--show-toplevel")).toBe(folder);
+    expect(await server(project, "status", "--porcelain")).toBe("M a.txt");
+  });
+
+  it.each(["its HEAD", "its folder"])("when a worktree has a link instead of %s, gives it a HEAD that Git can read or changes nothing, and never reports the same branches", async (part) => {
+    const worktree = path.join(path.dirname(project), "worktree");
+    await git(project, "worktree", "add", "-q", "-b", "other-task", worktree);
+    await commit(worktree, "w.txt");
+    const damaged = path.join(project, ".git/worktrees/worktree", part === "its HEAD" ? "HEAD" : "");
+    await fs.rm(damaged, { recursive: true });
+    await fs.symlink("/made-up/place", damaged.replace(/\/$/, ""));
+    const before = await stateOf(path.join(project, ".git"));
+    const outcome = await prepare(project).then(() => "replaced", () => "unchanged");
+    expect(messages.join("")).not.toContain("the same branches");
+    if (part === "its folder") expect(messages.join("")).toContain("Some of its branches could not be read");
+    else {
+      expect(outcome).toBe("unchanged");
+      expect(await stateOf(path.join(project, ".git"))).toBe(before);
+      expect(messages.join("")).toMatch(/did not change it, because (its branches cannot be read|some of its files or commits are missing)/);
+    }
+  });
+
+  it.each([["and a history", true], ["and no history", false]])("with a link instead of packed-refs %s never reports the same branches", async (_name, hasHistory) => {
+    await git(project, "branch", "other");
+    const local = await commit(project, "b.txt");
+    await git(project, "update-ref", "--create-reflog", "refs/heads/other", local);
+    await git(project, "pack-refs", "--all");
+    const newer = await commit(project, "c.txt");
+    await fs.rm(path.join(project, ".git/packed-refs"));
+    await fs.symlink("/made-up/place", path.join(project, ".git/packed-refs"));
+    if (!hasHistory) await fs.rm(path.join(project, ".git/logs"), { recursive: true });
+    await prepare(project);
+    expect(await server(project, "rev-parse", "HEAD")).toBe(newer);
+    expect(await server(project, "for-each-ref", "--format=%(objectname)", "refs/heads/other")).toBe(hasHistory ? local : "");
+    expect(messages.join("")).toContain("Some of its branches could not be read");
+  });
+
+  it.each(["packed", "lost"])("does not report the same branches when the folder for its branches is missing (branches: %s)", async (state) => {
+    const head = await git(project, "rev-parse", "HEAD");
+    if (state === "packed") await git(project, "pack-refs", "--all");
+    await fs.rm(path.join(project, ".git/refs/heads"), { recursive: true });
+    await useNewFormat();
+    await prepare(project);
+    expect(await server(project, "rev-parse", "HEAD")).toBe(head);
+    expect(messages.join("")).toContain("Some of its branches could not be read");
+  });
+
   it("with 300,000 long names in its index and lost settings is replaced", async () => {
     const blob = await git(project, "rev-parse", "HEAD:a.txt");
     const index = execFile("git", ["-C", project, "-c", "index.version=4", "update-index", "--index-info"], { env: plainEnv });

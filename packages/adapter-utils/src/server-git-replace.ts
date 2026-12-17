@@ -100,9 +100,10 @@ async function writeSettings(repository: ServerRepository, old: string, next: st
   };
   const keepWorkingFolder = async (settings: readonly RepositorySetting[], name: string, file: string) => {
     const setting = settings.findLast(({ key }) => key === "core.worktree");
-    if (!setting) return;
+    if (!setting) return false;
     if (!await isOwnWorkingFolder({ ...repository, gitFolder: path.join(repository.commonFolder, name) }, setting.value)) throw new CannotReplaceError("its settings name a working folder that is not its own");
     work.workingFolders.push([file, setting]);
+    return true;
   };
   const found = await read(path.join(old, "config"));
   await keepWorkingFolder(found ?? [], "", "config");
@@ -123,11 +124,11 @@ async function writeSettings(repository: ServerRepository, old: string, next: st
     const name = path.relative(next, folder);
     const file = path.join(old, name, "config.worktree");
     const all = await read(file) ?? [];
-    await keepWorkingFolder(all, name, path.join(name, "config.worktree"));
+    const hasWorkingFolder = await keepWorkingFolder(all, name, path.join(name, "config.worktree"));
     const own = kept(all);
     const isSparseKnown = found && (!await lstat(file) || own.length > 0);
     if (!isSparseKnown && /^S /m.test(await ask(work, folder, ["ls-files", "-t"]) ?? "")) own.push({ key: "core.sparsecheckout", value: "true" });
-    if (own.length === 0) continue;
+    if (own.length === 0 && !hasWorkingFolder) continue;
     await fs.writeFile(path.join(folder, "config.worktree"), formatRepositorySettings(own));
     if (!settings.some(({ key }) => key === "extensions.worktreeconfig")) settings.push({ key: "extensions.worktreeconfig", value: "true" });
   }
@@ -156,7 +157,7 @@ async function pointHead(folder: string, saved: string | null, work: Work, isCop
   await git(work, folder, ["symbolic-ref", "HEAD", `refs/heads/${branch}`]);
 }
 
-const readsHead = async (folder: string, work: Work) => await ask(work, folder, ["rev-parse", "--verify", "--quiet", "HEAD"]) !== null;
+const readsHead = async (folder: string, work: Work) => await lstat(path.join(folder, "HEAD")) !== null && await ask(work, folder, ["rev-parse", "--verify", "--quiet", "HEAD"]) !== null;
 
 async function everyHeadReads(next: string, work: Work): Promise<boolean> {
   for (const folder of await new RepositoryRecords(next).gitFolders()) if (!await readsHead(folder, work)) return false;
@@ -171,7 +172,8 @@ async function restoreBranches(next: string, work: Work): Promise<void> {
     work.signal.throwIfAborted();
     const file = path.join(entry.parentPath, entry.name);
     const name = path.relative(logs, file).split(path.sep).join("/");
-    if (!entry.isFile() || !work.leftOut.some((left) => `${name}/`.startsWith(`${left}/`))) continue;
+    const isLost = work.leftOut.some((left) => `${name}/`.startsWith(`${left}/`)) || work.leftOut.includes("packed-refs") && !await lstat(path.join(next, name));
+    if (!entry.isFile() || !isLost) continue;
     const history = await readLimited(file, MAX_HISTORY_BYTES);
     const commit = /^[0-9a-f]+ ([0-9a-f]{40,64}) /.exec((history ?? "").trimEnd().split("\n").at(-1)!)?.[1];
     if (commit) last.set(name, commit);
@@ -208,7 +210,8 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   await copyFolder(old, next, work);
   for (const name of ["objects", "refs"]) await fs.mkdir(path.join(next, name), { recursive: true });
   work.hasLostHead = !await lstat(path.join(next, "HEAD"));
-  work.hasLostBranches = work.hasLostHead || work.leftOut.some((name) => /^(HEAD|packed-refs|refs|reftable)(\/|$)/.test(name));
+  work.hasLostBranches = work.hasLostHead || !await lstat(path.join(old, "refs/heads"))
+    || work.leftOut.some((name) => /^((worktrees\/[^/]+\/)?(HEAD|packed-refs|refs|reftable)(\/|$)|worktrees(\/[^/]+)?$)/.test(name));
   if (work.hasLostHead) await fs.writeFile(path.join(next, "HEAD"), `ref: refs/heads/${work.own?.branchName ?? "main"}\n`);
   const { stores, outside } = await findStores(repository);
   const borrowsFromOutside = outside.length > 0;
