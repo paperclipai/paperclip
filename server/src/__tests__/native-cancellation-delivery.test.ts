@@ -126,8 +126,12 @@ it("answers Stop as pending at its deadline even when the final read cannot fini
     : { from: () => ({ where: () => ({ limit: () => new Promise(() => {}) }) }) }) as never);
   try {
     const waiting = waitForNativeCancellation(b, { companyId, runId, intentId }, 200);
-    const hung = new Promise(resolve => setTimeout(() => resolve("still waiting"), 2_000));
-    await expect(Promise.race([waiting, hung])).rejects.toThrow("native_cancellation_pending_recovery");
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    // Five times the 200 ms deadline: a wait that is still open here is hung.
+    const hung = new Promise(resolve => { watchdog = setTimeout(() => resolve("still waiting"), 1_000); });
+    try {
+      await expect(Promise.race([waiting, hung])).rejects.toThrow("native_cancellation_pending_recovery");
+    } finally { clearTimeout(watchdog); }
     expect(reads).toBe(2);
   } finally { stalled.mockRestore(); }
 });
