@@ -23,7 +23,7 @@ const mockLogActivity = vi.hoisted(() => vi.fn());
 
 vi.mock("../services/index.js", () => ({
   accessService: () => ({}),
-  agentService: () => ({}),
+  agentService: () => ({ list: vi.fn().mockResolvedValue([]) }),
   budgetService: () => ({}),
   companyArtifactsService: () => ({}),
   companyPortabilityService: () => mockPortabilityService,
@@ -152,6 +152,17 @@ describe("company import Cloud floor", () => {
       expect(res.body, `${route.method.toUpperCase()} ${route.path}`).toMatchObject({
         code: "settings_operator_managed",
       });
+    }
+    expectNoImportWork();
+  });
+
+  it("refuses every import route to a support session before any import work", async () => {
+    const app = await createApp({ ...boardAdmin, source: "cloud_tenant", supportSession: true });
+
+    for (const route of IMPORT_ROUTES) {
+      const res = await request(app)[route.method](route.path).send({});
+      expect(res.status, `${route.method.toUpperCase()} ${route.path}`).toBe(403);
+      expect(res.body).toMatchObject({ code: "support_session_credentials_restricted" });
     }
     expectNoImportWork();
   });

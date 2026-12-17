@@ -1,7 +1,10 @@
+import { startToolHealthWorker } from "./helpers/tool-health-worker.js";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  applyPendingMigrations,
   agents,
   companySecretBindings,
   companySecrets,
@@ -28,7 +31,8 @@ import { accessService } from "../services/access.js";
 import { grantsForHumanRole } from "../services/company-member-roles.js";
 import { backfillPrincipalAccessCompatibility } from "../services/principal-access-compatibility.js";
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ACCESS_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalTestDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 async function createCompanyWithOwner(db: ReturnType<typeof createDb>) {
@@ -61,8 +65,9 @@ describeEmbeddedPostgres("access service", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-access-service-");
-    db = createDb(tempDb.connectionString);
+    if (!externalTestDatabaseUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-access-service-");
+    if (externalTestDatabaseUrl) await applyPendingMigrations(externalTestDatabaseUrl);
+    db = createDb(externalTestDatabaseUrl ?? tempDb!.connectionString);
   }, 20_000);
 
   afterEach(async () => {
@@ -85,6 +90,7 @@ describeEmbeddedPostgres("access service", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   });
 
@@ -107,6 +113,31 @@ describeEmbeddedPostgres("access service", () => {
       .where(eq(companyMemberships.id, owner.id))
       .then((rows) => rows[0]!);
     expect(unchanged.membershipRole).toBe("owner");
+  });
+
+  it("keeps an existing grant scope when re-ensuring without a scope", async () => {
+    const { company, owner } = await createCompanyWithOwner(db);
+    const access = accessService(db);
+    const scope = { projects: ["project-1"] };
+    const readGrant = () =>
+      db
+        .select()
+        .from(principalPermissionGrants)
+        .where(
+          and(
+            eq(principalPermissionGrants.companyId, company.id),
+            eq(principalPermissionGrants.principalType, "user"),
+            eq(principalPermissionGrants.principalId, owner.principalId),
+            eq(principalPermissionGrants.permissionKey, "agents:configure"),
+          ),
+        )
+        .then((rows) => rows[0]!);
+
+    await access.setPrincipalPermission(company.id, "user", owner.principalId, "agents:configure", true, null, scope);
+    await access.setPrincipalPermission(company.id, "user", owner.principalId, "agents:configure", true, null);
+    expect((await readGrant()).scope).toEqual(scope);
+    await access.setPrincipalPermission(company.id, "user", owner.principalId, "agents:configure", true, null, null);
+    expect((await readGrant()).scope).toBeNull();
   });
 
   it("rejects role-only updates that would suspend the last active owner", async () => {
@@ -266,7 +297,7 @@ describeEmbeddedPostgres("access service", () => {
       companyId: company.id,
       applicationKey: `instance-access-${randomUUID()}`,
       name: "Instance access app",
-      type: "mcp",
+      type: "mcp_http",
       status: "active",
     }).returning().then((rows) => rows[0]!);
     const connection = await db.insert(toolConnections).values({
@@ -327,7 +358,7 @@ describeEmbeddedPostgres("access service", () => {
       companyId: company.id,
       applicationKey: `app-${randomUUID()}`,
       name: "Personal mail",
-      type: "mcp",
+      type: "mcp_http",
       status: "active",
     }).returning().then((rows) => rows[0]!);
     const connection = await db.insert(toolConnections).values({
@@ -342,6 +373,7 @@ describeEmbeddedPostgres("access service", () => {
       credentialPolicy: "per_user",
       status: "active",
       enabled: true,
+      healthCheckedAt: new Date(),
     }).returning().then((rows) => rows[0]!);
     const definition = await db.insert(userSecretDefinitions).values({
       companyId: company.id,
@@ -372,9 +404,15 @@ describeEmbeddedPostgres("access service", () => {
       agentId: agent.id,
       createdByUserId: member.principalId,
     });
-    await accessService(db).archiveMember(company.id, member.id, {
-      reassignment: { assigneeUserId: owner.principalId },
-    });
+    const health = await startToolHealthWorker(db, company.id);
+    try {
+      await health.expectDeadline(connection.healthCheckedAt!.getTime() + 900_000);
+      await accessService(db).archiveMember(company.id, member.id, {
+        reassignment: { assigneeUserId: owner.principalId },
+      });
+      await health.expectDeadline(null);
+      await health.expectQuiet();
+    } finally { await health.stop(); }
 
     expect(await db.select().from(connectionGrantDelegations)).toHaveLength(0);
     expect(await db.select().from(connectionGrantMembers)).toHaveLength(0);
@@ -415,7 +453,7 @@ describeEmbeddedPostgres("access service", () => {
       companyId: company.id,
       applicationKey: `shared-personal-${randomUUID()}`,
       name: "Shared personal app",
-      type: "mcp",
+      type: "mcp_http",
       status: "active",
     }).returning().then((rows) => rows[0]!);
     const connection = await db.insert(toolConnections).values({
@@ -492,7 +530,7 @@ describeEmbeddedPostgres("access service", () => {
       companyId: company.id,
       applicationKey: `mixed-${randomUUID()}`,
       name: "Mixed credential app",
-      type: "mcp",
+      type: "mcp_http",
       status: "active",
     }).returning().then((rows) => rows[0]!);
     const definition = await db.insert(userSecretDefinitions).values({
@@ -582,7 +620,7 @@ describeEmbeddedPostgres("access service", () => {
       companyId: company.id,
       applicationKey: `shared-org-${randomUUID()}`,
       name: "Shared organization app",
-      type: "mcp",
+      type: "mcp_http",
       status: "active",
     }).returning().then((rows) => rows[0]!);
     const connection = await db.insert(toolConnections).values({
@@ -679,7 +717,7 @@ describeEmbeddedPostgres("access service", () => {
       companyId: company.id,
       applicationKey: `app-${randomUUID()}`,
       name: "Personal mail",
-      type: "mcp",
+      type: "mcp_http",
       status: "active",
     }).returning().then((rows) => rows[0]!);
     const connection = await db.insert(toolConnections).values({
@@ -741,7 +779,7 @@ describeEmbeddedPostgres("access service", () => {
       companyId: company.id,
       applicationKey: `app-${randomUUID()}`,
       name: "Personal shared credentials",
-      type: "mcp",
+      type: "mcp_http",
       status: "active",
     }).returning().then((rows) => rows[0]!);
     const definitions = await db.insert(userSecretDefinitions).values([
@@ -879,7 +917,7 @@ describeEmbeddedPostgres("access service", () => {
       .toHaveLength(1);
   });
 
-  it("allows owner and admin role-default grants to manage environments", async () => {
+  it("allows owner, admin, and operator role-default grants to manage environments", async () => {
     const { company, owner } = await createCompanyWithOwner(db);
     const access = accessService(db);
     const roles = ["admin", "operator", "viewer"] as const;
@@ -919,8 +957,48 @@ describeEmbeddedPostgres("access service", () => {
 
     await expect(access.canUser(company.id, owner.principalId, "environments:manage")).resolves.toBe(true);
     await expect(access.canUser(company.id, admin.principalId, "environments:manage")).resolves.toBe(true);
-    await expect(access.canUser(company.id, operator.principalId, "environments:manage")).resolves.toBe(false);
+    await expect(access.canUser(company.id, operator.principalId, "environments:manage")).resolves.toBe(true);
     await expect(access.canUser(company.id, viewer.principalId, "environments:manage")).resolves.toBe(false);
+  });
+
+  it("allows default operators to edit agents and company work without administering membership", async () => {
+    const { company, owner } = await createCompanyWithOwner(db);
+    const access = accessService(db);
+    const operator = await access.ensureMembership(company.id, "user", `operator-${randomUUID()}`, "operator");
+    const agent = await db.insert(agents).values({
+      companyId: company.id,
+      name: "Operator-editable agent",
+      role: "engineer",
+      adapterType: "process",
+      adapterConfig: {},
+    }).returning().then((rows) => rows[0]!);
+    await access.setPrincipalGrants(
+      company.id,
+      "user",
+      operator.principalId,
+      grantsForHumanRole("operator"),
+      owner.principalId,
+    );
+
+    for (const permissionKey of [
+      "agents:create", "agents:configure", "skills:create", "environments:manage",
+      "users:invite", "tasks:assign", "tools:manage_connections",
+      "tools:manage_profiles", "tools:manage_runtime", "tools:use", "tools:admin",
+      "tools:view_audit", "audit:view_agent_actions",
+    ] as const) {
+      await expect(access.canUser(company.id, operator.principalId, permissionKey)).resolves.toBe(true);
+    }
+    for (const permissionKey of ["joins:approve", "users:manage_permissions"] as const) {
+      await expect(access.canUser(company.id, operator.principalId, permissionKey)).resolves.toBe(false);
+    }
+    await expect(access.decide({
+      actor: { type: "board", userId: operator.principalId, source: "session" },
+      action: "agent_config:update",
+      resource: { type: "agent", companyId: company.id, agentId: agent.id },
+    })).resolves.toMatchObject({ allowed: true, reason: "allow_direct_change" });
+
+    const otherCompany = await createCompanyWithOwner(db);
+    await expect(access.canUser(otherCompany.company.id, operator.principalId, "agents:configure")).resolves.toBe(false);
   });
 
   it("backfills pre-upgrade human memberships with missing role grants without replacing custom grants", async () => {
@@ -1158,5 +1236,199 @@ describeEmbeddedPostgres("access service", () => {
     expect(grants).toHaveLength(1);
     expect(grants[0]?.scope).toEqual(scopedGrant);
     expect(grants[0]?.grantedByUserId).toBe("custom-grant-author");
+  });
+
+  it("attaches effective per-company permissionKeys in resolveBoardAccess and /api/cli-auth/me matching canUser", async () => {
+    const [{ PERMISSION_KEYS }, { boardAuthService }] = await Promise.all([
+      import("@paperclipai/shared"),
+      import("../services/board-auth.js"),
+    ]);
+    const { company, owner } = await createCompanyWithOwner(db);
+    const access = accessService(db);
+    const boardAuth = boardAuthService(db);
+
+    await access.setPrincipalGrants(
+      company.id,
+      "user",
+      owner.principalId,
+      grantsForHumanRole("owner"),
+      owner.principalId,
+    );
+
+    const admin = await access.ensureMembership(company.id, "user", `admin-${randomUUID()}`, "admin");
+    await access.setPrincipalGrants(company.id, "user", admin.principalId, grantsForHumanRole("admin"), owner.principalId);
+
+    const operator = await access.ensureMembership(company.id, "user", `operator-${randomUUID()}`, "operator");
+    await access.setPrincipalGrants(company.id, "user", operator.principalId, grantsForHumanRole("operator"), owner.principalId);
+
+    const viewer = await access.ensureMembership(company.id, "user", `viewer-${randomUUID()}`, "viewer");
+    await access.setPrincipalGrants(company.id, "user", viewer.principalId, grantsForHumanRole("viewer"), owner.principalId);
+
+    const unbackfilledOwnerId = `unbackfilled-owner-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: unbackfilledOwnerId,
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const scopedViewerId = `scoped-viewer-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: scopedViewerId,
+      status: "active",
+      membershipRole: "viewer",
+    });
+    await db.insert(principalPermissionGrants).values([
+      {
+        companyId: company.id,
+        principalType: "user",
+        principalId: scopedViewerId,
+        permissionKey: "environments:manage",
+        scope: { environmentId: "env-1" },
+      },
+      {
+        companyId: company.id,
+        principalType: "user",
+        principalId: scopedViewerId,
+        permissionKey: "audit:view_agent_actions",
+        scope: null,
+      },
+    ]);
+
+    for (const userId of [
+      owner.principalId,
+      admin.principalId,
+      operator.principalId,
+      viewer.principalId,
+      unbackfilledOwnerId,
+      scopedViewerId,
+    ]) {
+      const snapshot = await boardAuth.resolveBoardAccess(userId);
+      const membership = snapshot.memberships.find((m) => m.companyId === company.id);
+      expect(membership).toBeDefined();
+      const expectedKeys: string[] = [];
+      for (const key of PERMISSION_KEYS) {
+        if (await access.canUser(company.id, userId, key)) {
+          expectedKeys.push(key);
+        }
+      }
+      expect(membership!.permissionKeys).toEqual(expectedKeys);
+    }
+
+    const instanceAdminViewerId = `instance-admin-viewer-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: instanceAdminViewerId,
+      status: "active",
+      membershipRole: "viewer",
+    });
+    await db.insert(instanceUserRoles).values({
+      userId: instanceAdminViewerId,
+      role: "instance_admin",
+    });
+    const instanceAdminSnapshot = await boardAuth.resolveBoardAccess(instanceAdminViewerId);
+    expect(instanceAdminSnapshot.isInstanceAdmin).toBe(true);
+    expect(instanceAdminSnapshot.memberships[0]!.permissionKeys).toEqual([...PERMISSION_KEYS]);
+
+    const ownerMembership = (await boardAuth.resolveBoardAccess(owner.principalId)).memberships[0]!;
+    expect(ownerMembership.permissionKeys).not.toContain("tools:view_audit");
+    expect(ownerMembership.permissionKeys).not.toContain("audit:view_agent_actions");
+
+    const operatorMembership = (await boardAuth.resolveBoardAccess(operator.principalId)).memberships[0]!;
+    expect(operatorMembership.permissionKeys).toContain("tools:view_audit");
+    expect(operatorMembership.permissionKeys).toContain("audit:view_agent_actions");
+
+    const [{ authUsers }, { default: express }, { default: request }, { actorMiddleware }, { accessRoutes }, { errorHandler }] =
+      await Promise.all([
+        import("@paperclipai/db"),
+        import("express"),
+        import("supertest"),
+        import("../middleware/auth.js"),
+        import("../routes/access.js"),
+        import("../middleware/error-handler.js"),
+      ]);
+    const now = new Date();
+    await db.insert(authUsers).values([
+      {
+        id: operator.principalId,
+        name: "Operator User",
+        email: `operator-${randomUUID()}@example.invalid`,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: instanceAdminViewerId,
+        name: "Stale Stored Admin",
+        email: `admin-${randomUUID()}@example.invalid`,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) =>
+          req.header("X-Test-User")
+            ? ({
+                session: { id: "test-session" },
+                user: { id: req.header("X-Test-User"), name: "Operator User", email: "op@example.invalid" },
+              } as any)
+            : null,
+      }),
+    );
+    app.use((req, _res, next) => {
+      const cloudUser = req.header("X-Cloud-User");
+      if (cloudUser) {
+        req.actor = {
+          type: "board",
+          userId: cloudUser,
+          source: "cloud_tenant",
+          isInstanceAdmin: req.header("X-Cloud-Admin") === "true",
+          companyIds: [company.id],
+        };
+      }
+      next();
+    });
+    app.use(
+      "/api",
+      accessRoutes(db, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "private",
+        bindHost: "127.0.0.1",
+        allowedHostnames: [],
+      }),
+    );
+    app.use(errorHandler);
+
+    const sessionMe = await request(app).get("/api/cli-auth/me").set("X-Test-User", operator.principalId).expect(200);
+    expect(sessionMe.body.memberships[0].permissionKeys).toContain("tools:view_audit");
+    expect(sessionMe.body.memberships[0].permissionKeys).toContain("audit:view_agent_actions");
+
+    const cloudNonAdminMe = await request(app)
+      .get("/api/cli-auth/me")
+      .set("X-Cloud-User", instanceAdminViewerId)
+      .set("X-Cloud-Admin", "false")
+      .expect(200);
+    expect(cloudNonAdminMe.body.isInstanceAdmin).toBe(false);
+    expect(cloudNonAdminMe.body.memberships[0].permissionKeys).toEqual([]);
+
+    const scopedKey = await boardAuth.createNamedBoardApiKey({
+      userId: operator.principalId,
+      name: "Audit-only key",
+      companyId: company.id,
+      scopes: { actions: ["tools:view_audit"] },
+    });
+    const scopedMe = await request(app)
+      .get("/api/cli-auth/me")
+      .set("Authorization", `Bearer ${scopedKey.token}`)
+      .expect(200);
+    expect(scopedMe.body.memberships[0].permissionKeys).toEqual(["tools:view_audit"]);
   });
 });

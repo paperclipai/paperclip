@@ -1,3 +1,4 @@
+import { AgentAvatar } from "@/components/AgentAvatar";
 import {
   useEffect,
   useLayoutEffect,
@@ -29,7 +30,6 @@ import {
   AgentBubbleActionRow,
   agentBubbleDateLabel,
 } from "../components/AgentBubbleActionRow";
-import { AgentIcon } from "../components/AgentIconPicker";
 import { cn, formatDateTime } from "../lib/utils";
 import type { FeedbackVoteValue } from "@paperclipai/shared";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
@@ -63,21 +63,8 @@ function agentInitials(name: string): string {
  * Icon-adjacent-to-name header rendered directly above an agent bubble —
  * the shared `[agent icon][agent name]` convention (PAP-105 / PAP-97).
  */
-function AgentBubbleHeader({ name, icon }: { name: string; icon: string | null }) {
-  return (
-    <div className="mb-1 flex items-center gap-1.5 pl-1">
-      <Avatar size="sm" className="shrink-0">
-        <AvatarFallback>
-          {icon ? (
-            <AgentIcon icon={icon} className="h-3.5 w-3.5" />
-          ) : (
-            agentInitials(name)
-          )}
-        </AvatarFallback>
-      </Avatar>
-      <span className="text-sm font-medium text-foreground">{name}</span>
-    </div>
-  );
+function AgentBubbleHeader({ agent }: { agent: import("../components/AgentAvatar").AvatarAgent }) {
+  return <div className="mb-1 flex items-center gap-1.5 pl-1"><AgentAvatar agent={agent} size={24} /><span className="text-sm font-medium text-foreground">{agent.name}</span></div>;
 }
 
 /** Agent-styled chat bubble containing the three-dot typing indicator. */
@@ -299,8 +286,8 @@ export function BoardChat() {
 
   // Find or detect the board operations issue
   const { data: issues } = useQuery({
-    queryKey: queryKeys.issues.list(selectedCompanyId!),
-    queryFn: () => issuesApi.list(selectedCompanyId!),
+    queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
+    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
     enabled: !!selectedCompanyId,
   });
 
@@ -310,7 +297,7 @@ export function BoardChat() {
       return;
     }
     const boardIssue = issues.find(
-      (i) => i.title === "Board Operations" && i.status !== "done" && i.status !== "cancelled",
+      (i) => (i.title === "Conference Room Operations" || i.title === "Board Operations") && i.status !== "done" && i.status !== "cancelled",
     );
     setBoardIssueId(boardIssue?.id ?? null);
   }, [issues]);
@@ -573,7 +560,7 @@ export function BoardChat() {
         clearTimeout(fetchTimeout);
 
         if (!res.ok || !res.body) {
-          throw new Error("Board chat stream not available");
+          throw new Error("Conference Room stream not available");
         }
 
         setStatusText("Thinking...");
@@ -606,7 +593,7 @@ export function BoardChat() {
               } else if (event.type === "error") {
                 setErrorText(
                   event.message ||
-                    "The board assistant couldn't respond. Please try again.",
+                    "The Conference Room assistant couldn't respond. Please try again.",
                 );
                 setStatusText("");
               } else if (event.type === "done") {
@@ -631,10 +618,10 @@ export function BoardChat() {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(boardIssueId) });
         }
       } catch (err) {
-        console.error("Board chat error:", err);
+        console.error("Conference Room error:", err);
         setStatusText("");
         setErrorText(
-          "The board assistant is unavailable right now. Please try again in a moment.",
+          "The Conference Room assistant is unavailable right now. Please try again in a moment.",
         );
       } finally {
         setSending(false);
@@ -660,7 +647,7 @@ export function BoardChat() {
         <div className="text-center max-w-sm">
           <h2 className="text-lg font-semibold">No organization selected</h2>
           <p className="text-sm text-muted-foreground mt-2">
-            Select an organization to start chatting with your board concierge.
+            Select an organization to start chatting with the Conference Room assistant.
           </p>
         </div>
       </div>
@@ -776,7 +763,7 @@ export function BoardChat() {
                 return (
                   <>
                     <div className="flex flex-col items-start">
-                      <AgentBubbleHeader name={ceoName} icon={ceoAgent.icon} />
+                      <AgentBubbleHeader agent={{ ...ceoAgent, name: ceoName }} />
                       <div
                         className={cn(
                           boardChatBubbleShell,
@@ -833,7 +820,7 @@ export function BoardChat() {
                 const agentIconValue = agent?.icon ?? null;
                 return (
                   <div key={comment.id} className="flex flex-col items-start">
-                    <AgentBubbleHeader name={agentName} icon={agentIconValue} />
+                    <AgentBubbleHeader agent={agent ?? { id: comment.authorAgentId ?? undefined, name: agentName }} />
                     <div
                       className={cn(
                         boardChatBubbleShell,
@@ -883,7 +870,7 @@ export function BoardChat() {
               {streamingText && (
                 <div className="flex flex-col items-start">
                   {ceoAgent && (
-                    <AgentBubbleHeader name={ceoAgent.name} icon={ceoAgent.icon} />
+                    <AgentBubbleHeader agent={ceoAgent} />
                   )}
                   <div
                     className={cn(
@@ -982,7 +969,7 @@ export function BoardChat() {
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="Resize board chat and agent feed"
+          aria-label="Resize Conference Room chat and agent feed"
           className="group relative hidden w-3 shrink-0 cursor-col-resize bg-background md:flex"
           onMouseDown={handleSplitDragStart}
         >

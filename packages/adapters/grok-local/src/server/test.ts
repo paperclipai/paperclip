@@ -12,11 +12,19 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   describeAdapterExecutionTarget,
+  prepareAdapterExecutionTargetRuntime,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
+  isAdapterExecutionTargetUnavailableError,
   resolveAdapterExecutionTargetCwd,
   runAdapterExecutionTargetProcess,
 } from "@paperclipai/adapter-utils/execution-target";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { stageGrokHomeForSync } from "./grok-home.js";
+import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
 import { parseGrokJsonl } from "./parse.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "@paperclipai/shared";
@@ -61,6 +69,13 @@ function normalizeEnv(input: unknown): Record<string, string> {
 
 const GROK_AUTH_REQUIRED_RE =
   /(?:not\s+logged\s+in|login\s+required|run\s+`?grok\s+login`?|authentication\s+required|unauthorized|invalid\s+credentials)/i;
+
+const GROK_MODEL_REFUSAL_RE =
+  /\bmodel\b[^\n]*\b(?:not\s+found|not\s+available|unavailable|unknown|invalid|unsupported|not\s+supported|does\s+not\s+exist|no\s+access)\b|\b(?:unknown|invalid|unsupported)\s+model\b/i;
+
+export function grokOutputRefusesModel(output: string, model: string): boolean {
+  return output.split(/\r?\n/).some((line) => line.includes(model) && GROK_MODEL_REFUSAL_RE.test(line));
+}
 
 export function parseGrokModelsOutput(stdout: string): GrokModelsProbe {
   const trimmedLines = stdout
@@ -138,6 +153,7 @@ export async function testEnvironment(
   } catch (err) {
     checks.push({
       code: "grok_cwd_invalid",
+      ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
       level: "error",
       message: err instanceof Error ? err.message : "Invalid working directory",
       detail: cwd,
@@ -145,10 +161,52 @@ export async function testEnvironment(
   }
 
   const env = normalizeEnv(config.env);
+  let stagedHome: string | undefined;
+  let runtimeWorkspaceLocalDir: string | undefined;
+  let restore: (() => Promise<void>) | undefined;
+  try {
+    if (config.managedAiConnection && targetIsRemote) {
+      try {
+        const hostHome = env.GROK_HOME;
+        stagedHome = await stageGrokHomeForSync(hostHome, { runId });
+        // `cwd` is the remote target path here, never a host directory, so the
+        // runtime gets an empty host workspace to stage from and the remote
+        // path separately — the same split codex-local and opencode-local
+        // draw. Handing it the remote path as `workspaceLocalDir` made the
+        // host-side ignore scan fail on a directory that does not exist.
+        runtimeWorkspaceLocalDir = await mkdtemp(
+          path.join(os.tmpdir(), `paperclip-grok-envtest-${runId}-`),
+        );
+        const prepared = await prepareAdapterExecutionTargetRuntime({
+          runId, target, adapterKey: "grok",
+          workspaceLocalDir: runtimeWorkspaceLocalDir,
+          workspaceRemoteDir: cwd,
+          // The probe workspace is a throwaway temp dir; never wait on copy-back retries.
+          workspaceRestoreRetryDelaysMs: [],
+          assets: [{ key: "home", localDir: stagedHome, followSymlinks: true,
+            restore: async ({ assetDir, readFile }) => { await copyBackGrokAuth({
+              readSandboxAuth: () => readFile(path.posix.join(assetDir, "auth.json")),
+              hostHomeDir: hostHome, log: () => {},
+            }); },
+          }],
+        });
+        env.GROK_HOME = prepared.assetDirs.home;
+        restore = () => prepared.restoreWorkspace(() => {});
+      } catch (err) {
+        // The environment test reports what is wrong with the environment; a
+        // credential-staging failure is a finding, not a crash.
+        checks.push({
+          code: "grok_environment_unprepared",
+          level: "error",
+          message: err instanceof Error ? err.message : "Could not stage the managed account into the environment",
+        });
+      }
+    }
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
 
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
     checks.push({
       code: "grok_command_resolvable",
       level: "info",
@@ -157,6 +215,7 @@ export async function testEnvironment(
   } catch (err) {
     checks.push({
       code: "grok_command_unresolvable",
+      ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
       level: "error",
       message: err instanceof Error ? err.message : "Command is not executable",
       detail: command,
@@ -164,9 +223,13 @@ export async function testEnvironment(
   }
 
   const canRunProbe =
-    checks.every((check) => check.code !== "grok_cwd_invalid" && check.code !== "grok_command_unresolvable");
+    checks.every((check) =>
+      check.code !== "grok_cwd_invalid" &&
+      check.code !== "grok_command_unresolvable" &&
+      check.code !== "grok_environment_unprepared");
 
   const configuredModel = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
+  let configuredModelUnlisted = false;
 
   if (canRunProbe) {
     const modelsProbe = await runAdapterExecutionTargetProcess(
@@ -247,6 +310,7 @@ export async function testEnvironment(
         // otherwise produced a spurious "not found" warning on every probe).
         const usesCliDefault = configuredModel === DEFAULT_GROK_LOCAL_MODEL;
         const available = usesCliDefault || parsedModels.models.includes(configuredModel);
+        configuredModelUnlisted = !available && parsedModels.models.length > 0;
         checks.push({
           code: available ? "grok_model_configured" : "grok_model_not_found",
           level: available ? "info" : "warn",
@@ -300,12 +364,18 @@ export async function testEnvironment(
         hint: "Retry the probe. If this persists, verify Grok can run a simple `--single` prompt manually.",
       });
     } else if ((helloProbe.exitCode ?? 1) !== 0) {
+      const modelUnavailable = !authRequired && configuredModelUnlisted &&
+        grokOutputRefusesModel(`${helloProbe.stdout}\n${helloProbe.stderr}`, configuredModel);
       checks.push({
-        code: authRequired ? "grok_hello_probe_auth_required" : "grok_hello_probe_failed",
+        code: authRequired
+          ? "grok_hello_probe_auth_required"
+          : modelUnavailable ? "grok_hello_probe_model_unavailable" : "grok_hello_probe_failed",
         level: authRequired ? "warn" : "error",
         message: authRequired
           ? "Grok CLI could not answer the hello probe because authentication is missing."
-          : "Grok hello probe failed.",
+          : modelUnavailable
+            ? `Grok could not run the hello probe with model "${configuredModel}", which this account does not list.`
+            : "Grok hello probe failed.",
         ...(detail ? { detail } : {}),
         hint: authRequired ? "Run `grok login` on the target host, then retry." : undefined,
       });
@@ -343,4 +413,16 @@ export async function testEnvironment(
     checks,
     testedAt: new Date().toISOString(),
   };
+  } finally {
+    try { await restore?.(); } finally {
+      // Both temporary directories are removed even when one removal fails,
+      // and neither failure turns an answered environment test into a thrown
+      // error: these are best-effort temp directories, and the caller asked
+      // for checks.
+      await Promise.allSettled([
+        stagedHome ? rm(stagedHome, { recursive: true, force: true }) : undefined,
+        runtimeWorkspaceLocalDir ? rm(runtimeWorkspaceLocalDir, { recursive: true, force: true }) : undefined,
+      ]);
+    }
+  }
 }

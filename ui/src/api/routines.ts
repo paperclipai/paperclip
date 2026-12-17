@@ -1,6 +1,7 @@
 import type {
   ActivityEvent,
   Routine,
+  RoutineAutocompleteItem,
   RoutineDetail,
   RoutineListItem,
   RoutineRevision,
@@ -35,12 +36,16 @@ export interface RestoreRoutineRevisionResponse {
 }
 
 export const routinesApi = {
-  list: (companyId: string, filters?: { projectId?: string | null }) => {
+  list: (companyId: string, filters?: { projectId?: string | null; view?: "list"; q?: string }) => {
     const params = new URLSearchParams();
     if (filters?.projectId) params.set("projectId", filters.projectId);
+    if (filters?.view) params.set("view", filters.view);
+    if (filters?.q) params.set("q", filters.q);
     const query = params.toString();
     return api.get<RoutineListItem[]>(`/companies/${companyId}/routines${query ? `?${query}` : ""}`);
   },
+  listAutocomplete: (companyId: string) =>
+    api.get<RoutineAutocompleteItem[]>(`/companies/${companyId}/routines?view=autocomplete`),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<Routine>(`/companies/${companyId}/routines`, data),
   get: (id: string) => api.get<RoutineDetail>(`/routines/${id}`),

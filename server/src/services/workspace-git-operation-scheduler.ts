@@ -1,9 +1,17 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { setExpensiveWorkspaceGitExecutor } from "@paperclipai/adapter-utils/git-workspace-sync";
+import { runWorkspaceGitProcess } from "@paperclipai/adapter-utils/workspace-git-stream";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import {
+  currentProcessSpaceHash,
+  observedProcessStartedAt,
+  processStartsDefinitelyDiffer,
+  sameProcessSpace,
+} from "./controller-process-identity.js";
 
 export const WORKSPACE_GIT_SCAN_ERROR_CODES = {
   saturated: "workspace_git_scan_saturated",
@@ -53,6 +61,8 @@ export interface WorkspaceGitScanResult {
 }
 
 export interface WorkspaceGitScanInput {
+  /** A backpressured, non-cacheable stdout consumer. Streaming jobs never coalesce. */
+  onStdout?: (chunk: Buffer) => Promise<void> | void;
   workspacePath: string;
   args: readonly string[];
   operation: string;
@@ -63,8 +73,8 @@ export interface WorkspaceGitScanInput {
    */
   fairnessKeys?: readonly string[];
   signal?: AbortSignal;
-  /** Successful-result cache duration. Use zero for correctness-sensitive guards. */
   cacheTtlMs?: number;
+  bypassSingleFlight?: boolean;
   /** Per-operation wall-clock deadline. Defaults to the process-wide setting. */
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
@@ -78,6 +88,13 @@ export interface WorkspaceGitSchedulerSnapshot {
   inFlightCount: number;
   cacheEntryCount: number;
   cacheBytes: number;
+  limits: {
+    concurrency: number;
+    containerConcurrencyCap: number | null;
+    queueCapacity: number;
+    maxCacheEntries: number;
+    maxCacheBytes: number;
+  };
   totals: {
     started: number;
     succeeded: number;
@@ -91,6 +108,8 @@ export interface WorkspaceGitSchedulerSnapshot {
 }
 
 export interface WorkspaceGitRunnerInput {
+  /** A backpressured, non-cacheable stdout consumer. Streaming jobs never coalesce. */
+  onStdout?: (chunk: Buffer) => Promise<void> | void;
   canonicalWorkspacePath: string;
   args: readonly string[];
   env?: NodeJS.ProcessEnv;
@@ -99,6 +118,7 @@ export interface WorkspaceGitRunnerInput {
   killGraceMs: number;
   maxStdoutBytes: number;
   maxStderrBytes: number;
+  onProcessGroupId?: (pgid: number) => void;
 }
 
 export interface WorkspaceGitRunnerResult {
@@ -112,6 +132,8 @@ export type WorkspaceGitRunner = (
 
 export interface WorkspaceGitOperationSchedulerOptions {
   concurrency?: number;
+  containerConcurrencyCap?: number;
+  containerPermitDir?: string;
   queueCapacity?: number;
   timeoutMs?: number;
   killGraceMs?: number;
@@ -137,6 +159,8 @@ interface Waiter {
 }
 
 interface PendingScan {
+  /** A backpressured, non-cacheable stdout consumer. Streaming jobs never coalesce. */
+  onStdout?: (chunk: Buffer) => Promise<void> | void;
   key: string;
   operation: string;
   canonicalWorkspacePath: string;
@@ -169,6 +193,8 @@ interface WarningBucket {
   suppressed: number;
 }
 
+type WorkspaceGitProcessRole = "all" | "web" | "worker";
+
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_QUEUE_CAPACITY = 32;
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -178,6 +204,167 @@ const DEFAULT_CACHE_ENTRIES = 64;
 const DEFAULT_CACHE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_WARNING_INTERVAL_MS = 10_000;
+const MAX_PROCESS_CONCURRENCY = 16;
+const MAX_CONTAINER_CONCURRENCY = 128;
+const MAX_CACHE_BYTES = 1024 * 1024 * 1024;
+const MAX_WEB_GIT_CONCURRENCY = 2;
+const WEB_GIT_CONCURRENCY_SHARE = 0.25;
+const WEB_GIT_CACHE_SHARE = 0.2;
+const CONTAINER_PERMIT_RETRY_MS = 20;
+const CONTAINER_PERMIT_MUTEX_STALE_MS = 5_000;
+const CONTAINER_PERMIT_REAP_STALE_MS = 10_000;
+const CONTAINER_PERMIT_RELEASE_BACKOFF_MAX_MS = 50;
+
+interface ContainerGitPermitLease {
+  slotPath: string;
+  token: string;
+  expiresAt: number;
+}
+
+interface ContainerGitPermitRecord {
+  pid: number;
+  hostHash: string;
+  token: string;
+  expiresAt: number;
+  childProcessGroupId: number | null;
+  childStartedAt: string | null;
+  killSignaledAt?: number;
+}
+
+interface ContainerPermitMutexRecord {
+  pid: number;
+  hostHash: string;
+  token: string;
+  expiresAt: number;
+}
+
+function isLocalProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  if (process.platform === "win32") return isLocalProcessAlive(pgid);
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+function signalProcessGroup(pgid: number, signal: NodeJS.Signals): "signaled" | "gone" | "eperm" {
+  try {
+    process.kill(process.platform === "win32" ? pgid : -pgid, signal);
+    return "signaled";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ESRCH") return "gone";
+    if (code === "EPERM") return "eperm";
+    return "gone";
+  }
+}
+
+async function writeFileAtomic(targetPath: string, payload: string): Promise<void> {
+  const tmpPath = `${targetPath}.tmp.${randomUUID()}`;
+  await fs.writeFile(tmpPath, payload, { encoding: "utf8" });
+  try {
+    await fs.rename(tmpPath, targetPath);
+  } catch (error) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+}
+
+function resolveDefaultContainerPermitDir(env: NodeJS.ProcessEnv): string {
+  const explicit = env.PAPERCLIP_CONTAINER_GIT_PERMIT_DIR?.trim();
+  if (explicit) return explicit;
+  const home = env.PAPERCLIP_HOME?.trim();
+  if (home) return path.join(home, "locks", "workspace-git-permits");
+  const instanceId = env.PAPERCLIP_INSTANCE_ID?.trim().replace(/[^a-zA-Z0-9._-]/g, "_");
+  return path.join(
+    os.tmpdir(),
+    instanceId ? `paperclip-workspace-git-permits-${instanceId}` : "paperclip-workspace-git-permits",
+  );
+}
+
+function parseContainerPermitRecord(raw: string): ContainerGitPermitRecord | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<ContainerGitPermitRecord>;
+    if (
+      typeof parsed.pid === "number" &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      typeof parsed.token === "string" &&
+      parsed.token.length > 0 &&
+      typeof parsed.expiresAt === "number" &&
+      Number.isFinite(parsed.expiresAt)
+    ) {
+      const childProcessGroupId =
+        typeof parsed.childProcessGroupId === "number" &&
+        Number.isInteger(parsed.childProcessGroupId) &&
+        parsed.childProcessGroupId > 0
+          ? parsed.childProcessGroupId
+          : null;
+      return {
+        pid: parsed.pid,
+        hostHash: typeof parsed.hostHash === "string" ? parsed.hostHash : "",
+        token: parsed.token,
+        expiresAt: parsed.expiresAt,
+        childProcessGroupId,
+        childStartedAt: typeof parsed.childStartedAt === "string" ? parsed.childStartedAt : null,
+        ...(typeof parsed.killSignaledAt === "number" && Number.isFinite(parsed.killSignaledAt)
+          ? { killSignaledAt: parsed.killSignaledAt }
+          : {}),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseContainerPermitMutexRecord(raw: string): ContainerPermitMutexRecord | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<ContainerPermitMutexRecord>;
+    if (
+      typeof parsed.pid === "number" &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      typeof parsed.hostHash === "string" &&
+      typeof parsed.token === "string" &&
+      parsed.token.length > 0 &&
+      typeof parsed.expiresAt === "number" &&
+      Number.isFinite(parsed.expiresAt)
+    ) {
+      return { pid: parsed.pid, hostHash: parsed.hostHash, token: parsed.token, expiresAt: parsed.expiresAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function clampInteger(value: number | undefined, fallback: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -197,17 +384,131 @@ function envInteger(
   return clampInteger(parsed, fallback, min, max);
 }
 
+function parseProcessRole(env: NodeJS.ProcessEnv): WorkspaceGitProcessRole {
+  const raw = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase();
+  if (raw === "web" || raw === "worker" || raw === "all") return raw;
+  return "all";
+}
+
+function envOptionalPositiveInteger(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  max: number,
+): number | undefined {
+  const raw = env[key]?.trim();
+  if (!raw || !/^[1-9]\d*$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed)) return undefined;
+  return Math.min(max, parsed);
+}
+
+function envOptionalNonNegativeInteger(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  max: number,
+): number | undefined {
+  const raw = env[key]?.trim();
+  if (!raw || !/^(?:0|[1-9]\d*)$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed)) return undefined;
+  return Math.min(max, parsed);
+}
+
+function resolveContainerGitConcurrency(
+  role: WorkspaceGitProcessRole,
+  webCount: number,
+  workerCount: number,
+  containerMaxConcurrent: number,
+): number {
+  if (role === "all") {
+    return clampInteger(Math.floor(containerMaxConcurrent / workerCount), 1, 1, MAX_PROCESS_CONCURRENCY);
+  }
+  const totalProcesses = webCount + workerCount;
+  if (containerMaxConcurrent < totalProcesses) return 1;
+  const maxWebTotal = containerMaxConcurrent - workerCount;
+  const targetWebTotal = Math.min(
+    webCount * MAX_WEB_GIT_CONCURRENCY,
+    Math.max(webCount, Math.floor(containerMaxConcurrent * WEB_GIT_CONCURRENCY_SHARE)),
+  );
+  const boundedWebTotal = Math.min(targetWebTotal, maxWebTotal);
+  const webPerProcess = clampInteger(Math.floor(boundedWebTotal / webCount), 1, 1, MAX_WEB_GIT_CONCURRENCY);
+  if (role === "web") return webPerProcess;
+  const remainingForWorkers = containerMaxConcurrent - webPerProcess * webCount;
+  return clampInteger(Math.floor(remainingForWorkers / workerCount), 1, 1, MAX_PROCESS_CONCURRENCY);
+}
+
+function resolveContainerGitCacheMaxBytes(
+  role: WorkspaceGitProcessRole,
+  webCount: number,
+  workerCount: number,
+  containerCacheMaxBytes: number,
+): number {
+  if (containerCacheMaxBytes <= 0) return 0;
+  if (role === "all") {
+    return Math.floor(containerCacheMaxBytes / workerCount);
+  }
+  const webTotalBytes = Math.floor(containerCacheMaxBytes * WEB_GIT_CACHE_SHARE);
+  const webPerProcessBytes = Math.floor(webTotalBytes / webCount);
+  if (role === "web") return webPerProcessBytes;
+  const remainingForWorkers = containerCacheMaxBytes - webPerProcessBytes * webCount;
+  return Math.floor(remainingForWorkers / workerCount);
+}
+
 export function workspaceGitSchedulerOptionsFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): Required<Pick<
   WorkspaceGitOperationSchedulerOptions,
-  "concurrency" | "queueCapacity" | "timeoutMs" | "defaultCacheTtlMs"
->> {
+  "concurrency" | "queueCapacity" | "timeoutMs" | "defaultCacheTtlMs" | "maxCacheBytes"
+>> & Pick<WorkspaceGitOperationSchedulerOptions, "containerConcurrencyCap" | "containerPermitDir"> {
+  const role = parseProcessRole(env);
+  const workerCount = envOptionalPositiveInteger(env, "PAPERCLIP_WORKER_COUNT", 1_024) ?? 1;
+  const webCount = envOptionalPositiveInteger(env, "PAPERCLIP_WEB_COUNT", 1_024) ?? 1;
+  const isSplit = role !== "all" || workerCount > 1;
+  const containerMaxConcurrent = envOptionalPositiveInteger(
+    env,
+    "PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT",
+    MAX_CONTAINER_CONCURRENCY,
+  );
+  const containerCacheMaxBytes = envOptionalNonNegativeInteger(
+    env,
+    "PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES",
+    MAX_CACHE_BYTES,
+  );
+  const explicitProcessConcurrency = envOptionalPositiveInteger(
+    env,
+    "PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY",
+    MAX_PROCESS_CONCURRENCY,
+  );
+
+  const effectiveContainerMaxConcurrent = containerMaxConcurrent ?? DEFAULT_CONCURRENCY;
+  const totalProcesses = role === "all" ? workerCount : webCount + workerCount;
+  const needsSharedContainerCap =
+    explicitProcessConcurrency === undefined &&
+    isSplit &&
+    effectiveContainerMaxConcurrent < totalProcesses;
+
+  const concurrency = explicitProcessConcurrency !== undefined
+    ? explicitProcessConcurrency
+    : isSplit
+      ? resolveContainerGitConcurrency(role, webCount, workerCount, effectiveContainerMaxConcurrent)
+      : clampInteger(containerMaxConcurrent, DEFAULT_CONCURRENCY, 1, MAX_PROCESS_CONCURRENCY);
+
+  const maxCacheBytes = isSplit
+    ? resolveContainerGitCacheMaxBytes(role, webCount, workerCount, containerCacheMaxBytes ?? DEFAULT_CACHE_BYTES)
+    : clampInteger(containerCacheMaxBytes, DEFAULT_CACHE_BYTES, 0, MAX_CACHE_BYTES);
+
   return {
-    concurrency: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY", DEFAULT_CONCURRENCY, 1, 16),
+    concurrency,
     queueCapacity: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_QUEUE_CAPACITY", DEFAULT_QUEUE_CAPACITY, 0, 1_024),
     timeoutMs: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_TIMEOUT_MS", DEFAULT_TIMEOUT_MS, 100, 120_000),
     defaultCacheTtlMs: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_CACHE_TTL_MS", DEFAULT_CACHE_TTL_MS, 0, 60_000),
+    maxCacheBytes,
+    ...(needsSharedContainerCap
+      ? {
+          containerConcurrencyCap: effectiveContainerMaxConcurrent,
+          containerPermitDir: resolveDefaultContainerPermitDir(env),
+        }
+      : {}),
   };
 }
 
@@ -254,155 +555,31 @@ function abortError(workspaceHash: string): WorkspaceGitScanError {
   );
 }
 
-function signalChild(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform !== "win32" && child.pid) {
+function createSpawnRunner(input: { gitBinary: string; gitArgsPrefix: readonly string[] }): WorkspaceGitRunner {
+  return async (runInput) => {
     try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch {
-      // Fall back to the direct child if the process group already disappeared.
-    }
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // The close/error handler owns settlement; an already-dead child is benign.
-  }
-}
-
-function createSpawnRunner(input: {
-  gitBinary: string;
-  gitArgsPrefix: readonly string[];
-}): WorkspaceGitRunner {
-  return (runInput) => new Promise<WorkspaceGitRunnerResult>((resolve, reject) => {
-    if (runInput.signal.aborted) {
-      reject(abortError(workspaceIdentity(runInput.canonicalWorkspacePath)));
-      return;
-    }
-
-    const child = spawn(
-      input.gitBinary,
-      [...input.gitArgsPrefix, "-C", runInput.canonicalWorkspacePath, ...runInput.args],
-      {
+      return await runWorkspaceGitProcess({
+        ...runInput,
+        ...input,
         cwd: runInput.canonicalWorkspacePath,
-        env: runInput.env ?? process.env,
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
-        windowsHide: true,
-      },
-    );
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let termination: "timeout" | "cancelled" | "output_limit" | null = null;
-    let spawnError: Error | null = null;
-    let settled = false;
-
-    const terminate = (reason: NonNullable<typeof termination>) => {
-      if (termination) return;
-      termination = reason;
-      signalChild(child, "SIGTERM");
-      killTimer = setTimeout(() => signalChild(child, "SIGKILL"), runInput.killGraceMs);
-      killTimer.unref?.();
-    };
-
-    const append = (
-      chunk: Buffer | string,
-      chunks: Buffer[],
-      currentBytes: number,
-      maxBytes: number,
-    ): number => {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      const remaining = Math.max(0, maxBytes - currentBytes);
-      if (remaining > 0) chunks.push(buffer.subarray(0, remaining));
-      const nextBytes = currentBytes + buffer.length;
-      if (nextBytes > maxBytes) terminate("output_limit");
-      return nextBytes;
-    };
-
-    const onAbort = () => terminate("cancelled");
-    runInput.signal.addEventListener("abort", onAbort, { once: true });
-    child.stdout?.on("data", (chunk) => {
-      stdoutBytes = append(chunk, stdoutChunks, stdoutBytes, runInput.maxStdoutBytes);
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderrBytes = append(chunk, stderrChunks, stderrBytes, runInput.maxStderrBytes);
-    });
-    child.once("error", (error) => {
-      spawnError = error;
-    });
-
-    const timeoutTimer = setTimeout(() => terminate("timeout"), runInput.timeoutMs);
-    timeoutTimer.unref?.();
-    let killTimer: NodeJS.Timeout | null = null;
-
-    child.once("close", (code, childSignal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
-      runInput.signal.removeEventListener("abort", onAbort);
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      const workspaceHash = workspaceIdentity(runInput.canonicalWorkspacePath);
-
-      if (termination === "timeout") {
-        reject(new WorkspaceGitScanError(
-          WORKSPACE_GIT_SCAN_ERROR_CODES.timeout,
-          `Workspace Git scan timed out after ${runInput.timeoutMs}ms`,
-          { workspaceHash, timeoutMs: runInput.timeoutMs },
-        ));
-        return;
-      }
-      if (termination === "cancelled") {
-        reject(abortError(workspaceHash));
-        return;
-      }
-      if (termination === "output_limit") {
-        reject(new WorkspaceGitScanError(
-          WORKSPACE_GIT_SCAN_ERROR_CODES.outputLimit,
-          "Workspace Git scan exceeded its output limit",
-          {
-            workspaceHash,
-            stdoutBytes,
-            stderrBytes,
-            maxStdoutBytes: runInput.maxStdoutBytes,
-            maxStderrBytes: runInput.maxStderrBytes,
-          },
-        ));
-        return;
-      }
-      if (spawnError) {
-        reject(new WorkspaceGitScanError(
-          WORKSPACE_GIT_SCAN_ERROR_CODES.failed,
-          "Workspace Git scan could not start",
-          { workspaceHash, cause: spawnError.message },
-        ));
-        return;
-      }
-      if (code !== 0) {
-        reject(new WorkspaceGitScanError(
-          WORKSPACE_GIT_SCAN_ERROR_CODES.failed,
-          "Workspace Git scan failed",
-          {
-            workspaceHash,
-            exitCode: code,
-            signal: childSignal,
-            // Keep the diagnostic bounded; callers never receive raw paths in telemetry.
-            stderr: stderr.trim().slice(0, 1_000),
-          },
-        ));
-        return;
-      }
-      resolve({ stdout, stderr });
-    });
-  });
+        onSpawn: runInput.onProcessGroupId,
+      });
+    } catch (error) {
+      const candidate = error as { code?: WorkspaceGitScanErrorCode; details?: Record<string, unknown> };
+      throw new WorkspaceGitScanError(
+        candidate.code && Object.values(WORKSPACE_GIT_SCAN_ERROR_CODES).includes(candidate.code)
+          ? candidate.code : WORKSPACE_GIT_SCAN_ERROR_CODES.failed,
+        error instanceof Error ? error.message : "Workspace Git scan failed",
+        { ...candidate.details, workspaceHash: workspaceIdentity(runInput.canonicalWorkspacePath) },
+      );
+    }
+  };
 }
 
 export class WorkspaceGitOperationScheduler {
   private readonly concurrency: number;
+  private readonly containerConcurrencyCap: number | null;
+  private readonly containerPermitDir: string;
   private readonly queueCapacity: number;
   private readonly timeoutMs: number;
   private readonly killGraceMs: number;
@@ -434,7 +611,14 @@ export class WorkspaceGitOperationScheduler {
   };
 
   constructor(options: WorkspaceGitOperationSchedulerOptions = {}) {
-    this.concurrency = clampInteger(options.concurrency, DEFAULT_CONCURRENCY, 1, 16);
+    this.containerConcurrencyCap = options.containerConcurrencyCap === undefined
+      ? null
+      : clampInteger(options.containerConcurrencyCap, 1, 1, MAX_CONTAINER_CONCURRENCY);
+    const localConcurrency = clampInteger(options.concurrency, DEFAULT_CONCURRENCY, 1, 16);
+    this.concurrency = this.containerConcurrencyCap === null
+      ? localConcurrency
+      : Math.min(localConcurrency, this.containerConcurrencyCap);
+    this.containerPermitDir = options.containerPermitDir?.trim() || resolveDefaultContainerPermitDir(process.env);
     this.queueCapacity = clampInteger(options.queueCapacity, DEFAULT_QUEUE_CAPACITY, 0, 1_024);
     this.timeoutMs = clampInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 1, 120_000);
     this.killGraceMs = clampInteger(options.killGraceMs, DEFAULT_KILL_GRACE_MS, 1, 10_000);
@@ -459,6 +643,13 @@ export class WorkspaceGitOperationScheduler {
       inFlightCount: this.inFlight.size,
       cacheEntryCount: this.cache.size,
       cacheBytes: this.cacheBytes,
+      limits: {
+        concurrency: this.concurrency,
+        containerConcurrencyCap: this.containerConcurrencyCap,
+        queueCapacity: this.queueCapacity,
+        maxCacheEntries: this.maxCacheEntries,
+        maxCacheBytes: this.maxCacheBytes,
+      },
       totals: { ...this.totals },
     };
   }
@@ -478,10 +669,10 @@ export class WorkspaceGitOperationScheduler {
     if (input.signal?.aborted) throw abortError(workspaceIdentity(canonicalWorkspacePath));
 
     const workspaceHash = workspaceIdentity(canonicalWorkspacePath);
-    const timeoutMs = clampInteger(input.timeoutMs, this.timeoutMs, 1, 120_000);
+    const timeoutMs = clampInteger(input.timeoutMs, this.timeoutMs, 1, input.onStdout ? 86_400_000 : 120_000);
     const maxStdoutBytes = clampInteger(input.maxStdoutBytes, this.maxStdoutBytes, 1, 128 * 1024 * 1024);
     const maxStderrBytes = clampInteger(input.maxStderrBytes, this.maxStderrBytes, 1, 128 * 1024 * 1024);
-    const key = scanKey({
+    const key = input.onStdout ? `stream:${randomUUID()}` : scanKey({
       canonicalWorkspacePath,
       args: input.args,
       env: input.env,
@@ -489,7 +680,10 @@ export class WorkspaceGitOperationScheduler {
       maxStdoutBytes,
       maxStderrBytes,
     });
-    const cacheTtlMs = clampInteger(input.cacheTtlMs, this.defaultCacheTtlMs, 0, 60_000);
+    const inFlightKey = input.bypassSingleFlight ? `${key}#fresh:${randomUUID()}` : key;
+    const cacheTtlMs = input.onStdout || input.bypassSingleFlight
+      ? 0
+      : clampInteger(input.cacheTtlMs, this.defaultCacheTtlMs, 0, 60_000);
     // A correctness-sensitive caller that explicitly disables caching must not
     // consume a result populated earlier by the file browser.
     const cached = cacheTtlMs > 0 ? this.readCache(key) : null;
@@ -515,7 +709,7 @@ export class WorkspaceGitOperationScheduler {
       };
     }
 
-    const existing = this.inFlight.get(key);
+    const existing = this.inFlight.get(inFlightKey);
     if (existing) {
       existing.joinCount += 1;
       this.totals.singleFlightJoins += 1;
@@ -550,13 +744,14 @@ export class WorkspaceGitOperationScheduler {
       ...(input.fairnessKeys ?? []).filter(Boolean),
     ])).sort();
     const scan: PendingScan = {
-      key,
+      key: inFlightKey,
       operation: input.operation,
       canonicalWorkspacePath,
       workspaceHash,
       args: [...input.args],
       fairnessKeys,
       env: input.env,
+      onStdout: input.onStdout,
       timeoutMs,
       maxStdoutBytes,
       maxStderrBytes,
@@ -567,7 +762,7 @@ export class WorkspaceGitOperationScheduler {
       waiters: new Map(),
       joinCount: 0,
     };
-    this.inFlight.set(key, scan);
+    this.inFlight.set(inFlightKey, scan);
     this.queue.push(scan);
     const promise = this.addWaiter(scan, input.signal, false);
     this.drain();
@@ -590,8 +785,14 @@ export class WorkspaceGitOperationScheduler {
       };
       if (signal) {
         waiter.onAbort = () => {
-          this.removeWaiter(scan, waiter);
-          reject(abortError(scan.workspaceHash));
+          if (scan.onStdout && scan.state === "running") {
+            // The caller owns the sink storage. Do not release it until the
+            // child and its last pending write settle.
+            scan.controller.abort();
+          } else {
+            this.removeWaiter(scan, waiter);
+            reject(abortError(scan.workspaceHash));
+          }
         };
         signal.addEventListener("abort", waiter.onAbort, { once: true });
       }
@@ -674,19 +875,323 @@ export class WorkspaceGitOperationScheduler {
     const startedAt = this.now();
     const queueWaitMs = Math.max(0, startedAt - scan.enqueuedAt);
 
-    void this.runner({
-      canonicalWorkspacePath: scan.canonicalWorkspacePath,
-      args: scan.args,
-      env: scan.env,
-      signal: scan.controller.signal,
-      timeoutMs: scan.timeoutMs,
-      killGraceMs: this.killGraceMs,
-      maxStdoutBytes: scan.maxStdoutBytes,
-      maxStderrBytes: scan.maxStderrBytes,
-    }).then(
+    void this.executeWithContainerPermit(scan, startedAt).then(
       (result) => this.finishSuccess(scan, result, queueWaitMs, startedAt),
       (error) => this.finishFailure(scan, error, queueWaitMs, startedAt),
     );
+  }
+
+  private async executeWithContainerPermit(
+    scan: PendingScan,
+    startedAt: number,
+  ): Promise<WorkspaceGitRunnerResult> {
+    const runWithTimeout = (timeoutMs: number, onProcessGroupId?: (pgid: number) => void) => this.runner({
+      canonicalWorkspacePath: scan.canonicalWorkspacePath,
+      args: scan.args,
+      env: scan.env,
+      onStdout: scan.onStdout,
+      signal: scan.controller.signal,
+      timeoutMs,
+      killGraceMs: this.killGraceMs,
+      maxStdoutBytes: scan.maxStdoutBytes,
+      maxStderrBytes: scan.maxStderrBytes,
+      onProcessGroupId,
+    });
+    if (this.containerConcurrencyCap === null) {
+      return runWithTimeout(scan.timeoutMs);
+    }
+    const deadline = startedAt + scan.timeoutMs;
+    const permitTtlMs = Math.max(scan.timeoutMs + this.killGraceMs + 10_000, 30_000);
+    let lease: ContainerGitPermitLease | null = null;
+    while (!lease) {
+      if (scan.controller.signal.aborted) throw abortError(scan.workspaceHash);
+      lease = await this.tryAcquireContainerPermit(permitTtlMs);
+      if (lease) break;
+      const remainingMs = deadline - this.now();
+      if (remainingMs <= 0) {
+        throw new WorkspaceGitScanError(
+          WORKSPACE_GIT_SCAN_ERROR_CODES.timeout,
+          "Workspace Git scan timed out waiting for a container concurrency permit",
+          { workspaceHash: scan.workspaceHash, containerConcurrencyCap: this.containerConcurrencyCap },
+        );
+      }
+      await sleepAbortable(Math.min(CONTAINER_PERMIT_RETRY_MS, remainingMs), scan.controller.signal);
+    }
+    let leaseReleased = false;
+    const isLeaseReleased = () => leaseReleased;
+    let pendingChildUpdate: Promise<void> = Promise.resolve();
+    const onProcessGroupId = (pgid: number) => {
+      pendingChildUpdate = pendingChildUpdate.then(async () => {
+        if (leaseReleased) return;
+        await this.updateContainerPermitChild(lease!, pgid, null, isLeaseReleased);
+        if (leaseReleased) return;
+        const startedAtMs = await observedProcessStartedAt(pgid);
+        if (leaseReleased || startedAtMs === null) return;
+        await this.updateContainerPermitChild(lease!, pgid, new Date(startedAtMs).toISOString(), isLeaseReleased);
+      }).catch(() => {});
+    };
+    try {
+      if (scan.controller.signal.aborted) throw abortError(scan.workspaceHash);
+      const remainingTimeoutMs = deadline - this.now();
+      if (remainingTimeoutMs <= 0) {
+        throw new WorkspaceGitScanError(
+          WORKSPACE_GIT_SCAN_ERROR_CODES.timeout,
+          "Workspace Git scan timed out waiting for a container concurrency permit",
+          { workspaceHash: scan.workspaceHash, containerConcurrencyCap: this.containerConcurrencyCap },
+        );
+      }
+      return await runWithTimeout(remainingTimeoutMs, onProcessGroupId);
+    } finally {
+      leaseReleased = true;
+      await pendingChildUpdate;
+      await this.releaseContainerPermit(lease);
+    }
+  }
+
+  private async tryAcquireContainerPermit(ttlMs: number): Promise<ContainerGitPermitLease | null> {
+    const cap = this.containerConcurrencyCap;
+    if (cap === null) return null;
+    await fs.mkdir(this.containerPermitDir, { recursive: true });
+    const token = randomUUID();
+    const record: ContainerGitPermitRecord = {
+      pid: process.pid,
+      hostHash: currentProcessSpaceHash(),
+      token,
+      expiresAt: this.now() + ttlMs,
+      childProcessGroupId: null,
+      childStartedAt: null,
+    };
+    const payload = JSON.stringify(record);
+    const startOffset = Math.floor(Math.random() * cap);
+    for (let i = 0; i < cap; i += 1) {
+      const slotPath = path.join(this.containerPermitDir, `slot-${(startOffset + i) % cap}.lock`);
+      const outcome = await this.withSlotMutex(slotPath, async () => {
+        const existing = await this.readPermitRecord(slotPath);
+        if (existing === "missing" || await this.canReclaimPermitRecord(slotPath, existing)) {
+          await writeFileAtomic(slotPath, payload);
+          return true;
+        }
+        return false;
+      });
+      if (outcome.acquired && outcome.value) {
+        return { slotPath, token, expiresAt: record.expiresAt };
+      }
+    }
+    return null;
+  }
+
+  private async updateContainerPermitChild(
+    lease: ContainerGitPermitLease,
+    childProcessGroupId: number,
+    childStartedAt: string | null,
+    isReleased: () => boolean,
+  ): Promise<void> {
+    let delayMs = 10;
+    while (!isReleased()) {
+      const outcome = await this.withSlotMutex(lease.slotPath, async () => {
+        if (isReleased()) return;
+        const existing = await this.readPermitRecord(lease.slotPath);
+        if (existing === "missing" || !existing || existing.token !== lease.token) return;
+        const updated: ContainerGitPermitRecord = {
+          ...existing,
+          childProcessGroupId,
+          childStartedAt: childStartedAt ?? existing.childStartedAt,
+        };
+        await writeFileAtomic(lease.slotPath, JSON.stringify(updated));
+      });
+      if (outcome.acquired || this.now() > lease.expiresAt) return;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(CONTAINER_PERMIT_RELEASE_BACKOFF_MAX_MS, delayMs + 10);
+    }
+  }
+
+  private async releaseContainerPermit(lease: ContainerGitPermitLease): Promise<void> {
+    let delayMs = 10;
+    while (true) {
+      const outcome = await this.withSlotMutex(lease.slotPath, async () => {
+        const existing = await this.readPermitRecord(lease.slotPath);
+        if (existing === "missing" || !existing || existing.token !== lease.token) return;
+        await fs.unlink(lease.slotPath).catch(() => {});
+      });
+      if (outcome.acquired) return;
+      const existing = await this.readPermitRecord(lease.slotPath);
+      if (existing === "missing" || (existing && existing.token !== lease.token)) return;
+      if (this.now() > lease.expiresAt) return;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(CONTAINER_PERMIT_RELEASE_BACKOFF_MAX_MS, delayMs + 10);
+    }
+  }
+
+  private async readPermitRecord(slotPath: string): Promise<ContainerGitPermitRecord | "missing" | null> {
+    try {
+      const raw = await fs.readFile(slotPath, "utf8");
+      return parseContainerPermitRecord(raw);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : null;
+    }
+  }
+
+  private async canReclaimPermitRecord(
+    slotPath: string,
+    record: ContainerGitPermitRecord | null,
+  ): Promise<boolean> {
+    if (!record) {
+      // Corrupt permit file written outside atomic rename; reclaim only after stale threshold.
+      const stat = await fs.stat(slotPath).catch(() => null);
+      return !stat || Date.now() - stat.mtimeMs > CONTAINER_PERMIT_MUTEX_STALE_MS;
+    }
+    if (!sameProcessSpace(record.hostHash)) {
+      return this.now() > record.expiresAt;
+    }
+    const ownerAlive = isLocalProcessAlive(record.pid);
+    if (ownerAlive) {
+      if (this.now() <= record.expiresAt) return false;
+      if (record.childProcessGroupId !== null && isProcessGroupAlive(record.childProcessGroupId)) {
+        return false;
+      }
+      return true;
+    }
+    // Owner Node process is dead in this PID namespace. Before reclaiming,
+    // prove any detached Git child process group is also gone (terminating
+    // verified orphaned groups cleanly without ever signaling a recycled PID).
+    const pgid = record.childProcessGroupId;
+    if (pgid === null) return true;
+    if (!isProcessGroupAlive(pgid)) return true;
+
+    const leaderAlive = isLocalProcessAlive(pgid);
+    let safeToSignal = !leaderAlive;
+    if (leaderAlive) {
+      const observedStartMs = await observedProcessStartedAt(pgid);
+      if (
+        record.childStartedAt !== null &&
+        observedStartMs !== null &&
+        processStartsDefinitelyDiffer(record.childStartedAt, new Date(observedStartMs))
+      ) {
+        // The PID was recycled by an unrelated process; never signal it.
+        return true;
+      }
+      safeToSignal = record.childStartedAt !== null && observedStartMs !== null;
+    }
+    if (!safeToSignal) {
+      // Cannot prove PID ownership; fail closed until permit expiry.
+      return this.now() > record.expiresAt;
+    }
+    const now = this.now();
+    if (record.killSignaledAt === undefined) {
+      const sigResult = signalProcessGroup(pgid, "SIGTERM");
+      if (sigResult === "gone") return true;
+      if (sigResult === "eperm") return now > record.expiresAt;
+      await writeFileAtomic(slotPath, JSON.stringify({ ...record, killSignaledAt: now }));
+      return false;
+    }
+    if (now - record.killSignaledAt >= this.killGraceMs) {
+      const sigResult = signalProcessGroup(pgid, "SIGKILL");
+      if (sigResult === "gone") return true;
+      if (sigResult === "eperm") return now > record.expiresAt;
+    }
+    return false;
+  }
+
+  private async withSlotMutex<T>(
+    slotPath: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false }> {
+    const muPath = `${slotPath}.mu`;
+    const muToken = randomUUID();
+    const muPayload = JSON.stringify({
+      pid: process.pid,
+      hostHash: currentProcessSpaceHash(),
+      token: muToken,
+      expiresAt: Date.now() + CONTAINER_PERMIT_MUTEX_STALE_MS,
+    });
+    if (!(await this.tryCreateFileExclusive(muPath, muPayload))) {
+      await this.reapAbandonedMutex(muPath);
+      if (!(await this.tryCreateFileExclusive(muPath, muPayload))) {
+        return { acquired: false };
+      }
+    }
+    try {
+      return { acquired: true, value: await fn() };
+    } finally {
+      await this.releaseOwnedMutexFile(muPath, muToken);
+    }
+  }
+
+  private async tryCreateFileExclusive(filePath: string, payload: string): Promise<boolean> {
+    try {
+      await fs.writeFile(filePath, payload, { flag: "wx", encoding: "utf8" });
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return false;
+      if (code === "ENOENT") {
+        await fs.mkdir(this.containerPermitDir, { recursive: true });
+        try {
+          await fs.writeFile(filePath, payload, { flag: "wx", encoding: "utf8" });
+          return true;
+        } catch (retryError) {
+          if ((retryError as NodeJS.ErrnoException).code === "EEXIST") return false;
+          throw retryError;
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async releaseOwnedMutexFile(muPath: string, token: string): Promise<void> {
+    try {
+      const raw = await fs.readFile(muPath, "utf8");
+      const record = parseContainerPermitMutexRecord(raw);
+      if (!record || record.token !== token) return;
+      await fs.unlink(muPath);
+    } catch {
+      // Mutex already removed.
+    }
+  }
+
+  private async reapAbandonedMutex(muPath: string): Promise<void> {
+    const candidate = await this.inspectMutexForReap(muPath);
+    if (!candidate) return;
+    const reapPath = `${muPath}.reap`;
+    try {
+      await fs.writeFile(reapPath, String(process.pid), { flag: "wx", encoding: "utf8" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        const stat = await fs.stat(reapPath).catch(() => null);
+        if (stat && Date.now() - stat.mtimeMs > CONTAINER_PERMIT_REAP_STALE_MS) {
+          await fs.unlink(reapPath).catch(() => {});
+        }
+      }
+      return;
+    }
+    try {
+      const current = await this.inspectMutexForReap(muPath);
+      if (current && current.token === candidate.token) {
+        await fs.unlink(muPath).catch(() => {});
+      }
+    } finally {
+      await fs.unlink(reapPath).catch(() => {});
+    }
+  }
+
+  private async inspectMutexForReap(muPath: string): Promise<{ token: string | null } | null> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(muPath, "utf8");
+    } catch {
+      return null;
+    }
+    const stat = await fs.stat(muPath).catch(() => null);
+    if (!stat) return null;
+    const record = parseContainerPermitMutexRecord(raw);
+    if (record) {
+      const ownerDead = sameProcessSpace(record.hostHash) && !isLocalProcessAlive(record.pid);
+      if (ownerDead || Date.now() > record.expiresAt) {
+        return { token: record.token };
+      }
+      return null;
+    }
+    return Date.now() - stat.mtimeMs > CONTAINER_PERMIT_MUTEX_STALE_MS ? { token: null } : null;
   }
 
   private finishSuccess(
@@ -887,6 +1392,8 @@ setExpensiveWorkspaceGitExecutor(async (input) => {
     // referenced-project scan sets this to its hardened environment, so the
     // hardening survives the hop through this shared scheduler.
     env: input.env,
+    onStdout: input.onStdout,
+    signal: input.signal,
   });
   return { stdout: result.stdout, stderr: result.stderr };
 });

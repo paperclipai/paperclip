@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "coda",
   "name": "Coda",
-  "description": "Connect Coda's provider-hosted MCP server.",
+  "description": "Search, read, and update Coda docs, pages, tables, databases, and comments via Coda's hosted MCP server.",
   "categories": [
     "productivity"
   ],
@@ -11,11 +11,50 @@
     "logoUrl": "/brands/apps/coda.svg"
   },
   "urlPatterns": [
-    "https://coda.io/*"
+    "https://coda.io/*",
+    "https://docs.superhuman.com/*"
   ],
   "docsUrl": "https://help.coda.io/hc/en-us/articles/44722769665549-Security-recommendations-for-the-Coda-MCP",
   "redirectConstraints": "https-or-loopback-http",
   "methods": [
+    {
+      "key": "mcp-api-key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Coda's hosted MCP server directly with an MCP-scoped Coda API token.",
+      "defaults": {
+        "serverUrl": "https://coda.io/apis/mcp"
+      },
+      "guidanceMd": "Create a Coda API token with the **MCP** scope enabled (`https://coda.io/account?openDialog=CREATE_API_TOKEN&scopeType=mcp#apiSettings`), then paste it here. Standard doc-only API tokens will be rejected by Coda's MCP server.",
+      "riskTier": "S3",
+      "label": "Use an MCP API token",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Coda MCP API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your MCP-scoped Coda API token",
+          "secret": true,
+          "helperMd": "Modify documents and tables permitted by the account using a Coda API token created with the MCP scope enabled; Paperclip cannot increase an existing key's permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://coda.io/account?openDialog=CREATE_API_TOKEN&scopeType=mcp#apiSettings",
+        "docs": "https://help.coda.io/hc/en-us/articles/44722769665549-Security-recommendations-for-the-Coda-MCP"
+      },
+      "warnings": [
+        "Coda's hosted MCP server is currently in beta and requires an API token with the MCP scope."
+      ]
+    },
     {
       "key": "mcp-oauth",
       "transport": "mcp_remote",
@@ -25,7 +64,10 @@
       ],
       "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
       "defaults": {
-        "serverUrl": "https://coda.io/apis/mcp"
+        "serverUrl": "https://coda.io/apis/mcp",
+        "scopesHint": [
+          "mcp:all"
+        ]
       },
       "guidanceMd": "Connect Coda in the browser. A Coda account; the hosted MCP service is currently beta.",
       "riskTier": "S3",
@@ -37,44 +79,75 @@
         "A Coda account; the hosted MCP service is currently beta.",
         "This provider's hosted MCP server is currently beta or preview."
       ]
-    },
-    {
-      "key": "mcp-api-key",
-      "transport": "mcp_remote",
-      "auth": "api_key",
-      "ownershipModes": [
-        "customer"
-      ],
-      "whenToUse": "Use a restricted customer-owned key when browser sign-in is not suitable.",
-      "defaults": {
-        "serverUrl": "https://coda.io/apis/mcp"
-      },
-      "guidanceMd": "Use a customer-created Coda key. A Coda account; the hosted MCP service is currently beta.",
-      "riskTier": "S3",
-      "label": "Use an API key",
-      "credentialFields": [
-        {
-          "key": "authorization",
-          "label": "Coda API key",
-          "type": "password",
-          "required": true,
-          "placeholder": "Paste your Coda API token",
-          "secret": true
-        }
-      ],
-      "keyPlacement": {
-        "location": "header",
-        "name": "Authorization",
-        "prefix": "Bearer "
-      },
-      "consoleLinks": {
-        "keys": "https://help.coda.io/hc/en-us/articles/44722769665549-Security-recommendations-for-the-Coda-MCP",
-        "docs": "https://help.coda.io/hc/en-us/articles/44722769665549-Security-recommendations-for-the-Coda-MCP"
-      },
-      "warnings": [
-        "A Coda account; the hosted MCP service is currently beta.",
-        "This provider's hosted MCP server is currently beta or preview."
-      ]
     }
-  ]
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://help.coda.io/hc/en-us/articles/44722769665549-Security-recommendations-for-the-Coda-MCP",
+    "read": [
+      "content_read",
+      "control_read",
+      "database_table_columns_read",
+      "database_table_rows_read",
+      "document_outline",
+      "formula_execute",
+      "notifications_list",
+      "page_describe",
+      "search",
+      "table_columns_read",
+      "table_rows_read",
+      "tool_guide",
+      "url_convert",
+      "whoami"
+    ],
+    "write": [
+      "allow_locked_page_edits",
+      "comment_add",
+      "comment_resolve",
+      "content_duplicate",
+      "content_image_upload",
+      "content_modify",
+      "control_manage",
+      "database_create",
+      "database_table_columns_manage",
+      "database_table_connect",
+      "database_table_create",
+      "database_table_rename",
+      "database_table_rows_manage",
+      "database_view_manage",
+      "document_create",
+      "document_manage",
+      "document_suggest_changes",
+      "notifications_mark_read",
+      "page_create",
+      "page_update",
+      "table_columns_manage",
+      "table_create",
+      "table_rows_manage",
+      "table_view_manage"
+    ],
+    "destructive": [
+      "comment_delete",
+      "control_delete",
+      "database_delete",
+      "database_table_columns_delete",
+      "database_table_delete",
+      "database_table_rows_delete",
+      "database_view_delete",
+      "document_delete",
+      "page_delete",
+      "table_columns_delete",
+      "table_delete",
+      "table_rows_delete",
+      "table_view_delete"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "coda-default-v1",
+    "version": 1,
+    "label": "Coda agent workflow guidance",
+    "text": "When working with Coda, call `whoami` and `search` first to confirm the authenticated account and locate target docs, pages, or tables. Use `document_outline`, `page_describe`, `content_read`, and `table_columns_read` / `table_rows_read` to inspect structure before mutating content with `content_modify`, `page_create`, `page_update`, or `table_rows_manage`. Prefer `tool_guide` if you need schema details for complex table or database operations, and avoid destructive delete tools (`document_delete`, `page_delete`, `table_delete`, `table_rows_delete`, `database_delete`) unless explicitly requested."
+  }
 }

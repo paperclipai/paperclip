@@ -9,24 +9,39 @@ import {
   ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
+  isAdapterExecutionTargetUnavailableError,
   maybeRunSandboxInstallCommand,
   runAdapterExecutionTargetProcess,
   describeAdapterExecutionTarget,
   resolveAdapterExecutionTargetCwd,
   prepareAdapterExecutionTargetRuntime,
+  managedRemoteHomeEnvironment,
 } from "@paperclipai/adapter-utils/execution-target";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { copyBackCodexAuth } from "./codex-auth-copyback.js";
 import { parseCodexJsonl } from "./parse.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { codexHomeDir, readCodexAuthInfo } from "./quota.js";
 import { buildCodexExecArgs } from "./codex-args.js";
-import { prepareManagedCodexHome } from "./codex-home.js";
+import {
+  isManagedCodexHomePath,
+  prepareManagedCodexHome,
+  resolveSharedCodexHomeDir,
+  seedManagedCodexHome,
+} from "./codex-home.js";
+import {
+  isCodexAuthCacheEnabled,
+  resolveCodexAuthCacheEntryPath,
+  selectVendCredential,
+} from "./codex-auth-cache.js";
 import { resolveCodexExecutionEngineForRun, testCodexAcpEnvironment } from "./acp.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
+import { checkCodexCliVersionForModel, codexHelloProbeModelRejectionCheck } from "./cli-version.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -63,6 +78,15 @@ function summarizeProbeDetail(stdout: string, stderr: string, parsedError: strin
 const CODEX_AUTH_REQUIRED_RE =
   /(?:not\s+logged\s+in|login\s+required|authentication\s+required|unauthorized|invalid(?:\s+or\s+missing)?\s+api(?:[_\s-]?key)?|openai[_\s-]?api[_\s-]?key|api[_\s-]?key.*required|please\s+run\s+`?codex\s+login`?)/i;
 
+const PROBE_CLEANUP_WARNING = "[paperclip] Codex probe cleanup incomplete";
+
+/**
+ * The probe runtime could not be staged in the remote environment (for
+ * example, the SSH host closed the connection during the upload). This is an
+ * environment finding for the Test result, not a server failure.
+ */
+class CodexProbeRuntimeUnavailableError extends Error {}
+
 async function prepareCodexHelloProbe(input: {
   runId: string;
   companyId: string;
@@ -73,44 +97,88 @@ async function prepareCodexHelloProbe(input: {
   args: string[];
   env: Record<string, string>;
   probeApiKey: string | null;
+  managedAiConnection?: boolean;
 }): Promise<{
   command: string;
   args: string[];
   env: Record<string, string>;
   cleanup: () => Promise<void>;
 }> {
+  if (input.target?.kind === "remote" && input.target.transport === "ssh" && input.target.spec.useHostAuth === true) {
+    return { command: input.command, args: input.args, env: { ...input.env }, cleanup: async () => {} };
+  }
   let preparedRuntime: Awaited<ReturnType<typeof prepareAdapterExecutionTargetRuntime>> | null = null;
   let preparedRuntimeWorkspaceLocalDir: string | null = null;
   let probeHomeLocalDir: string | null = null;
 
   const cleanup = async () => {
-    await preparedRuntime?.restoreWorkspace().catch(() => {});
-    if (preparedRuntimeWorkspaceLocalDir) {
-      await fs.rm(preparedRuntimeWorkspaceLocalDir, { recursive: true, force: true }).catch(() => {});
-    }
-    if (probeHomeLocalDir) {
-      await fs.rm(probeHomeLocalDir, { recursive: true, force: true }).catch(() => {});
+    try {
+      await preparedRuntime?.restoreWorkspace();
+    } catch (error) {
+      if (input.managedAiConnection) throw error;
+    } finally {
+      if (preparedRuntimeWorkspaceLocalDir) {
+        await fs.rm(preparedRuntimeWorkspaceLocalDir, { recursive: true, force: true }).catch(() => {});
+      }
+      if (probeHomeLocalDir) {
+        await fs.rm(probeHomeLocalDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   };
 
   if (input.targetIsRemote && !input.probeApiKey) {
-    const managedHome = await prepareManagedCodexHome(process.env, async () => {}, input.companyId, {
-      apiKey: null,
-    });
+    // Prepare the exact home a real run would use, mirroring execute.ts: vend
+    // the shared credential's freshest same-identity cached copy, then seed the
+    // effective home — the company default when no CODEX_HOME is configured, a
+    // Paperclip-managed override (the per-agent home) seeded in place — and
+    // stage that home's credentials. A genuine external override manages its
+    // own auth: its bytes are staged as-is and it is never seeded or mutated.
+    // Without this mirror the probe exercises a different credential than the
+    // run, and the Test and real runs can disagree in both directions.
+    const configuredCodexHome = isNonEmpty(input.env.CODEX_HOME)
+      ? path.resolve(input.env.CODEX_HOME.trim())
+      : null;
+    const configuredHomeIsManaged =
+      configuredCodexHome != null &&
+      isManagedCodexHomePath(process.env, input.companyId, configuredCodexHome);
+    if (!input.managedAiConnection && isCodexAuthCacheEnabled(process.env)) {
+      // Identity-anchored cache vend, exactly as execute runs it before the
+      // seeding below. Best-effort: a vend failure never blocks the probe, and
+      // the probe then stages the shared credential as-is.
+      const sharedHomeAuthPath = path.join(resolveSharedCodexHomeDir(process.env), "auth.json");
+      await selectVendCredential(
+        sharedHomeAuthPath,
+        (accountId) => resolveCodexAuthCacheEntryPath(process.env, accountId, input.companyId),
+        async () => {},
+      ).catch(() => undefined);
+    }
+    let effectiveHome: string;
+    if (configuredCodexHome == null) {
+      effectiveHome = await prepareManagedCodexHome(process.env, async () => {}, input.companyId, {
+        apiKey: null,
+      });
+    } else {
+      if (configuredHomeIsManaged) {
+        await seedManagedCodexHome(configuredCodexHome, process.env, async () => {}, {
+          apiKey: null,
+        });
+      }
+      effectiveHome = configuredCodexHome;
+    }
 
     // Upload only the credential/config files the login probe needs, not the
-    // entire managed CODEX_HOME. A real managed home accumulates hundreds of MB
-    // of session/state history (`sessions/`, `state_*.sqlite`, …); tarring and
-    // streaming all of it into the sandbox made the environment Test probe take
-    // many minutes and look like it hung. The hello probe only needs auth.
+    // entire effective CODEX_HOME. A real managed home accumulates hundreds of
+    // MB of session/state history (`sessions/`, `state_*.sqlite`, …); tarring
+    // and streaming all of it into the sandbox made the environment Test probe
+    // take many minutes and look like it hung. The hello probe only needs auth.
     probeHomeLocalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), `paperclip-codex-probe-home-${input.runId}-`),
     );
     let seededAuth = false;
     for (const file of ["auth.json", "config.toml"]) {
-      // `fs.readFile` follows the managed home's `auth.json` symlink into the
-      // host's `~/.codex`, so we copy the resolved bytes as a plain file.
-      const contents = await fs.readFile(path.join(managedHome, file)).catch(() => null);
+      // `fs.readFile` follows the home's `auth.json` symlink into the host's
+      // `~/.codex`, so we copy the resolved bytes as a plain file.
+      const contents = await fs.readFile(path.join(effectiveHome, file)).catch(() => null);
       if (contents) {
         await fs.writeFile(path.join(probeHomeLocalDir, file), contents);
         if (file === "auth.json") seededAuth = true;
@@ -121,7 +189,7 @@ async function prepareCodexHelloProbe(input: {
     // Pointing Codex at an empty uploaded home would mask any login already
     // baked into the sandbox (e.g. a captured custom-image snapshot); leaving
     // CODEX_HOME unset lets the probe exercise that in-sandbox login instead.
-    if (!seededAuth) {
+    if (!seededAuth && !input.managedAiConnection) {
       return {
         command: input.command,
         args: input.args,
@@ -133,32 +201,52 @@ async function prepareCodexHelloProbe(input: {
     preparedRuntimeWorkspaceLocalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), `paperclip-codex-envtest-${input.runId}-`),
     );
-    preparedRuntime = await prepareAdapterExecutionTargetRuntime({
-      runId: input.runId,
-      target: input.target,
-      adapterKey: "codex",
-      workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
-      // Pass `input.cwd` as the base (not a pre-built per-run subdir).
-      // `prepareRemoteManagedRuntime` itself appends
-      // `.paperclip-runtime/runs/<runId>/workspace` to whatever it gets, so
-      // pre-building a per-run path here would double-nest the run ID.
-      workspaceRemoteDir: input.cwd,
-      installCommand: SANDBOX_INSTALL_COMMAND,
-      detectCommand: input.command,
-      assets: [
-        {
-          key: "home",
-          localDir: probeHomeLocalDir,
-          followSymlinks: true,
-        },
-      ],
-    });
+    try {
+      preparedRuntime = await prepareAdapterExecutionTargetRuntime({
+        privateRuntime: Boolean(input.managedAiConnection),
+        runId: input.runId,
+        target: input.target,
+        adapterKey: "codex",
+        workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
+        // Pass `input.cwd` as the base (not a pre-built per-run subdir).
+        // `prepareRemoteManagedRuntime` itself appends
+        // `.paperclip-runtime/runs/<runId>/workspace` to whatever it gets, so
+        // pre-building a per-run path here would double-nest the run ID.
+        workspaceRemoteDir: input.cwd,
+        installCommand: SANDBOX_INSTALL_COMMAND,
+        detectCommand: input.command,
+        // The probe workspace is a throwaway temp dir; never wait on copy-back retries.
+        workspaceRestoreRetryDelaysMs: [],
+        assets: [
+          {
+            key: "home",
+            localDir: probeHomeLocalDir,
+            followSymlinks: true,
+            restore: input.managedAiConnection
+              ? async ({ assetDir, readFile }) => {
+                await copyBackCodexAuth({
+                  readSandboxAuth: () => readFile(path.posix.join(assetDir, "auth.json")),
+                  hostAuthPath: path.join(effectiveHome, "auth.json"),
+                  log: async () => {},
+                });
+              }
+              : undefined,
+          },
+        ],
+      });
+    } catch (error) {
+      await cleanup();
+      throw new CodexProbeRuntimeUnavailableError("Codex probe runtime could not be staged", { cause: error });
+    }
 
     return {
       command: input.command,
       args: input.args,
       env: preparedRuntime.assetDirs.home
-        ? { ...input.env, CODEX_HOME: preparedRuntime.assetDirs.home }
+        ? { ...input.env,
+          ...(input.target?.kind === "remote" && input.target.transport === "ssh" && input.target.spec.useHostAuth === false && input.managedAiConnection && preparedRuntime.runtimeRootDir
+            ? managedRemoteHomeEnvironment(preparedRuntime.runtimeRootDir) : {}),
+          CODEX_HOME: preparedRuntime.assetDirs.home }
         : { ...input.env },
       cleanup,
     };
@@ -168,11 +256,13 @@ async function prepareCodexHelloProbe(input: {
     const probeHome = input.targetIsRemote
       ? path.posix.join(input.cwd, ".paperclip-runtime", "codex", `probe-home-${input.runId}`)
       : path.join(os.tmpdir(), `paperclip-codex-probe-${input.runId}`);
+    // The local finally path retries cleanup independently of the model result.
+    if (!input.targetIsRemote) probeHomeLocalDir = probeHome;
     return {
       command: "sh",
       args: [
         "-c",
-        'set -e; mkdir -p "$CODEX_HOME"; umask 077; printf "%s" "$_PAPERCLIP_CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"; unset _PAPERCLIP_CODEX_AUTH_JSON; trap \'rm -rf "$CODEX_HOME"\' EXIT INT TERM; "$0" "$@"',
+        `set -e; umask 077; mkdir -p "$CODEX_HOME"; printf "%s" "$_PAPERCLIP_CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"; unset _PAPERCLIP_CODEX_AUTH_JSON; cleanup() { result=$?; trap - EXIT; rm -f "$CODEX_HOME/auth.json" || true; rm -rf "$CODEX_HOME" || printf '%s\\n' '${PROBE_CLEANUP_WARNING}' >&2; exit "$result"; }; trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; "$0" "$@"`,
         input.command,
         ...input.args,
       ],
@@ -200,20 +290,26 @@ export async function testEnvironment(
     config: parseObject(ctx.config),
     executionTarget: ctx.executionTarget,
   });
+  if (engineSelection.unavailableReason) {
+    return {
+      adapterType: "codex_local",
+      status: "fail",
+      checks: [{
+        code: "adapter_engine_unavailable",
+        level: "error",
+        message: engineSelection.unavailableReason,
+        hint: ctx.executionTarget?.kind === "remote"
+          ? "In the agent’s runtime settings, select the CLI engine, or use a sandbox image with the Codex ACP server installed."
+          : undefined,
+      }],
+      testedAt: new Date().toISOString(),
+    };
+  }
   if (engineSelection.engine === "acp") {
     return testCodexAcpEnvironment(ctx);
   }
 
   const checks: AdapterEnvironmentCheck[] = [];
-  if (!engineSelection.explicit && engineSelection.fallbackReason) {
-    checks.push({
-      code: "codex_acp_default_fallback",
-      level: "warn",
-      message: "Codex ACP default is unavailable; testing the Codex CLI fallback lane.",
-      detail: engineSelection.fallbackReason,
-      hint: "Fix the ACP prerequisite to use the default ACP lane, or set engine=cli to pin the CLI lane.",
-    });
-  }
   const config = parseObject(ctx.config);
   const command = asString(config.command, "codex");
   const target = ctx.executionTarget ?? null;
@@ -247,6 +343,7 @@ export async function testEnvironment(
   } catch (err) {
     checks.push({
       code: "codex_cwd_invalid",
+      ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
       level: "error",
       message: err instanceof Error ? err.message : "Invalid working directory",
       detail: cwd,
@@ -259,6 +356,7 @@ export async function testEnvironment(
     if (typeof value === "string") env[key] = value;
   }
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,
     target,
@@ -269,7 +367,7 @@ export async function testEnvironment(
   });
   if (installCheck) checks.push(installCheck);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
     checks.push({
       code: "codex_command_resolvable",
       level: "info",
@@ -278,6 +376,7 @@ export async function testEnvironment(
   } catch (err) {
     checks.push({
       code: "codex_command_unresolvable",
+      ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
       level: "error",
       message: err instanceof Error ? err.message : "Command is not executable",
       detail: command,
@@ -285,8 +384,15 @@ export async function testEnvironment(
   }
 
   const configOpenAiKey = env.OPENAI_API_KEY;
-  const hostOpenAiKey = targetIsRemote ? undefined : process.env.OPENAI_API_KEY;
-  if (isNonEmpty(configOpenAiKey) || isNonEmpty(hostOpenAiKey)) {
+  const hostOpenAiKey = targetIsRemote || Object.hasOwn(env, "OPENAI_API_KEY")
+    ? undefined : process.env.OPENAI_API_KEY;
+  if (config.managedAiRouting) {
+    checks.push({
+      code: "codex_managed_provider_configured",
+      level: "info",
+      message: "Testing the selected connection’s provider and model.",
+    });
+  } else if (isNonEmpty(configOpenAiKey) || isNonEmpty(hostOpenAiKey)) {
     const source = isNonEmpty(configOpenAiKey) ? "adapter config env" : "server environment";
     checks.push({
       code: "codex_openai_api_key_present",
@@ -318,7 +424,34 @@ export async function testEnvironment(
 
   const canRunProbe =
     checks.every((check) => check.code !== "codex_cwd_invalid" && check.code !== "codex_command_unresolvable");
-  if (canRunProbe) {
+  // Models with a verified CLI floor are compared against the installed Codex
+  // before the hello probe. A probe on an older CLI only produces the backend's
+  // "not supported when using Codex with a ChatGPT account" rejection, which
+  // hides the real gap: the CLI (often a stale sandbox image), not the account.
+  let detectedCliVersion: string | null = null;
+  let configuredModelIsCompatible = true;
+  if (canRunProbe && commandLooksLike(command, "codex")) {
+    const versionCheck = await checkCodexCliVersionForModel({
+      runId,
+      model: asString(config.model, ""),
+      command,
+      target,
+      cwd,
+      env,
+    });
+    if (versionCheck) {
+      checks.push(versionCheck.check);
+      configuredModelIsCompatible = versionCheck.compatible;
+      detectedCliVersion = versionCheck.detectedVersion;
+    }
+  }
+  if (canRunProbe && !configuredModelIsCompatible) {
+    checks.push({
+      code: "codex_hello_probe_skipped_cli_version",
+      level: "info",
+      message: "Skipped hello probe because the installed Codex CLI cannot use the configured model.",
+    });
+  } else if (canRunProbe) {
     if (!commandLooksLike(command, "codex")) {
       checks.push({
         code: "codex_hello_probe_skipped_custom_command",
@@ -332,7 +465,16 @@ export async function testEnvironment(
         { ...config, fastMode: false },
         { skipGitRepoCheck: targetIsSandbox },
       );
-      const args = execArgs.args;
+      // A connection test needs one small response, not plugin catalog sync,
+      // repository instructions, or a durable session. Keep provider/model
+      // configuration intact while removing unrelated startup work.
+      const args = [...execArgs.args];
+      args.splice(args.length - 1, 0,
+        "-c", "features.plugins=false",
+        "-c", "features.remote_plugin=false",
+        "-c", "project_doc_max_bytes=0",
+        ...(args.includes("--ephemeral") ? [] : ["--ephemeral"]),
+      );
       if (execArgs.fastModeIgnoredReason) {
         checks.push({
           code: "codex_fast_mode_unsupported_model",
@@ -355,22 +497,43 @@ export async function testEnvironment(
       // wrap the probe with a shell that materializes a per-run auth.json so
       // the CLI can authenticate. The key content is passed via env (not on
       // the command line) to avoid leaking it into process listings.
-      const probeApiKey = isNonEmpty(configOpenAiKey)
+      // Managed connections already contain their exact auth and provider config.
+      // Replacing that home with a native-key probe would test another provider.
+      const probeApiKey = config.managedAiConnection ? null : isNonEmpty(configOpenAiKey)
         ? configOpenAiKey
         : isNonEmpty(hostOpenAiKey)
           ? hostOpenAiKey
           : null;
-      const preparedProbe = await prepareCodexHelloProbe({
-        runId,
-        companyId: ctx.companyId,
-        target,
-        targetIsRemote,
-        cwd,
-        command,
-        args,
-        env,
-        probeApiKey,
-      });
+      let preparedProbe: Awaited<ReturnType<typeof prepareCodexHelloProbe>>;
+      try {
+        preparedProbe = await prepareCodexHelloProbe({
+          managedAiConnection: Boolean(config.managedAiConnection),
+          runId,
+          companyId: ctx.companyId,
+          target,
+          targetIsRemote,
+          cwd,
+          command,
+          args,
+          env,
+          probeApiKey,
+        });
+      } catch (error) {
+        if (!(error instanceof CodexProbeRuntimeUnavailableError)) throw error;
+        // The raw transport text can name hosts and ports; keep a fixed message.
+        checks.push({
+          code: "codex_environment_unprepared",
+          level: "error",
+          message: "Could not prepare the Codex probe inside the environment.",
+          hint: "Check that the environment is reachable and has free disk space, then retry the test.",
+        });
+        return {
+          adapterType: ctx.adapterType,
+          status: summarizeStatus(checks),
+          checks,
+          testedAt: new Date().toISOString(),
+        };
+      }
       try {
         const probe = await runAdapterExecutionTargetProcess(
           runId,
@@ -387,8 +550,20 @@ export async function testEnvironment(
           },
         );
         const parsed = parseCodexJsonl(probe.stdout);
-        const detail = summarizeProbeDetail(probe.stdout, probe.stderr, parsed.errorMessage);
-        const authEvidence = `${parsed.errorMessage ?? ""}\n${probe.stdout}\n${probe.stderr}`.trim();
+        // Plugin-catalog login is separate from model authentication. Its
+        // warnings must not explain an unrelated provider/process failure.
+        const providerStderr = probe.stderr.split(/\r?\n/)
+          .filter((line) => !/\bcodex_core_plugins(?:::|:)/.test(line) && !line.includes(PROBE_CLEANUP_WARNING))
+          .join("\n");
+        const detail = summarizeProbeDetail(probe.stdout, providerStderr, parsed.errorMessage);
+        const authEvidence = parsed.errorMessage?.trim() || providerStderr;
+        if (probe.stderr.includes(PROBE_CLEANUP_WARNING)) {
+          checks.push({
+            code: "codex_probe_cleanup_incomplete",
+            level: "info",
+            message: "Temporary probe files could not be fully removed; this does not change the connection result.",
+          });
+        }
 
         if (probe.timedOut) {
           checks.push({
@@ -436,7 +611,12 @@ export async function testEnvironment(
             });
           }
         } else {
-          checks.push({
+          const modelRejection = codexHelloProbeModelRejectionCheck({
+            evidence: `${parsed.errorMessage ?? ""}\n${providerStderr}\n${probe.stdout}`,
+            detectedVersion: detectedCliVersion,
+            targetIsSandbox,
+          });
+          checks.push(modelRejection ?? {
             code: "codex_hello_probe_failed",
             level: "error",
             message: "Codex hello probe failed.",

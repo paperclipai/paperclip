@@ -62,10 +62,10 @@ server answers `403` with `code: "cloud_managed"`. Export remains available
 there.
 
 With agent authentication, use `company list` or `company current` to resolve
-the scoped company. `company list` first tries the board-wide list; if that is
+the scoped company. `company list` first tries the organization list; if that is
 forbidden, it falls back to `--company-id`, `PAPERCLIP_COMPANY_ID`, context, or
 `/api/agents/me` and returns only that scoped company. `company create` requires
-board/instance-admin authentication because it is an instance-wide setup
+instance administrator authentication because it is an instance-wide setup
 command.
 
 ## Agent Commands

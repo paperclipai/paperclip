@@ -3,6 +3,7 @@ export type AppBrandManifestProvider = {
   provider: string;
   localAsset: string;
   darkAsset?: string;
+  aliases?: string[];
 };
 
 export type AppBrandManifest = {
@@ -16,6 +17,7 @@ export type LocalAppBrandAssets = {
 };
 
 let manifestPromise: Promise<AppBrandManifest> | null = null;
+let cachedManifest: AppBrandManifest | null = null;
 
 function normalizedProviderKey(value: string): string {
   return value
@@ -29,7 +31,17 @@ function normalizedProviderKey(value: string): string {
 function isManifest(value: unknown): value is AppBrandManifest {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Partial<AppBrandManifest>;
-  return candidate.schemaVersion === 1 && Array.isArray(candidate.providers);
+  return candidate.schemaVersion === 1 && Array.isArray(candidate.providers)
+    && candidate.providers.every((provider) => provider && typeof provider === "object"
+      && typeof provider.slug === "string" && typeof provider.provider === "string"
+      && isLocalAssetPath(provider.localAsset)
+      && (provider.darkAsset === undefined || isLocalAssetPath(provider.darkAsset))
+      && (provider.aliases === undefined || (Array.isArray(provider.aliases)
+        && provider.aliases.every((alias) => typeof alias === "string"))));
+}
+
+function isLocalAssetPath(value: unknown): value is string {
+  return typeof value === "string" && /^\/brands\/apps\/[a-z0-9-]+\.(svg|png)$/.test(value);
 }
 
 async function loadManifest(): Promise<AppBrandManifest> {
@@ -39,6 +51,7 @@ async function loadManifest(): Promise<AppBrandManifest> {
         if (!response.ok) throw new Error(`App brand manifest request failed (${response.status})`);
         const value: unknown = await response.json();
         if (!isManifest(value)) throw new Error("App brand manifest is invalid");
+        cachedManifest = value;
         return value;
       })
       .catch((error) => {
@@ -56,13 +69,22 @@ export function resolveLocalAppBrandAssets(
   const key = normalizedProviderKey(providerName);
   if (!key) return null;
   const provider = manifest.providers.find((candidate) =>
-    candidate.slug === key || normalizedProviderKey(candidate.provider) === key,
+    candidate.slug === key || normalizedProviderKey(candidate.provider) === key
+      || candidate.aliases?.some((alias) => normalizedProviderKey(alias) === key),
   );
-  if (!provider || typeof provider.localAsset !== "string" || !provider.localAsset) return null;
+  if (!provider || !isLocalAssetPath(provider.localAsset)) return null;
   return {
     light: provider.localAsset,
-    ...(typeof provider.darkAsset === "string" && provider.darkAsset ? { dark: provider.darkAsset } : {}),
+    dark: isLocalAssetPath(provider.darkAsset) ? provider.darkAsset : provider.localAsset,
   };
+}
+
+export function getCachedAppBrandManifest(): AppBrandManifest | null {
+  return cachedManifest;
+}
+
+export async function loadAppBrandManifest(): Promise<AppBrandManifest> {
+  return loadManifest();
 }
 
 export async function loadLocalAppBrandAssets(providerName: string): Promise<LocalAppBrandAssets | null> {
@@ -71,4 +93,5 @@ export async function loadLocalAppBrandAssets(providerName: string): Promise<Loc
 
 export function resetAppBrandManifestCacheForTests() {
   manifestPromise = null;
+  cachedManifest = null;
 }

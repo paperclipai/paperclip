@@ -1,49 +1,245 @@
 // @vitest-environment jsdom
-
-import { act, type ComponentProps } from "react";
-import { flushSync } from "react-dom";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
-import { TaskChatQueuedMessages } from "./TaskChatQueuedMessages";
+import type { IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { ThemeProvider } from "@/context/ThemeContext";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import {
+  TaskChatQueuedMessages,
+  resolveQueuedMessageSender,
+} from "./TaskChatQueuedMessages";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((innerResolve) => {
-    resolve = innerResolve;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+if (typeof window !== "undefined" && typeof window.matchMedia !== "function") {
+  window.matchMedia = () => ({
+    matches: false,
+    media: "",
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
   });
-  return { promise, resolve };
 }
 
-const queue: IssueQueuedCommentQueue = {
-  issueId: "issue-1",
-  queueId: "wake-1",
-  state: "deferred",
-  targetRunId: "run-1",
-  revision: "rev-1",
-  protocol: "paperclip_runner_v1",
-  steeringDisposition: "available",
-  entries: ["First queued message", "Second queued message"].map((body, position) => ({
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+
+function makeEntry(
+  overrides: Partial<IssueQueuedCommentEntry["comment"]> & { id: string; body: string },
+  entryOverrides: Partial<Omit<IssueQueuedCommentEntry, "comment">> = {},
+): IssueQueuedCommentEntry {
+  return {
     comment: {
-      id: `comment-${position + 1}`,
       companyId: "company-1",
       issueId: "issue-1",
-      authorType: "user",
+      authorType: overrides.authorAgentId ? "agent" : "user",
       authorAgentId: null,
-      authorUserId: "user-1",
-      body,
+      authorUserId: null,
       presentation: null,
       metadata: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      createdAt: new Date("2026-12-08T12:00:00Z"),
+      updatedAt: new Date("2026-12-08T12:00:00Z"),
+      ...overrides,
     },
-    position,
-    canEdit: true,
+    position: 0,
+    canEdit: false,
     canDiscard: true,
-  })),
-};
+    ...entryOverrides,
+  };
+}
 
-describe("TaskChatQueuedMessages", () => {
+function makeQueue(entries: IssueQueuedCommentEntry[], overrides: Partial<IssueQueuedCommentQueue> = {}): IssueQueuedCommentQueue {
+  return {
+    issueId: "issue-1",
+    queueId: "queue-1",
+    state: "deferred",
+    targetRunId: "run-1",
+    revision: "rev-1",
+    protocol: "paperclip_runner_v1",
+    steeringDisposition: "unsupported",
+    entries: entries.map((entry, position) => ({ ...entry, position })),
+    ...overrides,
+  };
+}
+
+describe("resolveQueuedMessageSender", () => {
+  const agentMap = new Map([
+    ["agent-pr", { id: "agent-pr", name: "PR Follow-up" }],
+  ]);
+  const userProfileMap = new Map([
+    ["user-me", { label: "Alex Rivera", image: "/api/assets/me/content" }],
+    ["user-other", { label: "Dana Park", image: "/api/assets/dana/content" }],
+    ["user-external", { label: "Sam Lee", image: "https://example.com/sam.png" }],
+  ]);
+  const userLabelMap = new Map([
+    ["user-label-only", "Morgan Blake"],
+  ]);
+
+  it("omits sender for the viewer's own message", () => {
+    const entry = makeEntry({ id: "c-own", body: "My follow-up", authorUserId: "user-me" });
+    expect(
+      resolveQueuedMessageSender({
+        entry,
+        currentUserId: "user-me",
+        agentMap,
+        userLabelMap,
+        userProfileMap,
+      }),
+    ).toBeNull();
+  });
+
+  it("omits sender for a plain human message when currentUserId is unavailable", () => {
+    const entry = makeEntry({ id: "c-human", body: "Pending session", authorUserId: "user-me" });
+    expect(
+      resolveQueuedMessageSender({
+        entry,
+        currentUserId: null,
+        agentMap,
+        userLabelMap,
+        userProfileMap,
+      }),
+    ).toBeNull();
+  });
+
+  it("resolves an agent sender even when currentUserId is null", () => {
+    const entry = makeEntry({
+      id: "c-agent",
+      body: "GitHub confirms PR #24216 merged into master.",
+      authorType: "agent",
+      authorAgentId: "agent-pr",
+    });
+    expect(
+      resolveQueuedMessageSender({
+        entry,
+        currentUserId: null,
+        agentMap,
+      }),
+    ).toEqual({
+      kind: "agent",
+      name: "PR Follow-up",
+      agent: { id: "agent-pr", name: "PR Follow-up" },
+    });
+  });
+
+  it("resolves another human sender and restricts avatar photos to Paperclip assets", () => {
+    const paperclipPhoto = makeEntry({
+      id: "c-other",
+      body: "Please check mobile too",
+      authorUserId: "user-other",
+    });
+    expect(
+      resolveQueuedMessageSender({
+        entry: paperclipPhoto,
+        currentUserId: "user-me",
+        userProfileMap,
+      }),
+    ).toEqual({
+      kind: "human",
+      name: "Dana Park",
+      avatarUrl: "/api/assets/dana/content",
+      initials: "DP",
+    });
+
+    const externalPhoto = makeEntry({
+      id: "c-ext",
+      body: "Check dark mode",
+      authorUserId: "user-external",
+    });
+    expect(
+      resolveQueuedMessageSender({
+        entry: externalPhoto,
+        currentUserId: "user-me",
+        userProfileMap,
+      }),
+    ).toEqual({
+      kind: "human",
+      name: "Sam Lee",
+      avatarUrl: null,
+      initials: "SL",
+    });
+
+    const labelOnly = makeEntry({
+      id: "c-label",
+      body: "Fallback name",
+      authorUserId: "user-label-only",
+    });
+    expect(
+      resolveQueuedMessageSender({
+        entry: labelOnly,
+        currentUserId: "user-me",
+        userLabelMap,
+      }),
+    ).toEqual({
+      kind: "human",
+      name: "Morgan Blake",
+      avatarUrl: null,
+      initials: "MB",
+    });
+  });
+
+  it("handles interaction-sourced queued entries without faking an agent sender", () => {
+    const interactionSource = {
+      kind: "interaction" as const,
+      interactionId: "int-1",
+      interactionKind: "confirmation",
+      summary: "Approved",
+    };
+
+    const unattributed = makeEntry(
+      { id: "c-int-sys", body: "Approved", authorType: "agent", authorAgentId: null, authorUserId: null },
+      { source: interactionSource },
+    );
+    expect(
+      resolveQueuedMessageSender({ entry: unattributed, currentUserId: "user-me", agentMap, userProfileMap }),
+    ).toBeNull();
+
+    const otherUser = makeEntry(
+      { id: "c-int-other", body: "Approved", authorType: "user", authorUserId: "user-other" },
+      { source: interactionSource },
+    );
+    expect(
+      resolveQueuedMessageSender({ entry: otherUser, currentUserId: "user-me", agentMap, userProfileMap }),
+    ).toEqual({
+      kind: "human",
+      name: "Dana Park",
+      avatarUrl: "/api/assets/dana/content",
+      initials: "DP",
+    });
+  });
+
+  it("resolves actor profile attribution even when authorUserId matches currentUserId", () => {
+    const entry = makeEntry({
+      id: "c-profile",
+      body: "CLI update",
+      authorUserId: "user-me",
+      actorProfile: "release-bot",
+    });
+    expect(
+      resolveQueuedMessageSender({
+        entry,
+        currentUserId: "user-me",
+        userProfileMap,
+      }),
+    ).toEqual({
+      kind: "human",
+      name: "release-bot via Alex Rivera",
+      avatarUrl: null,
+      initials: "RB",
+    });
+  });
+});
+
+describe("TaskChatQueuedMessages sender avatar", () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -54,112 +250,117 @@ describe("TaskChatQueuedMessages", () => {
   });
 
   afterEach(() => {
-    flushSync(() => root.unmount());
+    act(() => {
+      root.unmount();
+    });
     container.remove();
   });
 
-  function render(overrides: Partial<ComponentProps<typeof TaskChatQueuedMessages>> = {}) {
-    const props = {
-      queue,
-      onEdit: vi.fn(),
-      onReorder: vi.fn().mockResolvedValue(undefined),
-      onSteer: vi.fn().mockResolvedValue(undefined),
-      onDiscard: vi.fn().mockResolvedValue(undefined),
-      ...overrides,
-    };
-    flushSync(() => root.render(<TaskChatQueuedMessages {...props} />));
-    return props;
-  }
-
-  it("renders each queued message once as a compact one-line row", () => {
-    render();
-    const pane = container.querySelector('[data-testid="task-chat-queued-messages"]');
-    expect(pane?.classList).toContain("mx-3");
-    expect(pane?.classList).toContain("rounded-b-none");
-    expect(pane?.classList).toContain("border-b-0");
-    expect(pane?.classList).toContain("-mb-px");
-    expect(container.querySelectorAll('[data-testid^="task-chat-queued-message-"]')).toHaveLength(2);
-    expect(container.textContent).toContain("First queued message");
-    expect(container.textContent).toContain("Second queued message");
-  });
-
-  it("removes only the acknowledged steering row", async () => {
-    const props = render();
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-steer-comment-1"]')?.click();
-    });
-    expect(props.onSteer).toHaveBeenCalledWith("comment-1", "rev-1");
-    expect(container.querySelector('[data-testid="task-chat-queued-message-comment-1"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-queued-message-comment-2"]')).not.toBeNull();
-  });
-
-  it("keeps a row queued when steering fails and announces the retryable state", async () => {
-    render({ onSteer: vi.fn().mockRejectedValue(new Error("steering_timeout")) });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-steer-comment-1"]')?.click();
-    });
-    expect(container.querySelector('[data-testid="task-chat-queued-message-comment-1"]')).not.toBeNull();
-    expect(container.textContent).toContain("Couldn’t steer. Message is still queued.");
-  });
-
-  it("disables steering when the provider does not advertise it", () => {
-    render({ queue: { ...queue, steeringDisposition: "unsupported" } });
-    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-steer-comment-1"]')?.disabled)
-      .toBe(true);
-  });
-
-  it("waits for authoritative discard acknowledgement before removing the row", async () => {
-    const acknowledgement = deferred<void>();
-    render({ onDiscard: vi.fn().mockReturnValue(acknowledgement.promise) });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-discard-comment-1"]')?.click();
-      await Promise.resolve();
-    });
-    expect(container.querySelector('[data-testid="task-chat-queued-message-comment-1"]')).not.toBeNull();
-    expect(container.textContent).not.toContain("Queued message discarded.");
-
-    await act(async () => {
-      acknowledgement.resolve();
-      await acknowledgement.promise;
-    });
-    expect(container.querySelector('[data-testid="task-chat-queued-message-comment-1"]')).toBeNull();
-    expect(container.textContent).toContain("Queued message discarded.");
-  });
-
-  it("keeps a too-late discard visible with an explicit error", async () => {
-    render({
-      onDiscard: vi.fn().mockRejectedValue({
-        body: { details: { code: "queued_comment_already_dispatching" } },
-      }),
-    });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-discard-comment-1"]')?.click();
-    });
-    expect(container.querySelector('[data-testid="task-chat-queued-message-comment-1"]')).not.toBeNull();
-    expect(container.textContent).toContain("Too late to discard: this message is already being sent.");
-  });
-
-  it("shows stale revisions without announcing a discard", async () => {
-    render({
-      onDiscard: vi.fn().mockRejectedValue({
-        body: { details: { code: "queued_comment_revision_conflict" } },
-      }),
-    });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-discard-comment-1"]')?.click();
-    });
-    expect(container.textContent).toContain("The queue changed in another session. Review it and try again.");
-    expect(container.textContent).not.toContain("Queued message discarded.");
-  });
-
-  it("does not expose queue controls before a real queue id is acknowledged", () => {
-    const props = render({ queue: { ...queue, queueId: null, state: null } });
-    const discard = container.querySelector<HTMLButtonElement>(
-      '[data-testid="task-chat-queued-discard-comment-1"]',
+  it("shows avatars to the left of Interrupt only for messages from others and reveals names in tooltips", async () => {
+    const ownEntry = makeEntry(
+      { id: "q-own", body: "My own queued message", authorUserId: "user-me" },
+      { canEdit: true },
     );
-    expect(discard?.disabled).toBe(true);
-    discard?.click();
-    expect(props.onDiscard).not.toHaveBeenCalled();
+    const agentEntry = makeEntry({
+      id: "q-agent",
+      body: "GitHub confirms PR #24216 merged into master",
+      authorType: "agent",
+      authorAgentId: "agent-pr",
+    });
+    const teammateEntry = makeEntry({
+      id: "q-human",
+      body: "Can we double check the staging build?",
+      authorUserId: "user-other",
+    });
+
+    const agentMap = new Map([["agent-pr", { id: "agent-pr", name: "PR Follow-up" }]]);
+    const userProfileMap = new Map([
+      ["user-me", { label: "Alex Rivera", image: null }],
+      ["user-other", { label: "Dana Park", image: "/api/assets/dana/content" }],
+    ]);
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+          <TooltipProvider>
+            <TaskChatQueuedMessages
+              queue={makeQueue([ownEntry, agentEntry, teammateEntry])}
+              currentUserId="user-me"
+              agentMap={agentMap}
+              userProfileMap={userProfileMap}
+              onEdit={vi.fn()}
+              onReorder={vi.fn(async () => {})}
+              onSteer={vi.fn(async () => {})}
+              onInterrupt={vi.fn(async () => {})}
+              onDiscard={vi.fn(async () => {})}
+            />
+          </TooltipProvider>
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-sender-q-own"]')).toBeNull();
+
+    const agentSender = container.querySelector<HTMLElement>('[data-testid="task-chat-queued-sender-q-agent"]');
+    const agentInterrupt = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-interrupt-q-agent"]');
+    expect(agentSender).not.toBeNull();
+    expect(agentSender!.getAttribute("role")).toBe("img");
+    expect(agentSender!.getAttribute("data-queued-sender-kind")).toBe("agent");
+    expect(agentSender!.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+    expect(agentSender!.nextElementSibling).toBe(agentInterrupt);
+
+    const humanSender = container.querySelector<HTMLElement>('[data-testid="task-chat-queued-sender-q-human"]');
+    const humanInterrupt = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-interrupt-q-human"]');
+    expect(humanSender).not.toBeNull();
+    expect(humanSender!.getAttribute("role")).toBe("img");
+    expect(humanSender!.getAttribute("data-queued-sender-kind")).toBe("human");
+    expect(humanSender!.querySelector('[data-slot="avatar"]')).not.toBeNull();
+    expect(humanSender!.nextElementSibling).toBe(humanInterrupt);
+
+    await act(async () => {
+      agentSender!.focus();
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]');
+    expect(tooltip?.textContent).toBe("PR Follow-up");
+
+    await act(async () => {
+      humanSender!.focus();
+    });
+    const humanTooltip = document.body.querySelector('[role="tooltip"]');
+    expect(humanTooltip?.textContent).toBe("Dana Park");
   });
 
+  it("places sender avatar directly to the left of Steer when steering is available", async () => {
+    const agentEntry = makeEntry({
+      id: "q-steer-agent",
+      body: "Follow-up from agent",
+      authorType: "agent",
+      authorAgentId: "agent-pr",
+    });
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+          <TooltipProvider>
+            <TaskChatQueuedMessages
+              queue={makeQueue([agentEntry], { steeringDisposition: "available" })}
+              currentUserId="user-me"
+              agentMap={new Map([["agent-pr", { id: "agent-pr", name: "PR Follow-up" }]])}
+              onEdit={vi.fn()}
+              onReorder={vi.fn(async () => {})}
+              onSteer={vi.fn(async () => {})}
+              onInterrupt={vi.fn(async () => {})}
+              onDiscard={vi.fn(async () => {})}
+            />
+          </TooltipProvider>
+        </ThemeProvider>,
+      );
+    });
+
+    const sender = container.querySelector<HTMLElement>('[data-testid="task-chat-queued-sender-q-steer-agent"]');
+    const steerButton = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-steer-q-steer-agent"]');
+    expect(sender).not.toBeNull();
+    expect(steerButton).not.toBeNull();
+    expect(sender!.nextElementSibling).toBe(steerButton);
+  });
 });

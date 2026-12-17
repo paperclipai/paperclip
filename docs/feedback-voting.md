@@ -44,7 +44,7 @@ pnpm paperclipai feedback report --payloads
 
 ### API endpoints
 
-All endpoints require board-user access (automatic in local dev).
+All endpoints require user access (automatic in local dev).
 
 **List votes for an issue:**
 ```bash
@@ -109,6 +109,14 @@ feedback-export-20260331T120000Z.zip
 ```
 
 Exports are full by default. `traces/` keeps the Paperclip envelope, while `full-traces/` contains the richer per-trace bundle plus any recoverable adapter-native files.
+
+Feedback text redaction preserves hostnames, dotted filenames, public schema IDs,
+and authentication terms such as “bearer tokens.” Dotted text must have an encoded
+JWT header to be masked as a token. Complete three-part signed tokens and
+five-part encrypted tokens are masked, including tokens with short segments
+and direct-encryption tokens with an empty encrypted-key segment.
+Explicit credentials, secret fields, email addresses, and phone numbers remain
+masked. The redaction summary counts text that was actually replaced.
 
 ```bash
 # Custom server and output directory

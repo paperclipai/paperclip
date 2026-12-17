@@ -1,3 +1,6 @@
+import { AgentIdentity } from "@/components/AgentIdentity";
+import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
+import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useState, useEffect, useMemo } from "react";
 import { useLocation, useNavigate } from "@/lib/router";
 import { useQuery } from "@tanstack/react-query";
@@ -7,7 +10,6 @@ import { useSidebar } from "../context/SidebarContext";
 import { issuesApi } from "../api/issues";
 import { authApi } from "../api/auth";
 import { agentsApi } from "../api/agents";
-import { projectsApi } from "../api/projects";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { queryKeys } from "../lib/queryKeys";
 import {
@@ -21,6 +23,7 @@ import {
 } from "@/components/ui/command";
 import {
   CircleDot,
+  Compass,
   Bot,
   Hexagon,
   Target,
@@ -41,6 +44,7 @@ import {
   parseSearchQuery,
   type SearchQueryParserContext,
 } from "../lib/search-query-parser";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 const SEARCH_ALL_VALUE = "__paperclip-search-all__";
 
@@ -59,6 +63,11 @@ const MAX_MATCHED_PROJECTS = 5;
 /** Task cap when projects are also promoted, so Tasks can't crowd them out. */
 const TASK_LIMIT_WITH_PROJECTS = 6;
 const TASK_LIMIT = 10;
+const QUICK_SEARCH_DEBOUNCE_MS = 160;
+const PALETTE_QUERY_STALE_TIME_MS = 30_000;
+const LABELS_QUERY_STALE_TIME_MS = 60_000;
+const LABEL_OPERATOR_RE = /(?:^|\s)label:/i;
+const EMPTY_LABELS: Awaited<ReturnType<typeof issuesApi.listLabels>> = [];
 
 /** True when every char of `needle` appears in `haystack` in order (fuzzy). */
 function isSubsequence(needle: string, haystack: string): boolean {
@@ -100,8 +109,9 @@ export function CommandPalette() {
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
-    retry: false,
   });
+  const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
+  const { enabled: responsibilitiesEnabled } = useResponsibilitiesEnabled();
   const fileViewerEnabled = experimentalSettings?.enableExperimentalFileViewer === true;
 
   useEffect(() => {
@@ -124,28 +134,34 @@ export function CommandPalette() {
     queryKey: queryKeys.agents.list(selectedCompanyId!),
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId && open,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   const { data: allProjects = [] } = useQuery({
-    queryKey: queryKeys.projects.list(selectedCompanyId!),
-    queryFn: () => projectsApi.list(selectedCompanyId!),
+    ...companyProjectsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && open,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
   const projects = useMemo(
     () => allProjects,
     [allProjects],
   );
 
-  const { data: labels = [] } = useQuery({
+  const hasLabelOperator = LABEL_OPERATOR_RE.test(query);
+  const labelsQuery = useQuery({
     queryKey: queryKeys.issues.labels(selectedCompanyId!),
     queryFn: () => issuesApi.listLabels(selectedCompanyId!),
-    enabled: !!selectedCompanyId && open,
+    enabled: !!selectedCompanyId && open && hasLabelOperator,
+    staleTime: LABELS_QUERY_STALE_TIME_MS,
   });
+  const labels = labelsQuery.data ?? EMPTY_LABELS;
+  const waitingForLabels = hasLabelOperator && labelsQuery.isLoading;
 
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
     enabled: open,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
@@ -157,17 +173,46 @@ export function CommandPalette() {
   }), [agents, currentUserId, labels, projects]);
   const parsedQuery = useMemo(() => parseSearchQuery(query, parserContext), [parserContext, query]);
   const quickSearchQuery = parsedQuery.query.trim();
+  const [debouncedQuickSearchQuery, setDebouncedQuickSearchQuery] = useState("");
+
+  useEffect(() => {
+    if (!open || waitingForLabels || quickSearchQuery.length === 0) {
+      setDebouncedQuickSearchQuery("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedQuickSearchQuery(quickSearchQuery);
+    }, QUICK_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [open, waitingForLabels, quickSearchQuery]);
 
   const { data: issues = [] } = useQuery({
-    queryKey: queryKeys.issues.list(selectedCompanyId!),
-    queryFn: () => issuesApi.list(selectedCompanyId!),
+    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "command-palette", TASK_LIMIT],
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        selectedCompanyId!,
+        { projection: "index", limit: TASK_LIMIT },
+        { signal },
+      ),
     enabled: !!selectedCompanyId && open && searchQuery.length === 0,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   const { data: searchedIssues = [] } = useQuery({
-    queryKey: queryKeys.issues.search(selectedCompanyId!, quickSearchQuery, undefined, 10),
-    queryFn: () => issuesApi.list(selectedCompanyId!, { q: quickSearchQuery, limit: 10, includeRoutineExecutions: true }),
-    enabled: !!selectedCompanyId && open && quickSearchQuery.length > 0,
+    queryKey: queryKeys.issues.search(selectedCompanyId!, debouncedQuickSearchQuery, undefined, TASK_LIMIT),
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        selectedCompanyId!,
+        {
+          q: debouncedQuickSearchQuery,
+          limit: TASK_LIMIT,
+          projection: "index",
+          includeRoutineExecutions: true,
+        },
+        { signal },
+      ),
+    enabled: !!selectedCompanyId && open && !waitingForLabels && debouncedQuickSearchQuery.length > 0,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   function go(path: string) {
@@ -185,8 +230,8 @@ export function CommandPalette() {
   };
 
   const visibleIssues = useMemo(
-    () => (quickSearchQuery.length > 0 ? searchedIssues : issues),
-    [issues, searchedIssues, quickSearchQuery],
+    () => (quickSearchQuery.length > 0 ? (debouncedQuickSearchQuery === quickSearchQuery ? searchedIssues : []) : issues),
+    [issues, searchedIssues, quickSearchQuery, debouncedQuickSearchQuery],
   );
 
   // Client-side typeahead ranking over the already-loaded projects. cmdk ranks
@@ -353,13 +398,21 @@ export function CommandPalette() {
         <CommandSeparator />
 
         <CommandGroup heading="Pages">
-          <CommandItem onSelect={() => go("/dashboard")}>
-            <LayoutDashboard className="mr-2 h-4 w-4" />
-            Dashboard
-          </CommandItem>
-          <CommandItem onSelect={() => go("/inbox")}>
+          {/* One Dashboard: the Responsibilities home while that experiment is on, the classic one otherwise. */}
+          {responsibilitiesEnabled ? (
+            <CommandItem onSelect={() => go("/responsibilities")}>
+              <Compass className="mr-2 h-4 w-4" />
+              Dashboard
+            </CommandItem>
+          ) : (
+            <CommandItem onSelect={() => go("/dashboard")}>
+              <LayoutDashboard className="mr-2 h-4 w-4" />
+              Dashboard
+            </CommandItem>
+          )}
+          <CommandItem onSelect={() => go(combinedInboxTasksEnabled ? "/issues?view=mine" : "/inbox")}>
             <Inbox className="mr-2 h-4 w-4" />
-            Inbox
+            {combinedInboxTasksEnabled ? "My work" : "Inbox"}
           </CommandItem>
           <CommandItem onSelect={() => go("/issues")}>
             <CircleDot className="mr-2 h-4 w-4" />
@@ -408,7 +461,7 @@ export function CommandPalette() {
                   <span className="flex-1 truncate">{issue.title}</span>
                   {issue.assigneeAgentId && (() => {
                     const name = agentName(issue.assigneeAgentId);
-                    return name ? <Identity name={name} size="sm" className="ml-2 hidden sm:inline-flex" /> : null;
+                    return name ? <AgentIdentity agent={agents?.find((agent) => agent.id === issue.assigneeAgentId) ?? { id: issue.assigneeAgentId, name }} size="sm" className="ml-2 hidden sm:inline-flex" /> : null;
                   })()}
                 </CommandItem>
               ))}

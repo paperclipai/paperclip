@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useQueryView } from "../components/QueryView";
 import type {
   ExternalObjectMention,
   ExternalObjectMentionGroup,
@@ -13,6 +14,113 @@ import type { ExternalObjectPillData } from "../components/ExternalObjectPill";
 import { instanceSettingsApi } from "../api/instanceSettings";
 
 export const EXTERNAL_OBJECT_SUMMARY_BATCH_SIZE = 500;
+const EXTERNAL_OBJECT_SUMMARY_STALE_MS = 60_000;
+export const EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES = 1_000;
+
+interface CachedExternalObjectSummaryEntry {
+  summary: ExternalObjectSummary | null;
+  fetchedAt: number;
+}
+
+interface CompanyExternalObjectSummaryCache {
+  entries: Map<string, CachedExternalObjectSummaryEntry>;
+  inFlight: Map<string, Promise<ExternalObjectSummary | null>>;
+  generation: number;
+}
+
+interface QueryClientExternalObjectSummaryCache {
+  byCompany: Map<string, CompanyExternalObjectSummaryCache>;
+  subscribed: boolean;
+}
+
+const externalObjectSummaryCacheByClient = new WeakMap<
+  QueryClient,
+  QueryClientExternalObjectSummaryCache
+>();
+
+function pruneCompanySummaryCache(
+  companyCache: CompanyExternalObjectSummaryCache,
+  now: number,
+) {
+  for (const [issueId, entry] of companyCache.entries) {
+    if (now - entry.fetchedAt >= EXTERNAL_OBJECT_SUMMARY_STALE_MS) {
+      companyCache.entries.delete(issueId);
+    }
+  }
+  while (companyCache.entries.size > EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES) {
+    const oldestKey = companyCache.entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    companyCache.entries.delete(oldestKey);
+  }
+}
+
+export function invalidateIssueExternalObjectSummaryCache(
+  queryClient: QueryClient,
+  companyId: string,
+  issueIds?: readonly string[],
+) {
+  const companyCache = externalObjectSummaryCacheByClient.get(queryClient)?.byCompany.get(companyId);
+  if (!companyCache) return;
+  companyCache.generation += 1;
+  if (!issueIds) {
+    companyCache.entries.clear();
+    companyCache.inFlight.clear();
+    return;
+  }
+  for (const issueId of issueIds) {
+    companyCache.entries.delete(issueId);
+    companyCache.inFlight.delete(issueId);
+  }
+}
+
+function getCompanySummaryCache(
+  queryClient: QueryClient,
+  companyId: string,
+): CompanyExternalObjectSummaryCache {
+  let clientCache = externalObjectSummaryCacheByClient.get(queryClient);
+  if (!clientCache) {
+    clientCache = { byCompany: new Map(), subscribed: false };
+    externalObjectSummaryCacheByClient.set(queryClient, clientCache);
+  }
+  if (!clientCache.subscribed) {
+    clientCache.subscribed = true;
+    const cacheRef = clientCache;
+    queryClient.getQueryCache().subscribe((event) => {
+      const key = event.query.queryKey;
+      if (key[0] !== "external-objects" || key[1] !== "issue-summaries") return;
+      const targetCompanyId = key[2];
+      if (typeof targetCompanyId !== "string") return;
+      if (event.type === "updated" && event.action.type === "invalidate") {
+        const existing = cacheRef.byCompany.get(targetCompanyId);
+        if (existing) {
+          existing.generation += 1;
+          existing.entries.clear();
+          existing.inFlight.clear();
+        }
+        cacheRef.byCompany.delete(targetCompanyId);
+      } else if (
+        event.type === "removed" &&
+        queryClient.getQueryCache().findAll({
+          queryKey: ["external-objects", "issue-summaries", targetCompanyId],
+        }).length === 0
+      ) {
+        const existing = cacheRef.byCompany.get(targetCompanyId);
+        if (existing) {
+          existing.generation += 1;
+          existing.entries.clear();
+          existing.inFlight.clear();
+        }
+        cacheRef.byCompany.delete(targetCompanyId);
+      }
+    });
+  }
+  let companyCache = clientCache.byCompany.get(companyId);
+  if (!companyCache) {
+    companyCache = { entries: new Map(), inFlight: new Map(), generation: 0 };
+    clientCache.byCompany.set(companyId, companyCache);
+  }
+  return companyCache;
+}
 
 export async function fetchIssueExternalObjectSummariesInBatches(
   companyId: string,
@@ -24,6 +132,83 @@ export async function fetchIssueExternalObjectSummariesInBatches(
     const response = await externalObjectsApi.getIssueSummaries(companyId, batch);
     Object.assign(summaries, response.summaries);
   }
+  return { summaries };
+}
+
+export async function fetchIssueExternalObjectSummariesWithCache(
+  queryClient: QueryClient,
+  companyId: string,
+  issueIds: readonly string[],
+) {
+  const companyCache = getCompanySummaryCache(queryClient, companyId);
+  const now = Date.now();
+  const summaries: Record<string, ExternalObjectSummary> = {};
+  const pending: Array<{ issueId: string; promise: Promise<ExternalObjectSummary | null> }> = [];
+  const missingIds: string[] = [];
+
+  for (const issueId of issueIds) {
+    const cached = companyCache.entries.get(issueId);
+    if (cached) {
+      if (now - cached.fetchedAt < EXTERNAL_OBJECT_SUMMARY_STALE_MS) {
+        if (cached.summary !== null) {
+          summaries[issueId] = cached.summary;
+        }
+        continue;
+      }
+      companyCache.entries.delete(issueId);
+    }
+    const existingInFlight = companyCache.inFlight.get(issueId);
+    if (existingInFlight) {
+      pending.push({ issueId, promise: existingInFlight });
+      continue;
+    }
+    missingIds.push(issueId);
+  }
+
+  if (missingIds.length > 0) {
+    const requestGeneration = companyCache.generation;
+    const batchPromise = fetchIssueExternalObjectSummariesInBatches(companyId, missingIds);
+    const itemPromises = new Map<string, Promise<ExternalObjectSummary | null>>();
+    for (const issueId of missingIds) {
+      const itemPromise = batchPromise.then((response) => {
+        const summary = response.summaries[issueId] ?? null;
+        if (companyCache.generation === requestGeneration) {
+          companyCache.entries.delete(issueId);
+          companyCache.entries.set(issueId, { summary, fetchedAt: Date.now() });
+        }
+        return summary;
+      });
+      itemPromises.set(issueId, itemPromise);
+      companyCache.inFlight.set(issueId, itemPromise);
+      pending.push({ issueId, promise: itemPromise });
+    }
+    void batchPromise
+      .then(() => {
+        if (companyCache.generation === requestGeneration) {
+          pruneCompanySummaryCache(companyCache, Date.now());
+        }
+      })
+      .finally(() => {
+        for (const issueId of missingIds) {
+          if (companyCache.inFlight.get(issueId) === itemPromises.get(issueId)) {
+            companyCache.inFlight.delete(issueId);
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  if (pending.length > 0) {
+    const resolved = await Promise.all(
+      pending.map(async ({ issueId, promise }) => ({ issueId, summary: await promise })),
+    );
+    for (const { issueId, summary } of resolved) {
+      if (summary !== null) {
+        summaries[issueId] = summary;
+      }
+    }
+  }
+
   return { summaries };
 }
 
@@ -71,11 +256,13 @@ function useExternalObjectsFeature() {
   const query = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
-    retry: false,
   });
+  const view = useQueryView(query);
   return {
     isEnabled: query.data?.enableExternalObjects === true,
-    isLoaded: query.data !== undefined || query.isError,
+    isLoaded: query.data !== undefined,
+    error: query.error,
+    view,
   };
 }
 
@@ -168,17 +355,18 @@ export function useIssueExternalObjects(issueId: string | null | undefined): Iss
     return result;
   }, [groups]);
 
-  const refetch = useCallback(() => {
-    void query.refetch();
-  }, [query.refetch]);
+  const view = useQueryView(query);
 
+  // Loaded objects stay on screen through an outage; only a real failure is
+  // reported as an error, and an outage before the first load counts as loading.
+  const viewKind = view.kind;
   return {
     isEnabled: externalObjectsFeature.isEnabled,
     groups,
     markdownReferences,
-    isLoading: enabled && query.isLoading,
-    isError: query.isError,
-    refetch,
+    isLoading: enabled && (query.isLoading || viewKind === "reconnecting"),
+    isError: viewKind === "error",
+    refetch: view.retry,
   };
 }
 
@@ -207,7 +395,10 @@ export function useIssueExternalObjectSummaries(
   summaries: Map<string, ExternalObjectSummary>;
   isLoading: boolean;
   isReady: boolean;
+  error: Error | null;
+  refetch: () => void;
 } {
+  const queryClient = useQueryClient();
   const externalObjectsFeature = useExternalObjectsFeature();
   const normalizedIssueIds = useMemo(
     () => [...new Set(issueIds.filter((issueId) => issueId.length > 0))].sort(),
@@ -216,18 +407,33 @@ export function useIssueExternalObjectSummaries(
   const enabled = externalObjectsFeature.isEnabled && Boolean(companyId) && normalizedIssueIds.length > 0;
   const query = useQuery({
     queryKey: queryKeys.externalObjects.issueSummaries(companyId ?? "__none__", normalizedIssueIds),
-    queryFn: () => fetchIssueExternalObjectSummariesInBatches(companyId!, normalizedIssueIds),
+    queryFn: () => fetchIssueExternalObjectSummariesWithCache(queryClient, companyId!, normalizedIssueIds),
     enabled,
-    staleTime: 60_000,
+    staleTime: EXTERNAL_OBJECT_SUMMARY_STALE_MS,
+    refetchOnWindowFocus: false,
   });
+  const view = useQueryView(query);
   const summaries = useMemo(
     () => new Map(Object.entries(query.data?.summaries ?? {})),
     [query.data?.summaries],
   );
+  const refetch = useCallback(() => {
+    if (externalObjectsFeature.view.kind === "error") {
+      externalObjectsFeature.view.retry();
+      return;
+    }
+    if (companyId) {
+      invalidateIssueExternalObjectSummaryCache(queryClient, companyId, normalizedIssueIds);
+    }
+    view.retry();
+  }, [companyId, externalObjectsFeature.view, normalizedIssueIds, queryClient, view]);
   return {
     summaries,
-    isLoading: enabled && query.isLoading,
-    isReady: externalObjectsFeature.isLoaded && (!enabled || query.isSuccess),
+    isLoading: (!externalObjectsFeature.isLoaded && externalObjectsFeature.view.kind !== "error")
+      || (enabled && (query.isLoading || view.kind === "reconnecting")),
+    isReady: externalObjectsFeature.isLoaded && (!enabled || query.data !== undefined),
+    error: externalObjectsFeature.view.kind === "error" ? externalObjectsFeature.error : view.kind === "error" ? query.error : null,
+    refetch,
   };
 }
 

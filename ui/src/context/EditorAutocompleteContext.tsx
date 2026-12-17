@@ -1,7 +1,7 @@
-import { createContext, useContext, useMemo, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
-import { companySkillsApi } from "../api/companySkills";
+import { api } from "../api/client";
 import { routinesApi } from "../api/routines";
 import { useCompany } from "./CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -28,31 +28,70 @@ export interface RoutineCommandOption {
   aliases: string[];
 }
 
-export type SlashCommandOption = SkillCommandOption | RoutineCommandOption;
+export interface ActionCommandOption {
+  id: string;
+  kind: "action";
+  command: string;
+  name: string;
+  description: string;
+  aliases: string[];
+  disabled?: boolean;
+  disabledReason?: string | null;
+}
+
+export type SlashCommandOption = SkillCommandOption | RoutineCommandOption | ActionCommandOption;
 
 interface EditorAutocompleteContextValue {
   slashCommands: SlashCommandOption[];
+  /** Starts the skills and routines reads. Editors call it when they mount. */
+  requestSlashCommands: () => void;
 }
 
 const EditorAutocompleteContext = createContext<EditorAutocompleteContextValue>({
   slashCommands: [],
+  requestSlashCommands: () => {},
 });
 
+interface SkillAutocompleteItem {
+  id: string;
+  key: string;
+  name: string;
+  slug: string;
+  description: string | null;
+}
+
+const AUTOCOMPLETE_STALE_TIME_MS = 5 * 60_000;
+
+/**
+ * Slash-command options for Markdown editors. Most pages have no editor, so
+ * the provider reads lightweight skill and routine autocomplete items only
+ * after the first editor mounts. Once read they stay current through the
+ * live-update invalidations for skills and routines.
+ */
 export function EditorAutocompleteProvider({ children }: { children: ReactNode }) {
   const { selectedCompanyId } = useCompany();
+  const [requested, setRequested] = useState(false);
+  const requestSlashCommands = useCallback(() => setRequested(true), []);
   const { data: companySkills = [] } = useQuery({
     queryKey: selectedCompanyId
-      ? queryKeys.companySkills.list(selectedCompanyId)
-      : ["company-skills", "__none__"],
-    queryFn: () => companySkillsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
+      ? [...queryKeys.companySkills.list(selectedCompanyId), "autocomplete"]
+      : ["company-skills", "__none__", "autocomplete"],
+    queryFn: () =>
+      api.get<SkillAutocompleteItem[]>(
+        `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=autocomplete`,
+      ),
+    enabled: requested && Boolean(selectedCompanyId),
+    staleTime: AUTOCOMPLETE_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const { data: routines = [] } = useQuery({
     queryKey: selectedCompanyId
-      ? queryKeys.routines.list(selectedCompanyId)
-      : ["routines", "__none__", "__all-projects__"],
-    queryFn: () => routinesApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
+      ? [...queryKeys.routines.list(selectedCompanyId), "autocomplete"]
+      : ["routines", "__none__", "__all-projects__", "autocomplete"],
+    queryFn: () => routinesApi.listAutocomplete(selectedCompanyId!),
+    enabled: requested && Boolean(selectedCompanyId),
+    staleTime: AUTOCOMPLETE_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const value = useMemo<EditorAutocompleteContextValue>(() => ({
@@ -81,7 +120,8 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
           aliases: [`routine:${routine.title}`, routine.title, routine.id],
         })),
     ],
-  }), [companySkills, routines]);
+    requestSlashCommands,
+  }), [companySkills, requestSlashCommands, routines]);
 
   return (
     <EditorAutocompleteContext.Provider value={value}>
@@ -90,6 +130,12 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
   );
 }
 
+/** Returns the slash commands and starts their reads on first use. */
 export function useEditorAutocomplete() {
-  return useContext(EditorAutocompleteContext);
+  const value = useContext(EditorAutocompleteContext);
+  const { requestSlashCommands } = value;
+  useEffect(() => {
+    requestSlashCommands();
+  }, [requestSlashCommands]);
+  return value;
 }

@@ -16,6 +16,7 @@
 
 import type {
   AnchorHTMLAttributes,
+  ReactNode,
   MouseEvent as ReactMouseEvent,
 } from "react";
 import type {
@@ -267,6 +268,64 @@ export interface PluginDetailTabProps {
   context: PluginHostContext & {
     entityId: string;
     entityType: string;
+  };
+}
+
+/** A single installed contribution replaces the organization menu. The host
+ * reserves the trigger while loading and uses its built-in menu when absent,
+ * ambiguous, or on render failure.
+ * These values/callbacks are presentation context, never authorization. */
+export interface PluginOrganizationSwitcherProps {
+  organizationSwitcher: {
+    /** Host-local company branding, not an external account/organization label.
+     * Plugins resolve external organization identity at their owning service. */
+    currentCompany: { name: string; logoUrl: string | null } | null;
+    collapsed: boolean;
+    open: boolean;
+    onOpenChange(open: boolean): void;
+    /** Close mobile navigation before leaving the current organization. */
+    onNavigate(): void;
+    /** Host-owned logout preserves its session/cache invalidation behavior. */
+    onSignOut(): void;
+    signingOut: boolean;
+    renderIcon(name: string, logoUrl: string | null, inMenu: boolean): ReactNode;
+  };
+}
+
+/**
+ * Props passed to a plugin action rendered in the Organization Members page
+ * header (e.g., an external workspace invitation action).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginCompanyMembersHeaderActionProps {
+  context: PluginHostContext;
+}
+
+/**
+ * Props passed to a plugin icon/action rendered in the sidebar footer beside
+ * the account menu trigger (e.g., a feedback or channel launcher).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarFooterActionProps {
+  context: PluginHostContext;
+  sidebarFooterAction: {
+    variant: "sidebar" | "production";
+  };
+}
+
+/**
+ * Props passed to a plugin menu action rendered inside the sidebar account
+ * popover menu (e.g., an external workspace invitation link).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuActionProps {
+  context: PluginHostContext;
+  sidebarAccountMenuAction: {
+    variant: "compact" | "production";
+    onNavigate(): void;
   };
 }
 

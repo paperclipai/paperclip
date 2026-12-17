@@ -1,0 +1,39 @@
+import { describe, expect, it } from "vitest";
+import { readProbeShutdownFacts } from "./probe-shutdown-facts.js";
+
+const suspend = (facts: Record<string, unknown>) =>
+  readProbeShutdownFacts(`runner did not prove durable suspension before checkpoint: ${JSON.stringify(facts)}`);
+
+describe("readProbeShutdownFacts", () => {
+  it("says that the Runner ended on its own, with its exit code and its own last notes", () => {
+    expect(suspend({ commandStatus: "pending", runnerLifecycle: "ready", connections: 0, runnerExitCode: 1,
+      failureCode: "native_runner_process_exited", runnerNotes: ["disconnected provider ingestion failed: provider output exceeded its limit"], timings: {} }))
+      .toMatchObject({ step: "suspend", runnerExitCode: 1, failureCode: "native_runner_process_exited",
+        runnerNotes: ["disconnected provider ingestion failed provider output exceeded its limit"] });
+  });
+
+  it("keeps only known words of a note, whatever a provider put into it", () => {
+    const notes = suspend({ timings: {}, runnerNotes: [
+      'transport reconnect scheduled: Bearer sk-or-v1-abcdef at https://host.example/v1 for /state/home/me user@example.com {"key":"value"}',
+      "authentication failed for token supersecretvalue",
+      "provider error: Bearer correct-horse-battery",
+      `${"failed ".repeat(58)}abcdefghijklmnopqrstuvwxyzabcdefgh`,
+    ] })!.runnerNotes as string[];
+    expect(notes.slice(0, 3)).toEqual(["transport reconnect scheduled * at * host * for state *", "authentication failed for *", "provider error *"]);
+    expect(notes[3]).toBe(`${"failed ".repeat(58)}*`);
+  });
+
+  it("says which signal ended the Runner", () => {
+    expect(suspend({ runnerExited: true, runnerExitCode: null, runnerSignal: "SIGKILL", timings: {} }))
+      .toMatchObject({ runnerExited: true, runnerSignal: "SIGKILL" });
+  });
+
+  it("reads each field in its own shape", () => {
+    expect(suspend({ commandStatus: "PENDING1", runnerSignal: "secretvalue", failureCode: "Some Text", timings: {} })).toEqual({ step: "suspend", timings: {} });
+    expect(suspend({ runnerNotes: ["turn-end provider restart failed: x"], timings: {} })).toMatchObject({ runnerNotes: ["turn * provider restart failed *"] });
+  });
+
+  it("ignores every other Runner message", () => {
+    expect(readProbeShutdownFacts("provider stderr: something")).toBeNull();
+  });
+});

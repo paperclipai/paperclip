@@ -10,11 +10,16 @@ import {
   buildRuntimeToolsEnv,
   parseObject,
   readPaperclipIssueWorkModeFromContext,
-  renderPaperclipWakePrompt,
+  hydrateFreshSessionHandoff,
+  selectPaperclipPromptSections,
+  selectInitialCommunicationGuidance,
+  joinPromptSections,
   stringifyPaperclipWakePayload,
+  paperclipWakeCommentsArePromptOwned,
 } from "@paperclipai/adapter-utils/server-utils";
 import crypto, { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
+import { createGatewayWebSocket, GatewayOpenTimeoutError, openGatewaySocket, type OpenClawGatewayNetwork } from "./network.js";
 
 type SessionKeyStrategy = "fixed" | "issue" | "run";
 
@@ -80,6 +85,7 @@ type GatewayClientOptions = {
   headers: Record<string, string>;
   onEvent: (frame: GatewayEventFrame) => Promise<void> | void;
   onLog: AdapterExecutionContext["onLog"];
+  network?: OpenClawGatewayNetwork;
 };
 
 type GatewayClientRequestOptions = {
@@ -372,6 +378,7 @@ function buildWakeText(
   paperclipEnv: Record<string, string>,
   structuredWakePrompt: string,
   claimedApiKeyPath: string,
+  conversationTaskMarkdown?: string,
 ): string {
   const orderedKeys = [
     "PAPERCLIP_RUN_ID",
@@ -395,6 +402,19 @@ function buildWakeText(
 
   const issueIdHint = payload.taskId ?? payload.issueId ?? "";
   const apiBaseHint = paperclipEnv.PAPERCLIP_API_URL ?? "<set PAPERCLIP_API_URL>";
+
+  if (conversationTaskMarkdown !== undefined) {
+    return [
+      "Paperclip conversation turn for a cloud adapter.",
+      "Set these values in your run context:",
+      ...envLines,
+      `Load PAPERCLIP_API_KEY from ${claimedApiKeyPath} (the token saved after claim-api-key).`,
+      "Use Authorization: Bearer $PAPERCLIP_API_KEY on every API call and X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID on every mutation.",
+      "Follow the supplied chat mode directive. Keep this conversation available for the next message.",
+      structuredWakePrompt,
+      conversationTaskMarkdown,
+    ].join("\n\n");
+  }
 
   const lines = [
     "Paperclip wake event for a cloud adapter.",
@@ -431,9 +451,9 @@ function buildWakeText(
     "   - GET /api/issues/{issueId}",
     "   - GET /api/issues/{issueId}/comments",
     "   - Execute the issue instructions exactly. If the issue is actionable, take concrete action in this run; do not stop at a plan unless planning was requested.",
-    "   - Leave durable progress with a clear next action. Use child issues for long or parallel delegated work instead of polling agents, sessions, or processes.",
-    "   - Create child issues directly when you know what needs to be done; use POST /api/issues/{issueId}/interactions with kind suggest_tasks, ask_user_questions, or request_confirmation when the board/user must choose, answer, or confirm before you can continue.",
-    "   - For plan approval, update the plan document first, then create request_confirmation targeting the latest plan revision with idempotencyKey confirmation:{issueId}:plan:{revisionId}; wait for acceptance before creating implementation subtasks.",
+    "   - Leave durable progress with a clear next action. Do not busy-poll agents, sessions, or processes waiting for completion.",
+    "   - Continue work on the current issue; use POST /api/issues/{issueId}/interactions with kind suggest_tasks, ask_user_questions, or request_confirmation when a user must choose, answer, or confirm before you can continue.",
+    "   - For plan approval, update the plan document first, then create request_confirmation targeting the latest plan revision with idempotencyKey confirmation:{issueId}:plan:{revisionId}; wait for acceptance before implementation.",
     "   - If blocked, PATCH /api/issues/{issueId} with {\"status\":\"blocked\",\"comment\":\"what is blocked, who owns the unblock, and the next action\"}.",
     "   - If instructions require a comment, POST /api/issues/{issueId}/comments with {\"body\":\"...\"}.",
     "   - PATCH /api/issues/{issueId} with {\"status\":\"done\",\"comment\":\"what changed and why\"}.",
@@ -471,6 +491,11 @@ function joinWakePayloadSections(structuredWakePrompt: string, structuredWakeJso
     "```",
   ].filter((entry) => entry.trim().length > 0);
   return sections.join("\n");
+}
+
+export function readAssistantChunk(data: Record<string, unknown>): string | null {
+  if (typeof data.delta === "string" && data.delta.length > 0) return data.delta;
+  return nonEmpty(data.text);
 }
 
 export function buildAgentParams(input: {
@@ -646,10 +671,11 @@ class GatewayWsClient {
     buildConnectParams: (nonce: string) => Record<string, unknown>,
     timeoutMs: number,
   ): Promise<Record<string, unknown> | null> {
-    this.ws = new WebSocket(this.opts.url, {
+    const socket = await openGatewaySocket(this.opts.network, this.opts.url, timeoutMs);
+    this.ws = createGatewayWebSocket(this.opts.url, {
       headers: this.opts.headers,
       maxPayload: 25 * 1024 * 1024,
-    });
+    }, socket);
 
     const ws = this.ws;
 
@@ -829,6 +855,7 @@ async function autoApproveDevicePairing(params: {
   requestId: string | null;
   deviceId: string | null;
   onLog: AdapterExecutionContext["onLog"];
+  network?: OpenClawGatewayNetwork;
 }): Promise<{ ok: true; requestId: string } | { ok: false; reason: string }> {
   if (!params.authToken && !params.password) {
     return { ok: false, reason: "shared auth token/password is missing" };
@@ -840,6 +867,7 @@ async function autoApproveDevicePairing(params: {
     headers: params.headers,
     onEvent: () => {},
     onLog: params.onLog,
+    network: params.network,
   });
 
   try {
@@ -1027,7 +1055,7 @@ function extractResultText(value: unknown): string | null {
   return nonEmpty(record.text) ?? nonEmpty(record.summary) ?? null;
 }
 
-export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGatewayNetwork): Promise<AdapterExecutionResult> {
   const urlValue = asString(ctx.config.url, "").trim();
   if (!urlValue) {
     return {
@@ -1089,10 +1117,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const paperclipEnv = buildPaperclipEnvForWake(ctx, wakePayload);
   // No heartbeat prompt template is sent over the gateway, so the wake prompt
   // must carry the execution contract itself.
-  const structuredWakePrompt = renderPaperclipWakePrompt(ctx.context.paperclipWake, {
+  await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(ctx.runtime?.sessionId) });
+  const { taskContextNote, wakePrompt: structuredWakePrompt } = selectPaperclipPromptSections(ctx.context, {
+    resumedSession: Boolean(ctx.runtime?.sessionId),
     includeExecutionContract: true,
+    includeCommunicationGuidance: false,
   });
-  const structuredWakeJson = stringifyPaperclipWakePayload(ctx.context.paperclipWake);
+  const structuredWakeJson = paperclipWakeCommentsArePromptOwned(ctx.context)
+    ? null
+    : stringifyPaperclipWakePayload(ctx.context.paperclipWake, {
+        omitIssueDescription: Boolean(taskContextNote),
+      });
   const wakeText = buildWakeText(
     wakePayload,
     paperclipEnv,
@@ -1100,6 +1135,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ? joinWakePayloadSections(structuredWakePrompt, structuredWakeJson)
       : structuredWakePrompt,
     resolveClaimedApiKeyPath(ctx.config.claimedApiKeyPath),
+    taskContextNote || undefined,
   );
 
   const sessionKeyStrategy = normalizeSessionKeyStrategy(ctx.config.sessionKeyStrategy);
@@ -1114,7 +1150,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
 
   const templateMessage = nonEmpty(payloadTemplate.message) ?? nonEmpty(payloadTemplate.text);
-  const message = templateMessage ? appendWakeText(templateMessage, wakeText) : wakeText;
+  const message = joinPromptSections([
+    selectInitialCommunicationGuidance(ctx.context, { resumedSession: Boolean(ctx.runtime?.sessionId) }),
+    templateMessage ? appendWakeText(templateMessage, wakeText) : wakeText,
+  ]);
 
   const agentParams = buildAgentParams({
     payloadTemplate,
@@ -1201,13 +1240,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
 
       if (stream === "assistant") {
-        const delta = nonEmpty(data.delta);
-        const text = nonEmpty(data.text);
-        if (delta) {
-          assistantChunks.push(delta);
-        } else if (text) {
-          assistantChunks.push(text);
-        }
+        const chunk = readAssistantChunk(data);
+        if (chunk) assistantChunks.push(chunk);
         return;
       }
 
@@ -1229,6 +1263,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       headers,
       onEvent,
       onLog: ctx.onLog,
+      network,
     });
 
     try {
@@ -1424,7 +1459,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const lower = message.toLowerCase();
-      const timedOut = lower.includes("timeout");
+      const timedOut = err instanceof GatewayOpenTimeoutError || lower.includes("timeout");
       const pairingRequired = lower.includes("pairing required");
 
       if (
@@ -1449,6 +1484,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           requestId: extractPairingRequestId(err),
           deviceId: deviceIdentity?.deviceId ?? null,
           onLog: ctx.onLog,
+          network,
         });
         if (pairResult.ok) {
           await ctx.onLog(

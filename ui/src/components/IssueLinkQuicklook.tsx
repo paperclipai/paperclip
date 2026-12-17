@@ -8,13 +8,17 @@ import { createIssueDetailPath, withIssueDetailHeaderSeed } from "@/lib/issueDet
 import {
   getIssueDetailQueryOptions,
   ISSUE_DETAIL_STALE_TIME_MS,
-  prefetchIssueDetailForNavigation,
 } from "@/lib/issueDetailCache";
+import { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS, useIssueNavigationPrefetch } from "@/hooks/useIssueNavigationPrefetch";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { StatusGlyph } from "@/components/StatusGlyph";
 import { ProjectTile } from "@/components/ProjectTile";
+import { useFlyoutAppearance } from "@/components/ui/flyout-appearance";
+import { ANALYTICS_MASK_CLASS, redactReplaySecrets, workContentClassForCompany } from "@/lib/analytics/privacy";
+import { useOptionalCompany } from "@/context/CompanyContext";
+import { markdownToPlainText } from "@/lib/markdown-plain-text";
 
 /* ------------------------------------------------------------------ */
 /*  Single-flight quicklook store                                      */
@@ -94,6 +98,8 @@ export function quicklookAlignOffset(align: "start" | "center" | "end" = "start"
 }
 
 export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
+  /** The task's company. Session replay shows the description only for the selected company's own task. */
+  companyId?: string | null;
   identifier?: string | null;
   status: string;
   priority: string;
@@ -105,17 +111,23 @@ export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
   originId?: string | null;
 };
 
+const SUMMARY_SOURCE_LIMIT = 2_048;
+
 function summarizeIssueDescription(description: string | null | undefined) {
   if (!description) return null;
-  const summary = description
-    .replace(/!\[[^\]]*]\([^)]+\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[#>*_`~-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const plain = markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT));
 
-  if (!summary) return null;
-  return summary.length > 180 ? `${summary.slice(0, 177).trimEnd()}...` : summary;
+  if (!plain) return null;
+  const sourceCut = description.length > SUMMARY_SOURCE_LIMIT;
+  const cut = sourceCut || plain.length > 180;
+  return {
+    text: cut ? `${plain.slice(0, 177).trimEnd()}...` : plain,
+    // A cut can leave the start of a credential, too short to match its
+    // format. So a cut preview masks in session replay when its source was
+    // capped, or when the text before the cut holds anything the replay
+    // redaction masks.
+    maskInReplay: sourceCut || (cut && redactReplaySecrets(plain) !== plain),
+  };
 }
 
 /** "·" between facts in the quicklook's meta and status lines. */
@@ -169,18 +181,21 @@ export function IssueQuicklookCard({
   linkState?: unknown;
   compact?: boolean;
 }) {
-  const description = useMemo(() => summarizeIssueDescription(issue.description), [issue.description]);
+  const appearance = useFlyoutAppearance();
+  const selectedCompanyId = useOptionalCompany()?.selectedCompanyId;
+  const summary = useMemo(() => summarizeIssueDescription(issue.description), [issue.description]);
+  const description = summary?.text;
   const projectName = issue.project?.name;
 
   return (
-    <div className={cn("space-y-2", compact && "space-y-1.5")}>
-      <div className="flex items-center gap-1">
-        <div className="flex min-w-0 flex-1 items-center gap-1">
+    <div className={appearance === "refreshed" ? "task-hover-card" : cn("space-y-2", compact && "space-y-1.5")}>
+      <div data-slot="task-preview-meta" className="flex items-center gap-1">
+        <div data-slot="task-preview-identity" className="flex min-w-0 flex-1 items-center gap-1">
           <StatusGlyph status={issue.status} size="md" title={statusLabel(issue.status)} />
-          <span className="shrink-0 font-mono text-(length:--text-micro) text-muted-foreground">
+          <span data-slot="task-preview-id" className="shrink-0 font-mono text-(length:--text-micro) text-muted-foreground">
             {issue.identifier ?? issue.id.slice(0, 8)}
           </span>
-          {projectName ? (
+          {projectName && appearance !== "refreshed" ? (
             <>
               <QuicklookSeparator className="shrink-0 text-muted-foreground" />
               <span
@@ -194,12 +209,13 @@ export function IssueQuicklookCard({
             </>
           ) : null}
         </div>
-        <span className="shrink-0 text-(length:--text-micro) text-muted-foreground">
+        <span data-slot="task-preview-time" className="shrink-0 text-(length:--text-micro) text-muted-foreground">
           {timeAgo(new Date(issue.updatedAt))}
         </span>
       </div>
 
       <RouterDom.Link
+        data-slot="task-preview-title"
         to={linkTo}
         state={linkState ?? withIssueDetailHeaderSeed(null, issue)}
         className="block text-sm font-medium leading-snug hover:underline line-clamp-2"
@@ -208,13 +224,22 @@ export function IssueQuicklookCard({
       </RouterDom.Link>
 
       {description ? (
-        <p className="text-xs leading-5 text-muted-foreground [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:4] overflow-hidden">
+        <p data-slot="task-preview-description" className={cn("text-xs leading-5 text-muted-foreground [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:4] overflow-hidden", 
+          // A preview loads a task by id, so it can show another company's task
+          // than the selected one. Only the selected company's own task is work
+          // content in session replay; any other always masks.
+          summary?.maskInReplay
+            ? ANALYTICS_MASK_CLASS
+            : workContentClassForCompany(issue.companyId, selectedCompanyId),
+        )}>
           {description}
         </p>
       ) : null}
     </div>
   );
 }
+
+export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
 
 export const IssueLinkQuicklook = React.forwardRef<
   HTMLAnchorElement,
@@ -239,6 +264,8 @@ export const IssueLinkQuicklook = React.forwardRef<
     onClick,
     onClickCapture,
     onMouseEnter,
+    onMouseLeave,
+    onPointerDown,
     onFocus,
     onBlur,
     onTouchStart,
@@ -358,9 +385,7 @@ export const IssueLinkQuicklook = React.forwardRef<
   });
 
   const detailPath = createIssueDetailPath(issuePathId);
-  const handlePrefetch = React.useCallback(() => {
-    void prefetchIssueDetailForNavigation(queryClient, issuePathId, { issue: issuePrefetch });
-  }, [issuePathId, issuePrefetch, queryClient]);
+  const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
       ref={setTriggerRef}
@@ -368,25 +393,34 @@ export const IssueLinkQuicklook = React.forwardRef<
       state={prefetchedState}
       className={className}
       onMouseEnter={(event) => {
-        handlePrefetch();
+        prefetchHandlers.onMouseEnter(event);
         onMouseEnter?.(event);
       }}
+      onMouseLeave={(event) => {
+        prefetchHandlers.onMouseLeave(event);
+        onMouseLeave?.(event);
+      }}
+      onPointerDown={(event) => {
+        prefetchHandlers.onPointerDown(event);
+        onPointerDown?.(event);
+      }}
       onFocus={(event) => {
-        handlePrefetch();
+        prefetchHandlers.onFocus(event);
         openNow();
         onFocus?.(event);
       }}
       onBlur={(event) => {
+        prefetchHandlers.onBlur(event);
         // Let clicks inside the portaled quicklook content finish before closing.
         setTimeout(() => close(), 0);
         onBlur?.(event);
       }}
       onTouchStart={(event) => {
-        handlePrefetch();
+        prefetchHandlers.onTouchStart(event);
         onTouchStart?.(event);
       }}
       onClickCapture={(event) => {
-        handlePrefetch();
+        prefetchHandlers.onClickCapture(event);
         onClickCapture?.(event);
       }}
       onClick={(event) => {
@@ -407,10 +441,8 @@ export const IssueLinkQuicklook = React.forwardRef<
     <Popover open={open} onOpenChange={(next) => (next ? openNow() : close())}>
       <PopoverTrigger
         asChild
-        onMouseEnter={() => {
-          handlePrefetch();
-          scheduleOpen();
-        }}
+        // The link's own hover handler warms the task; history waits for a dwell.
+        onMouseEnter={scheduleOpen}
         onMouseLeave={close}
       >
         {link}

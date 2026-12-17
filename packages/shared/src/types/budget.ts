@@ -16,14 +16,25 @@ export interface BudgetPolicy {
   metric: BudgetMetric;
   windowKind: BudgetWindowKind;
   amount: number;
+  reservationCents?: string;
   warnPercent: number;
   hardStopEnabled: boolean;
+  unpricedUsagePolicy: "block" | "allow";
   notifyEnabled: boolean;
   isActive: boolean;
   createdByUserId: string | null;
   updatedByUserId: string | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface BudgetAttemptBreakdown {
+  manual: number;
+  scheduled: number;
+  delegated: number;
+  webhook: number;
+  retried: number;
+  preLeaseFailed: number;
 }
 
 export interface BudgetPolicySummary {
@@ -35,11 +46,19 @@ export interface BudgetPolicySummary {
   metric: BudgetMetric;
   windowKind: BudgetWindowKind;
   amount: number;
+  reservationCents?: string;
   observedAmount: number;
+  observedAmountExact?: string;
+  unpricedEventCount: number;
+  pendingRunCount: number;
+  unpricedUsageBlocked?: boolean;
+  attemptBreakdown?: BudgetAttemptBreakdown;
+  oldestAttemptExpiresAt?: Date | null;
   remainingAmount: number;
   utilizationPercent: number;
   warnPercent: number;
   hardStopEnabled: boolean;
+  unpricedUsagePolicy: "block" | "allow";
   notifyEnabled: boolean;
   isActive: boolean;
   status: "ok" | "warning" | "hard_stop";
@@ -85,9 +104,11 @@ export interface BudgetPolicyUpsertInput {
   scopeId: string;
   metric?: BudgetMetric;
   windowKind?: BudgetWindowKind;
-  amount: number;
+  amount?: number;
+  reservationCents?: string | number;
   warnPercent?: number;
   hardStopEnabled?: boolean;
+  unpricedUsagePolicy?: "block" | "allow";
   notifyEnabled?: boolean;
   isActive?: boolean;
 }

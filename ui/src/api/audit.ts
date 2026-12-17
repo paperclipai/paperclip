@@ -1,3 +1,4 @@
+import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { api } from "./client";
 
 /**
@@ -52,6 +53,7 @@ export interface AuditActionFilters {
   responsibleUserId?: string | null;
   runId?: string | null;
   entityType?: string | null;
+  /** Exact entity ID. */
   entityId?: string | null;
   /** Action-domain prefix, e.g. `issue.` or `issue.comment_added`. */
   action?: string | null;
@@ -86,12 +88,17 @@ export const auditApi = {
    * 403 without `audit:view_agent_actions`; `actorScope: "all"` returns a
    * redacted basic tier to ordinary company readers.
    */
-  listAgentActions: (companyId: string, filters: AuditActionFilters = {}) => {
+  listAgentActions: (
+    companyId: string,
+    filters: AuditActionFilters = {},
+    options?: { signal?: AbortSignal },
+  ) => {
     const search = buildAuditQuery(filters);
     const qs = search.toString();
-    return api.get<AuditActionsResponse>(
-      `/companies/${companyId}/audit/agent-actions${qs ? `?${qs}` : ""}`,
-    );
+    const path = `/companies/${companyId}/audit/agent-actions${qs ? `?${qs}` : ""}`;
+    return options?.signal
+      ? api.get<AuditActionsResponse>(path, { signal: options.signal })
+      : api.get<AuditActionsResponse>(path);
   },
 
   /**
@@ -101,15 +108,22 @@ export const auditApi = {
   exportAgentActionsCsv: async (
     companyId: string,
     filters: Omit<AuditActionFilters, "cursor" | "limit"> = {},
+    options?: { signal?: AbortSignal },
   ): Promise<Blob> => {
     const search = buildAuditQuery(filters);
     const qs = search.toString();
     const res = await fetch(
       `/api/companies/${companyId}/audit/agent-actions.csv${qs ? `?${qs}` : ""}`,
-      { credentials: "include", headers: { Accept: "text/csv" } },
+      {
+        credentials: "include",
+        headers: { Accept: "text/csv" },
+        ...(options?.signal ? { signal: options.signal } : {}),
+      },
     );
     if (!res.ok) {
       const body = await res.json().catch(() => null);
+      const recovery = tenantSessionRecovery.recoverIfNeeded(res.status, body);
+      if (recovery) return recovery;
       const message = (body as { error?: string } | null)?.error ?? `Export failed: ${res.status}`;
       throw new Error(message);
     }

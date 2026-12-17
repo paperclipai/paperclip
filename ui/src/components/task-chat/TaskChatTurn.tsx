@@ -1,13 +1,16 @@
+import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
+import { groupImageResources } from "./image-resources";
 import { useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
+import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
+import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { Check, ChevronRight, X } from "lucide-react";
-import { MarkdownBody } from "@/components/MarkdownBody";
 import type {
   TaskChatTurnItem,
   TaskChatTurnChildItem,
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
-import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
@@ -19,10 +22,9 @@ interface TaskChatTurnProps {
    */
   timestampPrefix?: string;
   /**
-   * Content rendered on the header row, leading the summary line (PAP-413: the
-   * copy/👍/👎 action cluster). It sits beside the summary button — NOT inside
-   * the expandable fold — so it stays anchored to the summary line when the
-   * tool history expands beneath it, instead of drifting to the fold's center.
+   * Content rendered on the header row (PAP-413: the copy/👍/👎 action
+   * cluster). The inspection caret and timestamp stay left; actions sit at the
+   * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
 }
@@ -75,66 +77,39 @@ export function TaskChatTurn({
   timestampPrefix,
   leading,
 }: TaskChatTurnProps) {
+  const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
-  // The new Paperclip Runner task surface owns one durable chronological
-  // timeline. The Worked/Stopped row is its stable header, so it stays directly
-  // below the preceding human bubble and above commentary, activity phases,
-  // request receipts, and plan artifacts. The classic task interface continues
-  // to use the run-wide fold below.
   if (item.standaloneHeader) {
+    const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
     return (
       <div
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
-        <div
-          className="flex min-h-8 w-full min-w-0 items-center gap-2 pb-1 pt-1.5 text-sm text-muted-foreground"
+        {item.agentName || !item.historical ? <div
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
         >
-          {item.agentName ? (
-            <TaskChatAgentIdentity
-              agentName={item.agentName}
-              agentIcon={item.agentIcon}
-            />
-          ) : null}
-          <span className="min-w-0 truncate">
-            {item.summary.durationLabel
-              ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-              : item.summary.failed
-                ? "Stopped"
-                : "Worked"}
-          </span>
-        </div>
-        {item.items.length > 0 ? (
-          <div
-            className="flex min-w-0 flex-col gap-2 py-1"
-            data-testid="task-chat-turn-timeline"
-          >
-            {item.items.map((child) => (
-              <div
-                className="min-w-0"
-                key={child.id}
-                data-testid="task-chat-turn-timeline-row"
-                data-timeline-row-id={child.id}
-              >
-                {renderChild(child)}
-              </div>
-            ))}
-          </div>
-        ) : null}
-        {item.finalResponse ? (
-          <div className="w-full" data-testid="task-chat-final-response">
-            <div
-              className="break-words px-1 py-2 text-sm text-foreground"
-              data-testid="task-chat-agent-bubble"
-            >
-              <MarkdownBody softBreaks linkIssueReferences>
-                {item.finalResponse.text}
-              </MarkdownBody>
-            </div>
-          </div>
-        ) : null}
+          <TaskChatRunnerHeader
+            agentName={item.agentName}
+            agentIcon={item.agentIcon}
+            agent={item.agent}
+            status={item.summary.failed ? "failed" : "succeeded"}
+            startedAtMs={null}
+            statusContent={!item.historical && <span className="min-w-0 truncate text-sm text-muted-foreground">
+              {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
+              {completed ? null : item.summary.durationLabel
+                ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
+                : item.summary.failed
+                  ? "Stopped"
+                  : "Worked"}
+            </span>}
+          />
+        </div> : null}
+        <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
+        <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed}
+          history={item.workHistory} renderChild={renderChild} />
+        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} />}
       </div>
     );
   }
@@ -154,6 +129,10 @@ export function TaskChatTurn({
   const [open, setOpen] = useState(
     () => !item.settled && item.liveStatus == null,
   );
+  // Historical folds can contain thousands of tool/reasoning rows. Mount them
+  // on first inspection, then retain them for closing motion and child state.
+  const [historyMounted, setHistoryMounted] = useState(open);
+  if (open && !historyMounted) setHistoryMounted(true);
   const [prevSettled, setPrevSettled] = useState(item.settled);
   const [wasParentRow, setWasParentRow] = useState(parentRow);
 
@@ -172,7 +151,8 @@ export function TaskChatTurn({
   const folded = (item.settled || parentRow) && !open;
   const SummaryIcon = item.summary.failed ? X : Check;
 
-  const header = item.settled ? (
+  const showSettledHeader = item.settled && (!item.historical || expandable);
+  const header = showSettledHeader ? (
     <button
       type="button"
       onClick={() => setOpen((o) => !o)}
@@ -182,6 +162,7 @@ export function TaskChatTurn({
         item.standaloneHeader
           ? "border-b border-border/70 py-2 text-sm"
           : "py-0.5 text-xs",
+        streamlined && "min-w-0",
       )}
       data-testid="task-chat-turn-summary"
     >
@@ -193,11 +174,11 @@ export function TaskChatTurn({
           </span>
         </>
       ) : null}
-      {!item.standaloneHeader ? (
+      {!item.standaloneHeader && !item.historical ? (
         <SummaryIcon className="h-3.5 w-3.5 shrink-0" />
       ) : null}
       <span>
-        {item.standaloneHeader && item.summary.durationLabel
+        {item.historical ? "Activity" : item.standaloneHeader && item.summary.durationLabel
           ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
           : item.summary.failed
             ? "Stopped"
@@ -244,16 +225,21 @@ export function TaskChatTurn({
       data-settled={item.settled ? "true" : "false"}
     >
       {leading ? (
-        // Actions ride the header row (items-center matches them to the summary
-        // line), and the fold below is a separate sibling — so expanding the
-        // tool history never moves the actions off the summary line (PAP-413).
-        <div className="flex items-center gap-1">
-          {leading}
-          {header}
-        </div>
+        streamlined ? (
+          <div className="flex w-full items-center justify-between gap-2">
+            <div className="min-w-0">{header}</div>
+            <div className="shrink-0">{leading}</div>
+          </div>
+        ) : (
+          <div className="flex items-center gap-1">
+            {leading}
+            {header}
+          </div>
+        )
       ) : (
         header
       )}
+      <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
       <div
         className="tc-turn-fold"
         data-folded={folded ? "true" : "false"}
@@ -261,7 +247,7 @@ export function TaskChatTurn({
       >
         <div>
           <div className="flex flex-col gap-2 pt-1">
-            {foldedItems.map((child) => (
+            {historyMounted && groupImageResources(foldedItems).map((child) => (
               <div key={child.id}>{renderChild(child)}</div>
             ))}
           </div>

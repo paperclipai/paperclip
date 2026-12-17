@@ -4,12 +4,18 @@ import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
-import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, hasCompanyAccess } from "./authz.js";
+import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { accessService, heartbeatService, issueService } from "../services/index.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 import { logActivity } from "../services/activity-log.js";
+import { issueContextUsage } from "../services/issue-context-usage.js";
+import { contextCompactionService } from "../services/context-compaction.js";
+import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
+import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
+import { skillAccessService } from "../services/skill-access.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -99,6 +105,10 @@ const createActivitySchema = z.object({
   details: z.record(z.string(), z.unknown()).optional().nullable(),
 });
 
+const companyActivityQuerySchema = z.object({
+  agentId: z.preprocess((value) => (value === "" ? undefined : value), z.string().guid().optional()),
+});
+
 const agentActionAuditActorScopeSchema = z.enum(["agents", "all"]);
 
 const agentActionAuditQuerySchema = z.object({
@@ -138,6 +148,11 @@ export function activityRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     if (await hasAgentAuditPermission(req, companyId)) return;
     throw forbidden("Missing permission: audit:view_agent_actions");
+  }
+
+  async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId">) {
+    const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
+    return { ...page, items: await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items) };
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
@@ -191,6 +206,9 @@ export function activityRoutes(db: Db) {
     assigneeAgentId: string | null;
     assigneeUserId: string | null;
     status: string;
+    originKind?: string | null;
+    originId?: string | null;
+    responsibleUserId?: string | null;
   }) {
     const decision = await access.decide({
       actor: req.actor,
@@ -204,6 +222,9 @@ export function activityRoutes(db: Db) {
         assigneeAgentId: issue.assigneeAgentId,
         assigneeUserId: issue.assigneeUserId,
         status: issue.status,
+        originKind: issue.originKind,
+        originId: issue.originId,
+        responsibleUserId: issue.responsibleUserId,
       },
     });
     if (decision.allowed) return true;
@@ -219,20 +240,51 @@ export function activityRoutes(db: Db) {
     return issueSvc.getById(rawId);
   }
 
+  async function resolveIssueReadAccessContextByRef(rawId: string) {
+    if (typeof issueSvc.getReadAccessContextById === "function") {
+      return issueSvc.getReadAccessContextById(rawId);
+    }
+    return resolveIssueByRef(rawId);
+  }
+
   router.get("/companies/:companyId/activity", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyScopeReadAllowed(req, res, companyId))) return;
 
+    const parsedQuery = companyActivityQuerySchema.safeParse({ agentId: req.query.agentId });
+    if (!parsedQuery.success) {
+      throw badRequest("Invalid activity query", parsedQuery.error.issues);
+    }
+
+    const entityType = req.query.entityType as string | undefined;
+    const [readCondition, skillCondition] = await Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      skillAccessService(db).activityCondition(companyId, entityType),
+    ]);
     const filters = {
       companyId,
-      agentId: req.query.agentId as string | undefined,
-      entityType: req.query.entityType as string | undefined,
+      agentId: parsedQuery.data.agentId,
+      entityType,
       entityId: req.query.entityId as string | undefined,
       limit: normalizeActivityLimit(Number(req.query.limit)),
+      readCondition,
+      skillCondition,
+      dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
-    const result = await svc.list(filters);
-    res.json(result);
+    const listed = await svc.list(filters);
+    const [sanitized, named] = await Promise.all([
+      withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed),
+      svc.withActorNames(listed),
+    ]);
+    res.json(
+      sanitized === listed
+        ? named
+        : sanitized.map((row, index) => ({
+            ...row,
+            actorName: named[index]?.actorName ?? row.actorId,
+          })),
+    );
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
@@ -255,7 +307,7 @@ export function activityRoutes(db: Db) {
       throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
     }
     if (parsedQuery.data.actorScope === "agents") {
-      const result = await agentAudit.list({ companyId, ...parsedQuery.data });
+      const result = await listAudit(req, { companyId, ...parsedQuery.data });
       res.json({ ...result, accessTier: "full" });
       return;
     }
@@ -264,7 +316,7 @@ export function activityRoutes(db: Db) {
     if (!canViewAttribution && hasAttributionFilters(parsedQuery.data)) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
     }
-    const result = await agentAudit.list({ companyId, ...parsedQuery.data });
+    const result = await listAudit(req, { companyId, ...parsedQuery.data });
     res.json({
       ...(canViewAttribution ? result : stripAuditAttribution(result)),
       accessTier: canViewAttribution ? "full" : "basic",
@@ -284,7 +336,7 @@ export function activityRoutes(db: Db) {
     const rows: Awaited<ReturnType<typeof agentAudit.list>>["items"] = [];
     let cursor: string | undefined;
     do {
-      const page = await agentAudit.list({ companyId, ...filters, cursor, limit: AUDIT_CSV_PAGE_SIZE });
+      const page = await listAudit(req, { companyId, ...filters, cursor, limit: AUDIT_CSV_PAGE_SIZE });
       for (const item of page.items) {
         if (rows.length >= AUDIT_CSV_EXPORT_MAX_ROWS) break;
         rows.push(item);
@@ -340,26 +392,69 @@ export function activityRoutes(db: Db) {
 
   router.get("/issues/:id/activity", async (req, res) => {
     const rawId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const result = await svc.forIssue(issue.id);
-    res.json(result);
+    if (req.query.view === "comment-inputs") {
+      const parsed = z.array(z.string().uuid()).max(100).safeParse(
+        typeof req.query.commentIds === "string" && req.query.commentIds ? req.query.commentIds.split(",") : [],
+      );
+      if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
+      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
+      return;
+    }
+    const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
+    const result = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
+    res.json(await svc.withActorNames(result));
   });
 
   router.get("/issues/:id/runs", async (req, res) => {
     const rawId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const result = await svc.runsForIssue(issue.companyId, issue.id);
-    res.json(result);
+    const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+    if (req.query.runIds !== undefined) {
+      const parsed = z.array(z.string().uuid()).min(1).max(100).safeParse(
+        typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
+      );
+      if (!parsed.success) throw badRequest("runIds must contain 1 to 100 UUIDs");
+      const selected = await svc.runsForIssue(
+        issue.companyId,
+        issue.id,
+        viewerUserId,
+        undefined,
+        parsed.data,
+        { skipLivenessBackfill: true },
+      );
+      res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, selected, run => run.runId));
+      return;
+    }
+    const result = await (req.query.view === "recent"
+      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
+      : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
+    res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, run => run.runId));
+  });
+
+  router.get("/issues/:id/context-usage", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, resolveIssueByRef(req.params.id as string), "Issue not found");
+    if (!issue) return;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    if (!issue.assigneeAgentId) {
+      res.json(null);
+      return;
+    }
+    const [usage, compaction] = await Promise.all([
+      issueContextUsage(db, issue.companyId, issue),
+      contextCompactionService(db).availability(issue.companyId, issue),
+    ]);
+    res.json(usage ? { ...usage, compaction } : null);
   });
 
   router.get("/heartbeat-runs/:runId/issues", async (req, res) => {
     assertAuthenticated(req);
     const runId = req.params.runId as string;
-    const run = await heartbeat.getRun(runId);
+    const run = await heartbeat.getRunReadAccess(runId);
     if (!run || !hasCompanyAccess(req, run.companyId)) {
       // Return `200 []` for both "doesn't exist" and "cross-tenant" — preserves the
       // legacy API contract while keeping the cross-tenant existence oracle closed
@@ -369,7 +464,11 @@ export function activityRoutes(db: Db) {
     }
     assertCompanyAccess(req, run.companyId);
     if (!(await assertCompanyScopeReadAllowed(req, res, run.companyId))) return;
-    const result = await svc.issuesForRun(runId);
+    if (!(await canActorReadHeartbeatRun(db, access, req.actor, run))) {
+      res.json([]);
+      return;
+    }
+    const result = await svc.issuesForRun(runId, await issueReadSqlCondition(db, req.actor));
     res.json(result);
   });
 

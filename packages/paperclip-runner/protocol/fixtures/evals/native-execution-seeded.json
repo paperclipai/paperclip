@@ -24,7 +24,7 @@
     "prpVersion": 1,
     "nativeExecutionVersion": 1,
     "catalogVersion": 1,
-    "catalogSha256": "sha256:e5a90079e1641e50f2f07a320856bbef622c04810384ffdd1895576cc16c4c5c",
+    "catalogSha256": "sha256:a7a72b7c5992cc9c6d2bbad07485eec47fd2609d3c7b050b7ed52b1a8ab13963",
     "driverContractVersion": 1,
     "driverKind": "paperclip-deterministic",
     "driverVersion": "1.0.0"
@@ -136,7 +136,11 @@
             }
           ]
         },
-        "evidence": [{ "receiptId": "receipt_evals_seeded" }],
+        "evidence": [
+          {
+            "receiptId": "receipt_evals_seeded"
+          }
+        ],
         "verification": [
           {
             "commandOrCheck": "rejected tool effect stays denied",

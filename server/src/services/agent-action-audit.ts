@@ -1,3 +1,4 @@
+import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -20,6 +21,7 @@ export interface AgentActionAuditFilters {
   to?: Date;
   cursor?: string;
   limit: number;
+  dashboardUserId?: string | null;
 }
 
 type CursorValue = { createdAt: string; id: string };
@@ -54,7 +56,9 @@ export function agentActionAuditService(db: Db) {
       const cursor = decodeCursor(filters.cursor);
       if (filters.cursor && !cursor) throw badRequest("Invalid audit cursor");
       const effectiveResponsibleUserId = sql<string | null>`coalesce(${activityLog.responsibleUserId}, ${heartbeatRuns.responsibleUserId})`;
-      const conditions = [eq(activityLog.companyId, filters.companyId)];
+      const conditions = [eq(activityLog.companyId, filters.companyId),
+        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
+        sql<boolean>`${activityLog.entityType} <> 'case'`];
       // Preserve the historical agent-audit query unless the caller opts into
       // the unified all-actors feed explicitly.
       if (filters.actorScope !== "all") conditions.push(isNotNull(activityLog.agentId));
@@ -68,7 +72,7 @@ export function agentActionAuditService(db: Db) {
       )!);
       if (filters.runId) conditions.push(eq(activityLog.runId, filters.runId));
       if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
-      if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+      if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId.trim()));
       if (filters.action) conditions.push(sql<boolean>`starts_with(${activityLog.action}, ${filters.action})`);
       if (filters.actorType) conditions.push(eq(activityLog.actorType, filters.actorType));
       if (filters.from) conditions.push(gte(activityLog.createdAt, filters.from));

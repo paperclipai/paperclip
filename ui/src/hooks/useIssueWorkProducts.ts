@@ -1,0 +1,76 @@
+import { useMemo } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { IssueWorkProduct } from "@paperclipai/shared";
+import { issuesApi } from "@/api/issues";
+import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { queryKeys } from "@/lib/queryKeys";
+import { keepPreviousDataForSameQueryTail } from "@/lib/query-placeholder-data";
+
+const WORK_PRODUCTS_STALE_TIME_MS = 30_000;
+
+/** Saved rows stay authoritative while GitHub enriches matching PR versions. */
+export function useIssueWorkProducts(
+  issueId: string | null | undefined,
+  options?: { enableProviderRefresh?: boolean },
+) {
+  const queryClient = useQueryClient();
+  const storedKey = queryKeys.issues.workProducts(issueId ?? "__none__");
+  const stored = useQuery({
+    queryKey: storedKey,
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        storedKey,
+        issueId!,
+        (item) => item.issue.workProducts,
+        () => issuesApi.listWorkProducts(issueId!, { signal, fresh: true }),
+      ),
+    enabled: Boolean(issueId),
+    staleTime: WORK_PRODUCTS_STALE_TIME_MS,
+    placeholderData: keepPreviousDataForSameQueryTail<IssueWorkProduct[]>(issueId ?? "__none__"),
+  });
+  const pullRequests = useMemo(
+    () => stored.data?.filter((product) => product.type === "pull_request") ?? [],
+    [stored.data],
+  );
+  const pullRequestVersions = useMemo(
+    () =>
+      pullRequests.map((product) => {
+        const updatedAt =
+          product.updatedAt instanceof Date
+            ? product.updatedAt.toISOString()
+            : String(product.updatedAt ?? "");
+        return `${product.id}:${updatedAt}`;
+      }),
+    [pullRequests],
+  );
+  const hasPullRequests = Boolean(issueId) && pullRequests.length > 0;
+  const providerEnabled = hasPullRequests && options?.enableProviderRefresh !== false;
+  const provider = useQuery({
+    // A saved PR change gets its own refresh; adding an artifact does not restart GitHub.
+    queryKey: [...queryKeys.issues.workProductPullRequestRefresh(issueId ?? "__none__"), pullRequestVersions],
+    queryFn: ({ signal }) => issuesApi.listWorkProducts(issueId!, { refreshPullRequests: true, signal, fresh: true }),
+    enabled: providerEnabled,
+    staleTime: WORK_PRODUCTS_STALE_TIME_MS,
+  });
+  const data = useMemo(() => {
+    const refreshed = new Map(provider.data?.map((product) => [product.id, product]));
+    return stored.data?.map((product) => {
+      const enriched = refreshed.get(product.id);
+      if (product.type !== "pull_request" || !enriched
+        || new Date(enriched.updatedAt).getTime() !== new Date(product.updatedAt).getTime()) return product;
+      // Never replace the saved list, its review flags, or its links with a provider snapshot.
+      return { ...product, metadata: enriched.metadata };
+    });
+  }, [stored.data, provider.data]);
+  return {
+    ...stored,
+    data,
+    isFetching: stored.isFetching || provider.isFetching,
+    isError: stored.isError || provider.isError,
+    error: stored.error ?? provider.error,
+    refetch: async () => {
+      await Promise.all([stored.refetch(), ...(providerEnabled ? [provider.refetch()] : [])]);
+    },
+  };
+}

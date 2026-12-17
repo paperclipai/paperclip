@@ -10,7 +10,9 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+
+import { verifiedRuntimeExecutableHandoff } from "./verified-runtime-executable.js";
 
 const MAX_CODEX_CREDENTIAL_BYTES = 256 * 1024;
 const PRIVATE_FILE_MODE = 0o600;
@@ -46,6 +48,7 @@ try {
 
 interface CredentialHomeLock {
   assertHeld(): void;
+  candidatePorts(): readonly [number, number, number];
   inheritanceFds(): readonly [number, number];
   activateLifetimeOwner(pid: number): Promise<void>;
   release(): Promise<void>;
@@ -53,6 +56,7 @@ interface CredentialHomeLock {
 
 interface QuarantinedCredentialCleanup {
   path: string;
+  additionalCleanupPaths: readonly string[];
   home: string;
   intentPath: string;
   ownerGeneration: CredentialLeaseGeneration;
@@ -112,6 +116,8 @@ export type ManagedCodexCredentialMode =
   "api_key" | "inline_json" | "managed_file";
 
 export interface AcpxProviderLifetimeLease {
+  /** Exact kernel quorum candidates used to prove this provider has exited. */
+  readonly lifetimeFenceCandidates: readonly [number, number, number];
   /** Duplicate both quorum listeners into the provider lifetime sentinel. */
   readonly lifetimeFenceFds: readonly [number, number];
   /** Validate the guardian while the provider-lifetime quorum is still held. */
@@ -119,8 +125,7 @@ export interface AcpxProviderLifetimeLease {
   close(): Promise<void>;
 }
 
-export interface ManagedCodexCredentialLease
-  extends AcpxProviderLifetimeLease {
+export interface ManagedCodexCredentialLease extends AcpxProviderLifetimeLease {
   readonly path: string;
   readonly mode: ManagedCodexCredentialMode;
 }
@@ -138,6 +143,7 @@ export async function acquireAcpxProviderLifetimeLease(input: {
   let closeAttempt: Promise<void> | null = null;
   let lifetimeOwnerAttempt: Promise<void> | null = null;
   return Object.freeze({
+    lifetimeFenceCandidates: lock.candidatePorts(),
     lifetimeFenceFds: lock.inheritanceFds(),
     async activateLifetimeOwner(pid: number): Promise<void> {
       if (closed || closeAttempt !== null) {
@@ -175,6 +181,9 @@ export async function stageManagedCodexCredential(input: {
   agentHomeDirectory: string;
   environment?: NodeJS.ProcessEnv;
   sourcePath?: string;
+  /** Extra sibling credential/log paths covered by this lease's durable cleanup intent and crash quarantine. */
+  additionalCleanupPaths?: readonly string[];
+  validateDocument?: (bytes: Buffer) => void;
 }): Promise<ManagedCodexCredentialLease> {
   const home = await resolvePrivateAgentHome(input.agentHomeDirectory);
   // Join an older failed close before claiming the next generation. This
@@ -224,6 +233,8 @@ async function stageClaimedManagedCodexCredential(
   input: {
     environment?: NodeJS.ProcessEnv;
     sourcePath?: string;
+    additionalCleanupPaths?: readonly string[];
+    validateDocument?: (bytes: Buffer) => void;
   },
   home: string,
   ownerGeneration: CredentialLeaseGeneration,
@@ -232,10 +243,12 @@ async function stageClaimedManagedCodexCredential(
   const destination = join(home, "auth.json");
   const stagingPath = join(home, CREDENTIAL_STAGING_FILE);
   const intentPath = join(home, CREDENTIAL_CLEANUP_INTENT);
+  const additionalCleanupPaths = [...(input.additionalCleanupPaths ?? [])];
   lock.assertHeld();
   await recoverPersistedCredentialCleanup(
     destination,
     stagingPath,
+    additionalCleanupPaths,
     home,
     intentPath,
   );
@@ -243,7 +256,7 @@ async function stageClaimedManagedCodexCredential(
   // installed credential and the deterministic staging pathname before every
   // admission, even when a prior cleanup-intent entry was lost with a runner
   // crash. Only after their absence is durable may a new intent be created.
-  await removeCredentialArtifacts([destination, stagingPath], home);
+  await removeCredentialArtifacts([destination, stagingPath, ...additionalCleanupPaths], home);
   const environment = input.environment ?? {};
   const hasApiKey = Boolean(
     environment.CODEX_API_KEY || environment.OPENAI_API_KEY,
@@ -285,6 +298,7 @@ async function stageClaimedManagedCodexCredential(
     await createCredentialCleanupIntent(intentPath, home);
     return credentialLease(
       destination,
+      additionalCleanupPaths,
       home,
       intentPath,
       "api_key",
@@ -298,6 +312,7 @@ async function stageClaimedManagedCodexCredential(
     : await readManagedCredential(input.sourcePath!);
   try {
     validateCredentialDocument(credential);
+    input.validateDocument?.(credential);
     // As with API-key mode, an intent-publication failure occurs before any
     // credential mutation and therefore needs no process-only quarantine.
     await createCredentialCleanupIntent(intentPath, home);
@@ -309,6 +324,7 @@ async function stageClaimedManagedCodexCredential(
       // intent so later staging must recover both before admission.
       quarantineCredentialCleanup(
         destination,
+        additionalCleanupPaths,
         home,
         intentPath,
         ownerGeneration,
@@ -321,6 +337,7 @@ async function stageClaimedManagedCodexCredential(
   }
   return credentialLease(
     destination,
+    additionalCleanupPaths,
     home,
     intentPath,
     hasInlineJson ? "inline_json" : "managed_file",
@@ -362,10 +379,11 @@ async function acquireCredentialHomeLock(
   // contenders cannot both reach quorum; one unrelated occupied listener is
   // tolerated without probing or trusting the process behind it.
   const servers: Server[] = [];
+  const candidatePorts = credentialLeasePorts(home);
   let invalid: Error | null = null;
   let released = false;
   try {
-    for (const port of credentialLeasePorts(home)) {
+    for (const port of candidatePorts) {
       const server = createServer((socket) => socket.destroy());
       try {
         await listenForCredentialLease(server, port);
@@ -430,6 +448,9 @@ async function acquireCredentialHomeLock(
         throw new Error("Managed Codex credential ownership was lost");
       }
     },
+    candidatePorts(): readonly [number, number, number] {
+      return candidatePorts;
+    },
     inheritanceFds(): readonly [number, number] {
       this.assertHeld();
       return inheritanceFds;
@@ -465,7 +486,7 @@ async function acquireCredentialHomeLock(
   });
 }
 
-function credentialLeasePorts(home: string): readonly number[] {
+function credentialLeasePorts(home: string): readonly [number, number, number] {
   const userScope =
     typeof process.getuid === "function" ? String(process.getuid()) : "win32";
   const digest = createHash("sha256")
@@ -476,11 +497,13 @@ function credentialLeasePorts(home: string): readonly number[] {
     .digest();
   const start = digest.readUInt16BE(0) % CREDENTIAL_LEASE_PORT_COUNT;
   const step = (digest.readUInt16BE(2) | 1) % CREDENTIAL_LEASE_PORT_COUNT;
-  return Array.from(
-    { length: CREDENTIAL_LEASE_CANDIDATES },
-    (_, index) =>
-      CREDENTIAL_LEASE_PORT_MIN +
-      ((start + index * step) % CREDENTIAL_LEASE_PORT_COUNT),
+  return Object.freeze(
+    Array.from(
+      { length: CREDENTIAL_LEASE_CANDIDATES },
+      (_, index) =>
+        CREDENTIAL_LEASE_PORT_MIN +
+        ((start + index * step) % CREDENTIAL_LEASE_PORT_COUNT),
+    ) as [number, number, number],
   );
 }
 
@@ -527,6 +550,7 @@ async function closeCredentialLeaseServer(server: Server): Promise<void> {
 }
 function quarantineCredentialCleanup(
   path: string,
+  additionalCleanupPaths: readonly string[],
   home: string,
   intentPath: string,
   ownerGeneration: CredentialLeaseGeneration,
@@ -536,6 +560,7 @@ function quarantineCredentialCleanup(
   if (existing !== undefined) return;
   const cleanup: QuarantinedCredentialCleanup = {
     path,
+    additionalCleanupPaths,
     home,
     intentPath,
     ownerGeneration,
@@ -561,12 +586,16 @@ function startCredentialCleanupRecovery(
         // Never let a stale cleanup callback mutate a successor's credential
         // after kernel ownership has been lost.
         assertCredentialCleanupAuthority(cleanup);
-        await removeReplaceableCredential(cleanup.path);
-        await removeReplaceableCredential(
+        const artifacts = [
+          cleanup.path,
           join(cleanup.home, CREDENTIAL_STAGING_FILE),
-        );
+          ...cleanup.additionalCleanupPaths,
+        ];
+        for (const artifact of artifacts) {
+          await removeReplaceableCredential(artifact);
+        }
         assertCredentialCleanupAuthority(cleanup);
-        await syncDirectory(cleanup.home);
+        await syncDirectoriesForArtifacts(artifacts, cleanup.home);
         assertCredentialCleanupAuthority(cleanup);
         await removeCredentialCleanupIntent(cleanup.intentPath, cleanup.home);
         assertCredentialCleanupAuthority(cleanup);
@@ -627,16 +656,18 @@ async function recoverQuarantinedCredentialCleanup(
 async function recoverPersistedCredentialCleanup(
   path: string,
   stagingPath: string,
+  additionalCleanupPaths: readonly string[],
   home: string,
   intentPath: string,
 ): Promise<void> {
   if (!(await pathExists(intentPath))) return;
-  await removeCredentialArtifacts([path, stagingPath], home);
+  await removeCredentialArtifacts([path, stagingPath, ...additionalCleanupPaths], home);
   await removeCredentialCleanupIntent(intentPath, home);
 }
 
 function credentialLease(
   path: string,
+  additionalCleanupPaths: readonly string[],
   home: string,
   intentPath: string,
   mode: ManagedCodexCredentialMode,
@@ -652,6 +683,7 @@ function credentialLease(
   return Object.freeze({
     path,
     mode,
+    lifetimeFenceCandidates: lock.candidatePorts(),
     lifetimeFenceFds: lock.inheritanceFds(),
     async activateLifetimeOwner(pid: number): Promise<void> {
       if (closed || closeAttempt !== null) {
@@ -686,13 +718,14 @@ function credentialLease(
         }
         try {
           lock.assertHeld();
-          await removeCredential(path, home);
+          await removeCredentialArtifacts([path, ...additionalCleanupPaths], home);
           await removeCredentialCleanupIntent(intentPath, home);
           await lock.release();
           closed = true;
         } catch (error) {
           quarantineCredentialCleanup(
             path,
+            additionalCleanupPaths,
             home,
             intentPath,
             ownerGeneration,
@@ -767,7 +800,7 @@ function boundedInlineCredential(value: string): Buffer {
   return bytes;
 }
 
-async function readManagedCredential(sourcePath: string): Promise<Buffer> {
+export async function readManagedCredential(sourcePath: string): Promise<Buffer> {
   let handle: FileHandle;
   try {
     handle = await open(
@@ -910,8 +943,18 @@ async function removeReplaceableCredential(path: string): Promise<void> {
   }
 }
 
-async function removeCredential(path: string, home: string): Promise<void> {
-  await removeCredentialArtifacts([path], home);
+async function syncDirectoriesForArtifacts(
+  paths: readonly string[],
+  home: string,
+): Promise<void> {
+  const dirs = new Set<string>([home]);
+  for (const artifact of paths) {
+    const parent = dirname(artifact);
+    if (parent !== home && await pathExists(parent)) dirs.add(parent);
+  }
+  for (const dir of dirs) {
+    await syncDirectoryDurably(dir);
+  }
 }
 
 async function removeCredentialArtifacts(
@@ -924,7 +967,7 @@ async function removeCredentialArtifacts(
   // Sync even after ENOENT: a previous unlink may have succeeded before its
   // directory sync failed. Never report cleanup or finish preflight while the
   // removal can still be rolled back by a crash.
-  await syncDirectoryDurably(home);
+  await syncDirectoriesForArtifacts(paths, home);
 }
 
 async function syncDirectoryDurably(directory: string): Promise<void> {
@@ -1128,8 +1171,9 @@ async function runDirectorySyncHelper(directory: string): Promise<void> {
   }
   let child: ChildProcess;
   try {
+    const runtimeHandoff = verifiedRuntimeExecutableHandoff(3);
     child = spawn(
-      process.execPath,
+      runtimeHandoff.executable,
       [
         "--input-type=module",
         "--eval",
@@ -1140,7 +1184,10 @@ async function runDirectorySyncHelper(directory: string): Promise<void> {
         // The helper imports only Node built-ins. Do not inherit loader hooks or
         // any credential-bearing process environment into the durability worker.
         env: {},
-        stdio: "ignore",
+        stdio:
+          runtimeHandoff.sourceFd === null
+            ? "ignore"
+            : ["ignore", "ignore", "ignore", runtimeHandoff.sourceFd],
         windowsHide: true,
       },
     );

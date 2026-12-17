@@ -38,9 +38,17 @@ import type {
   CompanySkillUpdateRequest,
   CompanySkillUpdateStatus,
   CompanySkillVersion,
+  CompanySkillVersionSummary,
   CompanySkillVersionCreateRequest,
 } from "@paperclipai/shared";
 import { api } from "./client";
+import { ApiError } from "./api-error";
+
+const SKILL_FILE_LINK_CODES = ["skill_file_outside_project", "skill_file_is_link"];
+
+export function isSkillFileLinkError(error: unknown): boolean {
+  return error instanceof ApiError && SKILL_FILE_LINK_CODES.includes((error.body as { code?: string } | null)?.code ?? "");
+}
 
 export interface CatalogListQuery {
   kind?: CatalogSkillKind;
@@ -66,7 +74,7 @@ export const companySkillsApi = {
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}`,
     ),
   versions: (companyId: string, skillId: string) =>
-    api.get<CompanySkillVersion[]>(
+    api.get<CompanySkillVersionSummary[]>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/versions`,
     ),
   version: (companyId: string, skillId: string, versionId: string) =>
@@ -192,10 +200,10 @@ export const companySkillsApi = {
     api.get<CompanySkillFileDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/files?path=${encodeURIComponent(relativePath)}`,
     ),
-  updateFile: (companyId: string, skillId: string, path: string, content: string) =>
+  updateFile: (companyId: string, skillId: string, path: string, content: string, format: Pick<CompanySkillFileDetail, "encoding" | "executable"> & { expectedVersionId?: string | null } = {}) =>
     api.patch<CompanySkillFileDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/files`,
-      { path, content },
+      { path, content, ...format },
     ),
   deleteFile: (companyId: string, skillId: string, payload: CompanySkillFileDeleteRequest) =>
     api.deleteWithBody<CompanySkillFileDeleteResult>(

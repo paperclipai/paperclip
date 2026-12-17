@@ -236,7 +236,7 @@ function createRequestConfirmationInteraction(
     kind: "request_confirmation",
     title: "Approve the proposed plan",
     summary:
-      "The responsible is waiting on a direct board decision before continuing from the plan document.",
+      "The responsible is waiting on a direct user decision before continuing from the plan document.",
     status: "pending",
     continuationPolicy: "wake_assignee",
     createdByAgentId: "agent-codex",
@@ -280,7 +280,7 @@ function createRequestCheckboxConfirmationInteraction(
     kind: "request_checkbox_confirmation",
     title: "Choose the stale drafts to delete",
     summary:
-      "The agent found several stale draft documents and needs the board to confirm exactly which ones to remove.",
+      "The agent found several stale draft documents and needs a user to confirm exactly which ones to remove.",
     status: "pending",
     continuationPolicy: "wake_assignee",
     createdByAgentId: "agent-codex",
@@ -654,6 +654,16 @@ function createToolActionConfirmationInteraction(
 
 export const pendingToolActionWriteInteraction = createToolActionConfirmationInteraction({
   id: "interaction-tool-action-pending-write",
+});
+
+// A legitimate humanized preview is shorter than the redacted argument body.
+const longToolProposal = "The release note covers the agreed accessibility checklist, rollout owners, support contacts, and readiness review for the public launch. Launch date: November 8, 2030.";
+export const pendingToolActionLongProposalInteraction = createToolActionConfirmationInteraction({
+  id: "interaction-tool-action-long-proposal",
+  toolAction: {
+    previewMarkdown: `Add the public launch note.\n\n**Text:** ${longToolProposal.slice(0, 137)}…`,
+    argumentsSummaryJson: JSON.stringify({ text: longToolProposal, apiKey: "[redacted]" }, null, 2),
+  },
 });
 
 export const pendingToolActionDestructiveInteraction = createToolActionConfirmationInteraction({
@@ -1101,7 +1111,7 @@ export const agentAddressedRequestConfirmationInteraction =
     id: "interaction-confirmation-agent-addressed",
     title: "Confirm the deploy window with the release agent",
     summary:
-      "Directed to the release agent, who owns this response without waiting on the board.",
+      "Directed to the release agent, who owns this response without waiting for a user.",
     addresseeAgentId: "agent-codex",
   });
 
@@ -1123,7 +1133,7 @@ export const humanOnlyRequestConfirmationInteraction =
   createRequestConfirmationInteraction({
     id: "interaction-confirmation-human-only",
     title: "Approve the customer-facing announcement",
-    summary: "Reserved for a human on the board because it commits the organization publicly.",
+    summary: "Reserved for a user because it commits the organization publicly.",
     requestedResolverPolicy: "human_only",
   });
 
@@ -1178,7 +1188,7 @@ export const withdrawnRequestConfirmationInteraction =
     result: {
       version: 1,
       outcome: "withdrawn",
-      reason: "Plan superseded by a newer revision; no board decision needed.",
+      reason: "Plan superseded by a newer revision; no user decision needed.",
     },
   });
 
@@ -1622,3 +1632,22 @@ export const mixedIssueThreadInteractions = [
   pendingRequestConfirmationInteraction,
   pendingAskUserQuestionsInteraction,
 ];
+
+
+export const pendingConnectionAccessInteraction = createConnectionIntentInteraction({
+  id: "interaction-connection-access",
+  title: "Grant Composio access to Researcher?",
+  payload: { ...pendingConnectionIntentInteraction.payload, serviceSlug: "composio", serviceName: "Composio",
+    serviceLogoUrl: "/brands/apps/composio.svg",
+    accessRequest: { connectionId: "22222222-2222-4222-8222-222222222222", connectionName: "My Composio",
+      tools: [
+        { catalogEntryId: "33333333-3333-4333-8333-333333333333", toolName: "COMPOSIO_SEARCH_TOOLS", versionHash: "fixture-v1", permission: "allowed" },
+        { catalogEntryId: "44444444-4444-4444-8444-444444444444", toolName: "COMPOSIO_MANAGE_CONNECTIONS", versionHash: "fixture-v1", permission: "ask_first" },
+      ],
+    },
+  },
+});
+export const grantedConnectionAccessInteraction = createConnectionIntentInteraction({
+  ...pendingConnectionAccessInteraction, id: "interaction-connection-access-granted", status: "accepted",
+  result: { version: 1, outcome: "connected", connectionId: pendingConnectionAccessInteraction.payload.accessRequest!.connectionId },
+});

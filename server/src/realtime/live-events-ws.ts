@@ -1,19 +1,42 @@
+import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
+import { isCloudSupportSession } from "../services/cloud-support-session.js";
+import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
+import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
+import { localOperatorCredential } from "../middleware/local-operator-credential.js";
+import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-credential";
+import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentApiKeys, companyMemberships, instanceUserRoles } from "@paperclipai/db";
-import type { DeploymentMode } from "@paperclipai/shared";
+import {
+  agentApiKeys,
+  companyMemberships,
+  heartbeatRuns,
+  instanceUserRoles,
+  issues,
+  projects,
+} from "@paperclipai/db";
+import { readCachedActiveMembership } from "../services/membership-read-cache.js";
+import { preparedStatement } from "../services/prepared-statements.js";
+import { issueActivityChangesTaskIdentity, type DeploymentMode, type LiveEvent } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "../middleware/logger.js";
+import { createActivityToastIdentity } from "./activity-toast-identity.js";
+import { recentSubtaskParents } from "./recent-subtask-parents.js";
+import { taskToastEligible } from "./task-toast-eligibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { trackIdleWork } from "../services/task-admission.js";
+import { createLiveRunEventRedactor } from "../services/live-run-event-redaction.js";
 
 interface WsSocket {
   readyState: number;
   ping(): void;
-  send(data: string): void;
+  bufferedAmount?: number;
+  send(data: string, callback?: (error?: Error) => void): void;
+  on(event: "message", listener: (data: Buffer, isBinary: boolean) => void): void;
   terminate(): void;
   close(code?: number, reason?: string): void;
   on(event: "pong", listener: () => void): void;
@@ -23,6 +46,7 @@ interface WsSocket {
 
 interface WsServer {
   clients: Set<WsSocket>;
+  close(): void;
   on(event: "connection", listener: (socket: WsSocket, req: IncomingMessage) => void): void;
   on(event: "close", listener: () => void): void;
   handleUpgrade(
@@ -37,10 +61,91 @@ interface WsServer {
 const require = createRequire(import.meta.url);
 const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocket: { OPEN: number };
-  WebSocketServer: new (opts: { noServer: boolean }) => WsServer;
+  WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
 };
 
+import { authorizationService, readInstanceAdmin, type AuthorizationActor } from "../services/authorization.js";
+import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+
+const LIVE_EVENT_RUN_BINDING_CACHE_MAX = 2_048;
+
+type CachedRunBinding = {
+  companyId: string;
+  scopeKind: "company" | "issue" | null;
+  issueId: string | null;
+};
+
+const liveEventRunBindingCaches = new WeakMap<Db, Map<string, CachedRunBinding>>();
+
+function supportsPreparedStatements(db: Db): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const liveEventsActiveApiKeyStatement = preparedStatement((db: Db) =>
+  db
+    .select({ id: agentApiKeys.id })
+    .from(agentApiKeys)
+    .where(and(eq(agentApiKeys.id, sql.placeholder("apiKeyId")), isNull(agentApiKeys.revokedAt)))
+    .limit(1)
+    .prepare("live_events_ws_active_api_key"),
+);
+
+const liveEventsActiveMembershipStatement = preparedStatement((db: Db) =>
+  db
+    .select()
+    .from(companyMemberships)
+    .where(
+      and(
+        eq(companyMemberships.companyId, sql.placeholder("companyId")),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, sql.placeholder("principalId")),
+        eq(companyMemberships.status, "active"),
+      ),
+    )
+    .limit(1)
+    .prepare("live_events_ws_active_membership"),
+);
+
+const liveEventsRunBindingStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      companyId: heartbeatRuns.companyId,
+      scopeKind: heartbeatRuns.scopeKind,
+      issueId: heartbeatRuns.issueId,
+    })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
+    .limit(1)
+    .prepare("live_events_ws_run_binding"),
+);
+
+const liveEventsRunBindingWithParentStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      companyId: heartbeatRuns.companyId,
+      scopeKind: heartbeatRuns.scopeKind,
+      issueId: heartbeatRuns.issueId,
+      parentId: issues.parentId,
+    })
+    .from(heartbeatRuns)
+    .leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
+    .limit(1)
+    .prepare("live_events_ws_run_binding_with_parent"),
+);
+
+function getLiveEventRunBindingCache(db: Db): Map<string, CachedRunBinding> {
+  let cache = liveEventRunBindingCaches.get(db);
+  if (!cache) {
+    cache = new Map();
+    liveEventRunBindingCaches.set(db, cache);
+  }
+  return cache;
+}
+
 interface UpgradeContext {
+  actor: AuthorizationActor;
+  apiKeyId?: string;
   companyId: string;
   actorType: "board" | "agent";
   actorId: string;
@@ -51,6 +156,8 @@ export interface CloudUpgradeActor {
   userId: string;
   /** Companies this actor may subscribe to (primary stack company + real memberships). */
   companyIds: string[];
+  /** Cloud marked this as a Paperclip staff support session. */
+  supportSession?: boolean;
 }
 
 interface IncomingMessageWithContext extends IncomingMessage {
@@ -121,28 +228,30 @@ function headersFromIncomingMessage(req: IncomingMessage): Headers {
   return headers;
 }
 
-async function authorizeUpgrade(
+export async function authorizeUpgrade(
   db: Db,
   req: IncomingMessage,
   companyId: string,
-  url: URL,
   opts: {
     deploymentMode: DeploymentMode;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
 ): Promise<UpgradeContext | null> {
-  const queryToken = url.searchParams.get("token")?.trim() ?? "";
-  const authToken = parseBearerToken(req.headers.authorization);
-  const token = authToken ?? (queryToken.length > 0 ? queryToken : null);
+  const token = parseBearerToken(req.headers.authorization);
 
   // Browser board context has no bearer token in local_trusted and authenticated modes.
   if (!token) {
     if (opts.deploymentMode === "local_trusted") {
+      const operator = localOperatorCredential();
+      const socketToken = new URL(req.url ?? "/", "http://localhost").searchParams.get(LOCAL_OPERATOR_SOCKET_PARAM);
+      if (operator.required && !operator.hasBrowserToken(socketToken)) return null;
+      if (!(await localAgentProcessBoundary().grantsImplicitBoard(req.socket))) return null;
       return {
         companyId,
         actorType: "board",
         actorId: "board",
+        actor: { type: "board", userId: "local-board", source: "local_implicit" },
       };
     }
 
@@ -161,6 +270,8 @@ async function authorizeUpgrade(
           companyId,
           actorType: "board",
           actorId: cloudActor.userId,
+          actor: { type: "board", userId: cloudActor.userId, source: "cloud_tenant", companyIds: cloudActor.companyIds,
+            ...(cloudActor.supportSession ? { supportSession: true } : {}) },
         };
       }
     }
@@ -198,6 +309,7 @@ async function authorizeUpgrade(
       companyId,
       actorType: "board",
       actorId: userId,
+      actor: { type: "board", userId, source: "session", companyIds: memberships.map(m => m.companyId) },
     };
   }
 
@@ -208,7 +320,7 @@ async function authorizeUpgrade(
     .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
     .then((rows) => rows[0] ?? null);
 
-  if (!key || key.companyId !== companyId) {
+  if (!key || key.companyId !== companyId || key.scopeConfig) {
     return null;
   }
 
@@ -221,6 +333,8 @@ async function authorizeUpgrade(
     companyId,
     actorType: "agent",
     actorId: key.agentId,
+    apiKeyId: key.id,
+    actor: { type: "agent", agentId: key.agentId, companyId, source: "agent_key", onBehalfOfUserId: key.responsibleUserId },
   };
 }
 
@@ -229,6 +343,7 @@ export function setupLiveEventsWebSocketServer(
   db: Db,
   opts: {
     deploymentMode: DeploymentMode;
+    subscribeInvalidation?: (companyId: string, resync: () => void) => () => void;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     /**
      * Resolves a Cloud-proxied browser's identity from the trusted
@@ -238,7 +353,9 @@ export function setupLiveEventsWebSocketServer(
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
 ) {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const redactRunEvent = createLiveRunEventRedactor(db);
+  const readActivityIdentity = createActivityToastIdentity(db);
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
 
@@ -260,12 +377,223 @@ export function setupLiveEventsWebSocketServer(
       return;
     }
 
-    const unsubscribe = subscribeCompanyLiveEvents(context.companyId, (event) => {
-      if (socket.readyState !== WebSocket.OPEN) return;
-      socket.send(JSON.stringify(event));
+    const access = authorizationService(db);
+    async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
+      if (event.payload.entityType === "case") return null;
+      if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
+        // Recents receipts are personal: only the owner's connections receive
+        // them, with no details, so the owner's other clients refetch the list.
+        const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
+          ? event.payload.details as Record<string, unknown> : {};
+        const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+        if (!viewerId || details.userId !== viewerId) return null;
+        return { ...event, payload: {
+          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+        } };
+      }
+      if (context!.actor.source === "local_implicit") {
+        if (event.type === "activity.logged" && event.payload.entityType === "issue") {
+          const identity = await readActivityIdentity(event);
+          const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
+            ? event.payload.details as Record<string, unknown> : {};
+          return { ...event, payload: { ...event.payload,
+            ...(event.payload.action === "issue.comment_added" ? { details: { ...details,
+              changes: undefined,
+              issueTitle: "issueTitle" in identity ? identity.issueTitle : undefined,
+              bodySnippet: "notificationDetails" in identity ? identity.notificationDetails?.bodySnippet : undefined } } : {}),
+            taskIdentityChanged: issueActivityChangesTaskIdentity(event.payload.action, event.payload.details),
+            ...identity,
+            ...await recentSubtaskParents(db, context!.actor, event.companyId, event.payload, reads) } };
+        }
+        if (event.type === "heartbeat.run.status" || event.type === "heartbeat.run.queued") {
+          return { ...event, payload: { ...event.payload,
+            ...await recentSubtaskParents(db, context!.actor, event.companyId, event.payload, reads) } };
+        }
+        return event;
+      }
+      const usePrepared = supportsPreparedStatements(db);
+      const isStreamingRunEvent = event.type === "heartbeat.run.event"
+        || event.type === "heartbeat.run.log"
+        || event.type === "heartbeat.run.tool_progress";
+      const principalActive = await sharedDeliveryRead(reads, "principal", async () => {
+        if (context!.apiKeyId) {
+          const active = usePrepared
+            ? await liveEventsActiveApiKeyStatement(db).execute({ apiKeyId: context!.apiKeyId })
+            : await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
+              .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
+          return active.length > 0;
+        }
+        const membership = await readCachedActiveMembership(
+          db,
+          { companyId: context!.companyId, principalType: "user", principalId: context!.actorId },
+          () => (usePrepared
+            ? liveEventsActiveMembershipStatement(db).execute({
+              companyId: context!.companyId,
+              principalId: context!.actorId,
+            })
+            : db.select().from(companyMemberships)
+              .where(and(eq(companyMemberships.companyId, context!.companyId), eq(companyMemberships.principalType, "user"),
+                eq(companyMemberships.principalId, context!.actorId), eq(companyMemberships.status, "active"))).limit(1)
+          ).then((rows) => rows[0] ?? null),
+        );
+        if (membership) return true;
+        return context!.actor.source !== "cloud_tenant" && await readInstanceAdmin(db, context!.actorId);
+      });
+      if (!principalActive) return null;
+      const payload = event.payload;
+      const issueId = typeof payload.issueId === "string" ? payload.issueId
+        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
+      const runId = typeof payload.runId === "string" ? payload.runId
+        : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
+      let verifiedCompanyScopeRead = false;
+      if (isStreamingRunEvent) {
+        const allowed = await sharedDeliveryRead(reads, "transcript-scope", async () => (await access.decide({
+          actor: context!.actor, action: "company_scope:read",
+          resource: { type: "company", companyId: event.companyId } })).allowed);
+        if (!allowed) return null;
+        verifiedCompanyScopeRead = true;
+        if (isCloudSupportSession(context!.actor)) {
+          if (!runId) return null;
+          const usedGoogle = await sharedDeliveryRead(reads, `support-google:${runId}`, async () =>
+            (await runsThatUsedGoogleWorkspace(db, event.companyId, [runId])).has(runId));
+          if (usedGoogle) return null;
+        }
+      }
+      const readBindings: Parameters<typeof getHeartbeatRunReadDecisions>[3][number][] = [];
+      let navigationTask: { id: string; parentId: string | null } | undefined;
+      if (issueId) {
+        readBindings.push({ companyId: event.companyId, scopeKind: "issue", issueId });
+      }
+      if (runId) {
+        const needsParentId = event.type === "heartbeat.run.status" || event.type === "heartbeat.run.queued";
+        if (needsParentId) {
+          const run = await sharedDeliveryRead(reads, `run:${runId}:parent`, async () => (usePrepared
+            ? await liveEventsRunBindingWithParentStatement(db).execute({ runId, companyId: event.companyId })
+            : await db.select({
+              companyId: heartbeatRuns.companyId,
+              scopeKind: heartbeatRuns.scopeKind,
+              issueId: heartbeatRuns.issueId,
+              parentId: issues.parentId,
+            }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
+              .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, event.companyId))))[0]);
+          if (!run) return null;
+          readBindings.push(run);
+          if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
+        } else {
+          const runCacheKey = `${event.companyId}:${runId}`;
+          const runCache = getLiveEventRunBindingCache(db);
+          let run = runCache.get(runCacheKey);
+          if (run) {
+            runCache.delete(runCacheKey);
+            runCache.set(runCacheKey, run);
+          } else {
+            run = await sharedDeliveryRead(reads, `run:${runId}`, async () => (usePrepared
+              ? await liveEventsRunBindingStatement(db).execute({ runId, companyId: event.companyId })
+              : await db.select({
+                companyId: heartbeatRuns.companyId,
+                scopeKind: heartbeatRuns.scopeKind,
+                issueId: heartbeatRuns.issueId,
+              }).from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, event.companyId))).limit(1))[0]);
+            if (run) {
+              runCache.set(runCacheKey, run);
+              while (runCache.size > LIVE_EVENT_RUN_BINDING_CACHE_MAX) {
+                const oldest = runCache.keys().next().value;
+                if (oldest === undefined) break;
+                runCache.delete(oldest);
+              }
+            }
+          }
+          if (!run) return null;
+          readBindings.push(run);
+        }
+      }
+      if (!(await sharedDeliveryRead(reads, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
+        (await getHeartbeatRunReadDecisions(
+          db,
+          access,
+          context!.actor,
+          readBindings,
+          verifiedCompanyScopeRead ? { verifiedCompanyScopeReadId: event.companyId } : undefined,
+        )).every(Boolean)))) return null;
+      if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
+        try {
+          const skills = skillAccessService(db, context!.actor);
+          if (payload.entityType === "company_skill") await skills.assertSkill(event.companyId, payload.entityId);
+          else await skills.assertSource(event.companyId, payload.entityId);
+        } catch { return null; }
+      }
+      if (payload.entityType === "project" && typeof payload.entityId === "string") {
+        const [project] = await db.select({ id: projects.id }).from(projects)
+          .where(and(eq(projects.id, payload.entityId), eq(projects.companyId, event.companyId))).limit(1);
+        if (!project || !(await access.decide({ actor: context!.actor, action: "project:read",
+          resource: { type: "project", companyId: event.companyId, projectId: project.id } })).allowed) return null;
+      }
+      if (event.type.startsWith("heartbeat.run.")) {
+        if (!runId) return null;
+        return event.type === "heartbeat.run.status" || event.type === "heartbeat.run.queued"
+          ? { ...event, payload: { ...event.payload, ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads, navigationTask) } }
+          : event;
+      }
+      if (event.type === "agent.session.goal.changed") return issueId ? event : null;
+      if (event.type === "activity.logged") return { ...event, payload: {
+        action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
+        // A closed boolean derived from details, so task pickers can tell a
+        // created, deleted, hidden or renamed task from routine progress.
+        ...(payload.entityType === "issue"
+          ? { taskIdentityChanged: issueActivityChangesTaskIdentity(payload.action, payload.details) }
+          : {}),
+        ...(issueId ? await readActivityIdentity(event) : {}),
+        ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads),
+      } };
+      if (event.type === "agent.status") return { ...event, payload: { agentId: payload.agentId, status: payload.status } };
+      if (event.type === "agent.runtime_state.updated") return { ...event, payload: { agentId: payload.agentId } };
+      if (event.type === "external_object.updated") return { ...event, payload: { externalObjectId: payload.externalObjectId } };
+      // Only the id: reading the checklist itself goes through the board-only API.
+      if (event.type === "agent_setup_progress.updated") return { ...event, payload: { progressId: payload.progressId } };
+      // Safe, content-free gate status notification (no private issue titles/ids);
+      // the browser refetches `/api/companies/:companyId/cloud-inference/status`.
+      if (event.type === "cloud_trial.status.updated") {
+        return {
+          ...event,
+          payload: {
+            ...(typeof payload.status === "string" ? { status: payload.status } : {}),
+            ...(payload.gateReason === null || typeof payload.gateReason === "string"
+              ? { gateReason: payload.gateReason }
+              : {}),
+            ...(typeof payload.llmBlocked === "boolean" ? { llmBlocked: payload.llmBlocked } : {}),
+            ...(typeof payload.heldIssueCount === "number" ? { heldIssueCount: payload.heldIssueCount } : {}),
+            ...(typeof payload.migratedCount === "number" ? { migratedCount: payload.migratedCount } : {}),
+          },
+        };
+      }
+      if (event.type.startsWith("plugin.")) return event;
+      return null;
+    }
+    const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
+      const visible = await visibleEvent(event, reads);
+      if (!visible || visible.type !== "heartbeat.run.event") return visible;
+      const payload = visible.payload.payload;
+      if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("prpEvent" in payload)) return visible;
+      return redactRunEvent(visible, reads);
+    },
+      decorate: async visible => {
+        let toastEligible = false;
+        try {
+          toastEligible = await taskToastEligible(db, visible,
+            context.actor.type === "board" ? context.actor.userId ?? null : null);
+        } catch (err) { logger.warn({ err, companyId: context.companyId }, "task toast eligibility failed"); }
+        return { ...visible, toastEligible };
+      },
+      onError: err => logger.warn({ err, companyId: context.companyId }, "live event authorization failed"),
     });
-
-    cleanupByClient.set(socket, unsubscribe);
+    const unsubscribe = subscribeCompanyLiveEvents(context.companyId, event => delivery.enqueue(event));
+    const unsubscribeInvalidation = opts.subscribeInvalidation?.(context.companyId, delivery.requestResync);
+    socket.on("message", (data, isBinary) => {
+      if (isBinary) { socket.close(1003, "text messages required"); return; }
+      delivery.receive(data.toString());
+    });
+    cleanupByClient.set(socket, () => { unsubscribe(); unsubscribeInvalidation?.(); delivery.dispose(); });
     aliveByClient.set(socket, true);
 
     socket.on("pong", () => {
@@ -293,8 +621,9 @@ export function setupLiveEventsWebSocketServer(
       return;
     }
 
+    const logPath = req.url?.split("?")[0];
     const onRawSocketError = (err: Error) => {
-      logger.warn({ err, path: req.url }, "live websocket upgrade socket error");
+      logger.warn({ err, path: logPath }, "live websocket upgrade socket error");
     };
     const cleanupRawSocketListeners = () => {
       socket.off("error", onRawSocketError);
@@ -316,7 +645,14 @@ export function setupLiveEventsWebSocketServer(
       return;
     }
 
-    void authorizeUpgrade(db, req, companyId, url, {
+    if (url.searchParams.has("token")) {
+      rejectUpgrade(socket, "400 Bad Request", "credentials are not accepted in the URL");
+      return;
+    }
+
+    // Upgrade admission precedes this async authentication. An idle hold or
+    // socket close must not make its accepted database writes disappear.
+    void trackIdleWork(authorizeUpgrade(db, req, companyId, {
       deploymentMode: opts.deploymentMode,
       resolveSessionFromHeaders: opts.resolveSessionFromHeaders,
       resolveCloudActor: opts.resolveCloudActor,
@@ -341,9 +677,9 @@ export function setupLiveEventsWebSocketServer(
         });
       })
       .catch((err) => {
-        logger.error({ err, path: req.url }, "failed websocket upgrade authorization");
+        logger.error({ err, path: logPath }, "failed websocket upgrade authorization");
         rejectUpgrade(socket, "500 Internal Server Error", "upgrade failed");
-      });
+      }));
   });
 
   return wss;

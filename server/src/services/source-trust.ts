@@ -94,12 +94,19 @@ export function buildPromotedSourceTrust(input: {
   };
 }
 
-export async function resolveActorSourceTrustForIssue(input: {
+export type ActorSourceTrustResolution =
+  | { kind: "standard"; sourceTrust: null }
+  | { kind: "low_trust_review"; sourceTrust: SourceTrustMetadata }
+  | { kind: "unverified_run"; sourceTrust: SourceTrustMetadata };
+
+export async function resolveActorSourceTrustStateForIssue(input: {
   db: Db;
   issue: SourceTrustIssueContext;
   actor: SourceTrustActor;
-}): Promise<SourceTrustMetadata | null> {
-  if (input.actor.actorType !== "agent" || !input.actor.agentId) return null;
+}): Promise<ActorSourceTrustResolution> {
+  if (input.actor.actorType !== "agent" || !input.actor.agentId) {
+    return { kind: "standard", sourceTrust: null };
+  }
 
   const [agent, project, run] = await Promise.all([
     input.db
@@ -134,12 +141,16 @@ export async function resolveActorSourceTrustForIssue(input: {
   ]);
 
   if (input.actor.runId && (!run || run.agentId !== input.actor.agentId)) {
-    // Fail closed: an unknown or mismatched run cannot prove higher trust, so tag the write as quarantined.
-    return buildLowTrustSourceTrust({
-      issueId: input.issue.id,
-      runId: input.actor.runId,
-      agentId: input.actor.agentId,
-    });
+    // Fail closed on writes: an unknown or mismatched run cannot prove higher trust, so tag the write as quarantined.
+    // Callers on read paths use `kind` via `isPositivelyLowTrustReaderForIssue` so unverifiable runs also fail closed.
+    return {
+      kind: "unverified_run",
+      sourceTrust: buildLowTrustSourceTrust({
+        issueId: input.issue.id,
+        runId: input.actor.runId,
+        agentId: input.actor.agentId,
+      }),
+    };
   }
 
   const runContext = readObject(run?.contextSnapshot);
@@ -164,10 +175,33 @@ export async function resolveActorSourceTrustForIssue(input: {
   if (resolution.kind === "denied") {
     throw forbidden(resolution.detail);
   }
-  if (resolution.kind !== "low_trust_review") return null;
-  return buildLowTrustSourceTrust({
-    issueId: input.issue.id,
-    runId: input.actor.runId,
-    agentId: input.actor.agentId,
-  });
+  if (resolution.kind !== "low_trust_review") {
+    return { kind: "standard", sourceTrust: null };
+  }
+  return {
+    kind: "low_trust_review",
+    sourceTrust: buildLowTrustSourceTrust({
+      issueId: input.issue.id,
+      runId: input.actor.runId,
+      agentId: input.actor.agentId,
+    }),
+  };
+}
+
+export async function resolveActorSourceTrustForIssue(input: {
+  db: Db;
+  issue: SourceTrustIssueContext;
+  actor: SourceTrustActor;
+}): Promise<SourceTrustMetadata | null> {
+  const resolved = await resolveActorSourceTrustStateForIssue(input);
+  return resolved.sourceTrust;
+}
+
+export async function isPositivelyLowTrustReaderForIssue(input: {
+  db: Db;
+  issue: SourceTrustIssueContext;
+  actor: SourceTrustActor;
+}): Promise<boolean> {
+  const resolved = await resolveActorSourceTrustStateForIssue(input);
+  return resolved.kind === "low_trust_review";
 }

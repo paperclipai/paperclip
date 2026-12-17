@@ -1,5 +1,3 @@
-import { randomUUID } from "node:crypto";
-
 import type {
   CapabilityCommandEnvelope,
   CapabilityJsonValue,
@@ -93,13 +91,11 @@ const RUNTIME_COMPLETION_CAS_ATTEMPTS = 64;
 const REPLAY_SAFE_LEGACY_MOCK_EXTENSIONS = new Set([
   "discovery.projects",
   "discovery.goals",
-  "cases.list",
   "routines.list",
   "company_skills.list",
   "secrets.metadata",
   "company_skills.sync",
   "routines.manage",
-  "cases.upsert",
   "company.admin",
   "test.generic_api",
 ]);
@@ -821,7 +817,7 @@ export class CapabilitySemanticToolRuntime {
     descriptor: CapabilitySemanticToolDescriptor,
     invocation: CapabilityToolInvocation,
   ): boolean {
-    const ownerId = randomUUID();
+    const ownerId = globalThis.crypto.randomUUID();
     let leaseExpiresAtMs = 0;
     let acquired = false;
     for (let attempt = 0; attempt < RUNTIME_PERSIST_CAS_ATTEMPTS; attempt += 1) {
@@ -1358,7 +1354,6 @@ export class CapabilitySemanticToolRuntime {
       : "") {
       case "discovery.projects":
       case "discovery.goals":
-      case "cases.list":
       case "routines.list":
       case "company_skills.list":
       case "secrets.metadata":
@@ -1385,16 +1380,6 @@ export class CapabilitySemanticToolRuntime {
       case "routines.manage":
         return {
           value: { managed: true },
-          commandResult: null,
-          entityRefs: [],
-        };
-      case "cases.upsert":
-        return {
-          value: {
-            key: requireString(input.key),
-            body: requireString(input.body),
-            upserted: true,
-          },
           commandResult: null,
           entityRefs: [],
         };
@@ -1541,6 +1526,13 @@ function commandForOperation(
       };
     case "request_review":
       return { kind: "request_review", summary: requireString(input.summary) };
+    case "create_skill":
+      return { kind: "create_skill", name: requireString(input.name),
+        slug: typeof input.slug === "string" ? input.slug : undefined,
+        description: requireString(input.description), markdown: requireString(input.markdown) };
+    case "update_skill":
+      return { kind: "update_skill", skillId: requireString(input.skillId),
+        expectedVersionId: requireString(input.expectedVersionId), markdown: requireString(input.markdown) };
     case "write_document":
       return {
         kind: "write_document",
@@ -1575,12 +1567,15 @@ function commandForOperation(
     case "create_task":
       return {
         kind: "create_task",
+        status: input.status as "backlog" | "todo" | undefined,
         title: requireString(input.title),
         description: typeof input.description === "string" ? input.description : undefined,
         assigneeActorId: typeof input.assigneeActorId === "string" ? input.assigneeActorId : undefined,
         priority: typeof input.priority === "string" ? input.priority as never : undefined,
         blockedByTaskIds: optionalStringArray(input.blockedByTaskIds),
       };
+    case "reassign_task":
+      return { kind: "reassign_task", targetTaskId: requireString(input.taskId), assigneeActorId: requireString(input.assigneeActorId), expectedAssigneeActorId: input.expectedAssigneeActorId === null ? null : requireString(input.expectedAssigneeActorId), expectedStatusVersion: Number(input.expectedStatusVersion), reason: requireString(input.reason) };
     case "set_dependencies":
       return { kind: "set_dependencies", blockedByTaskIds: optionalStringArray(input.blockedByTaskIds) ?? [] };
     case "request_approval":

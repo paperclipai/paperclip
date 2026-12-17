@@ -6,7 +6,7 @@
  * Direction C (PAP-12422): dense rows, mini-map brush, custom inline SVG.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import { Bot, Clock3, Coins, GanttChartSquare, Minus, Plus, RotateCcw, type LucideIcon } from "lucide-react";
 import type { WorkTimelineResult } from "@paperclipai/shared";
 import { workTimelineApi, type WorkTimelineParams } from "@/api/workTimeline";
@@ -15,7 +15,6 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { EmptyState } from "@/components/EmptyState";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { RequestCollapsedSidebar } from "@/components/RequestCollapsedSidebar";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -30,13 +29,21 @@ import {
 } from "@/components/timeline/WorkTimelineChart";
 import { formatDuration, TIMELINE_COLORS } from "@/lib/timeline/layout";
 import { cn } from "@/lib/utils";
+import { useLocation } from "@/lib/router";
+import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 
 type RangePreset = "today" | "7d" | "30d" | "custom";
-const TIMELINE_PAGE_LIMIT = 500;
+const TIMELINE_INITIAL_PAGE_LIMIT = 200;
 
 interface DateRangeState {
   fromDate: string;
   toDate: string;
+}
+
+interface TimelinePageParam {
+  offset: number;
+  from?: string;
+  to?: string;
 }
 
 function timelineEventKey(event: WorkTimelineResult["events"][number]) {
@@ -47,52 +54,37 @@ function timelineEdgeKey(edge: WorkTimelineResult["edges"][number]) {
   return `${edge.fromActorId}\0${edge.toActorId}\0${edge.issueId}\0${edge.at}\0${edge.kind}`;
 }
 
-export async function loadTimelineWindow(
-  companyId: string,
-  params: WorkTimelineParams,
-  signal?: AbortSignal,
-): Promise<WorkTimelineResult> {
+export function mergeTimelinePages(pages: WorkTimelineResult[]): WorkTimelineResult | undefined {
+  const firstPage = pages[0];
+  if (!firstPage) return undefined;
+
   const actors = new Map<string, WorkTimelineResult["actors"][number]>();
   const spans = new Map<string, WorkTimelineResult["spans"][number]>();
   const events = new Map<string, WorkTimelineResult["events"][number]>();
   const edges = new Map<string, WorkTimelineResult["edges"][number]>();
-  let offset = 0;
-  let firstPage: WorkTimelineResult | null = null;
   let totalIssues = 0;
   let capped = false;
 
-  while (true) {
-    const page = await workTimelineApi.get(companyId, {
-      ...params,
-      limit: TIMELINE_PAGE_LIMIT,
-      offset,
-    }, { signal });
-    firstPage ??= page;
+  for (const page of pages) {
     totalIssues = Math.max(totalIssues, page.pagination.totalIssues);
     capped ||= page.window.capped;
-
     for (const actor of page.actors) actors.set(actor.id, actor);
     for (const span of page.spans) spans.set(span.runId, span);
     for (const event of page.events) events.set(timelineEventKey(event), event);
     for (const edge of page.edges) edges.set(timelineEdgeKey(edge), edge);
-
-    if (!page.pagination.hasMore) break;
-    const nextOffset = page.pagination.offset + page.pagination.limit;
-    if (nextOffset <= offset) throw new Error("Timeline pagination did not advance");
-    offset = nextOffset;
   }
 
-  if (!firstPage) throw new Error("Timeline response was empty");
+  const lastPage = pages[pages.length - 1]!;
   return {
     actors: Array.from(actors.values()),
     spans: Array.from(spans.values()),
     events: Array.from(events.values()),
     edges: Array.from(edges.values()),
     pagination: {
-      limit: TIMELINE_PAGE_LIMIT,
-      offset: 0,
+      limit: lastPage.pagination.limit,
+      offset: lastPage.pagination.offset,
       totalIssues,
-      hasMore: false,
+      hasMore: lastPage.pagination.hasMore,
     },
     window: {
       ...firstPage.window,
@@ -302,9 +294,15 @@ function TimelineSummaryStats({
   );
 }
 
-export function Timeline() {
+export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
+  const location = useLocation();
+  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
+  const scopedProjectId = useMemo(
+    () => streamlinedUiEnabled ? new URLSearchParams(location.search).get("projectId") || undefined : undefined,
+    [location.search, streamlinedUiEnabled],
+  );
   const [zoom, setZoom] = useState<ZoomLevel>("day");
   const [zoomScale, setZoomScale] = useState<number | undefined>(undefined);
   const zoomTouched = useRef(false);
@@ -313,21 +311,66 @@ export function Timeline() {
   const [visibleWindow, setVisibleWindow] = useState<VisibleTimelineWindow | null>(null);
 
   useEffect(() => {
-    setBreadcrumbs([{ label: "Timeline" }]);
-  }, [setBreadcrumbs]);
+    if (!embedded) {
+      setBreadcrumbs([{ label: scopedProjectId ? "Project Timeline" : "Timeline" }]);
+    }
+  }, [embedded, scopedProjectId, setBreadcrumbs]);
 
   const dateRangeError = rangeError(dateRange);
   const params: WorkTimelineParams | null = useMemo(() => {
     const window = rangeWindow(dateRange);
     if (!window) return null;
-    return window;
-  }, [dateRange]);
+    return scopedProjectId ? { ...window, projectId: scopedProjectId } : window;
+  }, [dateRange, scopedProjectId]);
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: [...queryKeys.workTimeline(selectedCompanyId ?? ""), dateRange.fromDate, dateRange.toDate],
-    queryFn: ({ signal }) => loadTimelineWindow(selectedCompanyId!, params!, signal),
+  const {
+    data: timelinePages,
+    isLoading,
+    error,
+    hasNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    fetchNextPage,
+  } = useInfiniteQuery({
+    queryKey: [
+      ...queryKeys.workTimeline(selectedCompanyId ?? ""),
+      dateRange.fromDate,
+      dateRange.toDate,
+      scopedProjectId ?? null,
+    ],
+    initialPageParam: { offset: 0 } as TimelinePageParam,
+    queryFn: ({ pageParam, signal }) =>
+      workTimelineApi.get(
+        selectedCompanyId!,
+        {
+          ...params!,
+          ...(pageParam.from ? { from: pageParam.from } : {}),
+          ...(pageParam.to ? { to: pageParam.to } : {}),
+          limit: TIMELINE_INITIAL_PAGE_LIMIT,
+          offset: pageParam.offset,
+        },
+        { signal },
+      ),
+    getNextPageParam: (lastPage, allPages) => {
+      if (!lastPage.pagination.hasMore) return undefined;
+      const nextOffset = lastPage.pagination.offset + lastPage.pagination.limit;
+      if (nextOffset <= lastPage.pagination.offset) return undefined;
+      const pinnedWindow = allPages[0]?.window ?? lastPage.window;
+      return {
+        offset: nextOffset,
+        from: pinnedWindow.from,
+        to: pinnedWindow.to,
+      };
+    },
     enabled: !!selectedCompanyId && !!params,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
+
+  const data = useMemo(
+    () => (timelinePages ? mergeTimelinePages(timelinePages.pages) : undefined),
+    [timelinePages],
+  );
 
   useEffect(() => {
     if (!data || zoomTouched.current) return;
@@ -351,7 +394,6 @@ export function Timeline() {
   if (!selectedCompanyId) {
     return (
       <>
-        <RequestCollapsedSidebar />
         <EmptyState icon={GanttChartSquare} message="Select an organization to view its work timeline." />
       </>
     );
@@ -360,7 +402,9 @@ export function Timeline() {
   const header = (
     <div className="flex items-center gap-2">
       <GanttChartSquare className="h-6 w-6 text-muted-foreground" />
-      <h1 className="text-3xl font-semibold tracking-tight">Work Timeline</h1>
+      <h1 className="text-3xl font-semibold tracking-tight">
+        {scopedProjectId ? "Project Timeline" : "Work Timeline"}
+      </h1>
     </div>
   );
 
@@ -382,9 +426,28 @@ export function Timeline() {
   };
 
   const summary = data ? timelineSummary(data, visibleWindow ?? dataWindow(data)) : null;
+  const loadedIssuesCount = data
+    ? Math.min(data.pagination.totalIssues, data.pagination.offset + data.pagination.limit)
+    : 0;
+
+  const loadMoreButton = hasNextPage && data ? (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      disabled={isFetchingNextPage}
+      onClick={() => void fetchNextPage()}
+    >
+      {isFetchingNextPage
+        ? "Loading older..."
+        : isFetchNextPageError
+          ? `Retry loading older (${formatInteger(loadedIssuesCount)} of ${formatInteger(data.pagination.totalIssues)} tasks)`
+          : `Load older (${formatInteger(loadedIssuesCount)} of ${formatInteger(data.pagination.totalIssues)} tasks)`}
+    </Button>
+  ) : null;
 
   const rangeControls = (
-    <label className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+    <label data-canonical-toolbar="timeline-range" className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
       Range
       <Segmented
         value={rangePreset}
@@ -426,7 +489,7 @@ export function Timeline() {
   const toolbar = (
     <div className="flex flex-wrap items-start gap-3">
       {summary && <TimelineSummaryStats summary={summary} />}
-      <div className="ml-auto flex items-center gap-1 pt-3" aria-label="Timeline zoom controls">
+      <div data-canonical-toolbar="timeline-zoom" role="toolbar" className="ml-auto flex items-center gap-1 pt-3" aria-label="Timeline zoom controls">
         <Button
           type="button"
           variant="outline"
@@ -463,7 +526,6 @@ export function Timeline() {
 
   return (
     <div className="space-y-6">
-      <RequestCollapsedSidebar />
       {header}
       {toolbar}
 
@@ -481,7 +543,7 @@ export function Timeline() {
         </div>
       )}
 
-      {error && (
+      {error && !data && (
         <EmptyState
           icon={GanttChartSquare}
           message="Couldn't load the timeline. The aggregation endpoint may be unavailable."
@@ -491,8 +553,12 @@ export function Timeline() {
       {data && !isLoading && !dateRangeError && (
         data.spans.length === 0 ? (
           <div className="space-y-3">
-            <EmptyState icon={GanttChartSquare} message="No activity in this window." />
+            <EmptyState
+              icon={GanttChartSquare}
+              message={scopedProjectId ? "No project activity in this window." : "No activity in this window."}
+            />
             <div className="flex flex-wrap items-center justify-end gap-3">
+              {loadMoreButton}
               {rangeControls}
             </div>
           </div>
@@ -513,11 +579,14 @@ export function Timeline() {
               />
             </Card>
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-xs text-muted-foreground">
-                {data.spans.length} run{data.spans.length === 1 ? "" : "s"} ·{" "}
-                {new Date(data.window.from).toLocaleString()} to {new Date(data.window.to).toLocaleString()}
-                {data.window.capped ? " · window capped" : ""}
-              </p>
+              <div className="flex flex-wrap items-center gap-3">
+                <p className="text-xs text-muted-foreground">
+                  {data.spans.length} run{data.spans.length === 1 ? "" : "s"} ·{" "}
+                  {new Date(data.window.from).toLocaleString()} to {new Date(data.window.to).toLocaleString()}
+                  {data.window.capped ? " · window capped" : ""}
+                </p>
+                {loadMoreButton}
+              </div>
               {rangeControls}
             </div>
           </div>
