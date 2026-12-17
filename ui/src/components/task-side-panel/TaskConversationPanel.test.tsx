@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { api } from "@/api/client";
+import { ApiError, api } from "@/api/client";
 import type { TaskChatThread } from "@/components/TaskChatThread";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskConversationPanel } from "./TaskConversationPanel";
@@ -219,4 +219,32 @@ it("finishes and cancels the related task's decision reviews through its own int
 
   await act(async () => { await (thread.props as unknown as ThreadProps).onCancelInteraction!(card); });
   expect(post).toHaveBeenCalledWith("/issues/source/interactions/decision/cancel", {});
+});
+
+it.each([
+  ["run history", /\/issues\/source\/runs$/],
+  ["live runs", /\/issues\/source\/live-runs$/],
+  ["active run", /\/issues\/source\/active-run$/],
+])("shows a retryable error when the related task's %s cannot load", async (_name, failing) => {
+  const working = { ...source, status: "in_progress" } as Issue;
+  const detail = responses.find(([pattern]) => pattern.source === /\/issues\/source$/.source)!;
+  detail[1] = working;
+  try {
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      const route = path.split("?")[0]!;
+      if (failing.test(route)) throw new ApiError("Server unavailable", 500, { error: "Server unavailable" });
+      const match = responses.find(([pattern]) => pattern.test(route));
+      return (match ? match[1] : []) as never;
+    });
+    await renderPanel(<TaskConversationPanel issue={working} currentUserId="user" />);
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Retry");
+    const before = readsOf(failing);
+    await act(async () => { alert!.querySelector("button")!.click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+    expect(readsOf(failing)).toBeGreaterThan(before);
+  } finally {
+    detail[1] = source;
+  }
 });

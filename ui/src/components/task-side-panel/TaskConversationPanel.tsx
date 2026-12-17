@@ -200,7 +200,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const accessDenied = denials.find(Boolean);
   const failedConversationReads: Array<{ error: Error | null; isFetching: boolean; refetch: () => Promise<unknown> }> = [
     ...reads.flatMap(([, query], index) => query.error || denials[index] ? [query] : []),
-    ...[attachments, workProducts].filter(query => query.error),
+    ...[attachments, workProducts, linkedRuns, liveRuns, activeRun].filter(query => query.error),
   ];
   const failedReads = linkedCommentError ? [...failedConversationReads, linkedComment] : failedConversationReads;
   const conversationError = accessDenied ?? failedConversationReads[0]?.error;
