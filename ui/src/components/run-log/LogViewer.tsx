@@ -17,6 +17,8 @@ import {
   isTerminalRunStatus,
   markRunObservedLive,
   runEventsQueryKey,
+  runLogPageQueryKey,
+  runLogPagesQueryKeyPrefix,
 } from "../../lib/heartbeat-run-cache";
 import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
@@ -189,6 +191,7 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     if (isTerminalRun && consumeRunObservedLive(queryClient, "log-viewer", run.id)) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.runWorkspaceOperations(run.id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.tools.runDecisions(run.companyId, run.id) });
+      queryClient.removeQueries({ queryKey: runLogPagesQueryKeyPrefix(run.id) });
     }
   }, [isLive, isTerminalRun, queryClient, run.companyId, run.id]);
 
@@ -434,7 +437,36 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     fetcher: async (signal) => {
       const offset = logOffsetRef.current;
       try {
-        const result = await readTranscriptRequest(signal => heartbeatsApi.log(run.id, offset, RUN_LOG_PAGE_BYTES, { signal }), signal);
+        let result;
+        if (isTerminalRun && !wasLiveRef.current && Boolean(run.logRef)) {
+          if (signal.aborted) {
+            throw new DOMException("History read cancelled", "AbortError");
+          }
+          const logPageKey = runLogPageQueryKey(run.id, run.logRef, run.logBytes, offset, RUN_LOG_PAGE_BYTES);
+          const onAbort = () => {
+            void queryClient.cancelQueries({ queryKey: logPageKey, exact: true });
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            result = await queryClient.fetchQuery({
+              queryKey: logPageKey,
+              queryFn: ({ signal: querySignal }) =>
+                readTranscriptRequest(
+                  (reqSignal) => heartbeatsApi.log(run.id, offset, RUN_LOG_PAGE_BYTES, { signal: reqSignal }),
+                  querySignal,
+                ),
+              staleTime: Infinity,
+              gcTime: TERMINAL_RUN_EVENTS_GC_TIME_MS,
+            });
+          } finally {
+            signal.removeEventListener("abort", onAbort);
+          }
+        } else {
+          result = await readTranscriptRequest(
+            (reqSignal) => heartbeatsApi.log(run.id, offset, RUN_LOG_PAGE_BYTES, { signal: reqSignal }),
+            signal,
+          );
+        }
         return { offset, result };
       } catch (error) {
         if (shouldPollShellLog && isRunLogUnavailable(error)) {

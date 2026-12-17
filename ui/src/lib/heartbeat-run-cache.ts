@@ -16,6 +16,20 @@ export function runEventsQueryKey(runId: string, afterSeq: number, limit: number
   return ["run-events", runId, afterSeq, limit] as const;
 }
 
+export function runLogPagesQueryKeyPrefix(runId: string) {
+  return ["run-log-page", runId] as const;
+}
+
+export function runLogPageQueryKey(
+  runId: string,
+  logRef: string | null | undefined,
+  logBytes: number | null | undefined,
+  offset: number,
+  limitBytes: number,
+) {
+  return ["run-log-page", runId, logRef ?? null, logBytes ?? null, offset, limitBytes] as const;
+}
+
 const liveObservedRunsByClient = new WeakMap<QueryClient, Set<string>>();
 
 function liveObservedRunKey(scope: string, runId: string) {
