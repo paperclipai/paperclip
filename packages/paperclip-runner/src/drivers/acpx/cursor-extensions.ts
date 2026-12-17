@@ -513,6 +513,7 @@ export function createCursorTaskSubagentTracker() {
     type?: string;
     tag?: string;
     toolCallId?: string;
+    kind?: unknown;
     title?: unknown;
     status?: unknown;
     rawInput?: unknown;
