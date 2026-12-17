@@ -173,6 +173,7 @@ describe("connection management with production default agents", () => {
       { companyId: f.companyId, connectionId: connection.id, kind: "organization", createdByUserId: users.creator, isDefault: true },
       ...[users.creator, users.manager, users.member].map((subjectUserId, index) => ({ companyId: f.companyId, connectionId: connection.id, kind: "user" as const,
         subjectUserId, createdByUserId: subjectUserId, updatedAt: new Date(`2026-10-2${index + 1}T12:00:00.000Z`) })),
+      { companyId: f.companyId, connectionId: connection.id, kind: "agent" as const, subjectAgentId: candidateIds[1], createdByUserId: users.creator },
     ]).returning();
     await server.db.insert(connectionGrantMembers).values({ companyId: f.companyId, grantId: grants[0].id, subjectType: "user", subjectId: users.member });
     await server.db.insert(toolConnectionInstalls).values({ companyId: f.companyId, connectionId: connection.id, targetType: "agent", targetId: candidateIds[0] });
@@ -203,7 +204,9 @@ describe("connection management with production default agents", () => {
       expect(actual.get(name), name).toEqual(baseline.get(name));
     }
     expect(actual.get("manager")).toMatchObject({ status: 200, body: { capabilities: { canConfigure: true, canViewOtherPersonalIdentities: true, editableAgentIds: expect.arrayContaining(candidateIds) } } });
-    expect(actual.get("manager")!.body.grants).toHaveLength(4);
+    expect(actual.get("manager")!.body.grants).toHaveLength(5);
+    // The creator cannot browse coworkers' personal grants but must see the dedicated agent identity to reconnect it.
+    expect(actual.get("creator")!.body.grants.map((grant: { id: string }) => grant.id)).toContain(grants[4].id);
     expect(actual.get("creator")!.body.capabilities).toMatchObject({ canConfigure: true, canViewOtherPersonalIdentities: false });
     expect(actual.get("creator")!.body.members.length).toBeGreaterThan(0);
     expect(actual.get("member")!.body.capabilities).toMatchObject({ canConfigure: false, canViewOtherPersonalIdentities: false, editableAgentIds: expect.arrayContaining(candidateIds.slice(0, 2)) });
