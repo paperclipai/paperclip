@@ -12,7 +12,19 @@ export const lstat = (file: string) => fs.lstat(file).catch((error: NodeJS.Errno
   throw error;
 });
 
-export async function readLimited(file: string, limit: number): Promise<string | null> {
+export async function* listSome(folder: string, limit: number): AsyncGenerator<string> {
+  const entries = await fs.opendir(folder).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  });
+  let count = 0;
+  for await (const entry of entries ?? []) {
+    if ((count += 1) > limit) return;
+    yield entry.name;
+  }
+}
+
+export async function readLimitedBytes(file: string, limit: number): Promise<Buffer | null> {
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
     if (["ENOENT", "ENOTDIR", "ELOOP", "EMLINK"].includes(error.code ?? "")) return null;
     throw error;
@@ -28,11 +40,15 @@ export async function readLimited(file: string, limit: number): Promise<string |
       if (bytesRead === 0) break;
       length += bytesRead;
     }
-    return buffer.subarray(0, length).toString("utf8");
+    return buffer.subarray(0, length);
   } finally {
     await handle.close();
   }
 }
+
+export const readLimited = async (file: string, limit: number) => (await readLimitedBytes(file, limit))?.toString("utf8") ?? null;
+
+export const objectFolders = (objects: string) => Array.from({ length: 256 }, (_, index) => path.join(objects, index.toString(16).padStart(2, "0")));
 
 export function isObjectName(value: string): boolean {
   return OBJECT_NAME.test(value);

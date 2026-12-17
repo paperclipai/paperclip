@@ -1391,6 +1391,7 @@ async function integrateImportedGitHead(input: {
         maxBuffer: 256 * 1024,
       });
     } catch (error) {
+      throwIfRepositoryUnavailable(error);
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(
         `Failed to merge concurrent SSH git histories for ${currentHead.slice(0, 12)} and ${input.importedHead.slice(0, 12)}: ${reason}`,

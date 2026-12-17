@@ -1,4 +1,4 @@
-import { withRepositoryNotices, withServerRepositoriesHeld } from "./server-git.js";
+import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerRepositoriesHeld } from "./server-git.js";
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { pointWorktreesToRun } from "./worktree-run-paths.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
@@ -422,6 +422,7 @@ export async function resolveReferencedSourceIgnore(localPath: string): Promise<
       failureReason = null;
       break;
     } catch (error) {
+      throwIfRepositoryUnavailable(error);
       failureReason = error instanceof ReferencedSourceIgnoreScanLimitExceededError
         ? REFERENCED_SOURCE_IGNORE_FAILURE_REASONS.limitExceeded
         : REFERENCED_SOURCE_IGNORE_FAILURE_REASONS.scanFailed;

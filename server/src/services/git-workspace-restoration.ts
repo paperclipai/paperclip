@@ -213,8 +213,10 @@ export async function verifyRemoteGitCommit(repoUrl: string, commit: string, res
     await serverGit([...auth?.configArgs ?? [], "-C", temporary, "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", repoUrl, commit], options);
     const result = await serverGit(["-C", temporary, "rev-parse", "FETCH_HEAD^{commit}"], options);
     if (result.stdout.trim() !== commit) throw new GitCacheRestorationFailure();
-  } catch { throw new GitCacheRestorationFailure(); }
-  finally { await fs.rm(temporary, { recursive: true, force: true }); }
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
+    throw new GitCacheRestorationFailure();
+  } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 }
 
 let templateFiles: Promise<Map<string, Buffer>> | undefined;

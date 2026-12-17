@@ -465,13 +465,13 @@ export async function ensureManagedProjectWorkspace(input: {
     repoName: deriveRepoNameFromRepoUrl(input.repoUrl),
   });
   let cwd = defaultCwd;
-  await prepareTaskRepository({ cwd, repoUrl: input.repoUrl });
+  await prepareTaskRepository({ cwd });
   if (input.repoUrl && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
     const origin = await serverGit(["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
       .then((result) => result.stdout.trim()).catch(ifGitFails(() => null));
     if (origin && origin !== input.repoUrl) {
       cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
-      await prepareTaskRepository({ cwd, repoUrl: input.repoUrl });
+      await prepareTaskRepository({ cwd });
     }
   }
   const inFlight = managedCheckoutMaterializations.get(cwd);
@@ -544,11 +544,11 @@ export async function prepareProjectRepositoryWorkspaces(input: {
       if (existing) results.push({ workspaceId: workspace.id, cwd, repoUrl, repoRef: workspace.repoRef });
       continue;
     }
-    if (existing && input.sharedBase) await prepareTaskRepository({ cwd, repoUrl });
+    if (existing && input.sharedBase) await prepareTaskRepository({ cwd });
     const baseCandidates = input.sharedBase ? nestedRepositoryBaseCandidates({ ...input.sharedBase, repoUrl }) : null;
-    const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(() => {
+    const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(ifGitFails(() => {
       throw new Error("Invalid project repository checkout path");
-    }) : null;
+    })) : null;
     if (linked && !await isVerifiedNestedRepositoryBase(linked.base, baseCandidates!, repoUrl)) throw new Error("Invalid project repository checkout path");
     const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL
       && !await hostCommandsRestricted() ? workspace.cwd : null;
@@ -609,7 +609,7 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
   const configuredCwd = await permittedHostFolder(savedCwd, { companyId: input.companyId });
   if (configuredCwd) {
     await retainCurrentWorkspaceSource(configuredCwd);
-    await prepareTaskRepository({ cwd: configuredCwd, repoUrl });
+    await prepareTaskRepository({ cwd: configuredCwd });
     return { cwd: configuredCwd, warning: null };
   }
   if (repoUrl && !await repositorySourceAllowed(repoUrl)) {

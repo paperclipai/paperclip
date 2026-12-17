@@ -1,3 +1,4 @@
+import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { executionWorkspaceRestorePoints, executionWorkspaces, type Db } from "@paperclipai/db";
@@ -273,7 +274,7 @@ export async function ensureGitRestorePointCommit(input: {
 }
 
 async function importNeeded(repositoryCwd: string, commit: string) {
-  return !await gitCacheCommand(repositoryCwd, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false);
+  return !await gitCacheCommand(repositoryCwd, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, ifGitFails(() => false));
 }
 
 export async function applyGitRestorePointToWorktree(input: {

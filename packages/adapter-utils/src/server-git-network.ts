@@ -5,10 +5,11 @@ import { hostProcessesRestricted } from "./host-process-policy.js";
 import { RepositoryRecords, lstat, readLimited } from "./repository-records.js";
 import { RepositoryBusyError, repositoryStateFolder, withRepositoriesInUse, type RepositoryLockOptions } from "./repository-lock.js";
 import { formatRepositorySettings } from "./repository-settings.js";
-import { plainRepositorySettings, prepareSeparateGit, replaceLockedFile, serverRepositoryFor, withServerGit, type ServerGitInput, type ServerRepository } from "./server-git.js";
+import { assertOwnGitFolder, plainRepositorySettings, prepareSeparateGit, replaceLockedFile, serverRepositoryFor, withServerGit, type ServerGitInput, type ServerRepository } from "./server-git.js";
 
 const ABANDONED_AFTER_MS = 24 * 60 * 60 * 1000;
-const APPLY_ATTEMPTS = 3;
+const APPLY_DELAYS_MS = [100, 200, 400, 800, 1_500];
+const isTakenNow = (error: unknown) => /: File exists|but expected|reference already exists/.test((error as { stderr?: string }).stderr ?? "");
 export const LEFT_SHALLOW_LOCK_MS = 11 * 60_000;
 const MAX_SHALLOW_BYTES = 8 * 1024 * 1024;
 const NOT_FOR_A_SEPARATE_FOLDER = /^(core\.(bare|worktree|repositoryformatversion|sparsecheckout|sparsecheckoutcone|splitindex|untrackedcache)|extensions\.(refstorage|worktreeconfig|relativeworktrees)|gc\..+|maintenance\..+|submodule\..+)$/;
@@ -17,7 +18,7 @@ type Refs = Map<string, { commit: string; target: string }>;
 
 function readGit(args: string[], env: NodeJS.ProcessEnv | undefined, cwd: string, input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile("git", args, { cwd, env, timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile("git", args, { cwd, env: { ...env ?? process.env, LC_ALL: "C" }, timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 128 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) reject(Object.assign(error, { stdout, stderr }));
       else resolve(stdout);
     });
@@ -104,6 +105,7 @@ async function applyRefs(directory: string, before: Refs, after: Refs, options: 
   const startedAt = Date.now();
   let current = before;
   for (let attempt = 1; ; attempt += 1) {
+    if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, APPLY_DELAYS_MS[attempt - 2]));
     if (attempt > 1) current = parseRefs(await inRepository(LIST_REFS));
     const deleted: string[] = [];
     const written: string[] = [];
@@ -123,14 +125,15 @@ async function applyRefs(directory: string, before: Refs, after: Refs, options: 
       if (written.length > 0) await inRepository(["update-ref", "-m", "fetch", "--stdin", "-z"], written.map((name) => `update ${name}\0${after.get(name)!.commit}\0${current.get(name)?.commit ?? none}\0`).join(""));
       break;
     } catch (error) {
-      if (attempt >= APPLY_ATTEMPTS) throw error;
+      if (!isTakenNow(error)) throw error;
+      if (attempt > APPLY_DELAYS_MS.length) throw new RepositoryBusyError(Date.now() - startedAt);
     }
   }
   for (const name of changed) {
     const target = after.get(name)?.target;
     if (current.get(name)?.target !== before.get(name)?.target) continue;
-    if (target) await inRepository(["symbolic-ref", name, target]);
-    else if (before.get(name)?.target) await inRepository(["symbolic-ref", "--delete", name]);
+    const args = target ? ["symbolic-ref", name, target] : before.get(name)?.target ? ["symbolic-ref", "--delete", name] : null;
+    if (args) await inRepository(args).catch((error: unknown) => { throw isTakenNow(error) ? new RepositoryBusyError(Date.now() - startedAt) : error; });
   }
 }
 
@@ -151,6 +154,7 @@ export async function withServerGitNetwork<T>(
     const result = await run(prepared.args, prepared.env);
     const after = parseRefs(await readGit([...LIST_REFS], prepared.env, directory));
     await withRepositoriesInUse([repository.commonFolder], async () => {
+      await assertOwnGitFolder(repository);
       await applyShallow(repository, shallow, folder);
       await applyRefs(directory, before, after, options);
     }, options);

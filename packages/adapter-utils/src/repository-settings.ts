@@ -24,6 +24,7 @@ const LFS_FILTER: Record<string, readonly string[]> = {
   "filter.lfs.process": ["git-lfs filter-process", "git-lfs filter-process --skip"],
   "filter.lfs.required": ["true"],
 };
+export const MAX_SETTINGS_BYTES = 1024 * 1024;
 const PATH_PROTECTION = /^core\.protect(hfs|ntfs)$/;
 const REPOSITORY_LOCATION = /^(remote\..+\.(url|pushurl)|submodule\..+\.url)$/;
 
@@ -65,14 +66,14 @@ async function listSettings(file: string, what: string[], timeoutMs: number, max
   });
 }
 
-export async function readRepositorySettingsFile(file: string, timeoutMs = 10_000, maxBytes = 1024 * 1024): Promise<RepositorySetting[] | null> {
+export async function readRepositorySettingsFile(file: string, timeoutMs = 10_000, maxBytes = MAX_SETTINGS_BYTES): Promise<RepositorySetting[] | null> {
   const stats = await fs.lstat(file).catch(() => null);
   if (!stats?.isFile() || stats.size > maxBytes) return null;
   const { settings, exitCode } = await listSettings(file, ["--list"], timeoutMs, 4 * maxBytes);
   return exitCode === 0 ? settings : null;
 }
 
-export async function isRepositorySettingsFileDamaged(file: string, timeoutMs = 30_000, maxBytes = 1024 * 1024): Promise<boolean> {
+export async function isRepositorySettingsFileDamaged(file: string, timeoutMs = 30_000, maxBytes = MAX_SETTINGS_BYTES): Promise<boolean> {
   const stats = await fs.lstat(file);
   if (!stats.isFile() || stats.size > maxBytes) return true;
   const { exitCode } = await listSettings(file, ["--list"], timeoutMs, 4 * maxBytes);

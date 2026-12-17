@@ -1157,6 +1157,7 @@ export async function integrateImportedGitHead(input: {
         maxBuffer: 256 * 1024,
       });
     } catch (error) {
+      throwIfRepositoryUnavailable(error);
       const reason = error instanceof Error ? error.message : String(error);
       throw preserveWorkspaceRestoreErrorDiagnostic(new Error(
         `Failed to merge concurrent remote git histories for ${currentHead.slice(0, 12)} and ${input.importedHead.slice(0, 12)}: ${reason}`,
@@ -1209,6 +1210,7 @@ export async function resetLocalGitIndexToHead(input: {
       maxBuffer: 1024 * 1024,
     });
   } catch (error) {
+    throwIfRepositoryUnavailable(error);
     const detail = error && typeof error === "object"
       ? [
         (error as { message?: unknown }).message,

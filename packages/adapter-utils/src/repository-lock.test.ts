@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { asRepositoryError, RepositoryBusyError, withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
+import { asRepositoryError, isRepositoryInUseHere, RepositoryBusyError, withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 let home: string;
@@ -110,6 +110,32 @@ describe("repository lock", () => {
 
   it("does not wait for itself inside an operation that already uses the repository", async () => {
     expect(await withRepositoriesInUse(["/b", "/a"], () => withRepositoriesInUse(["/a"], async () => "done", { waitMs: 50 }))).toBe("done");
+  });
+
+  it.each([["an operation", 1], ["an operation inside another one", 2]])("does not count later work as a part of %s that has ended", async (_name, depth) => {
+    let goOn = () => {};
+    const isNext = new Promise<void>((resolve) => { goOn = resolve; });
+    let later: Promise<unknown> = Promise.resolve();
+    const start = async () => {
+      later = isNext.then(async () => [isRepositoryInUseHere("/a"), await withRepositoriesInUse(["/a"], async () => "used", { waitMs: 100 }).catch((error: { code: string }) => error.code)]);
+    };
+    await withRepositoriesInUse(["/a"], () => depth === 1 ? start() : withRepositoriesInUse(["/a"], start));
+    await withRepositoryToItself("/a", async () => {
+      goOn();
+      expect(await later).toEqual([false, "workspace_repository_busy"]);
+    });
+  });
+
+  it("keeps the repository for an operation that started inside another one and ends after it", async () => {
+    const order: string[] = [];
+    let inner: Promise<void> = Promise.resolve();
+    await withRepositoriesInUse(["/a"], async () => {
+      inner = withRepositoriesInUse(["/a"], async () => { await wait(150); order.push("inner ended"); });
+      await wait(20);
+    });
+    await withRepositoryToItself("/a", async () => { order.push("cleaned"); });
+    await inner;
+    expect(order).toEqual(["inner ended", "cleaned"]);
   });
 
   it("takes several repositories in one order, so two operations cannot block each other", async () => {

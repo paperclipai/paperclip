@@ -7,8 +7,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
-import { withRepositoriesInUse } from "./repository-lock.js";
-import { LEFT_SETTINGS_LOCK_MS, tidyServerRepositories, withRepositoryNotices, withServerGit } from "./server-git.js";
+import { withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
+import { LEFT_SETTINGS_LOCK_MS, findServerRepository, setAgentCompanyLookup, tidyServerRepositories, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { withServerGitNetwork } from "./server-git-network.js";
 
 const run = promisify(execFile);
@@ -381,20 +381,40 @@ describe("Git commands of the server with a restriction", () => {
     await expect(server(repository, "status")).rejects.toMatchObject({ problem: "format" });
   });
 
+  const countPacks = async (folder: string) => (await fs.readdir(path.join(folder, ".git/objects/pack"))).filter((name) => name.endsWith(".pack")).length;
+  const makePacks = async (folder: string) => {
+    await git(folder, "config", "gc.auto", "0");
+    for (let index = 0; index < 52; index += 1) {
+      await fs.writeFile(path.join(folder, "many.txt"), `${index}\n`);
+      await git(folder, "add", "many.txt");
+      await git(folder, "commit", "-qm", String(index));
+      await git(folder, "repack", "-dq");
+    }
+  };
+
+  it("do not pack files for a restore inside another one while a repair has the repository to itself", async () => {
+    await makePacks(repository);
+    const before = await countPacks(repository);
+    await withServerRepositoriesHeld([repository], () => withServerRepositoriesHeld([repository], async () => {}));
+    const { commonFolder } = (await findServerRepository(repository))!;
+    await withRepositoryToItself(commonFolder, async () => {
+      const atStart = await countPacks(repository);
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      expect(await countPacks(repository)).toBe(atStart);
+      expect(await fs.readdir(path.join(repository, ".git"))).not.toContain("gc.pid");
+    });
+    await tidyServerRepositories([repository]);
+    expect(before).toBeGreaterThan(50);
+    expect(await countPacks(repository)).toBeLessThan(5);
+  }, 60_000);
+
   it("pack many files in the background without losing a commit that no branch uses", async () => {
     const tree = await git(repository, "rev-parse", "HEAD^{tree}");
     const unused = await git(repository, "commit-tree", "-m", "unused", tree);
     const old = new Date(Date.now() - 400 * 24 * 60 * 60 * 1000);
     await fs.utimes(path.join(repository, ".git/objects", unused.slice(0, 2), unused.slice(2)), old, old);
-    await git(repository, "config", "gc.auto", "0");
-    const packs = path.join(repository, ".git/objects/pack");
-    for (let index = 0; index < 52; index += 1) {
-      await fs.writeFile(path.join(repository, "many.txt"), `${index}\n`);
-      await git(repository, "add", "many.txt");
-      await git(repository, "commit", "-qm", String(index));
-      await git(repository, "repack", "-dq");
-    }
-    const count = async () => (await fs.readdir(packs)).filter((name) => name.endsWith(".pack")).length;
+    await makePacks(repository);
+    const count = () => countPacks(repository);
     expect(await count()).toBeGreaterThan(50);
     await tidyServerRepositories([repository]);
     expect(await count()).toBeLessThan(5);
@@ -449,4 +469,124 @@ describe("Git commands of the server with a restriction", () => {
     await server(repository, "worktree", "add", "-q", tree, "-b", "lfs");
     expect([await fs.readFile(path.join(tree, "x.bin"), "utf8"), await server(tree, "status", "--porcelain"), messages]).toEqual([pointer, "", []]);
   });
+});
+
+describe("a repository that a command reaches from a task", () => {
+  let other: string;
+  const stateOf = async (folder: string) => {
+    const found: Record<string, string> = {};
+    for (const entry of await fs.readdir(folder, { recursive: true, withFileTypes: true })) {
+      const file = path.join(entry.parentPath, entry.name);
+      const stats = await fs.lstat(file);
+      if (stats.isFile()) found[path.relative(folder, file)] = `${stats.ino} ${stats.mtimeMs} ${createHash("sha256").update(await fs.readFile(file)).digest("hex")}`;
+    }
+    return found;
+  };
+  const addSubmodule = async (name: string) => await git(repository, "update-index", "--add", "--cacheinfo", `160000,${await git(repository, "rev-parse", "HEAD")},${name}`);
+  const linkFolder = async (from: string, to: string) => {
+    await fs.rm(from, { recursive: true, force: true });
+    await fs.symlink(to, from);
+  };
+  const ways: Array<[way: string, reach: () => Promise<string | void>, atOther: "stops" | "leaves it out"]> = [
+    ["a submodule that is a link", async () => {
+      await addSubmodule("sub");
+      await linkFolder(path.join(repository, "sub"), other);
+    }, "stops"],
+    ["a submodule behind a linked folder", async () => {
+      await addSubmodule("deep/repo");
+      await linkFolder(path.join(repository, "deep"), path.dirname(other));
+    }, "stops"],
+    ["a submodule with a path that leads out of the task", async () => {
+      const outside = path.relative(repository, other);
+      const inside = "x".repeat(outside.length);
+      await addSubmodule(inside);
+      const index = path.join(repository, ".git/index");
+      const bytes = Buffer.from((await fs.readFile(index)).toString("latin1").replace(inside, outside), "latin1").subarray(0, -20);
+      await fs.writeFile(index, Buffer.concat([bytes, createHash("sha1").update(bytes).digest()]));
+    }, "stops"],
+    ["the .git file of a submodule", async () => {
+      await addSubmodule("sub");
+      await fs.mkdir(path.join(repository, "sub"));
+      await fs.writeFile(path.join(repository, "sub/.git"), `gitdir: ${other}/.git\n`);
+    }, "stops"],
+    ["the .git file of the task", async () => {
+      await fs.rm(path.join(repository, ".git"), { recursive: true });
+      await fs.writeFile(path.join(repository, ".git"), `gitdir: ${other}/.git\n`);
+    }, "stops"],
+    ["a linked .git folder", () => linkFolder(path.join(repository, ".git"), path.join(other, ".git")), "stops"],
+    ["a linked folder in the .git folder", async () => {
+      await fs.cp(path.join(repository, ".git/objects"), path.join(other, ".git/objects"), { recursive: true });
+      await linkFolder(path.join(repository, ".git/objects"), path.join(other, ".git/objects"));
+    }, "stops"],
+    ["a task folder that is a link", () => linkFolder(repository, other), "stops"],
+    ["a folder in a linked task folder", async () => {
+      await fs.mkdir(path.join(other, "folder"));
+      await linkFolder(repository, other);
+      return path.join(repository, "folder");
+    }, "stops"],
+    ["borrowed objects", () => fs.writeFile(path.join(repository, ".git/objects/info/alternates"), `${other}/.git/objects\n`), "stops"],
+    ["a worktree", async () => {
+      const tree = path.join(company, "project/tree");
+      await git(other, "worktree", "add", "-q", tree);
+      return tree;
+    }, "stops"],
+    ["the working folder in a setting", () => git(repository, "config", "core.worktree", other).then(() => {}), "leaves it out"],
+    ["an included file in a setting", () => git(repository, "config", "include.path", path.join(other, ".git/config")).then(() => {}), "leaves it out"],
+    ["the address in a setting", () => git(repository, "config", "remote.origin.url", other).then(() => {}), "leaves it out"],
+  ];
+
+  it.each(ways.flatMap(([way, reach, atOther]) => [["the same company", "company-a"], ["another company", "company-b"]].map(([whose, owner]) => ({ way, reach, atOther, whose: whose!, owner: owner! }))))(
+    "through $way is used for $whose only if it belongs to the company of the task", async ({ way, reach, atOther, owner }) => {
+      other = path.join(home, "instances/default/projects", owner, "other/repo");
+      await makeRepository(other);
+      const start = await reach() ?? repository;
+      const status = () => withServerGit({ args: ["-C", start, "status", "--porcelain"] }, async (prepared, env) => (await run("git", prepared, { env })).stdout, { waitMs: 300 });
+      if (owner === "company-a") {
+        const isRefusedByGit = way === "a submodule that is a link";
+        expect(isRefusedByGit ? ["done", "number"] : ["done"]).toContain(await status().then(() => "done", (error: { code?: unknown }) => typeof error.code));
+        return;
+      }
+      await git(other, "config", "unknown.setting", "1");
+      const before = await stateOf(other);
+      const outcome = await withRepositoryToItself(path.join(other, ".git"), () => status().then(() => "leaves it out", (error: { code?: string }) => error.code));
+      expect(outcome, way).toBe(atOther === "stops" ? "workspace_repository_unreadable" : "leaves it out");
+      expect(await stateOf(other)).toEqual(before);
+    });
+
+  it.each([["the same company", "company-a", ""], ["another company", "company-b", "?? made.log\n"]])("is the only place whose files a setting can name (%s)", async (_whose, owner, expected) => {
+    const patterns = path.join(home, "instances/default/projects", owner, "other/patterns");
+    await fs.mkdir(path.dirname(patterns), { recursive: true });
+    await fs.writeFile(patterns, "*.log\n");
+    await fs.writeFile(path.join(repository, "made.log"), "");
+    await git(repository, "config", "core.excludesFile", patterns);
+    expect(await server(repository, "status", "--porcelain")).toBe(expected);
+    expect(messages).toEqual([]);
+  });
+
+  it("is checked again when its folder changes while the command waits for it", async () => {
+    other = path.join(home, "instances/default/projects/company-b/other/repo");
+    await makeRepository(other);
+    await git(repository, "config", "unknown.setting", "1");
+    await git(other, "config", "unknown.setting", "1");
+    const before = await stateOf(other);
+    let status: Promise<unknown> = Promise.resolve();
+    await withRepositoryToItself(path.join(repository, ".git"), async () => {
+      status = server(repository, "status").catch((error: { code?: string }) => error.code);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await linkFolder(path.join(repository, ".git"), path.join(other, ".git"));
+    });
+    expect(await status).toBe("workspace_repository_unreadable");
+    expect(await stateOf(other)).toEqual(before);
+  });
+});
+
+it.each([["of the same company", "company-a"], ["of another company", "company-b"]])("a worktree in the folder of an agent %s uses the repository only when the company is the same", async (_name, company) => {
+  const end = setAgentCompanyLookup(async (agentId) => agentId === "agent-1" ? company : null);
+  const worktree = path.join(home, "instances/default/workspaces/agent-1/task");
+  await fs.mkdir(path.dirname(worktree), { recursive: true });
+  await git(repository, "worktree", "add", "-q", "-b", "task", worktree);
+  const status = server(worktree, "status", "--porcelain");
+  if (company === "company-a") expect(await status).toBe("");
+  else await expect(status).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+  end();
 });

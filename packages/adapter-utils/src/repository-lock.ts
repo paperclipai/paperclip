@@ -39,12 +39,18 @@ export function asRepositoryError(error: unknown): unknown {
 export type RepositoryLockOptions = { waitMs?: number; onWait?: (message: string) => void | Promise<void> };
 
 type Shared = { ready: Promise<DatabaseSync>; users: number };
+type Hold = { entry: Shared; isOpen: boolean };
 type WantedAlone = { users: number; ended: Promise<void>; end: () => void };
 
 const shared = new Map<string, Shared>();
 const wantedAlone = new Map<string, WantedAlone>();
 const giveWayTo = new Map<string, Set<() => void>>();
-const held = new AsyncLocalStorage<ReadonlySet<string>>();
+const held = new AsyncLocalStorage<ReadonlyMap<string, Hold>>();
+
+function holdHere(commonFolder: string): Hold | null {
+  const hold = held.getStore()?.get(commonFolder);
+  return hold?.isOpen ? hold : null;
+}
 
 export function repositoryStateFolder(name: string): string {
   return path.join(resolvePaperclipInstanceRootForAdapter(), name);
@@ -112,7 +118,20 @@ async function endsInTime(work: Promise<unknown>, ms: number): Promise<boolean> 
   }
 }
 
-async function joinShared(commonFolder: string, deadline: number): Promise<() => void> {
+function join(commonFolder: string, entry: Shared): () => void {
+  entry.users += 1;
+  let isLeft = false;
+  return () => {
+    if (isLeft) return;
+    isLeft = true;
+    entry.users -= 1;
+    if (entry.users > 0) return;
+    if (shared.get(commonFolder) === entry) shared.delete(commonFolder);
+    void entry.ready.then((database) => database.close(), () => {});
+  };
+}
+
+async function joinShared(commonFolder: string, deadline: number): Promise<{ entry: Shared; leave: () => void }> {
   const startedAt = Date.now();
   const alone = wantedAlone.get(commonFolder);
   if (alone) await endsInTime(alone.ended, Math.min(GIVE_WAY_MS, (deadline - startedAt) / 2));
@@ -125,21 +144,12 @@ async function joinShared(commonFolder: string, deadline: number): Promise<() =>
       shared.set(commonFolder, entry);
     }
     const current = entry;
-    current.users += 1;
-    let isLeft = false;
-    const leave = () => {
-      if (isLeft) return;
-      isLeft = true;
-      current.users -= 1;
-      if (current.users > 0) return;
-      if (shared.get(commonFolder) === current) shared.delete(commonFolder);
-      void current.ready.then((database) => database.close(), () => {});
-    };
+    const leave = join(commonFolder, current);
     let failure: unknown = null;
     if (await endsInTime(current.ready, deadline - Date.now()).catch((error: unknown) => {
       failure = error;
       return false;
-    })) return leave;
+    })) return { entry: current, leave };
     if (failure && shared.get(commonFolder) === current) shared.delete(commonFolder);
     leave();
     if (!failure) throw new RepositoryBusyError(Date.now() - startedAt);
@@ -148,21 +158,40 @@ async function joinShared(commonFolder: string, deadline: number): Promise<() =>
 }
 
 export async function withRepositoriesInUse<T>(commonFolders: readonly string[], work: () => Promise<T>, options: RepositoryLockOptions = {}): Promise<T> {
-  const already = held.getStore();
-  const wanted = [...new Set(commonFolders)].filter((folder) => !already?.has(folder)).sort();
-  if (wanted.length === 0) return await work();
+  const folders = [...new Set(commonFolders)].sort();
   const deadline = Date.now() + (options.waitMs ?? REPOSITORY_LOCK_WAIT_MS);
+  const holds = new Map<string, Hold>();
   const releases: Array<() => void> = [];
+  const add = (folder: string, entry: Shared, leave: () => void) => {
+    const hold = { entry, isOpen: true };
+    holds.set(folder, hold);
+    releases.push(() => {
+      hold.isOpen = false;
+      leave();
+    });
+  };
   try {
-    for (const folder of wanted) releases.push(await withWaitingNotice(options, () => joinShared(folder, deadline)));
-    return await held.run(new Set([...already ?? [], ...wanted]), work);
+    for (const folder of folders) {
+      const outer = holdHere(folder);
+      if (outer) add(folder, outer.entry, join(folder, outer.entry));
+    }
+    for (const folder of folders) {
+      if (holds.has(folder)) continue;
+      const { entry, leave } = await withWaitingNotice(options, () => joinShared(folder, deadline));
+      add(folder, entry, leave);
+    }
+    return await held.run(new Map([...held.getStore() ?? [], ...holds]), work);
   } finally {
     for (const release of releases.reverse()) release();
   }
 }
 
 export function isRepositoryInUseHere(commonFolder: string): boolean {
-  return held.getStore()?.has(commonFolder) === true;
+  return holdHere(commonFolder) !== null;
+}
+
+export function outsideRepositoryUse<T>(work: () => T): T {
+  return held.run(new Map(), work);
 }
 
 export function whenWantedAlone(commonFolder: string, stop: () => void): () => void {

@@ -1497,7 +1497,7 @@ async function inspectGitWorktreeBranchIncoherence(input: {
       ...(input.executionWorkspaceId ? [`workspace:${input.executionWorkspaceId}`] : []),
       ...(input.sourceIssue?.id ? [`issue:${input.sourceIssue.id}`] : []),
     ],
-  }).catch(() => null);
+  }).catch(ifGitFails(() => null));
   const statusLines = status === null
     ? null
     : status.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line.trim().length > 0);
@@ -2358,6 +2358,7 @@ export async function ensureGitWorktreeBranchCoherent(input: {
         });
         return { branchName: result.inspection.toBranch, reconciledForward: true, warnings: [] };
       } catch (error) {
+        throwIfRepositoryUnavailable(error);
         evidence.safeRepair.reason =
           `forward reconciliation failed: ${error instanceof Error ? error.message : String(error)}`;
         throw branchIncoherenceValidationFailure(evidence);
@@ -2709,7 +2710,7 @@ async function refreshUnstartedWorktreeToBase(input: {
     fairnessKeys: [
       ...(input.branchName ? [`branch:${input.branchName}`] : []),
     ],
-  }).catch(() => null);
+  }).catch(ifGitFails(() => null));
   if (status === null || status.trim().length > 0) {
     return { refreshed: false, baseRefSha: null };
   }
@@ -3540,7 +3541,7 @@ export async function realizeExecutionWorkspace(input: {
     };
   }
 
-  await prepareTaskRepository({ cwd: input.base.baseCwd, repoUrl: input.base.repoUrl });
+  await prepareTaskRepository({ cwd: input.base.baseCwd });
   const repoRoot = await resolveGitOwnerRepoRoot(input.base.baseCwd);
   assertGitRefNames(requestedExistingBranch, asString(rawStrategy.baseRef, "").trim(), input.base.repoRef);
   let branchName: string;
@@ -4034,8 +4035,8 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   const provisionCommand = asString(input.workspace.config?.provisionCommand, "").trim();
 
   if (permitted) {
-    if (strategy === "git_worktree" && input.base.baseCwd) await prepareTaskRepository({ cwd: input.base.baseCwd, repoUrl: realized.repoUrl });
-    await prepareTaskRepository({ cwd, repoUrl: realized.repoUrl });
+    if (strategy === "git_worktree" && input.base.baseCwd) await prepareTaskRepository({ cwd: input.base.baseCwd });
+    await prepareTaskRepository({ cwd });
   }
 
   if (strategy !== "git_worktree" || !permitted) {

@@ -292,6 +292,25 @@ describe("network commands of the server", { timeout: 60_000 }, () => {
     expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
   });
 
+  it.each([["for a short time", 500, true], ["for longer", 30_000, false]])("wait for a branch that a Git command of another program holds %s", async (_name, heldMs, isDone) => {
+    await prepare();
+    const before = await git(repository, "rev-parse", "refs/remotes/origin/main");
+    await commit(origin, "next");
+    const next = await git(origin, "rev-parse", "main");
+    const holder = spawn("git", ["-C", repository, "update-ref", "--stdin"], { env: plainEnv, stdio: ["pipe", "pipe", "inherit"] });
+    const ended = new Promise((resolve) => holder.once("exit", resolve));
+    holder.stdin.write(`start\nupdate refs/remotes/origin/main ${before}\nprepare\n`);
+    await new Promise<void>((resolve) => holder.stdout.on("data", (chunk: Buffer) => { if (chunk.includes("prepare: ok")) resolve(); }));
+    const fetching = fetchAs().then(() => null, (error: { code?: string }) => error.code);
+    const release = setTimeout(() => holder.stdin.end("abort\n"), heldMs);
+    expect(await fetching).toBe(isDone ? null : "workspace_repository_busy");
+    clearTimeout(release);
+    holder.stdin.end("abort\n");
+    await ended;
+    if (!isDone) await fetchAs();
+    expect(await git(repository, "rev-parse", "refs/remotes/origin/main")).toBe(next);
+  }, 60_000);
+
   it("work twice at the same time, and while the same branch changes", async () => {
     await prepare();
     await commit(origin, "new");
