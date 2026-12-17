@@ -23,8 +23,16 @@ export interface AgentAvatarProps {
   muted?: boolean;
   className?: string;
 }
+export function useUploadedAvatarFallback(appearance: AgentAppearance): { appearance: AgentAppearance; onError?: () => void } {
+  const [failedAssetId, setFailedAssetId] = useState<string>();
+  const { customAvatarAssetId, ...preset } = appearance;
+  return !customAvatarAssetId || customAvatarAssetId === failedAssetId
+    ? { appearance: preset, onError: undefined }
+    : { appearance, onError: () => setFailedAssetId(customAvatarAssetId) };
+}
 export function AgentAvatar({ agent, appearance, size = 24, name, label, pose = "rest", view = "front", muted = false, className }: AgentAvatarProps) {
-  const identity = resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id);
+  const uploaded = useUploadedAvatarFallback(resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id));
+  const identity = uploaded.appearance;
   const src = agentAvatarUrl(identity, size, 1, pose, muted, "transparent", view);
   const src2x = agentAvatarUrl(identity, size, 2, pose, muted, "transparent", view);
   const srcSet = src2x !== src ? `${src} 1x, ${src2x} 2x` : undefined;
@@ -37,7 +45,7 @@ export function AgentAvatar({ agent, appearance, size = 24, name, label, pose = 
         <img src={src} srcSet={srcSet} alt="" width={size} height={size}
           decoding={identity.customAvatarAssetId ? "async" : "sync"} loading={loadedPresetUrls.has(src) ? "eager" : "lazy"}
           onLoad={identity.customAvatarAssetId ? undefined : () => { loadedPresetUrls.add(src); }}
-          className="size-full object-contain" onError={() => setFailedUrl(src)} />}
+          className="size-full object-contain" onError={uploaded.onError ?? (() => setFailedUrl(src))} />}
     </span>
   );
 }

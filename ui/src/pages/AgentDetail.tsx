@@ -12,6 +12,7 @@ import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperc
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
+import { AgentAvatarField } from "../components/AgentAvatarField";
 import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
@@ -927,10 +928,11 @@ export function AgentDetail() {
       ) : null}
       {/* Header */}
       <header className="agent-character-header flex items-center gap-2">
-        <div role="img" aria-label={`${agent.name} avatar`} className="relative shrink-0">
-          <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor />
+        <AgentAvatarField agent={currentAgent} onError={setActionError}
+          blockedReason={configDirty || configSaving ? "Save or discard your unsaved changes before you change the avatar." : null}>
+          <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor label={`${agent.name} avatar`} />
           {sleeping && !agent.appearance?.customAvatarAssetId && <SleepingZs />}
-        </div>
+        </AgentAvatarField>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
             <InlineEditor

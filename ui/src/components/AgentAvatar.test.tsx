@@ -56,3 +56,20 @@ it("eagerly loads repeat mounts only after the preset has loaded", () => {
     root.unmount();
   }
 });
+
+it("falls back from a failed upload to the palette character, then to initials", () => {
+  const appearance = appearanceForPalette("deep-tide");
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    flushSync(() => root.render(<AgentAvatar appearance={{ ...appearance, customAvatarAssetId: "33333333-3333-4333-8333-333333333333" }} name="Codex Coder" />));
+    expect(container.querySelector("img")!.getAttribute("src")).toBe("/api/assets/33333333-3333-4333-8333-333333333333/content");
+    flushSync(() => container.querySelector("img")!.dispatchEvent(new Event("error")));
+    expect(container.querySelector("img")!.getAttribute("src")).toBe(agentAvatarUrl(appearance, 24, 1));
+    flushSync(() => container.querySelector("img")!.dispatchEvent(new Event("error")));
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toBe("CC");
+  } finally {
+    root.unmount();
+  }
+});

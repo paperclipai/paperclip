@@ -57,7 +57,16 @@ front-facing identity portraits minimize the difference from WebGL.
 - `AgentAvatar`: image only; pass the agent record or appearance and a semantic
   size. A preset loads lazily the first time. Once it loads, other instances
   of the same variant can display it immediately from the browser cache.
-  Custom uploads load lazily. No per-agent queries, live-renderer imports, or circle cropping.
+  Custom uploads load lazily. If one fails to load, the palette character
+  replaces it; the work timeline uses the same fallback. No per-agent queries,
+  live-renderer imports, or circle cropping.
+- `AgentAvatarField`: the agent header avatar. A click uploads an image through
+  `PUT /api/companies/:companyId/agents/:agentId/avatar`; "Remove image" sends
+  `imageBase64: null` to restore the character. Terminated and
+  pending-approval agents get a read-only avatar, and the header refuses a
+  change while configuration edits are unsaved or saving. After a change,
+  every cached query for the agent or its company is marked stale, so the
+  timeline and other surfaces load the new image.
 - `AgentIdentity`: agent avatar and name. Human identities keep `Identity`.
 - `AgentCharacter`: lazy live hero with state and optional tracking-region
   props, plus an explicit `trackingScope="page"` for onboarding and agent headers. One live renderer per view; other instances keep their still image.
