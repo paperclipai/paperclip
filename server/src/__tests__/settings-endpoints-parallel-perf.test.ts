@@ -304,6 +304,56 @@ describe("Company settings endpoints parallel DB reads", () => {
     expect(response.body).not.toHaveProperty("choices");
   });
 
+  it("GET /prompt-injection-prevention still returns 403 when membership is false even if list or settings rejects", async () => {
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === companyPromptInjectionPrevention) {
+            return {
+              where: () => Promise.reject(new Error("transient settings read failure")),
+            };
+          }
+          throw new Error(`Unexpected table: ${String(table)}`);
+        },
+      }),
+    } as unknown as Db;
+
+    mocks.membership.mockResolvedValue(false);
+    mocks.listConnections.mockRejectedValue(new Error("transient list read failure"));
+
+    const app = buildTestApp(db);
+    const response = await request(app).get("/api/companies/company-1/prompt-injection-prevention");
+
+    expect(response.status).toBe(403);
+    expect(response.body).not.toHaveProperty("settings");
+    expect(response.body).not.toHaveProperty("choices");
+  });
+
+  it("GET /decision-model still returns 403 when membership is false even if list or settings rejects", async () => {
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === companyDecisionModels) {
+            return {
+              where: () => Promise.reject(new Error("transient settings read failure")),
+            };
+          }
+          throw new Error(`Unexpected table: ${String(table)}`);
+        },
+      }),
+    } as unknown as Db;
+
+    mocks.membership.mockResolvedValue(false);
+    mocks.listConnections.mockRejectedValue(new Error("transient list read failure"));
+
+    const app = buildTestApp(db);
+    const response = await request(app).get("/api/companies/company-1/decision-model");
+
+    expect(response.status).toBe(403);
+    expect(response.body).not.toHaveProperty("settings");
+    expect(response.body).not.toHaveProperty("choices");
+  });
+
   it("secretService.listCurrentUserSecretValues queries definitions and user secrets concurrently", async () => {
     const definitionsGate = deferred<Array<{ id: string; key: string }>>();
     const valuesGate = deferred<Array<{ id: string; userSecretDefinitionId: string }>>();

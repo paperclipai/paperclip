@@ -63,12 +63,14 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
   }
   async function choices(companyId: string, userId: string): Promise<DecisionConnectionChoice[]> {
     const connections = aiConnectionService(db);
-    const [membership, rows] = await Promise.all([
+    const [membershipResult, rowsResult] = await Promise.allSettled([
       connections.membership(companyId, userId),
       connections.list(companyId, userId),
     ]);
-    if (!membership) throw forbidden();
-    return rows.flatMap(row => {
+    if (membershipResult.status === "rejected") throw membershipResult.reason;
+    if (!membershipResult.value) throw forbidden();
+    if (rowsResult.status === "rejected") throw rowsResult.reason;
+    return rowsResult.value.flatMap(row => {
       const provider = decisionProviderForConnection(row);
       return provider && row.ownership === "shared" ? [{ ...row, decisionModel: DECISION_MODELS[provider].id }] : [];
     });

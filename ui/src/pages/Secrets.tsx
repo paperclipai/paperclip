@@ -724,6 +724,11 @@ export function getAwsManagedPathPreview(input: {
   return `${prefix}/${deploymentId}/${input.companyId}/${secretKey}`;
 }
 
+const SECRETS_READ_QUERY_OPTIONS = {
+  staleTime: 30_000,
+  refetchOnWindowFocus: false,
+} as const;
+
 export function Secrets() {
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
@@ -820,8 +825,7 @@ export function Secrets() {
       : ["secrets", "__disabled__"],
     queryFn: () => secretsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const userDefinitionsQuery = useQuery({
@@ -830,8 +834,7 @@ export function Secrets() {
       : ["user-secret-definitions", "__disabled__"],
     queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const myUserSecretsQuery = useQuery({
@@ -840,8 +843,7 @@ export function Secrets() {
       : ["my-user-secrets", "__disabled__"],
     queryFn: () => secretsApi.listMyUserSecrets(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const providersQuery = useQuery({
@@ -850,8 +852,8 @@ export function Secrets() {
       : ["secret-providers", "__disabled__"],
     queryFn: () => secretsApi.providers(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
     staleTime: 5 * 60_000,
-    refetchOnWindowFocus: false,
   });
 
   const providerHealthQuery = useQuery({
@@ -860,8 +862,7 @@ export function Secrets() {
       : ["secret-provider-health", "__disabled__"],
     queryFn: () => secretsApi.providerHealth(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    ...SECRETS_READ_QUERY_OPTIONS,
     refetchInterval: 60_000,
   });
 
@@ -871,8 +872,7 @@ export function Secrets() {
       : ["secret-provider-configs", "__disabled__"],
     queryFn: () => secretsApi.providerConfigs(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const proposalsQuery = useQuery({
@@ -881,8 +881,7 @@ export function Secrets() {
       : ["secret-proposals", "__disabled__"],
     queryFn: () => secretsApi.listProposals(selectedCompanyId!, "pending"),
     enabled: Boolean(selectedCompanyId) && !hideProposalsTab,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   // One agents read answers "who uses this?" for every row and for the
@@ -891,8 +890,7 @@ export function Secrets() {
     queryKey: selectedCompanyId ? queryKeys.agents.list(selectedCompanyId) : ["agents", "__disabled__"],
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const agentUsage = useMemo(() => buildSecretAgentUsage(agentsQuery.data ?? EMPTY_AGENTS), [agentsQuery.data]);
 
@@ -4616,8 +4614,7 @@ function AgentAccessSection({
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const agentsView = useQueryView(agentsQuery);
   const agents = useMemo(

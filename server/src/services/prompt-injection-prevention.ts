@@ -61,12 +61,14 @@ export function promptInjectionPreventionService(db: Db, options: {
   }
   async function choices(companyId: string, userId: string) {
     const connections = aiConnectionService(db);
-    const [membership, rows] = await Promise.all([
+    const [membershipResult, rowsResult] = await Promise.allSettled([
       connections.membership(companyId, userId),
       connections.list(companyId, userId),
     ]);
-    if (!membership) throw forbidden();
-    return rows.filter(row => row.ownership === "shared" && decisionProviderForConnection(row) === "openrouter");
+    if (membershipResult.status === "rejected") throw membershipResult.reason;
+    if (!membershipResult.value) throw forbidden();
+    if (rowsResult.status === "rejected") throw rowsResult.reason;
+    return rowsResult.value.filter(row => row.ownership === "shared" && decisionProviderForConnection(row) === "openrouter");
   }
   async function configure(companyId: string, userId: string, input: UpdatePromptInjectionPrevention) {
     const data = updatePromptInjectionPreventionSchema.parse(input);
