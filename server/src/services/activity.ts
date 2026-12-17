@@ -437,13 +437,6 @@ export function activityService(db: Db) {
     ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>
   >;
 
-  // Links each accepted-confirmation continuation run to its card. A run is
-  // linked only when it is the single continuation run for a still accepted
-  // card on the same issue; duplicates anywhere in the issue history leave
-  // every copy unlinked. The links are computed once per read, for all the
-  // issues read, in one uncorrelated subquery (an InitPlan) that the run rows
-  // look up by id, so the cost grows with the runs read and not with the runs
-  // times the continuation runs of the issue.
   const confirmationInteractionIdForIssues = (companyId: string, issueIds: readonly string[], targetIssueId: SQL) =>
     sql<string | null>`case when ${heartbeatRuns.issueId} = ${targetIssueId} then (
       select coalesce(jsonb_object_agg(linked.run_id::text, linked.interaction_id), '{}'::jsonb)

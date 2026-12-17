@@ -5643,7 +5643,6 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
           id: iid, companyId, identifier: "MPP-" + (n + 1), issueNumber: n + 1, title: continuationPolicy,
           status: "todo", assigneeAgentId: aid, responsibleUserId: viewer,
         });
-        // A running source run keeps the continuation queued, so no process starts.
         await db.insert(heartbeatRuns).values({
           id: sourceRunId, companyId, agentId: aid, issueId: iid, nativeIssueId: iid, status: "running", contextSnapshot: { issueId: iid },
         });
@@ -5691,7 +5690,6 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         continue;
       }
       const cardId = randomUUID();
-      // One card stays pending and one card has two continuation runs: neither links.
       const status = i === 0 ? "pending" : "accepted";
       cards.push({
         id: cardId, companyId, issueId: iid, kind: "request_confirmation", status, createdAt,
@@ -5712,7 +5710,6 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const svc = activityService(db);
     const readOptions = { skipLivenessBackfill: true };
 
-    // Rows read from the run and card tables, over every loop of every plan node.
     const rowsRead = async (query: CapturedQuery) => {
       const [explained] = await db.$client.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${query.query}`, query.params as never[]);
       let total = 0;
@@ -5731,7 +5728,6 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(new Map(single.result.map(run => [run.runId, run.confirmationInteractionId]))).toEqual(expected);
     const singleQuery = single.queries.find(query => query.query.includes("matched_runs"));
     expect(singleQuery).toBeDefined();
-    // A per-row lookup over the sibling runs reads about 100 x 200 rows here.
     expect(await rowsRead(singleQuery!)).toBeLessThan(6 * expected.size);
 
     const batch = await captureClientQueries(db, () => svc.runsForIssues(companyId, [iid, otherIid], viewer, totalRuns * 2, readOptions));

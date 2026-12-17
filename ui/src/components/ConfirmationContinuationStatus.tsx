@@ -7,7 +7,6 @@ type StatusByCard = ReadonlyMap<string, string>;
 const EMPTY_STATUS: StatusByCard = new Map();
 export const ConfirmationContinuationContext = createContext<StatusByCard>(EMPTY_STATUS);
 
-// Both policies wake the assignee when a confirmation is accepted.
 const WAKE_ON_ACCEPT = new Set<string>(["wake_assignee", "wake_assignee_on_accept"]);
 export function hasConfirmationContinuation(card: Pick<IssueThreadInteraction, "kind" | "status" | "continuationPolicy">) {
   return card.kind === "request_confirmation" && card.status === "accepted" && WAKE_ON_ACCEPT.has(card.continuationPolicy);
