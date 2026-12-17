@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { agentsApi } from "../api/agents";
 import {
+  AGENT_DETAIL_STALE_TIME_MS,
   agentLifecycleQueryKey,
+  fetchAgentDetailWithAliases,
   getFreshSeededAgentDetail,
   getInFlightAgentDetailFetch,
 } from "../lib/agent-detail-query";
@@ -50,9 +51,15 @@ export function useAgentLifecycleStatus(agent?: Agent, options?: { initialDataUp
   );
   return useQuery({
     queryKey: agentLifecycleQueryKey(agent?.id ?? "", agent?.companyId),
-    queryFn: () => getInFlightAgentDetailFetch(queryClient, agent!) ?? agentsApi.get(agent!.id, agent!.companyId),
+    queryFn: () =>
+      getInFlightAgentDetailFetch(queryClient, agent!)
+      ?? fetchAgentDetailWithAliases(queryClient, agent!.id, agent!.companyId, {
+        caller: "lifecycle",
+        urlKey: agent!.urlKey,
+      }),
     enabled: Boolean(agent),
-    staleTime: query => agentLifecycleRefetchInterval(query.state.data?.lifecycleState ?? agent?.lifecycleState),
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     ...(hasFreshSeed
       ? {
           initialData: seededDetail?.data ?? agent,

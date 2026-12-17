@@ -186,9 +186,15 @@ export function fetchAgentDetailWithAliases(
   queryClient: QueryClient,
   agentRef: string,
   companyId?: string | null,
+  options?: { caller?: "detail" | "lifecycle"; urlKey?: string | null },
 ): Promise<AgentDetail> {
   const inFlightMap = getInFlightMap(queryClient);
   const key = inFlightKey(agentRef, companyId);
+  const caller = options?.caller ?? "detail";
+
+  if (options?.urlKey && isUuidLike(agentRef)) {
+    registerAgentSlugAlias(queryClient, agentRef, options.urlKey, companyId ?? null);
+  }
 
   const coalesced = findAlternateInFlightAgentDetailFetch(queryClient, agentRef, companyId, key);
   if (coalesced) {
@@ -210,11 +216,11 @@ export function fetchAgentDetailWithAliases(
     const seedRefs = [data.id, data.urlKey].filter((ref): ref is string => Boolean(ref));
     for (const ref of seedRefs) {
       for (const cKey of seedCompanyKeys) {
-        if (ref === agentRef && cKey === requestedCompanyKey) continue;
+        if (caller === "detail" && ref === agentRef && cKey === requestedCompanyKey) continue;
         queryClient.setQueryData(agentDetailQueryKey(ref, cKey), data);
       }
     }
-    if (data.id) {
+    if (data.id && caller !== "lifecycle") {
       queryClient.setQueryData(agentLifecycleQueryKey(data.id, data.companyId), data);
     }
     return data;

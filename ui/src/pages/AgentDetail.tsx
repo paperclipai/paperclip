@@ -407,6 +407,7 @@ export function AgentDetail() {
     queryFn: () => fetchAgentDetailWithAliases(queryClient, routeAgentRef, lookupCompanyId),
     enabled: canFetchAgent,
     staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);
@@ -3370,28 +3371,47 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
   );
 }
 
-function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "succeeded",
+  "failed",
+  "cancelled",
+  "timed_out",
+]);
+
+function isTerminalRunStatus(status: HeartbeatRun["status"] | string | undefined): boolean {
+  return Boolean(status && TERMINAL_RUN_STATUSES.has(status));
+}
+
+export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { data: hydratedRun } = useQuery({
     queryKey: queryKeys.runDetail(initialRun.id),
-    queryFn: () => heartbeatsApi.get(initialRun.id),
+    queryFn: ({ signal }) => heartbeatsApi.get(initialRun.id, { signal }),
     enabled: Boolean(initialRun.id),
+    staleTime: (query) =>
+      isTerminalRunStatus((query.state.data ?? initialRun).status) ? Infinity : 0,
+    refetchOnWindowFocus: false,
     refetchInterval: (query) => runDetailRefetchIntervalMs(
       (query.state.data ?? initialRun).status,
     ),
   });
   const run = hydratedRun ?? initialRun;
+  const isTerminalRun = isTerminalRunStatus(run.status);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
+    queryFn: ({ signal }) => instanceSettingsApi.getExperimental({ signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const paperclipDeveloperMode =
     experimentalSettings?.enablePaperclipDeveloperMode === true;
@@ -3408,8 +3428,10 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
-    queryFn: () => heartbeatsApi.providerTraceMetadata(run.companyId, [run.id]),
+    queryFn: ({ signal }) => heartbeatsApi.providerTraceMetadata(run.companyId, [run.id], { signal }),
     enabled: canUseProviderTrace,
+    staleTime: isTerminalRun ? Infinity : 0,
+    refetchOnWindowFocus: false,
     refetchInterval:
       run.status === "running" || run.status === "queued" ? 3000 : false,
   });
@@ -3417,8 +3439,10 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
   const metrics = runMetrics(run);
   const { data: userDirectory } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(run.companyId),
-    queryFn: () => accessApi.listUserDirectory(run.companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(run.companyId, { signal }),
     enabled: Boolean(run.companyId && run.responsibleUserId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const responsibleUserName = useMemo(() => {
     if (!run.responsibleUserId) return null;
@@ -3534,7 +3558,9 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
 
   const { data: touchedIssues } = useQuery({
     queryKey: queryKeys.runIssues(run.id),
-    queryFn: () => activityApi.issuesForRun(run.id),
+    queryFn: ({ signal }) => activityApi.issuesForRun(run.id, { signal }),
+    staleTime: isTerminalRun ? Infinity : 0,
+    refetchOnWindowFocus: false,
   });
   const touchedIssueIds = useMemo(
     () => Array.from(new Set((touchedIssues ?? []).map((issue) => issue.issueId))),

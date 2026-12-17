@@ -9,7 +9,7 @@ import { liveRunEvent, mergeRunEvents } from "../../lib/live-run-event";
 import { mergeRunLogChunks, readChunkSeq } from "../../lib/run-log-chunks";
 import { usePageVisibility } from "../../lib/page-visibility";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
 import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
@@ -43,7 +43,17 @@ import {
 } from "./RunDetails";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "succeeded",
+  "failed",
+  "cancelled",
+  "timed_out",
+]);
+
+const TERMINAL_RUN_EVENTS_GC_TIME_MS = 10 * 60_000;
+
 export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType: string }) {
+  const queryClient = useQueryClient();
   const { visible } = usePageVisibility();
   const connection = useConnectivityStore();
   const [events, setEvents] = useState<HeartbeatRunEvent[]>([]);
@@ -74,12 +84,13 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     distanceFromBottom: Number.POSITIVE_INFINITY,
   });
   const isLive = run.status === "running" || run.status === "queued";
+  const isTerminalRun = TERMINAL_RUN_STATUSES.has(run.status);
   const shouldPollShellLog = shouldPollRunShellLog(run.status);
   const { data: workspaceOperations = [] } = useQuery({
     queryKey: queryKeys.runWorkspaceOperations(run.id),
-    queryFn: () => heartbeatsApi.workspaceOperations(run.id),
+    queryFn: ({ signal }) => heartbeatsApi.workspaceOperations(run.id, { signal }),
     refetchInterval: isLive ? 10_000 : false,
-    staleTime: 5_000,
+    staleTime: isTerminalRun ? Infinity : 5_000,
     refetchOnWindowFocus: false,
   });
 
@@ -242,7 +253,30 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       try {
         const cursor = catchup ? Math.max(eventsCatchupCursorRef.current, eventsReadCursorRef.current) : eventsReadCursorRef.current;
         const initializesHistory = eventsReadCursorRef.current === 0;
-        const rows = await readTranscriptRequest(signal => heartbeatsApi.events(run.id, cursor, 1000, { signal }), abort.signal);
+        let rows: HeartbeatRunEvent[];
+        if (isTerminalRun) {
+          const eventsKey = ["heartbeat-run", run.id, "events", cursor, 1000] as const;
+          const onAbort = () => {
+            void queryClient.cancelQueries({ queryKey: eventsKey, exact: true });
+          };
+          abort.signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            rows = await queryClient.fetchQuery({
+              queryKey: eventsKey,
+              queryFn: ({ signal }) =>
+                readTranscriptRequest(
+                  (reqSignal) => heartbeatsApi.events(run.id, cursor, 1000, { signal: reqSignal }),
+                  signal,
+                ),
+              staleTime: Infinity,
+              gcTime: TERMINAL_RUN_EVENTS_GC_TIME_MS,
+            });
+          } finally {
+            abort.signal.removeEventListener("abort", onAbort);
+          }
+        } else {
+          rows = await readTranscriptRequest(signal => heartbeatsApi.events(run.id, cursor, 1000, { signal }), abort.signal);
+        }
         if (cancelled) return;
         appendEvents(rows, !catchup || initializesHistory);
         setLoading(false);
@@ -273,7 +307,15 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     };
     refreshEventsRef.current = () => { void read(false, wasLiveRef.current); };
     loadMoreEventsRef.current = () => { void read(failedRead?.requested ?? true, failedRead?.catchup ?? false); };
-    void read(false, wasLiveRef.current && (stream.healthy || eventsReadCursorRef.current > 0));
+    const terminalHistoryComplete =
+      isTerminalRun
+      && !wasLiveRef.current
+      && eventsReadCursorRef.current > 0
+      && !hasMoreEventsRef.current
+      && !eventSequenceRef.current.needsCatchup;
+    if (!terminalHistoryComplete) {
+      void read(false, wasLiveRef.current && (stream.healthy || eventsReadCursorRef.current > 0));
+    }
     return () => {
       cancelled = true; refreshEventsRef.current = null; loadMoreEventsRef.current = null;
       abort.abort(); if (timer !== undefined) window.clearTimeout(timer);
@@ -432,6 +474,8 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   const censorUsernameInLogs = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   }).data?.censorUsernameInLogs === true;
 
   const adapterInvokePayload = useMemo(() => {
@@ -459,6 +503,7 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: Boolean(run.companyId && run.id),
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const decisionPermission = evaluateBoardAccessPermission(boardAccess.data, run.companyId, "tools:view_audit");
   const canReadToolDecisions = useMemo(() => {
@@ -490,7 +535,8 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       )
         ? 3000
         : false,
-    staleTime: isLive ? 1000 : 30_000,
+    staleTime: isTerminalRun ? Infinity : isLive ? 1000 : 30_000,
+    refetchOnWindowFocus: false,
   });
 
   useEffect(() => {
