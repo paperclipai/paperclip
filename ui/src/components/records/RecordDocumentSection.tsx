@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import {
   Download,
@@ -8,6 +8,7 @@ import {
   Film,
   History,
   ImageIcon,
+  ImageOff,
   Music,
   Paperclip,
   RotateCcw,
@@ -37,16 +38,51 @@ import {
   stripArtifactThumbnailSize,
   withArtifactThumbnailSize,
 } from "@/components/artifacts/thumbnail-url";
+import { useResolvedTheme } from "@/context/ThemeContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { relativeTime } from "@/lib/utils";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { formatRecordByteSize } from "./record-utils";
+import {
+  buildRecordMarkdownImageIndex,
+  isRelativeMarkdownImagePath,
+  resolveRelativeRecordImage,
+  type RecordMarkdownImageCandidate,
+} from "./record-markdown-images";
 
 const RECORD_DOCUMENT_CONTENT_CLASS =
   "paperclip-edit-in-place-content min-h-(--sz-220px) text-sm leading-7";
 
-function resolveRecordMarkdownImageSrc(src: string): string {
-  return withArtifactThumbnailSize(src, 512) ?? src;
+function RecordUnresolvedImagePlaceholder({
+  src,
+  alt,
+  title,
+}: {
+  src: string;
+  alt: string;
+  title?: string;
+}) {
+  return (
+    <span
+      data-unresolved-markdown-image="true"
+      data-unresolved-markdown-image-src={src}
+      title={title}
+      className="my-2 flex items-start gap-2.5 rounded-md border border-dashed border-border/80 bg-muted/25 px-3 py-2.5 text-xs text-muted-foreground"
+    >
+      <ImageOff className="mt-0.5 size-4 shrink-0 text-muted-foreground/80" aria-hidden="true" />
+      <span className="min-w-0 flex-1 space-y-0.5">
+        {alt.trim() ? (
+          <span className="block font-medium text-foreground/85">{alt}</span>
+        ) : null}
+        <span className="block truncate font-mono text-[11px] text-muted-foreground">
+          {src}
+        </span>
+        <span className="block text-[11px] text-muted-foreground/80">
+          Relative image path — attach a matching image or link an asset record to preview.
+        </span>
+      </span>
+    </span>
+  );
 }
 
 export interface RecordDocumentDiffRequest {
@@ -61,6 +97,7 @@ interface RecordDocumentSectionProps {
   body: string | null;
   document: RecordDocumentSummary | null;
   attachments?: readonly RecordHydratedAttachment[];
+  relatedImageCandidates?: readonly RecordMarkdownImageCandidate[];
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
   mentions?: MentionOption[];
@@ -459,6 +496,7 @@ export function RecordDocumentSection({
   body,
   document,
   attachments = [],
+  relatedImageCandidates = [],
   userLabels,
   agentLabels,
   mentions,
@@ -470,6 +508,7 @@ export function RecordDocumentSection({
   onUploadInlineAttachment,
   onRemoveInlineAttachment,
 }: RecordDocumentSectionProps) {
+  const theme = useResolvedTheme();
   const savedBody = document?.body ?? body ?? "";
   const [editing, setEditing] = useState(false);
   const [draftBody, setDraftBody] = useState(savedBody);
@@ -505,13 +544,40 @@ export function RecordDocumentSection({
     return () => cancelAnimationFrame(frame);
   }, [editing]);
 
+  const markdownImageIndex = useMemo(
+    () => buildRecordMarkdownImageIndex(attachments, relatedImageCandidates),
+    [attachments, relatedImageCandidates],
+  );
+
   const attachmentByContentPath = useMemo(() => {
-    const map = new Map<string, RecordHydratedAttachment>();
+    const map = new Map<string, RecordHydratedAttachment>(markdownImageIndex.byContentPath);
     for (const att of attachments) {
       map.set(att.contentPath, att);
     }
     return map;
-  }, [attachments]);
+  }, [attachments, markdownImageIndex]);
+
+  const resolveRecordMarkdownImageSrc = useCallback(
+    (src: string): string | null => {
+      if (isRelativeMarkdownImagePath(src)) {
+        const matched = resolveRelativeRecordImage(src, markdownImageIndex, {
+          theme: theme === "dark" ? "dark" : "light",
+        });
+        if (!matched) return null;
+        return withArtifactThumbnailSize(matched.contentPath, 512) ?? matched.contentPath;
+      }
+      return withArtifactThumbnailSize(src, 512) ?? src;
+    },
+    [markdownImageIndex, theme],
+  );
+
+  const renderUnresolvedRecordImage = useCallback(
+    ({ src, alt, title }: { src: string; alt: string; title?: string }) => {
+      if (!isRelativeMarkdownImagePath(src)) return null;
+      return <RecordUnresolvedImagePlaceholder src={src} alt={alt} title={title} />;
+    },
+    [],
+  );
 
   /**
    * Unified notes gallery list: all unique attachments bound to the page
@@ -784,6 +850,7 @@ export function RecordDocumentSection({
               className="paperclip-edit-in-place-content text-sm leading-7"
               linkIssueReferences
               resolveImageSrc={resolveRecordMarkdownImageSrc}
+              renderUnresolvedImage={renderUnresolvedRecordImage}
               onImageClick={handleImageClick}
             >
               {savedBody}

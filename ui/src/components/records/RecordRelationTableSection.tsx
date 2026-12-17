@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
@@ -33,6 +33,10 @@ import {
   normalizeRecordViewSettings,
   resolveVisibleColumnsForView,
 } from "./record-utils";
+import {
+  extractRelatedRecordImageCandidates,
+  type RecordMarkdownImageCandidate,
+} from "./record-markdown-images";
 
 export interface RecordRelationTableSectionProps {
   companyId: string;
@@ -45,6 +49,11 @@ export interface RecordRelationTableSectionProps {
   fullBleed?: boolean;
   onLink: (columnKey: string, targetRecordId: string) => void;
   onOpenRecord?: (recordId: string) => void;
+  /** Surfaces image attachments from viewer-authorized 1-hop related records for markdown preview resolution. */
+  onRelatedImageCandidatesChange?: (
+    columnId: string,
+    candidates: readonly RecordMarkdownImageCandidate[],
+  ) => void;
   /** Optional deterministic instrumentation callbacks for render-cost testing. */
   onOptionIndexEntry?: () => void;
   onRowRender?: (recordId: string) => void;
@@ -90,6 +99,7 @@ export function RecordRelationTableSection({
   fullBleed = false,
   onLink,
   onOpenRecord,
+  onRelatedImageCandidatesChange,
   onOptionIndexEntry,
   onRowRender,
 }: RecordRelationTableSectionProps) {
@@ -467,6 +477,19 @@ export function RecordRelationTableSection({
 
   const hasLoadedRecords = loadedRecords.length > 0;
   const resolvedRecords = hasLoadedRecords ? loadedRecords : fallbackRecords;
+
+  const relatedImageCandidates = useMemo(
+    () => extractRelatedRecordImageCandidates(loadedRecords),
+    [loadedRecords],
+  );
+
+  useEffect(() => {
+    if (!onRelatedImageCandidatesChange) return;
+    onRelatedImageCandidatesChange(column.id, relatedImageCandidates);
+    return () => {
+      onRelatedImageCandidatesChange(column.id, []);
+    };
+  }, [column.id, onRelatedImageCandidatesChange, relatedImageCandidates]);
 
   const isTableLoading =
     visibleItems.length > 0 &&

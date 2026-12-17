@@ -62,6 +62,7 @@ import { RecordRequirementsSection } from "@/components/coordination/RecordRequi
 import { RecordColumnIcon } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import { RecordRelationTableSection } from "./RecordRelationTableSection";
+import type { RecordMarkdownImageCandidate } from "./record-markdown-images";
 import {
   buildColumnOptionsIndex,
   getRecordRelationItems,
@@ -307,11 +308,45 @@ export function RecordDetailContent({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);
   const [diffRequest, setDiffRequest] = useState<RecordDocumentDiffRequest | null>(null);
+  const [relatedImageCandidatesByColumn, setRelatedImageCandidatesByColumn] = useState<
+    Record<string, readonly RecordMarkdownImageCandidate[]>
+  >({});
 
   useEffect(() => {
     setTitleDraft(record.title);
     setEditingTitle(false);
   }, [record.id, record.title]);
+
+  useEffect(() => {
+    setRelatedImageCandidatesByColumn({});
+  }, [record.id]);
+
+  const handleRelatedImageCandidatesChange = useCallback(
+    (columnId: string, candidates: readonly RecordMarkdownImageCandidate[]) => {
+      setRelatedImageCandidatesByColumn((prev) => {
+        const existing = prev[columnId];
+        if (existing === candidates) return prev;
+        if (
+          existing &&
+          existing.length === candidates.length &&
+          existing.every(
+            (item, idx) =>
+              item.attachment.assetId === candidates[idx]?.attachment.assetId &&
+              item.contextText === candidates[idx]?.contextText,
+          )
+        ) {
+          return prev;
+        }
+        return { ...prev, [columnId]: candidates };
+      });
+    },
+    [],
+  );
+
+  const relatedImageCandidates = useMemo(
+    () => Object.values(relatedImageCandidatesByColumn).flat(),
+    [relatedImageCandidatesByColumn],
+  );
 
   const activeColumns = useMemo(
     () =>
@@ -596,6 +631,7 @@ export function RecordDetailContent({
                 disabled={pending || !canUpdate}
                 fullBleed={mode === "page"}
                 onLink={onLinkRelation}
+                onRelatedImageCandidatesChange={handleRelatedImageCandidatesChange}
               />
             ))}
           </div>
@@ -609,6 +645,7 @@ export function RecordDetailContent({
           body={record.body}
           document={record.document}
           attachments={record.attachments}
+          relatedImageCandidates={relatedImageCandidates}
           userLabels={userLabels}
           agentLabels={agentLabels}
           mentions={mentions}
