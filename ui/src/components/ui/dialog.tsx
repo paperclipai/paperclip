@@ -4,11 +4,23 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { useHostAwareOverlayProps } from "./overlay-visibility"
 
 function Dialog({
+  open,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Root>) {
-  return <DialogPrimitive.Root data-slot="dialog" {...props} />
+  const overlay = useHostAwareOverlayProps(open, onOpenChange)
+  return (
+    <DialogPrimitive.Root
+      key={overlay.dismissKey}
+      data-slot="dialog"
+      open={overlay.open}
+      onOpenChange={onOpenChange}
+      {...props}
+    />
+  )
 }
 
 function DialogTrigger({

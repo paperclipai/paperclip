@@ -6,11 +6,23 @@ import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 import { useFlyoutAppearance } from "./flyout-appearance"
+import { useHostAwareOverlayProps } from "./overlay-visibility"
 
 function DropdownMenu({
+  open,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />
+  const overlay = useHostAwareOverlayProps(open, onOpenChange)
+  return (
+    <DropdownMenuPrimitive.Root
+      key={overlay.dismissKey}
+      data-slot="dropdown-menu"
+      open={overlay.open}
+      onOpenChange={onOpenChange}
+      {...props}
+    />
+  )
 }
 
 function DropdownMenuPortal({

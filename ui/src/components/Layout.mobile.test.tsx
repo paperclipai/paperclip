@@ -1,13 +1,22 @@
 // @vitest-environment jsdom
 
-import { act, useEffect } from "react";
+import { act, useEffect, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Layout } from "./Layout";
 import { Layout as ProductionLayout } from "./Layout.production";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import {
+  accountSessionQueryOptions,
+  experimentalSettingsQueryOptions,
+  liveRunsQueryOptions,
+} from "@/api/companies-query";
+import { authApi } from "@/api/auth";
+import { heartbeatsApi } from "@/api/heartbeats";
+import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryKeys } from "@/lib/queryKeys";
 
 const mockSidebarState = {
@@ -104,7 +113,7 @@ vi.mock("../plugins/slots", () => ({
 }));
 
 vi.mock("./Sidebar", () => ({
-  Sidebar: () => {
+  Sidebar: ({ children }: { children?: ReactNode }) => {
     useEffect(() => {
       mockSidebarMount();
       return () => {
@@ -114,6 +123,7 @@ vi.mock("./Sidebar", () => ({
     return (
       <nav data-testid="global-workspace-sidebar">
         <button type="button">Global Workspace Sidebar</button>
+        {children}
       </nav>
     );
   },
@@ -614,5 +624,121 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
     expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
     expect(Boolean(getSidebarWrapper()?.hasAttribute("inert") || getSidebarWrapper()?.inert)).toBe(false);
+  });
+
+  it("closes sidebar-owned Radix Dialog portals when Sidebar is hidden on mobile contextual switch or desktop route replacement", async () => {
+    function SidebarDialogProbe() {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button type="button" data-testid="open-sidebar-dialog" onClick={() => setOpen(true)}>
+            Rename task
+          </button>
+          <Dialog open={open} onOpenChange={setOpen}>
+            <DialogContent>
+              <DialogTitle>Rename task</DialogTitle>
+              <div data-testid="sidebar-dialog-body">Dialog body</div>
+            </DialogContent>
+          </Dialog>
+        </>
+      );
+    }
+
+    // 1) Mobile contextual pane switch closes the open sidebar Dialog and resets its state
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/PAP/agents/codexcoder/overview"]}>
+            <Routes>
+              <Route path="/:companyPrefix" element={<Layout sidebarSections={<SidebarDialogProbe />} />}>
+                <Route path="agents/:agentId/:tab" element={<div>Agent</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const openBtn = container.querySelector('[data-testid="open-sidebar-dialog"]') as HTMLButtonElement;
+    await act(async () => {
+      openBtn.click();
+    });
+    expect(document.body.querySelector('[data-testid="sidebar-dialog-body"]')).not.toBeNull();
+
+    const buttons = Array.from(container.querySelectorAll('[data-slot="mobile-drawer-switcher"] button')) as HTMLButtonElement[];
+    await act(async () => {
+      buttons[1]!.click();
+    });
+    expect(document.body.querySelector('[data-testid="sidebar-dialog-body"]')).toBeNull();
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+
+    // Switching back to Workspace keeps the dismissed dialog closed
+    await act(async () => {
+      buttons[0]!.click();
+    });
+    expect(document.body.querySelector('[data-testid="sidebar-dialog-body"]')).toBeNull();
+  });
+
+  it("suppresses window-focus refetches across shared shell query observers (experimentalSettings, auth.session, liveRuns)", async () => {
+    vi.useFakeTimers();
+    const getExperimentalSpy = vi
+      .spyOn(instanceSettingsApi, "getExperimental")
+      .mockResolvedValue({ enableStreamlinedUi: true } as Awaited<ReturnType<typeof instanceSettingsApi.getExperimental>>);
+    const getSessionSpy = vi
+      .spyOn(authApi, "getSession")
+      .mockResolvedValue({ user: { id: "u1" }, session: { userId: "u1" } } as Awaited<ReturnType<typeof authApi.getSession>>);
+    const liveRunsSpy = vi
+      .spyOn(heartbeatsApi, "liveRunsForCompany")
+      .mockResolvedValue([]);
+
+    try {
+      function DualObserverHarness() {
+        // Two observers per shared query (mirroring Sidebar + SidebarAgents)
+        useQuery(experimentalSettingsQueryOptions);
+        useQuery({ ...experimentalSettingsQueryOptions, enabled: true });
+        useQuery(accountSessionQueryOptions);
+        useQuery(accountSessionQueryOptions);
+        useQuery(liveRunsQueryOptions("company-1"));
+        useQuery(liveRunsQueryOptions("company-1"));
+        return null;
+      }
+
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      root = createRoot(container);
+      flushSync(() => {
+        root!.render(
+          <QueryClientProvider client={queryClient}>
+            <DualObserverHarness />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(getExperimentalSpy).toHaveBeenCalledTimes(1);
+      expect(getSessionSpy).toHaveBeenCalledTimes(1);
+      expect(liveRunsSpy).toHaveBeenCalledTimes(1);
+
+      // Advance past all staleTimes and trigger a window focus cycle -> 0 refetches
+      await vi.advanceTimersByTimeAsync(180_000);
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(getExperimentalSpy).toHaveBeenCalledTimes(1);
+      expect(getSessionSpy).toHaveBeenCalledTimes(1);
+      expect(liveRunsSpy).toHaveBeenCalledTimes(1);
+
+      queryClient.clear();
+    } finally {
+      getExperimentalSpy.mockRestore();
+      getSessionSpy.mockRestore();
+      liveRunsSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

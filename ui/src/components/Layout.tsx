@@ -35,6 +35,7 @@ import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
+import { OverlayVisibilityProvider } from "./ui/overlay-visibility";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
 import { SidebarConnectApps } from "./SidebarConnectApps";
@@ -580,7 +581,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                   inert={replacesPrimarySidebar}
                   aria-hidden={replacesPrimarySidebar || undefined}
                 >
-                  <Sidebar>{sidebarSections}</Sidebar>
+                  <OverlayVisibilityProvider visible={!replacesPrimarySidebar}>
+                    <Sidebar>{sidebarSections}</Sidebar>
+                  </OverlayVisibilityProvider>
                 </div>
               </div>
               {sidebarOpen ? (
@@ -761,7 +764,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 inert={showMobileContextualSidebar}
                 aria-hidden={showMobileContextualSidebar || undefined}
               >
-                <Sidebar>{sidebarSections}</Sidebar>
+                <OverlayVisibilityProvider visible={!showMobileContextualSidebar}>
+                  <Sidebar>{sidebarSections}</Sidebar>
+                </OverlayVisibilityProvider>
               </div>
             </div>
           </div>
