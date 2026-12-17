@@ -4279,6 +4279,24 @@
       "evidenceLimit": "Public metadata and registration failure only. No client registered, consent accepted, authenticated catalog, or account read."
     },
     {
+      "app": "monday",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read current user, list boards, inspect board groups and column schemas, list and search board items by column value, inspect item details and updates, create items, update item column values, post item updates, and archive items via the pinned monday.com GraphQL API v2 (https://api.monday.com/v2, API-Version: 2026-10).",
+      "evidence": [
+        "https://developer.monday.com/api-reference/docs/basics",
+        "https://developer.monday.com/api-reference/docs/authentication",
+        "https://developer.monday.com/api-reference/reference/items-page",
+        "https://developer.monday.com/api-reference/reference/items-page-by-column-values"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "endpoint-probed + unit-tested: Verified live HTTPS POST https://api.monday.com/v2 with API-Version: 2026-10 returns structured NOT_AUTHENTICATED JSON; all 11 governed CRM tools (7 read, 3 write, 1 destructive) verified via unit tests covering parameterized GraphQL variables, cursor pagination, column-value search, write outcome_unknown handling, auth rejection, rate-limit mapping, secret redaction, and 4 MiB response cap. Live authenticated account queries not yet run because no monday.com account exists in 1Password Agents vault.",
+      "keyPermissions": "Generate a Personal API Token in monday.com under Avatar -> Developers -> My access tokens (or Admin -> Connections -> API). The token inherits the user's board and workspace permissions."
+    },
+    {
       "app": "mux",
       "method": "rest-api-key",
       "auth": "api_key",

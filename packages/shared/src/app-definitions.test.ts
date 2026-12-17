@@ -339,7 +339,7 @@ describe("AppDefinition catalog", () => {
         (entry) => !connectableSlugs.has(entry.slug),
       ),
     ).toEqual([]);
-    for (const entry of BLOCKED_MCP_PROVIDERS.filter(entry => entry.slug !== "vercel"))
+    for (const entry of BLOCKED_MCP_PROVIDERS.filter(entry => entry.slug !== "vercel" && entry.slug !== "monday"))
       expect(getAppStoreDefinition(entry.slug)).toBeNull();
   });
   it("separates GitHub tools from the review bot without changing the provider identity", () => {
@@ -963,14 +963,13 @@ describe("AppDefinition catalog", () => {
       "embat",
       "klaviyo",
       "manufact",
-      "monday",
       "oreilly",
       "planetscale",
       "razorpay",
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(314);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(315);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1038,9 +1037,13 @@ describe("AppDefinition catalog", () => {
         true,
       );
     for (const blocked of BLOCKED_MCP_PROVIDERS) {
-      // MCP client eligibility does not apply to Vercel's reviewed REST adapter.
       if (blocked.slug === "vercel") {
         expect(getAppStoreDefinition(blocked.slug)?.methods).toMatchObject([{ key: "rest-api-key", transport: "rest_api" }]);
+      } else if (blocked.slug === "monday") {
+        expect(getAppStoreDefinition(blocked.slug)?.methods).toMatchObject([
+          { key: "rest-api-key", transport: "rest_api" },
+          { key: "mcp-oauth", transport: "mcp_remote" },
+        ]);
       } else expect(getAppStoreDefinition(blocked.slug)).toBeNull();
     }
   });

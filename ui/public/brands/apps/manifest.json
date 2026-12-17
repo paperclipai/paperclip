@@ -1226,7 +1226,7 @@
     {
       "slug": "monday",
       "provider": "monday.com",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/monday.png",
       "darkAsset": "/brands/apps/monday-dark.png"
     },
