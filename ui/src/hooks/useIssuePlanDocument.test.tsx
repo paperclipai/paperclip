@@ -728,3 +728,30 @@ it("bypasses metadata deferral and fetches /documents/plan immediately when fres
     });
   }
 });
+
+it("fetches /documents/plan when stale agent-chat metadata is newer than a stale null plan and reports a plan summary", async () => {
+  const uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const now = Date.now();
+  const planUpdatedAt = now - 120_000;
+  const newerStaleMetadataAt = now - 60_000;
+  const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
+  const rawChatRow = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-104",
+    conversationAgentId: "agent-1",
+  } as Issue;
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [rawChatRow]);
+  client.setQueryData(targetPlanKey, null, { updatedAt: planUpdatedAt });
+  client.setQueryData(
+    [...queryKeys.issues.detail(uuid), "core"],
+    { ...rawChatRow, documentSummaries: [{ key: "plan" }] } as Issue,
+    { updatedAt: newerStaleMetadataAt },
+  );
+
+  await mount("CHAT-104");
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(uuid, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
