@@ -327,7 +327,6 @@ export function taskPanelWorkspaceFileTab(input: {
   };
 }
 
-/** `attachmentIssueId` names the task that owns the file when it is not the panel's own task. */
 export function taskPanelAttachmentTab(attachmentId: string, title: string, attachmentIssueId?: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: `attachment:${attachmentId}`, type: "attachment", label: title, closable: true, contentMode: "full-bleed", payload: { kind: "attachment", attachmentId, ...(attachmentIssueId ? { attachmentIssueId } : {}) } };
 }
