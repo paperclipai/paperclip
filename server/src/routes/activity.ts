@@ -279,36 +279,14 @@ export function activityRoutes(db: Db) {
       skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
-    if (typeof svc.listWithActorNames === "function") {
-      const listed = await svc.listWithActorNames(filters);
-      if (listed.length === 0) {
-        res.json([]);
-        return;
-      }
-      const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
-      const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
-      res.json(sanitized);
-      return;
-    }
-    const listed = await svc.list(filters);
+    const listed = await svc.listWithActorNames(filters);
     if (listed.length === 0) {
       res.json([]);
       return;
     }
-    const [sanitized, named] = await Promise.all([
-      withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed).then((withoutGoogle) =>
-        redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle),
-      ),
-      svc.withActorNames(listed),
-    ]);
-    res.json(
-      sanitized === listed
-        ? named
-        : sanitized.map((row, index) => ({
-            ...row,
-            actorName: named[index]?.actorName ?? row.actorId,
-          })),
-    );
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
+    const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
+    res.json(sanitized);
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {

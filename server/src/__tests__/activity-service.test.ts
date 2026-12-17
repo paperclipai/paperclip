@@ -134,24 +134,30 @@ describeEmbeddedPostgres("activity service", () => {
     await db.insert(agents).values({ id: agentId, companyId, name: "Morgan", role: "engineer", status: "idle", adapterType: "codex_local" });
     await db.insert(authUsers).values({ id: userId, name: "Sam Rivera", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     const base = { companyId, action: "issue.updated", entityType: "company", entityId: companyId };
+    const upperAgentId = agentId.toUpperCase();
     await db.insert(activityLog).values([
       { ...base, actorType: "user", actorId: "local-board" },
       { ...base, actorType: "user", actorId: userId },
       { ...base, actorType: "agent", actorId: agentId },
+      { ...base, actorType: "agent", actorId: upperAgentId },
       { ...base, actorType: "system", actorId: "system" },
       { ...base, actorType: "agent", actorId: "external-agent" },
     ]);
+    const expectedActorNames = {
+      "local-board": "Board",
+      [userId]: "Sam Rivera",
+      [agentId]: "Morgan",
+      [upperAgentId]: "Morgan",
+      system: "Paperclip",
+      "external-agent": "An agent",
+    };
     const named = await activityService(db).withActorNames(await activityService(db).list({ companyId }));
-    expect(Object.fromEntries(named.map(row => [row.actorId, row.actorName]))).toEqual({
-      "local-board": "Board", [userId]: "Sam Rivera", [agentId]: "Morgan", system: "Paperclip", "external-agent": "An agent",
-    });
+    expect(Object.fromEntries(named.map(row => [row.actorId, row.actorName]))).toEqual(expectedActorNames);
 
     const inlineCapture = await captureClientQueries(db, () =>
       activityService(db).listWithActorNames({ companyId, limit: 10 }),
     );
-    expect(Object.fromEntries(inlineCapture.result.map(row => [row.actorId, row.actorName]))).toEqual({
-      "local-board": "Board", [userId]: "Sam Rivera", [agentId]: "Morgan", system: "Paperclip", "external-agent": "An agent",
-    });
+    expect(Object.fromEntries(inlineCapture.result.map(row => [row.actorId, row.actorName]))).toEqual(expectedActorNames);
     expect(inlineCapture.queries).toHaveLength(1);
     await db.delete(authUsers).where(eq(authUsers.id, userId));
   });

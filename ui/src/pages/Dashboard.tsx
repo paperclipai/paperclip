@@ -266,20 +266,55 @@ export function Dashboard() {
   });
   const recentIndexRows = useMemo(() => recentTaskIndexRows(issues ?? []), [issues]);
   const recentIds = useMemo(() => recentIndexRows.map((issue) => issue.id).sort(), [recentIndexRows]);
-  const coveredVisibleAgentIssueIds = useMemo(() => {
-    if (visibleAgentIssueIds.length === 0 || visibleAgentSummariesQuery.isError) return null;
-    return new Set(visibleAgentIssueIds);
-  }, [visibleAgentIssueIds, visibleAgentSummariesQuery.isError]);
-  const missingRecentIds = useMemo(() => {
-    if (!coveredVisibleAgentIssueIds) return recentIds;
-    const missing = recentIds.filter((id) => !coveredVisibleAgentIssueIds.has(id));
-    return missing.length > 0 ? missing : EMPTY_ISSUE_IDS;
-  }, [coveredVisibleAgentIssueIds, recentIds]);
-  const { data: recentSummaries } = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, missingRecentIds),
-    queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, missingRecentIds, { signal }),
-    enabled: !!selectedCompanyId && accountSettled && liveRunsReady && missingRecentIds.length > 0,
+  const recentMatchesVisible = useMemo(
+    () =>
+      visibleAgentIssueIds.length === recentIds.length &&
+      visibleAgentIssueIds.every((id, index) => id === recentIds[index]),
+    [visibleAgentIssueIds, recentIds],
+  );
+  const dashboardLiveRunsSettled = dashboardLiveRuns !== undefined || dashboardLiveRunsQuery.isError;
+  const recentSummariesQuery = useQuery({
+    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds),
+    queryFn: async ({ signal }) => {
+      const visibleSet = new Set(visibleAgentIssueIds);
+      const coveredIds = recentIds.filter((id) => visibleSet.has(id));
+      const uncoveredIds = recentIds.filter((id) => !visibleSet.has(id));
+      if (coveredIds.length === 0) {
+        return issuesApi.summaries(selectedCompanyId!, recentIds, { signal });
+      }
+      const [visibleResult, uncoveredResult] = await Promise.allSettled([
+        queryClient.ensureQueryData({
+          queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, visibleAgentIssueIds),
+          queryFn: ({ signal: visibleSignal }) =>
+            issuesApi.summaries(selectedCompanyId!, visibleAgentIssueIds, { signal: visibleSignal }),
+          staleTime: 30_000,
+        }),
+        uncoveredIds.length > 0
+          ? issuesApi.summaries(selectedCompanyId!, uncoveredIds, { signal })
+          : Promise.resolve<IssueSummary[]>([]),
+      ]);
+      if (visibleResult.status === "fulfilled") {
+        if (uncoveredResult.status === "rejected") throw uncoveredResult.reason;
+        const visibleById = new Map(visibleResult.value.map((summary) => [summary.id, summary]));
+        const coveredSummaries = coveredIds
+          .map((id) => visibleById.get(id))
+          .filter((summary): summary is IssueSummary => summary !== undefined);
+        return [...coveredSummaries, ...uncoveredResult.value];
+      }
+      if (uncoveredResult.status === "fulfilled") {
+        const retryCovered = await issuesApi.summaries(selectedCompanyId!, coveredIds, { signal });
+        return [...retryCovered, ...uncoveredResult.value];
+      }
+      return issuesApi.summaries(selectedCompanyId!, recentIds, { signal });
+    },
+    enabled:
+      !!selectedCompanyId &&
+      accountSettled &&
+      dashboardLiveRunsSettled &&
+      recentIds.length > 0 &&
+      !recentMatchesVisible,
     staleTime: 30_000,
+    placeholderData: (previousData) => previousData,
   });
 
   const { data: projects } = useQuery({
@@ -299,11 +334,10 @@ export function Dashboard() {
   );
 
   const mergedRecentSummaries = useMemo(() => {
-    const visible = visibleAgentSummariesQuery.data;
-    if (!visible?.length) return recentSummaries;
-    if (!recentSummaries?.length) return visible;
-    return [...visible, ...recentSummaries];
-  }, [visibleAgentSummariesQuery.data, recentSummaries]);
+    if (recentMatchesVisible) return visibleAgentSummariesQuery.data;
+    if (recentSummariesQuery.data) return recentSummariesQuery.data;
+    return visibleAgentSummariesQuery.data;
+  }, [recentMatchesVisible, recentSummariesQuery.data, visibleAgentSummariesQuery.data]);
 
   const recentIssues = useMemo(
     () => withTaskSummaries(recentIndexRows, mergedRecentSummaries),
