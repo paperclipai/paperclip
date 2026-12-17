@@ -4,6 +4,7 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ANTIGRAVITY_API_KEY_DEFAULT_MODEL } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentBasicsDialog } from "./AgentBasicsDialog";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -53,6 +54,7 @@ vi.mock("@/api/agents", () => ({
     testEnvironment: mocks.testEnvironment,
     adapterModels: mocks.adapterModels,
     getAdapterAuthSignal: mocks.authSignal,
+    getClaudeOAuthTokenStatus: async () => null,
     getActiveAdapterAuthLoginSession: vi.fn().mockRejectedValue({ status: 404 }),
     getActiveClaudeSetupTokenLoginSession: vi.fn().mockRejectedValue({ status: 404 }),
   },
@@ -325,28 +327,32 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
     );
   });
 
-  it("hires with the default OpenAI subscription while the login computer prepares", async () => {
-    const draft = await mocks.getAgent("draft-codex");
-    mocks.getAgent.mockResolvedValue({ ...draft, adapterType: "codex_local", lifecycleState: "preparing" });
+  it.each([
+    { provider: "openai", adapterType: "codex_local" },
+    { provider: "anthropic", adapterType: "claude_local" },
+  ] as const)("reuses the default $provider subscription during setup", async ({ provider, adapterType }) => {
+    const draft = await mocks.getAgent("draft-saved");
+    mocks.getAgent.mockResolvedValue({ ...draft, adapterType, lifecycleState: "preparing" });
     mocks.listAiConnections.mockResolvedValue({
       currentUserId: "u1",
       canManageConnections: true,
       pluginProviders: [],
       connections: [{
-        id: "connection-1", companyId: "company-1", grantId: "grant-1", name: "OpenAI",
-        provider: "openai", method: "subscription", status: "connected",
+        id: "connection-1", companyId: "company-1", grantId: "grant-1", name: "Default subscription",
+        provider, method: "subscription", status: "connected",
         ownership: "personal", ownerUserId: "u1", isDefault: true,
       }],
     });
+    const client = makeClient();
     const onComplete = vi.fn();
     flushSync(() => {
       root.render(
-        <QueryClientProvider client={makeClient()}>
+        <QueryClientProvider client={client}>
           <AgentBasicsDialog
             open
-            setupAgentId="draft-codex"
+            setupAgentId="draft-saved"
             initialName="Nova"
-            initialAdapter="codex_local"
+            initialAdapter={adapterType}
             initialStep="connect"
             onClose={() => {}}
             onComplete={onComplete}
@@ -357,10 +363,17 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
 
     await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(false));
     expect(document.querySelector("[data-login-card]")).toBeNull();
+    mocks.getAgent.mockResolvedValue({ ...draft, adapterType, lifecycleState: "pausing" });
+    await client.refetchQueries({ queryKey: queryKeys.agents.detail(draft.id) });
+    await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(true));
+
+    mocks.getAgent.mockResolvedValue({ ...draft, adapterType, lifecycleState: "preparing" });
+    await client.refetchQueries({ queryKey: queryKeys.agents.detail(draft.id) });
+    await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(false));
     flushSync(() => findButton("Use saved subscription")!.click());
     await vi.waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
     expect(mocks.hireAgent.mock.calls[0]![1].runtimeConfig.aiConnection).toMatchObject({
-      provider: "openai", method: "subscription", mode: "responsible_user",
+      provider, method: "subscription", mode: "responsible_user",
     });
     expect(mocks.createAiConnection).not.toHaveBeenCalled();
   });

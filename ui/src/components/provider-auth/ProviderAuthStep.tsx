@@ -353,7 +353,6 @@ export function ProviderAuthStep({
     onActiveMethodSync?.(method);
   }, [method, onActiveMethodSync]);
 
-  // Hiring with a saved subscription needs no login computer.
   const reusingSubscription = method === "subscription" && Boolean(savedSubscription);
   const disabled =
     disabledByParent || (allowSavedCredentials && preparingEnvironment && !reusingSubscription);
