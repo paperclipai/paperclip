@@ -12,6 +12,12 @@ const SOURCE = {
   url: "https://github.com/acme/company-package/tree/main/pkg",
 };
 
+// No ref in the URL, so "main" is only the default and master may stand in.
+const IMPLICIT_SOURCE = {
+  type: "github" as const,
+  url: "https://github.com/acme/company-package?path=pkg",
+};
+
 const TARGET = { mode: "new_company" as const, newCompanyName: "Acme" };
 
 const COMPANY_MD = "---\nname: Acme\n---\n\n# Acme\n";
@@ -38,7 +44,7 @@ afterEach(() => {
 });
 
 describe("resolveSource GitHub ref fallback", () => {
-  it("falls back to master when the main ref is absent", async () => {
+  it("falls back to master when the default main ref is absent", async () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
       requested.push(url);
@@ -49,11 +55,28 @@ describe("resolveSource GitHub ref fallback", () => {
     }) as typeof fetch;
 
     const portability = companyPortabilityService({} as never);
-    const preview = await portability.previewImport({ source: SOURCE, target: TARGET } as never);
+    const preview = await portability.previewImport({ source: IMPLICIT_SOURCE, target: TARGET } as never);
 
     expect(preview.warnings).toContain("GitHub ref main not found; falling back to master.");
     expect(requested.some((url) => url.includes("/main/"))).toBe(true);
     expect(requested.some((url) => url.includes("/master/"))).toBe(true);
+  });
+
+  it("does not swap an explicitly chosen main ref for master", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requested.push(url);
+      if (url.includes("/master/") && url.endsWith("COMPANY.md")) return textResponse(COMPANY_MD);
+      return notFound();
+    }) as typeof fetch;
+
+    const portability = companyPortabilityService({} as never);
+
+    // SOURCE names /tree/main/pkg: a missing COMPANY.md there is an error, not a cue to read master.
+    await expect(
+      portability.previewImport({ source: SOURCE, target: TARGET } as never),
+    ).rejects.toThrow(/missing COMPANY\.md/);
+    expect(requested.every((url) => !url.includes("/master/"))).toBe(true);
   });
 
   it("reads COMPANY.md frontmatter that starts with a UTF-8 BOM", async () => {
@@ -82,7 +105,7 @@ describe("resolveSource GitHub ref fallback", () => {
     const portability = companyPortabilityService({} as never);
 
     await expect(
-      portability.previewImport({ source: SOURCE, target: TARGET } as never),
+      portability.previewImport({ source: IMPLICIT_SOURCE, target: TARGET } as never),
     ).rejects.toThrow(/Could not connect to/);
 
     // The transport failure must surface as itself, not be relabelled a missing

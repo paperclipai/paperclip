@@ -140,9 +140,11 @@ import {
   ghFetch,
   gitHubApiBase,
   gitHubBodyReadError,
+  maxResponseBytes as maxGitHubResponseBytes,
   readGitHubResponseJson,
   readGitHubResponseText,
   resolveRawGitHubUrl,
+  tooLarge as gitHubResponseTooLarge,
 } from "./github-fetch.js";
 import { agentService } from "./agents.js";
 import { issueDocumentSelect, mapIssueDocumentRow } from "./documents.js";
@@ -7514,11 +7516,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         if (!response.body) throw unprocessable("Installed file response has no body.");
         const reader = response.body.getReader();
         const chunks: Uint8Array[] = [];
+        const responseLimit = maxGitHubResponseBytes();
+        let responseBytes = 0;
         try {
           try {
             while (true) {
               const part = await reader.read();
               if (part.done) break;
+              responseBytes += part.value.byteLength;
+              if (responseBytes > responseLimit) throw gitHubResponseTooLarge(url, responseLimit);
               bytes += part.value.byteLength;
               if (bytes > MAX_SKILL_SNAPSHOT_BYTES) throw unprocessable("Skill exceeds package limits.");
               chunks.push(part.value);

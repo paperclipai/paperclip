@@ -3543,6 +3543,16 @@ export function parseGitHubSourceUrl(rawUrl: string) {
 }
 
 
+// True when the source URL itself names a ref (?ref=, or /tree/<ref>, /blob/<ref>).
+// parseGitHubSourceUrl defaults a missing ref to "main", so it cannot say.
+function gitHubSourceNamesRef(rawUrl: string) {
+  const url = new URL(rawUrl);
+  if (url.searchParams.get("ref")?.trim()) return true;
+  if (url.searchParams.get("path") || url.searchParams.get("companyPath")) return false;
+  const parts = url.pathname.split("/").filter(Boolean);
+  return (parts[2] === "tree" || parts[2] === "blob") && Boolean(parts[3]);
+}
+
 export function companyPortabilityService(db: Db, storage?: StorageService) {
   const companies = companyService(db);
   const agents = agentService(db);
@@ -3774,11 +3784,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     // error instead meant it never fired for an absent ref, while every real
     // transport failure — a timeout, a response over the size limit, an
     // unreachable host — was relabelled "ref main not found" and retried against
-    // master, which cannot fix it and hides the original cause.
+    // master, which cannot fix it and hides the original cause. Only fall back
+    // when "main" was our default: a 404 cannot tell a missing ref from a
+    // missing file, and an explicitly chosen ref must not be swapped silently.
     let companyMarkdown = await fetchOptionalText(
       resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, companyRelativePath),
     );
-    if (companyMarkdown === null && ref === "main") {
+    if (companyMarkdown === null && ref === "main" && !gitHubSourceNamesRef(source.url)) {
       ref = "master";
       warnings.push("GitHub ref main not found; falling back to master.");
       companyMarkdown = await fetchOptionalText(

@@ -47,7 +47,7 @@ export async function ghFetch(url: string, init?: RequestInit): Promise<Response
 // while still bounding what one response can allocate.
 const DEFAULT_GITHUB_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
-function maxResponseBytes() {
+export function maxResponseBytes() {
   const parsed = Number.parseInt(process.env.PAPERCLIP_GITHUB_MAX_RESPONSE_BYTES ?? "", 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_GITHUB_MAX_RESPONSE_BYTES;
 }
@@ -56,7 +56,7 @@ export function gitHubBodyReadError(url: string) {
   return unprocessable(`Could not read the response from ${new URL(url).hostname} — the connection ended before the body was complete`);
 }
 
-function tooLarge(url: string, limit: number) {
+export function tooLarge(url: string, limit: number) {
   return unprocessable(`Response from ${new URL(url).hostname} exceeds the ${limit} byte limit for GitHub requests`);
 }
 
