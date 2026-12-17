@@ -7,7 +7,7 @@ import type {
 } from "../mock-core/capability-control-plane-types.js";
 import { capabilitySemanticTool } from "./capability-semantic-tool-catalog.js";
 import { CapabilityToolAuthorizationEngine } from "./capability-tool-authorization.js";
-import { FinishTaskInputError, normalizeFinishTaskPayload } from "../mock-core/finish-task-payload.js";
+import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
   CapabilityAuthorizationRecord,
   CapabilityJsonSchema,
@@ -312,18 +312,6 @@ export class CapabilitySemanticToolRuntime {
         "input_schema_invalid",
       );
       return { observableResult: this.#denial(invocation.operationId, denied, "input_invalid") };
-    }
-    if (invocation.operationId === "finish_task") {
-      try {
-        normalizeFinishTaskPayload(asObject(invocation.input));
-      } catch {
-        const denied = this.#authorization.denyInvocation(
-          invocation.operationId,
-          context,
-          "input_schema_invalid",
-        );
-        return { observableResult: this.#denial(invocation.operationId, denied, "input_invalid") };
-      }
     }
     if (descriptor.idempotency === "required" && !invocation.idempotencyKey?.trim()) {
       const denied = this.#authorization.denyInvocation(

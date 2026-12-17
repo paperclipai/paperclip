@@ -249,6 +249,15 @@ describe("semantic action catalog", () => {
         summary: "Done",
         schemaBlocks: [{ schema: "finding", version: 1, data: {}, dataJson: "{}" }],
       })).toBe(false);
+      expect(validate({
+        idempotencyKey: "fin-33",
+        summary: "Done",
+        schemaBlocks: Array.from({ length: 33 }, (_, idx) => ({
+          schema: "finding",
+          version: 1,
+          data: { severity: "low", title: `Item ${idx}` },
+        })),
+      })).toBe(false);
       expect(validate({ idempotencyKey: "fin-7", summary: "Done", undeclared: true })).toBe(false);
     }
     const validateScenario = ajv.compile(finishTaskAction.scenario.descriptor.inputSchema);
@@ -259,6 +268,14 @@ describe("semantic action catalog", () => {
       schemaBlocks: [{ schema: "finding", version: 1, dataJson: "{}" }],
     })).toBe(true);
     expect(validateScenario({ summary: "Done", output: "bad" })).toBe(false);
+    expect(validateScenario({
+      summary: "Done",
+      schemaBlocks: Array.from({ length: 33 }, (_, idx) => ({
+        schema: "finding",
+        version: 1,
+        data: { severity: "low", title: `Scenario item ${idx}` },
+      })),
+    })).toBe(false);
   });
 
   it("does not carry executable authorization or binding hooks", () => {

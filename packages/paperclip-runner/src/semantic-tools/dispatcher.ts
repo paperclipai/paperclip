@@ -1,6 +1,6 @@
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
-import { FinishTaskInputError, normalizeFinishTaskPayload } from "../mock-core/finish-task-payload.js";
+import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
   CapabilityCommandOutcome,
   CapabilityJsonValue,

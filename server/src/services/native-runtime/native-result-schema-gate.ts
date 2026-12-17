@@ -15,7 +15,7 @@ import {
 } from "@paperclipai/shared";
 import { getCompanySchema } from "../headless-schemas.js";
 import {
-  isLowTrustQuarantined,
+  evaluateSchemaBlockCandidateTrust,
   resolveActorSourceTrustForIssue,
 } from "../source-trust.js";
 import {
@@ -180,9 +180,6 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
         },
       })
     : null;
-  const actorQuarantined = isLowTrustQuarantined(readerSourceTrust);
-  const hideQuarantined = !actorQuarantined;
-
   const invalidHolder: { errors: string[] | null; untrustedOrPriorSkipped: boolean } = {
     errors: null,
     untrustedOrPriorSkipped: false,
@@ -203,7 +200,12 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     evaluateFencedMarkdownForRef(resultSummary, parsedRef, schemaJson),
   );
   if (matchedSummary) {
-    return actorQuarantined ? null : matchedSummary;
+    const summaryTrust = evaluateSchemaBlockCandidateTrust({
+      sourceTrust: readerSourceTrust,
+      authoredInCurrentRequest: true,
+      actorSourceTrust: readerSourceTrust,
+    });
+    return summaryTrust.materializable ? matchedSummary : null;
   }
 
   // 2. Non-deleted comments produced by this run (or bound continuation run / promoted trust).
@@ -238,7 +240,12 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       comment.createdByRunId === binding.runId ||
       producedByBoundContinuation ||
       comment.sourceTrust?.disposition === "promoted";
-    if ((hideQuarantined && isLowTrustQuarantined(comment.sourceTrust)) || !ownedOrPromoted) {
+    const commentTrust = evaluateSchemaBlockCandidateTrust({
+      sourceTrust: comment.sourceTrust,
+      authoredInCurrentRequest: false,
+      actorSourceTrust: readerSourceTrust,
+    });
+    if (!commentTrust.readable || !ownedOrPromoted) {
       if (
         evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
         evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson)?.kind === "valid"
@@ -247,18 +254,17 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       }
       continue;
     }
-    const commentBlockSafe = !actorQuarantined && !isLowTrustQuarantined(comment.sourceTrust);
     const matchedCommentBlocks = recordOutcome(
       evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson),
     );
     if (matchedCommentBlocks) {
-      return commentBlockSafe ? matchedCommentBlocks : null;
+      return commentTrust.materializable ? matchedCommentBlocks : null;
     }
     const matchedCommentFence = recordOutcome(
       evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson),
     );
     if (matchedCommentFence) {
-      return commentBlockSafe ? matchedCommentFence : null;
+      return commentTrust.materializable ? matchedCommentFence : null;
     }
   }
 
@@ -282,8 +288,12 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
   const runUpdatedSchemaBlocks = Boolean(runFieldEdits?.updatedSchemaBlocks);
   const runUpdatedDescription = Boolean(runFieldEdits?.updatedDescription);
   const issuePromoted = issueRow.sourceTrust?.disposition === "promoted";
-  const issueBlockSafe = !actorQuarantined && !isLowTrustQuarantined(issueRow.sourceTrust);
-  if (hideQuarantined && isLowTrustQuarantined(issueRow.sourceTrust)) {
+  const issueTrust = evaluateSchemaBlockCandidateTrust({
+    sourceTrust: issueRow.sourceTrust,
+    authoredInCurrentRequest: false,
+    actorSourceTrust: readerSourceTrust,
+  });
+  if (!issueTrust.readable) {
     if (
       evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
       evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson)?.kind === "valid"
@@ -298,7 +308,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
           )
         : null;
     if (matchedIssueBlocks) {
-      return issueBlockSafe ? matchedIssueBlocks : null;
+      return issueTrust.materializable ? matchedIssueBlocks : null;
     }
     const matchedIssueDescription =
       runUpdatedDescription || issuePromoted
@@ -307,7 +317,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
           )
         : null;
     if (matchedIssueDescription) {
-      return issueBlockSafe ? matchedIssueDescription : null;
+      return issueTrust.materializable ? matchedIssueDescription : null;
     }
   }
 
@@ -328,6 +338,11 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
   const messageEvents = await (binding.lockSources
     ? eventQuery.for("share", { of: [heartbeatRunEvents], noWait: true })
     : eventQuery);
+  const eventTrust = evaluateSchemaBlockCandidateTrust({
+    sourceTrust: readerSourceTrust,
+    authoredInCurrentRequest: true,
+    actorSourceTrust: readerSourceTrust,
+  });
   for (const row of messageEvents) {
     const payload = isPlainRecord(row.payload) ? row.payload : null;
     const prpEvent = payload && isPlainRecord(payload.prpEvent) ? payload.prpEvent : null;
@@ -337,7 +352,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       evaluateFencedMarkdownForRef(text, parsedRef, schemaJson),
     );
     if (matchedEventBlock) {
-      return actorQuarantined ? null : matchedEventBlock;
+      return eventTrust.materializable ? matchedEventBlock : null;
     }
   }
 

@@ -1184,7 +1184,7 @@
               }
             ]
           },
-          "maxItems": 64,
+          "maxItems": 32,
           "type": "array"
         },
         "summary": {

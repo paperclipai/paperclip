@@ -96,7 +96,7 @@ export const finishTaskAction = {
           "schemaBlocks": {
             "type": "array",
             "description": "Optional explicit structured <name>@<version> blocks validated against company or built-in JSON schemas.",
-            "maxItems": 64,
+            "maxItems": 32,
             "items": {
               "oneOf": [
                 {
@@ -252,7 +252,7 @@ export const finishTaskAction = {
           },
           "schemaBlocks": {
             "type": "array",
-            "maxItems": 64,
+            "maxItems": 32,
             "items": {
               "oneOf": [
                 {

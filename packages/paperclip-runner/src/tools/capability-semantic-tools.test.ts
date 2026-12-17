@@ -2049,12 +2049,30 @@ describe("Capability security policy", () => {
     });
     expect(adapter.snapshot().tasks[0]?.status).toBe("in_progress");
 
+    const overflowResult = await runtime.invoke({
+      operationId: "finish_task",
+      input: {
+        summary: "Too many blocks",
+        schemaBlocks: Array.from({ length: 33 }, (_, idx) => ({
+          schema: "test-report",
+          version: 1,
+          data: { passed: true, total: idx + 1 },
+        })),
+      },
+      idempotencyKey: "finish-overflow",
+    });
+    expect(overflowResult).toMatchObject({
+      ok: false,
+      error: { code: "input_invalid" },
+    });
+    expect(adapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
     const okResult = await runtime.invoke({
       operationId: "finish_task",
       input: {
         summary: "Completed with structured output and block",
         output: { severity: "low", title: "Runtime verified" },
-        schemaBlocks: [{ schema: "extra", version: 1, dataJson: '{"note":"attached"}' }],
+        schemaBlocks: [{ schema: "test-report", version: 1, dataJson: '{"passed":true,"total":2}' }],
       },
       idempotencyKey: "finish-valid-json",
     });
@@ -2062,7 +2080,7 @@ describe("Capability security policy", () => {
     expect(adapter.snapshot().tasks[0]).toMatchObject({
       status: "done",
       schemaBlocks: [
-        { schema: "extra", version: 1, data: { note: "attached" } },
+        { schema: "test-report", version: 1, data: { passed: true, total: 2 } },
         { schema: "finding", version: 1, data: { severity: "low", title: "Runtime verified" } },
       ],
     });

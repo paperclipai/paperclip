@@ -498,14 +498,14 @@ describe("Capability semantic catalog and authorization", () => {
         idempotencyKey: "finish-ok",
         summary: "Structured dispatch complete",
         output: { severity: "low", title: "Dispatch finding" },
-        schemaBlocks: [{ schema: "note", version: 1, dataJson: '{"ok":true}' }],
+        schemaBlocks: [{ schema: "test-report", version: 1, dataJson: '{"passed":true}' }],
       },
     });
     expect(okResult).toMatchObject({ ok: true });
     expect(adapter.snapshot().tasks[0]).toMatchObject({
       status: "done",
       schemaBlocks: [
-        { schema: "note", version: 1, data: { ok: true } },
+        { schema: "test-report", version: 1, data: { passed: true } },
         { schema: "finding", version: 1, data: { severity: "low", title: "Dispatch finding" } },
       ],
     });

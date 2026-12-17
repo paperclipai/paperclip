@@ -1,4 +1,4 @@
-import type { CapabilityJsonValue } from "./capability-control-plane-types.js";
+import type { CapabilityJsonValue } from "../mock-core/capability-control-plane-types.js";
 
 export interface CapabilitySchemaBlock {
   schema: string;
@@ -15,8 +15,7 @@ export class FinishTaskInputError extends Error {
 
 const SCHEMA_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SCHEMA_REF_PATTERN = /^([a-z0-9][a-z0-9_-]{0,63})@([1-9][0-9]*)$/;
-const MAX_FINISH_TASK_SCHEMA_BLOCKS_INPUT = 64;
-const MAX_FINISH_TASK_SCHEMA_BLOCKS_STORED = 32;
+export const MAX_FINISH_TASK_SCHEMA_BLOCKS = 32;
 const MAX_DATA_JSON_CHARS = 65_536;
 
 export function isPlainJsonRecord(
@@ -69,9 +68,9 @@ export function normalizeFinishTaskPayload(input: Record<string, unknown>): {
     if (!Array.isArray(input.schemaBlocks)) {
       throw new FinishTaskInputError("schemaBlocks must be an array.");
     }
-    if (input.schemaBlocks.length > MAX_FINISH_TASK_SCHEMA_BLOCKS_INPUT) {
+    if (input.schemaBlocks.length > MAX_FINISH_TASK_SCHEMA_BLOCKS) {
       throw new FinishTaskInputError(
-        `schemaBlocks may contain at most ${MAX_FINISH_TASK_SCHEMA_BLOCKS_INPUT} items.`,
+        `schemaBlocks may contain at most ${MAX_FINISH_TASK_SCHEMA_BLOCKS} items.`,
       );
     }
     normalizedBlocks = [];
@@ -139,7 +138,7 @@ export function normalizeFinishTaskPayload(input: Record<string, unknown>): {
   };
 }
 
-function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(canonicalJson).join(",")}]`;
   }
@@ -154,7 +153,7 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-/** Deduplicate and retain the most recent schemaBlocks up to MAX_FINISH_TASK_SCHEMA_BLOCKS_STORED. */
+/** Deduplicate and retain the most recent schemaBlocks up to MAX_FINISH_TASK_SCHEMA_BLOCKS. */
 export function mergeMockSchemaBlocks(
   existing: readonly CapabilitySchemaBlock[] | undefined,
   incoming: readonly CapabilitySchemaBlock[],
@@ -168,7 +167,7 @@ export function mergeMockSchemaBlocks(
     if (seen.has(key)) continue;
     seen.add(key);
     dedupedReversed.push(structuredClone(block));
-    if (dedupedReversed.length >= MAX_FINISH_TASK_SCHEMA_BLOCKS_STORED) break;
+    if (dedupedReversed.length >= MAX_FINISH_TASK_SCHEMA_BLOCKS) break;
   }
   return dedupedReversed.reverse();
 }

@@ -6,9 +6,9 @@ import type {
 import type { NativeRunEvent, NativeRunResult } from "../contracts/types.js";
 import type { PersistedNativeSession } from "../contracts/native-session-backend.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
-import type { CapabilitySchemaBlock } from "./finish-task-payload.js";
+import type { CapabilitySchemaBlock } from "../protocol-actions/finish-task-payload.js";
 
-export type { CapabilitySchemaBlock } from "./finish-task-payload.js";
+export type { CapabilitySchemaBlock } from "../protocol-actions/finish-task-payload.js";
 
 export type CapabilityJsonPrimitive = string | number | boolean | null;
 export type CapabilityJsonValue =
@@ -54,6 +54,7 @@ export interface CapabilityFixtureTask {
   workMode: "standard" | "ask" | "planning" | "skill_test";
   resultSchemaRef?: string | null;
   resultSchema?: Record<string, CapabilityJsonValue> | null;
+  schemas?: Record<string, Record<string, CapabilityJsonValue>>;
   schemaBlocks?: CapabilitySchemaBlock[];
   parentId: string | null;
   assigneeActorId: string | null;

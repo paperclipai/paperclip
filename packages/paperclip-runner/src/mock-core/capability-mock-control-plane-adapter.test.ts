@@ -1736,6 +1736,55 @@ describe("CapabilityMockControlPlaneAdapter", () => {
     });
     expect(missingRefAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
 
+    // Built-in schemas on schemaBlocks must still validate even when task has no resultSchemaRef
+    await expect(
+      missingRefAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-invalid-builtin-block",
+        command: {
+          kind: "finish_task",
+          summary: "Bad built-in block",
+          schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "bogus", title: "" } }],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    await expect(
+      missingRefAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-unknown-schema",
+        command: {
+          kind: "finish_task",
+          summary: "Unknown block",
+          schemaBlocks: [{ schema: "unknown-schema", version: 1, data: { ok: true } }],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("Unknown schema 'unknown-schema@1'"),
+    });
+    await expect(
+      missingRefAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-overflow-blocks",
+        command: {
+          kind: "finish_task",
+          summary: "Too many blocks",
+          schemaBlocks: Array.from({ length: 33 }, (_, idx) => ({
+            schema: "finding",
+            version: 1,
+            data: { severity: "low", title: `Block ${idx}` },
+          })),
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("at most 32"),
+    });
+    expect(missingRefAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
     const schemaAdapter = seeded({
       tasks: [
         {

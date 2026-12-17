@@ -65,8 +65,7 @@ import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
-import type { IssuePrivacyConstraints, SchemaBlock, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
-import { parseSchemaRef } from "@paperclipai/shared";
+import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import {
   childCreatedByRequest,
@@ -302,6 +301,7 @@ import {
 import { validateSchemaBlocks } from "../services/headless-schemas.js";
 import { mergeIssueKvLabelsOrThrow } from "../services/issue-visibility.js";
 import {
+  applyStructuredIssueCompletionInTransaction,
   assertAgentCannotModifyExistingResultSchemaRef,
   assertAgentResultSchemaSatisfiedOnDone,
   mergeSchemaBlocksBounded,
@@ -6107,7 +6107,11 @@ export function issueRoutes(
     if (req.actor.type !== "agent") return true;
     await assertAgentInteraction(db, { companyId: issue.companyId, actorAgentId: req.actor.agentId,
       operation: "comment", issueId: issue.id,
-      texts: [typeof req.body?.body === "string" ? req.body.body : "", typeof req.body?.comment === "string" ? req.body.comment : ""] });
+      texts: [
+        typeof req.body?.body === "string" ? req.body.body : "",
+        typeof req.body?.comment === "string" ? req.body.comment : "",
+        typeof req.body?.summary === "string" ? req.body.summary : "",
+      ] });
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId) {
       res.status(403).json({ error: "Agent authentication required" });
@@ -16152,8 +16156,8 @@ export function issueRoutes(
         );
         return;
       }
-      const commentOnlyUpdate = Boolean(req.body.comment) && Object.keys(req.body).every(key =>
-        ["comment", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
+      const commentOnlyUpdate = Boolean(req.body.comment || req.body.summary) && Object.keys(req.body).every(key =>
+        ["comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
       const issueMutationAccess = commentOnlyUpdate ? await assertAgentIssueCommentAllowed(req, res, existing) : await assertAgentIssueMutationAllowed(
         req,
         res,
@@ -16279,29 +16283,25 @@ export function issueRoutes(
         updateFields.schemaBlocks !== undefined
           ? dedupeSchemaBlocks([
               ...updateFields.schemaBlocks,
-              ...(updateFields.description !== undefined
+              ...(updateFields.description !== undefined &&
+              (!isLowTrustQuarantined(existing.sourceTrust) ||
+                updateFields.description !== existing.description)
                 ? scanSchemaFences(updateFields.description, { strict: true })
                 : []),
             ])
           : undefined;
       const descriptionOnlyFenceBlocks =
         updateFields.schemaBlocks === undefined &&
-        updateFields.description !== undefined
+        updateFields.description !== undefined &&
+        (!isLowTrustQuarantined(existing.sourceTrust) ||
+          updateFields.description !== existing.description)
           ? scanSchemaFences(updateFields.description, { strict: true })
           : [];
-      const preLockCandidateIssueSchemaBlocks =
+      const preLockExplicitIssueSchemaBlocks =
         explicitIssueSchemaBlocks !== undefined
-          ? preLockOutputBlock
-            ? mergeSchemaBlocksBounded(explicitIssueSchemaBlocks, [preLockOutputBlock])
-            : explicitIssueSchemaBlocks
-          : descriptionOnlyFenceBlocks.length > 0 || preLockOutputBlock
-            ? mergeSchemaBlocksBounded(
-                Array.isArray(existing.schemaBlocks) ? existing.schemaBlocks : [],
-                [
-                  ...descriptionOnlyFenceBlocks,
-                  ...(preLockOutputBlock ? [preLockOutputBlock] : []),
-                ],
-              )
+          ? explicitIssueSchemaBlocks
+          : descriptionOnlyFenceBlocks.length > 0
+            ? descriptionOnlyFenceBlocks
             : undefined;
       const validatedPatchCommentKvLabels =
         rawCommentKvLabels !== undefined
@@ -16842,27 +16842,37 @@ export function issueRoutes(
       const patchActorSourceTrust =
         (req.actor.type === "agent" && completesTaskOrFinalStage) ||
         commentBody ||
-        rawOutputBody !== undefined
+        rawOutputBody !== undefined ||
+        explicitIssueSchemaBlocks !== undefined ||
+        descriptionOnlyFenceBlocks.length > 0
           ? await sourceTrustForActorWrite(existing, actor)
           : null;
+      const actorQuarantinedPreLock = isLowTrustQuarantined(patchActorSourceTrust);
       if (req.actor.type === "agent" && completesTaskOrFinalStage) {
         await assertAgentResultSchemaSatisfiedOnDone(db, {
           companyId: existing.companyId,
           issue: existing,
           nextResultSchemaRef: updateFields.resultSchemaRef,
           nextDescription: updateFields.description,
-          nextIssueSchemaBlocks: preLockCandidateIssueSchemaBlocks,
+          nextIssueSchemaBlocks: preLockExplicitIssueSchemaBlocks,
+          nextOutputBlock: preLockOutputBlock,
           incomingCommentBody: commentBody,
           incomingCommentSchemaBlocks: rawCandidateCommentSchemaBlocks,
           actorSourceTrust: patchActorSourceTrust,
         });
       }
-      if (explicitIssueSchemaBlocks !== undefined) {
-        updateFields.schemaBlocks = await validateSchemaBlocks(
-          db,
-          existing.companyId,
-          explicitIssueSchemaBlocks,
-        );
+      const validatedExplicitIssueSchemaBlocks =
+        explicitIssueSchemaBlocks !== undefined
+          ? await validateSchemaBlocks(
+              db,
+              existing.companyId,
+              explicitIssueSchemaBlocks,
+            )
+          : undefined;
+      if (validatedExplicitIssueSchemaBlocks !== undefined && !actorQuarantinedPreLock) {
+        updateFields.schemaBlocks = validatedExplicitIssueSchemaBlocks;
+      } else if (actorQuarantinedPreLock) {
+        delete updateFields.schemaBlocks;
       }
       const validatedDescriptionOnlyFenceBlocks =
         descriptionOnlyFenceBlocks.length > 0
@@ -17404,6 +17414,7 @@ export function issueRoutes(
         needsAgentResultSchemaLockGuard ||
         rawOutputBody !== undefined ||
         completesTaskOrFinalStage ||
+        validatedExplicitIssueSchemaBlocks !== undefined ||
         validatedDescriptionOnlyFenceBlocks.length > 0;
       const issueUpdateData = {
         ...updateFields,
@@ -17411,134 +17422,29 @@ export function issueRoutes(
         ...(needsLockedIssueHook
           ? {
               beforeLockedUpdate: async (
-                tx: Parameters<typeof assertAgentResultSchemaSatisfiedOnDone>[0],
+                tx: Parameters<typeof applyStructuredIssueCompletionInTransaction>[0],
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
-              ) => {
-                if (validatedDescriptionOnlyFenceBlocks.length > 0) {
-                  lockedPatch.schemaBlocks = mergeSchemaBlocksBounded(
-                    lockedIssue.schemaBlocks,
-                    validatedDescriptionOnlyFenceBlocks,
-                  );
-                }
-                if (needsAgentResultSchemaLockGuard) {
-                  assertAgentCannotModifyExistingResultSchemaRef(
-                    lockedIssue.resultSchemaRef,
-                    updateFields.resultSchemaRef,
-                  );
-                }
-                const lockedEffectiveResultSchemaRef =
-                  updateFields.resultSchemaRef !== undefined
-                    ? updateFields.resultSchemaRef
-                    : lockedIssue.resultSchemaRef;
-                const lockedOutputBlock =
-                  rawOutputBody !== undefined
-                    ? await resolveValidatedIssueOutputBlock(tx, {
-                        companyId: lockedIssue.companyId,
-                        resultSchemaRef: lockedEffectiveResultSchemaRef,
-                        output: rawOutputBody as Record<string, unknown>,
-                      })
-                    : null;
-                const lockedActorSourceTrust =
-                  req.actor.type === "agent"
-                    ? await resolveActorSourceTrustForIssue({
-                        db: tx as unknown as Db,
-                        issue: lockedIssue,
-                        actor,
-                      })
-                    : null;
-                const actorQuarantined = isLowTrustQuarantined(
-                  lockedActorSourceTrust,
-                );
-                const lockedCompletesTask =
-                  ((lockedPatch.status ?? lockedIssue.status) === "done" &&
-                    lockedIssue.status !== "done") ||
-                  deferredNativeStageApproval;
-                let agentMaterializableBlock: SchemaBlock | null = null;
-                if (needsAgentResultSchemaLockGuard && lockedCompletesTask) {
-                  const gateCandidateBlocks =
-                    lockedPatch.schemaBlocks !== undefined
-                      ? lockedOutputBlock && !actorQuarantined
-                        ? mergeSchemaBlocksBounded(
-                            lockedPatch.schemaBlocks as SchemaBlock[],
-                            [lockedOutputBlock],
-                          )
-                        : (lockedPatch.schemaBlocks as SchemaBlock[])
-                      : explicitIssueSchemaBlocks !== undefined
-                        ? lockedOutputBlock && !actorQuarantined
-                          ? mergeSchemaBlocksBounded(explicitIssueSchemaBlocks, [
-                              lockedOutputBlock,
-                            ])
-                          : explicitIssueSchemaBlocks
-                        : lockedOutputBlock
-                          ? mergeSchemaBlocksBounded(lockedIssue.schemaBlocks, [
-                              lockedOutputBlock,
-                            ])
-                          : undefined;
-                  const gateResult = await assertAgentResultSchemaSatisfiedOnDone(
-                    tx,
-                    {
-                      companyId: lockedIssue.companyId,
-                      issue: lockedIssue,
-                      nextResultSchemaRef: updateFields.resultSchemaRef,
-                      nextDescription: updateFields.description,
-                      nextIssueSchemaBlocks: gateCandidateBlocks,
-                      incomingCommentBody: commentBody,
-                      incomingCommentSchemaBlocks:
-                        rawCandidateCommentSchemaBlocks,
-                      actorSourceTrust: lockedActorSourceTrust,
-                    },
-                  );
-                  agentMaterializableBlock = gateResult.materializableBlock;
-                }
-                const blocksToMaterialize: SchemaBlock[] = [];
-                if (lockedOutputBlock && !actorQuarantined) {
-                  blocksToMaterialize.push(lockedOutputBlock);
-                }
-                if (agentMaterializableBlock && !actorQuarantined) {
-                  blocksToMaterialize.push(agentMaterializableBlock);
-                } else if (
-                  lockedCompletesTask &&
-                  req.actor.type !== "agent" &&
-                  lockedEffectiveResultSchemaRef &&
-                  !actorQuarantined &&
-                  validatedPatchCommentSchemaBlocks.length > 0
-                ) {
-                  try {
-                    const parsedLockedRef = parseSchemaRef(
-                      lockedEffectiveResultSchemaRef,
-                    );
-                    const matched = validatedPatchCommentSchemaBlocks.find(
-                      (block) =>
-                        block.schema === parsedLockedRef.name &&
-                        block.version === parsedLockedRef.version,
-                    );
-                    if (matched) {
-                      blocksToMaterialize.push(matched);
-                    }
-                  } catch {
-                    // Invalid resultSchemaRef on board override is ignored safely.
-                  }
-                }
-                if (blocksToMaterialize.length > 0) {
-                  const baseBlocks =
-                    lockedPatch.schemaBlocks !== undefined
-                      ? (lockedPatch.schemaBlocks as SchemaBlock[])
-                      : Array.isArray(lockedIssue.schemaBlocks)
-                        ? lockedIssue.schemaBlocks
-                        : [];
-                  const merged = mergeSchemaBlocksBounded(
-                    baseBlocks,
-                    blocksToMaterialize,
-                  );
-                  if (
-                    lockedPatch.schemaBlocks !== undefined ||
-                    !isDeepStrictEqual(merged, lockedIssue.schemaBlocks ?? [])
-                  ) {
-                    lockedPatch.schemaBlocks = merged;
-                  }
-                }
-              },
+              ) =>
+                applyStructuredIssueCompletionInTransaction(tx, {
+                  actor,
+                  isAgent: req.actor.type === "agent",
+                  lockedIssue,
+                  lockedPatch,
+                  guardAgentResultSchema: needsAgentResultSchemaLockGuard,
+                  deferredNativeStageApproval,
+                  nextResultSchemaRef: updateFields.resultSchemaRef,
+                  nextDescription: updateFields.description,
+                  explicitIssueSchemaBlocks: validatedExplicitIssueSchemaBlocks,
+                  validatedDescriptionOnlyFenceBlocks,
+                  rawOutputBody:
+                    rawOutputBody !== undefined
+                      ? (rawOutputBody as Record<string, unknown>)
+                      : undefined,
+                  commentBody,
+                  rawCandidateCommentSchemaBlocks,
+                  validatedPatchCommentSchemaBlocks,
+                }),
             }
           : {}),
         ...(updateFields.parentId !== undefined ? { parentDepthPolicy } : {}),
