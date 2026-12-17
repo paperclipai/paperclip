@@ -35,13 +35,20 @@ fn qualified_artifact(path: &std::path::Path) -> QualifiedLaunchArtifact {
 
 #[cfg(unix)]
 fn opencode_test_profile(directory: &std::path::Path, proxy_source: &str) -> OpenCodeLaunchProfile {
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
     let proxy = directory.join("opencode-proxy.cjs");
     let executable = directory.join("opencode-bin");
     fs::write(&proxy, proxy_source).unwrap();
     fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&proxy, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    // CI tool caches can share a group-writable Node. Pin a private copy
+    // for this fixture without changing the host or the launch verifier.
+    let command = directory.join("node");
+    fs::copy(node_binary(), &command).unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
     OpenCodeLaunchProfile {
-        command: qualified_artifact(&node_binary()),
+        command: qualified_artifact(&command),
         proxy_script: qualified_artifact(&proxy),
         executable: qualified_artifact(&executable),
     }
