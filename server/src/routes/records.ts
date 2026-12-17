@@ -54,6 +54,7 @@ import {
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { registerRecordHistoryRoutes } from "./records-history.js";
 import {
   assertAuthenticated,
   assertCompanyAccess,
@@ -603,6 +604,14 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       if (respondDomainError(res, err)) return;
       throw err;
     }
+  });
+
+  registerRecordHistoryRoutes({
+    router,
+    db,
+    service,
+    logMutation,
+    respondDomainError,
   });
 
   router.post("/companies/:companyId/records/:recordId/relations", async (req, res) => {

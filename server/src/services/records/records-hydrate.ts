@@ -32,6 +32,7 @@ import {
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
 import { authorizationService, issueReadSqlCondition } from "../authorization.js";
+import { prepareDocumentRevisionStorageInTx } from "../document-revision-delta.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
@@ -44,6 +45,7 @@ import {
   type RecordServiceActor,
 } from "./common.js";
 import { loadHydratedAttachmentsForRecordsInTx } from "./records-attachments.js";
+import { appendRecordChangeInTx } from "./records-history.js";
 
 function extractExternalRef(row: CompanyRecordRow): RecordExternalRef | null {
   if (!row.externalProvider || !row.externalId) return null;
@@ -614,7 +616,13 @@ export async function upsertRecordDocumentInTx(params: {
   body: string;
   changeSummary?: string | null;
   actor?: RecordServiceActor;
-}): Promise<{ documentId: string; document: RecordDocumentSummary }> {
+}): Promise<{
+  documentId: string;
+  document: RecordDocumentSummary;
+  revisionId: string | null;
+  revisionNumber: number;
+  changed: boolean;
+}> {
   const { tx, companyId, existingDocumentId, title, body, changeSummary, actor } = params;
   const now = new Date();
   const createdByRunId = await resolveValidRunIdInTx(tx, companyId, actor?.runId);
@@ -647,6 +655,9 @@ export async function upsertRecordDocumentInTx(params: {
         title,
         format: "markdown",
         body,
+        storageMode: "snapshot",
+        baseRevisionNumber: null,
+        bodyLength: body.length,
         changeSummary: changeSummary ?? null,
         createdByAgentId: actor?.agentId ?? null,
         createdByUserId: actor?.userId ?? null,
@@ -664,6 +675,9 @@ export async function upsertRecordDocumentInTx(params: {
     return {
       documentId: updatedDoc!.id,
       document: mapDocumentSummary(updatedDoc!),
+      revisionId: revision!.id,
+      revisionNumber: 1,
+      changed: true,
     };
   }
 
@@ -681,7 +695,34 @@ export async function upsertRecordDocumentInTx(params: {
     });
   }
 
+  // No-op guard: skip inserting a duplicate revision when body text did not change.
+  if (existingDoc.latestBody === body) {
+    let currentDoc = existingDoc;
+    if (existingDoc.title !== title) {
+      const [renamed] = await tx
+        .update(documents)
+        .set({ title, updatedAt: now })
+        .where(eq(documents.id, existingDoc.id))
+        .returning();
+      if (renamed) currentDoc = renamed;
+    }
+    return {
+      documentId: currentDoc.id,
+      document: mapDocumentSummary(currentDoc),
+      revisionId: currentDoc.latestRevisionId ?? null,
+      revisionNumber: currentDoc.latestRevisionNumber,
+      changed: false,
+    };
+  }
+
   const nextRevisionNumber = existingDoc.latestRevisionNumber + 1;
+  const prepared = await prepareDocumentRevisionStorageInTx(tx, {
+    documentId: existingDoc.id,
+    nextRevisionNumber,
+    prevBody: existingDoc.latestBody,
+    nextBody: body,
+  });
+
   const [revision] = await tx
     .insert(documentRevisions)
     .values({
@@ -690,7 +731,10 @@ export async function upsertRecordDocumentInTx(params: {
       revisionNumber: nextRevisionNumber,
       title,
       format: "markdown",
-      body,
+      body: prepared.storedBody,
+      storageMode: prepared.storageMode,
+      baseRevisionNumber: prepared.baseRevisionNumber,
+      bodyLength: prepared.bodyLength,
       changeSummary: changeSummary ?? null,
       createdByAgentId: actor?.agentId ?? null,
       createdByUserId: actor?.userId ?? null,
@@ -716,6 +760,9 @@ export async function upsertRecordDocumentInTx(params: {
   return {
     documentId: updatedDoc!.id,
     document: mapDocumentSummary(updatedDoc!),
+    revisionId: revision!.id,
+    revisionNumber: nextRevisionNumber,
+    changed: true,
   };
 }
 
@@ -852,18 +899,53 @@ export async function linkIssueToRecordInTx(params: {
   const { tx, companyId, database, recordRow, input, actor } = params;
   await assertDatabasePermission(tx, database, actor, "update");
 
-  await linkIssuesToRecordInTx({
+  const issue = await resolveIssueInCompanyOrThrow(tx, companyId, input.issueId, actor);
+  const relationship = input.relationship ?? "related";
+  const note = input.note ?? null;
+  const now = new Date();
+
+  await tx
+    .insert(recordIssueLinks)
+    .values({
+      companyId,
+      recordId: recordRow.id,
+      issueId: issue.id,
+      relationship,
+      note,
+      createdByUserId: actor?.userId ?? null,
+      createdByAgentId: actor?.agentId ?? null,
+      createdAt: now,
+    })
+    .onConflictDoUpdate({
+      target: [recordIssueLinks.recordId, recordIssueLinks.issueId],
+      set: {
+        relationship,
+        note,
+      },
+    });
+
+  await appendRecordChangeInTx({
     tx,
     companyId,
+    databaseId: database.id,
     recordId: recordRow.id,
-    items: [
+    generation: recordRow.generation,
+    eventKind: "issues_changed",
+    changes: [
       {
-        issueRef: input.issueId,
-        relationship: input.relationship,
-        note: input.note ?? null,
+        field: "issues",
+        added: [
+          {
+            issueId: issue.id,
+            identifier: issue.identifier ?? null,
+            relationship,
+          },
+        ],
+        removed: [],
       },
     ],
     actor,
+    createdAt: now,
   });
 
   return hydrateCompanyRecordDetailInTx({
@@ -887,7 +969,7 @@ export async function unlinkIssueFromRecordInTx(params: {
   await assertDatabasePermission(tx, database, actor, "update");
 
   const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
-  await tx
+  const deleted = await tx
     .delete(recordIssueLinks)
     .where(
       and(
@@ -895,7 +977,32 @@ export async function unlinkIssueFromRecordInTx(params: {
         eq(recordIssueLinks.recordId, recordRow.id),
         eq(recordIssueLinks.issueId, issue.id),
       ),
-    );
+    )
+    .returning({ id: recordIssueLinks.id });
+
+  if (deleted.length > 0) {
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: database.id,
+      recordId: recordRow.id,
+      generation: recordRow.generation,
+      eventKind: "issues_changed",
+      changes: [
+        {
+          field: "issues",
+          added: [],
+          removed: [
+            {
+              issueId: issue.id,
+              identifier: issue.identifier ?? null,
+            },
+          ],
+        },
+      ],
+      actor,
+    });
+  }
 
   return hydrateCompanyRecordDetailInTx({
     tx,

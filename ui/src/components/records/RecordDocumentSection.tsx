@@ -1,18 +1,26 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Download,
+  FileDiff,
   FilePenLine,
   FileText,
   Film,
+  History,
   ImageIcon,
   Music,
   Paperclip,
+  RotateCcw,
   X,
 } from "lucide-react";
 import type {
+  DocumentRevision,
+  RecordDocumentRevisionSummary,
   RecordDocumentSummary,
   RecordHydratedAttachment,
 } from "@paperclipai/shared";
+import { recordsApi } from "@/api/records";
+import { DocumentDiffModal } from "@/components/DocumentDiffModal";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import {
   MarkdownEditor,
@@ -21,9 +29,16 @@ import {
 } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   stripArtifactThumbnailSize,
   withArtifactThumbnailSize,
 } from "@/components/artifacts/thumbnail-url";
+import { queryKeys } from "@/lib/queryKeys";
+import { relativeTime } from "@/lib/utils";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { formatRecordByteSize } from "./record-utils";
 
@@ -34,15 +49,26 @@ function resolveRecordMarkdownImageSrc(src: string): string {
   return withArtifactThumbnailSize(src, 512) ?? src;
 }
 
+export interface RecordDocumentDiffRequest {
+  leftRevisionNumber?: number | null;
+  rightRevisionNumber?: number | null;
+  nonce: number;
+}
+
 interface RecordDocumentSectionProps {
+  companyId?: string;
   recordId: string;
   body: string | null;
   document: RecordDocumentSummary | null;
   attachments?: readonly RecordHydratedAttachment[];
+  userLabels?: ReadonlyMap<string, string>;
+  agentLabels?: ReadonlyMap<string, string>;
   mentions?: MentionOption[];
   pending?: boolean;
   readOnly?: boolean;
+  externalDiffRequest?: RecordDocumentDiffRequest | null;
   onSaveBody: (nextBody: string, changeSummary: string | null) => void | Promise<void>;
+  onRestoreRevision?: (revisionId: string) => void | Promise<void>;
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
 }
@@ -138,15 +164,261 @@ function InlineAttachmentMetaRow({
   );
 }
 
+function resolveRevisionAuthor(
+  revision: RecordDocumentRevisionSummary,
+  userLabels?: ReadonlyMap<string, string>,
+  agentLabels?: ReadonlyMap<string, string>,
+): string {
+  if (revision.createdByAgentId) {
+    return agentLabels?.get(revision.createdByAgentId) ?? "Agent";
+  }
+  if (revision.createdByUserId) {
+    return userLabels?.get(revision.createdByUserId) ?? "User";
+  }
+  return "System";
+}
+
+function toDocumentDiffRevisions(
+  companyId: string,
+  revisions: readonly RecordDocumentRevisionSummary[],
+): DocumentRevision[] {
+  return revisions.map((rev) => ({
+    id: rev.id,
+    companyId,
+    documentId: rev.documentId,
+    issueId: rev.documentId,
+    key: "notes",
+    revisionNumber: rev.revisionNumber,
+    title: rev.title,
+    format: "markdown" as const,
+    body: rev.body ?? "",
+    changeSummary: rev.changeSummary,
+    createdByAgentId: rev.createdByAgentId,
+    createdByUserId: rev.createdByUserId,
+    createdByRunId: rev.createdByRunId,
+    createdAt: new Date(rev.createdAt),
+  }));
+}
+
+function RecordDocumentHistoryMenu({
+  companyId,
+  recordId,
+  latestRevNumber,
+  userLabels,
+  agentLabels,
+  pending,
+  readOnly,
+  externalDiffRequest,
+  onRestoreRevision,
+}: {
+  companyId: string;
+  recordId: string;
+  latestRevNumber: number;
+  userLabels?: ReadonlyMap<string, string>;
+  agentLabels?: ReadonlyMap<string, string>;
+  pending: boolean;
+  readOnly: boolean;
+  externalDiffRequest?: RecordDocumentDiffRequest | null;
+  onRestoreRevision?: (revisionId: string) => void | Promise<void>;
+}) {
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffSelection, setDiffSelection] = useState<{
+    left?: number | null;
+    right?: number | null;
+  }>({});
+  const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
+
+  const revisionsQuery = useQuery({
+    queryKey: queryKeys.records.documentRevisions(companyId, recordId, false),
+    queryFn: () =>
+      recordsApi.listDocumentRevisions(companyId, recordId, {
+        includeBody: false,
+        limit: 30,
+      }),
+    enabled: historyOpen,
+  });
+
+  useEffect(() => {
+    if (!externalDiffRequest) return;
+    setDiffSelection({
+      left: externalDiffRequest.leftRevisionNumber ?? null,
+      right: externalDiffRequest.rightRevisionNumber ?? null,
+    });
+    setDiffOpen(true);
+  }, [externalDiffRequest]);
+
+  const handleOpenDiff = (leftRev?: number | null, rightRev?: number | null) => {
+    setHistoryOpen(false);
+    setDiffSelection({ left: leftRev ?? null, right: rightRev ?? null });
+    setDiffOpen(true);
+  };
+
+  const handleRestore = async (revisionId: string) => {
+    if (!onRestoreRevision || restoringRevisionId) return;
+    setRestoringRevisionId(revisionId);
+    try {
+      await onRestoreRevision(revisionId);
+      setHistoryOpen(false);
+    } finally {
+      setRestoringRevisionId(null);
+    }
+  };
+
+  return (
+    <>
+      <DropdownMenu open={historyOpen} onOpenChange={setHistoryOpen}>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label="Document history"
+            className="font-mono text-xs text-muted-foreground hover:text-foreground"
+          >
+            <History className="size-3.5" />
+            <span>v{latestRevNumber}</span>
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-80 p-1.5">
+          <div className="flex items-center justify-between border-b border-border/60 px-2 py-1.5">
+            <span className="text-xs font-medium text-foreground">
+              Document revisions
+            </span>
+            {latestRevNumber >= 2 ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => handleOpenDiff(latestRevNumber - 1, latestRevNumber)}
+                className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <FileDiff className="size-3" />
+                Compare
+              </Button>
+            ) : null}
+          </div>
+
+          <div className="max-h-72 overflow-y-auto py-1">
+            {revisionsQuery.isLoading ? (
+              <div className="px-2 py-4 text-center text-xs text-muted-foreground">
+                Loading revisions…
+              </div>
+            ) : revisionsQuery.isError ? (
+              <div className="px-2 py-4 text-center text-xs text-destructive">
+                Could not load revisions.
+              </div>
+            ) : (revisionsQuery.data?.revisions ?? []).length === 0 ? (
+              <div className="px-2 py-4 text-center text-xs text-muted-foreground">
+                No revisions yet.
+              </div>
+            ) : (
+              <ul className="space-y-0.5">
+                {(revisionsQuery.data?.revisions ?? []).map((rev) => {
+                  const author = resolveRevisionAuthor(rev, userLabels, agentLabels);
+                  const isRestoringThis = restoringRevisionId === rev.id;
+                  return (
+                    <li
+                      key={rev.id}
+                      className="flex items-start justify-between gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted/50"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono font-medium text-foreground">
+                            v{rev.revisionNumber}
+                          </span>
+                          {rev.isLatest ? (
+                            <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              Latest
+                            </span>
+                          ) : null}
+                          <span className="truncate text-muted-foreground">
+                            {author}
+                          </span>
+                          <span className="shrink-0 text-muted-foreground">
+                            · {relativeTime(rev.createdAt)}
+                          </span>
+                        </div>
+                        {rev.changeSummary ? (
+                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                            {rev.changeSummary}
+                          </p>
+                        ) : null}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {rev.revisionNumber > 1 ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            aria-label={`Diff revision v${rev.revisionNumber}`}
+                            onClick={() =>
+                              handleOpenDiff(rev.revisionNumber - 1, rev.revisionNumber)
+                            }
+                            className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                          >
+                            Diff
+                          </Button>
+                        ) : null}
+                        {!rev.isLatest && !readOnly && onRestoreRevision ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={pending || Boolean(restoringRevisionId)}
+                            aria-label={`Restore revision v${rev.revisionNumber}`}
+                            onClick={() => void handleRestore(rev.id)}
+                            className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                          >
+                            <RotateCcw className="size-3" />
+                            {isRestoringThis ? "…" : "Restore"}
+                          </Button>
+                        ) : null}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </DropdownMenuContent>
+      </DropdownMenu>
+
+      <DocumentDiffModal
+        documentKey="notes"
+        latestRevisionNumber={latestRevNumber}
+        open={diffOpen}
+        onOpenChange={setDiffOpen}
+        initialLeftRevisionNumber={diffSelection.left}
+        initialRightRevisionNumber={diffSelection.right}
+        revisionsQueryKey={queryKeys.records.documentRevisions(companyId, recordId, true)}
+        revisionsQueryFn={async () => {
+          const res = await recordsApi.listDocumentRevisions(companyId, recordId, {
+            includeBody: true,
+            limit: 50,
+          });
+          return toDocumentDiffRevisions(companyId, res.revisions);
+        }}
+      />
+    </>
+  );
+}
+
 export function RecordDocumentSection({
+  companyId,
   recordId,
   body,
   document,
   attachments = [],
+  userLabels,
+  agentLabels,
   mentions,
   pending = false,
   readOnly = false,
+  externalDiffRequest,
   onSaveBody,
+  onRestoreRevision,
   onUploadInlineAttachment,
   onRemoveInlineAttachment,
 }: RecordDocumentSectionProps) {
@@ -160,6 +432,10 @@ export function RecordDocumentSection({
   const attachInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeRecordIdRef = useRef(recordId);
+
+  const canShowHistory = Boolean(
+    companyId && document && document.latestRevisionNumber >= 1,
+  );
 
   useEffect(() => {
     if (activeRecordIdRef.current !== recordId) {
@@ -408,21 +684,38 @@ export function RecordDocumentSection({
   }
 
   if (savedBody.trim() || inlineMediaAttachments.length > 0) {
+    const latestRevNumber = document?.latestRevisionNumber ?? 0;
     return (
       <section aria-label="Record notes" className="group/doc space-y-3">
-        {!readOnly ? (
-          <div className="flex items-center justify-end">
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              aria-label="Edit notes"
-              onClick={startEditing}
-              className="text-muted-foreground hover:text-foreground"
-            >
-              <FilePenLine className="size-3.5" />
-              Edit
-            </Button>
+        {!readOnly || canShowHistory ? (
+          <div className="flex items-center justify-end gap-1">
+            {canShowHistory && companyId ? (
+              <RecordDocumentHistoryMenu
+                companyId={companyId}
+                recordId={recordId}
+                latestRevNumber={latestRevNumber}
+                userLabels={userLabels}
+                agentLabels={agentLabels}
+                pending={pending}
+                readOnly={readOnly}
+                externalDiffRequest={externalDiffRequest}
+                onRestoreRevision={onRestoreRevision}
+              />
+            ) : null}
+
+            {!readOnly ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                aria-label="Edit notes"
+                onClick={startEditing}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <FilePenLine className="size-3.5" />
+                Edit
+              </Button>
+            ) : null}
           </div>
         ) : null}
 

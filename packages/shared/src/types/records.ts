@@ -649,3 +649,136 @@ export interface IssueLinkedRecordSummary {
   record: CompanyRecord;
   database: Pick<RecordDatabase, "id" | "path" | "name" | "singularName" | "icon">;
 }
+
+// ---------------------------------------------------------------------------
+// Record Document History & Property Change Audit Log
+// ---------------------------------------------------------------------------
+
+export const RECORD_CHANGE_EVENT_KINDS = [
+  "created",
+  "updated",
+  "archived",
+  "restored",
+  "document_updated",
+  "relations_changed",
+  "attachments_changed",
+  "issues_changed",
+] as const;
+
+export type RecordChangeEventKind = (typeof RECORD_CHANGE_EVENT_KINDS)[number];
+
+export const RECORD_CHANGE_ACTOR_TYPES = ["user", "agent", "system"] as const;
+
+export type RecordChangeActorType = (typeof RECORD_CHANGE_ACTOR_TYPES)[number];
+
+export interface RecordChangeAttachmentRef {
+  assetId: string;
+  filename: string;
+}
+
+export interface RecordChangeIssueRef {
+  issueId: string;
+  identifier: string | null;
+  relationship?: RecordIssueLinkRelationship;
+}
+
+export type RecordChangeEntryDiff =
+  | {
+      field: "title" | "recordKey" | "externalRef" | "archived" | "position";
+      from: unknown;
+      to: unknown;
+    }
+  | {
+      colId: string;
+      colKey: string;
+      colName?: string;
+      kind: RecordColumnKind;
+      from?: unknown;
+      to?: unknown;
+      added?: unknown[];
+      removed?: unknown[];
+    }
+  | {
+      field: "attachments";
+      colId: string | null;
+      colKey?: string | null;
+      colName?: string | null;
+      added: RecordChangeAttachmentRef[];
+      removed: RecordChangeAttachmentRef[];
+    }
+  | {
+      field: "issues";
+      added: RecordChangeIssueRef[];
+      removed: RecordChangeIssueRef[];
+    }
+  | {
+      field: "document";
+      fromRevisionNumber: number | null;
+      toRevisionNumber: number;
+      restoredFromRevisionNumber?: number | null;
+      changeSummary?: string | null;
+    };
+
+export interface RecordDocumentRevisionSummary {
+  id: string;
+  documentId: string;
+  revisionNumber: number;
+  title: string | null;
+  format: string;
+  body?: string;
+  bodyLength: number;
+  changeSummary: string | null;
+  createdByAgentId: string | null;
+  createdByUserId: string | null;
+  createdByRunId: string | null;
+  createdAt: string;
+  isLatest: boolean;
+}
+
+export interface ListRecordDocumentRevisionsResponse {
+  documentId: string | null;
+  latestRevisionId: string | null;
+  latestRevisionNumber: number;
+  revisions: RecordDocumentRevisionSummary[];
+  nextCursor: string | null;
+}
+
+export interface RestoreRecordDocumentRevisionDto {
+  expectedGeneration?: number;
+}
+
+export interface RestoreRecordDocumentRevisionResponse {
+  restoredFromRevisionId: string;
+  restoredFromRevisionNumber: number;
+  record: CompanyRecordDetail;
+  document: RecordDocumentSummary;
+}
+
+export interface RecordHistoryRelatedRecordTitle {
+  title: string;
+  redacted: boolean;
+}
+
+export interface RecordHistoryEntry {
+  id: string;
+  companyId: string;
+  databaseId: string;
+  recordId: string;
+  generation: number;
+  eventKind: RecordChangeEventKind;
+  actorType: RecordChangeActorType;
+  actorUserId: string | null;
+  actorAgentId: string | null;
+  actorRunId: string | null;
+  actorLabel: string | null;
+  changes: RecordChangeEntryDiff[];
+  documentRevisionId: string | null;
+  documentRevisionNumber: number | null;
+  createdAt: string;
+  relatedRecordTitles?: Record<string, RecordHistoryRelatedRecordTitle>;
+}
+
+export interface ListRecordHistoryResponse {
+  entries: RecordHistoryEntry[];
+  nextCursor: string | null;
+}
