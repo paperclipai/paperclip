@@ -63,5 +63,6 @@ export const workspaceOperations = pgTable(
       table.issueId,
       table.startedAt,
     ),
+    statusIdIdx: index("workspace_operations_status_id_idx").on(table.status, table.id).concurrently(),
   }),
 );

@@ -140,5 +140,9 @@ export const agentWakeupRequests = pgTable(
         sql`${table.requestedByActorType} = 'system' AND ${table.requestedByActorId} LIKE 'native-status-wake-dispatch:%'`,
       )
       .concurrently(),
+    coalescedIntoIdx: index("agent_wakeup_requests_coalesced_into_idx")
+      .on(table.companyId, sql`(${table.payload} ->> 'coalescedIntoWakeupRequestId')`)
+      .where(sql`(${table.payload} ->> 'coalescedIntoWakeupRequestId') IS NOT NULL`)
+      .concurrently(),
   }),
 );
