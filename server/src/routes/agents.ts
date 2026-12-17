@@ -1368,10 +1368,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
   }
 
   async function buildAgentAccessState(agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
-    const membership = await access.getMembership(agent.companyId, "agent", agent.id);
-    const grants = membership
-      ? await access.listPrincipalGrants(agent.companyId, "agent", agent.id)
-      : [];
+    const [membership, rawGrants] = await Promise.all([
+      access.getMembership(agent.companyId, "agent", agent.id),
+      access.listPrincipalGrants(agent.companyId, "agent", agent.id),
+    ]);
+    const grants = membership ? rawGrants : [];
     const hasExplicitTaskAssignGrant = grants.some((grant) => grant.permissionKey === "tasks:assign");
 
     if (agent.role === "ceo") {
@@ -2179,6 +2180,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return null;
   }
 
+  const resolvedAgentScopeByRequest = new WeakMap<Request, { id: string; companyId: string }>();
+
   async function normalizeAgentReference(req: Request, rawId: string): Promise<string> {
     const raw = rawId.trim();
     if (isUuidLike(raw)) return raw;
@@ -2195,6 +2198,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!resolved.agent) {
       throw notFound("Agent not found");
     }
+    resolvedAgentScopeByRequest.set(req, {
+      id: resolved.agent.id,
+      companyId: resolved.agent.companyId,
+    });
     return resolved.agent.id;
   }
 
@@ -4629,30 +4636,42 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   router.get("/agents/:id/activity-summary", async (req, res) => {
     assertAuthenticated(req);
-    const agent = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
-    if (!agent || !(await assertAgentReadAllowed(req, res, agent))) return;
-    const scopeDecision = await access.decide({
-      actor: req.actor,
-      action: "company_scope:read",
-      resource: { type: "company", companyId: agent.companyId },
-    });
-    if (!scopeDecision.allowed) {
-      res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
-      return;
-    }
+    const id = req.params.id as string;
+    const cachedScope = resolvedAgentScopeByRequest.get(req);
+    const scopePromise = cachedScope && cachedScope.id === id
+      ? Promise.resolve(cachedScope)
+      : typeof svc.getScopeById === "function"
+        ? svc.getScopeById(id)
+        : svc.getById(id);
+    const agent = await getAccessibleResource(req, res, scopePromise, "Agent not found");
+    if (!agent) return;
 
     const parsedQuery = agentActivitySummaryQuerySchema.safeParse({
       since: req.query.since,
       cap: req.query.cap,
     });
+    const [readDecision, scopeDecision, readCondition, skillCondition] = await Promise.all([
+      decideAgentRead(req, agent),
+      access.decide({
+        actor: req.actor,
+        action: "company_scope:read",
+        resource: { type: "company", companyId: agent.companyId },
+      }),
+      parsedQuery.success ? issueReadSqlCondition(db, req.actor) : Promise.resolve(undefined),
+      parsedQuery.success ? skillAccessService(db).activityCondition(agent.companyId) : Promise.resolve(undefined),
+    ]);
+    if (!readDecision.allowed) {
+      res.status(403).json({ error: "Agent is outside this actor's authorization boundary" });
+      return;
+    }
+    if (!scopeDecision.allowed) {
+      res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
+      return;
+    }
     if (!parsedQuery.success) {
       throw badRequest("Invalid activity summary query", parsedQuery.error.issues);
     }
 
-    const [readCondition, skillCondition] = await Promise.all([
-      issueReadSqlCondition(db, req.actor),
-      skillAccessService(db).activityCondition(agent.companyId),
-    ]);
     const summary = await countAgentActivitySince(db, {
       companyId: agent.companyId,
       agentId: agent.id,
