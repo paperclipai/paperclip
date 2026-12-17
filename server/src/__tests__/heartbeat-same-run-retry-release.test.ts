@@ -13,6 +13,7 @@ import { NativeWorkspaceFinalizationBusyError } from "../services/native-runtime
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
 import { sameRunResumeClaimEntry } from "../services/native-runtime/scheduled-resume-continuation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { automaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { reconcileRetainedWorkspaces } from "../services/workspace-recovery.js";
 import { hasRequiredWorkspaceRecovery } from "../services/workspace-restore-recovery-state.js";
@@ -135,6 +136,8 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
       .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
     expect(notices.some(notice => notice.nextAction?.includes("Press Retry"))).toBe(true);
 
+    const pacing = automaticFollowUpPacing(f.db);
+    while (!pacing.heldUntil(new Date())) pacing.record(new Date());
     const receipt = await requestTaskRetry({ db: f.db, companyId, issueId: f.issueId, actorId: userId, actorSource: "session",
       idempotencyKey: randomUUID(), observedRunId: successors[0]!.id });
     expect(receipt).toMatchObject({ accepted: true });
@@ -142,6 +145,7 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
     expect(backendFactory).toHaveBeenCalledTimes(1);
+    pacing.clear();
   }, 90_000);
 
   async function leasedWorkspace(f: Awaited<ReturnType<typeof fixture.seedRun>>) {
@@ -178,10 +182,10 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
     const f = await interruptedRetry(`SAME-RUN-RETRY-SAVED-FILES-${phase.replace("_", "-").toUpperCase()}`);
     const workspace = await leasedWorkspace(f);
     if (phase === "workspace_selection") await workspace.prepare();
-    const followUpFiles: Array<{ runId: string; cwd: string; saved: boolean }> = [];
+    const followUpFiles: Array<{ runId: string; cwd: string | null; saved: boolean }> = [];
     const heartbeat = heartbeatService(f.db, { nativeSessionBackendFactory: execution => {
       if (execution.binding.issueId === f.issueId) followUpFiles.push({ runId: execution.binding.runId, cwd: execution.workspace.cwd,
-        saved: existsSync(path.join(execution.workspace.cwd, "saved.txt")) });
+        saved: existsSync(path.join(execution.workspace.cwd ?? "", "saved.txt")) });
       throw new Error("Provider session requested");
     } });
     try {
@@ -218,10 +222,10 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
     const f = await interruptedRetry(`SAME-RUN-RETRY-SAVE-FAILURE-${phase.replace("_", "-").toUpperCase()}`);
     const workspace = await leasedWorkspace(f);
     if (phase === "workspace_selection") await workspace.prepare();
-    const followUps: Array<{ cwd: string; saved: boolean }> = [];
+    const followUps: Array<{ cwd: string | null; saved: boolean }> = [];
     const heartbeat = heartbeatService(f.db, { nativeSessionBackendFactory: execution => {
       if (execution.binding.issueId === f.issueId) followUps.push({ cwd: execution.workspace.cwd,
-        saved: existsSync(path.join(execution.workspace.cwd, "saved.txt")) });
+        saved: existsSync(path.join(execution.workspace.cwd ?? "", "saved.txt")) });
       throw new Error("Provider session requested");
     } });
     await f.db.execute(sql.raw(`create function reject_workspace_record() returns trigger language plpgsql as $$
@@ -273,7 +277,8 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
         if (phase === "run_output") await workspace.prepare();
         stop = heartbeat.cancelRun(f.runId, "Cancelled by a user", { cancellationRequestId: randomUUID(),
           cancellationRequestedByUserId: f.userId, resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
-        await Promise.race([stop, new Promise(resolve => setTimeout(resolve, 2_000))]);
+        await vi.waitFor(async () => expect((await readOutcome(f)).run.resultJson?.executionCancellation)
+          .toMatchObject({ state: expect.any(String) }), { timeout: 15_000, interval: 20 });
       } };
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await heartbeat.drainActiveRunExecutions();

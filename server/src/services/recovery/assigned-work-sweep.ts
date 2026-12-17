@@ -689,10 +689,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // sweep reports it and repairs only blocks that have no hold at all, so
     if (issue.status === "blocked" && facts.activeRecoveryAction && !facts.activeRecoveryAction.continuedBySweep) {
       const behindRefusedRun = facts.latestRun?.status === "cancelled" && facts.latestRun.errorCode === "execution_reconciliation_required";
-      const deferred = behindRefusedRun ? pacing.heldUntil(at) : null;
-      if (deferred) return { verdict, outcome: "deferred_rate_limit", retryAt: deferred };
-      const refused = behindRefusedRun ? await continueFromSavedWork(issue, facts, at) : null;
-      if (refused?.kind === "continued") pacing.record(at);
+      const pace = behindRefusedRun ? pacing.reserve(at) : null;
+      if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+      let refused: Awaited<ReturnType<typeof continueFromSavedWork>> = null;
+      try {
+        if (pace) refused = await continueFromSavedWork(issue, facts, at);
+      } finally {
+        if (refused?.kind !== "continued") pace?.release();
+      }
       if (refused?.kind === "continued" || refused?.kind === "already_continued") return { verdict, outcome: "repaired", retryAt: null };
       if (refused?.kind === "backoff" || refused?.kind === "exact_recovery_pending")
         return { verdict, outcome: refused.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: refused.retryAt };
@@ -733,15 +737,19 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       ...(refusals.count ? { message: CONTINUATION_REFUSED_AGAIN_MESSAGE } : {}) };
     // A small process-wide budget keeps a post-deploy backlog from starting
     // hundreds of runs at once. Deferred tasks come back on their deadline.
-    const budgetDeferral = pacing.heldUntil(at);
-    if (budgetDeferral) return { verdict, outcome: "deferred_rate_limit", retryAt: budgetDeferral };
-    const heldUntil = facts.latestRun
-      ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
-    if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
-    const claimed = await claimContinuation(issue, at);
+    const pace = pacing.reserve(at);
+    if (pace.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+    let claimed: Awaited<ReturnType<typeof claimContinuation>> | null = null;
+    try {
+      const heldUntil = facts.latestRun
+        ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
+      if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
+      claimed = await claimContinuation(issue, at);
+    } finally {
+      if (claimed?.kind !== "claimed") pace.release();
+    }
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
-    pacing.record(at);
     if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal, refusals.count, at);
     // A block that interrupted a review goes back to review; the review's own
     // recovery wakes its participant. No agent work starts from here.

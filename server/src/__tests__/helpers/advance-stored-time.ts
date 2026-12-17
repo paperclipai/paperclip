@@ -13,10 +13,11 @@ export async function advanceStoredTime(db: Db, ms: number) {
   const columns = [...await db.execute<{ table: string; column: string }>(sql`select c.table_name as table, c.column_name as column
     from information_schema.columns c join information_schema.tables t on t.table_name = c.table_name and t.table_schema = c.table_schema
     where c.table_schema = 'public' and t.table_type = 'BASE TABLE' and c.data_type = 'timestamp with time zone' and c.is_generated = 'NEVER'`)];
-  const tables = Map.groupBy(columns, entry => entry.table);
+  const tables = new Map<string, string[]>();
+  for (const { table, column } of columns) tables.set(table, [...tables.get(table) ?? [], column]);
   await db.transaction(async tx => {
     await tx.execute(sql`set local session_replication_role = replica`);
-    for (const [table, entries] of tables) await tx.execute(sql.raw(`update "${table}" set ${entries.map(({ column }) =>
+    for (const [table, names] of tables) await tx.execute(sql.raw(`update "${table}" set ${names.map(column =>
       `"${column}" = "${column}" - interval '${ms} milliseconds'`).join(", ")}`));
     for (const row of await tx.select().from(environmentLeases))
       await tx.update(environmentLeases).set({ metadata: earlier(row.metadata, ms) as typeof row.metadata, updatedAt: row.updatedAt }).where(eq(environmentLeases.id, row.id));
