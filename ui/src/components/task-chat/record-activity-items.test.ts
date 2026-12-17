@@ -773,4 +773,216 @@ describe("record-activity-items", () => {
       expect(tableItems[0].presentation.rows[1]?.cells.channels?.text).toBe("LinkedIn");
     }
   });
+
+  it("formats unresolved multi_select option IDs consistently across summary, table, and diffs", () => {
+    const baseDb = dbs.get(DB_DELIVERABLES_ID)!;
+    const dbWithMultiSelect: RecordDatabaseDetail = {
+      ...baseDb,
+      columns: [
+        ...baseDb.columns,
+        {
+          id: "col-channels",
+          companyId: "co-1",
+          databaseId: DB_DELIVERABLES_ID,
+          key: "channels",
+          name: "Channels",
+          description: null,
+          kind: "multi_select",
+          required: false,
+          position: 4,
+          config: {
+            options: [{ id: "opt-x", key: "x", label: "X / Twitter" }],
+          },
+          relationTargetDatabaseId: null,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: false,
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+    };
+    const rec1 = makeRecord({
+      id: "rec-ms-unresolved-1",
+      title: "Mixed Option Post",
+      databaseId: DB_DELIVERABLES_ID,
+      properties: { channels: ["opt-x", "opt-legacy"] },
+    });
+    const rec2 = makeRecord({
+      id: "rec-ms-unresolved-2",
+      title: "Legacy Option Post",
+      databaseId: DB_DELIVERABLES_ID,
+      properties: { channels: ["opt-legacy"] },
+    });
+
+    const singleItems = buildRecordActivityItems(
+      [makeEvent({ id: "evt-ms-u1", entityId: rec1.id, details: { databaseId: DB_DELIVERABLES_ID } })],
+      new Map([[rec1.id, rec1]]),
+      new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
+    );
+    expect(singleItems[0]?.presentation.variant).toBe("single");
+    if (singleItems[0]?.presentation.variant === "single") {
+      const prop = singleItems[0].presentation.record.properties.find((p) => p.key === "channels");
+      expect(prop?.value).toBe("X / Twitter, opt-legacy");
+    }
+
+    const updatedItems = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-ms-u2",
+          action: "record.updated",
+          entityId: rec1.id,
+          details: { databaseId: DB_DELIVERABLES_ID, propertyKeys: ["channels"] },
+        }),
+      ],
+      new Map([[rec1.id, rec1]]),
+      new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
+    );
+    if (updatedItems[0]?.presentation.variant === "updated") {
+      expect(updatedItems[0].presentation.diffs[0]?.after?.text).toBe("X / Twitter, opt-legacy");
+    }
+
+    const tableItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-ms-t1", entityId: rec1.id, details: { databaseId: DB_DELIVERABLES_ID } }),
+        makeEvent({ id: "evt-ms-t2", entityId: rec2.id, details: { databaseId: DB_DELIVERABLES_ID } }),
+      ],
+      new Map([
+        [rec1.id, rec1],
+        [rec2.id, rec2],
+      ]),
+      new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
+    );
+    if (tableItems[0]?.presentation.variant === "table") {
+      expect(tableItems[0].presentation.rows[0]?.cells.channels?.text).toBe("X / Twitter, opt-legacy");
+      expect(tableItems[0].presentation.rows[1]?.cells.channels?.text).toBe("opt-legacy");
+    }
+  });
+
+  it("emits a companion restricted notice alongside readable records in a mixed readable + restricted burst", () => {
+    const visibleRec = makeRecord({
+      id: "rec-open-1",
+      title: "Public Launch Post",
+      databaseId: DB_DELIVERABLES_ID,
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-open-1",
+          entityId: visibleRec.id,
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-secret-1",
+          entityId: "rec-secret-1",
+          createdAt: new Date("2026-12-16T01:00:05.000Z"),
+          details: { databaseId: "db-secret", databasePath: "finance/budgets", redacted: true },
+        }),
+      ],
+      new Map([[visibleRec.id, visibleRec]]),
+      dbs,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("single");
+    expect(items[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "redacted",
+        notice: expect.objectContaining({
+          kind: "redacted",
+          databasePath: "Restricted database",
+          message: "Restricted record",
+        }),
+      }),
+    ]);
+    expect(JSON.stringify(items)).not.toContain("finance/budgets");
+  });
+
+  it("preserves both omitted limited-preview records and failed Retry state in a mixed failed + omitted burst", () => {
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-omitted-1",
+          entityId: "rec-omitted-1",
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-failed-1",
+          entityId: "rec-failed-1",
+          createdAt: new Date("2026-12-16T01:00:05.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+      ],
+      new Map(),
+      dbs,
+      new Set(),
+      new Set(),
+      {
+        failedRecordErrors: new Map([["rec-failed-1", "Gateway timeout"]]),
+        omittedRecordIds: new Set(["rec-omitted-1"]),
+      },
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("bulk");
+    if (items[0]?.presentation.variant === "bulk") {
+      expect(items[0].presentation.groups).toHaveLength(1);
+      expect(items[0].presentation.groups[0]?.totalCount).toBe(1);
+      expect(items[0].presentation.groups[0]?.rows).toHaveLength(0);
+    }
+    expect(items[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "error",
+        recordIds: ["rec-failed-1"],
+        notice: expect.objectContaining({
+          kind: "error",
+          detail: "Gateway timeout",
+        }),
+      }),
+    ]);
+  });
+
+  it("preserves readable records alongside an error Retry notice in a mixed hydrated + failed burst", () => {
+    const visibleRec = makeRecord({
+      id: "rec-ok-1",
+      title: "Loaded Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-ok-1",
+          entityId: visibleRec.id,
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-err-1",
+          entityId: "rec-err-1",
+          createdAt: new Date("2026-12-16T01:00:05.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+      ],
+      new Map([[visibleRec.id, visibleRec]]),
+      dbs,
+      new Set(),
+      new Set(),
+      {
+        failedRecordErrors: new Map([["rec-err-1", "Temporary 503 error"]]),
+      },
+    );
+    expect(items).toHaveLength(1);
+    // Primary card reflects only the 1 readable record (not falsely counting the failed one).
+    expect(items[0]?.presentation.variant).toBe("single");
+    if (items[0]?.presentation.variant === "single") {
+      expect(items[0].presentation.record.id).toBe("rec-ok-1");
+    }
+    expect(items[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "error",
+        recordIds: ["rec-err-1"],
+        notice: expect.objectContaining({
+          kind: "error",
+          detail: "Temporary 503 error",
+        }),
+      }),
+    ]);
+  });
 });

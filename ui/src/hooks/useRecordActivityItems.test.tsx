@@ -518,4 +518,85 @@ describe("useRecordActivityItems", () => {
     }
     expect(latestItems[1]?.presentation.variant).toBe("table");
   });
+
+  it("keeps readable records visible alongside Retry error and restricted notices in a mixed burst and recovers on refetch", async () => {
+    const events = [
+      makeEvent("evt-mix-ok", "rec-mix-ok", 0),
+      makeEvent("evt-mix-err", "rec-mix-err", 100),
+      makeEvent("evt-mix-403", "rec-mix-403", 200),
+    ];
+
+    let failTemp = true;
+    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+    vi.mocked(recordsApi.getRecord).mockImplementation(async (_companyId, recordId) => {
+      if (recordId === "rec-mix-403") {
+        throw new ApiError("Forbidden", 403, null);
+      }
+      if (recordId === "rec-mix-err" && failTemp) {
+        throw new ApiError("Service Unavailable", 503, null);
+      }
+      return makeRecord(recordId, `Loaded ${recordId}`);
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems(events, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+    if (latestItems[0]?.presentation.variant === "single") {
+      expect(latestItems[0].presentation.record.id).toBe("rec-mix-ok");
+    }
+    expect(latestItems[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "error",
+        recordIds: ["rec-mix-err"],
+      }),
+      expect.objectContaining({
+        variant: "redacted",
+        notice: expect.objectContaining({
+          kind: "redacted",
+          databasePath: "Restricted database",
+        }),
+      }),
+    ]);
+
+    // Simulate clicking Retry on the failed record.
+    failTemp = false;
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.records.detail(COMPANY_ID, "rec-mix-err"),
+      });
+    });
+    await flushMicrotasks(10);
+
+    // Recovered record joins the readable table; restricted notice stays without leaking details.
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("table");
+    if (latestItems[0]?.presentation.variant === "table") {
+      expect(latestItems[0].presentation.totalCount).toBe(2);
+      expect(latestItems[0].presentation.rows.map((r) => r.id)).toEqual([
+        "rec-mix-ok",
+        "rec-mix-err",
+      ]);
+    }
+    expect(latestItems[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "redacted",
+      }),
+    ]);
+  });
 });
