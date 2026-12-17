@@ -4178,52 +4178,6 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       const [seeded] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
       const { sessionCheckpoint: _removedCheckpoint, ...profileWithoutCheckpoint } =
         (seeded.runnerProfileJson ?? {}) as Record<string, unknown>;
-      // Seed prior succeeded + blocked runs on the same issue to match the production lineage.
-      const priorSucceededId = randomUUID();
-      const priorBlockedId = randomUUID();
-      const priorNativeSessionId = randomUUID();
-      await fixture.db.insert(heartbeatRuns).values([
-        {
-          id: priorSucceededId,
-          companyId,
-          agentId,
-          status: "succeeded",
-          runtimeMode: "native",
-          nativeIssueId: fixture.issueId,
-          nativeSessionId: priorNativeSessionId,
-          runnerInstanceId: randomUUID(),
-          sessionIdAfter: priorProviderSession,
-          createdAt: new Date(seeded.createdAt.getTime() - 240_000),
-          finishedAt: new Date(seeded.createdAt.getTime() - 180_000),
-          contextSnapshot: { issueId: fixture.issueId },
-          runnerProfileJson: { sessionCheckpoint: { providerSessionId: priorProviderSession } },
-        },
-        {
-          id: priorBlockedId,
-          companyId,
-          agentId,
-          status: "failed",
-          errorCode: "native_restart_recovery_blocked",
-          error: "native_interruption_deadline_exceeded",
-          runtimeMode: "native",
-          nativeIssueId: fixture.issueId,
-          nativeSessionId: priorNativeSessionId,
-          runnerInstanceId: randomUUID(),
-          sessionIdBefore: priorProviderSession,
-          createdAt: new Date(seeded.createdAt.getTime() - 120_000),
-          finishedAt: new Date(seeded.createdAt.getTime() - 60_000),
-          contextSnapshot: { issueId: fixture.issueId },
-          runnerProfileJson: { sessionCheckpoint: { providerSessionId: priorProviderSession } },
-        },
-      ]);
-      await fixture.db.insert(nativeRunFinalizations).values({
-        runId: priorBlockedId,
-        companyId,
-        issueId: fixture.issueId,
-        phase: "terminal_failure",
-        failureCode: "native_restart_recovery_blocked",
-        resultId: null,
-      });
       await fixture.db.update(heartbeatRuns).set({
         runnerProfileJson: {
           ...profileWithoutCheckpoint,

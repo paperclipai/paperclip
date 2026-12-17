@@ -4,7 +4,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { activityLog, agents, authUsers, companyMemberships, companySkillRepositorySnapshots, principalPermissionGrants, environments, environmentLeases, companies, completionContracts, costEvents, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companyMemberships, companySkillRepositorySnapshots, principalPermissionGrants, environments, environmentLeases, companies, completionContracts, costEvents, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1388,6 +1388,47 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(savedResumed.nativeSessionId).toBe(priorSessionId);
     expect(savedResumed.runnerProfileJson?.sessionCheckpoint).toBeDefined();
     expect(savedResumed.sessionIdBefore).toBe(priorProviderSession);
+
+    // Negative branches: a run that already recorded sessionIdAfter or gained
+    // provider evidence after pre-lock checks never clears sessionIdBefore.
+    const [withSessionAfter] = await db.insert(heartbeatRuns).values({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      scopeKind: "issue",
+      status: "running",
+      sessionIdBefore: priorProviderSession,
+      sessionIdAfter: "ses_already_started",
+      createdAt: new Date(run.createdAt.getTime() + 3000),
+    }).returning();
+    input.run = withSessionAfter!;
+    input.session.taskResumeSessionId = null;
+    await expect(selectHeartbeatRuntime(db, input)).resolves.toMatchObject({ selected: true });
+    expect((await read(withSessionAfter!.id)).sessionIdBefore).toBe(priorProviderSession);
+
+    const [concurrentProviderRun] = await db.insert(heartbeatRuns).values({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      scopeKind: "issue",
+      status: "running",
+      sessionIdBefore: priorProviderSession,
+      createdAt: new Date(run.createdAt.getTime() + 4000),
+    }).returning();
+    input.run = concurrentProviderRun!;
+    input.beforeNativeRuntimeSelection = async () => {
+      await db.insert(heartbeatRunEvents).values({
+        companyId: agent.companyId,
+        runId: concurrentProviderRun!.id,
+        agentId: agent.id,
+        seq: 1,
+        stream: "system",
+        level: "info",
+        eventType: "session.started",
+      });
+    };
+    await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow("native_session_bootstrap_identity_conflict");
+    expect((await read(concurrentProviderRun!.id)).sessionIdBefore).toBe(priorProviderSession);
   });
 
 });

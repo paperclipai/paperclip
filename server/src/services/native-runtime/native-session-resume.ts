@@ -478,19 +478,39 @@ export function nativeSessionIdForBootstrapPersistence(input: {
   return input.selectedSessionId;
 }
 
+/**
+ * True when initial native admission starts a fresh session (no prior
+ * checkpoint, no process/provider evidence, and no `sessionIdAfter`), so any
+ * queue-time `sessionIdBefore` from `agentTaskSessions` is stale and should be
+ * cleared. Evaluated under the run row lock with locked provider evidence.
+ */
+export function shouldClearStaleSessionIdBefore(input: {
+  run: NativeSessionBootstrapState & { sessionIdAfter: string | null };
+  restoringCheckpoint: boolean;
+  hasProviderEvents: boolean;
+}): boolean {
+  return (
+    record(input.run.runnerProfileJson).nativeExecutionInput === undefined &&
+    !input.restoringCheckpoint &&
+    input.run.sessionIdAfter === null &&
+    isUnusedNativeSessionBootstrap(input.run, input.hasProviderEvents)
+  );
+}
+
 /** Caller holds the run row lock; recheck authority after waiting for that lock. */
-export async function prepareNativeSessionBootstrapPersistence(
+export async function prepareNativeSessionAdmissionPersistence(
   db: Pick<Db, "select">,
   input: {
     run: NativeSessionBootstrapState & {
       id: string;
       nativeSessionId: string | null;
+      sessionIdAfter: string | null;
     };
     selectedSessionId: string;
     execution: NativeExecutionInput;
     restoringCheckpoint: boolean;
   },
-) {
+): Promise<{ nativeSessionId: string; clearStaleSessionIdBefore: boolean }> {
   const hasProviderEvents = (
     await nativeSessionProviderEvidence(db, [input.run.id])
   ).has(input.run.id);
@@ -510,10 +530,39 @@ export async function prepareNativeSessionBootstrapPersistence(
   ) {
     throw new Error("native_session_bootstrap_identity_conflict");
   }
-  return nativeSessionIdForBootstrapPersistence({
+  const nativeSessionId = nativeSessionIdForBootstrapPersistence({
     ...input,
     hasProviderEvents,
   });
+  return {
+    nativeSessionId,
+    clearStaleSessionIdBefore: shouldClearStaleSessionIdBefore({
+      run: input.run,
+      restoringCheckpoint: input.restoringCheckpoint,
+      hasProviderEvents,
+    }),
+  };
+}
+
+/** Caller holds the run row lock; recheck authority after waiting for that lock. */
+export async function prepareNativeSessionBootstrapPersistence(
+  db: Pick<Db, "select">,
+  input: {
+    run: NativeSessionBootstrapState & {
+      id: string;
+      nativeSessionId: string | null;
+      sessionIdAfter?: string | null;
+    };
+    selectedSessionId: string;
+    execution: NativeExecutionInput;
+    restoringCheckpoint: boolean;
+  },
+) {
+  const { nativeSessionId } = await prepareNativeSessionAdmissionPersistence(db, {
+    ...input,
+    run: { ...input.run, sessionIdAfter: input.run.sessionIdAfter ?? null },
+  });
+  return nativeSessionId;
 }
 
 /**

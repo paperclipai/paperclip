@@ -58,7 +58,7 @@ import {
   nativeCompletionSource,
   nativeImmediateObjectiveSource,
   nativeToolContractFingerprintForTarget,
-  prepareNativeSessionBootstrapPersistence,
+  prepareNativeSessionAdmissionPersistence,
   prepareNativeWorkspaceSync,
   type NativeRestartRecoveryClaim,
   rebindNativeSessionCheckpoint,
@@ -1177,27 +1177,19 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
-      const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
+      const [runtimeSkillPreservation, admissionPersistence] = await Promise.all([
         bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
           companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
           execution: (lockedProfile.nativeExecutionInput ?? nativeExecution) as NativeExecutionInput, staged: stagedRuntimeSkills,
         }),
-        measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionBootstrapPersistence(tx, {
+        measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionAdmissionPersistence(tx, {
           run: lockedRun,
           selectedSessionId: nativeSessionId,
           execution: nativeExecution!,
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         })),
       ]);
-      const clearStaleSessionIdBefore =
-        !lockedProfile.nativeExecutionInput &&
-        nativeResumeCheckpoint === null &&
-        lockedProfile.sessionCheckpoint == null &&
-        lockedRun.processPid === null &&
-        lockedRun.processGroupId === null &&
-        lockedRun.processStartedAt === null &&
-        lockedRun.sessionIdAfter === null &&
-        !nativeBootstrapHasProviderEvidence;
+      const { nativeSessionId: persistedNativeSessionId, clearStaleSessionIdBefore } = admissionPersistence;
       await Promise.all([
         measureRunPhase("runtime_selection.run_write", () => tx
           .update(heartbeatRuns)

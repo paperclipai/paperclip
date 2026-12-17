@@ -86,9 +86,11 @@ import {
   nativeToolContractFingerprintForTarget,
   nativeSessionIdForBootstrapPersistence,
   nativeSessionProviderEvidence,
+  prepareNativeSessionAdmissionPersistence,
   prepareNativeSessionBootstrapPersistence,
   rebindNativeSessionCheckpoint,
   selectNativeSessionResumeRun,
+  shouldClearStaleSessionIdBefore,
 } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -2387,6 +2389,62 @@ describe("rebindNativeSessionCheckpoint", () => {
         hasProviderEvents: true,
       }),
     ).toBe(normalizedSessionId);
+  });
+
+  it("clears stale sessionIdBefore only on initial unused fresh-session admission", async () => {
+    const unused = {
+      id: currentRunId,
+      nativeSessionId: normalizedSessionId,
+      processPid: null,
+      processGroupId: null,
+      processStartedAt: null,
+      sessionIdAfter: null,
+      runnerProfileJson: {},
+    };
+    expect(shouldClearStaleSessionIdBefore({ run: unused, restoringCheckpoint: false, hasProviderEvents: false })).toBe(true);
+    for (const [label, patch, extra] of [
+      ["restoring checkpoint", {}, { restoringCheckpoint: true, hasProviderEvents: false }],
+      ["provider events exist", {}, { restoringCheckpoint: false, hasProviderEvents: true }],
+      ["sessionIdAfter recorded", { sessionIdAfter: "ses_started" }, { restoringCheckpoint: false, hasProviderEvents: false }],
+      ["processPid recorded", { processPid: 123 }, { restoringCheckpoint: false, hasProviderEvents: false }],
+      ["processGroupId recorded", { processGroupId: 123 }, { restoringCheckpoint: false, hasProviderEvents: false }],
+      ["processStartedAt recorded", { processStartedAt: new Date() }, { restoringCheckpoint: false, hasProviderEvents: false }],
+      ["sessionCheckpoint present", { runnerProfileJson: { sessionCheckpoint: {} } }, { restoringCheckpoint: false, hasProviderEvents: false }],
+      ["nativeExecutionInput persisted", { runnerProfileJson: { nativeExecutionInput: {} } }, { restoringCheckpoint: false, hasProviderEvents: false }],
+    ] as const) {
+      expect(
+        shouldClearStaleSessionIdBefore({ run: { ...unused, ...patch }, ...extra }),
+        label,
+      ).toBe(false);
+    }
+
+    const fakeDb = (rows: Array<{ runId: string }>) =>
+      ({
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              groupBy: async () => rows,
+            }),
+          }),
+        }),
+      }) as never;
+    const currentExecution = execution(currentRunId);
+    await expect(
+      prepareNativeSessionAdmissionPersistence(fakeDb([]), {
+        run: unused,
+        selectedSessionId: normalizedSessionId,
+        execution: currentExecution,
+        restoringCheckpoint: false,
+      }),
+    ).resolves.toEqual({ nativeSessionId: normalizedSessionId, clearStaleSessionIdBefore: true });
+    await expect(
+      prepareNativeSessionAdmissionPersistence(fakeDb([{ runId: currentRunId }]), {
+        run: unused,
+        selectedSessionId: normalizedSessionId,
+        execution: currentExecution,
+        restoringCheckpoint: false,
+      }),
+    ).resolves.toEqual({ nativeSessionId: normalizedSessionId, clearStaleSessionIdBefore: false });
   });
 
   it("recovers the latest exact checkpoint past only unused bootstrap failures", () => {
