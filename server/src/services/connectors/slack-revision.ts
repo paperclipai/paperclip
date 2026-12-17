@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   chatEndpointResources,
   chatIdentityLinks,
@@ -54,7 +54,6 @@ export async function slackAuthorizationRevision(
         id: chatIdentityLinks.id,
         status: chatIdentityLinks.status,
         user: chatIdentityLinks.paperclipUserId,
-        updatedAt: chatIdentityLinks.updatedAt,
       })
       .from(chatIdentityLinks)
       .where(
@@ -68,7 +67,7 @@ export async function slackAuthorizationRevision(
       .select({
         id: connectionGrants.id,
         status: connectionGrants.status,
-        updatedAt: connectionGrants.updatedAt,
+        kind: connectionGrants.kind,
       })
       .from(connectionGrants)
       .where(
@@ -93,7 +92,15 @@ export async function slackAuthorizationRevision(
         ),
       ),
     db
-      .select(getTableColumns(toolPolicies))
+      .select({
+        id: toolPolicies.id,
+        policyType: toolPolicies.policyType,
+        priority: toolPolicies.priority,
+        enabled: toolPolicies.enabled,
+        selectors: toolPolicies.selectors,
+        conditions: toolPolicies.conditions,
+        config: toolPolicies.config,
+      })
       .from(toolPolicies)
       .where(
         and(
@@ -103,7 +110,12 @@ export async function slackAuthorizationRevision(
         ),
       ),
     db
-      .select(getTableColumns(toolProfiles))
+      .select({
+        id: toolProfiles.id,
+        profileKey: toolProfiles.profileKey,
+        status: toolProfiles.status,
+        defaultAction: toolProfiles.defaultAction,
+      })
       .from(toolProfiles)
       .where(
         and(
@@ -112,7 +124,18 @@ export async function slackAuthorizationRevision(
         ),
       ),
     db
-      .select(getTableColumns(toolProfileEntries))
+      .select({
+        id: toolProfileEntries.id,
+        profileId: toolProfileEntries.profileId,
+        selectorType: toolProfileEntries.selectorType,
+        effect: toolProfileEntries.effect,
+        applicationId: toolProfileEntries.applicationId,
+        connectionId: toolProfileEntries.connectionId,
+        catalogEntryId: toolProfileEntries.catalogEntryId,
+        toolName: toolProfileEntries.toolName,
+        riskLevel: toolProfileEntries.riskLevel,
+        conditions: toolProfileEntries.conditions,
+      })
       .from(toolProfileEntries)
       .where(
         and(
@@ -122,7 +145,13 @@ export async function slackAuthorizationRevision(
         ),
       ),
     db
-      .select(getTableColumns(toolProfileBindings))
+      .select({
+        id: toolProfileBindings.id,
+        profileId: toolProfileBindings.profileId,
+        targetType: toolProfileBindings.targetType,
+        targetId: toolProfileBindings.targetId,
+        priority: toolProfileBindings.priority,
+      })
       .from(toolProfileBindings)
       .where(
         and(
