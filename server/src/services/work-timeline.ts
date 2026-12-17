@@ -588,7 +588,7 @@ export function workTimelineService(db: Db) {
         ),
       async () => {
         const fromIso = from.toISOString();
-        const startedBeforeWindow = sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) < ${fromIso}::timestamptz`;
+        const createdOrStartedBeforeWindow = sql`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz)`;
         const [inWindowPairs, straddlingRuns] = await Promise.all([
           db
             .select({ runId: activityLog.runId, issueId: activityLog.entityId })
@@ -605,8 +605,8 @@ export function workTimelineService(db: Db) {
             )
             .groupBy(activityLog.runId, activityLog.entityId),
           unionAll(
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, startedBeforeWindow)),
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(liveRunArm, startedBeforeWindow)),
+            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, createdOrStartedBeforeWindow)),
+            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(liveRunArm, createdOrStartedBeforeWindow)),
           ),
         ]);
         const straddlingRunIds = maybeUuidList(straddlingRuns.map((row) => row.runId));
@@ -618,7 +618,7 @@ export function workTimelineService(db: Db) {
               and(
                 eq(activityLog.companyId, input.companyId),
                 eq(activityLog.entityType, "issue"),
-                inArray(activityLog.runId, straddlingRunIds),
+                sql`${activityLog.runId} = any(${sql.param(straddlingRunIds)}::uuid[])`,
                 inArray(activityLog.entityId, readableIssueIds),
               ),
             )
@@ -644,7 +644,7 @@ export function workTimelineService(db: Db) {
           .where(
             and(
               eq(heartbeatRuns.companyId, input.companyId),
-              inArray(heartbeatRuns.id, runIds),
+              sql`${heartbeatRuns.id} = any(${sql.param(runIds)}::uuid[])`,
               runOverlapsWindow(from, to),
             ),
           );

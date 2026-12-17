@@ -530,6 +530,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const liveContextRunId = randomUUID();
     const unfinishedOtherContextRunId = randomUUID();
     const finishedActivityRunId = randomUUID();
+    const queuedBeforeWindowActivityRunId = randomUUID();
     const liveActivityRunId = randomUUID();
 
     await db.insert(issues).values([
@@ -634,6 +635,18 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         contextSnapshot: {},
       },
       {
+        id: queuedBeforeWindowActivityRunId,
+        companyId,
+        agentId: agentAId,
+        status: "succeeded",
+        invocationSource: "on_demand",
+        startedAt: new Date("2026-03-01T00:05:00Z"),
+        finishedAt: new Date("2026-03-01T00:15:00Z"),
+        createdAt: new Date("2026-02-28T23:50:00Z"),
+        updatedAt: new Date("2026-03-01T00:15:00Z"),
+        contextSnapshot: {},
+      },
+      {
         id: liveActivityRunId,
         companyId,
         agentId: agentAId,
@@ -663,6 +676,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
       // Duplicate pre-window activity rows for a long-running run finishing inside [from, to]
       { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: finishedActivityRunId, createdAt: new Date("2026-02-20T00:05:00Z") },
       { companyId, actorType: "agent", actorId: agentAId, action: "issue.comment_added", entityType: "issue", entityId: issueId, agentId: agentAId, runId: finishedActivityRunId, createdAt: new Date("2026-02-20T00:06:00Z") },
+      { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: queuedBeforeWindowActivityRunId, createdAt: new Date("2026-02-28T23:55:00Z") },
       { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: liveActivityRunId, createdAt: new Date("2026-03-01T14:01:00Z") },
     ]);
     await db.execute(sql`analyze heartbeat_runs`);
@@ -689,6 +703,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         liveContextRunId,
         unfinishedOtherContextRunId,
         finishedActivityRunId,
+        queuedBeforeWindowActivityRunId,
         liveActivityRunId,
       ]),
     );
@@ -717,7 +732,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
       (entry) =>
         entry.query.includes('"activity_log"')
         && !entry.query.includes('"heartbeat_runs"')
-        && /"activity_log"\."run_id"\s+in\s*\(/i.test(entry.query),
+        && /"activity_log"\."run_id"\s*=\s*any\(/i.test(entry.query),
     );
     const activityRunsPkQuery = queries.find(
       (entry) =>
@@ -738,7 +753,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityPairsQuery!.query).toMatch(/"activity_log"\."entity_id"\s+in\s*\(/i);
     expect(activityPairsQuery!.query).toMatch(/"activity_log"\."created_at"\s*>=/i);
     expect(activityRunsPkQuery!.query).not.toMatch(/group by/i);
-    expect(activityRunsPkQuery!.query).toMatch(/"heartbeat_runs"\."id"\s+in\s*\(/i);
+    expect(activityRunsPkQuery!.query).toMatch(/"heartbeat_runs"\."id"\s*=\s*any\(/i);
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
     const measurePlan = async (captured: { query: string; parameters: unknown[] }) => {
