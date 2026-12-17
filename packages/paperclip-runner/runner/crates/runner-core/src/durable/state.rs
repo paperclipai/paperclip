@@ -4,8 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -1138,9 +1137,21 @@ fn canonical_json(value: &Value) -> String {
     }
 }
 
+type StateDigest = [u8; 32];
+
+fn state_digest(bytes: &[u8]) -> StateDigest {
+    Sha256::digest(bytes).into()
+}
+
+fn lock_digest(digest: &Mutex<Option<StateDigest>>) -> MutexGuard<'_, Option<StateDigest>> {
+    digest.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone, Debug)]
 pub struct DurableStateStore {
     path: PathBuf,
+    /// Content this process last read from or wrote to `path`.
+    owned: Arc<Mutex<Option<StateDigest>>>,
     #[cfg(test)]
     saves: Arc<AtomicUsize>,
 }
@@ -1175,6 +1186,7 @@ impl DurableStateStore {
         verify_private_directory(state_dir)?;
         Ok(Self {
             path: state_dir.join(STATE_FILE),
+            owned: Arc::default(),
             #[cfg(test)]
             saves: Arc::default(),
         })
@@ -1235,6 +1247,7 @@ impl DurableStateStore {
         })?;
         let has_legacy_command_journal = state.has_legacy_command_journal();
         validate_binding(&state, config, has_legacy_command_journal)?;
+        *lock_digest(&self.owned) = Some(state_digest(&bytes));
         let mut changed = false;
         if has_legacy_command_journal {
             state.compact_legacy_command_journal();
@@ -1258,30 +1271,54 @@ impl DurableStateStore {
     /// Notes why the Runner ended with an error. Its stderr does not reach the
     /// controller on every host; the saved state does. Best effort: the error
     /// itself is what the caller reports.
+    ///
+    /// No lock keeps another Runner out of this directory, and a Runner can end
+    /// because another one replaced it. So the note goes only onto the exact
+    /// bytes this Runner last read or wrote, and never onto a warm transition,
+    /// whose bytes its recovery fingerprints.
     pub(crate) fn record_exit_reason(&self, error: &DurableRunnerError) {
-        let mut bytes = Vec::new();
-        let Ok(mut file) = open_private_regular_file(&self.path) else {
+        let Some(owned) = *lock_digest(&self.owned) else {
             return;
         };
-        if file.read_to_end(&mut bytes).is_err() {
+        let Some(bytes) = self.read_if_owned(&owned) else {
             return;
-        }
+        };
         let Ok(mut state) = serde_json::from_slice::<DurableState>(&bytes) else {
             return;
         };
-        let reason = redact_text(&error.to_string());
-        if state
-            .diagnostics
-            .last()
-            .is_some_and(|last| last.ends_with(&reason))
-        {
+        if state.warm_transition.is_some() {
             return;
         }
         state.record_diagnostic(format!("runner stopped after an error: {error}"));
-        let _ = self.save(&state);
+        let _ = self.replace(&state, Some(&owned));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_over_owned(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        let owned = (*lock_digest(&self.owned)).expect("the store read or wrote a state");
+        self.replace(state, Some(&owned))
+    }
+
+    fn read_if_owned(&self, owned: &StateDigest) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_private_regular_file(&self.path)
+            .ok()?
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (state_digest(&bytes) == *owned).then_some(bytes)
     }
 
     pub fn save(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        self.replace(state, None)
+    }
+
+    /// With `only_over`, replaces the saved state only while it still has that
+    /// content.
+    fn replace(
+        &self,
+        state: &DurableState,
+        only_over: Option<&StateDigest>,
+    ) -> Result<(), DurableRunnerError> {
         let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
             DurableRunnerError::invalid(format!("failed to serialize durable state: {error}"))
         })?;
@@ -1298,11 +1335,17 @@ impl DurableStateStore {
                     DurableRunnerError::invalid(format!("failed to commit durable state: {error}"))
                 })?;
             drop(file);
+            if only_over.is_some_and(|owned| self.read_if_owned(owned).is_none()) {
+                return Err(DurableRunnerError::invalid(
+                    "durable state now belongs to another writer",
+                ));
+            }
             fs::rename(&temporary, &self.path).map_err(|error| {
                 DurableRunnerError::invalid(format!(
                     "failed to atomically replace durable state: {error}"
                 ))
             })?;
+            *lock_digest(&self.owned) = Some(state_digest(&bytes));
             #[cfg(unix)]
             if let Some(parent) = self.path.parent() {
                 File::open(parent)
