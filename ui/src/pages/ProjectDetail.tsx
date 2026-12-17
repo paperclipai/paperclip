@@ -415,7 +415,6 @@ export function ProjectDetail() {
       : ["execution-workspaces", "__workspace-tab__", "disabled"],
     queryFn: () => (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(resolvedCompanyId!, { projectId: resolvedProjectId! }),
     staleTime: needsFullWorkspaceSummaries ? 0 : 30_000,
-    refetchOnWindowFocus: needsFullWorkspaceSummaries,
     enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe)),
   });
   const {

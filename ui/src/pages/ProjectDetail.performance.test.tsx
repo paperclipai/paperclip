@@ -863,7 +863,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     const summaryQuery = client.getQueryCache().find({ queryKey: summaryKey });
     expect(summaryQuery).toBeDefined();
     expect(summaryQuery?.observers[0]?.options.staleTime).toBe(30_000);
-    expect(summaryQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
+    expect(summaryQuery?.observers[0]?.options.refetchOnWindowFocus).not.toBe(false);
 
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
