@@ -1877,7 +1877,8 @@ describe("TaskChatComposer", () => {
 
   it("blocks send while a failed attachment chip remains, then sends after it is removed", async () => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
-    const onAttachImage = vi.fn().mockRejectedValue(new Error("Too large"));
+    const error = "Attachment is larger than the 10 MB limit";
+    const onAttachImage = vi.fn().mockRejectedValue(new ApiError(error, 422, { error }));
     renderComposer({
       onAdd: onAdd,
       workMode: "standard",
@@ -1887,6 +1888,13 @@ describe("TaskChatComposer", () => {
     typeText("Here is the file.");
     pasteFiles([new File(["plain"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
+
+    const alert = container.querySelector('[data-slot="attachment-description"][role="alert"]');
+    expect(alert?.textContent).toBe(error);
+    for (const action of ["Retry", "Remove"]) {
+      const button = container.querySelector(`button[aria-label="${action} notes.txt"]`);
+      expect(button?.getAttribute("aria-describedby")).toBe(alert?.id);
+    }
 
     // Text alone would enable send, but the failed chip must hold it —
     // otherwise the comment posts without the file and the error chip clears.
