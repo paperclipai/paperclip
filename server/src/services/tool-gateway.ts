@@ -73,7 +73,7 @@ import {
   GITHUB_DURABLE_PUBLICATION_TOOLS,
   githubGuestBotConnectionForSession,
   githubBotToolsForSession,
-  isGitHubRepositoryContentRead,
+  isGitHubDiffRead,
 } from "./chat-github-tools.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
 import { runIdentityContexts } from "@paperclipai/db";
@@ -11808,7 +11808,7 @@ export function createToolGatewayService(
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
         preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
-        recordFallbackSecretExfiltration: isGitHubRepositoryContentRead(tool),
+        recordFallbackSecretExfiltration: isGitHubDiffRead(tool, parameters),
       });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
@@ -14932,7 +14932,7 @@ export function createToolGatewayService(
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
           preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
-          recordFallbackSecretExfiltration: isGitHubRepositoryContentRead(tool),
+          recordFallbackSecretExfiltration: isGitHubDiffRead(tool, effectiveParameters),
         });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"
