@@ -37,7 +37,7 @@ import { defaultIssueFilterState, issueUpdatedServerBefore, readIssueUpdatedPara
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { loadTaskListView, saveTaskListView, taskListViews, taskListViewStorageKey, type TaskListView } from "@/lib/task-list-views";
-import { normalizeTaskViewKey, ORGANIZATION_SCOPED_PARAMS, taskView } from "@/lib/task-views";
+import { normalizeTaskViewKey, ORGANIZATION_SCOPED_PARAMS, taskView, writeTaskStatusParams } from "@/lib/task-views";
 import type { Issue } from "@paperclipai/shared";
 
 const pageSize = 200;
@@ -276,10 +276,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
       for (const id of patch.assignees) next.append("assignee", id);
     }
     if (patch.statuses !== undefined) {
-      next.delete("status");
-      for (const status of patch.statuses) next.append("status", status);
-      const preset = normalizeTaskViewKey(next.get("view"));
-      if (preset && !archivedView && taskView(preset).surface === "issues") next.set("view", "all");
+      writeTaskStatusParams(next, patch.statuses);
     }
     navigate({ search: next.toString(), hash: location.hash }, { replace: true });
   };

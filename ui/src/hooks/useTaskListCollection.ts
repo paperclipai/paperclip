@@ -10,7 +10,7 @@ const expanded: ReadonlySet<string> = new Set();
 
 /** Shared collection behavior for the proposed task UI. Supply accessible data;
  * this hook scopes presentation, and does not replace server authorization. */
-export function useTaskListCollection({ items, companyId, userId, viewStorageKey, initialQuery = "", query: controlledQuery, onQueryChange, view: controlledView, layout: controlledLayout, onLayoutChange, initialFilters, searchMode = "local", liveIssueIds }: {
+export function useTaskListCollection({ items, companyId, userId, viewStorageKey, initialQuery = "", query: controlledQuery, onQueryChange, initialView, view: controlledView, layout: controlledLayout, onLayoutChange, initialFilters, searchMode = "local", liveIssueIds }: {
   items: readonly TaskListItem[];
   companyId: string | null;
   userId: string | null;
@@ -19,6 +19,7 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
   query?: string;
   onQueryChange?: (query: string) => void;
   view?: TaskListView;
+  initialView?: TaskListView;
   layout?: "list" | "board";
   onLayoutChange?: (layout: "list" | "board") => void;
   initialFilters?: Partial<IssueFilterState>;
@@ -28,8 +29,8 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
 }) {
   const [queryState, setQueryState] = useState(initialQuery);
   const query = controlledQuery ?? queryState;
-  const [preference, setPreference] = useState(() => ({ key: viewStorageKey, view: loadTaskListView(viewStorageKey) }));
-  const view = controlledView ?? (preference.key === viewStorageKey ? preference.view : loadTaskListView(viewStorageKey));
+  const [preference, setPreference] = useState(() => ({ key: viewStorageKey, view: initialView ?? loadTaskListView(viewStorageKey) }));
+  const view = controlledView ?? (preference.key === viewStorageKey ? preference.view : initialView ?? loadTaskListView(viewStorageKey));
   const [layoutState, setLayoutState] = useState<"list" | "board">("list");
   const layout = controlledLayout ?? layoutState;
   const [filters, setFilters] = useState<IssueFilterState>(() => ({ ...defaultIssueFilterState, ...initialFilters }));
