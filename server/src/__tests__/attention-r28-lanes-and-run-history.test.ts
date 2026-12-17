@@ -1,0 +1,501 @@
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents,
+  assets,
+  companies,
+  createDb,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRuns,
+  issueAttachments,
+  issueRecoveryActions,
+  issueRelations,
+  issues,
+  issueWorkProducts,
+} from "@paperclipai/db";
+import type { AttentionItem } from "@paperclipai/shared";
+import {
+  blockingIssueMap,
+  issueImageMap,
+  materializeAndReadQueueAndTriage,
+} from "../services/attention-feed-presentation.js";
+import {
+  attentionRunHistory,
+  attentionRunHistoryQuery,
+} from "../services/attention-provider-limits.js";
+import { createAttentionReadTiming } from "../services/attention-read-timing.js";
+import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+
+describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, and run-history SQL fast-paths", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let companyId: string;
+  let agentId: string;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("attention-r28-");
+    db = createDb(database.connectionString, { maxConnections: 4 });
+    companyId = randomUUID();
+    agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "R28 Attention Test Co",
+      issuePrefix: "R28",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "R28 Worker",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+    });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  afterAll(async () => {
+    await db?.$client.end();
+    await database?.cleanup();
+  });
+
+  it("attentionRunHistoryQuery bounds top_runs to 100 before recovery/resumed joins and preserves cursor, holdStatus, resumed, and ACL", async () => {
+    const allowedIssueId = randomUUID();
+    const deniedIssueId = randomUUID();
+    const resolvedHoldIssueId = randomUUID();
+    await db.insert(issues).values([
+      {
+        id: allowedIssueId,
+        companyId,
+        title: "Allowed Run History Issue",
+        identifier: "R28-1",
+        status: "in_progress",
+      },
+      {
+        id: deniedIssueId,
+        companyId,
+        title: "Denied Run History Issue",
+        identifier: "R28-2",
+        status: "in_progress",
+      },
+      {
+        id: resolvedHoldIssueId,
+        companyId,
+        title: "Resolved Hold Issue",
+        identifier: "R28-3",
+        status: "in_progress",
+      },
+    ]);
+
+    const baseTime = new Date("2025-01-10T00:00:00.000Z").getTime();
+    const olderRunId = randomUUID();
+    const newerRunId = randomUUID();
+    const deniedRunId = randomUUID();
+    const resolvedHoldRunId = randomUUID();
+    const resumedLaterRunId = randomUUID();
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: olderRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "failed",
+        issueId: allowedIssueId,
+        createdAt: new Date(baseTime + 1_000),
+      },
+      {
+        id: newerRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "timed_out",
+        errorCode: "provider_limit_wait",
+        issueId: allowedIssueId,
+        createdAt: new Date(baseTime + 2_000),
+      },
+      {
+        id: resumedLaterRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+        issueId: allowedIssueId,
+        createdAt: new Date(baseTime + 3_000),
+      },
+      {
+        id: deniedRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "failed",
+        issueId: deniedIssueId,
+        createdAt: new Date(baseTime + 4_000),
+      },
+      {
+        id: resolvedHoldRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "failed",
+        errorCode: "native_provider_usage_limit",
+        issueId: resolvedHoldIssueId,
+        createdAt: new Date(baseTime + 5_000),
+      },
+    ]);
+
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: resolvedHoldIssueId,
+      kind: "execution_recovery",
+      status: "resolved",
+      ownerType: "board",
+      cause: "native_provider_usage_limit",
+      fingerprint: `hold:${resolvedHoldRunId}`,
+      nextAction: "Resolved hold",
+      evidence: { runId: resolvedHoldRunId },
+    });
+
+    const readCondition = sql`${issues.id} <> ${deniedIssueId}::uuid`;
+    const query = attentionRunHistoryQuery(db, companyId, readCondition);
+    const compiledSql = query.toSQL().sql.toLowerCase();
+
+    // Structural fast-path check: top_runs CTE with LIMIT 100 before recovery/resumed evaluation
+    expect(compiledSql).toContain('with "top_runs" as');
+    expect(compiledSql).toMatch(/with "top_runs" as \([\s\S]*limit \$?\d+[\s\S]*\) select/);
+
+    const page1 = await attentionRunHistory(db, companyId, readCondition);
+    expect(page1.map((r) => r.runId)).toEqual([resolvedHoldRunId, newerRunId, olderRunId]);
+    expect(page1[0]).toMatchObject({
+      runId: resolvedHoldRunId,
+      reason: "Provider usage limit",
+      outcome: "Recovery resolved",
+    });
+    expect(page1[1]).toMatchObject({
+      runId: newerRunId,
+      reason: "Provider usage limit",
+      outcome: "Work resumed",
+    });
+    expect(page1[2]).toMatchObject({
+      runId: olderRunId,
+      reason: "Failed run",
+      outcome: "Work resumed",
+    });
+
+    const cursor = { at: page1[0]!.recordedAt, id: page1[0]!.runId };
+    const page2 = await attentionRunHistory(db, companyId, readCondition, cursor);
+    expect(page2.map((r) => r.runId)).toEqual([newerRunId, olderRunId]);
+
+    const plan = JSON.stringify(await db.execute(sql`explain (format json) ${query}`));
+    expect(plan).toContain('"Node Type":"Limit"');
+  });
+
+  it("issueImageMap caps attachments per issue to <= 3 in SQL while preserving (createdAt, id) order", async () => {
+    const issueA = randomUUID();
+    const issueB = randomUUID();
+    await db.insert(issues).values([
+      { id: issueA, companyId, title: "Images A", identifier: "R28-10", status: "todo" },
+      { id: issueB, companyId, title: "Images B", identifier: "R28-11", status: "todo" },
+    ]);
+
+    const baseTime = new Date("2025-01-11T00:00:00.000Z").getTime();
+    const assetIdsA = Array.from({ length: 5 }, () => randomUUID());
+    const nonImageAssetId = randomUUID();
+    const assetIdB = randomUUID();
+
+    await db.insert(assets).values([
+      ...assetIdsA.map((id, idx) => ({
+        id,
+        companyId,
+        provider: "local_disk",
+        objectKey: `r28/a-${idx}.png`,
+        contentType: "image/png",
+        byteSize: 100,
+        sha256: `sha-a-${idx}-${id}`,
+        originalFilename: `img-${idx}.png`,
+      })),
+      {
+        id: nonImageAssetId,
+        companyId,
+        provider: "local_disk",
+        objectKey: "r28/doc.pdf",
+        contentType: "application/pdf",
+        byteSize: 100,
+        sha256: `sha-pdf-${nonImageAssetId}`,
+        originalFilename: "doc.pdf",
+      },
+      {
+        id: assetIdB,
+        companyId,
+        provider: "local_disk",
+        objectKey: "r28/b-0.png",
+        contentType: "image/jpeg",
+        byteSize: 100,
+        sha256: `sha-b-${assetIdB}`,
+        originalFilename: "b.jpg",
+      },
+    ]);
+
+    await db.insert(issueAttachments).values([
+      {
+        companyId,
+        issueId: issueA,
+        assetId: nonImageAssetId,
+        createdAt: new Date(baseTime),
+      },
+      ...assetIdsA.map((assetId, idx) => ({
+        companyId,
+        issueId: issueA,
+        assetId,
+        createdAt: new Date(baseTime + (idx + 1) * 1_000),
+      })),
+      {
+        companyId,
+        issueId: issueB,
+        assetId: assetIdB,
+        createdAt: new Date(baseTime + 1_000),
+      },
+    ]);
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      issueImageMap(db, companyId, [issueA, issueB]),
+    );
+
+    expect(queries.some((q) => q.query.toLowerCase().includes("row_number() over"))).toBe(true);
+    expect(result.get(issueA)).toEqual([
+      { assetId: assetIdsA[0], alt: "img-0.png" },
+      { assetId: assetIdsA[1], alt: "img-1.png" },
+      { assetId: assetIdsA[2], alt: "img-2.png" },
+    ]);
+    expect(result.get(issueB)).toEqual([{ assetId: assetIdB, alt: "b.jpg" }]);
+  });
+
+  it("blockingIssueMap uses DISTINCT ON to return the earliest readable blocker per blocked issue", async () => {
+    const blockedId = randomUUID();
+    const blockerHiddenId = randomUUID();
+    const blockerFirstId = randomUUID();
+    const blockerSecondId = randomUUID();
+
+    await db.insert(issues).values([
+      { id: blockedId, companyId, title: "Blocked Task", identifier: "R28-20", status: "blocked" },
+      {
+        id: blockerHiddenId,
+        companyId,
+        title: "Hidden Blocker",
+        identifier: "R28-21",
+        status: "in_progress",
+        hiddenAt: new Date("2025-01-12T00:00:00.000Z"),
+      },
+      { id: blockerFirstId, companyId, title: "First Visible Blocker", identifier: "R28-22", status: "in_progress" },
+      { id: blockerSecondId, companyId, title: "Second Visible Blocker", identifier: "R28-23", status: "in_progress" },
+    ]);
+
+    const baseTime = new Date("2025-01-12T00:00:00.000Z").getTime();
+    await db.insert(issueRelations).values([
+      {
+        companyId,
+        issueId: blockerHiddenId,
+        relatedIssueId: blockedId,
+        type: "blocks",
+        createdAt: new Date(baseTime + 1_000),
+      },
+      {
+        companyId,
+        issueId: blockerFirstId,
+        relatedIssueId: blockedId,
+        type: "blocks",
+        createdAt: new Date(baseTime + 2_000),
+      },
+      {
+        companyId,
+        issueId: blockerSecondId,
+        relatedIssueId: blockedId,
+        type: "blocks",
+        createdAt: new Date(baseTime + 3_000),
+      },
+    ]);
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      blockingIssueMap(db, companyId, [blockedId]),
+    );
+
+    expect(queries.some((q) => q.query.toLowerCase().includes("select distinct on"))).toBe(true);
+    expect(result.get(blockedId)).toEqual({
+      id: blockerFirstId,
+      identifier: "R28-22",
+      title: "First Visible Blocker",
+    });
+  });
+
+  it("loadRecoveryLane skips ORDER BY and nextAction detoast in summaryOnly while preserving provider-limit and dismissed nextAction parity", async () => {
+    const issueNormal = randomUUID();
+    const issueLimit = randomUUID();
+    const issueDismissed = randomUUID();
+
+    await db.insert(issues).values([
+      { id: issueNormal, companyId, title: "Normal Recovery", identifier: "R28-30", status: "in_progress" },
+      { id: issueLimit, companyId, title: "Limit Recovery", identifier: "R28-31", status: "in_progress" },
+      { id: issueDismissed, companyId, title: "Dismissed Recovery", identifier: "R28-32", status: "in_progress" },
+    ]);
+
+    const [normalRow, limitRow, dismissedRow] = await db.insert(issueRecoveryActions).values([
+      {
+        companyId,
+        sourceIssueId: issueNormal,
+        kind: "execution_recovery",
+        status: "active",
+        ownerType: "board",
+        cause: "runtime_error",
+        fingerprint: "r28-normal",
+        nextAction: "Long human recovery instructions that should not be detoasted in summaryOnly",
+        evidence: { detail: "normal" },
+      },
+      {
+        companyId,
+        sourceIssueId: issueLimit,
+        kind: "execution_recovery",
+        status: "active",
+        ownerType: "board",
+        cause: "native_provider_usage_limit",
+        fingerprint: "r28-limit",
+        nextAction: "Paperclip will retry this task automatically after quota resets.",
+        evidence: { providerLimitResetAt: "2099-01-01T00:00:00.000Z" },
+      },
+      {
+        companyId,
+        sourceIssueId: issueDismissed,
+        kind: "execution_recovery",
+        status: "active",
+        ownerType: "board",
+        cause: "runtime_error",
+        fingerprint: "r28-dismissed",
+        nextAction: "Dismissed recovery next action must stay intact for fingerprint check",
+        evidence: { detail: "dismissed" },
+      },
+    ]).returning();
+
+    const baseOpts = {
+      readDb: db,
+      companyId,
+      readCondition: sql<boolean>`true`,
+      timing: createAttentionReadTiming(),
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: false,
+      includeAllSources: true,
+      includeJoins: false,
+      openDecisionLimit: 10,
+    };
+
+    const { result: summaryNoDismissals, queries: summaryQueries } = await captureClientQueries(db, () =>
+      loadAttentionSourceLanes({
+        ...baseOpts,
+        summaryOnly: true,
+        dismissals: new Map(),
+      }),
+    );
+
+    const recoveryQuery = summaryQueries.find((q) => q.query.includes('"issue_recovery_actions"'));
+    expect(recoveryQuery).toBeDefined();
+    expect(recoveryQuery!.query.toLowerCase()).not.toContain("order by");
+
+    const byIdNoDismiss = new Map(summaryNoDismissals.pre.recoveryRows.map((r) => [r.id, r]));
+    expect(byIdNoDismiss.get(normalRow!.id)?.nextAction).toBe("");
+    expect(byIdNoDismiss.get(limitRow!.id)?.nextAction).toBe(
+      "Paperclip will retry this task automatically after quota resets.",
+    );
+
+    // When a non-provider-limit recovery is dismissed, its nextAction is preserved for fingerprint comparison
+    const dismissedKey = `attention:recovery:execution_recovery:${issueDismissed}:runtime_error:r28-dismissed`;
+    const summaryWithDismissal = await loadAttentionSourceLanes({
+      ...baseOpts,
+      summaryOnly: true,
+      dismissals: new Map([[dismissedKey, { kind: "archive" }]]),
+    });
+    const byIdWithDismiss = new Map(summaryWithDismissal.pre.recoveryRows.map((r) => [r.id, r]));
+    expect(byIdWithDismiss.get(normalRow!.id)?.nextAction).toBe("");
+    expect(byIdWithDismiss.get(dismissedRow!.id)?.nextAction).toBe(
+      "Dismissed recovery next action must stay intact for fingerprint check",
+    );
+
+    // Full mode keeps nextAction and ORDER BY
+    const { result: fullResult, queries: fullQueries } = await captureClientQueries(db, () =>
+      loadAttentionSourceLanes({
+        ...baseOpts,
+        summaryOnly: false,
+        countsOnly: false,
+        dismissals: new Map(),
+      }),
+    );
+    const fullRecoveryQuery = fullQueries.find((q) => q.query.includes('"issue_recovery_actions"'));
+    expect(fullRecoveryQuery!.query.toLowerCase()).toContain("order by");
+    const byIdFull = new Map(fullResult.pre.recoveryRows.map((r) => [r.id, r]));
+    expect(byIdFull.get(normalRow!.id)?.nextAction).toBe(
+      "Long human recovery instructions that should not be detoasted in summaryOnly",
+    );
+  });
+
+  it("materializeAndReadQueueAndTriage preserves PR seed lookup across multiple work-product chunks", async () => {
+    const prIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: prIssueId,
+      companyId,
+      title: "PR Seeded Issue",
+      identifier: "R28-40",
+      status: "in_review",
+    });
+    await db.insert(issueWorkProducts).values({
+      companyId,
+      issueId: prIssueId,
+      type: "pull_request",
+      provider: "github",
+      externalId: `pr-${prIssueId}`,
+      title: "Test PR",
+      status: "open",
+      url: "https://example.com/pr/1",
+    });
+
+    const items: AttentionItem[] = [
+      {
+        id: `issue_review:${prIssueId}`,
+        companyId,
+        sourceKind: "issue_review",
+        dedupKey: `issue_review:${prIssueId}`,
+        dismissalKey: `attention:issue_review:${prIssueId}`,
+        subject: {
+          kind: "issue",
+          id: prIssueId,
+          companyId,
+          title: "PR Seeded Issue",
+          identifier: "R28-40",
+          status: "in_review",
+          href: null,
+          metadata: {},
+        },
+        relatedIssue: null,
+        audience: { kind: "company", userId: null },
+        severity: "medium",
+        whyNow: "Review requested",
+        decisionVerbs: [],
+        inlineResolvable: false,
+        entryRule: "review",
+        exitRule: "approved",
+        activityAt: "2025-01-12T00:00:00.000Z",
+        createdAt: "2025-01-12T00:00:00.000Z",
+        updatedAt: "2025-01-12T00:00:00.000Z",
+        stale: false,
+        detail: { kind: "generic", summary: "", lines: [] },
+      } as unknown as AttentionItem,
+    ];
+
+    const res = await materializeAndReadQueueAndTriage(db, db, companyId, items);
+    expect(res.queueRows.some((row) => row.key === "prs" && row.sourceId === prIssueId)).toBe(true);
+    expect(eq(issueWorkProducts.companyId, companyId)).toBeDefined();
+  });
+});

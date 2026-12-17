@@ -252,7 +252,7 @@ type ActiveRecoveryActionFact = {
 };
 
 async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
+  const { readDb, companyId, summaryOnly, dismissals, includeAllSources, timing } = options;
   if (!includeAllSources) {
     return {
       recoveryRows: [] as RecoveryLaneRow[],
@@ -260,32 +260,42 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       activeRecoveryActionFacts: [] as ActiveRecoveryActionFact[],
     };
   }
-  const allRows = await timing.time("lane_recovery", () =>
-    readDb
-      .select({
-        id: issueRecoveryActions.id,
-        sourceIssueId: issueRecoveryActions.sourceIssueId,
-        recoveryIssueId: issueRecoveryActions.recoveryIssueId,
-        kind: issueRecoveryActions.kind,
-        status: issueRecoveryActions.status,
-        ownerType: issueRecoveryActions.ownerType,
-        ownerAgentId: issueRecoveryActions.ownerAgentId,
-        ownerUserId: issueRecoveryActions.ownerUserId,
-        cause: issueRecoveryActions.cause,
-        fingerprint: issueRecoveryActions.fingerprint,
-        evidence: summaryOnly
-          ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
-          : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
-        nextAction: sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.nextAction} else '' end`,
-        createdAt: issueRecoveryActions.createdAt,
-        updatedAt: issueRecoveryActions.updatedAt,
+  const dismissedRecoveryIssueIds = summaryOnly
+    ? [...dismissals.keys()].flatMap((k) => {
+        const id = k.startsWith("attention:recovery:") ? k.slice("attention:recovery:".length).split(":")[1] : undefined;
+        return id && UUID_RE.test(id) ? [id] : [];
       })
-      .from(issueRecoveryActions)
-      .where(and(
-        eq(issueRecoveryActions.companyId, companyId),
-        sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
-      ))
-      .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
+    : [];
+  const baseQuery = readDb
+    .select({
+      id: issueRecoveryActions.id,
+      sourceIssueId: issueRecoveryActions.sourceIssueId,
+      recoveryIssueId: issueRecoveryActions.recoveryIssueId,
+      kind: issueRecoveryActions.kind,
+      status: issueRecoveryActions.status,
+      ownerType: issueRecoveryActions.ownerType,
+      ownerAgentId: issueRecoveryActions.ownerAgentId,
+      ownerUserId: issueRecoveryActions.ownerUserId,
+      cause: issueRecoveryActions.cause,
+      fingerprint: issueRecoveryActions.fingerprint,
+      evidence: summaryOnly
+        ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
+        : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
+      nextAction: summaryOnly
+        ? dismissedRecoveryIssueIds.length > 0
+          ? sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and (${issueRecoveryActions.cause} = 'native_provider_usage_limit' or ${inUuidArray(issueRecoveryActions.sourceIssueId, dismissedRecoveryIssueIds)}) then ${issueRecoveryActions.nextAction} else '' end`
+          : sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.nextAction} else '' end`
+        : sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.nextAction} else '' end`,
+      createdAt: issueRecoveryActions.createdAt,
+      updatedAt: issueRecoveryActions.updatedAt,
+    })
+    .from(issueRecoveryActions)
+    .where(and(
+      eq(issueRecoveryActions.companyId, companyId),
+      sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
+    ));
+  const allRows = await timing.time("lane_recovery", () =>
+    summaryOnly ? baseQuery : baseQuery.orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
   );
   const allActiveRecoveryIssueIds = new Set<string>();
   const recoveryRows: RecoveryLaneRow[] = [];
