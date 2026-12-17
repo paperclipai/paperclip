@@ -65,6 +65,18 @@ function extractSubagentIdFromOutput(rawOutput: unknown): string | null {
   return match?.[1]?.trim() || null;
 }
 
+function isFailedOrCancelledStatus(value: unknown): boolean {
+  const status = nonEmptyString(value)?.toLowerCase();
+  return (
+    status === "failed" ||
+    status === "error" ||
+    status === "cancelled" ||
+    status === "canceled" ||
+    status === "killed" ||
+    status === "stopped"
+  );
+}
+
 export function createGrokSubagentProtocolGuard(): (
   direction: "inbound" | "outbound",
   value: unknown,
@@ -73,9 +85,24 @@ export function createGrokSubagentProtocolGuard(): (
   const pendingSessionOpenIds = new Set<string | number>();
   const pendingSpawns: PendingSpawn[] = [];
   const spawnToolCallIds = new Set<string>();
+  const boundSpawnToolCallIds = new Set<string>();
   const childToParentToolCall = new Map<string, string>();
 
+  const rememberBoundedSet = (set: Set<string>, value: string): void => {
+    if (!set.has(value) && set.size >= MAX_TRACKED_SUBAGENTS) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(value);
+  };
+
+  const removePendingSpawn = (toolCallId: string): void => {
+    const index = pendingSpawns.findIndex((item) => item.toolCallId === toolCallId);
+    if (index >= 0) pendingSpawns.splice(index, 1);
+  };
+
   const rememberPendingSpawn = (entry: PendingSpawn): void => {
+    if (boundSpawnToolCallIds.has(entry.toolCallId)) return;
     const existing = pendingSpawns.find((item) => item.toolCallId === entry.toolCallId);
     if (existing) {
       if (entry.description) existing.description = entry.description;
@@ -88,8 +115,8 @@ export function createGrokSubagentProtocolGuard(): (
 
   const bindChildToParent = (childSessionId: string, parentToolCallId: string): void => {
     rememberBounded(childToParentToolCall, childSessionId, parentToolCallId, MAX_TRACKED_SUBAGENTS);
-    const index = pendingSpawns.findIndex((item) => item.toolCallId === parentToolCallId);
-    if (index >= 0) pendingSpawns.splice(index, 1);
+    rememberBoundedSet(boundSpawnToolCallIds, parentToolCallId);
+    removePendingSpawn(parentToolCallId);
   };
 
   const matchPendingSpawn = (description: string | null, subagentType: string | null): PendingSpawn | null => {
@@ -184,6 +211,8 @@ export function createGrokSubagentProtocolGuard(): (
       const childSessionId = extractSubagentIdFromOutput(update.rawOutput);
       if (childSessionId) {
         bindChildToParent(childSessionId, toolCallId);
+      } else if (isFailedOrCancelledStatus(update.status)) {
+        removePendingSpawn(toolCallId);
       } else {
         rememberPendingSpawn({
           toolCallId,

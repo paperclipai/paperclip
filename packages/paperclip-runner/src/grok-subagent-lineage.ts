@@ -145,7 +145,9 @@ function extractWaitResultEntries(
   const singleTaskId =
     boundedId(single.task_id) ?? (requestedTaskIds.length === 1 ? requestedTaskIds[0] ?? null : null);
   if (!singleTaskId) return [];
+  const hasExplicitStatus = typeof single.status === "string" && single.status.trim().length > 0;
   const status = subagentTerminalState(single.status);
+  if (hasExplicitStatus && status === null) return [];
   const text =
     typeof single.output === "string"
       ? single.output
@@ -196,8 +198,14 @@ export function createGrokSubagentLineageTracker<
 
       const titleDescription =
         title && title.toLowerCase() !== "spawn_subagent" ? title : null;
+      const spawnStatusState = subagentTerminalState(event.status);
+      const failedOrCancelledSpawn =
+        spawnStatusState === "failed" || spawnStatusState === "interrupted"
+          ? spawnStatusState
+          : null;
       const foregroundResult =
-        !launchedAsync && (outputRecord.type === "SubagentCompleted" || !isAsync)
+        !launchedAsync &&
+        (failedOrCancelledSpawn !== null || outputRecord.type === "SubagentCompleted" || !isAsync)
           ? boundedResult(stripSubagentTrailers(outputText))
           : null;
 
@@ -219,9 +227,7 @@ export function createGrokSubagentLineageTracker<
         state:
           known?.state && known.state !== "running"
             ? known.state
-            : isAsync
-              ? "running"
-              : null,
+            : failedOrCancelledSpawn ?? (isAsync ? "running" : null),
         result: known?.result ?? foregroundResult,
       };
       remember(subagents, toolCallId, next);

@@ -314,6 +314,143 @@ describe("Grok subagent lineage", () => {
     expect(valid(done[0]!).ok).toBe(true);
   });
 
+  it("settles a background spawn_subagent that fails or is cancelled at launch", () => {
+    const map = pipeline();
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-bg-fail",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: {
+        subagent_type: "explore",
+        description: "Failing background spawn",
+        background: true,
+      },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
+    });
+    const failed = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-bg-fail",
+      status: "failed",
+      rawOutput: { type: "Text", text: "permission denied" },
+    });
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call-bg-fail",
+      payload: {
+        status: "failed",
+        children: [{ childId: "call-bg-fail", status: "failed", result: "permission denied" }],
+      },
+    });
+    expect(valid(failed[0]!).ok).toBe(true);
+
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-bg-cancel",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: { subagent_type: "explore", description: "Cancelled spawn", background: true },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
+    });
+    const cancelled = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-bg-cancel",
+      status: "cancelled",
+    });
+    expect(cancelled).toHaveLength(1);
+    expect(cancelled[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call-bg-cancel",
+      payload: {
+        status: "interrupted",
+        children: [{ childId: "call-bg-cancel", status: "interrupted" }],
+      },
+    });
+    expect(valid(cancelled[0]!).ok).toBe(true);
+  });
+
+  it("keeps a single-task wait running when it returns a nonterminal status with partial output", () => {
+    const map = pipeline();
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-bg-partial",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: { subagent_type: "explore", description: "Slow task", background: true },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
+    });
+    map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-bg-partial",
+      status: "completed",
+      rawOutput: {
+        type: "Text",
+        text: "Subagent started in background.\nsubagent_id: sub-slow\ntype: explore",
+      },
+    });
+
+    // Timed-out single-task wait returns status="running" with partial output.
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-wait-timeout",
+      title: "get_command_or_subagent_output",
+      status: "pending",
+      rawInput: { task_ids: ["sub-slow"], timeout_ms: 1000 },
+      _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
+    });
+    const partial = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-wait-timeout",
+      status: "completed",
+      rawOutput: {
+        type: "TaskOutput",
+        Result: { task_id: "sub-slow", status: "running", output: "still reading files..." },
+      },
+    });
+    expect(partial).toHaveLength(1);
+    expect(partial[0]).toMatchObject({ eventType: "tool.execution.completed", itemId: "call-wait-timeout" });
+
+    // Subsequent wait returns the terminal result and settles the delegation.
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-wait-final",
+      title: "get_command_or_subagent_output",
+      status: "pending",
+      rawInput: { task_ids: ["sub-slow"], timeout_ms: 60000 },
+      _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
+    });
+    const final = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-wait-final",
+      status: "completed",
+      rawOutput: {
+        type: "TaskOutput",
+        Result: { task_id: "sub-slow", status: "completed", output: "Final answer." },
+      },
+    });
+    expect(final).toHaveLength(2);
+    expect(final[1]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call-bg-partial",
+      payload: {
+        status: "completed",
+        children: [{ childId: "call-bg-partial", status: "completed", result: "Final answer." }],
+      },
+    });
+    expect(valid(final[1]!).ok).toBe(true);
+  });
+
   it("leaves top-level non-subagent tools unchanged", () => {
     const events = pipeline()({
       type: "tool_call",
