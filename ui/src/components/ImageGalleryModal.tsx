@@ -96,12 +96,15 @@ export function ImageGalleryModal({
     mediaRef.current = node;
   }, []);
 
-  const capturePreviewBaseSize = useCallback(() => {
+  const capturePreviewBaseSize = useCallback((currentZoom: number) => {
     const node = mediaRef.current;
-    if (!(node instanceof HTMLImageElement)) return;
+    if (!(node instanceof HTMLImageElement) || currentZoom <= 0) return;
     const rect = node.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
-      setLockedPreviewSize({ width: rect.width, height: rect.height });
+      setLockedPreviewSize({
+        width: rect.width / currentZoom,
+        height: rect.height / currentZoom,
+      });
     }
   }, []);
 
@@ -115,7 +118,7 @@ export function ImageGalleryModal({
   const zoomIn = useCallback(() => {
     setTransform((prev) => {
       const next = zoomAroundPoint(prev, prev.zoom * ZOOM_STEP_FACTOR, 0, 0);
-      if (prev.zoom <= 1 && next.zoom > 1) capturePreviewBaseSize();
+      if (prev.zoom <= 1 && next.zoom > 1) capturePreviewBaseSize(prev.zoom);
       else if (next.zoom <= 1) setLockedPreviewSize(null);
       return next;
     });
@@ -207,7 +210,7 @@ export function ImageGalleryModal({
       const factor = Math.exp(-clampedDelta * sensitivity);
       setTransform((prev) => {
         const next = zoomAroundPoint(prev, prev.zoom * factor, cursorX, cursorY);
-        if (prev.zoom <= 1 && next.zoom > 1) capturePreviewBaseSize();
+        if (prev.zoom <= 1 && next.zoom > 1) capturePreviewBaseSize(prev.zoom);
         else if (next.zoom <= 1) setLockedPreviewSize(null);
         return next;
       });
@@ -288,7 +291,7 @@ export function ImageGalleryModal({
           setLockedPreviewSize(null);
           return DEFAULT_TRANSFORM;
         }
-        capturePreviewBaseSize();
+        capturePreviewBaseSize(prev.zoom);
         const stage = stageRef.current;
         if (!stage) {
           return { zoom: DOUBLE_CLICK_ZOOM, x: 0, y: 0 };

@@ -358,5 +358,37 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
     expect(img.style.width).toBe("");
     expect(img.style.height).toBe("");
+
+    // Zooming out to 80% then crossing above 100% via wheel divides out currentZoom so base size stays 1600x1000.
+    const zoomOutBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom out"]')!;
+    await act(() => {
+      zoomOutBtn.click();
+    });
+    expect(getResetButton().textContent).toBe("80%");
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      width: 1280,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1280,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const stage = getZoomStage();
+    await act(() => {
+      stage.dispatchEvent(new WheelEvent("wheel", {
+        deltaY: -200,
+        ctrlKey: true,
+        clientX: 100,
+        clientY: 100,
+        bubbles: true,
+        cancelable: true,
+      }));
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+    expect(img.style.width).toBe("1600px");
+    expect(img.style.height).toBe("1000px");
   });
 });
