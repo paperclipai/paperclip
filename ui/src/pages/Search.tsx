@@ -57,6 +57,7 @@ import type { ReactNode } from "react";
 import type { Agent, IssueLabel, Project } from "@paperclipai/shared";
 
 const SEARCH_DEBOUNCE_MS = 250;
+const SEARCH_STALE_TIME_MS = 60_000;
 const IDENTIFIER_PATTERN = /^[A-Z]+-\d+$/;
 
 const SCOPE_LABELS: Record<CompanySearchScope, string> = {
@@ -67,6 +68,15 @@ const SCOPE_LABELS: Record<CompanySearchScope, string> = {
   artifacts: "Artifacts",
   agents: "Agents",
   projects: "Projects",
+};
+
+const SCOPE_TO_COUNT_TYPE: Partial<Record<CompanySearchScope, CompanySearchCountType>> = {
+  issues: "issue",
+  comments: "comment",
+  documents: "document",
+  artifacts: "artifact",
+  agents: "agent",
+  projects: "project",
 };
 
 function isCompanySearchScope(value: string | null): value is CompanySearchScope {
@@ -96,6 +106,20 @@ function mergeSearchFilters(
   return { ...base, ...override };
 }
 
+function buildSearchParams(
+  query: string,
+  scope: CompanySearchScope,
+  filters: ParsedSearchQuery["filters"] = {},
+  sort: CompanySearchSort = "relevance",
+): URLSearchParams {
+  const params = new URLSearchParams();
+  if (query.length > 0) params.set("q", query);
+  if (scope !== "all") params.set("scope", scope);
+  applySearchFiltersToParams(params, filters);
+  if (sort !== "relevance") params.set("sort", sort);
+  return params;
+}
+
 export function buildSearchUrl(
   href: string,
   query: string,
@@ -104,22 +128,9 @@ export function buildSearchUrl(
   sort: CompanySearchSort = "relevance",
 ): string {
   const url = new URL(href);
-  if (query.length === 0) {
-    url.searchParams.delete("q");
-  } else {
-    url.searchParams.set("q", query);
-  }
-  if (scope === "all") {
-    url.searchParams.delete("scope");
-  } else {
-    url.searchParams.set("scope", scope);
-  }
-  applySearchFiltersToParams(url.searchParams, filters);
-  if (sort === "relevance") {
-    url.searchParams.delete("sort");
-  } else {
-    url.searchParams.set("sort", sort);
-  }
+  const nextParams = buildSearchParams(query, scope, filters, sort);
+  const qs = nextParams.toString();
+  url.search = qs ? `?${qs}` : "";
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
@@ -137,25 +148,28 @@ export function Search() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const { openNewIssue } = useDialogActions();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const { isMobile } = useSidebar();
+  const serializedSearchParams = searchParams.toString();
   const urlQuery = searchParams.get("q") ?? "";
   const urlScopeRaw = searchParams.get("scope");
-  const urlScope: CompanySearchScope = isCompanySearchScope(urlScopeRaw) ? urlScopeRaw : "all";
-  const urlSort = useMemo(() => parseSearchSort(searchParams), [searchParams]);
+  const scope: CompanySearchScope = isCompanySearchScope(urlScopeRaw) ? urlScopeRaw : "all";
+  const sort = useMemo(() => parseSearchSort(searchParams), [searchParams]);
 
   const [draftQuery, setDraftQuery] = useState(urlQuery);
   const [committedQuery, setCommittedQuery] = useState(urlQuery);
-  const [scope, setScope] = useState<CompanySearchScope>(urlScope);
-  const [sort, setSort] = useState<CompanySearchSort>(urlSort);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [draftSheetFilters, setDraftSheetFilters] = useState<ParsedSearchQuery["filters"]>({});
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [inputFocused, setInputFocused] = useState(false);
-  const lastUrlSyncRef = useRef<string>("");
+  const lastWrittenSearchRef = useRef<string>(serializedSearchParams);
   const lastIdentifierRedirectRef = useRef<string>("");
   const [recentSearches, setRecentSearches] = useState<string[]>([]);
+  const [preservedAllCounts, setPreservedAllCounts] = useState<{
+    key: string;
+    counts: Partial<Record<CompanySearchCountType, number>>;
+  } | null>(null);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Search" }]);
@@ -166,40 +180,34 @@ export function Search() {
     setRecentSearches(loadRecentSearches(selectedCompanyId));
   }, [selectedCompanyId]);
 
-  // Pull URL changes back into local state (e.g. browser back/forward).
-  useEffect(() => {
-    setDraftQuery(urlQuery);
-    setCommittedQuery(urlQuery);
-  }, [urlQuery]);
-
-  useEffect(() => {
-    setScope(urlScope);
-  }, [urlScope]);
-
-  useEffect(() => {
-    setSort(urlSort);
-  }, [urlSort]);
-
   const { data: agents = [] } = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId!),
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: SEARCH_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const { data: projects = [] } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!, { includeArchived: true }),
     enabled: !!selectedCompanyId,
+    staleTime: SEARCH_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const { data: labels = [] } = useQuery({
     queryKey: queryKeys.issues.labels(selectedCompanyId!),
     queryFn: () => issuesApi.listLabels(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: SEARCH_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
+    staleTime: SEARCH_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
@@ -212,62 +220,82 @@ export function Search() {
   const parsedUrlFilters = useMemo(() => readSearchFiltersFromParams(searchParams), [searchParams]);
   const [urlFilters, setUrlFilters] = useState(parsedUrlFilters);
 
+  // Pull external URL changes (e.g. browser back/forward) into local state without
+  // clobbering typed operators written by our own setSearchParams updates.
+  const hasPendingUrlSync = serializedSearchParams !== lastWrittenSearchRef.current;
   useEffect(() => {
+    if (!hasPendingUrlSync) return;
+    lastWrittenSearchRef.current = serializedSearchParams;
+    setDraftQuery(urlQuery);
+    setCommittedQuery(urlQuery);
     setUrlFilters(parsedUrlFilters);
-  }, [parsedUrlFilters]);
+  }, [hasPendingUrlSync, parsedUrlFilters, serializedSearchParams, urlQuery]);
+
+  // Read the incoming URL's query/filters synchronously on external navigation
+  // (e.g. Back/Forward) so scope, query, and filters transition together without
+  // firing a transient request for the old query in the new scope.
+  const effectiveCommittedQuery = hasPendingUrlSync ? urlQuery : committedQuery;
+  const effectiveUrlFilters = hasPendingUrlSync ? parsedUrlFilters : urlFilters;
   const parsedDraftQuery = useMemo(() => parseSearchQuery(draftQuery, parserContext), [draftQuery, parserContext]);
-  const parsedCommittedQuery = useMemo(() => parseSearchQuery(committedQuery, parserContext), [committedQuery, parserContext]);
+  const parsedCommittedQuery = useMemo(
+    () => parseSearchQuery(effectiveCommittedQuery, parserContext),
+    [effectiveCommittedQuery, parserContext],
+  );
   const committedOperatorFilters = parsedCommittedQuery.filters;
   const draftOperatorFilters = parsedDraftQuery.filters;
   const activeFilters = useMemo(
-    () => mergeSearchFilters(urlFilters, committedOperatorFilters),
-    [committedOperatorFilters, urlFilters],
+    () => mergeSearchFilters(effectiveUrlFilters, committedOperatorFilters),
+    [committedOperatorFilters, effectiveUrlFilters],
   );
   const draftFilters = useMemo(
-    () => mergeSearchFilters(urlFilters, draftOperatorFilters),
-    [draftOperatorFilters, urlFilters],
+    () => mergeSearchFilters(effectiveUrlFilters, draftOperatorFilters),
+    [draftOperatorFilters, effectiveUrlFilters],
   );
 
-  // Debounce the draft query into committedQuery and write parsed filters to URL via replaceState.
+  // Debounce the draft query into committedQuery and sync parsed filters to React Router searchParams.
   useEffect(() => {
     if (draftQuery === committedQuery) return;
     const handle = window.setTimeout(() => {
       setCommittedQuery(draftQuery);
-      if (typeof window !== "undefined") {
-        // Typed operators live only in the query text and are never folded into
-        // urlFilters, so deleting a token drops its filter from the next request.
-        // The URL still carries the merged view for reload/back-forward persistence.
-        const next = buildSearchUrl(window.location.href, parsedDraftQuery.query, scope, draftFilters, sort);
-        if (next !== `${window.location.pathname}${window.location.search}${window.location.hash}` && next !== lastUrlSyncRef.current) {
-          lastUrlSyncRef.current = next;
-          window.history.replaceState(window.history.state, "", next);
-        }
+      // Typed operators live only in the query text and are never folded into
+      // urlFilters, so deleting a token drops its filter from the next request.
+      // The URL still carries the merged view for reload/back-forward persistence.
+      const nextParams = buildSearchParams(parsedDraftQuery.query, scope, draftFilters, sort);
+      const nextSerialized = nextParams.toString();
+      if (nextSerialized !== serializedSearchParams && nextSerialized !== lastWrittenSearchRef.current) {
+        lastWrittenSearchRef.current = nextSerialized;
+        setSearchParams(nextParams, { replace: true });
       }
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(handle);
-  }, [draftFilters, draftQuery, committedQuery, parsedDraftQuery.query, scope, sort]);
+  }, [draftFilters, draftQuery, committedQuery, parsedDraftQuery.query, scope, serializedSearchParams, setSearchParams, sort]);
 
   const handleScopeChange = useCallback(
     (next: string) => {
       if (!isCompanySearchScope(next) || next === scope) return;
-      setScope(next);
-      if (typeof window !== "undefined") {
-        const url = buildSearchUrl(window.location.href, parsedCommittedQuery.query, next, activeFilters, sort);
-        window.history.pushState(window.history.state, "", url);
-      }
+      setSearchParams((prev) => {
+        const params = new URLSearchParams(prev);
+        if (next === "all") params.delete("scope");
+        else params.set("scope", next);
+        lastWrittenSearchRef.current = params.toString();
+        return params;
+      });
     },
-    [activeFilters, parsedCommittedQuery.query, scope, sort],
+    [scope, setSearchParams],
   );
 
   const handleSortChange = useCallback(
     (next: CompanySearchSort) => {
-      setSort(next);
-      if (typeof window !== "undefined") {
-        const url = buildSearchUrl(window.location.href, parsedCommittedQuery.query, scope, activeFilters, next);
-        window.history.pushState(window.history.state, "", url);
-      }
+      if (next === sort) return;
+      setSearchParams((prev) => {
+        const params = new URLSearchParams(prev);
+        if (next === "relevance") params.delete("sort");
+        else params.set("sort", next);
+        lastWrittenSearchRef.current = params.toString();
+        return params;
+      });
     },
-    [activeFilters, parsedCommittedQuery.query, scope],
+    [setSearchParams, sort],
   );
 
   // Filter-bar / chip / sheet changes make the controls authoritative: `next`
@@ -280,12 +308,11 @@ export function Search() {
       setDraftQuery(plain);
       setCommittedQuery(plain);
       setUrlFilters(next);
-      if (typeof window !== "undefined") {
-        const url = buildSearchUrl(window.location.href, plain, scope, next, sort);
-        window.history.pushState(window.history.state, "", url);
-      }
+      const params = buildSearchParams(plain, scope, next, sort);
+      lastWrittenSearchRef.current = params.toString();
+      setSearchParams(params);
     },
-    [parsedCommittedQuery.query, scope, sort],
+    [parsedCommittedQuery.query, scope, setSearchParams, sort],
   );
 
   // "Clear all" drops both URL filters and any typed operator tokens (keeping the
@@ -295,15 +322,18 @@ export function Search() {
     setDraftQuery(plain);
     setCommittedQuery(plain);
     setUrlFilters({});
-    if (typeof window !== "undefined") {
-      const url = buildSearchUrl(window.location.href, plain, scope, {}, sort);
-      window.history.replaceState(window.history.state, "", url);
-    }
-  }, [parsedCommittedQuery.query, scope, sort]);
+    const params = buildSearchParams(plain, scope, {}, sort);
+    lastWrittenSearchRef.current = params.toString();
+    setSearchParams(params, { replace: true });
+  }, [parsedCommittedQuery.query, scope, setSearchParams, sort]);
 
   const trimmedQuery = parsedCommittedQuery.query.trim();
-  const displayQuery = committedQuery.trim();
+  const displayQuery = effectiveCommittedQuery.trim();
   const queryEnabled = !!selectedCompanyId && (trimmedQuery.length > 0 || hasSearchFilters(activeFilters));
+  const countsContextKey = useMemo(
+    () => JSON.stringify([selectedCompanyId ?? "", trimmedQuery, activeFilters]),
+    [selectedCompanyId, trimmedQuery, activeFilters],
+  );
 
   const searchQuery = useQuery<CompanySearchResponse>({
     queryKey: [
@@ -317,18 +347,29 @@ export function Search() {
       activeFilters,
       sort,
     ] as const,
-    queryFn: () =>
-      searchApi.search(selectedCompanyId!, {
-        q: trimmedQuery,
-        scope,
-        limit: COMPANY_SEARCH_DEFAULT_LIMIT,
-        ...activeFilters,
-        ...(sort !== "relevance" ? { sort } : {}),
-      }),
+    queryFn: ({ signal }) =>
+      searchApi.search(
+        selectedCompanyId!,
+        {
+          q: trimmedQuery,
+          scope,
+          limit: COMPANY_SEARCH_DEFAULT_LIMIT,
+          ...activeFilters,
+          ...(sort !== "relevance" ? { sort } : {}),
+        },
+        { signal },
+      ),
     enabled: queryEnabled,
+    staleTime: SEARCH_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     placeholderData: (previousData) => previousData,
   });
   const { data, isFetching } = searchQuery;
+
+  useEffect(() => {
+    if (scope !== "all" || !data || searchQuery.isPlaceholderData) return;
+    setPreservedAllCounts({ key: countsContextKey, counts: data.countsByType });
+  }, [countsContextKey, data, scope, searchQuery.isPlaceholderData]);
 
   const agentsById = useMemo<ReadonlyMap<string, Pick<Agent, "id" | "name" | "appearance">>>(() => {
     const map = new Map<string, Pick<Agent, "id" | "name" | "appearance">>();
@@ -379,15 +420,21 @@ export function Search() {
       draftSheetFilters,
       sort,
     ] as const,
-    queryFn: () =>
-      searchApi.search(selectedCompanyId!, {
-        q: trimmedQuery,
-        scope,
-        limit: COMPANY_SEARCH_DEFAULT_LIMIT,
-        ...draftSheetFilters,
-        ...(sort !== "relevance" ? { sort } : {}),
-      }),
+    queryFn: ({ signal }) =>
+      searchApi.search(
+        selectedCompanyId!,
+        {
+          q: trimmedQuery,
+          scope,
+          limit: COMPANY_SEARCH_DEFAULT_LIMIT,
+          ...draftSheetFilters,
+          ...(sort !== "relevance" ? { sort } : {}),
+        },
+        { signal },
+      ),
     enabled: queryEnabled && sheetOpen,
+    staleTime: SEARCH_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     placeholderData: (previousData) => previousData,
   });
 
@@ -420,13 +467,12 @@ export function Search() {
   const handleClear = useCallback(() => {
     setDraftQuery("");
     setCommittedQuery("");
+    setUrlFilters({});
     inputRef.current?.focus();
-    if (typeof window !== "undefined") {
-      setUrlFilters({});
-      const next = buildSearchUrl(window.location.href, "", scope, {});
-      window.history.replaceState(window.history.state, "", next);
-    }
-  }, [scope]);
+    const params = buildSearchParams("", scope, {}, "relevance");
+    lastWrittenSearchRef.current = params.toString();
+    setSearchParams(params, { replace: true });
+  }, [scope, setSearchParams]);
 
   const focusInput = useCallback(() => {
     inputRef.current?.focus();
@@ -446,9 +492,20 @@ export function Search() {
     return () => window.removeEventListener("keydown", handler);
   }, [focusInput]);
 
-  const counts = data?.countsByType ?? { issue: 0, comment: 0, document: 0, artifact: 0, agent: 0, project: 0 };
+  const counts = useMemo<Partial<Record<CompanySearchCountType, number>>>(() => {
+    const liveCounts = data?.countsByType ?? { issue: 0, comment: 0, document: 0, artifact: 0, agent: 0, project: 0 };
+    if (scope === "all" || preservedAllCounts?.key !== countsContextKey) {
+      return liveCounts;
+    }
+    const merged: Partial<Record<CompanySearchCountType, number>> = { ...preservedAllCounts.counts };
+    const activeCountType = SCOPE_TO_COUNT_TYPE[scope];
+    if (activeCountType && !searchQuery.isPlaceholderData && data?.countsByType && activeCountType in data.countsByType) {
+      merged[activeCountType] = data.countsByType[activeCountType] ?? 0;
+    }
+    return merged;
+  }, [countsContextKey, data?.countsByType, preservedAllCounts, scope, searchQuery.isPlaceholderData]);
   const totalResults = data?.results.length ?? 0;
-  const allMatchTotal = data ? totalMatchCount(counts) : 0;
+  const allMatchTotal = data ? totalMatchCount(data.countsByType) : 0;
   const previewTotal = previewData ? totalMatchCount(previewData.countsByType) : null;
 
   const tabItems = useMemo<PageTabItem[]>(() => {
@@ -533,11 +590,10 @@ export function Search() {
   function handleRecentClick(value: string) {
     setDraftQuery(value);
     setCommittedQuery(value);
-    if (typeof window !== "undefined") {
-      setUrlFilters({});
-      const next = buildSearchUrl(window.location.href, value, scope, {});
-      window.history.replaceState(window.history.state, "", next);
-    }
+    setUrlFilters({});
+    const params = buildSearchParams(value, scope, {}, "relevance");
+    lastWrittenSearchRef.current = params.toString();
+    setSearchParams(params, { replace: true });
   }
 
   function showAllScope() {

@@ -110,13 +110,12 @@ export function Artifacts() {
 
   const updateParams = useCallback(
     (mutate: (next: URLSearchParams) => void) => {
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev);
-        mutate(next);
-        return next;
-      });
+      const next = new URLSearchParams(searchParams);
+      mutate(next);
+      if (next.toString() === searchParams.toString()) return;
+      setSearchParams(next);
     },
-    [setSearchParams],
+    [searchParams, setSearchParams],
   );
 
   const selectKind = useCallback(
@@ -229,6 +228,7 @@ export function Artifacts() {
     if (!target || !hasNextPage || isFetching || isFetchingNextPage) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
         void fetchNextPage();
       }
     }, { rootMargin: "320px 0px" });

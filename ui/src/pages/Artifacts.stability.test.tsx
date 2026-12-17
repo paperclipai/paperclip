@@ -13,6 +13,7 @@ import { Artifacts } from "./Artifacts";
 let initialSearchParams = new URLSearchParams("groupBy=none");
 let v1Enabled = false;
 const setBreadcrumbsMock = vi.hoisted(() => vi.fn());
+const setSearchParamsCalls: string[] = [];
 
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
@@ -31,7 +32,11 @@ vi.mock("@/lib/router", () => ({
   useSearchParams: () => {
     const [params, setParams] = useState(() => new URLSearchParams(initialSearchParams));
     const update = (updater: URLSearchParams | ((prev: URLSearchParams) => URLSearchParams)) => {
-      setParams((prev) => new URLSearchParams(typeof updater === "function" ? updater(prev) : updater));
+      setParams((prev) => {
+        const next = new URLSearchParams(typeof updater === "function" ? updater(prev) : updater);
+        setSearchParamsCalls.push(next.toString());
+        return next;
+      });
     };
     return [params, update] as const;
   },
@@ -112,6 +117,7 @@ describe("Artifacts infinite query stability", () => {
   beforeEach(() => {
     initialSearchParams = new URLSearchParams("groupBy=none");
     v1Enabled = false;
+    setSearchParamsCalls.length = 0;
     MockIntersectionObserver.instances = [];
     vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
     container = document.createElement("div");
@@ -297,5 +303,87 @@ describe("Artifacts infinite query stability", () => {
     });
     await flushReact();
     expect(getSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("fires exactly 1x GET per tab switch across All -> Images -> Videos -> Text -> Files -> Documents and disconnects IntersectionObserver on trigger", async () => {
+    v1Enabled = true;
+    const getSpy = vi.spyOn(api, "get").mockImplementation((path: string) =>
+      Promise.resolve({
+        artifacts: [sampleArtifact(path)],
+        nextCursor: path.includes("kind=image") ? "cursor-img-2" : null,
+      }),
+    );
+
+    await renderArtifacts();
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?limit=30");
+
+    const tabs = [
+      { label: "Images", expectedPath: "/companies/company-1/artifacts?kind=image&limit=30" },
+      { label: "Videos", expectedPath: "/companies/company-1/artifacts?kind=video&limit=30" },
+      { label: "Text", expectedPath: "/companies/company-1/artifacts?kind=text&limit=30" },
+      { label: "Files", expectedPath: "/companies/company-1/artifacts?kind=file&limit=30" },
+      { label: "Documents", expectedPath: "/companies/company-1/artifacts?kind=document&limit=30" },
+    ];
+
+    for (let i = 0; i < tabs.length; i += 1) {
+      const { label, expectedPath } = tabs[i]!;
+      const button = Array.from(container.querySelectorAll("button")).find(
+        (el) => el.textContent?.trim() === label,
+      );
+      expect(button).toBeTruthy();
+      await act(async () => {
+        button!.click();
+      });
+      await flushReact();
+      expect(getSpy).toHaveBeenCalledTimes(i + 2);
+      expect(getSpy.mock.calls[i + 1]![0]).toBe(expectedPath);
+      expect(getSpy.mock.calls[i + 1]![1]?.signal).toBeInstanceOf(AbortSignal);
+      expect(getSpy.mock.calls[i + 1]![1]?.signal?.aborted).toBe(false);
+
+      // Verify observer disconnects immediately upon first intersection so double-callback cannot fire 2x fetchNextPage.
+      if (label === "Images") {
+        const active = MockIntersectionObserver.instances.filter((obs) => !obs.disconnected);
+        expect(active).toHaveLength(1);
+        const obs = active[0]!;
+        await act(async () => {
+          obs.triggerIntersecting();
+        });
+        expect(obs.disconnected).toBe(true);
+        await flushReact();
+        // Account for the single pagination fetch triggered above.
+        getSpy.mockClear();
+        // Reset counter baseline for remaining loop iterations by switching via remaining tabs below.
+        break;
+      }
+    }
+
+    // Continue remaining tab switches after Images: Videos -> Text -> Files -> Documents (1x GET each).
+    const remaining = tabs.slice(1);
+    for (let i = 0; i < remaining.length; i += 1) {
+      const { label, expectedPath } = remaining[i]!;
+      const button = Array.from(container.querySelectorAll("button")).find(
+        (el) => el.textContent?.trim() === label,
+      );
+      expect(button).toBeTruthy();
+      await act(async () => {
+        button!.click();
+      });
+      await flushReact();
+      expect(getSpy).toHaveBeenCalledTimes(i + 1);
+      expect(getSpy.mock.calls[i]![0]).toBe(expectedPath);
+    }
+
+    // Clicking the already-active view must not call setSearchParams / push a duplicate history entry.
+    const callsBeforeRepeat = setSearchParamsCalls.length;
+    const documentsButton = Array.from(container.querySelectorAll("button")).find(
+      (el) => el.textContent?.trim() === "Documents",
+    );
+    expect(documentsButton).toBeTruthy();
+    await act(async () => {
+      documentsButton!.click();
+    });
+    await flushReact();
+    expect(setSearchParamsCalls.length).toBe(callsBeforeRepeat);
   });
 });
