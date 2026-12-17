@@ -3985,6 +3985,7 @@ export function heartbeatService(
           : false;
         const recoveryPromotion = personRequestedRecovery || run.retryOfRunId
           || runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner
+          || runOptions.portablePreparationLeaseId
           ? await timePreparation("execution_start", () =>
               promoteErroredAgentRecoveryIfInvokable(db, agent))
           : null;
