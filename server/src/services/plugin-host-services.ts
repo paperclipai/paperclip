@@ -55,6 +55,7 @@ import { approvalService } from "./approvals.js";
 import { getStorageService } from "../storage/index.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { connect as netConnect, type Socket } from "node:net";
 import path from "node:path";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { pluginStateStore } from "./plugin-state-store.js";
@@ -117,7 +118,7 @@ const DNS_LOOKUP_TIMEOUT_MS = 5_000;
 /** Only these protocols are allowed for plugin HTTP requests. */
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
 const TELEMETRY_EVENT_NAME_REGEX = /^[a-z0-9][a-z0-9_-]*$/;
-const MAX_PLUGIN_FETCH_RESPONSE_BYTES = 200 * 1024 * 1024; // 200 MB
+const MAX_PLUGIN_FETCH_RESPONSE_BYTES = 200 * 1024 * 1024;
 
 export type PluginHttpFetchGuardOverrides = Pick<
   GuardedRemoteHttpFetchOptions,
@@ -154,7 +155,7 @@ async function readBoundedResponseText(
 async function executePluginGuardedFetch(
   urlString: string,
   init: RequestInit | undefined,
-  signal: AbortSignal,
+  controller: AbortController,
   overrides?: PluginHttpFetchGuardOverrides,
 ): Promise<{
   status: number;
@@ -199,35 +200,57 @@ async function executePluginGuardedFetch(
         ? init.body
         : String(init.body);
 
-  const response = await guardedRemoteHttpFetch(
-    endpoint,
-    {
-      ...init,
-      headers,
-      body: normalizedBody,
-      signal,
-      redirect: "manual",
-    },
-    {
-      ...overrides,
-      allowPrivateNetwork: false,
-      dnsTimeoutMs: DNS_LOOKUP_TIMEOUT_MS,
-      responseTimeoutMs: PLUGIN_FETCH_TIMEOUT_MS,
-      error: (message, code) => Object.assign(new Error(message), { code }),
-    },
-  );
-
-  const responseHeaders: Record<string, string> = {};
-  response.headers.forEach((value, key) => {
-    responseHeaders[key] = value;
-  });
-
-  return {
-    status: response.status,
-    statusText: response.statusText,
-    headers: responseHeaders,
-    body: await readBoundedResponseText(response, MAX_PLUGIN_FETCH_RESPONSE_BYTES),
+  const requestSignal = init?.signal
+    ? AbortSignal.any([controller.signal, init.signal])
+    : controller.signal;
+  const openedSockets = new Set<Socket>();
+  const baseSocketFactory =
+    overrides?.socketFactory ??
+    ((target) => netConnect({ host: target.address, port: target.port }));
+  const socketFactory: GuardedRemoteHttpFetchOptions["socketFactory"] = (target) => {
+    const socket = baseSocketFactory(target);
+    openedSockets.add(socket);
+    return socket;
   };
+
+  try {
+    const response = await guardedRemoteHttpFetch(
+      endpoint,
+      {
+        ...init,
+        headers,
+        body: normalizedBody,
+        signal: requestSignal,
+        redirect: "manual",
+      },
+      {
+        ...overrides,
+        socketFactory,
+        allowPrivateNetwork: false,
+        dnsTimeoutMs: DNS_LOOKUP_TIMEOUT_MS,
+        responseTimeoutMs: PLUGIN_FETCH_TIMEOUT_MS,
+        error: (message, code) => Object.assign(new Error(message), { code }),
+      },
+    );
+
+    const responseHeaders: Record<string, string> = {};
+    response.headers.forEach((value, key) => {
+      responseHeaders[key] = value;
+    });
+
+    return {
+      status: response.status,
+      statusText: response.statusText,
+      headers: responseHeaders,
+      body: await readBoundedResponseText(response, MAX_PLUGIN_FETCH_RESPONSE_BYTES),
+    };
+  } catch (error) {
+    controller.abort();
+    for (const socket of openedSockets) {
+      socket.destroy();
+    }
+    throw error;
+  }
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -1690,9 +1713,12 @@ export function buildHostServices(
           return await executePluginGuardedFetch(
             params.url,
             init,
-            controller.signal,
+            controller,
             options.httpFetchGuard,
           );
+        } catch (error) {
+          controller.abort();
+          throw error;
         } finally {
           clearTimeout(timeout);
         }

@@ -107,7 +107,6 @@ export function inlineScriptHashes(html: string): string[] {
   return [...hashes];
 }
 
-/** `'sha256-…'` sources for every inline `<style>` in the document. */
 export function inlineStyleHashes(html: string): string[] {
   const hashes = new Set<string>();
   const stylePattern = /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi;
@@ -119,11 +118,6 @@ export function inlineStyleHashes(html: string): string[] {
   return [...hashes];
 }
 
-/**
- * Builds a locked-down Content-Security-Policy for standalone HTML documents
- * (such as OAuth callback outcome pages and link-preview cards) without
- * admitting `'unsafe-inline'` scripts or `<style>` blocks.
- */
 export function buildStandaloneHtmlContentSecurityPolicy(
   html: string,
   options: {

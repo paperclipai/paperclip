@@ -678,7 +678,7 @@ export function toolAccessRoutes(
         return parsed.toString();
       }
     } catch {
-      // Ignore malformed or untrusted external returnTo values.
+      return browserOrigin;
     }
     return browserOrigin;
   }

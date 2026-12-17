@@ -37,7 +37,6 @@ function findExplicitHeaderValue(
 ): unknown {
   if (!headers) return undefined;
   if (Array.isArray(headers)) {
-    // Node `writeHead` accepts either `[k, v, k2, v2]` or `[[k, v], ...]`.
     for (let i = 0; i < headers.length; i += 1) {
       const entry = headers[i];
       if (Array.isArray(entry) && entry.length >= 2) {

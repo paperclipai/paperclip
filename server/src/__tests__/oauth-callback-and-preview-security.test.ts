@@ -153,7 +153,6 @@ describe("OAuth callback HTML CSP, rate limiting, returnTo sanitization, and /p/
       expect(csp.get("form-action")).toEqual(["'none'"]);
       expect(csp.get("frame-ancestors")).toEqual(["'none'"]);
 
-      // Verify popup postMessage + close AND fallback redirect execute cleanly under the hashed script.
       const postMessage = vi.fn();
       const close = vi.fn();
       const popupWindow = {
@@ -182,7 +181,6 @@ describe("OAuth callback HTML CSP, rate limiting, returnTo sanitization, and /p/
       expect(replace).toHaveBeenCalledWith("/issues");
     }
 
-    // Cross-site navigation interstitial HTML is script-free and receives strict CSP + DENY headers.
     const interstitial = await request(app)
       .get("/api/tools/oauth/callback")
       .set("Accept", "text/html")
@@ -253,7 +251,6 @@ describe("OAuth callback HTML CSP, rate limiting, returnTo sanitization, and /p/
       .expect(400);
     expect(second.headers["x-ratelimit-remaining"]).toBe("0");
 
-    // Rotating X-Forwarded-For must NOT mint a fresh rate-limit budget when trust proxy is off.
     const blocked = await request(app)
       .get("/api/tools/oauth/callback")
       .set("Accept", "text/html")

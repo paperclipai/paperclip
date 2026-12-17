@@ -195,6 +195,7 @@ export interface PluginUiStaticRouteOptions {
    */
   localPluginDir: string;
   resolvePackageRoot?: (plugin: PluginRecord) => string;
+  allowDevFeatures?: boolean;
 }
 
 /**
@@ -214,6 +215,9 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
   const router = Router();
   const registry = pluginRegistryService(db);
   const log = logger.child({ service: "plugin-ui-static" });
+  const isExplicitDevelopment = () =>
+    process.env.NODE_ENV !== "production" &&
+    (options.allowDevFeatures === true || process.env.NODE_ENV === "development");
 
   /**
    * GET /_plugins/:pluginId/ui/*
@@ -426,7 +430,7 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
     // Step 4: Resolve the requested file path and prevent traversal (including symlinks)
     const resolvedFilePath = path.resolve(uiDir, rawFilePath);
     if (
-      process.env.NODE_ENV === "production" &&
+      !isExplicitDevelopment() &&
       path.extname(resolvedFilePath).toLowerCase() === ".map"
     ) {
       res.status(404).json({ error: "File not found" });
@@ -495,8 +499,8 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
       res.set("Content-Type", contentType);
     }
 
-    // Step 9: Set CORS headers only outside production (plugin UI may be loaded from different origin in dev)
-    if (process.env.NODE_ENV !== "production") {
+    // Step 9: Set CORS headers (plugin UI may be loaded from different origin in dev)
+    if (isExplicitDevelopment()) {
       res.set("Access-Control-Allow-Origin", "*");
     }
 

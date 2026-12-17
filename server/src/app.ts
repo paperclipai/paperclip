@@ -559,10 +559,6 @@ export async function createApp(
   },
 ) {
   const app = express();
-  // Respect the operator's `TRUST_PROXY` env var (see middleware/trust-proxy.ts)
-  // before baseline security headers inspect `req.secure` / `req.protocol`.
-  // Default is unset → Express trusts nothing, which is the only safe choice
-  // when the server may be reachable without a known reverse proxy in front.
   applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
   applyBaselineSecurityHeaders(app);
   app.use("/api", apiDefaultSecurityHeadersMiddleware());
@@ -1269,6 +1265,7 @@ export async function createApp(
     pluginUiStaticRoutes(db, {
       localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
       resolvePackageRoot: bundledPackageResolver?.resolve,
+      allowDevFeatures: opts.uiMode === "vite-dev",
     }),
   );
 

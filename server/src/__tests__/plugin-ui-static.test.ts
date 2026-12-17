@@ -195,7 +195,7 @@ describe("plugin UI static route", () => {
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
   });
 
-  it("emits X-Content-Type-Options: nosniff, omits wildcard CORS in production, and blocks .map files in production", async () => {
+  it("emits X-Content-Type-Options: nosniff and enables wildcard CORS and .map files only in explicit development mode", async () => {
     const packageRoot = createPluginPackage("export const marker = 'prod-bundle';\n");
     writeFileSync(path.join(packageRoot, "dist", "ui", "index.js.map"), '{"version":3}');
     readyPlugin(packageRoot);
@@ -209,6 +209,15 @@ describe("plugin UI static route", () => {
     const devMap = await request(devApp).get(`/_plugins/${pluginId}/ui/index.js.map`).expect(200);
     expect(devMap.headers["x-content-type-options"]).toBe("nosniff");
     expect(devMap.text).toContain('"version":3');
+
+    delete process.env.NODE_ENV;
+    const packagedApp = await createApp({ type: "none", source: "none" });
+    const packagedJs = await request(packagedApp).get(`/_plugins/${pluginId}/ui/index.js`).expect(200);
+    expect(packagedJs.headers["x-content-type-options"]).toBe("nosniff");
+    expect(packagedJs.headers["access-control-allow-origin"]).toBeUndefined();
+
+    const packagedMap = await request(packagedApp).get(`/_plugins/${pluginId}/ui/index.js.map`).expect(404);
+    expect(packagedMap.body).toEqual({ error: "File not found" });
 
     process.env.NODE_ENV = "production";
     const prodApp = await createApp({ type: "none", source: "none" });
