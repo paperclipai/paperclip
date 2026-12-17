@@ -8,6 +8,8 @@ export type AssignedTool = Readonly<{
   displayName: string;
   description: string;
   risk: ToolGatewayDescriptor["risk"];
+  /** The gateway connection that serves this tool; a read-narrowing hint only. */
+  connectionId?: string | null;
 }>;
 export type AssignedCatalogTool = Readonly<{
   tool: AssignedTool;
