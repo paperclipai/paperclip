@@ -208,7 +208,7 @@ export async function ownerFolderOf(folder: string): Promise<string | null> {
   return kind && owner ? path.join(root, kind, owner) : null;
 }
 
-export async function companyOfStart(directory: string): Promise<string | null> {
+async function companyOfStart(directory: string): Promise<string | null> {
   const given = path.resolve(directory);
   const root = resolvePaperclipInstanceRootForAdapter();
   const actualRoot = await fs.realpath(root).catch(() => null);

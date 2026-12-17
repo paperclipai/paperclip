@@ -6,7 +6,8 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
 import { withRepositoryNotices, withServerGit } from "./server-git.js";
-import { REPLACED_REPOSITORY_DAYS, REPLACEMENT_LIMITS, prepareServerRepository, type ServerRepositorySource } from "./server-git-replace.js";
+import { withRepositoryToItself } from "./repository-lock.js";
+import { REPLACED_REPOSITORY_DAYS, REPLACEMENT_LIMITS, finishServerReplacements, prepareServerRepository, type ServerRepositorySource } from "./server-git-replace.js";
 
 const run = promisify(execFile);
 let home: string;
@@ -325,6 +326,149 @@ describe("a repository that Git cannot use", () => {
     }
     expect(stopAfter).toBeGreaterThan(20);
   }, 170_000);
+
+  describe("when the server stops after the old one moved away", () => {
+    let local: string;
+    const stop = async () => {
+      local = await commit(project, "b.txt");
+      await useNewFormat();
+      const rename = fs.rename;
+      vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (to === path.join(project, ".git")) throw Object.assign(new Error("the server stopped"), { code: "STOPPED" });
+        await rename(from, to);
+      });
+      await expect(prepare(project, noClone)).rejects.toThrow("the server stopped");
+      vi.restoreAllMocks();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      expect(await fs.readdir(project)).not.toContain(".git");
+    };
+    const makeOlder = async (days: number) => {
+      const [name] = await fs.readdir(replaced());
+      await fs.rename(path.join(replaced(), name!), path.join(replaced(), `${Date.now() - days * 86_400_000}-${name!.split("-")[1]}`));
+    };
+    const another = async () => {
+      const folder = path.join(instance(), "projects/company-b/project/another");
+      await fs.mkdir(path.dirname(folder), { recursive: true });
+      await run("git", ["clone", "-q", origin, folder], { env: plainEnv });
+      return folder;
+    };
+
+    it.each([1, REPLACED_REPOSITORY_DAYS + 10])("the next start of any task completes it after %s days, and the old one stays", async (days) => {
+      await stop();
+      await makeOlder(days);
+      await prepare(await another(), noClone);
+      expect(await server(project, "rev-parse", "main")).toBe(local);
+      expect(await oldFolders()).toHaveLength(1);
+      await prepare(project, noClone);
+      expect(await oldFolders()).toHaveLength(1);
+    });
+
+    it("a task in a subfolder completes it", async () => {
+      await fs.mkdir(path.join(project, "inner/folder"), { recursive: true });
+      await stop();
+      await prepare(path.join(project, "inner/folder"), noClone);
+      expect(await server(project, "rev-parse", "main")).toBe(local);
+    });
+
+    it("the start of the server completes it", async () => {
+      await stop();
+      await finishServerReplacements();
+      expect(await server(project, "rev-parse", "main")).toBe(local);
+    });
+
+    it("another task does not wait for it or fail because of it", async () => {
+      await stop();
+      const folder = await another();
+      await withRepositoryToItself(path.join(project, ".git"), () => prepare(folder, noClone));
+      expect(await fs.readdir(project)).not.toContain(".git");
+      await finishServerReplacements();
+      expect(await server(project, "rev-parse", "main")).toBe(local);
+    });
+
+    it("the task is told when another program made a repository there", async () => {
+      await stop();
+      await git(project, "init", "-q");
+      await prepare(project, noClone);
+      expect(messages.join("")).toContain("Another program made a Git repository in the folder of this task");
+      expect(await oldFolders()).toHaveLength(1);
+    });
+
+    it("the folder of another company stays as it is", async () => {
+      await stop();
+      const [name] = await fs.readdir(replaced());
+      const theirs = path.join(instance(), "replaced-repositories/company-b");
+      await fs.mkdir(theirs, { recursive: true });
+      await fs.rename(path.join(replaced(), name!), path.join(theirs, name!));
+      await finishServerReplacements();
+      expect(await fs.readdir(project)).not.toContain(".git");
+      expect(await fs.readdir(theirs)).toEqual([name]);
+    });
+  });
+
+  it("keeps the commits of the task's branch when HEAD names a branch that does not exist", async () => {
+    await git(project, "checkout", "-qb", "task");
+    const local = await commit(project, "b.txt");
+    await git(project, "update-ref", "refs/remotes/origin/task", "HEAD~1");
+    await git(project, "symbolic-ref", "HEAD", "refs/heads/gone");
+    await fs.symlink("/made-up/place", path.join(project, ".git/refs/heads/gone"));
+    await prepare(project, clone, { branchName: "task", addSaved: async (folder) => await git(folder, "rev-parse", "HEAD") });
+    expect(await server(project, "rev-parse", "task")).toBe(local);
+    expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/task");
+  });
+
+  it("has the files of a folder of the same company that its Git folder links to", async () => {
+    const head = await commit(project, "b.txt");
+    const place = path.join(path.dirname(project), "refs");
+    await fs.rename(path.join(project, ".git/refs"), place);
+    await fs.symlink(place, path.join(project, ".git/refs"));
+    await fs.symlink(path.join(project, ".git"), path.join(project, ".git/again"));
+    await useNewFormat();
+    await prepare(project, noClone);
+    expect(await server(project, "rev-parse", "main")).toBe(head);
+    expect(messages.join("")).toContain("Links that are not in the new one: again.");
+  });
+
+  it("shares only object files with the old one", async () => {
+    const name = "refs/heads/objects/ab/team";
+    await git(project, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", origin, "sub");
+    await git(project, "commit", "-qm", "sub");
+    for (const folder of [project, path.join(project, "sub")]) await git(folder, "update-ref", "--create-reflog", name, "HEAD");
+    await useNewFormat();
+    await prepare(project, noClone);
+    const linked: string[] = [];
+    for (const entry of await fs.readdir(path.join(project, ".git"), { recursive: true, withFileTypes: true })) {
+      const file = path.join(entry.parentPath, entry.name);
+      if (entry.isFile() && (await fs.lstat(file)).nlink > 1) linked.push(path.relative(path.join(project, ".git"), file));
+    }
+    expect(linked.filter((file) => /(refs|logs)\//.test(file))).toEqual([]);
+    expect(linked.some((file) => file.startsWith("objects/"))).toBe(true);
+    expect(linked.some((file) => file.startsWith("modules/sub/objects/"))).toBe(true);
+  });
+
+  it("keeps within the limit when two repositories are replaced together", async () => {
+    const second = path.join(path.dirname(project), "second");
+    await run("git", ["clone", "-q", origin, second], { env: plainEnv });
+    for (const folder of [project, second]) await useNewFormat(folder);
+    const usual = REPLACEMENT_LIMITS.kept;
+    REPLACEMENT_LIMITS.kept = 1;
+    const outcomes = await Promise.allSettled([prepare(project, noClone), prepare(second, noClone)]).finally(() => { REPLACEMENT_LIMITS.kept = usual; });
+    expect(outcomes.map(({ status }) => status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(await oldFolders()).toHaveLength(1);
+  });
+
+  it("stops to count its files when the time is over", async () => {
+    await useNewFormat();
+    const opendir = fs.opendir;
+    let isCounting = false;
+    const signal = AbortSignal.abort();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(signal);
+    vi.spyOn(fs, "opendir").mockImplementation(async (...args) => {
+      isCounting ||= args[0] === path.join(project, ".git/refs/heads") && vi.mocked(AbortSignal.timeout).mock.calls.length > 0;
+      return await opendir(...args);
+    });
+    await expect(prepare(project, noClone)).rejects.toMatchObject({ code: "workspace_repository_busy" });
+    expect(isCounting).toBe(false);
+  });
 
   it("keeps the old one for its time", async () => {
     await useNewFormat();

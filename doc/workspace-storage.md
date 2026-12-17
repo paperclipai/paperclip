@@ -533,7 +533,9 @@ changes nothing, and the run log says why. The new folder takes the place of the
 old one only after the check. Branches keep their names.
 
 The old Git folder stays in `replaced-repositories/<company>` for 30 days. If the
-server stops during a replacement, the next run completes it. There is a limit
+server stops during a replacement, the next start of the server or of any run
+completes it. Code that makes a repository in a folder calls
+`finishServerReplacements` first. There is a limit
 for the size of one copy, for everything that the server keeps, and for the time
 of a replacement. The server does not change a submodule that Git cannot use. The
 run log names it.

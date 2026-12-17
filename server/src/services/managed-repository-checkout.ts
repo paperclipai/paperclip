@@ -1,4 +1,5 @@
 import { ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
 import { isGitMountBoundaryMessage } from "./git-mount-boundary-message.js";
@@ -91,6 +92,8 @@ export async function addRepositoryWhenFolderHasNone(folder: string): Promise<vo
     throw error;
   });
   if (await present()) return;
+  await finishServerReplacements(folder);
+  if (await present()) return;
   const staging = await fs.mkdtemp(path.join(path.dirname(folder), ".new-repository-"));
   try {
     const git = (...args: string[]) => serverGit(["-c", "core.hooksPath=/dev/null", "-C", staging, ...args], {
@@ -146,6 +149,8 @@ export async function materializeManagedProjectWorkspace(
   if (await hasAdoptableGitDir()) {
     return { cwd, warning: null };
   }
+  await finishServerReplacements(cwd);
+  if (await hasAdoptableGitDir()) return { cwd, warning: null };
 
   if (stats) {
     const entries = await fs.readdir(cwd).catch(() => []);

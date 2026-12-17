@@ -7,6 +7,8 @@ import { recordStorageFailure } from "../storage/failure-diagnostics.js";
 import { getStorageService } from "../storage/index.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { addRepositoryWhenFolderHasNone, materializeManagedProjectWorkspace } from "../services/managed-repository-checkout.js";
 import { collectRepositoryNotices, prepareTaskRepository } from "../services/task-repository-preparation.js";
 import { ensurePersistedExecutionWorkspaceAvailable } from "../services/workspace-runtime.js";
 import { db, describeEmbeddedPostgres, fixture, git, useGitWorkspaceExpirationHarness } from "./helpers/git-workspace-expiration-harness.js";
@@ -173,6 +175,22 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  });
+
+  it.each(["a folder that gets its first repository", "a project folder that gets a clone"])("completes a replacement that stopped before it makes another repository (%s)", async (place) => {
+    const f = await fixture(false, true);
+    const local = await commitLocally(f, "local.txt");
+    const target = path.join(await fs.realpath(f.baseCwd), ".git");
+    const kept = path.join(resolvePaperclipInstanceRoot(), "replaced-repositories", f.companyId, `${Date.now()}-made`);
+    await fs.mkdir(path.join(kept, "new"), { recursive: true });
+    await fs.cp(target, path.join(kept, "old"), { recursive: true });
+    await fs.rename(target, path.join(kept, "new/.git"));
+    await fs.writeFile(path.join(kept, "target"), target);
+    isRestricted = true;
+    if (place.startsWith("a folder")) await addRepositoryWhenFolderHasNone(f.baseCwd);
+    else expect(await materializeManagedProjectWorkspace(f.baseCwd, { repoUrl: "https://example.test/made/repo.git" })).toEqual({ cwd: f.baseCwd, warning: null });
+    isRestricted = false;
+    expect(() => git(f.baseCwd, "cat-file", "-e", local)).not.toThrow();
   });
 
   it("changes nothing while the storage of the save is not available", async () => {

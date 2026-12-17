@@ -7,16 +7,17 @@ import { RepositoryBusyError, asRepositoryError, repositoryStateFolder, withRepo
 import { MAX_POINTER_BYTES, RepositoryRecords, listSome, lstat, objectFolders, readLimited } from "./repository-records.js";
 import { formatRepositorySettings, isRepositorySettingsFileDamaged, readRepositorySettingsFile, type RepositorySetting } from "./repository-settings.js";
 import {
-  RepositoryUnreadableError, cleanServerRepositories, companyOfStart, findServerRepository, findStores, findUnusableSubmodules, isKeptSetting, isOwn, say, withServerGit,
+  RepositoryUnreadableError, cleanServerRepositories, findServerRepository, findStores, findUnusableSubmodules, isKeptSetting, isOwn, say, withServerGit,
   type ServerRepository,
 } from "./server-git.js";
 
 export const REPLACED_REPOSITORY_DAYS = 30;
 export const REPLACEMENT_LIMITS = { copiedBytes: 2 * 1024 ** 3, files: 2_000_000, keptBytes: 20 * 1024 ** 3, kept: 1_000, timeMs: 10 * 60_000 };
 const DAY_MS = 24 * 60 * 60 * 1000;
+const UNUSED_COPY_MS = 60 * 60 * 1000;
 const REPLACEABLE = new Set(["settings", "format", "folder", "objects", "links"]);
 const NOT_COPIED = /^(config|commondir|objects\/info)$|^(worktrees\/[^/]+\/)?config\.worktree$|\.lock$/;
-const HELD_OBJECT = /(^|\/)objects\/([0-9a-f]{2}|pack)\//;
+const HELD_OBJECT = /^(modules\/(?!.*\/(refs|logs)\/).+\/)?objects\/([0-9a-f]{2}|pack)\/[^/]+$/;
 const KEPT_EXTENSIONS = new Set(["extensions.objectformat", "extensions.partialclone", "extensions.worktreeconfig"]);
 
 export type ServerRepositorySource = {
@@ -26,7 +27,7 @@ export type ServerRepositorySource = {
   create: (folder: string, signal: AbortSignal) => Promise<void>;
   addSaved?: (folder: string, signal: AbortSignal) => Promise<string | null>;
 };
-type Work = { source: ServerRepositorySource; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean };
+type Work = { source: ServerRepositorySource; company: string; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean };
 
 class CannotReplaceError extends Error {}
 
@@ -51,18 +52,23 @@ async function identify(file: string): Promise<string | null> {
 
 async function copyFolder(from: string, to: string, work: Work, start = ""): Promise<void> {
   const folders = [start];
+  const followed = new Set([await fs.realpath(from)]);
   for (const folder of folders) {
-    work.signal.throwIfAborted();
     await fs.mkdir(path.join(to, folder), { recursive: true });
     for await (const entry of await fs.opendir(path.join(from, folder), { bufferSize: 1024 })) {
       const name = folder ? `${folder}/${entry.name}` : entry.name;
       if (NOT_COPIED.test(name)) continue;
+      work.signal.throwIfAborted();
       if ((work.copied.files += 1) > REPLACEMENT_LIMITS.files) throw new CannotReplaceError("it has too many files");
-      const [source, target] = [path.join(from, name), path.join(to, name)];
-      if (entry.isDirectory()) folders.push(name);
-      else if (!entry.isFile()) work.leftOut.push(name);
+      const [link, target] = [path.join(from, name), path.join(to, name)];
+      const source = entry.isSymbolicLink() ? await fs.realpath(link).catch(() => null) : link;
+      const stats = source && (source === link || await isOwn(source, work.company)) ? await lstat(source) : null;
+      const isKnown = source !== link && stats?.isDirectory() && (followed.size === followed.add(source!).size);
+      if (!source || !stats || isKnown) work.leftOut.push(name);
+      else if (stats.isDirectory()) folders.push(name);
+      else if (!stats.isFile()) work.leftOut.push(name);
       else if (!HELD_OBJECT.test(name) || !await fs.link(source, target).then(() => true, (error: NodeJS.ErrnoException) => error.code === "EEXIST")) {
-        if ((work.copied.bytes += (await fs.lstat(source)).size) > REPLACEMENT_LIMITS.copiedBytes) throw new CannotReplaceError("it is too large to copy");
+        if ((work.copied.bytes += stats.size) > REPLACEMENT_LIMITS.copiedBytes) throw new CannotReplaceError("it is too large to copy");
         await fs.copyFile(source, target);
       }
     }
@@ -117,9 +123,10 @@ async function writeSettings(old: string, next: string, work: Work): Promise<voi
   await write();
 }
 
-async function pointHead(folder: string, saved: string | null, work: Work): Promise<void> {
+async function pointHead(folder: string, saved: string | null, work: Work, keepsBranch: boolean): Promise<void> {
   const branch = work.source.branchName ?? (await ask(work, folder, ["symbolic-ref", "--short", "HEAD"]) || "main");
-  for (const start of [saved, `refs/remotes/origin/${branch}`, "refs/remotes/origin/HEAD", "HEAD"]) {
+  const isKept = keepsBranch && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
+  if (!isKept) for (const start of [saved, `refs/remotes/origin/${branch}`, "refs/remotes/origin/HEAD", "HEAD"]) {
     const commit = start && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `${start}^{commit}`]);
     if (!commit) continue;
     await git(work, folder, ["update-ref", `refs/heads/${branch}`, commit]);
@@ -162,7 +169,7 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
     if (!await isComplete(next, work, ["--no-reflogs"])) throw new CannotReplaceError("some of its files or commits are missing");
     work.hasLostHistory = true;
   }
-  if (!await ask(work, next, ["rev-parse", "--verify", "--quiet", "HEAD"])) await pointHead(next, saved, work);
+  if (!await ask(work, next, ["rev-parse", "--verify", "--quiet", "HEAD"])) await pointHead(next, saved, work, true);
 }
 
 async function listKept(): Promise<string[]> {
@@ -172,18 +179,28 @@ async function listKept(): Promise<string[]> {
   return found;
 }
 
+async function reserveRoom(folder: string, size: number): Promise<void> {
+  await withRepositoryToItself(repositoryStateFolder("replaced-repositories"), async () => {
+    await assertRoom(size);
+    await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+    await fs.writeFile(path.join(folder, "size"), String(size));
+  }, { onWait: say });
+}
+
 async function assertRoom(size: number): Promise<void> {
   let bytes = size;
   const kept = await listKept();
   for (const folder of kept) bytes += Number(await readLimited(path.join(folder, "size"), MAX_POINTER_BYTES) ?? 0);
-  if (bytes > REPLACEMENT_LIMITS.keptBytes || kept.length > REPLACEMENT_LIMITS.kept) throw new CannotReplaceError("the server already keeps too many old repositories");
+  if (bytes > REPLACEMENT_LIMITS.keptBytes || kept.length >= REPLACEMENT_LIMITS.kept) throw new CannotReplaceError("the server already keeps too many old repositories");
 }
 
-async function sizeOf(root: string): Promise<number> {
+async function sizeOf(root: string, signal: AbortSignal): Promise<number> {
   if (!(await lstat(root))?.isDirectory()) return 0;
-  let bytes = 0;
+  let [bytes, files] = [0, 0];
   const folders = [root];
   for (const folder of folders) for await (const entry of await fs.opendir(folder, { bufferSize: 1024 })) {
+    signal.throwIfAborted();
+    if ((files += 1) > REPLACEMENT_LIMITS.files) throw new CannotReplaceError("it has too many files");
     if (entry.isDirectory()) folders.push(path.join(folder, entry.name));
     else if (entry.isFile()) bytes += (await fs.lstat(path.join(folder, entry.name))).size;
   }
@@ -200,20 +217,17 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
   const before = await identify(target);
   await withRepositoryToItself(target, async () => {
     if (await identify(target) !== before) return;
-    const work: Work = { source, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false };
+    const work: Work = { source, company, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false };
     const folder = path.join(repositoryStateFolder("replaced-repositories"), company, `${Date.now()}-${createHash("sha256").update(target).digest("hex").slice(0, 16)}`);
     const next = path.join(folder, "new", ".git");
     try {
-      const size = await sizeOf(target);
-      await assertRoom(size);
-      await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+      await reserveRoom(folder, await sizeOf(target, work.signal));
       if (isFolder) await makeCopy(repository, target, folder, work);
       else {
         await source.create(path.dirname(next), work.signal);
-        await pointHead(next, await source.addSaved?.(path.dirname(next), work.signal) ?? null, work);
+        await pointHead(next, await source.addSaved?.(path.dirname(next), work.signal) ?? null, work, false);
         await ask(work, path.dirname(next), ["read-tree", "HEAD"]);
       }
-      await fs.writeFile(path.join(folder, "size"), String(size));
       work.signal.throwIfAborted();
       await fs.writeFile(path.join(folder, "target"), target);
       await fs.rename(target, path.join(folder, "old"));
@@ -238,20 +252,42 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
   }, { onWait: say });
 }
 
-async function finishReplacements(cwd: string): Promise<void> {
-  const company = await companyOfStart(cwd);
-  const target = path.join(await fs.realpath(cwd), ".git");
-  for (const folder of await listKept()) {
-    const age = Date.now() - Number(path.basename(folder).split("-")[0]);
-    if (age > (await lstat(path.join(folder, "old")) ? REPLACED_REPOSITORY_DAYS * DAY_MS : DAY_MS)) await fs.rm(folder, { recursive: true, force: true });
-    else if (path.basename(path.dirname(folder)) === company && await readLimited(path.join(folder, "target"), MAX_POINTER_BYTES) === target) {
-      await withRepositoryToItself(target, async () => {
-        if (!await lstat(path.join(folder, "target"))) return;
-        if (!await lstat(target)) await fs.rename(path.join(folder, "new", ".git"), target);
-        await fs.rm(path.join(folder, "target"));
-      }, { onWait: say });
+async function finishReplacement(folder: string, target: string, waitMs?: number): Promise<void> {
+  const top = path.dirname(target);
+  const isInPlace = path.basename(target) === ".git" && await fs.realpath(top).catch(() => null) === top;
+  if (!isInPlace || !await isOwn(top, path.basename(path.dirname(folder)))) throw new Error("Its place belongs to another company or is no longer the same folder.");
+  await withRepositoryToItself(target, async () => {
+    if (!await lstat(path.join(folder, "target"))) return;
+    const next = path.join(folder, "new", ".git");
+    if (!await lstat(target)) await fs.rename(next, target);
+    else if (await lstat(next) && await lstat(path.join(folder, "old"))) {
+      await say(`[paperclip] Another program made a Git repository in the folder of this task. The earlier one, with its commits, is kept for ${REPLACED_REPOSITORY_DAYS} days.\n`);
     }
+    await fs.rm(path.join(folder, "target"));
+    const [, id] = path.basename(folder).split("-");
+    await fs.rename(folder, path.join(path.dirname(folder), `${Date.now()}-${id}`));
+  }, { onWait: say, waitMs });
+}
+
+async function finishReplacements(cwd: string | null): Promise<void> {
+  const start = cwd && await fs.realpath(cwd).catch(() => cwd);
+  for (const folder of await listKept()) {
+    const target = await readLimited(path.join(folder, "target"), MAX_POINTER_BYTES);
+    if (target && await lstat(path.dirname(target))) {
+      const isNeeded = start !== null && `${start}${path.sep}`.startsWith(`${path.dirname(target)}${path.sep}`);
+      await finishReplacement(folder, target, isNeeded ? undefined : 100).catch((error: unknown) => {
+        if (isNeeded) throw error;
+        console.warn(`Could not complete the replacement in ${folder}.`, error);
+      });
+      continue;
+    }
+    const age = Date.now() - Number(path.basename(folder).split("-")[0]);
+    if (age > (await lstat(path.join(folder, "old")) ? REPLACED_REPOSITORY_DAYS * DAY_MS : UNUSED_COPY_MS)) await fs.rm(folder, { recursive: true, force: true });
   }
+}
+
+export async function finishServerReplacements(cwd: string | null = null): Promise<void> {
+  if (await hostProcessesRestricted()) await finishReplacements(cwd);
 }
 
 export async function prepareServerRepository(source: ServerRepositorySource): Promise<void> {
