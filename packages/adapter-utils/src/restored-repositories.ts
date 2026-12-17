@@ -745,11 +745,10 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
     });
     return found;
   };
-  const views: WorkspaceView[] = [before];
-  const readAfter = () => {
+  let inputsLatest = inputsBefore;
+  const readAfter = async () => {
     rewritten.clear();
-    views[1] = new AfterView(root);
-    return collectInputs(views[1], inputsBefore.repositories);
+    return inputsLatest = await collectInputs(new AfterView(root), inputsBefore.repositories);
   };
 
   const isPlainSample = async (folder: string, name: string) => isSample(name) && (await readEntry(path.join(sourceDir, folder, name), false))?.kind === "file";
@@ -904,8 +903,12 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
     staysLocal: (relative) => kept.has(relative) || isWithheld(relative),
     decidesGit: (relative) => {
       const id = idOf(relative);
-      return hasUnknownIncludes || id.split("/").some((name) => repositoryNames.has(name))
-        || views.some(({ touched }) => [...touched].some((name) => idOf(name) === id || holds(id, idOf(name))));
+      const names = id.split("/");
+      const isOrHolds = (name: string) => idOf(name) === id || holds(id, idOf(name));
+      return hasUnknownIncludes || names.includes(".git")
+        || [...folders].some(([folder, found]) => [...found].some((name) => isNamed(name, "HEAD"))
+          && (folder ? isOrHolds(folder) || holds(folder, id) : repositoryNames.has(names[0]!)))
+        || [inputsBefore, inputsLatest].some(({ byOwner }) => [...byOwner.values()].flat().some(({ paths, links: passed = [] }) => paths.some(isOrHolds) || passed.some(isOrHolds)));
     },
   };
 }

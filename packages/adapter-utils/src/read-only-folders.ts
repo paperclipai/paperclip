@@ -13,6 +13,7 @@ async function isFolder(file: string): Promise<boolean> {
 
 export class ReadOnlyFolders {
   private opened: FolderPermissions[] = [];
+  private notRestored: FolderPermissions[] = [];
   private openedFor: string | null = null;
   constructor(private readonly root: string, private readonly journal: string) {}
 
@@ -44,9 +45,13 @@ export class ReadOnlyFolders {
     for (const permissions of [...this.opened].reverse()) {
       await setFolderMode(this.root, permissions, permissions.mode).catch((error: unknown) => {
         if (!isNotPermitted(error)) throw error;
+        this.notRestored.push(permissions);
       });
     }
-    if (this.opened.length > 0) await fs.rm(this.journal, { force: true });
+    if (this.opened.length > 0) {
+      if (this.notRestored.length > 0) await this.note(this.notRestored);
+      else await fs.rm(this.journal, { force: true });
+    }
     this.opened = [];
     this.openedFor = null;
   }
@@ -57,17 +62,23 @@ export class ReadOnlyFolders {
     const locked = (await Promise.all([parent, ...await this.foldersIn(relative)].map((folder) => readFolderPermissions(this.root, folder))))
       .filter(({ mode }) => (mode & 0o300) !== 0o300);
     if (locked.length === 0) return false;
-    const file = await fs.open(this.journal, "w", 0o600);
-    try {
-      await file.writeFile(locked.map((permissions) => `${JSON.stringify(permissions)}\n`).join(""));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
+    await this.note([...this.notRestored, ...locked]);
     this.opened = locked;
     this.openedFor = parentOf(relative);
     for (const permissions of locked) await setFolderMode(this.root, permissions, permissions.mode | 0o700);
     return true;
+  }
+
+  private async note(folders: FolderPermissions[]): Promise<void> {
+    const temporary = `${this.journal}.new`;
+    const file = await fs.open(temporary, "w", 0o600);
+    try {
+      await file.writeFile(folders.map((permissions) => `${JSON.stringify(permissions)}\n`).join(""));
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await fs.rename(temporary, this.journal);
   }
 
   private async foldersIn(relative: string): Promise<string[]> {

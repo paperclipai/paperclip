@@ -273,7 +273,7 @@ export async function readFolderPermissions(root: FolderRoot, relative: string):
 export async function setFolderMode(root: FolderRoot, { relative, dev, ino }: FolderPermissions, mode: number): Promise<void> {
   await inFolder(root, await locate(root, relative, "none"), false, async (folder) => {
     const current = await permissionsOf(folder, relative);
-    if (current.dev !== dev || current.ino !== ino) return;
+    if (current.dev !== dev || current.ino !== ino || current.mode === mode) return;
     await (folder.handle ? folder.handle.chmod(mode) : fs.chmod(folder.location, mode));
   }).catch((error: NodeJS.ErrnoException) => {
     if (!isOutsideFolderError(error) && error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
