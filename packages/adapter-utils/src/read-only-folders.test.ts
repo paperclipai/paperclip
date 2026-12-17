@@ -190,6 +190,14 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
       expect(await read("x/HEAD")).toBe("ENOENT");
     });
 
+    it("stops when an object in a folder that the repository borrows from cannot be written", async () => {
+      await setUp({ ".git/config": plain, ".git/HEAD": head, ".git/objects/info/alternates": "../../store\n", ".git/refs/heads/main": "", "store/pack/one": "" },
+        { "store/pack/two": "new" });
+      refuse("rename", ["store/pack/two"]);
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(notices).toEqual([]);
+    });
+
     it("keeps the other files when the folder has an ordinary file named HEAD", async () => {
       await setUp({ "docs/HEAD": "Some text", "docs/one": "before" }, { "docs/one": "after" });
       refuse("rename", ["docs/one"]);

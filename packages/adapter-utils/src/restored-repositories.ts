@@ -537,6 +537,7 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
       const first = await view.locate(directory, "objects");
       const stores = new Set(first.inside === null ? [] : [first.inside]);
       for (const store of stores) {
+        gitFolders.add(store);
         const file = await view.locate(store, "info/alternates");
         const entry = file.inside === null ? null : await view.entry(file.inside);
         if (file.inside !== null && (!entry || entry.kind === "dir")) continue;
