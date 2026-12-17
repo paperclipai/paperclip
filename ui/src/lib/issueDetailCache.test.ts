@@ -12,6 +12,7 @@ import {
 import {
   fetchIssueDetail,
   getCachedIssueDetail,
+  isColdIssueChat,
   prefetchIssueDetail,
   prefetchIssueDetailForNavigation,
   seedIssueDetailCache,
@@ -352,6 +353,33 @@ describe("task navigation prefetch", () => {
         expect(issuesApi.listInteractions).not.toHaveBeenCalled();
         expect(heartbeatsApi.liveRunsForIssue).not.toHaveBeenCalled();
       } finally { client.clear(); }
+    });
+  });
+
+  describe("isColdIssueChat", () => {
+    it("is true when no verified in-session chat history is cached, and false once cached under any alias even if stale or invalidated", () => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = createIssue();
+      try {
+        expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(true);
+        // Light warm (core + recent comments only) still counts as cold for chat history.
+        client.setQueryData([...queryKeys.issues.detail(issue.identifier!), "core"], issue);
+        client.setQueryData([...queryKeys.issues.comments(issue.identifier!), "recent"], {
+          comments: [], latestCommentId: null, oldestCommentId: null, hasMore: false,
+        });
+        expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(true);
+
+        // Once verified in-session chat history exists under either alias, avoid redundant chat-bootstrap.
+        client.setQueryData(recentIssueActivityQueryKey(issue.id), [], { updatedAt: 1 });
+        expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(false);
+        expect(isColdIssueChat(client, [issue.identifier, issue.id])).toBe(false);
+
+        // Invalidating a warm key refreshes only that key rather than re-triggering chat-bootstrap.
+        void client.invalidateQueries({ queryKey: recentIssueActivityQueryKey(issue.id), refetchType: "none" });
+        expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(false);
+      } finally {
+        client.clear();
+      }
     });
   });
 });

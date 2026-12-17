@@ -19,6 +19,19 @@ export interface RecentIssueRunWindow {
   earlierRun?: Pick<RunForIssue, "runId" | "status" | "resultJson"> | null;
 }
 
+const knownRecentRunsByWindow = new WeakMap<RecentIssueRunWindow, readonly RunForIssue[]>();
+
+/**
+ * Every full `RunForIssue` already returned by `/runs?view=recent` or
+ * `chat-bootstrap` for `window`, including runs omitted from `window.runs`
+ * for the disclosure UI. Callers that only need run metadata for observed
+ * comments can read from here without firing `/runs?runIds=...`.
+ */
+export function knownRecentIssueRuns(window: RecentIssueRunWindow | undefined): readonly RunForIssue[] {
+  if (!window) return [];
+  return knownRecentRunsByWindow.get(window) ?? window.runs;
+}
+
 export function recentIssueActivityQueryKey(issueRef: string) {
   return [...queryKeys.issues.activity(issueRef), "recent"] as const;
 }
@@ -119,6 +132,7 @@ export async function fetchRecentIssueRunWindow(
         requestOptions,
       );
   let previous = previousWindow?.runs ?? [];
+  let previousKnown = previousWindow ? knownRecentIssueRuns(previousWindow) : [];
   let reconciledFullHistory = false;
   if (previous.some((run) =>
     (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
@@ -133,8 +147,15 @@ export async function fetchRecentIssueRunWindow(
     reconciledFullHistory = true;
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
+    previousKnown = previousKnown.filter((run) => existingRunIds.has(run.runId));
   }
-  return buildRecentIssueRunWindow(recent, previous, reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true, reconciledFullHistory ? null : previousWindow?.earlierRun);
+  const window = buildRecentIssueRunWindow(recent, previous, reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true, reconciledFullHistory ? null : previousWindow?.earlierRun);
+  if (previousKnown.length > 0) {
+    knownRecentRunsByWindow.set(window, [
+      ...new Map([...previousKnown, ...recent].map((run) => [run.runId, run])).values(),
+    ]);
+  }
+  return window;
 }
 
 /**
@@ -160,6 +181,9 @@ export function buildRecentIssueRunWindow(
   };
   const earlierRun = omitted ? { runId: omitted.runId, status: omitted.status, resultJson: omitted.resultJson } : retained ? previousEarlierRun : undefined;
   if (earlierRun) window.earlierRun = earlierRun;
+  knownRecentRunsByWindow.set(window, [
+    ...new Map([...previous, ...recent].map((run) => [run.runId, run])).values(),
+  ]);
   return window;
 }
 

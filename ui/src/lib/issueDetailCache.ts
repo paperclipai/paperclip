@@ -265,6 +265,33 @@ export function prefetchIssueComments(queryClient: QueryClient, issueRef: string
 }
 
 /**
+ * True when none of the task's verified in-session chat history reads are
+ * cached yet under any of `refs` (entries restored from localStorage count as
+ * unverified). Because `readFromIssueChatBootstrap` refuses to share a
+ * bootstrap for keys that already hold in-session data, warm-but-stale
+ * revisits should refresh only their stale per-task reads instead of firing a
+ * redundant `chat-bootstrap` alongside them.
+ */
+export function isColdIssueChat(
+  queryClient: QueryClient,
+  refs: readonly (string | null | undefined)[],
+): boolean {
+  const validRefs = refs.filter((ref): ref is string => Boolean(ref));
+  if (validRefs.length === 0) return false;
+  const isUnverifiedOrMissing = (key: readonly unknown[]) =>
+    queryClient.getQueryData(key) === undefined || isRestoredSavedRead(queryClient, key);
+  return validRefs.every((ref) =>
+    [
+      recentIssueActivityQueryKey(ref),
+      recentIssueRunWindowQueryKey(ref),
+      queryKeys.issues.interactions(ref),
+      queryKeys.issues.attachments(ref),
+      queryKeys.issues.liveRuns(ref),
+    ].every(isUnverifiedOrMissing),
+  );
+}
+
+/**
  * Warm what a task's first frame needs before the person opens it.
  *
  * `history: true` also warms every other read that gates the compact chat's
@@ -295,15 +322,11 @@ export function prefetchIssueDetailForNavigation(
   // keys restored from localStorage saved reads) warms it in one bootstrap
   // request; the core and recent-comments reads below share it. A task seen
   // earlier in this session refreshes and reconciles its cached reads one by one.
-  const isUnverifiedOrMissing = (key: readonly unknown[]) =>
-    queryClient.getQueryData(key) === undefined || isRestoredSavedRead(queryClient, key);
-  const coldChat = !!options?.history && [
-    recentIssueActivityQueryKey(issueRef),
-    recentIssueRunWindowQueryKey(issueRef),
-    queryKeys.issues.interactions(issueRef),
-    queryKeys.issues.attachments(issueRef),
-    queryKeys.issues.liveRuns(issueRef),
-  ].every(isUnverifiedOrMissing);
+  const coldChat = !!options?.history && isColdIssueChat(queryClient, [
+    issueRef,
+    options?.issue?.id,
+    options?.issue?.identifier,
+  ]);
   const bootstrap = coldChat
     ? startIssueChatBootstrap(queryClient, options?.issue?.companyId, issueRef, [
         options?.issue?.id,
