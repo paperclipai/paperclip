@@ -10,6 +10,7 @@ import { TaskChatThread } from "@/components/TaskChatThread";
 import { FileViewerProvider, type FileViewerUrlState, type FileViewerFolderState } from "@/context/FileViewerContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection, useTaskRunLiveUpdates } from "@/context/LiveUpdatesProvider";
 import { useConversationHistoryPages } from "@/hooks/useConversationHistoryPages";
+import { useIssueWorkProducts } from "@/hooks/useIssueWorkProducts";
 import { fetchRecentIssueRunWindow, recentIssueRunWindowQueryKey } from "@/lib/issue-chat-history-queries";
 import { getIssueRecentCommentsQueryOptions, mergeWindowComments } from "@/lib/issue-comment-window-query";
 import { resolveIssueActiveRun, shouldTrackIssueActiveRun } from "@/lib/issueActiveRun";
@@ -110,6 +111,12 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     queryFn: () => issuesApi.listInteractions(id),
     refetchInterval: conversationRefetchInterval,
   });
+  const attachments = useQuery({
+    queryKey: queryKeys.issues.attachments(id),
+    queryFn: () => issuesApi.listAttachments(id),
+    refetchInterval: conversationRefetchInterval,
+  });
+  const workProducts = useIssueWorkProducts(id);
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
@@ -193,7 +200,10 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   ] as const;
   const denials = reads.map(([key, query]) => isReadDenied(query.error) ? query.error : deniedReads.get(hashKey(key)));
   const accessDenied = denials.find(Boolean);
-  const failedReads = reads.flatMap(([, query], index) => query.error || denials[index] ? [query] : []);
+  const failedReads: Array<{ error: Error | null; isFetching: boolean; refetch: () => Promise<unknown> }> = [
+    ...reads.flatMap(([, query], index) => query.error || denials[index] ? [query] : []),
+    ...[attachments, workProducts].filter(query => query.error),
+  ];
   const readFailure = accessDenied ?? failedReads[0]?.error;
   const readError = readFailure ? describeError(readFailure, { action: "load task conversation" }) : null;
   const consumed = useRef<number | undefined>(undefined);
@@ -226,6 +236,8 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
       client.invalidateQueries({ queryKey: queryKeys.issues.comments(id) }),
       client.invalidateQueries({ queryKey: queryKeys.issues.interactions(id) }),
       client.invalidateQueries({ queryKey: queryKeys.issues.detail(id) }),
+      client.invalidateQueries({ queryKey: queryKeys.issues.attachments(id) }),
+      client.invalidateQueries({ queryKey: queryKeys.issues.workProducts(id) }),
     ]);
   };
   const resolve = async (interactionId: string, write: Promise<unknown>) => {
@@ -283,6 +295,8 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
               currentUserId={currentUserId}
               agentMap={agentMap}
               comments={history}
+              attachments={attachments.data ?? []}
+              workProducts={workProducts.data ?? []}
               linkedRuns={linkedRuns.data?.runs}
               liveRuns={liveRuns.data}
               activeRun={resolveIssueActiveRun(source, activeRun.data ?? null, liveRuns.data)}
