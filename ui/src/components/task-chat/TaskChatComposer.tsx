@@ -421,6 +421,7 @@ export function TaskChatComposer({
   const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
   useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
+  const attachmentDescriptionId = useId();
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
     () =>
       draftKey
@@ -1599,13 +1600,15 @@ export function TaskChatComposer({
 
           {visibleAttachments.length > 0 ? (
             <AttachmentGroup
-              className="mb-1 px-1"
+              className={cn("mb-1 px-1", visibleAttachments.some((item) => item.status === "error") && "flex-wrap")}
               data-testid="task-chat-composer-attachments"
             >
-              {visibleAttachments.map((attachment) => {
+              {visibleAttachments.map((attachment, index) => {
                 const kind = fileKindForName(attachment.name);
                 const KindIcon = kind.icon;
                 const sizeLabel = formatFileSize(attachment.size);
+                const failed = attachment.status === "error";
+                const errorId = failed ? `${attachmentDescriptionId}-${index}` : undefined;
                 return (
                   <Attachment
                     key={attachment.id}
@@ -1629,10 +1632,14 @@ export function TaskChatComposer({
                       <AttachmentTitle className="max-w-48">
                         {attachment.name}
                       </AttachmentTitle>
-                      <AttachmentDescription className="max-w-48">
+                      <AttachmentDescription
+                        id={errorId}
+                        role={failed ? "alert" : undefined}
+                        className={failed ? "overflow-visible text-clip whitespace-normal wrap-anywhere" : "max-w-48"}
+                      >
                         {attachment.status === "uploading"
                           ? "Uploading…"
-                          : attachment.status === "error"
+                          : failed
                             ? (attachment.error ?? "Upload failed")
                             : [kind.label, sizeLabel]
                                 .filter(Boolean)
@@ -1640,9 +1647,10 @@ export function TaskChatComposer({
                       </AttachmentDescription>
                     </AttachmentContent>
                     <AttachmentActions>
-                      {attachment.status === "error" && attachment.file ? (
+                      {failed && attachment.file ? (
                         <AttachmentAction
                           aria-label={`Retry ${attachment.name}`}
+                          aria-describedby={errorId}
                           disabled={!!uncertainSubmission}
                           onClick={() => retryUpload(attachment)}
                         >
@@ -1651,6 +1659,7 @@ export function TaskChatComposer({
                       ) : null}
                       <AttachmentAction
                         aria-label={`Remove ${attachment.name}`}
+                        aria-describedby={errorId}
                         disabled={!!uncertainSubmission}
                         onClick={() =>
                           setAttachments((prev) =>
