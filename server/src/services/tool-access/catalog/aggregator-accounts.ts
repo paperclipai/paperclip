@@ -76,7 +76,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       ...(Object.keys(discovery).length ? { discovery } : {}),
       ...(connection.config.sourceTemplateKey === "arcade" || connection.config.sourceTemplateKey === "executor"
         ? { headers: projectedConnectionHeaders(connection), managementUrl: connection.config.managementUrl } : {}), endpoint: remoteEndpoint(connection.config), policy: connection.credentialPolicy, connectedAt: asRecord(connection.config.oauth)?.connectedAt })).digest("hex");
-    return { credentialKey, grant, grantLoaded: true as const };
+    return { credentialKey, grant };
   }
 
   async function composioCredentialKey(connection: typeof toolConnections.$inferSelect, actor: ActorInfo) {
@@ -129,12 +129,8 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
   async function loadComposioAppsAndSync(
     connection: typeof toolConnections.$inferSelect,
     actor: ActorInfo,
-    precomputedCredentialKey?: string,
   ) {
-    const resolved = precomputedCredentialKey
-      ? { credentialKey: precomputedCredentialKey, grant: null, grantLoaded: false as const }
-      : await composioCredentialKeyWithGrant(connection, actor);
-    const { credentialKey } = resolved;
+    const { credentialKey, grant } = await composioCredentialKeyWithGrant(connection, actor);
     const [[sync], apps] = await Promise.all([
       db.select().from(toolConnectionAppSyncs).where(and(
         eq(toolConnectionAppSyncs.companyId, connection.companyId), eq(toolConnectionAppSyncs.connectionId, connection.id),
@@ -148,8 +144,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       credentialKey,
       syncStatus: sync?.status ?? null,
       sync: sync ?? null,
-      grant: resolved.grant,
-      grantLoaded: resolved.grantLoaded,
+      grant,
     };
   }
 
@@ -406,17 +401,40 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     if (!connectionActorUserId(actor)) throw forbidden("An authorized responsible user is required");
   }
 
+  type AggregatorDiscoveryPrecomputed = {
+    credentialKey: string;
+    syncStatus: string | null;
+    grant: Awaited<ReturnType<typeof vaultGrantForConnection>>;
+    discoveryProbe: { checked: true; available: boolean } | { checked: false };
+  };
+
+  async function loadAggregatorRead(
+    connection: typeof toolConnections.$inferSelect,
+    actor: ActorInfo,
+    provider: AppCatalogAggregator,
+  ) {
+    const canProbeDiscoveryTool =
+      connection.status === "active" && connection.enabled && provider !== "arcade";
+    const [loaded, hasDiscoveryTool] = await Promise.all([
+      loadComposioAppsAndSync(connection, actor),
+      canProbeDiscoveryTool ? hasActiveDiscoveryTool(connection, provider) : Promise.resolve(undefined),
+    ]);
+    const discoveryInput: AggregatorDiscoveryPrecomputed = {
+      credentialKey: loaded.credentialKey,
+      syncStatus: loaded.syncStatus,
+      grant: loaded.grant,
+      discoveryProbe: hasDiscoveryTool === undefined
+        ? { checked: false }
+        : { checked: true, available: hasDiscoveryTool },
+    };
+    return { loaded, discoveryInput };
+  }
+
   async function aggregatorDiscoveryState(
     connection: typeof toolConnections.$inferSelect,
     actor: ActorInfo,
     retryUnsupported = false,
-    precomputed?: {
-      credentialKey: string;
-      syncStatus: string | null;
-      grant?: Awaited<ReturnType<typeof vaultGrantForConnection>>;
-      grantLoaded?: boolean;
-      hasDiscoveryTool?: boolean;
-    },
+    precomputed?: AggregatorDiscoveryPrecomputed,
   ): Promise<AggregatorAppsResponse["discovery"]> {
     const provider = aggregatorProvider(connection);
     if (connection.status !== "active" || !connection.enabled) return { availability: "disabled", message: "Restore this gateway to check its accounts." };
@@ -425,7 +443,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       const headers = projectedConnectionHeaders(connection);
       const needsVaultGrant = connection.authKind === "oauth" || connection.credentialPolicy !== "shared";
       const grant = needsVaultGrant
-        ? (precomputed?.grantLoaded ? (precomputed.grant ?? null) : await vaultGrantForConnection(connection, actor))
+        ? (precomputed ? precomputed.grant : await vaultGrantForConnection(connection, actor))
         : null;
       const refs = grant?.credentialSecretRefs ?? connection.credentialSecretRefs;
       const hasUserId = Boolean(Object.entries(headers).find(([key]) => key.toLowerCase() === "arcade-user-id")?.[1])
@@ -435,8 +453,8 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       }
       return { availability: "available", message: null };
     }
-    const discoveryToolAvailable = precomputed?.hasDiscoveryTool !== undefined
-      ? precomputed.hasDiscoveryTool
+    const discoveryToolAvailable = precomputed?.discoveryProbe.checked
+      ? precomputed.discoveryProbe.available
       : await hasActiveDiscoveryTool(connection, provider);
     if (!discoveryToolAvailable) {
       return { availability: "unsupported", message: `${AGGREGATOR_NAMES[provider]} account discovery is unavailable on this gateway. Refresh its actions or check its setup.` };
@@ -477,19 +495,8 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
   ): Promise<AggregatorAppsResponse> {
     await assertDiscoveryActor(actor, readOptions);
     const provider = aggregatorProvider(connection);
-    const canProbeDiscoveryTool =
-      connection.status === "active" && connection.enabled && provider !== "arcade";
-    const [loaded, hasDiscoveryTool] = await Promise.all([
-      loadComposioAppsAndSync(connection, actor),
-      canProbeDiscoveryTool ? hasActiveDiscoveryTool(connection, provider) : Promise.resolve(undefined),
-    ]);
-    const discovery = await aggregatorDiscoveryState(connection, actor, false, {
-      credentialKey: loaded.credentialKey,
-      syncStatus: loaded.syncStatus,
-      grant: loaded.grant,
-      grantLoaded: loaded.grantLoaded,
-      hasDiscoveryTool,
-    });
+    const { loaded, discoveryInput } = await loadAggregatorRead(connection, actor, provider);
+    const discovery = await aggregatorDiscoveryState(connection, actor, false, discoveryInput);
     return formatAggregatorAppsResponse(provider, connection, discovery, loaded.response);
   }
 
@@ -546,19 +553,8 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     await assertDiscoveryActor(actor);
     let connection = await getConnectionRow(connectionId);
     const provider = aggregatorProvider(connection);
-    const canProbeDiscoveryTool =
-      connection.status === "active" && connection.enabled && provider !== "arcade";
-    const [loaded, hasDiscoveryTool] = await Promise.all([
-      loadComposioAppsAndSync(connection, actor),
-      canProbeDiscoveryTool ? hasActiveDiscoveryTool(connection, provider) : Promise.resolve(undefined),
-    ]);
-    const discovery = await aggregatorDiscoveryState(connection, actor, force, {
-      credentialKey: loaded.credentialKey,
-      syncStatus: loaded.syncStatus,
-      grant: loaded.grant,
-      grantLoaded: loaded.grantLoaded,
-      hasDiscoveryTool,
-    });
+    const { loaded, discoveryInput } = await loadAggregatorRead(connection, actor, provider);
+    const discovery = await aggregatorDiscoveryState(connection, actor, force, discoveryInput);
     if (discovery.availability !== "available") return formatAggregatorAppsResponse(provider, connection, discovery, loaded.response);
     if (isSyncLeaseActiveOrFresh(loaded.sync, force)) {
       return formatAggregatorAppsResponse(provider, connection, discovery, loaded.response);
