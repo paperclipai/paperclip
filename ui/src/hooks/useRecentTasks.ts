@@ -94,11 +94,21 @@ export function useRecentTasks({
     window.addEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
     return () => window.removeEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
   }, [companyId, queryClient, storageKey, userId]);
+  const [appliedServerList, setAppliedServerList] = useState<{
+    storageKey: string | null;
+    serverList: typeof serverList | null;
+  }>({ storageKey: null, serverList: null });
   useEffect(() => {
     if (storageKey && companyId && serverList) {
       applyServerRecentTasks(storageKey, companyId, serverList.entries, serverList.fetchToken);
+      setAppliedServerList({ storageKey, serverList });
     }
   }, [companyId, serverList, storageKey]);
+
+  const initialListSettled =
+    !companyId
+    || listQuery.isError
+    || (listQuery.isFetched && (!serverList || (appliedServerList.storageKey === storageKey && appliedServerList.serverList === serverList)));
 
   const recentIds = useMemo(() => entries.map((entry) => entry.id).sort(), [entries]);
   const queryIds = useMemo(() => pinnedTaskIds.length ? [...new Set([...recentIds, ...pinnedTaskIds])].sort() : recentIds, [recentIds, pinnedTaskIds]);
@@ -123,7 +133,7 @@ export function useRecentTasks({
       await Promise.all(Array.from({ length: Math.min(RECENT_TASK_SUMMARY_CONCURRENCY, chunks.length) }, worker));
       return results.flat();
     },
-    enabled: Boolean(companyId && queryIds.length),
+    enabled: Boolean(companyId && queryIds.length && initialListSettled),
     staleTime: 30_000,
     // Membership changes can keep already verified personal rows visible while
     // the new candidates load. Never carry facts across account/company scopes.

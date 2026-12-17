@@ -478,3 +478,107 @@ describe("safeguards", () => {
     expect(issueChatBootstrapEntryCountForTest()).toBe(2);
   });
 });
+
+describe("readFromIssueChatBootstrap in-flight fallback coalescing", () => {
+  it("coalesces 4 simultaneous live-runs reads across identifier and UUID aliases into 1 fetch", async () => {
+    const issueUuid = idFor(123);
+    client.setQueryData(queryKeys.issues.detail(issueUuid), {
+      id: issueUuid,
+      identifier: "ABC-123",
+      companyId: "company-1",
+    });
+
+    let resolveRead!: (value: Array<{ id: string }>) => void;
+    const read = vi.fn(() => new Promise<Array<{ id: string }>>((resolve) => { resolveRead = resolve; }));
+
+    const p1 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-123"), "ABC-123", (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    const p2 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    const p3 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("abc-123"), "abc-123", (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    const p4 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+
+    expect(read).toHaveBeenCalledTimes(1);
+    const payload = [{ id: "run-123" }];
+    resolveRead(payload);
+
+    await expect(Promise.all([p1, p2, p3, p4])).resolves.toEqual([payload, payload, payload, payload]);
+  });
+
+  it("rejects an aborted subscriber immediately without aborting the shared fetch until all subscribers abort", async () => {
+    const issueUuid = idFor(124);
+    client.setQueryData(queryKeys.issues.detail("ABC-124"), {
+      id: issueUuid,
+      identifier: "ABC-124",
+      companyId: "company-1",
+    });
+
+    let sharedSignal: AbortSignal | undefined;
+    let resolveRead!: (value: Array<{ id: string }>) => void;
+    const read = vi.fn((options?: { signal?: AbortSignal }) => {
+      sharedSignal = options?.signal;
+      return new Promise<Array<{ id: string }>>((resolve, reject) => {
+        resolveRead = resolve;
+        options?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        }, { once: true });
+      });
+    });
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const c3 = new AbortController();
+
+    const p1 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-124"), "ABC-124", (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c1.signal });
+    const p2 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c2.signal });
+    const p3 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-124"), "ABC-124", (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c3.signal });
+
+    expect(read).toHaveBeenCalledTimes(1);
+    c1.abort();
+    await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+    expect(sharedSignal?.aborted).toBe(false);
+
+    const payload = [{ id: "run-124" }];
+    resolveRead(payload);
+    await expect(Promise.all([p2, p3])).resolves.toEqual([payload, payload]);
+
+    // When every active subscriber aborts, the shared fetch aborts too.
+    const c4 = new AbortController();
+    const c5 = new AbortController();
+    const p4 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-124"), "ABC-124", (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c4.signal });
+    const p5 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c5.signal });
+    expect(read).toHaveBeenCalledTimes(2);
+    c4.abort();
+    await expect(p4).rejects.toMatchObject({ name: "AbortError" });
+    expect(sharedSignal?.aborted).toBe(false);
+    c5.abort();
+    await expect(p5).rejects.toMatchObject({ name: "AbortError" });
+    expect(sharedSignal?.aborted).toBe(true);
+  });
+
+  it("coalesces concurrent refreshes even when cached data already exists and starts fresh after settlement", async () => {
+    const issueUuid = idFor(125);
+    client.setQueryData(queryKeys.issues.detail(issueUuid), {
+      id: issueUuid,
+      identifier: "ABC-125",
+      companyId: "company-1",
+    });
+    client.setQueryData(queryKeys.issues.liveRuns("ABC-125"), []);
+    client.setQueryData(queryKeys.issues.liveRuns(issueUuid), []);
+
+    let resolveFirst!: (value: Array<{ id: string }>) => void;
+    const read = vi.fn()
+      .mockImplementationOnce(() => new Promise<Array<{ id: string }>>((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce([{ id: "run-125-next" }]);
+
+    const p1 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-125"), "ABC-125", (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    const p2 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    expect(read).toHaveBeenCalledTimes(1);
+    resolveFirst([{ id: "run-125" }]);
+    await expect(Promise.all([p1, p2])).resolves.toEqual([[{ id: "run-125" }], [{ id: "run-125" }]]);
+
+    // After settlement, a subsequent refresh fetches fresh data.
+    await expect(
+      readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-125"), "ABC-125", (b) => b.liveRuns as unknown as Array<{ id: string }>, read),
+    ).resolves.toEqual([{ id: "run-125-next" }]);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+});

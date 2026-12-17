@@ -419,7 +419,14 @@ export function activityRoutes(db: Db) {
         typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
       );
       if (!parsed.success) throw badRequest("runIds must contain 1 to 100 UUIDs");
-      const selected = await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, parsed.data);
+      const selected = await svc.runsForIssue(
+        issue.companyId,
+        issue.id,
+        viewerUserId,
+        undefined,
+        parsed.data,
+        { skipLivenessBackfill: true },
+      );
       res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, selected, run => run.runId));
       return;
     }

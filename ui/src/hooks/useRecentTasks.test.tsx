@@ -495,6 +495,7 @@ describe("recent task synchronization", () => {
       .mockResolvedValue([{ ...task(20, "New account task"), id: "issue-2" }]);
     const cache = client();
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="account" /></QueryClientProvider>));
+    await flush();
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="account" userId="user-2" /></QueryClientProvider>));
     await act(async () => { resolveOld([task(30, "Old response")]); });
     await flush();
@@ -549,5 +550,58 @@ describe("recent task synchronization", () => {
     await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="import-failed" /></QueryClientProvider>));
     await flush();
     expect(localStorage.getItem(legacyKey)).toBe(value);
+  });
+
+  it("waits for the initial server recent-tasks list before fetching summaries so localStorage drift causes a single wave with zero aborts", async () => {
+    const localOnly = { ...task(10, "Local only"), id: "issue-local-1" };
+    const shared = { ...task(20, "Shared task"), id: "issue-shared-1" };
+    const serverOnly = { ...task(30, "Server task"), id: "issue-server-1" };
+    recordRecentTask(localOnly, "user-1", 10);
+    recordRecentTask(shared, "user-1", 20);
+
+    let resolveList!: (value: { entries: Array<{ issueId: string; recordedAt: string }> }) => void;
+    server.api.list.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveList = resolve; }),
+    );
+    const abortedSignals: boolean[] = [];
+    summaries.mockImplementation(async (_companyId: string, requestedIds: string[], options?: { signal?: AbortSignal }) => {
+      options?.signal?.addEventListener("abort", () => { abortedSignals.push(true); }, { once: true });
+      return [shared, serverOnly].filter((item) => requestedIds.includes(item.id));
+    });
+
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="single-wave" /></QueryClientProvider>));
+    await flush();
+
+    // Must not start a speculative batch from localStorage while the server list is still in flight.
+    expect(summaries).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveList({
+        entries: [
+          { issueId: serverOnly.id, recordedAt: new Date(30).toISOString() },
+          { issueId: shared.id, recordedAt: new Date(20).toISOString() },
+        ],
+      });
+    });
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(summaries.mock.calls[0]?.[1]).toEqual([serverOnly.id, shared.id].sort());
+    expect(abortedSignals).toEqual([]);
+    expect(container.textContent).toBe("Server task:todo,Shared task:todo");
+  });
+
+  it("still fetches summaries from localStorage entries if the initial server list request fails", async () => {
+    const cached = { ...task(10, "Cached task"), id: "issue-cached-1" };
+    recordRecentTask(cached, "user-1", 10);
+    server.api.list.mockRejectedValueOnce(new ApiError("Unavailable", 503, null));
+    summaries.mockResolvedValue([cached]);
+
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="list-error-fallback" /></QueryClientProvider>));
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(summaries.mock.calls[0]?.[1]).toEqual([cached.id]);
+    expect(container.textContent).toBe("Cached task:todo");
   });
 });

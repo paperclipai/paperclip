@@ -258,9 +258,13 @@ export const heartbeatsApi = {
       snoozedUntil: input.snoozedUntil ?? null,
     }),
   liveRunsForIssue: (issueId: string, options?: RequestOptions) =>
-    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`, options),
+    options
+      ? api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`, options)
+      : api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`),
   activeRunForIssue: (issueId: string, options?: RequestOptions) =>
-    api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`, options),
+    options
+      ? api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`, options)
+      : api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`),
   liveRunsForCompany: (
     companyId: string,
     options?: number | { minCount?: number; limit?: number; distinctTasks?: boolean },
