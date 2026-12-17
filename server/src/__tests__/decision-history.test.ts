@@ -563,8 +563,10 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(pendingOnlyHistoryCall.result).toEqual({ items: [], nextCursor: null });
       expect(pendingOnlyHistoryCall.queries.some((q) => q.query.includes('from "approvals"'))).toBe(false);
 
-      // Seed resolved receipts across all 3 sources (interaction, decision, approval)
-      // plus a boundary comment so direct-task receipts after the boundary are included.
+      // Seed resolved receipts across all 3 sources on distinct single-source tasks
+      // (interaction-only handoff, approval-only handoff, decision-only post-boundary
+      // direct task, plus a separate pre-boundary direct task) so removing any one
+      // EXISTS branch in hasResolvedReceiptCondition() fails this test.
       const boundaryCommentId = randomUUID();
       const boundaryAt = new Date("2026-10-06T12:00:00.000Z");
       const beforeBoundaryAt = new Date("2026-10-06T11:55:00.000Z");
@@ -573,6 +575,22 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         id: boundaryCommentId, companyId, issueId: conversationId, authorUserId: userId, body: "/new", createdAt: boundaryAt,
       });
       await db.update(issues).set({ conversationBoundaryCommentId: boundaryCommentId }).where(eq(issues.id, conversationId));
+
+      const handoffApprovalTaskId = randomUUID();
+      const preBoundaryDirectTaskId = randomUUID();
+      await db.insert(issues).values([
+        {
+          id: handoffApprovalTaskId, companyId, identifier: "CSP-5", title: "Approval-only handoff",
+          assigneeAgentId: agentId, createdByUserId: userId, status: "in_progress",
+        },
+        {
+          id: preBoundaryDirectTaskId, companyId, identifier: "CSP-6", title: "Pre-boundary direct task",
+          assigneeAgentId: agentId, createdByUserId: userId, status: "done",
+        },
+      ]);
+      await db.insert(chatTaskHandoffs).values({
+        companyId, conversationId, taskId: handoffApprovalTaskId, agentId, sessionGeneration: 1,
+      });
 
       const resolvedInteractionId = randomUUID();
       const preBoundaryInteractionId = randomUUID();
@@ -589,7 +607,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
           payload: { version: 1, prompt: "Ship it?" }, result: { version: 1, outcome: "accepted" },
         },
         {
-          id: preBoundaryInteractionId, companyId, issueId: activeDirectTaskId, kind: "request_confirmation", status: "accepted",
+          id: preBoundaryInteractionId, companyId, issueId: preBoundaryDirectTaskId, kind: "request_confirmation", status: "accepted",
           title: "Pre-boundary direct confirm", createdByAgentId: agentId, resolvedByUserId: userId, resolvedAt: beforeBoundaryAt,
           payload: { version: 1, prompt: "Old?" }, result: { version: 1, outcome: "accepted" },
         },
@@ -605,7 +623,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         status: "approved", payload: { title: "Handoff approval" }, decidedByUserId: userId, decidedAt: afterBoundaryAt, updatedAt: afterBoundaryAt,
       });
       await db.insert(issueApprovals).values({
-        companyId, issueId: handoffTaskId, approvalId: resolvedApprovalId, linkedByAgentId: agentId,
+        companyId, issueId: handoffApprovalTaskId, approvalId: resolvedApprovalId, linkedByAgentId: agentId,
       });
 
       const resolvedPage = await receipts.list(companyId, conversationId, { actor, userId });

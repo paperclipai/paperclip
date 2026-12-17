@@ -12,6 +12,7 @@ import { z } from "zod";
 
 const handoffCursorIdSchema = z.uuid();
 const PENDING_QUESTION_FAST_PATH_LIMIT = 500;
+const OUTER_ISSUE_ID = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
 const _assertSinglePendingInteractionStatus: readonly ["pending"] = PENDING_INTERACTION_STATUSES;
 void _assertSinglePendingInteractionStatus;
 
@@ -63,26 +64,25 @@ export function conversationDecisionReceiptsService(db: Db) {
     return conversation;
   }
   function hasResolvedReceiptCondition(companyId: string): SQL {
-    const outerIssueId = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
     return sql`(
       exists (
         select 1 from ${issueThreadInteractions}
         where ${issueThreadInteractions.companyId} = ${companyId}
-          and ${issueThreadInteractions.issueId} = ${outerIssueId}
+          and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID}
           and ${issueThreadInteractions.resolvedAt} is not null
           and ${issueThreadInteractions.status} <> 'pending'
       )
       or exists (
         select 1 from ${decisions}
         where ${decisions.companyId} = ${companyId}
-          and ${decisions.originIssueId} = ${outerIssueId}
+          and ${decisions.originIssueId} = ${OUTER_ISSUE_ID}
           and ${decisions.status} <> 'open'
       )
       or exists (
         select 1 from ${issueApprovals}
         inner join ${approvals} on ${approvals.id} = ${issueApprovals.approvalId}
         where ${issueApprovals.companyId} = ${companyId}
-          and ${issueApprovals.issueId} = ${outerIssueId}
+          and ${issueApprovals.issueId} = ${OUTER_ISSUE_ID}
           and ${approvals.companyId} = ${companyId}
           and ${approvals.status} <> 'pending'
       )
@@ -208,9 +208,8 @@ export function conversationDecisionReceiptsService(db: Db) {
         : [...new Set(pendingRows.map((row) => row.issueId).filter((id) => id !== conversationId))];
       if (!overflowedFastPath && pendingQuestionIssueIds.length === 0) return [];
 
-      const outerIssueId = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
       const extraIssueCondition = overflowedFastPath
-        ? sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${outerIssueId} and ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`
+        ? sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID} and ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`
         : inUuidArray(issues.id, pendingQuestionIssueIds);
 
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {

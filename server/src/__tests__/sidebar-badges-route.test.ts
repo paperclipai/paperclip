@@ -398,17 +398,25 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     const ownerApp = routeApp(freshDb, ownerActor, sidebarBadgeRoutes);
     const ownerQueries: string[] = [];
     const ownerConcurrency = { active: 0, max: 0 };
-    let releaseFirstQuery: (() => void) | null = null;
-    let heldFirstQuery = false;
+    let startedExecutions = 0;
+    let releaseBarrier: (() => void) | null = null;
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+    const barrierPromise = new Promise<void>((resolve) => {
+      releaseBarrier = () => {
+        if (safetyTimer) {
+          clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
+        resolve();
+      };
+    });
     const restoreOwner = countExecutedQueries(freshDb, ownerQueries, ownerConcurrency, async () => {
-      if (!heldFirstQuery) {
-        heldFirstQuery = true;
-        await new Promise<void>((resolve) => {
-          releaseFirstQuery = resolve;
-          setTimeout(resolve, 25);
-        });
+      startedExecutions += 1;
+      if (startedExecutions === 1) {
+        safetyTimer = setTimeout(() => releaseBarrier?.(), 500);
+        await barrierPromise;
       } else {
-        releaseFirstQuery?.();
+        releaseBarrier?.();
       }
     });
     try {
