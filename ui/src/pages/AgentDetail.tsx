@@ -3389,8 +3389,10 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
     companyId: run.companyId,
     enabled: Boolean(run.companyId),
   });
-  const runToolbarSlots = runToolbarSlotsResult?.slots ?? [];
-  const hasPluginRunToolbar = !runToolbarSlotsResult?.errorMessage && runToolbarSlots.length > 0;
+  const runToolbarSlots = runToolbarSlotsResult?.errorMessage
+    ? []
+    : (runToolbarSlotsResult?.slots ?? []);
+  const hasPluginHoneycombRunLink = runToolbarSlots.some((slot) => slot.id === "honeycomb-run-link");
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
@@ -3642,27 +3644,31 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
                 <Eye className="h-3.5 w-3.5 mr-1" />
                 Inspect run
               </Button>
-              {hasPluginRunToolbar ? (
-                paperclipDeveloperMode && canUseProviderTrace
-                  ? runToolbarSlots.map((slot) => (
-                    <PluginSlotMount
-                      key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
-                      slot={slot}
-                      context={{
-                        companyId: run.companyId,
-                        entityType: "run",
-                        entityId: run.id,
-                      }}
-                      fallback={null}
-                    />
-                  ))
-                  : null
-              ) : (
+              {runToolbarSlots.map((slot) => (
+                <PluginSlotMount
+                  key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                  slot={slot}
+                  context={{
+                    companyId: run.companyId,
+                    entityType: "run",
+                    entityId: run.id,
+                  }}
+                  fallback={
+                    slot.id === "honeycomb-run-link" ? (
+                      <HoneycombRunLink
+                        runId={run.id}
+                        enabled={paperclipDeveloperMode && canUseProviderTrace}
+                      />
+                    ) : null
+                  }
+                />
+              ))}
+              {!hasPluginHoneycombRunLink ? (
                 <HoneycombRunLink
                   runId={run.id}
                   enabled={paperclipDeveloperMode && canUseProviderTrace}
                 />
-              )}
+              ) : null}
               {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
                 <Button
                   variant="ghost"
