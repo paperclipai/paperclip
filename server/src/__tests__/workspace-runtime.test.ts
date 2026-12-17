@@ -10434,6 +10434,9 @@ describe("when the managed sandbox is required", () => {
         base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
         config: { workspaceStrategy: { type: "git_worktree" } }, issue, agent: actor,
       });
+      const left = path.join(root, "instances", "default", "projects", "company-1", ".paperclip-branch-delete-left");
+      await fs.mkdir(left);
+      await fs.utimes(left, 0, 0);
       const cleanup = await cleanupExecutionWorkspaceArtifacts({
         workspace: {
           id: "execution-workspace-1", companyId: "company-1", cwd: workspace.cwd, providerType: "git_worktree",

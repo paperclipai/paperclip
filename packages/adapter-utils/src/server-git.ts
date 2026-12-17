@@ -221,24 +221,43 @@ async function isOwn(folder: string, company: string | null): Promise<boolean> {
   return company === null ? !contains(root, folder) : contains(root, folder) && await companyOfFolder(folder) === company;
 }
 
-const HOLDS_ONLY_OBJECTS = /(^|\/)objects\/[0-9a-f]{2}$/i;
 const MAX_CHECKED_ENTRIES = 500_000;
 const MAX_CHECKED_REPOSITORIES = 200;
 
-async function isOwnTarget(link: string, company: string | null): Promise<boolean> {
+async function findLinkedFolder(repository: ServerRepository, link: string): Promise<string | null> {
+  const { company } = repository;
   const target = await fs.realpath(link).catch(() => null);
-  if (target) return await isOwn(target, company);
+  if (target) {
+    if (!await isOwn(target, company)) throw new RepositoryUnreadableError(repository, "links");
+    return (await fs.lstat(target)).isDirectory() ? target : null;
+  }
   const missing = path.resolve(path.dirname(link), await fs.readlink(link));
   const parent = await fs.realpath(path.dirname(missing)).catch(() => null);
-  return parent !== null && await isOwn(parent, company) && !await fs.lstat(missing).catch(() => null);
+  if (parent === null || !await isOwn(parent, company) || await fs.lstat(missing).catch(() => null)) throw new RepositoryUnreadableError(repository, "links");
+  return null;
+}
+
+const MAX_OPEN_FOLDERS = 32;
+const waitingToOpen: Array<() => void> = [];
+let openFolders = 0;
+
+async function withOpenFolder<T>(work: () => Promise<T>): Promise<T> {
+  if (openFolders >= MAX_OPEN_FOLDERS) await new Promise<void>((resolve) => { waitingToOpen.push(resolve); });
+  else openFolders += 1;
+  try {
+    return await work();
+  } finally {
+    const next = waitingToOpen.shift();
+    if (next) next();
+    else openFolders -= 1;
+  }
 }
 
 type CheckedFolder = { stamp: string; count: number; folders: string[] };
 const checkedFolders = new Map<string, Map<string, CheckedFolder>>();
 
-async function checkFolder(repository: ServerRepository, gitFolder: string, folder: string, known: CheckedFolder | undefined, limit: number): Promise<CheckedFolder> {
-  const full = path.join(gitFolder, folder);
-  const stats = await fs.lstat(full, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+async function checkFolder(repository: ServerRepository, folder: string, known: CheckedFolder | undefined, limit: number): Promise<CheckedFolder> {
+  const stats = await fs.lstat(folder, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
     throw error;
   });
@@ -246,31 +265,35 @@ async function checkFolder(repository: ServerRepository, gitFolder: string, fold
   const stamp = stampOf(stats);
   if (known?.stamp === stamp) return known;
   const found: CheckedFolder = { stamp: BigInt(Date.now()) * 1_000_000n - stats.mtimeNs < 2_000_000_000n ? "" : stamp, count: 0, folders: [] };
-  for await (const entry of await fs.opendir(full, { bufferSize: 1024 })) {
-    if ((found.count += 1) > limit) throw new RepositoryUnreadableError(repository, "size");
-    const name = folder ? `${folder}/${entry.name}` : entry.name;
-    if (entry.isSymbolicLink()) {
-      if (!await isOwnTarget(path.join(gitFolder, name), repository.company)) throw new RepositoryUnreadableError(repository, "links");
-      found.stamp = "";
+  await withOpenFolder(async () => {
+    for await (const entry of await fs.opendir(folder, { bufferSize: 1024 })) {
+      if ((found.count += 1) > limit) throw new RepositoryUnreadableError(repository, "size");
+      const full = path.join(folder, entry.name);
+      if (entry.isSymbolicLink()) {
+        const linked = await findLinkedFolder(repository, full);
+        if (linked) found.folders.push(linked);
+        found.stamp = "";
+      }
+      if (entry.isDirectory()) found.folders.push(full);
     }
-    if (entry.isDirectory() && !HOLDS_ONLY_OBJECTS.test(name)) found.folders.push(name);
-  }
+  });
   return found;
 }
 
-async function assertOwnLinks(repository: ServerRepository, gitFolder: string): Promise<void> {
-  const known = checkedFolders.get(gitFolder);
+async function assertOwnLinks(repository: ServerRepository, start: string): Promise<void> {
+  const known = checkedFolders.get(start);
   const checked = new Map<string, CheckedFolder>();
+  const seen = new Set([start]);
   let count = 0;
-  for (let folders = [""]; folders.length > 0;) {
-    const found = await Promise.all(folders.map((folder) => checkFolder(repository, gitFolder, folder, known?.get(folder), MAX_CHECKED_ENTRIES - count)));
+  for (let folders = [start]; folders.length > 0;) {
+    const found = await Promise.all(folders.map((folder) => checkFolder(repository, folder, known?.get(folder), MAX_CHECKED_ENTRIES - count)));
     folders.forEach((folder, index) => checked.set(folder, found[index]!));
     for (const { count: more } of found) count += more;
     if (count > MAX_CHECKED_ENTRIES) throw new RepositoryUnreadableError(repository, "size");
-    folders = found.flatMap((folder) => folder.folders);
+    folders = found.flatMap((folder) => folder.folders).filter((folder) => !seen.has(folder) && seen.add(folder));
   }
-  checkedFolders.delete(gitFolder);
-  checkedFolders.set(gitFolder, checked);
+  checkedFolders.delete(start);
+  checkedFolders.set(start, checked);
   if (checkedFolders.size > MAX_CHECKED_REPOSITORIES) checkedFolders.delete(checkedFolders.keys().next().value!);
 }
 
@@ -285,15 +308,22 @@ export async function assertOwnGitFolder(repository: ServerRepository): Promise<
   for (const folder of new Set([repository.gitFolder, repository.commonFolder])) await assertOwnLinks(repository, folder);
 }
 
+async function hasOwnLinks(repository: ServerRepository, folder: string): Promise<boolean> {
+  return await assertOwnLinks(repository, folder).then(() => true, (error: unknown) => {
+    if (error instanceof RepositoryUnreadableError) return false;
+    throw error;
+  });
+}
+
 const MAX_STORE_LIST_BYTES = 64 * 1024;
 const MAX_STORES = 100;
 
-export async function borrowedStores(repository: ServerRepository): Promise<string[]> {
+export async function findStores(repository: ServerRepository): Promise<{ stores: string[]; outside: string[] }> {
   const { company } = repository;
   const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
-  if (!root || !contains(root, repository.top ?? repository.gitFolder)) return [];
   const outside: string[] = [];
   const stores = [path.join(repository.commonFolder, "objects")];
+  if (!root || !contains(root, repository.top ?? repository.gitFolder)) return { stores, outside };
   for (const store of stores) {
     const list = path.join(store, "info", "alternates");
     const actual = await fs.realpath(list).catch(() => null);
@@ -308,15 +338,16 @@ export async function borrowedStores(repository: ServerRepository): Promise<stri
       const folder = line.startsWith('"') ? null : await fs.realpath(path.resolve(store, line)).catch(() => undefined);
       if (folder === undefined) continue;
       if (folder === null || !await isOwn(folder, company)) outside.push(line);
-      else if (stores.length >= MAX_STORES) outside.push(line);
-      else if (!stores.includes(folder)) stores.push(folder);
+      else if (stores.includes(folder)) continue;
+      else if (stores.length >= MAX_STORES || !await hasOwnLinks(repository, folder)) outside.push(line);
+      else stores.push(folder);
     }
   }
-  return outside;
+  return { stores, outside };
 }
 
 async function assertOwnObjects(repository: ServerRepository): Promise<void> {
-  if ((await borrowedStores(repository)).length > 0) throw new RepositoryUnreadableError(repository, "objects");
+  if ((await findStores(repository)).outside.length > 0) throw new RepositoryUnreadableError(repository, "objects");
 }
 
 type Remembered<T> = { stamp: string; value: T };

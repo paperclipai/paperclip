@@ -4402,6 +4402,8 @@ export async function acquireGitWorktreeCleanupLock(worktreePath: string) {
   };
 }
 
+const BRANCH_DELETE_PREFIX = ".paperclip-branch-delete-";
+
 async function deleteGitBranchAtVerifiedTip(input: {
   repoRoot: string;
   branchName: string;
@@ -4413,7 +4415,12 @@ async function deleteGitBranchAtVerifiedTip(input: {
   const commonDir = path.isAbsolute(commonDirRaw)
     ? commonDirRaw
     : path.resolve(input.repoRoot, commonDirRaw);
-  const detachedGitDir = await fs.mkdtemp(path.join(await ownerFolderOf(commonDir) ?? os.tmpdir(), ".paperclip-branch-delete-"));
+  const ownerFolder = await ownerFolderOf(commonDir);
+  for (const name of ownerFolder ? await fs.readdir(ownerFolder) : []) {
+    const left = path.join(ownerFolder!, name);
+    if (name.startsWith(BRANCH_DELETE_PREFIX) && Date.now() - ((await fs.stat(left).catch(() => null))?.mtimeMs ?? Date.now()) > 24 * 60 * 60 * 1000) await fs.rm(left, { recursive: true, force: true });
+  }
+  const detachedGitDir = await fs.mkdtemp(path.join(ownerFolder ?? os.tmpdir(), BRANCH_DELETE_PREFIX));
   const detachedWorktree = `${detachedGitDir}-worktree`;
 
   try {
