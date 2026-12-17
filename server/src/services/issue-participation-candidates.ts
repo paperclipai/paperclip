@@ -60,6 +60,7 @@ export function canonicalIssueActivityLogFilter(companyId: string): SQL {
 export const PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD = 3000;
 export const PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING = 300;
 export const PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP = 2500;
+export const PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP = 25000;
 
 const pgInputIsValidSupportByDb = new WeakMap<object, Promise<boolean>>();
 
@@ -97,11 +98,15 @@ export function lowercaseUuidTextCondition(expr: SQL, usePgInputIsValid: boolean
  * `t_cutoff` is known and `remaining_eligible` exceeds
  * `PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING`.
  *
- * The inner company-wide index scans (`issue_comments_company_created_at_idx`
- * and `activity_log_company_issue_created_idx`) use `OFFSET 0` as a streaming
- * optimization fence so PostgreSQL does not push `re.id` down into an O(N)
- * per-issue Nested Loop under generic prepared plans, then hash-join and
- * aggregate per `remaining_eligible` issue before applying the 2,500-issue cap.
+ * Each company-wide index scan (`issue_comments_company_created_at_idx` and
+ * `activity_log_company_issue_created_idx`) is strictly bounded to
+ * `PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1` rows in a materialized CTE so
+ * PostgreSQL never scans unbounded company history and never pushes `re.id`
+ * down into an O(N) Nested Loop under generic prepared plans. When the bounded
+ * scan stays within budget, rows are joined to `remaining_eligible` and
+ * aggregated per issue before checking `PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP`;
+ * if either budget is exceeded, the flags flip false and the caller falls back
+ * to indexed per-issue LATERAL lookups.
  */
 export function buildBoundedRecentCutoffCtes(
   companyId: string,
@@ -112,6 +117,8 @@ export function buildBoundedRecentCutoffCtes(
   const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
   const rowCapSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP);
   const rowCapProbeLimitSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP + 1);
+  const scanCapSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP);
+  const scanCapProbeLimitSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1);
   const upperBoundClause = options?.enforceUpperBound === false
     ? sql``
     : sql`AND (SELECT cnt FROM remaining_stats) <= ${adaptiveThresholdSql}`;
@@ -119,45 +126,49 @@ export function buildBoundedRecentCutoffCtes(
       remaining_stats AS MATERIALIZED (
         SELECT count(*)::int AS cnt FROM remaining_eligible
       ),
+      recent_company_comments_scan AS MATERIALIZED (
+        SELECT
+          ${issueComments.issueId} AS issue_id,
+          ${issueComments.createdAt} AS created_at
+        FROM ${issueComments}
+        WHERE (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+          ${upperBoundClause}
+          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+          AND ${issueComments.companyId} = ${companyId}
+          AND ${issueComments.createdAt} >= (SELECT t_cutoff FROM cutoff)
+        ORDER BY ${issueComments.createdAt} DESC
+        LIMIT ${scanCapProbeLimitSql}
+      ),
       recent_company_comments AS MATERIALIZED (
         SELECT
           c.issue_id,
           MAX(c.created_at) AS latest_comment_at
-        FROM (
-          SELECT
-            ${issueComments.issueId} AS issue_id,
-            ${issueComments.createdAt} AS created_at
-          FROM ${issueComments}
-          WHERE (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
-            ${upperBoundClause}
-            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-            AND ${issueComments.companyId} = ${companyId}
-            AND ${issueComments.createdAt} >= (SELECT t_cutoff FROM cutoff)
-          ORDER BY ${issueComments.createdAt} DESC
-          OFFSET 0
-        ) c
+        FROM recent_company_comments_scan c
         INNER JOIN remaining_eligible re ON re.id = c.issue_id
+        WHERE (SELECT count(*) FROM recent_company_comments_scan) <= ${scanCapSql}
         GROUP BY c.issue_id
         LIMIT ${rowCapProbeLimitSql}
+      ),
+      recent_company_logs_scan AS MATERIALIZED (
+        SELECT
+          ${activityLog.entityId} AS entity_id,
+          ${activityLog.createdAt} AS created_at
+        FROM ${activityLog}
+        WHERE (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+          ${upperBoundClause}
+          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+          AND ${canonicalLogFilter}
+          AND ${activityLog.createdAt} >= (SELECT t_cutoff FROM cutoff)
+        ORDER BY ${activityLog.createdAt} DESC
+        LIMIT ${scanCapProbeLimitSql}
       ),
       recent_company_logs AS MATERIALIZED (
         SELECT
           al.entity_id,
           MAX(al.created_at) AS latest_log_at
-        FROM (
-          SELECT
-            ${activityLog.entityId} AS entity_id,
-            ${activityLog.createdAt} AS created_at
-          FROM ${activityLog}
-          WHERE (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
-            ${upperBoundClause}
-            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-            AND ${canonicalLogFilter}
-            AND ${activityLog.createdAt} >= (SELECT t_cutoff FROM cutoff)
-          ORDER BY ${activityLog.createdAt} DESC
-          OFFSET 0
-        ) al
+        FROM recent_company_logs_scan al
         INNER JOIN remaining_eligible re ON re.id::text = al.entity_id
+        WHERE (SELECT count(*) FROM recent_company_logs_scan) <= ${scanCapSql}
         GROUP BY al.entity_id
         LIMIT ${rowCapProbeLimitSql}
       ),
@@ -166,10 +177,12 @@ export function buildBoundedRecentCutoffCtes(
           (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
             ${upperBoundClause}
             AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND (SELECT count(*) FROM recent_company_comments_scan) <= ${scanCapSql}
             AND (SELECT count(*) FROM recent_company_comments) <= ${rowCapSql} AS use_recent_comments,
           (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
             ${upperBoundClause}
             AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND (SELECT count(*) FROM recent_company_logs_scan) <= ${scanCapSql}
             AND (SELECT count(*) FROM recent_company_logs) <= ${rowCapSql} AS use_recent_logs
       ),
       recent_comments_agg AS MATERIALIZED (

@@ -15,6 +15,10 @@ import {
 } from "@paperclipai/db";
 import { expect, it } from "vitest";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import {
+  PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP,
+  PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
+} from "../services/issue-participation-candidates.js";
 import { issueService, type IssueFilters } from "../services/issues.js";
 import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -289,7 +293,27 @@ describeEmbeddedPostgres("touchedByUserId recent candidates SQL performance", ()
         `expected no 500-row LATERAL fallback on activity_log, got max loops=${maxLogLoops}`,
       ).toBeLessThanOrEqual(100);
 
-      // Verify recent_comments_agg and recent_logs_agg actually populated rows (flags stayed TRUE).
+      // Verify recent_comments_agg and recent_logs_agg actually populated rows (flags stayed TRUE),
+      // and verify the underlying company-wide scans carry an explicit input row bound.
+      expect(candidateQuery!.query).toContain(
+        `LIMIT ${PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1}`,
+      );
+      expect(candidateQuery!.query).toContain(
+        `LIMIT ${PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP + 1}`,
+      );
+      const commentsScan = findSubplan(planTree, "CTE recent_company_comments_scan");
+      const logsScan = findSubplan(planTree, "CTE recent_company_logs_scan");
+      expect(commentsScan).not.toBeNull();
+      expect(logsScan).not.toBeNull();
+      expect(Number(commentsScan!["Actual Rows"] ?? 0)).toBeGreaterThan(2500);
+      expect(Number(commentsScan!["Actual Rows"] ?? 0)).toBeLessThanOrEqual(
+        PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1,
+      );
+      expect(Number(logsScan!["Actual Rows"] ?? 0)).toBeGreaterThan(2500);
+      expect(Number(logsScan!["Actual Rows"] ?? 0)).toBeLessThanOrEqual(
+        PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1,
+      );
+
       const commentsAgg = findSubplan(planTree, "CTE recent_comments_agg");
       const logsAgg = findSubplan(planTree, "CTE recent_logs_agg");
       expect(commentsAgg).not.toBeNull();
