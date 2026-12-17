@@ -538,4 +538,56 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(3);
     expect(container.textContent).toContain("Agent unavailable");
   });
+
+  it("preserves the canonical UUID target across React Query retries after a transient refresh failure", async () => {
+    const initial = makeAgent({ name: "Codie", urlKey: "codie" });
+    const renamed = makeAgent({ name: "Codie Retried", urlKey: "codie-retried" });
+    mockAgentsApi.get
+      .mockResolvedValueOnce(initial)
+      .mockRejectedValueOnce(new Error("Transient 503"))
+      .mockResolvedValueOnce(renamed);
+    mockEnvironmentsApi.list.mockResolvedValue([
+      {
+        id: "env-1",
+        driver: "plugin",
+        config: {},
+        pluginDriver: { pluginKey: "example.env", driverKey: "tasks" },
+      },
+    ]);
+    mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: 1, retryDelay: 0 } },
+    });
+    queryClient.setQueryData(["agents", COMPANY_ID], [initial]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={["/ACME/agents/codie/plugin:example.env:console"]}>
+          <QueryClientProvider client={queryClient}>
+            <Routes>
+              <Route path="/:companyPrefix/agents/:agentId/:tab" element={<AgentDetailPage />} />
+            </Routes>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["agents", "detail", AGENT_ID] });
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(3);
+    expect(mockAgentsApi.get).toHaveBeenNthCalledWith(2, AGENT_ID, COMPANY_ID);
+    expect(mockAgentsApi.get).toHaveBeenNthCalledWith(3, AGENT_ID, COMPANY_ID);
+    expect(container.textContent).toContain("Codie Retried");
+  });
 });

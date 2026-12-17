@@ -202,16 +202,16 @@ function registerAgentSlugAlias(
           companyId: known.companyId,
         };
         pendingMap.set(slug, pendingEntry);
-        try {
-          void queryClient.refetchQueries(
+        void queryClient
+          .refetchQueries(
             { predicate: (query) => targetQueries.has(query) },
             { cancelRefetch: true },
-          );
-        } finally {
-          if (pendingMap.get(slug) === pendingEntry) {
-            pendingMap.delete(slug);
-          }
-        }
+          )
+          .finally(() => {
+            if (pendingMap.get(slug) === pendingEntry) {
+              pendingMap.delete(slug);
+            }
+          });
       }
     });
   });
