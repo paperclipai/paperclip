@@ -475,7 +475,6 @@ export async function preparePluginWorkspace(
     const result = await callWorkspaceProvider(tx as unknown as Db, workers, {
       workspace,
       pluginId,
-      selectedProvider,
       poolDb: db,
       runId: input.runId,
       agentId: input.agentId,

@@ -59,7 +59,6 @@ export async function callWorkspaceProvider(
     /** The run's selected environment; forwarded only to an opted-in provider that owns its driver. */
     environment?: SelectedEnvironment | null;
     assertOwned?: () => void;
-    selectedProvider?: Awaited<ReturnType<typeof requireWorkspaceProviderWorker>>;
     poolDb?: Db;
   },
 ) {
@@ -68,8 +67,13 @@ export async function callWorkspaceProvider(
   const pluginId = binding?.pluginId ?? input.pluginId;
   if (!pluginId || !workspace.projectId)
     throw conflict("Workspace storage ownership is missing");
-  const selectedProvider = input.selectedProvider
-    ?? await requireWorkspaceProviderWorker(db, workers, workspace.companyId, pluginId, true);
+  const selectedProvider = await requireWorkspaceProviderWorker(
+    input.poolDb ?? db,
+    workers,
+    workspace.companyId,
+    pluginId,
+    true,
+  );
   const verifyExisting = input.operation.kind === "prepare" && input.operation.verifyExisting === true;
   if (verifyExisting && selectedProvider.manifestJson.workspaceProvider?.workspaceVerificationVersion !== 1)
     throw conflict("Workspace verification is unavailable");

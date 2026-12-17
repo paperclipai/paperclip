@@ -7,6 +7,7 @@ import {
   pluginCompanySettings,
   plugins,
   projects,
+  withDedicatedDbConnection,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -100,7 +101,7 @@ const support = await getEmbeddedPostgresTestSupport();
         workspaceHash: "hash-v2",
         lastEvaluatedAt: "2099-01-01T00:00:00.000Z",
       });
-      expect(pluginTableSelects).toBe(2);
+      expect(pluginTableSelects).toBe(3);
     } finally {
       selectSpy.mockRestore();
     }
@@ -162,14 +163,66 @@ const support = await getEmbeddedPostgresTestSupport();
     const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, first.id));
     expect(row).toBeTruthy();
 
-    const lifecycleResult = await withExecutionWorkspaceLifecycleLock(db, first.id, async () => "locked");
-    expect(lifecycleResult).toBe("locked");
+    const extractSqlText = (query: unknown): string => {
+      if (typeof query === "string") return query;
+      if (query && typeof query === "object" && "queryChunks" in query) {
+        return (query as { queryChunks: unknown[] }).queryChunks
+          .map((chunk) => {
+            if (chunk && typeof chunk === "object" && "value" in chunk && Array.isArray((chunk as { value: unknown }).value)) {
+              return (chunk as { value: string[] }).value.join("");
+            }
+            return "";
+          })
+          .join("");
+      }
+      return "";
+    };
 
-    const sourceResult = await withWorkspaceSourceLocks(
-      db,
-      { companyId: f.companyId, issueIds: [f.issueId] },
-      async () => "source-locked",
-    );
-    expect(sourceResult).toBe("source-locked");
+    const recordedSql: string[] = [];
+    let restoreDedicated: (() => void) | undefined;
+    await withDedicatedDbConnection(db, async (dedicated) => {
+      const origTransaction = dedicated.transaction.bind(dedicated);
+      dedicated.transaction = ((fn: (tx: unknown) => Promise<unknown>, config?: unknown) =>
+        origTransaction(async (tx) => {
+          const origExecute = tx.execute.bind(tx);
+          const wrappedTx = new Proxy(tx, {
+            get(txTarget, txProp, txReceiver) {
+              if (txProp === "execute") {
+                return (query: Parameters<typeof tx.execute>[0]) => {
+                  recordedSql.push(extractSqlText(query));
+                  return origExecute(query);
+                };
+              }
+              return Reflect.get(txTarget, txProp, txReceiver);
+            },
+          });
+          return fn(wrappedTx);
+        }, config as Parameters<typeof origTransaction>[1])) as typeof dedicated.transaction;
+      restoreDedicated = () => {
+        dedicated.transaction = origTransaction;
+      };
+    });
+
+    try {
+      recordedSql.length = 0;
+      const lifecycleResult = await withExecutionWorkspaceLifecycleLock(db, first.id, async () => "locked");
+      expect(lifecycleResult).toBe("locked");
+      expect(recordedSql).toHaveLength(1);
+      expect(recordedSql[0]).toContain("pg_advisory_xact_lock");
+      expect(recordedSql[0]).toContain("idle_in_transaction_session_timeout");
+
+      recordedSql.length = 0;
+      const sourceResult = await withWorkspaceSourceLocks(
+        db,
+        { companyId: f.companyId, issueIds: [f.issueId] },
+        async () => "source-locked",
+      );
+      expect(sourceResult).toBe("source-locked");
+      expect(recordedSql).toHaveLength(1);
+      expect(recordedSql[0]).toContain("pg_advisory_xact_lock");
+      expect(recordedSql[0]).toContain("idle_in_transaction_session_timeout");
+    } finally {
+      restoreDedicated?.();
+    }
   });
 });
