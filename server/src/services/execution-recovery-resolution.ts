@@ -41,7 +41,8 @@ import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
-import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
+import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, personInputWaitsForContinuation,
+  recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
 import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
@@ -580,6 +581,7 @@ export async function deliverReconciledExecutions(
           continue;
         }
         const pace = await followsFailedSameRunRetry(db, action.companyId, decision.runId)
+          && !await personInputWaitsForContinuation(db, action.companyId, task.id)
           ? automaticFollowUpPacing(db).reserve(new Date()) : null;
         if (pace?.heldUntil) { await deferContinuationDelivery(db, action, pace.heldUntil); continue; }
         releasePace = pace?.release ?? null;

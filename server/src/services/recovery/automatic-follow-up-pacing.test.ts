@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import type { heartbeatService } from "../heartbeat.js";
 import { sameRunResumeClaimEntry } from "../native-runtime/scheduled-resume-continuation.js";
-import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE } from "./automatic-follow-up-pacing.js";
+import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { automaticRunBrake } from "./automatic-run-brake.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -124,6 +125,32 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
     expect(new Set(starts.map(start => start.issueId)).size).toBe(50);
     expect(starts.filter(start => start.server === second).length).toBeGreaterThan(0);
   }, 120_000);
+
+  it.each(["message", "retry"])("starts a task with a person's saved %s at once while the limit is used up, and takes no place", async kind => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+    starts.length = 0;
+    const [person] = await seed(12);
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, person!.issueId));
+    await db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server", processStartedAt: new Date(Date.now() - 600_000) })
+      .where(eq(heartbeatRuns.id, person!.runId));
+    await db.insert(agentWakeupRequests).values({ companyId, agentId: person!.agentId, source: "on_demand", status: "deferred_issue_execution",
+      reason: kind === "retry" ? "task_retry" : "issue_commented", requestedByActorType: "user", requestedByActorId: "operator",
+      payload: { issueId: person!.issueId } });
+    expect(await ensureFreshContinuation(db, { companyId, runId: person!.runId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+
+    const server = startServer();
+    const pacing = automaticFollowUpPacing(server);
+    const places = Array.from({ length: AUTOMATIC_FOLLOW_UPS_PER_MINUTE }, () => pacing.reserve(new Date()));
+    await deliverReconciledExecutions(server, wakeOn(server));
+    expect(starts.map(start => start.issueId)).toEqual([person!.issueId]);
+
+    const [place] = places;
+    if (place!.heldUntil) throw new Error("The first place was held.");
+    place!.release();
+    expect(pacing.reserve(new Date()).heldUntil).toBeNull();
+    expect(pacing.reserve(new Date()).heldUntil).not.toBeNull();
+  }, 60_000);
 
   it("does not slow a follow-up whose run had no failed same-run retry", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
