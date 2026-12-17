@@ -187,7 +187,7 @@ describe("projects list performance and fail-closed authorization", () => {
     expect(mocks.decideReads).not.toHaveBeenCalled();
   });
 
-  it("falls back to per-project filtering when company-wide read is denied or a row spans another company", async () => {
+  it("falls back to per-project filtering when a returned row spans another company", async () => {
     mocks.listProjects.mockResolvedValue([
       { id: projectAId, companyId, name: "Open A", visibility: "open" },
       { id: projectBId, companyId: otherCompanyId, name: "Foreign B", visibility: "open" },
@@ -214,6 +214,36 @@ describe("projects list performance and fail-closed authorization", () => {
     const res = await request(app).get(`/api/companies/${companyId}/projects`);
     expect(res.status).toBe(200);
     expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId]);
+    expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to per-project filtering when company-wide project:read is denied even if all projects are open and in-company", async () => {
+    mocks.listProjects.mockResolvedValue([
+      { id: projectAId, companyId, name: "Open A", visibility: "open" },
+      { id: projectBId, companyId, name: "Open B", visibility: "open" },
+    ]);
+    mocks.decide.mockResolvedValue({
+      allowed: false,
+      reason: "deny_missing_membership",
+      action: "project:read",
+      explanation: "Denied",
+    });
+    mocks.decideReads.mockResolvedValue([
+      { allowed: false },
+      { allowed: true },
+    ]);
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects`);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectBId]);
     expect(mocks.decideReads).toHaveBeenCalledTimes(1);
   });
 
