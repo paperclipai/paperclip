@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { and, eq, ne, or } from "drizzle-orm";
 import {
   companies,
@@ -12,7 +11,6 @@ import {
 } from "@paperclipai/db";
 import {
   aiConnectionMetadataSchema,
-  aiProviderCatalogResultSchema,
   aiProviderPluginAppDefinition,
   aiProviderPluginDescriptorSchema,
   aiProviderPluginSlug,
@@ -30,120 +28,28 @@ import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import {
+  createAiProviderCatalogReader,
+  deleteManagedProvisionedEntry,
+  invalidateAiProviderCatalogCache,
+  invalidateManagedConnectionCache,
+  managedConnectionConfigMatches,
+  resetAiProviderPluginCachesForTest,
+  setManagedProvisionedEntry,
+  verifyCachedManagedConnection,
+  type AiProviderCatalogCacheOptions,
+} from "./ai-provider-catalog-cache.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-import { isIdleTaskDrainActive, trackIdleWork } from "./task-admission.js";
 
-const CATALOG_RPC_TIMEOUT_MS = 5_000;
+export {
+  invalidateAiProviderCatalogCache,
+  invalidateManagedConnectionCache,
+  resetAiProviderPluginCachesForTest,
+};
+
 const PREPARE_RPC_TIMEOUT_MS = 15_000;
 const REVOKE_RPC_TIMEOUT_MS = 5_000;
-const DEFAULT_CATALOG_FRESH_TTL_MS = 60_000;
-const DEFAULT_CATALOG_STALE_TTL_MS = 15 * 60_000;
-const DEFAULT_CATALOG_FAILURE_BACKOFF_MS = 15_000;
-const DEFAULT_CATALOG_CACHE_MAX_ENTRIES = 128;
-const MAX_MANAGED_PROVISIONED_ENTRIES = 512;
-
-type CatalogCacheEntry =
-  | {
-      kind: "available";
-      result: AiProviderCatalogResult;
-      fetchedAtMs: number;
-      nextRetryAtMs?: number;
-      workerHandle: unknown;
-    }
-  | {
-      kind: "failure";
-      result: AiProviderCatalogResult;
-      retryAfterMs: number;
-      workerHandle: unknown;
-    };
-
-interface WorkerManagerCatalogCache {
-  entries: Map<string, CatalogCacheEntry>;
-  inFlight: Map<string, Promise<AiProviderCatalogResult>>;
-  generation: number;
-}
-
-interface ManagedProvisionedEntry extends AiProviderPluginManagedConnection {
-  routingKey: string;
-}
-
-const workerCatalogCaches = new WeakMap<PluginWorkerManager, WorkerManagerCatalogCache>();
-const managedProvisionedCache = new WeakMap<Db, Map<string, ManagedProvisionedEntry>>();
 const inFlightManagedEnsure = new WeakMap<Db, Map<string, Promise<AiProviderPluginManagedConnection | null>>>();
-
-function setBoundedEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
-  if (map.has(key)) map.delete(key);
-  while (map.size >= maxEntries) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey === undefined) break;
-    map.delete(oldestKey);
-  }
-  map.set(key, value);
-}
-
-function getWorkerCatalogCache(workerManager: PluginWorkerManager): WorkerManagerCatalogCache {
-  let cache = workerCatalogCaches.get(workerManager);
-  if (!cache) {
-    cache = {
-      entries: new Map(),
-      inFlight: new Map(),
-      generation: 0,
-    };
-    workerCatalogCaches.set(workerManager, cache);
-    if (typeof workerManager.onConfigApplied === "function") {
-      workerManager.onConfigApplied(() => {
-        cache!.generation += 1;
-        cache!.entries.clear();
-        cache!.inFlight.clear();
-      });
-    }
-    if (typeof workerManager.onWorkerReady === "function") {
-      workerManager.onWorkerReady((pluginId) => {
-        cache!.generation += 1;
-        cache!.entries.delete(pluginId);
-        cache!.inFlight.delete(pluginId);
-      });
-    }
-  }
-  return cache;
-}
-
-export function invalidateAiProviderCatalogCache(workerManager: PluginWorkerManager | undefined, pluginId?: string): void {
-  if (!workerManager) return;
-  const cache = workerCatalogCaches.get(workerManager);
-  if (!cache) return;
-  cache.generation += 1;
-  if (pluginId) {
-    cache.entries.delete(pluginId);
-    cache.inFlight.delete(pluginId);
-    return;
-  }
-  cache.entries.clear();
-  cache.inFlight.clear();
-}
-
-export function invalidateManagedConnectionCache(db: Db, companyId?: string, pluginKey?: string): void {
-  const byKey = managedProvisionedCache.get(db);
-  if (!byKey) return;
-  if (!companyId && !pluginKey) {
-    byKey.clear();
-    return;
-  }
-  for (const key of byKey.keys()) {
-    const sep = key.indexOf(":");
-    if (sep === -1) continue;
-    const keyCompanyId = key.slice(0, sep);
-    const keyPluginKey = key.slice(sep + 1);
-    if (companyId && keyCompanyId !== companyId) continue;
-    if (pluginKey && keyPluginKey !== pluginKey) continue;
-    byKey.delete(key);
-  }
-}
-
-export function resetAiProviderPluginCachesForTest(db?: Db, workerManager?: PluginWorkerManager): void {
-  if (workerManager) invalidateAiProviderCatalogCache(workerManager);
-  if (db) invalidateManagedConnectionCache(db);
-}
 
 function managedPluginConnectionUid(pluginKey: string): string {
   return `ai-plugin-managed:${aiProviderPluginSlug(pluginKey)}`;
@@ -199,21 +105,11 @@ export function aiProviderPluginService(
   workerManager?: PluginWorkerManager,
   options?: {
     prepareTimeoutMs?: number;
-    catalogCache?: {
-      freshTtlMs?: number;
-      staleTtlMs?: number;
-      failureBackoffMs?: number;
-      maxEntries?: number;
-      now?: () => number;
-    };
+    catalogCache?: AiProviderCatalogCacheOptions;
   },
 ) {
   const prepareTimeoutMs = options?.prepareTimeoutMs ?? PREPARE_RPC_TIMEOUT_MS;
-  const catalogFreshTtlMs = Math.max(0, options?.catalogCache?.freshTtlMs ?? DEFAULT_CATALOG_FRESH_TTL_MS);
-  const catalogStaleTtlMs = Math.max(catalogFreshTtlMs, options?.catalogCache?.staleTtlMs ?? DEFAULT_CATALOG_STALE_TTL_MS);
-  const catalogFailureBackoffMs = Math.max(0, options?.catalogCache?.failureBackoffMs ?? DEFAULT_CATALOG_FAILURE_BACKOFF_MS);
-  const catalogCacheMaxEntries = Math.max(1, options?.catalogCache?.maxEntries ?? DEFAULT_CATALOG_CACHE_MAX_ENTRIES);
-  const catalogNow = options?.catalogCache?.now ?? Date.now;
+  const fetchCatalog = createAiProviderCatalogReader(workerManager, options?.catalogCache);
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
     const descriptor = parseManifestDescriptor(plugin?.manifestJson);
@@ -224,156 +120,6 @@ export function aiProviderPluginService(
       throw unprocessable("This AI provider plugin worker is currently unavailable. Retry in a moment.");
     }
     return { plugin, descriptor };
-  }
-
-  function currentWorkerHandle(pluginId: string): unknown {
-    return typeof workerManager?.getWorker === "function" ? workerManager.getWorker(pluginId) : undefined;
-  }
-
-  async function runCatalogFetch(
-    cache: WorkerManagerCatalogCache,
-    pluginId: string,
-    workerHandle: unknown,
-    staleFallback?: Extract<CatalogCacheEntry, { kind: "available" }>,
-  ): Promise<AiProviderCatalogResult> {
-    const startGeneration = cache.generation;
-    const canPersistResult = () =>
-      cache.generation === startGeneration
-      && Boolean(workerManager?.isRunning(pluginId))
-      && currentWorkerHandle(pluginId) === workerHandle;
-    const task = (async (): Promise<AiProviderCatalogResult> => {
-      try {
-        const raw = await withTimeout(
-          workerManager!.call(pluginId, "getAiProviderCatalog", {}),
-          CATALOG_RPC_TIMEOUT_MS,
-          "Timed out loading AI provider catalog",
-        );
-        const parsed = aiProviderCatalogResultSchema.safeParse(raw);
-        if (!parsed.success) {
-          logger.warn({ pluginId }, "AI provider plugin returned an invalid catalog payload");
-          const fallback: AiProviderCatalogResult = {
-            available: false,
-            reason: "The AI provider returned an invalid catalog.",
-            models: [],
-          };
-          if (canPersistResult()) {
-            const nowMs = catalogNow();
-            if (staleFallback && nowMs - staleFallback.fetchedAtMs < catalogStaleTtlMs) {
-              staleFallback.nextRetryAtMs = nowMs + catalogFailureBackoffMs;
-            } else if (catalogFailureBackoffMs > 0) {
-              setBoundedEntry(
-                cache.entries,
-                pluginId,
-                { kind: "failure", result: fallback, retryAfterMs: nowMs + catalogFailureBackoffMs, workerHandle },
-                catalogCacheMaxEntries,
-              );
-            }
-          }
-          return fallback;
-        }
-        if (canPersistResult()) {
-          if (parsed.data.available) {
-            setBoundedEntry(
-              cache.entries,
-              pluginId,
-              { kind: "available", result: parsed.data, fetchedAtMs: catalogNow(), workerHandle },
-              catalogCacheMaxEntries,
-            );
-          } else {
-            // Do not cache explicit available:false responses so newly configured/enabled
-            // providers become visible immediately; clear any stale available:true entry.
-            cache.entries.delete(pluginId);
-          }
-        }
-        return parsed.data;
-      } catch (error) {
-        logger.warn(
-          { pluginId, err: error instanceof Error ? error.message : String(error) },
-          "Failed to load AI provider catalog from plugin worker",
-        );
-        const fallback: AiProviderCatalogResult = {
-          available: false,
-          reason: "The AI provider is temporarily unavailable.",
-          models: [],
-        };
-        if (canPersistResult()) {
-          const nowMs = catalogNow();
-          if (staleFallback && nowMs - staleFallback.fetchedAtMs < catalogStaleTtlMs) {
-            staleFallback.nextRetryAtMs = nowMs + catalogFailureBackoffMs;
-          } else if (catalogFailureBackoffMs > 0) {
-            setBoundedEntry(
-              cache.entries,
-              pluginId,
-              { kind: "failure", result: fallback, retryAfterMs: nowMs + catalogFailureBackoffMs, workerHandle },
-              catalogCacheMaxEntries,
-            );
-          }
-        }
-        return fallback;
-      }
-    })().finally(() => {
-      if (cache.inFlight.get(pluginId) === task) {
-        cache.inFlight.delete(pluginId);
-      }
-    });
-    cache.inFlight.set(pluginId, task);
-    return task;
-  }
-
-  async function fetchCatalog(
-    pluginId: string,
-    fetchOptions?: { forceRefresh?: boolean; staleWhileRevalidate?: boolean },
-  ): Promise<AiProviderCatalogResult> {
-    if (!workerManager?.isRunning(pluginId)) {
-      if (workerManager) {
-        invalidateAiProviderCatalogCache(workerManager, pluginId);
-      }
-      return { available: false, reason: "The AI provider worker is currently unavailable.", models: [] };
-    }
-    const cache = getWorkerCatalogCache(workerManager);
-    const workerHandle = currentWorkerHandle(pluginId);
-    const nowMs = catalogNow();
-    let existing = cache.entries.get(pluginId);
-    if (existing && existing.workerHandle !== workerHandle) {
-      cache.entries.delete(pluginId);
-      existing = undefined;
-    }
-
-    if (!fetchOptions?.forceRefresh && existing) {
-      if (existing.kind === "available") {
-        const ageMs = nowMs - existing.fetchedAtMs;
-        if (ageMs < catalogFreshTtlMs) {
-          setBoundedEntry(cache.entries, pluginId, existing, catalogCacheMaxEntries);
-          return existing.result;
-        }
-        if (ageMs < catalogStaleTtlMs) {
-          setBoundedEntry(cache.entries, pluginId, existing, catalogCacheMaxEntries);
-          if (
-            fetchOptions?.staleWhileRevalidate !== false
-            && !isIdleTaskDrainActive()
-            && !cache.inFlight.has(pluginId)
-            && (existing.nextRetryAtMs === undefined || nowMs >= existing.nextRetryAtMs)
-          ) {
-            void trackIdleWork(runCatalogFetch(cache, pluginId, workerHandle, existing)).catch(() => {});
-          }
-          return existing.result;
-        }
-        cache.entries.delete(pluginId);
-        existing = undefined;
-      } else if (nowMs < existing.retryAfterMs) {
-        return existing.result;
-      } else {
-        cache.entries.delete(pluginId);
-        existing = undefined;
-      }
-    }
-
-    if (!fetchOptions?.forceRefresh) {
-      const pending = cache.inFlight.get(pluginId);
-      if (pending) return pending;
-    }
-
-    return runCatalogFetch(cache, pluginId, workerHandle);
   }
 
   async function canUserAccessOrganizationGrant(
@@ -508,53 +254,23 @@ export function aiProviderPluginService(
     const flightKey = `${companyId}:${pluginKey}`;
     const slug = aiProviderPluginSlug(pluginKey);
     const provider = managedProviderForProtocol(descriptor.protocol);
-    const routingKey = JSON.stringify({
-      slug,
-      provider,
+    const routing = aiProviderRoutingSchema.parse({
+      kind: "plugin",
+      pluginKey,
       protocol: descriptor.protocol,
-      harnesses: descriptor.harnesses ?? null,
+      ...(descriptor.harnesses?.length ? { harnesses: descriptor.harnesses } : {}),
       models: catalogState.models,
     });
-    const provisionedMap = managedProvisionedCache.get(db);
-    const cachedProvisioned = provisionedMap?.get(flightKey);
-    if (cachedProvisioned && cachedProvisioned.routingKey === routingKey) {
-      const [live] = await db
-        .select({
-          connectionStatus: toolConnections.status,
-          connectionEnabled: toolConnections.enabled,
-          grantStatus: connectionGrants.status,
-        })
-        .from(toolConnections)
-        .innerJoin(
-          connectionGrants,
-          and(
-            eq(connectionGrants.companyId, toolConnections.companyId),
-            eq(connectionGrants.connectionId, toolConnections.id),
-          ),
-        )
-        .where(
-          and(
-            eq(toolConnections.companyId, companyId),
-            eq(toolConnections.id, cachedProvisioned.connectionId),
-            eq(connectionGrants.id, cachedProvisioned.grantId),
-          ),
-        )
-        .limit(1);
-      if (live) {
-        if (live.connectionStatus === "active" && live.connectionEnabled && live.grantStatus === "active") {
-          return {
-            connectionId: cachedProvisioned.connectionId,
-            grantId: cachedProvisioned.grantId,
-            provider: cachedProvisioned.provider,
-            method: cachedProvisioned.method,
-          };
-        }
-        // Preserve explicit operator disable/archive/revoke without re-provisioning.
-        provisionedMap!.delete(flightKey);
-        return null;
-      }
-      provisionedMap!.delete(flightKey);
-    }
+    const routingKey = JSON.stringify({ slug, provider, routing });
+    const cachedCheck = await verifyCachedManagedConnection(db, {
+      companyId,
+      flightKey,
+      slug,
+      provider,
+      routing,
+      routingKey,
+    });
+    if (cachedCheck.hit) return cachedCheck.value;
 
     let byKey = inFlightManagedEnsure.get(db);
     if (!byKey) {
@@ -567,13 +283,6 @@ export function aiProviderPluginService(
     const task = (async (): Promise<AiProviderPluginManagedConnection | null> => {
       const managedUid = managedPluginConnectionUid(pluginKey);
       const label = managedAiHarnessLabel({ name: descriptor.name, managedHarness: descriptor.managedHarness });
-      const routing = aiProviderRoutingSchema.parse({
-        kind: "plugin",
-        pluginKey,
-        protocol: descriptor.protocol,
-        ...(descriptor.harnesses?.length ? { harnesses: descriptor.harnesses } : {}),
-        models: catalogState.models,
-      });
 
       const postCommitPublications: ActivityPublication[] = [];
       const ensured = await db.transaction(async (tx) => {
@@ -690,13 +399,7 @@ export function aiProviderPluginService(
             ? connection.config
             : {}) as Record<string, unknown>;
           const currentAi = aiConnectionMetadataSchema.safeParse(currentConfig.ai);
-          const needsRoutingUpdate =
-            !currentAi.success
-            || currentAi.data.provider !== provider
-            || currentAi.data.method !== "api_key"
-            || !isDeepStrictEqual(currentAi.data.routing, routing)
-            || currentConfig.sourceTemplateKey !== slug;
-          if (needsRoutingUpdate) {
+          if (!managedConnectionConfigMatches(currentConfig, { slug, provider, routing })) {
             await tx
               .update(toolConnections)
               .set({
@@ -818,14 +521,9 @@ export function aiProviderPluginService(
         publishActivity(publication);
       }
       if (ensured) {
-        let map = managedProvisionedCache.get(db);
-        if (!map) {
-          map = new Map();
-          managedProvisionedCache.set(db, map);
-        }
-        setBoundedEntry(map, flightKey, { ...ensured, routingKey }, MAX_MANAGED_PROVISIONED_ENTRIES);
+        setManagedProvisionedEntry(db, flightKey, { ...ensured, routingKey });
       } else {
-        managedProvisionedCache.get(db)?.delete(flightKey);
+        deleteManagedProvisionedEntry(db, flightKey);
       }
       return ensured;
     })().finally(() => {
