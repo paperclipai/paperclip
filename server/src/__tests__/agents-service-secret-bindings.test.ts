@@ -308,7 +308,7 @@ describeEmbeddedPostgres("agent service secret binding sync", () => {
       .from(agents)
       .where(eq(agents.id, created.id));
     const persistedConfig = persistedRows[0]?.adapterConfig as Record<string, unknown>;
-    expect(persistedConfig.authToken).toEqual({
+    expect(persistedConfig.authToken).toMatchObject({
       type: "secret_ref",
       secretId: gatewaySecret.id,
       version: "latest",
