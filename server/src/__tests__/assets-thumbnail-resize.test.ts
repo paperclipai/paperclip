@@ -605,7 +605,7 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
   });
 
   it("negotiates image/webp on ?size= asset thumbnails with Vary: Accept, distinct ETags, and isolated cache/single-flight keys", async () => {
-    const { acceptsWebp } = await import("../services/asset-content-cache.js");
+    const { acceptsWebp, resolveThumbnailNegotiation } = await import("../services/asset-thumbnail-negotiation.js");
     expect(acceptsWebp(undefined)).toBe(false);
     expect(acceptsWebp("*/*")).toBe(false);
     expect(acceptsWebp("image/*")).toBe(false);
@@ -616,6 +616,18 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     expect(acceptsWebp("image/webp")).toBe(true);
     expect(acceptsWebp("image/avif,image/webp,image/apng,image/*,*/*;q=0.8")).toBe(true);
     expect(acceptsWebp("image/webp;foo=bar;q=0.5")).toBe(true);
+    expect(resolveThumbnailNegotiation("image/webp", "image/webp")).toEqual({
+      format: "orig",
+      preferWebp: false,
+      varyAccept: false,
+      cacheKeySuffix: "",
+    });
+    expect(resolveThumbnailNegotiation("image/jpeg", "image/webp")).toEqual({
+      format: "webp",
+      preferWebp: true,
+      varyAccept: true,
+      cacheKeySuffix: ":webp",
+    });
 
     const width = 512;
     const height = 512;

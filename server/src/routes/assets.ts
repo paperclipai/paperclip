@@ -1,6 +1,5 @@
 import { canActorReadAssetContent } from "../services/asset-content-access.js";
 import {
-  acceptsWebp,
   AssetCacheBypassError,
   AssetCacheClientAbortedError,
   formatAssetEtagToken,
@@ -8,12 +7,12 @@ import {
   hasValidAssetSha256Etag,
   isCacheableAssetObjectKey,
   isResizableRasterContentType,
-  isWebpNegotiableContentType,
   matchesIfNoneMatch,
   MAX_CACHEABLE_ASSET_BYTES,
   readBoundedStreamBuffer,
   tryResizeRasterAssetImage,
 } from "../services/asset-content-cache.js";
+import { resolveThumbnailNegotiation } from "../services/asset-thumbnail-negotiation.js";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import createDOMPurify from "dompurify";
@@ -452,15 +451,16 @@ export function assetRoutes(db: Db, storage: StorageService) {
     const rangeSyntax = rawRange && /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
     const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
     const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
-    const negotiableWebp =
-      effectiveThumbnailSize !== null && isWebpNegotiableContentType(asset.contentType);
-    const preferWebp = negotiableWebp && acceptsWebp(req.headers.accept);
-    const thumbnailFormat = preferWebp ? "webp" : "orig";
+    const thumbnailVariant = resolveThumbnailNegotiation(
+      asset.contentType,
+      req.headers.accept,
+      effectiveThumbnailSize !== null,
+    );
     const etagToken = validSha256Etag
-      ? formatAssetEtagToken(asset.sha256, effectiveThumbnailSize, thumbnailFormat)
+      ? formatAssetEtagToken(asset.sha256, effectiveThumbnailSize, thumbnailVariant.format)
       : null;
     res.setHeader("Accept-Ranges", effectiveThumbnailSize !== null ? "none" : "bytes");
-    if (negotiableWebp) {
+    if (thumbnailVariant.varyAccept) {
       res.vary("Accept");
     }
     if (etagToken) res.setHeader("ETag", `"${etagToken}"`);
@@ -489,8 +489,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
 
     if (effectiveThumbnailSize !== null) {
-      const formatCacheSuffix = preferWebp ? ":webp" : "";
-      const cacheKey = `${asset.companyId}:${asset.id}:${validSha256Etag ? asset.sha256 : "no-sha"}:s${effectiveThumbnailSize}${formatCacheSuffix}`;
+      const cacheKey = `${asset.companyId}:${asset.id}:${validSha256Etag ? asset.sha256 : "no-sha"}:s${effectiveThumbnailSize}${thumbnailVariant.cacheKeySuffix}`;
       const requestAbort = new AbortController();
       const onClose = () => {
         if (!res.writableEnded) {
@@ -520,7 +519,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
               sourceContentType,
               effectiveThumbnailSize,
               signal,
-              { preferWebp },
+              { format: thumbnailVariant.format },
             );
             if (resized) {
               return {

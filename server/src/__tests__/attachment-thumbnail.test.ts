@@ -348,6 +348,15 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(corruptRes.headers["etag"]).toBe(`"${corruptAtt.sha256}"`);
     expect(Buffer.from(corruptRes.body)).toEqual(corruptBytes);
 
+    const corruptWebpRes = await request(app)
+      .get("/api/attachments/att-corrupt/content?size=256")
+      .set("Accept", "image/webp")
+      .expect(200);
+    expect(corruptWebpRes.headers["accept-ranges"]).toBe("bytes");
+    expect(corruptWebpRes.headers["etag"]).toBe(`"${corruptAtt.sha256}"`);
+    expect(corruptWebpRes.headers["content-type"]).toBe("image/png");
+    expect(Buffer.from(corruptWebpRes.body)).toEqual(corruptBytes);
+
     // Authz failure returns 404 even when ?size=invalid (no parameter-validation oracle).
     mockAccessService.decide.mockResolvedValueOnce({ allowed: false, explanation: "Denied" });
     await request(app).get("/api/attachments/att-corrupt/content?size=invalid").expect(404);

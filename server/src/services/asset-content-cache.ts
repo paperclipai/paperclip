@@ -20,12 +20,6 @@ const RESIZABLE_RASTER_CONTENT_TYPES = new Set([
   "image/jpg",
   "image/webp",
 ]);
-const WEBP_NEGOTIABLE_CONTENT_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-]);
-const ACCEPT_Q_VALUE_PATTERN = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 // Cap single raster inputs at 8 MP (e.g. 2880x1800 / 3024x1964 Retina screenshots, <=32 MiB RGBA)
 // while bounding total process-wide concurrent native sharp RGBA decode memory to <=32 MiB.
 export const MAX_RESIZABLE_INPUT_PIXELS = 8_388_608;
@@ -128,46 +122,12 @@ export function isResizableRasterContentType(contentType: string | null | undefi
   return RESIZABLE_RASTER_CONTENT_TYPES.has(mediaType);
 }
 
-export function isWebpNegotiableContentType(contentType: string | null | undefined): boolean {
-  if (typeof contentType !== "string") return false;
-  const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  return WEBP_NEGOTIABLE_CONTENT_TYPES.has(mediaType);
-}
-
-export function acceptsWebp(acceptHeader: string | string[] | undefined): boolean {
-  if (!acceptHeader) return false;
-  const raw = Array.isArray(acceptHeader) ? acceptHeader.join(",") : acceptHeader;
-  for (const part of raw.split(",")) {
-    const segments = part.split(";");
-    const mediaType = segments[0]?.trim().toLowerCase();
-    if (mediaType !== "image/webp") continue;
-    let q = 1;
-    let valid = true;
-    for (let i = 1; i < segments.length; i += 1) {
-      const param = segments[i]?.trim();
-      if (!param) continue;
-      const eqIdx = param.indexOf("=");
-      if (eqIdx === -1) continue;
-      const key = param.slice(0, eqIdx).trim().toLowerCase();
-      if (key !== "q") continue;
-      const val = param.slice(eqIdx + 1).trim();
-      if (!ACCEPT_Q_VALUE_PATTERN.test(val)) {
-        valid = false;
-        break;
-      }
-      q = Number.parseFloat(val);
-    }
-    if (valid && q > 0) return true;
-  }
-  return false;
-}
-
 export async function tryResizeRasterAssetImage(
   source: Buffer,
   contentType: string,
   targetSize: number,
   signal?: AbortSignal,
-  options?: { preferWebp?: boolean },
+  options?: { format?: AssetThumbnailFormat; preferWebp?: boolean },
 ): Promise<{ body: Buffer; contentType: string } | null> {
   if (signal?.aborted) {
     throw signal.reason instanceof Error ? signal.reason : new AssetCacheClientAbortedError();
@@ -175,7 +135,9 @@ export async function tryResizeRasterAssetImage(
   const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   if (!RESIZABLE_RASTER_CONTENT_TYPES.has(mediaType)) return null;
   const sourceOutputContentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
-  const encodeAsWebp = Boolean(options?.preferWebp) && sourceOutputContentType !== "image/webp";
+  const encodeAsWebp =
+    (options?.format === "webp" || Boolean(options?.preferWebp))
+    && sourceOutputContentType !== "image/webp";
   const outputContentType = encodeAsWebp ? "image/webp" : sourceOutputContentType;
   try {
     const image = sharp(source, { limitInputPixels: MAX_RESIZABLE_INPUT_PIXELS });
