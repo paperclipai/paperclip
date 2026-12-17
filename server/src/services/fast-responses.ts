@@ -362,8 +362,6 @@ export async function enqueueFastResponse(
         return;
       if (await isQueuedBehindActiveIssueRun(dbTx, source))
         return;
-      // Dot owns the conversational reply. Starting a separate inference turn
-      // here can post the answer before Dot starts, even when the run is stopped.
       if (source.agentId && isPersonalAgentChat(source)) {
         const [agent] = await dbTx.select({ dot: isOpenAiDotAgent }).from(agents).where(and(
           eq(agents.id, source.agentId),

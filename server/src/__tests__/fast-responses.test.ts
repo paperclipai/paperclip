@@ -201,7 +201,6 @@ describe("fast response accepted turns", () => {
     const requests = () => db.select().from(fastResponseRequests).where(eq(fastResponseRequests.companyId, f.companyId));
     expect(await requests()).toHaveLength(0);
 
-    // A receipt accepted by an older build must also be suppressed on delivery.
     await db.insert(fastResponseRequests).values({ ...source, expiresAt: new Date(Date.now() + 30_000) });
     await f.service.sweepPending();
     expect(await requests()).toMatchObject([{ publicationStatus: "suppressed" }]);
