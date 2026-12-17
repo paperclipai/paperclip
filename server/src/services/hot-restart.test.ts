@@ -136,6 +136,34 @@ describe("hot-restart path compatibility", () => {
     ).resolves.toBe("2026-08-01T01:02:03.456Z");
   });
 
+  it("falls back to Win32_Process creation time when Get-Process start time is inaccessible", async () => {
+    let script = "";
+    await expect(
+      readProcessStartedAt(792, {
+        platform: "win32",
+        runCommand: async (_command, args) => {
+          script = args.at(-1) ?? "";
+          return "2026-08-01T01:02:05.000Z\r\n";
+        },
+      }),
+    ).resolves.toBe("2026-08-01T01:02:05.000Z");
+    expect(script).toContain("Get-Process -Id 792");
+    expect(script).toContain("Get-CimInstance -ClassName Win32_Process");
+    expect(script).toContain("CreationDate");
+  });
+
+  it("fails closed when neither Windows process query can establish a start time", async () => {
+    const commands: string[] = [];
+    await expect(readProcessStartedAt(793, {
+      platform: "win32",
+      runCommand: async (command) => {
+        commands.push(command);
+        throw new Error("Access is denied");
+      },
+    })).rejects.toThrow("Access is denied");
+    expect(commands).toEqual(["powershell.exe", "pwsh.exe"]);
+  });
+
   it("falls back from Windows PowerShell to pwsh", async () => {
     const commands: string[] = [];
     await expect(
