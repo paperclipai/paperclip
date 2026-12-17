@@ -81,6 +81,7 @@ const MAX_PENDING_EVENTS: usize = 8_320;
 // Matches the bounded number of pending ACPX tool calls.
 const MAX_OPEN_SEMANTIC_CALLS: usize = 4_096;
 const MAX_EVENTS_PER_POLL: usize = 128;
+const LIVE_REQUEST_SNAPSHOT_TIME_LIMIT: Duration = Duration::from_secs(5);
 const PROVIDER_LIFETIME_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
 const PROVIDER_LIFETIME_CONFIRMATION_RETRY: Duration = Duration::from_millis(10);
 
@@ -2917,11 +2918,25 @@ impl AcpxCommandExecutor {
     }
 
     fn snapshot_live_requests(&mut self) -> Result<CommandExecution, DurableRunnerError> {
-        let session = self.session.as_mut().ok_or_else(|| {
+        let deadline = Instant::now() + LIVE_REQUEST_SNAPSHOT_TIME_LIMIT;
+        let live_requests = loop {
+            let session = self.session.as_mut().ok_or_else(|| {
+                DurableRunnerError::invalid("ACPX request snapshot requires the surviving provider")
+            })?;
+            let live_requests = session.read_live_request_snapshot().map_err(|error| {
+                DurableRunnerError::invalid(format!("ACPX live request snapshot failed: {error}"))
+            })?;
+            if let Some(live_requests) = live_requests {
+                break live_requests;
+            }
+            if Instant::now() >= deadline || !self.retain_buffered_provider_events()? {
+                return Err(DurableRunnerError::invalid(
+                    "ACPX live request snapshot failed: ACPX request snapshot changed session or turn",
+                ));
+            }
+        };
+        let session = self.session.as_ref().ok_or_else(|| {
             DurableRunnerError::invalid("ACPX request snapshot requires the surviving provider")
-        })?;
-        let live_requests = session.verify_live_request_snapshot().map_err(|error| {
-            DurableRunnerError::invalid(format!("ACPX live request snapshot failed: {error}"))
         })?;
         let state = self
             .state
@@ -3046,28 +3061,30 @@ impl AcpxCommandExecutor {
         self.poll_provider_events(MAX_EVENTS_PER_POLL, disconnected)
     }
 
-    fn retain_buffered_provider_events(&mut self) -> Result<(), DurableRunnerError> {
+    fn retain_buffered_provider_events(&mut self) -> Result<bool, DurableRunnerError> {
         if self
             .session
             .as_ref()
             .is_some_and(AcpxProviderSession::awaits_next_turn)
         {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(session) = self.session.as_mut() {
             session.settle_park_observation().map_err(|error| {
                 DurableRunnerError::invalid(format!("ACPX observation settlement failed: {error}"))
             })?;
         }
+        let mut processed = false;
         loop {
             let count = self
                 .session
                 .as_ref()
                 .map_or(0, AcpxProviderSession::buffered_event_count);
             if count == 0 {
-                return Ok(());
+                return Ok(processed);
             }
             self.poll_provider_events(count.min(MAX_EVENTS_PER_POLL), false)?;
+            processed = true;
         }
     }
 

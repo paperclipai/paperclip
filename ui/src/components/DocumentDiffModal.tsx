@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { QueryKey } from "@tanstack/react-query";
 import type { DocumentRevision } from "@paperclipai/shared";
@@ -41,6 +41,8 @@ export function DocumentDiffModal({
   onOpenChange,
   revisionsQueryKey,
   revisionsQueryFn,
+  initialLeftRevisionNumber,
+  initialRightRevisionNumber,
 }: {
   issueId?: string;
   documentKey: string;
@@ -49,6 +51,8 @@ export function DocumentDiffModal({
   onOpenChange: (open: boolean) => void;
   revisionsQueryKey?: QueryKey;
   revisionsQueryFn?: () => Promise<DocumentRevision[]>;
+  initialLeftRevisionNumber?: number | null;
+  initialRightRevisionNumber?: number | null;
 }) {
   const { data: revisions } = useQuery({
     queryKey: revisionsQueryKey ?? queryKeys.issues.documentRevisions(issueId ?? "", documentKey),
@@ -61,16 +65,27 @@ export function DocumentDiffModal({
     return [...revisions].sort((a, b) => b.revisionNumber - a.revisionNumber);
   }, [revisions]);
 
-  // Default: compare previous (latestRevisionNumber - 1) with current (latestRevisionNumber)
+  // Default: compare previous (latestRevisionNumber - 1) with current (latestRevisionNumber),
+  // or explicit initialLeftRevisionNumber / initialRightRevisionNumber when supplied.
   const [leftRevisionId, setLeftRevisionId] = useState<string | null>(null);
   const [rightRevisionId, setRightRevisionId] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) {
+      setLeftRevisionId(null);
+      setRightRevisionId(null);
+    }
+  }, [open, initialLeftRevisionNumber, initialRightRevisionNumber]);
+
+  const targetLeftNumber = initialLeftRevisionNumber ?? latestRevisionNumber - 1;
+  const targetRightNumber = initialRightRevisionNumber ?? latestRevisionNumber;
+
   const effectiveLeftId = leftRevisionId ?? sortedRevisions.find(
-    (r) => r.revisionNumber === latestRevisionNumber - 1,
+    (r) => r.revisionNumber === targetLeftNumber,
   )?.id ?? null;
 
   const effectiveRightId = rightRevisionId ?? sortedRevisions.find(
-    (r) => r.revisionNumber === latestRevisionNumber,
+    (r) => r.revisionNumber === targetRightNumber,
   )?.id ?? null;
 
   const leftRevision = sortedRevisions.find((r) => r.id === effectiveLeftId) ?? null;

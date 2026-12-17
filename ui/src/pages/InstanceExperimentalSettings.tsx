@@ -250,6 +250,8 @@ export function InstanceExperimentalSettings() {
   const statusCardsBlockedByManagedSummaries = summariesManaged && !enableSummaries;
   const summariesRequiredByManagedStatusCards = statusCardsManaged && enableStatusCards;
   const enableDecisions = experimentalQuery.data?.enableDecisions === true;
+  const enableInteractiveDecisionViews =
+    experimentalQuery.data?.enableInteractiveDecisionViews === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
@@ -651,6 +653,20 @@ export function InstanceExperimentalSettings() {
           settingKey="enableSimplifiedEnglishInteractions"
           managed={managedKeys.enableSimplifiedEnglishInteractions}
           ariaLabel="Toggle simplified english interactions experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Interactive Decision Views"
+          description="Allow agents to attach sandboxed interactive HTML/JS review and decision surfaces (request_decision_view) to task decisions. Agents only receive the decision view tool when enabled."
+          footnote="Turning this off hides the tool and blocks new decision views while keeping existing cards readable and resolvable."
+          checked={enableInteractiveDecisionViews}
+          onCheckedChange={(checked) =>
+            toggleMutation.mutate({ enableInteractiveDecisionViews: checked })
+          }
+          disabled={toggleMutation.isPending}
+          settingKey="enableInteractiveDecisionViews"
+          managed={managedKeys.enableInteractiveDecisionViews}
+          ariaLabel="Toggle interactive decision views experimental setting"
         />
 
         <ExperimentalToggleCard

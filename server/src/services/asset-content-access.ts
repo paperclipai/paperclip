@@ -51,6 +51,17 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     return false;
   }
 
+  // Start record-actor resolution concurrently with wave-1 binding lookups for records assets,
+  // but await it only when a downstream branch actually consumes the record actor so early
+  // denials and unbound board checks do not wait on an unused lookup.
+  const prefetchedRecordActorPromise =
+    ns === "records"
+      ? resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      : null;
+
   const [sourceIssueRows, captures, attachments, recBindings] = await Promise.all([
     needsSourceIssueCheck
       ? db.select({ id: issues.id }).from(issues)
@@ -124,13 +135,20 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
   }
 
   if (needsRecordCheck) {
+    const getRecordActor = async () => {
+      if (prefetchedRecordActorPromise) {
+        const settled = await prefetchedRecordActorPromise;
+        if (!settled.ok) {
+          throw settled.error;
+        }
+        return settled.value;
+      }
+      return resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId);
+    };
+
     if (boundDatabases.length === 0) {
       if (actor.type === "agent") {
-        const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
-          db,
-          actor,
-          asset.companyId,
-        );
+        const recordActor = await getRecordActor();
         if (
           !(
             await access.decide({
@@ -153,7 +171,7 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
 
     const boundDbIds = [...new Set(boundDatabases.map((d) => d.id))];
     const [recordActor, permRows] = await Promise.all([
-      resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId),
+      getRecordActor(),
       db
         .select()
         .from(recordDatabasePermissions)

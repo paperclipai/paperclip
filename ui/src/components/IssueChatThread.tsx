@@ -118,6 +118,7 @@ import type {
   IssueThreadInteraction,
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
+  RequestDecisionViewInteraction,
   RequestItemVerdictsInteraction,
   RequestItemVerdictValue,
   SuggestTasksInteraction,
@@ -338,7 +339,7 @@ interface IssueChatMessageContext {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
@@ -351,6 +352,10 @@ interface IssueChatMessageContext {
       verdict: RequestItemVerdictValue;
       reason?: string;
     }[],
+  ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
   ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   issueStatus?: string;
@@ -750,7 +755,7 @@ interface IssueChatThreadProps {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
@@ -763,6 +768,10 @@ interface IssueChatThreadProps {
       verdict: RequestItemVerdictValue;
       reason?: string;
     }[],
+  ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
   ) => Promise<void> | void;
   composerRef?: Ref<IssueChatComposerHandle>;
   /** Optional node rendered inline directly above the sticky composer dock (e.g. the monitor strip). */
@@ -3761,6 +3770,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     onSubmitInteractionAnswers,
     onCancelInteraction,
     onSubmitInteractionVerdicts,
+    onSubmitInteractionDecision,
     onUploadImage,
     externalReferences,
   } = useContext(IssueChatCtx);
@@ -3829,6 +3839,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}
             onCancelInteraction={onCancelInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+            onSubmitInteractionDecision={onSubmitInteractionDecision}
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
           />
@@ -5940,6 +5951,7 @@ export function IssueChatThread({
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   composerRef,
   composerAccessory,
   issueWorkMode,
@@ -6618,6 +6630,9 @@ export function IssueChatThread({
   const stableOnSubmitInteractionVerdicts = useStableEvent(
     onSubmitInteractionVerdicts,
   );
+  const stableOnSubmitInteractionDecision = useStableEvent(
+    onSubmitInteractionDecision,
+  );
   const stableOnUploadImage = useStableEvent(imageUploadHandler);
 
   const chatCtx = useMemo<IssueChatMessageContext>(
@@ -6643,6 +6658,7 @@ export function IssueChatThread({
       onSubmitInteractionAnswers: stableOnSubmitInteractionAnswers,
       onCancelInteraction: stableOnCancelInteraction,
       onSubmitInteractionVerdicts: stableOnSubmitInteractionVerdicts,
+      onSubmitInteractionDecision: stableOnSubmitInteractionDecision,
       onUploadImage: stableOnUploadImage,
       issueStatus,
       issueAssigneeAgentId,

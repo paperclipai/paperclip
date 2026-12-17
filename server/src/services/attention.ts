@@ -1518,6 +1518,8 @@ export function interactionLabel(kind: string) {
       return "Suggested tasks need a decision";
     case "request_item_verdicts":
       return "Item verdicts need a decision";
+    case "request_decision_view":
+      return "Interactive review needs a decision";
     default:
       return "Interaction needs a decision";
   }
@@ -1529,6 +1531,16 @@ function interactionVerbs(kind: string, payload: Record<string, unknown>) {
       id: "respond",
       label: "Respond",
       description: "Submit answers to the pending questions.",
+    });
+  }
+  if (kind === "request_decision_view") {
+    const submitLabel = typeof payload.submitLabel === "string" && payload.submitLabel.trim()
+      ? payload.submitLabel.trim()
+      : "Submit decision";
+    return decisionVerbs({
+      id: "decision",
+      label: submitLabel,
+      description: "Submit your structured decision from the interactive review.",
     });
   }
   if (kind === "request_confirmation") {
