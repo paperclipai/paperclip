@@ -195,9 +195,13 @@ export function recordRoutes(db: Db, storage?: StorageService) {
   ) {
     const actor = getActorInfo(req);
     let verifiedRunId: string | null = null;
+    let sourceIssueId: string | null = null;
     if (actor.runId && RUN_UUID_RE.test(actor.runId)) {
       const [existingRun] = await db
-        .select({ id: heartbeatRuns.id })
+        .select({
+          id: heartbeatRuns.id,
+          contextSnapshot: heartbeatRuns.contextSnapshot,
+        })
         .from(heartbeatRuns)
         .where(
           and(
@@ -208,7 +212,20 @@ export function recordRoutes(db: Db, storage?: StorageService) {
         )
         .limit(1);
       verifiedRunId = existingRun?.id ?? null;
+      const snapshotIssueId =
+        existingRun?.contextSnapshot &&
+        typeof existingRun.contextSnapshot === "object" &&
+        typeof (existingRun.contextSnapshot as Record<string, unknown>).issueId === "string"
+          ? ((existingRun.contextSnapshot as Record<string, unknown>).issueId as string)
+          : null;
+      if (snapshotIssueId && RUN_UUID_RE.test(snapshotIssueId)) {
+        sourceIssueId = snapshotIssueId;
+      }
     }
+    const enrichedDetails =
+      sourceIssueId !== null
+        ? { ...(details ?? {}), sourceIssueId }
+        : details;
     await logActivity(db, {
       companyId,
       actorType: actor.actorType,
@@ -218,7 +235,8 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       entityId,
       agentId: actor.agentId,
       runId: verifiedRunId,
-      details,
+      issueId: sourceIssueId,
+      details: enrichedDetails,
     });
   }
 
@@ -546,9 +564,15 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const actor = await resolveRecordServiceActor(db, req, companyId);
     try {
       const updated = await service.updateRecord(companyId, recordId, body, actor);
+      const propertyKeys =
+        body.properties && typeof body.properties === "object"
+          ? Object.keys(body.properties)
+          : undefined;
       await logMutation(req, companyId, "record.updated", "record", updated.id, {
         databaseId: updated.databaseId,
+        databasePath: updated.databasePath,
         fields: Object.keys(body),
+        ...(propertyKeys && propertyKeys.length > 0 ? { propertyKeys } : {}),
         generation: updated.generation,
         archived: Boolean(updated.archivedAt),
       });
@@ -569,6 +593,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const result = await service.putRecordDocumentBody(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.document_updated", "record", result.record.id, {
         databaseId: result.record.databaseId,
+        databasePath: result.record.databasePath,
         documentId: result.document.documentId,
         revisionNumber: result.document.latestRevisionNumber,
         generation: result.record.generation,
@@ -590,6 +615,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const updated = await service.addRecordRelations(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.relations_linked", "record", updated.id, {
         databaseId: updated.databaseId,
+        databasePath: updated.databasePath,
         column: body.column,
         targetCount: body.targetRecords.length,
         generation: updated.generation,
@@ -611,6 +637,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const updated = await service.removeRecordRelations(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.relations_unlinked", "record", updated.id, {
         databaseId: updated.databaseId,
+        databasePath: updated.databasePath,
         column: body.column,
         targetCount: body.targetRecords.length,
         generation: updated.generation,
@@ -834,6 +861,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
 
         await logMutation(req, companyId, "record.attachment_uploaded", "record", result.record.id, {
           databaseId: result.record.databaseId,
+          databasePath: result.record.databasePath,
           assetId: assetRow.id,
           columnId: result.attachment.columnId,
           filename: result.attachment.filename,

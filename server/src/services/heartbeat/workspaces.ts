@@ -3546,18 +3546,26 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const useProjectWorkspace = opts?.useProjectWorkspace !== false;
     const workspaceProjectId = useProjectWorkspace && !forceTaskDirectory ? resolvedProjectId : null;
 
-    const unorderedProjectWorkspaceRows = workspaceProjectId
-      ? await db
-          .select()
-          .from(projectWorkspaces)
-          .where(
-            and(
-              eq(projectWorkspaces.companyId, agent.companyId),
-              eq(projectWorkspaces.projectId, workspaceProjectId),
-            ),
-          )
-          .orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id))
-      : [];
+    const isPluginRunner = opts?.executionEnvironmentDriver === "plugin" && agent.adapterType === "paperclip_runner";
+    const [unorderedProjectWorkspaceRows, pluginProjectRow] = workspaceProjectId
+      ? await Promise.all([
+          db
+            .select()
+            .from(projectWorkspaces)
+            .where(
+              and(
+                eq(projectWorkspaces.companyId, agent.companyId),
+                eq(projectWorkspaces.projectId, workspaceProjectId),
+              ),
+            )
+            .orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id)),
+          isPluginRunner
+            ? db.select({ id: projects.id }).from(projects).where(and(
+                eq(projects.companyId, agent.companyId), eq(projects.id, workspaceProjectId),
+              )).then(rows => rows[0] ?? null)
+            : Promise.resolve(null),
+        ])
+      : [[], null];
     const prioritizedWorkspaceRows = prioritizeProjectWorkspaceCandidatesForRun(
       unorderedProjectWorkspaceRows,
       preferredProjectWorkspaceId,
@@ -3573,12 +3581,9 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       repoRef: readNonEmptyString(workspace.repoRef),
     }));
 
-    if (opts?.executionEnvironmentDriver === "plugin" && agent.adapterType === "paperclip_runner") {
-      if (workspaceProjectId) {
-        const project = await db.select({ id: projects.id }).from(projects).where(and(
-          eq(projects.companyId, agent.companyId), eq(projects.id, workspaceProjectId),
-        )).then(rows => rows[0] ?? null);
-        if (!project) throw new WorkspaceValidationFailure("The selected plugin project is unavailable.", { reason: "plugin_project_unavailable" });
+    if (isPluginRunner) {
+      if (workspaceProjectId && !pluginProjectRow) {
+        throw new WorkspaceValidationFailure("The selected plugin project is unavailable.", { reason: "plugin_project_unavailable" });
       }
       if (configuredSourceId && projectWorkspaceRows.length === 0) {
         throw new WorkspaceValidationFailure("The selected project workspace is unavailable.", { reason: "configured_workspace_unavailable" });

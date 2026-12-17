@@ -50,6 +50,7 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./records/common.js";
+import { redactUnauthorizedRecordActivityRows } from "./records/activity-redaction.js";
 import {
   createViewForDatabase,
   deleteViewForDatabase,
@@ -91,6 +92,7 @@ import {
 export {
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
+  redactUnauthorizedRecordActivityRows,
   resolveRecordServiceActor,
   evaluateEffectivePermissions,
   type RecordServiceActor,

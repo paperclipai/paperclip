@@ -25,16 +25,8 @@ import {
   upsertBudgetPolicySchema,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import {
-  budgetService,
-  costService,
-  financeService,
-  companyService,
-  agentService,
-  issueService,
-  heartbeatService,
-  accessService,
-} from "../services/index.js";
+import { budgetService, costService, financeService, companyService, agentService, issueService, heartbeatService, accessService } from "../services/index.js";
+import { tryEmptyBudgetOverviewFastPath } from "../services/budget-overview-fast-path.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
@@ -420,7 +412,9 @@ export function costRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const scope = parseBudgetOverviewScope(req.query);
-    const overview = await budgets.overview(companyId, scope);
+    const overview =
+      (await tryEmptyBudgetOverviewFastPath(db, companyId, scope)) ??
+      (await budgets.overview(companyId, scope));
     res.json(overview);
   });
 
