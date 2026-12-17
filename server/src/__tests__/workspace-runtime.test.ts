@@ -1461,6 +1461,7 @@ describe("realizeExecutionWorkspace", () => {
     const refusing = createServer((_request, response) => { response.writeHead(401, { "www-authenticate": "Basic realm=x" }).end(); });
     await new Promise<void>((resolve) => refusing.listen(0, "127.0.0.1", resolve));
     await runGit(repoRoot, ["remote", "set-url", "origin", `http://127.0.0.1:${(refusing.address() as { port: number }).port}/repo.git`]);
+    process.env.PAPERCLIP_HOME = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-home-"));
     const endSettings = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) } as never);
     try {
       const error = await realizeWorktreeForTest(repoRoot, "absent-fixture", async () => ({
@@ -4023,6 +4024,7 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     await fs.writeFile(nestedMarker, "keep");
     const worktreeSentinel = path.join(worktreePath, "SENTINEL");
     await fs.writeFile(worktreeSentinel, "untouched");
+    process.env.PAPERCLIP_HOME = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-home-"));
     const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
     try {
       const cleanup = await cleanupExecutionWorkspaceArtifacts({
@@ -8048,7 +8050,8 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
       expect(await db.select().from(workspaceRuntimeServices)).toHaveLength(1);
 
       await resetRuntimeServicesForTests();
-      const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+      process.env.PAPERCLIP_HOME = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-home-"));
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
       try {
         expect(await restartDesiredRuntimeServicesOnStartup(db)).toMatchObject({ restarted: 0 });
         expect(await startRuntimeServicesForWorkspaceControl({
