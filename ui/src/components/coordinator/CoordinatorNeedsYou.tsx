@@ -175,7 +175,7 @@ export function CoordinatorNeedsYou() {
   const mineFeedCache = useAttentionViewFeed(selectedCompanyId, "mine", { enabled: false });
   const summary = useQuery<SharedAttentionSummaryCounts>({
     queryKey: coordinatorAttentionSummaryQueryKey(selectedCompanyId ?? "", userId),
-    queryFn: () => attentionApi.summary(selectedCompanyId!),
+    queryFn: ({ signal }) => attentionApi.summary(selectedCompanyId!, { signal }),
     enabled: Boolean(selectedCompanyId && userId && historyOpen && typeof attentionApi.summary === "function"),
     staleTime: OFF_SURFACE_ATTENTION_SPACING_MS,
   });
@@ -230,14 +230,18 @@ export function CoordinatorNeedsYou() {
   // post-answer `recent.refetch()` never coalesces onto a pre-answer in-flight GET.
   const recent = useQuery({
     queryKey: [...queryKeys.attention(selectedCompanyId!), "history", "recent", DEFAULT_DECISION_HISTORY_SCOPE],
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const sinceMs = Math.max(Date.now() - COORDINATOR_RECENT_DECISION_MS, lastRecentSinceMsRef.current + 1);
       lastRecentSinceMsRef.current = sinceMs;
-      return attentionApi.history(selectedCompanyId!, {
-        limit: RECENT_HISTORY_LIMIT,
-        scope: DEFAULT_DECISION_HISTORY_SCOPE,
-        since: new Date(sinceMs).toISOString(),
-      });
+      return attentionApi.history(
+        selectedCompanyId!,
+        {
+          limit: RECENT_HISTORY_LIMIT,
+          scope: DEFAULT_DECISION_HISTORY_SCOPE,
+          since: new Date(sinceMs).toISOString(),
+        },
+        { signal },
+      );
     },
     enabled: !!selectedCompanyId && !historyOpen && !waitingOpen,
     staleTime: RECENT_HISTORY_STALE_TIME_MS,

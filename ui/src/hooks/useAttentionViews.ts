@@ -19,7 +19,7 @@ import { invalidateAttentionRecordViews } from "@/lib/attention-record-views";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
 import { queryKeys } from "@/lib/queryKeys";
 
-export const ATTENTION_VIEW_FEED_STALE_TIME_MS = 15_000;
+export const ATTENTION_VIEW_FEED_STALE_TIME_MS = 60_000;
 
 interface AttentionViewFeedOptions {
   enabled?: boolean;
@@ -85,8 +85,8 @@ export function useAttentionViewFeed(
   const { userId } = useCoordinatorWorkspaceEnabled();
   const query = useQuery({
     queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
-    queryFn: async () => {
-      const feed = await attentionApi.list(companyId!, { all: true, view });
+    queryFn: async ({ signal }) => {
+      const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
       if (companyId && userId) {
         seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
       }

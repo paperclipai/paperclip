@@ -1051,7 +1051,8 @@ describeEmbeddedPostgres("issue review attention", () => {
       await tx.unsafe("DEALLOCATE review_attention_bundle");
       return JSON.stringify(plan);
     });
-    expect(genericPlanJson).toContain("heartbeat_runs_company_live_ctx_issue_idx");
+    expect(genericPlanJson).toContain("heartbeat_runs_company_active_status_created_idx");
+    expect(genericPlanJson).toContain("agent_wakeup_requests_active_status_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_tool_action_delivery_uq");
 
     expect(consolidatedWithHints).toEqual(consolidatedWithoutHints);
@@ -1640,5 +1641,139 @@ describeEmbeddedPostgres("issue review attention", () => {
       [targetDirectWakeId, targetFallbackWakeId, targetToolActiveWakeId].sort(),
     );
     expect(scoped.runLinkedToolWakes.map((row) => row.id)).toEqual([targetRunLinkedToolWakeId]);
+  });
+
+  it("materializes active company wakes before touching tool_action_requests, matches column-bound active runs, and ignores malformed tool wake keys", async () => {
+    const { companyId, agentId } = await seed();
+    const columnBoundIssueId = randomUUID();
+    const legacySnapshotIssueId = randomUUID();
+    const toolOnlyIssueId = randomUUID();
+
+    await db.insert(issues).values([
+      { id: columnBoundIssueId, companyId, title: "Column-bound run review", status: "in_review", assigneeAgentId: agentId },
+      { id: legacySnapshotIssueId, companyId, title: "Legacy snapshot run review", status: "in_review", assigneeAgentId: agentId },
+      { id: toolOnlyIssueId, companyId, title: "Historical tool requests review", status: "in_review", assigneeAgentId: agentId },
+    ]);
+
+    const invocationId = randomUUID();
+    const historicalToolRequestId = randomUUID();
+    await db.insert(toolInvocations).values({
+      id: invocationId,
+      companyId,
+      toolName: "review.action",
+      issueId: toolOnlyIssueId,
+      agentId,
+      approvalState: "approved",
+      status: "pending",
+    });
+    await db.insert(toolActionRequests).values({
+      id: historicalToolRequestId,
+      companyId,
+      invocationId,
+      issueId: toolOnlyIssueId,
+      requestedByAgentId: agentId,
+      canonicalArgumentsHash: "hash-historical-tool",
+      canonicalArgumentsSummary: { type: "object" } as never,
+    });
+
+    const columnBoundRunId = randomUUID();
+    const legacySnapshotRunId = randomUUID();
+    const scheduledRetryRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: columnBoundRunId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: columnBoundIssueId,
+        invocationSource: "on_demand",
+        status: "running",
+        contextSnapshot: null,
+      },
+      {
+        id: legacySnapshotRunId,
+        companyId,
+        agentId,
+        scopeKind: "company",
+        issueId: null,
+        invocationSource: "on_demand",
+        status: "queued",
+        contextSnapshot: { taskId: legacySnapshotIssueId },
+      },
+      {
+        id: scheduledRetryRunId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: toolOnlyIssueId,
+        invocationSource: "on_demand",
+        status: "scheduled_retry",
+        contextSnapshot: { issueId: toolOnlyIssueId },
+      },
+    ]);
+
+    const executedSql: string[] = [];
+    const origUnsafe = (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (typeof args[0] === "string") executedSql.push(args[0]);
+      return Reflect.apply(origUnsafe, this, args);
+    };
+
+    let zeroWakeResult!: Awaited<ReturnType<typeof loadConsolidatedReviewAttentionFacts>>;
+    try {
+      zeroWakeResult = await loadConsolidatedReviewAttentionFacts(
+        db,
+        companyId,
+        [columnBoundIssueId, legacySnapshotIssueId, toolOnlyIssueId],
+        {
+          loadIssues: true,
+          loadAgents: false,
+          loadApprovals: false,
+          loadRecoveryActions: false,
+        },
+      );
+    } finally {
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = origUnsafe;
+    }
+
+    // Active runs match both column-bound issue_id (without context_snapshot) and legacy context_snapshot.taskId, excluding scheduled_retry.
+    expect(zeroWakeResult.activeRuns.map((row) => ({ id: row.id, issueId: row.issueId })).sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+      [
+        { id: columnBoundRunId, issueId: columnBoundIssueId },
+        { id: legacySnapshotRunId, issueId: legacySnapshotIssueId },
+      ].sort((a, b) => a.id.localeCompare(b.id)),
+    );
+    expect(zeroWakeResult.activeWakes).toEqual([]);
+    expect(zeroWakeResult.runLinkedToolWakes).toEqual([]);
+
+    // SQL scopes active company wakes in a CTE and never materializes an unconditional _review_tool_action_keys scan.
+    expect(executedSql).toHaveLength(1);
+    expect(executedSql[0]).toContain("_active_company_wakes");
+    expect(executedSql[0]).not.toContain("_review_tool_action_keys");
+
+    // Malformed tool-action-response idempotency key on an active wake must not fail UUID parsing.
+    const malformedWakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: malformedWakeId,
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      idempotencyKey: "tool-action-response:not-a-valid-uuid",
+      payload: {},
+    });
+
+    const malformedResult = await loadConsolidatedReviewAttentionFacts(
+      db,
+      companyId,
+      [columnBoundIssueId, legacySnapshotIssueId, toolOnlyIssueId],
+      {
+        loadIssues: false,
+        loadAgents: false,
+        loadApprovals: false,
+        loadRecoveryActions: false,
+      },
+    );
+    expect(malformedResult.activeWakes).toEqual([]);
   });
 });

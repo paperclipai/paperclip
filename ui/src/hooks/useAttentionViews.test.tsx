@@ -7,7 +7,14 @@ import type { AttentionItem } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useCoordinatorAttentionCount } from "./useCoordinatorAttentionCount";
-import { useAttentionBadge, useAttentionCloseActions, useAttentionViewFeed, useClaimAttentionItem, type AttentionWithdrawAllResult } from "./useAttentionViews";
+import {
+  ATTENTION_VIEW_FEED_STALE_TIME_MS,
+  useAttentionBadge,
+  useAttentionCloseActions,
+  useAttentionViewFeed,
+  useClaimAttentionItem,
+  type AttentionWithdrawAllResult,
+} from "./useAttentionViews";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -468,9 +475,24 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
       expect(container.querySelector("[data-feed-count]")?.textContent).toBe("2");
       expect(fixture.list).toHaveBeenCalledTimes(1);
 
-      // 3. Advance past staleTime (15s) and trigger a TanStack Query focus transition:
+      // 3. Back-navigation after >15s reading time (30s < 60s staleTime) reuses cached feed with 0 extra fetches.
+      expect(ATTENTION_VIEW_FEED_STALE_TIME_MS).toBe(60_000);
+      await act(async () => {
+        root.render(<QueryClientProvider client={dedupClient}><div /></QueryClientProvider>);
+      });
+      nowMs += 30_000;
+      await act(async () => {
+        root.render(<QueryClientProvider client={dedupClient}><BadgeAndOptionalFeed mountFeed={true} /></QueryClientProvider>);
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(container.querySelector("[data-feed-count]")?.textContent).toBe("2");
+      expect(fixture.list).toHaveBeenCalledTimes(1);
+      // Verify AbortSignal was forwarded to attentionApi.list.
+      expect(fixture.list.mock.calls[0]?.[2]).toEqual(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+
+      // 4. Advance past staleTime (60s) and trigger a TanStack Query focus transition:
       //    refetchOnWindowFocus: false keeps the request count at 1 even when stale.
-      nowMs += 20_000;
+      nowMs += 35_000;
       await act(async () => {
         focusManager.setFocused(false);
         focusManager.setFocused(true);
@@ -478,7 +500,7 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
       });
       expect(fixture.list).toHaveBeenCalledTimes(1);
 
-      // 4. Explicit invalidation (e.g. WebSocket live event or mutation) refreshes immediately.
+      // 5. Explicit invalidation (e.g. WebSocket live event or mutation) refreshes immediately.
       await act(async () => {
         await dedupClient.invalidateQueries({ queryKey: queryKeys.attention("company") });
       });
