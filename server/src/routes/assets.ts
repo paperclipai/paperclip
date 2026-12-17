@@ -391,7 +391,9 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
     res.setHeader(
       "Cache-Control",
-      options.allowPrivateRevalidation ? "private, no-cache" : "private, no-store",
+      options.allowPrivateRevalidation
+        ? "private, max-age=300, must-revalidate"
+        : "private, no-store",
     );
     res.setHeader("X-Content-Type-Options", "nosniff");
     if (!inlineSafe) {
@@ -479,7 +481,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
       && matchesIfNoneMatch(req.headers["if-none-match"], etagToken)
     ) {
       const inlineSafe = isInlineSafeContentType(asset.contentType || "application/octet-stream");
-      res.setHeader("Cache-Control", "private, no-cache");
+      res.setHeader("Cache-Control", "private, max-age=300, must-revalidate");
       res.setHeader("X-Content-Type-Options", "nosniff");
       if (!inlineSafe) {
         res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");

@@ -87,7 +87,7 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     canActorReadAssetContentMock.mockResolvedValue(true);
   });
 
-  it("emits Cache-Control: private, no-cache on full valid-sha256 responses and serves If-None-Match 304 with zero storage reads", async () => {
+  it("emits Cache-Control: private, max-age=300, must-revalidate on full valid-sha256 responses and serves If-None-Match 304 with zero storage reads", async () => {
     const bytes = Buffer.from("company-logo-png-bytes");
     const asset = makeAsset({ byteSize: bytes.byteLength, sha256: sha256Hex(bytes) });
     const storage = makeStorage();
@@ -102,7 +102,7 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
 
     const first = await request(app).get("/api/assets/asset-1/content").expect(200);
     expect(first.headers["etag"]).toBe(`"${asset.sha256}"`);
-    expect(first.headers["cache-control"]).toBe("private, no-cache");
+    expect(first.headers["cache-control"]).toBe("private, max-age=300, must-revalidate");
     expect(first.headers["accept-ranges"]).toBe("bytes");
     expect(first.headers["x-content-type-options"]).toBe("nosniff");
     expect(first.headers).not.toHaveProperty("content-security-policy");
@@ -122,7 +122,7 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
         .set("If-None-Match", ifNoneMatch)
         .expect(304);
       expect(notModified.headers["etag"]).toBe(`"${asset.sha256}"`);
-      expect(notModified.headers["cache-control"]).toBe("private, no-cache");
+      expect(notModified.headers["cache-control"]).toBe("private, max-age=300, must-revalidate");
       expect(notModified.headers["accept-ranges"]).toBe("bytes");
       expect(notModified.headers["x-content-type-options"]).toBe("nosniff");
       expect(notModified.headers).not.toHaveProperty("content-security-policy");
@@ -149,7 +149,7 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
       .expect(304);
 
     expect(res.headers["etag"]).toBe(`"${asset.sha256}"`);
-    expect(res.headers["cache-control"]).toBe("private, no-cache");
+    expect(res.headers["cache-control"]).toBe("private, max-age=300, must-revalidate");
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
     expect(res.headers["content-security-policy"]).toBe("sandbox; default-src 'none'");
     expect(storage.getObject).not.toHaveBeenCalled();
@@ -279,7 +279,7 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     for (const res of responses) {
       expect(res.status).toBe(200);
       expect(res.headers["content-length"]).toBe(String(bytes.byteLength));
-      expect(res.headers["cache-control"]).toBe("private, no-cache");
+      expect(res.headers["cache-control"]).toBe("private, max-age=300, must-revalidate");
       expect(Buffer.from(res.body)).toEqual(bytes);
     }
 
@@ -423,7 +423,7 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
 
     // >256 KiB streams directly every time (not stored in LRU), while still allowing browser revalidation.
     const large1 = await request(app).get("/api/assets/asset-large/content").expect(200);
-    expect(large1.headers["cache-control"]).toBe("private, no-cache");
+    expect(large1.headers["cache-control"]).toBe("private, max-age=300, must-revalidate");
     await request(app).get("/api/assets/asset-large/content").expect(200);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
 
@@ -663,7 +663,7 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
         }),
       );
       const warm = await request(allowedApp).get(`/api/assets/allowed-${idx}/content`).expect(200);
-      expect(warm.headers["cache-control"]).toBe("private, no-cache");
+      expect(warm.headers["cache-control"]).toBe("private, max-age=300, must-revalidate");
       await request(allowedApp)
         .get(`/api/assets/allowed-${idx}/content`)
         .set("If-None-Match", `"${allowedSha}"`)

@@ -93,7 +93,7 @@ function acquireResizeDecodeBudget(bytes: number, signal?: AbortSignal): Promise
  * Only server-owned company logo (`<companyId>/assets/companies/...`), agent
  * avatar (`<companyId>/agent-avatars/...`), and image-validated user profile
  * avatar (`<companyId>/assets/profiles/<userId>/...`) object keys may use
- * private browser revalidation (`Cache-Control: private, no-cache` / `304`) or
+ * private browser caching/revalidation (`Cache-Control: private, max-age=300, must-revalidate` / `304`) or
  * reside in the process-wide LRU. Task, draft, agent-prompt (`assets/agents`),
  * record, project, and captured API assets stay `private, no-store` and uncached.
  */
