@@ -61,6 +61,7 @@ function makeMockDb(results: unknown[][]) {
   const queriedTables: string[] = [];
   const executedTables: string[] = [];
   const whereConditions: Array<{ table: string; condition: SQL | undefined }> = [];
+  const appliedLimits: Array<{ table: string; limit: number }> = [];
   const nextResult = () => results[callIndex++] ?? [];
   const makeChain = () => {
     const chain: Record<string, unknown> = {};
@@ -81,7 +82,10 @@ function makeMockDb(results: unknown[][]) {
       return chain;
     };
     chain.orderBy = pass;
-    chain.limit = pass;
+    chain.limit = (limit: number) => {
+      appliedLimits.push({ table: tableName, limit });
+      return chain;
+    };
     chain.then = (resolve: (value: unknown) => unknown, reject?: (err: unknown) => unknown) => {
       executedTables.push(tableName);
       return Promise.resolve(nextResult()).then(resolve, reject);
@@ -95,6 +99,7 @@ function makeMockDb(results: unknown[][]) {
     queriedTables,
     executedTables,
     whereConditions,
+    appliedLimits,
   };
 }
 
@@ -233,11 +238,11 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     );
   });
 
-  it("handles a large unrelated company-wide pending question backlog via uuid[] parameter without calling taskQuestions", async () => {
-    const unrelatedBacklog = Array.from({ length: 5_000 }, (_, i) => ({
+  it("bounds pending-question fast-path fetch with LIMIT 501 and passes a single uuid[] parameter when within cap", async () => {
+    const unrelatedBacklog = Array.from({ length: 25 }, (_, i) => ({
       issueId: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
     }));
-    const { db, executedTables, whereConditions } = makeMockDb([
+    const { db, executedTables, whereConditions, appliedLimits } = makeMockDb([
       unrelatedBacklog, // pending issue_thread_interactions from other chats/tasks
       [], // handoffTasks (none match this conversation)
       [], // directTasks (none match this conversation)
@@ -251,6 +256,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     });
 
     expect(items).toEqual([]);
+    expect(appliedLimits).toEqual([{ table: "issue_thread_interactions", limit: 501 }]);
     expect(executedTables).toEqual([
       "issue_thread_interactions",
       "chat_task_handoffs",
@@ -269,8 +275,49 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
       expect(compiled.sql).toMatch(/= any\(\$\d+::uuid\[\]\)/);
       expect(compiled.params.length).toBeLessThan(20);
       expect(
-        compiled.params.some((param) => Array.isArray(param) && param.length === 5_000),
+        compiled.params.some((param) => Array.isArray(param) && param.length === 25),
       ).toBe(true);
+    }
+  });
+
+  it("falls back to in-SQL EXISTS without sending a large uuid[] array when company pending questions exceed the 500-row cap", async () => {
+    const overflowRows = Array.from({ length: 501 }, (_, i) => ({
+      issueId: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+    }));
+    const { db, executedTables, whereConditions, appliedLimits } = makeMockDb([
+      overflowRows, // capped at LIMIT 501
+      [], // handoffTasks
+      [], // directTasks
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    const items = await service.listPendingQuestions(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: makeConversationRow(),
+    });
+
+    expect(items).toEqual([]);
+    expect(appliedLimits).toEqual([{ table: "issue_thread_interactions", limit: 501 }]);
+    expect(executedTables).toEqual([
+      "issue_thread_interactions",
+      "chat_task_handoffs",
+      "issues",
+    ]);
+    expect(taskQuestionsMock).not.toHaveBeenCalled();
+
+    const pgDialect = new PgDialect();
+    const taskScopeWheres = whereConditions.filter(
+      (entry) => entry.table === "chat_task_handoffs" || entry.table === "issues",
+    );
+    expect(taskScopeWheres).toHaveLength(2);
+    for (const entry of taskScopeWheres) {
+      expect(entry.condition).toBeDefined();
+      const compiled = pgDialect.sqlToQuery(entry.condition!);
+      expect(compiled.sql).toContain('exists (select 1 from "issue_thread_interactions"');
+      expect(compiled.sql).toContain(`"status" = 'pending'`);
+      expect(compiled.sql).not.toMatch(/= any\(\$\d+::uuid\[\]\)/);
+      expect(compiled.params.some((param) => Array.isArray(param))).toBe(false);
     }
   });
 

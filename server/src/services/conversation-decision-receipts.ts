@@ -1,4 +1,4 @@
-import { and, desc, eq, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { chatCompletionDeliveries, chatTaskHandoffs, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
@@ -11,6 +11,7 @@ import { badRequest, notFound } from "../errors.js";
 import { z } from "zod";
 
 const handoffCursorIdSchema = z.uuid();
+const PENDING_QUESTION_FAST_PATH_LIMIT = 500;
 const _assertSinglePendingInteractionStatus: readonly ["pending"] = PENDING_INTERACTION_STATUSES;
 void _assertSinglePendingInteractionStatus;
 
@@ -108,6 +109,8 @@ export function conversationDecisionReceiptsService(db: Db) {
       // Drive from the partial index issue_thread_interactions_company_pending_created_idx
       // (company_id, created_at) WHERE status = 'pending' using a literal status predicate
       // so even generic plans select the index instead of scanning historical issues.
+      // Cap the fast-path fetch so large company-wide backlogs stay bounded in memory
+      // and parameter size, falling back to an in-SQL EXISTS check above the cap.
       const loadPendingQuestionIssueIds = () =>
         db
           .select({ issueId: issueThreadInteractions.issueId })
@@ -116,7 +119,8 @@ export function conversationDecisionReceiptsService(db: Db) {
             eq(issueThreadInteractions.companyId, companyId),
             sql`${issueThreadInteractions.status} = 'pending'`,
             eq(issueThreadInteractions.kind, "ask_user_questions"),
-          ));
+          ))
+          .limit(PENDING_QUESTION_FAST_PATH_LIMIT + 1);
 
       let readable: SQL;
       let conversation: AuthorizedConversation;
@@ -136,17 +140,23 @@ export function conversationDecisionReceiptsService(db: Db) {
         pendingRows = await loadPendingQuestionIssueIds();
       }
 
+      const overflowedFastPath = pendingRows.length > PENDING_QUESTION_FAST_PATH_LIMIT;
       // The conversation already renders its own forms in the transcript.
       // Direct-task questions remain current obligations across chat resets.
-      const pendingQuestionIssueIds = [
-        ...new Set(pendingRows.map((row) => row.issueId).filter((id) => id !== conversationId)),
-      ];
-      if (pendingQuestionIssueIds.length === 0) return [];
+      const pendingQuestionIssueIds = overflowedFastPath
+        ? []
+        : [...new Set(pendingRows.map((row) => row.issueId).filter((id) => id !== conversationId))];
+      if (!overflowedFastPath && pendingQuestionIssueIds.length === 0) return [];
+
+      const outerIssueId = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
+      const extraIssueCondition = overflowedFastPath
+        ? sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${outerIssueId} and ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`
+        : inUuidArray(issues.id, pendingQuestionIssueIds);
 
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {
         ...options,
         readable,
-        extraIssueCondition: inUuidArray(issues.id, pendingQuestionIssueIds),
+        extraIssueCondition,
       });
       const taskIds = new Set([...handoffIds, ...directIds].filter((id) => id !== conversationId));
       if (taskIds.size === 0) return [];
