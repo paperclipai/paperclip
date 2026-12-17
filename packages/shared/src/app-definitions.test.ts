@@ -867,6 +867,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "okara" ||
           app.slug === "kitful" ||
           app.slug === "lovable" ||
+          app.slug === "greptile" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -970,7 +971,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(317);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(318);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6206,6 +6207,51 @@ it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer 
     expect.arrayContaining(["delete_workspace_skill", "query_database"]),
   );
   expect(app!.agentInstructions?.id).toBe("lovable-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
+  });
+});
+
+it("exposes Greptile in the app store with hosted MCP OAuth (DCR) and org API key methods, reviewed tools, and Ask-first write/destructive defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "greptile");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/greptile.svg");
+  expect(app!.docsUrl).toBe("https://www.greptile.com/docs/mcp/overview");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://api.greptile.com/mcp",
+      discoveryUrl: "https://api.greptile.com/.well-known/oauth-protected-resource",
+      scopesHint: ["read", "write", "offline_access"],
+    },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://api.greptile.com/mcp" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(24);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["get_me", "list_repositories", "list_findings", "search_knowledge_base"]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(["create_custom_rule", "create_invitation"]);
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["create_code_review", "update_review_settings", "delete_custom_rule"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("greptile-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({
     access: "all_agents",
     askFirstRiskLevels: ["write", "destructive"],

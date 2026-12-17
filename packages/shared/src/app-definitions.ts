@@ -267,6 +267,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "opencage",
   "marketstack",
   "lovable",
+  "greptile",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -575,9 +576,17 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // accessible projects, Kitful's write_article spends account credits while
   // publish_article puts a post live, and Lovable's MCP server can spend build
   // credits, publish live apps, and execute arbitrary SQL against Lovable Cloud
-  // databases. Start write and destructive actions on Ask first on new
+  // databases, and Greptile's dashboard API keys carry the organization ADMIN
+  // role and its writes post PR reviews, change org-wide review settings, and
+  // invite members. Start write and destructive actions on Ask first on new
   // connections while keeping read actions immediately usable.
-  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful" || app.slug === "lovable") {
+  if (
+    app.slug === "spreadjam" ||
+    app.slug === "okara" ||
+    app.slug === "kitful" ||
+    app.slug === "lovable" ||
+    app.slug === "greptile"
+  ) {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
