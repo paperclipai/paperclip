@@ -67,7 +67,9 @@ describeEmbeddedPostgres("reassigning a task whose previous assignee's run has n
     return testApp;
   }
 
-  async function seed(options: { queuedRunHoldsLock?: boolean; legacy?: boolean } = {}) {
+  async function seed(options: {
+    queuedRunHoldsLock?: boolean; legacy?: boolean; adapterType?: string; adapterConfig?: Record<string, unknown>;
+  } = {}) {
     const companyId = randomUUID();
     const ceoId = randomUUID();
     const morganId = randomUUID();
@@ -79,7 +81,8 @@ describeEmbeddedPostgres("reassigning a task whose previous assignee's run has n
     });
     await db.insert(agents).values([ceoId, morganId].map((id, index) => ({
       id, companyId, name: index === 0 ? "CEO" : "Morgan", role: index === 0 ? "ceo" : "engineer",
-      status: "idle", adapterType: options.legacy ? "claude_local" : "paperclip_runner", adapterConfig: {},
+      status: "idle", adapterType: options.adapterType ?? (options.legacy ? "claude_local" : "paperclip_runner"),
+      adapterConfig: options.adapterConfig ?? {},
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } }, permissions: {},
     })));
     await db.insert(companyMemberships).values({
@@ -165,6 +168,39 @@ describeEmbeddedPostgres("reassigning a task whose previous assignee's run has n
       evidence: { automaticRecovery: { actionOutcome: "not_performed", replay: "not_applicable_never_started" } } });
     await settleUnrecoverableExecutions(db);
     expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0]).toEqual(settled);
+  });
+
+  it.each([
+    { adapterType: "claude_local", adapterConfig: { timeoutSec: 600 } },
+    { adapterType: "claude_local", adapterConfig: { timeoutSec: 0 } },
+    { adapterType: "http", adapterConfig: { url: "https://hooks.example.invalid/run", timeoutMs: 30_000 } },
+    { adapterType: "http", adapterConfig: { url: "https://hooks.example.invalid/run" } },
+  ])("records no action and clears the hold when the outgoing $adapterType agent has timeout config $adapterConfig", async agent => {
+    const f = await seed({ legacy: true, ...agent });
+    await request(app(f.companyId)).patch(`/api/issues/${f.issueId}`)
+      .send({ assigneeAgentId: f.morganId }).expect(200);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.queuedRunId));
+    expect(run).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { timeoutFired: false } });
+    expect(run!.resultJson).toMatchObject({ preDispatchReassignment: { actionOutcome: "not_performed" } });
+
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${run!.id}`,
+      status: "resolved", outcome: "blocked", ownerType: "board",
+      evidence: { runId: run!.id, automaticRecovery: { runId: run!.id, actionOutcome: "unknown",
+        policy: "preserve_without_replay_v1", replay: "blocked" } },
+      nextAction: "Inspect the prior run",
+    }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: { ...run!.resultJson, timeoutFired: true } })
+      .where(eq(heartbeatRuns.id, run!.id));
+    await settleUnrecoverableExecutions(db);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0]?.outcome).toBe("blocked");
+
+    await db.update(heartbeatRuns).set({ resultJson: run!.resultJson }).where(eq(heartbeatRuns.id, run!.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    await settleUnrecoverableExecutions(db);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0])
+      .toMatchObject({ outcome: "false_positive" });
   });
 
   it("does not certify a queued snapshot after a dispatcher claims the run", async () => {

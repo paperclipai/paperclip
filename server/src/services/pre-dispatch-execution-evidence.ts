@@ -150,9 +150,10 @@ export function queuedReassignmentNeverStartedPredicate(requireReceipt = true) {
     AND ${result}#>>'{cancellation,initiator,type}' = 'system'
     AND ${result}#>>'{cancellation,reason}' = ${heartbeatRuns.error}
     AND coalesce(${result}->>'stopReason', 'cancelled') IN ('cancelled', 'issue_reassigned')
-    AND coalesce(${result}->>'timeoutSource', 'default') = 'default'
-    AND coalesce(${result}->>'effectiveTimeoutSec', '0') = '0'
-    AND coalesce(${result}->>'timeoutConfigured', 'false') = 'false'
+    AND coalesce(${result}->>'timeoutSource', 'default') IN ('default', 'config')
+    AND coalesce(jsonb_typeof(${result}->'effectiveTimeoutSec'), 'number') = 'number'
+    AND coalesce(jsonb_typeof(${result}->'effectiveTimeoutMs'), 'number') = 'number'
+    AND coalesce(jsonb_typeof(${result}->'timeoutConfigured'), 'boolean') = 'boolean'
     AND coalesce(${result}->>'timeoutFired', 'false') = 'false'
     AND ${heartbeatRuns.lastOutputSeq} = 0 AND ${heartbeatRuns.usageJson} IS NULL
     AND ${heartbeatRuns.logBytes} IS NULL AND ${heartbeatRuns.externalRunId} IS NULL
@@ -160,7 +161,7 @@ export function queuedReassignmentNeverStartedPredicate(requireReceipt = true) {
     AND ${heartbeatRuns.lastOutputAt} IS NULL AND ${heartbeatRuns.logRef} IS NULL
     AND (${result} - ARRAY['reassignmentStopRequested', 'reassignmentStopConfirmed',
       'issueMutationStopId', 'startupCancellation', 'executionCancellation', 'executionRecovery', 'cancellation',
-      'stopReason', 'timeoutSource', 'effectiveTimeoutSec', 'timeoutConfigured', 'timeoutFired',
+      'stopReason', 'timeoutSource', 'effectiveTimeoutSec', 'effectiveTimeoutMs', 'timeoutConfigured', 'timeoutFired',
       'preDispatchReassignment']) = '{}'::jsonb
     AND ${noRetainedExecutionPredicate()}
     AND ${heartbeatRuns.sessionIdBefore} IS NULL AND ${heartbeatRuns.controllerProcess} IS NULL
