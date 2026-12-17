@@ -9,6 +9,8 @@ import {
   captureProductAnalyticsEvent,
   getFeatureFlag,
   getFeatureFlagPayload,
+  REFRESH_SESSION_REPLAY_EVENT,
+  refreshSessionReplay,
   resetProductAnalyticsForTest,
   scrubCapturedEvent,
   setProductAnalyticsUser,
@@ -173,6 +175,9 @@ describe("product analytics", () => {
     expect(options).toMatchObject({
       api_host: "/_ph",
       ui_host: "https://us.posthog.com",
+      persistence: "localStorage",
+      cross_subdomain_cookie: false,
+      secure_cookie: true,
       person_profiles: "identified_only",
       capture_pageview: "history_change",
       capture_pageleave: true,
@@ -314,5 +319,34 @@ describe("product analytics", () => {
     expect(getFeatureFlag("board-exp", { sendEvent: false })).toBe("v2");
     expect(getFlag).toHaveBeenCalledWith("board-exp", { send_event: false });
     expect(getFeatureFlagPayload("board-exp")).toEqual({ label: "New" });
+  });
+
+  it("restarts active session recording and notifies plugin-analytics on refreshSessionReplay", async () => {
+    const events: string[] = [];
+    const onRefresh = (event: Event) => events.push(event.type);
+    window.addEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
+    try {
+      // Dispatches the refresh custom event even when Core analytics is inactive
+      // (Cloud Phase 2/3 plugin-analytics owns the PostHog client).
+      refreshSessionReplay();
+      expect(events).toEqual(["paperclip:refresh-session-replay"]);
+
+      const stopSessionRecording = vi.fn();
+      const startSessionRecording = vi.fn();
+      Object.assign(client, { stopSessionRecording, startSessionRecording });
+      startProductAnalytics(config, { load, schedule });
+      scheduled!();
+      await flush();
+
+      refreshSessionReplay();
+      expect(stopSessionRecording).toHaveBeenCalledTimes(1);
+      expect(startSessionRecording).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        "paperclip:refresh-session-replay",
+        "paperclip:refresh-session-replay",
+      ]);
+    } finally {
+      window.removeEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
+    }
   });
 });

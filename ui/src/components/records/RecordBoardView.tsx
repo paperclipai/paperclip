@@ -18,6 +18,7 @@ import type {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, formatDate } from "@/lib/utils";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import {
@@ -369,6 +370,7 @@ const RecordBoardCard = memo(function RecordBoardCard({
           : settings.cardSize === "large"
             ? "space-y-2.5 p-3.5"
             : "space-y-2 p-2.5",
+        ANALYTICS_WORK_CONTENT_CLASS,
       )}
     >
       {coverAttachment ? <BoardCardMediaCover attachment={coverAttachment} /> : null}
@@ -552,7 +554,7 @@ export function RecordBoardView({
   };
 
   return (
-    <div className="space-y-2">
+    <div className={cn("space-y-2", ANALYTICS_WORK_CONTENT_CLASS)}>
       <RecordHorizontalScrollArea className="flex snap-x snap-mandatory items-start gap-3 pb-2 sm:snap-none">
       {lanes.map((lane) => {
         const dotVar = lane.option

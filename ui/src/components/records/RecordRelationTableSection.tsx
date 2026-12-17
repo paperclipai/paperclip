@@ -24,6 +24,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Skeleton } from "@/components/ui/skeleton";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { recordDatabaseQueryOptions } from "@/pages/records/records-queries";
 import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
@@ -553,7 +554,7 @@ export function RecordRelationTableSection({
   return (
     <div
       aria-label={`${column.name} related records`}
-      className="space-y-1.5"
+      className={cn("space-y-1.5", ANALYTICS_WORK_CONTENT_CLASS)}
     >
       <div className="record-page-column flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -617,7 +618,7 @@ export function RecordRelationTableSection({
                 <span>Link</span>
               </Button>
             </PopoverTrigger>
-            <PopoverContent align="end" className="w-64 space-y-2 p-2">
+            <PopoverContent align="end" className={cn("w-64 space-y-2 p-2", ANALYTICS_WORK_CONTENT_CLASS)}>
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute top-2 left-2 size-3.5 text-muted-foreground"

@@ -10,9 +10,16 @@
 // server filtered) keeps it masked, and a new connection or chat channel masks
 // it again until the check reruns.
 
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { connectionSourceSlug, isAppAggregator, type ToolConnection } from "@paperclipai/shared";
+import {
+  APP_STORE_HIDDEN_SLUGS,
+  CONNECTABLE_APP_SLUGS,
+  aiConnectionRouterPluginKey,
+  connectionSourceSlug,
+  isAppAggregator,
+  type ToolConnection,
+} from "@paperclipai/shared";
 import { authApi } from "@/api/auth";
 import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
 import { toolsApi } from "@/api/tools";
@@ -27,24 +34,35 @@ import { refreshSessionReplay } from "./product-analytics";
 const CONNECTED_ACCOUNT_PATTERN = /google|gmail|slack/i;
 
 /**
- * Catalog apps that reach Google or Slack data through another service:
- * automation routers (Zapier, Make) and Google Search Console or Google Ads
- * readers (GSC Wizard, Windsor.ai). They count like an aggregator.
+ * Catalog apps and MCP gateways that reach Google or Slack data through another
+ * service: automation routers (Zapier, Make, Activepieces, Pipedream, n8n),
+ * MCP tool gateways (Smithery, Supergateway), and Google Search Console or
+ * Google Ads readers (GSC Wizard, Windsor.ai). They count like an aggregator.
  */
-const ROUTER_SOURCE_SLUGS = new Set(["zapier", "make", "gsc-wizard", "windsor-ai"]);
+const ROUTER_SOURCE_SLUGS = new Set([
+  "zapier",
+  "make",
+  "activepieces",
+  "gsc-wizard",
+  "windsor-ai",
+  "pipedream",
+  "smithery",
+  "n8n",
+  "supergateway",
+]);
 
 /**
- * The server hosts of the aggregators and router apps. "Connect your own MCP
- * server" saves a URL and a free name with no catalog slug, so a gateway
- * added that way is found by its host.
+ * The server hosts of the aggregators, gateways and router apps, as defense in
+ * depth when an endpoint URL is configured on a connection.
  */
 const GATEWAY_SOURCE_HOSTS = [
   "composio.dev", "arcade.dev", "executor.sh",
-  "zapier.com", "make.com", "gscwizard.com", "windsor.ai",
+  "zapier.com", "make.com", "activepieces.com", "gscwizard.com", "windsor.ai",
+  "pipedream.com", "pipedream.net", "smithery.ai", "n8n.io", "n8n.cloud",
 ];
 
 /** The same services by the name a person is likely to give the connection. */
-const GATEWAY_SOURCE_NAME = /\b(?:composio|arcade|executor|zapier|make|windsor(?:\.ai)?|gsc wizard)\b/i;
+const GATEWAY_SOURCE_NAME = /\b(?:composio|arcade|executor|zapier|make|activepieces|windsor(?:\.ai)?|gsc wizard|pipedream|smithery|n8n|supergateway)\b/i;
 
 function isGatewaySourceUrl(value: string): boolean {
   let host: string;
@@ -60,12 +78,24 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+function isRecognizedNonGatewayCatalogSlug(
+  slug: string | null,
+  connection: { config?: Record<string, unknown> | null },
+): boolean {
+  if (aiConnectionRouterPluginKey(connection) !== null) return true;
+  if (!slug || slug === "custom") return false;
+  if (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug)) return false;
+  return CONNECTABLE_APP_SLUGS.has(slug) || APP_STORE_HIDDEN_SLUGS.has(slug);
+}
+
 /**
  * True when a tool connection can bring Google or Slack data into the company.
  * Any status counts (draft, disabled and archived too), because content an
  * agent copied while it was active stays in tasks and artifacts. Aggregators
- * (Composio, Arcade, Executor) and the router apps above count too: they can
- * route Google or Slack.
+ * (Composio, Arcade, Executor), router apps, and any custom / unreviewed MCP
+ * connection without a recognized non-gateway catalog slug conservatively count
+ * too: a self-hosted MCP gateway, Pipedream, Smithery, n8n, Supergateway, or
+ * internal proxy can expose Google or Slack tools behind any URL.
  */
 export function connectionCarriesConnectedAccountData(
   connection: Pick<ToolConnection, "name" | "config" | "transportConfig"> & { metadata?: Record<string, unknown> | null },
@@ -75,6 +105,7 @@ export function connectionCarriesConnectedAccountData(
   const transport = connection.transportConfig ?? {};
   if (isGatewaySourceUrl(stringValue(transport.url)) || isGatewaySourceUrl(stringValue(transport.serverUrl))) return true;
   if (GATEWAY_SOURCE_NAME.test(connection.name)) return true;
+  const provider = stringValue(connection.config?.provider);
   const haystack = [
     slug ?? "",
     connection.name,
@@ -84,9 +115,11 @@ export function connectionCarriesConnectedAccountData(
     stringValue(connection.config?.sourceTemplateKey),
     // Chat channel connections (Slack and others) store their provider here,
     // with no template key or URL, and keep a custom name.
-    stringValue(connection.config?.provider),
+    provider,
   ].join(" ");
-  return CONNECTED_ACCOUNT_PATTERN.test(haystack);
+  if (CONNECTED_ACCOUNT_PATTERN.test(haystack)) return true;
+  const catalogSlug = slug || provider || null;
+  return !isRecognizedNonGatewayCatalogSlug(catalogSlug, connection);
 }
 
 /**
@@ -217,6 +250,35 @@ function isCurrentAnswer(query: { status: string; isStale: boolean }): boolean {
 }
 
 /**
+ * `<html>` attribute set to `"1"` by an external analytics plugin (such as
+ * Cloud `plugin-analytics`) when session replay and replay work-content
+ * eligibility checks are enabled outside `session.browserAnalytics`.
+ */
+export const PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE =
+  "data-ph-plugin-replay-work-content-enabled";
+
+function subscribePluginReplayWorkContentEnabled(onStoreChange: () => void): () => void {
+  if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
+    return () => {};
+  }
+  const observer = new MutationObserver(onStoreChange);
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: [PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE],
+  });
+  return () => observer.disconnect();
+}
+
+function readPluginReplayWorkContentEnabled(): boolean {
+  if (typeof document === "undefined") return false;
+  return document.documentElement.getAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE) === "1";
+}
+
+function readServerPluginReplayWorkContentEnabled(): boolean {
+  return false;
+}
+
+/**
  * Sets `REPLAY_WORK_CONTENT_ATTRIBUTE` on `<html>` for the active company.
  * Renders nothing. Mount it under `CompanyProvider`. It runs its queries only
  * when session replay is on (hosted Cloud), so self-hosted installs make no
@@ -225,12 +287,18 @@ function isCurrentAnswer(query: { status: string; isStale: boolean }): boolean {
 export function ReplayWorkContentVisibility() {
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { pathname } = useLocation();
+  const pluginWorkContentEnabled = useSyncExternalStore(
+    subscribePluginReplayWorkContentEnabled,
+    readPluginReplayWorkContentEnabled,
+    readServerPluginReplayWorkContentEnabled,
+  );
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
-  const workContentEnabled = session?.browserAnalytics?.replayEnabled === true
+  const coreWorkContentEnabled = session?.browserAnalytics?.replayEnabled === true
     && session.browserAnalytics.replayWorkContentEnabled === true;
+  const workContentEnabled = coreWorkContentEnabled || pluginWorkContentEnabled;
   const companyId = workContentEnabled ? selectedCompanyId : null;
   const connections = useQuery({
     ...SOURCE_LIST_OPTIONS,

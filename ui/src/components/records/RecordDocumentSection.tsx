@@ -38,7 +38,8 @@ import {
   withArtifactThumbnailSize,
 } from "@/components/artifacts/thumbnail-url";
 import { queryKeys } from "@/lib/queryKeys";
-import { relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn, relativeTime } from "@/lib/utils";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { formatRecordByteSize } from "./record-utils";
 
@@ -288,7 +289,7 @@ function RecordDocumentHistoryMenu({
             <span>v{latestRevNumber}</span>
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-80 p-1.5">
+        <DropdownMenuContent align="end" className={cn("w-80 p-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
           <div className="flex items-center justify-between border-b border-border/60 px-2 py-1.5">
             <span className="text-xs font-medium text-foreground">
               Document revisions
@@ -622,7 +623,7 @@ export function RecordDocumentSection({
     return (
       <section
         aria-label="Record notes editor"
-        className="space-y-3"
+        className={cn("space-y-3", ANALYTICS_WORK_CONTENT_CLASS)}
         onKeyDown={(event) => {
           if (event.key === "Escape" && draftBody === savedBody) {
             event.preventDefault();
@@ -735,7 +736,7 @@ export function RecordDocumentSection({
     const latestRevNumber = document?.latestRevisionNumber ?? 0;
     const isEmptyNotes = !savedBody.trim() && inlineMediaAttachments.length === 0;
     return (
-      <section aria-label="Record notes" className="group/doc space-y-3">
+      <section aria-label="Record notes" className={cn("group/doc space-y-3", ANALYTICS_WORK_CONTENT_CLASS)}>
         {!readOnly || canShowHistory ? (
           <div className="flex items-center justify-end gap-1">
             {canShowHistory && companyId ? (
@@ -781,6 +782,7 @@ export function RecordDocumentSection({
         {savedBody.trim() ? (
           <div className="px-1.5">
             <MarkdownBody
+              replayContent="work"
               className="paperclip-edit-in-place-content text-sm leading-7"
               linkIssueReferences
               resolveImageSrc={resolveRecordMarkdownImageSrc}

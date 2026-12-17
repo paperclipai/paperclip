@@ -55,6 +55,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { RecordDocumentSection, type RecordDocumentDiffRequest } from "./RecordDocumentSection";
 import { RecordHistorySection } from "./RecordHistorySection";
@@ -104,7 +105,7 @@ export function RecordLinkedTasksSection({
   };
 
   return (
-    <div className="-mx-1.5 flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3">
+    <div className={cn("-mx-1.5 flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3", ANALYTICS_WORK_CONTENT_CLASS)}>
       <div className="flex w-full shrink-0 items-center gap-2 text-xs text-muted-foreground sm:h-7 sm:w-44">
         <ListTodo className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="truncate">Tasks</span>
@@ -385,7 +386,7 @@ export function RecordDetailContent({
           <MoreHorizontal className="size-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
         <DropdownMenuItem onClick={() => onToggleArchive(!isArchived)}>
           {isArchived ? (
             <>
@@ -404,7 +405,7 @@ export function RecordDetailContent({
   ) : null;
 
   return (
-    <div className={cn("space-y-5", mode === "page" && "record-page-layout")}>
+    <div className={cn("space-y-5", mode === "page" && "record-page-layout", ANALYTICS_WORK_CONTENT_CLASS)}>
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -919,6 +920,7 @@ export function RecordDetailDrawer({
         className={cn(
           "w-full gap-0 p-0 sm:max-w-none",
           dragging && "transition-none",
+          ANALYTICS_WORK_CONTENT_CLASS,
         )}
         style={{ width: `${displayedWidth}px`, maxWidth: "100vw" }}
       >

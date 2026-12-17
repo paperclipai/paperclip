@@ -30,6 +30,7 @@ vi.mock("./product-analytics", () => ({ refreshSessionReplay: () => mocks.refres
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
   ReplayWorkContentVisibility,
   companyAllowsReplayWorkContent,
   connectionCarriesConnectedAccountData,
@@ -45,8 +46,20 @@ function connectionList(connections: ReturnType<typeof connection>[] = [], hidde
   return { connections, hiddenCount };
 }
 
-function connection(overrides: { name?: string; config?: Record<string, unknown>; transportConfig?: Record<string, unknown> } = {}) {
-  return { name: "Linear", config: {}, transportConfig: {}, ...overrides };
+function connection(
+  overrides: {
+    name?: string;
+    config?: Record<string, unknown>;
+    transportConfig?: Record<string, unknown>;
+    metadata?: Record<string, unknown> | null;
+  } = {},
+) {
+  return {
+    name: "Linear",
+    config: { sourceTemplateKey: "linear" },
+    transportConfig: {},
+    ...overrides,
+  };
 }
 
 describe("connectionCarriesConnectedAccountData", () => {
@@ -68,34 +81,121 @@ describe("connectionCarriesConnectedAccountData", () => {
   });
 
   it("flags apps that reach Google or Slack through another service", () => {
-    for (const slug of ["zapier", "make", "gsc-wizard", "windsor-ai"]) {
+    for (const slug of [
+      "zapier",
+      "make",
+      "activepieces",
+      "gsc-wizard",
+      "windsor-ai",
+      "pipedream",
+      "smithery",
+      "n8n",
+      "supergateway",
+    ]) {
       expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: slug } }))).toBe(true);
     }
     // The same apps added by hand, under any name.
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Automations", transportConfig: { url: "https://mcp.zapier.com/api/mcp/s/abc/mcp" } }))).toBe(true);
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Scenarios", transportConfig: { serverUrl: "https://eu1.make.com/mcp" } }))).toBe(true);
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Beauty", transportConfig: { url: "https://mcp.makeup.example.com/mcp" } }))).toBe(false);
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Notes", transportConfig: { url: "not a url" } }))).toBe(false);
+    expect(connectionCarriesConnectedAccountData(connection({ name: "Automations", config: {}, transportConfig: { url: "https://mcp.zapier.com/api/mcp/s/abc/mcp" } }))).toBe(true);
+    expect(connectionCarriesConnectedAccountData(connection({ name: "Scenarios", config: {}, transportConfig: { serverUrl: "https://eu1.make.com/mcp" } }))).toBe(true);
   });
 
-  it("flags a known gateway added through the generic setup, with no catalog slug", () => {
-    // "Connect your own MCP server" saves the URL and a free name, no slug.
+  it("conservatively flags any custom or unreviewed MCP connection without a recognized non-gateway catalog slug", () => {
+    // "Connect your own MCP server" saves an arbitrary URL and free name with
+    // no catalog slug (or `sourceTemplateKey: "custom"`). Self-hosted MCP
+    // gateways, Pipedream, Smithery, n8n, Supergateway, or internal proxies can
+    // expose Google or Slack tools behind any domain.
     for (const url of [
-      "https://mcp.composio.dev/partner/mcp", "https://connect.composio.dev/mcp", "https://backend.composio.dev/v3/mcp/abc",
-      "https://api.arcade.dev/mcp/gateway", "https://executor.sh/mcp",
+      "https://mcp.composio.dev/partner/mcp",
+      "https://connect.composio.dev/mcp",
+      "https://backend.composio.dev/v3/mcp/abc",
+      "https://api.arcade.dev/mcp/gateway",
+      "https://executor.sh/mcp",
+      "https://mcp.pipedream.net/v1/abc/sse",
+      "https://server.smithery.ai/@org/workspace/mcp",
+      "https://acme.app.n8n.cloud/mcp/workflow-1",
+      "http://localhost:8000/sse",
+      "https://mcp.internal.example/mcp",
+      "https://decomposio.example/mcp",
+      "https://mcp.makeup.example.com/mcp",
+      "not a url",
     ]) {
-      expect(connectionCarriesConnectedAccountData(connection({ name: "Team tools", transportConfig: { url } }))).toBe(true);
-      expect(connectionCarriesConnectedAccountData(connection({ name: "Team tools", transportConfig: { serverUrl: url } }))).toBe(true);
+      expect(
+        connectionCarriesConnectedAccountData(
+          connection({ name: "Team tools", config: {}, transportConfig: { url } }),
+        ),
+      ).toBe(true);
+      expect(
+        connectionCarriesConnectedAccountData(
+          connection({
+            name: "Team tools",
+            config: { sourceTemplateKey: "custom" },
+            transportConfig: { serverUrl: url },
+          }),
+        ),
+      ).toBe(true);
     }
-    for (const name of ["Composio", "Arcade gateway", "Executor", "Zapier", "Make", "Windsor.ai", "GSC Wizard"]) {
-      expect(connectionCarriesConnectedAccountData(connection({ name, transportConfig: { url: "https://mcp.internal.example/mcp" } }))).toBe(true);
+
+    // Empty / missing slug or unreviewed third-party plugin MCP connector also masks.
+    expect(connectionCarriesConnectedAccountData(connection({ name: "Notes", config: {}, transportConfig: {} }))).toBe(true);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Plugin Gateway",
+          config: { sourceTemplateKey: "plugin-61636d65-custom-gateway" },
+        }),
+      ),
+    ).toBe(true);
+
+    // Even if a connection carries a non-gateway catalog slug, gateway URLs or names still mask.
+    for (const name of [
+      "Composio",
+      "Arcade gateway",
+      "Executor",
+      "Zapier",
+      "Make",
+      "Windsor.ai",
+      "GSC Wizard",
+      "Pipedream MCP",
+      "Smithery tools",
+      "n8n workflows",
+      "Supergateway",
+    ]) {
+      expect(connectionCarriesConnectedAccountData(connection({ name }))).toBe(true);
     }
-    expect(connectionCarriesConnectedAccountData(connection({ name: "Maker space", transportConfig: { url: "https://decomposio.example/mcp" } }))).toBe(false);
   });
 
-  it("leaves other connections alone", () => {
+  it("leaves reviewed non-gateway catalog connections alone", () => {
     expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: "linear" } }))).toBe(false);
-    expect(connectionCarriesConnectedAccountData(connection({ name: "GitHub", transportConfig: { url: "https://api.githubcopilot.com/mcp" } }))).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "GitHub",
+          config: { sourceTemplateKey: "github-copilot" },
+          transportConfig: { url: "https://api.githubcopilot.com/mcp" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({ name: "Notion", metadata: { galleryKey: "notion" }, config: {} }),
+      ),
+    ).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({ name: "AgentMail", config: { provider: "agentmail" } }),
+      ),
+    ).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Team Claude Pool",
+          config: {
+            aiRouter: { pluginKey: "acme.router" },
+            sourceTemplateKey: "ai-router-61636d652e726f75746572",
+          },
+        }),
+      ),
+    ).toBe(false);
   });
 });
 
@@ -214,6 +314,7 @@ describe("ReplayWorkContentVisibility", () => {
     act(() => root.unmount());
     host.remove();
     document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    document.documentElement.removeAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE);
   });
 
   it("shows work content for a company without Google or Slack, and refreshes the replay once", async () => {
@@ -383,5 +484,56 @@ describe("ReplayWorkContentVisibility", () => {
     act(() => root.unmount());
     expect(visible()).toBeNull();
     root = createRoot(host);
+  });
+
+  it("enables and withdraws work content visibility when plugin-analytics toggles data-ph-plugin-replay-work-content-enabled", async () => {
+    // Cloud Phase 2/3: session.browserAnalytics is absent while plugin-analytics
+    // drives PostHog from /cloud/analytics/config.
+    mocks.session = { browserAnalytics: null };
+    await render();
+    expect(visible()).toBeNull();
+    expect(mocks.connections).not.toHaveBeenCalled();
+
+    await act(async () => {
+      document.documentElement.setAttribute(
+        PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+        "1",
+      );
+    });
+    await settle();
+    expect(mocks.connections).toHaveBeenCalledWith("co-1");
+    expect(mocks.chatEndpoints).toHaveBeenCalledWith("co-1");
+    expect(visible()).toBe("visible");
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+
+    // Withdrawing the plugin flag immediately re-masks work content.
+    await act(async () => {
+      document.documentElement.setAttribute(
+        PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+        "0",
+      );
+    });
+    await settle();
+    expect(visible()).toBeNull();
+  });
+
+  it("keeps work content masked under plugin-analytics when the company has a custom MCP server", async () => {
+    mocks.session = { browserAnalytics: null };
+    document.documentElement.setAttribute(
+      PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+      "1",
+    );
+    mocks.connections.mockResolvedValue(
+      connectionList([
+        connection({
+          name: "Custom MCP Gateway",
+          config: {},
+          transportConfig: { url: "https://mcp.internal.example/sse" },
+        }),
+      ]),
+    );
+    await render();
+    expect(visible()).toBeNull();
+    expect(mocks.refresh).not.toHaveBeenCalled();
   });
 });

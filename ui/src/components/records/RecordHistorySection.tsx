@@ -20,6 +20,7 @@ import { recordsApi } from "@/api/records";
 import { Button } from "@/components/ui/button";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, relativeTime } from "@/lib/utils";
 
 type HistoryFilterTab = "all" | "properties" | "document" | "relations";
@@ -381,7 +382,7 @@ export function RecordHistorySection({
   }, [activeTab, historyQuery.data]);
 
   return (
-    <section aria-label="Record history" className={cn("space-y-2.5", className)}>
+    <section aria-label="Record history" className={cn("space-y-2.5", ANALYTICS_WORK_CONTENT_CLASS, className)}>
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
