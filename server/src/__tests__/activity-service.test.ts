@@ -145,6 +145,14 @@ describeEmbeddedPostgres("activity service", () => {
     expect(Object.fromEntries(named.map(row => [row.actorId, row.actorName]))).toEqual({
       "local-board": "Board", [userId]: "Sam Rivera", [agentId]: "Morgan", system: "Paperclip", "external-agent": "An agent",
     });
+
+    const inlineCapture = await captureClientQueries(db, () =>
+      activityService(db).listWithActorNames({ companyId, limit: 10 }),
+    );
+    expect(Object.fromEntries(inlineCapture.result.map(row => [row.actorId, row.actorName]))).toEqual({
+      "local-board": "Board", [userId]: "Sam Rivera", [agentId]: "Morgan", system: "Paperclip", "external-agent": "An agent",
+    });
+    expect(inlineCapture.queries).toHaveLength(1);
     await db.delete(authUsers).where(eq(authUsers.id, userId));
   });
 
@@ -1462,6 +1470,44 @@ describeEmbeddedPostgres("activity service", () => {
       ).toBe(true);
       expect(
         plan.some((node) => node.type === "Sort" && node.sortKey?.some((k) => k.includes("activity_log.created_at"))),
+      ).toBe(false);
+
+      const inlineCaptured = await captureClientQueries(db, () =>
+        withSkillActor(actor, () =>
+          activityService(db).listWithActorNames({
+            companyId,
+            limit: 10,
+            readCondition,
+            dashboardUserId: viewerUserId,
+          }),
+        ),
+      );
+      expect(inlineCaptured.result.map((r) => r.id)).toEqual(captured.result.map((r) => r.id));
+      expect(inlineCaptured.result.every((r) => typeof r.actorName === "string" && r.actorName.length > 0)).toBe(true);
+      const inlineMainQuery = inlineCaptured.queries.find((q) => q.query.includes("from \"activity_log\""))!;
+      expect(inlineMainQuery).toBeDefined();
+      expect(inlineMainQuery.query).toMatch(/limit 10\b/i);
+      const inlineReserved = await (db.$client as unknown as { reserve: () => Promise<{ release: () => void; unsafe: (...args: unknown[]) => Promise<unknown[]> }> }).reserve();
+      let inlinePlan: Awaited<ReturnType<typeof explainGenericPlan>>;
+      try {
+        const pinnedDb = { $client: Object.assign((strings: TemplateStringsArray, ...vals: unknown[]) => {
+          let text = strings[0] ?? "";
+          vals.forEach((_v, idx) => { text += `$${idx + 1}${strings[idx + 1] ?? ""}`; });
+          return inlineReserved.unsafe(text, vals);
+        }, { unsafe: inlineReserved.unsafe.bind(inlineReserved) }) } as unknown as typeof db;
+        inlinePlan = await explainGenericPlan(pinnedDb, inlineMainQuery);
+      } finally {
+        inlineReserved.release();
+      }
+      expect(
+        inlinePlan.some(
+          (node) =>
+            (node.type === "Index Scan Backward" || node.type === "Index Scan")
+            && node.index === "activity_log_company_created_idx",
+        ),
+      ).toBe(true);
+      expect(
+        inlinePlan.some((node) => node.type === "Sort" && node.sortKey?.some((k) => k.includes("activity_log.created_at"))),
       ).toBe(false);
 
       // Direct service callers without `readCondition` must still enforce personal dashboard privacy identically.

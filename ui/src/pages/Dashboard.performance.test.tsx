@@ -607,4 +607,154 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
     expect(container.textContent).toContain("Agents (rerendered)");
     expect(idReads).toBe(readsAfterInitialRender);
   });
+
+  it("avoids duplicate issuesApi.summaries calls when recent tasks are a subset of visible agent tasks", async () => {
+    api.dashboardSummary.mockResolvedValue(makeDashboardSummary());
+    api.liveRuns.mockResolvedValue([
+      makeRun("run-1", ISSUE_1, 0),
+      makeRun("run-2", ISSUE_2, 1),
+      makeRun("run-3", ISSUE_3, 2),
+    ]);
+    api.listCompactIssues.mockResolvedValue([
+      { id: ISSUE_1, identifier: "ACME-101", title: "Active task 1", status: "in_progress", updatedAt: "2026-04-02T10:02:00.000Z" },
+      { id: ISSUE_2, identifier: "ACME-102", title: "Active task 2", status: "in_review", updatedAt: "2026-04-02T10:01:00.000Z" },
+    ] as unknown as CompactIssue[]);
+    api.issueSummaries.mockResolvedValue([
+      {
+        id: ISSUE_1,
+        companyId: COMPANY_ID,
+        identifier: "ACME-101",
+        title: "Active task 1",
+        status: "in_progress",
+        displayStatus: "in_progress",
+        updatedAt: new Date("2026-04-02T10:02:00.000Z"),
+        externalConversationState: null,
+      },
+      {
+        id: ISSUE_2,
+        companyId: COMPANY_ID,
+        identifier: "ACME-102",
+        title: "Active task 2",
+        status: "in_review",
+        displayStatus: "in_review",
+        updatedAt: new Date("2026-04-02T10:01:00.000Z"),
+        externalConversationState: "waiting",
+      },
+      {
+        id: ISSUE_3,
+        companyId: COMPANY_ID,
+        identifier: "ACME-103",
+        title: "Active task 3",
+        status: "todo",
+        displayStatus: "todo",
+        updatedAt: new Date("2026-04-02T10:00:00.000Z"),
+        externalConversationState: null,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Active task 1");
+      expect(container.textContent).toContain("Active task 2");
+    });
+
+    // All recent tasks are a strict subset of visibleAgentIssueIds -> only 1 summaries round-trip.
+    expect(api.issueSummaries).toHaveBeenCalledTimes(1);
+    expect(api.issueSummaries).toHaveBeenCalledWith(
+      COMPANY_ID,
+      [ISSUE_1, ISSUE_2, ISSUE_3],
+      expect.anything(),
+    );
+  });
+
+  it("fetches only uncovered recent task IDs when recent tasks partially overlap with visible agent tasks", async () => {
+    api.dashboardSummary.mockResolvedValue(makeDashboardSummary());
+    api.liveRuns.mockResolvedValue([
+      makeRun("run-1", ISSUE_1, 0),
+      makeRun("run-2", ISSUE_2, 1),
+    ]);
+    api.listCompactIssues.mockResolvedValue([
+      { id: ISSUE_1, identifier: "ACME-101", title: "Recent task 1", status: "in_progress", updatedAt: "2026-04-02T10:04:00.000Z" },
+      { id: ISSUE_2, identifier: "ACME-102", title: "Recent task 2", status: "in_review", updatedAt: "2026-04-02T10:03:00.000Z" },
+      { id: ISSUE_3, identifier: "ACME-103", title: "Recent task 3", status: "todo", updatedAt: "2026-04-02T10:02:00.000Z" },
+      { id: ISSUE_4, identifier: "ACME-104", title: "Recent task 4", status: "done", updatedAt: "2026-04-02T10:01:00.000Z" },
+    ] as unknown as CompactIssue[]);
+    api.issueSummaries.mockImplementation(async (_companyId: string, ids: string[]) =>
+      ids.map((id) => ({
+        id,
+        companyId: COMPANY_ID,
+        identifier: `ACME-${id.slice(0, 3)}`,
+        title: `Summary ${id}`,
+        status: "in_progress",
+        updatedAt: new Date("2026-04-02T10:00:00.000Z"),
+        externalConversationState: null,
+      })),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(api.issueSummaries).toHaveBeenCalledTimes(2);
+    });
+
+    const requestedBatches = api.issueSummaries.mock.calls.map((call) => call[1]);
+    expect(requestedBatches).toContainEqual([ISSUE_1, ISSUE_2]);
+    expect(requestedBatches).toContainEqual([ISSUE_3, ISSUE_4]);
+  });
+
+  it("waits for live-runs before requesting recent summaries so fast index responses still avoid duplicate batches", async () => {
+    let resolveLiveRuns!: (runs: LiveRunForIssue[]) => void;
+    api.dashboardSummary.mockResolvedValue(makeDashboardSummary());
+    api.liveRuns.mockImplementation(
+      () => new Promise<LiveRunForIssue[]>((resolve) => { resolveLiveRuns = resolve; }),
+    );
+    api.listCompactIssues.mockResolvedValue([
+      { id: ISSUE_1, identifier: "ACME-101", title: "Fast index task", status: "in_progress", updatedAt: "2026-04-02T10:02:00.000Z" },
+    ] as unknown as CompactIssue[]);
+    api.issueSummaries.mockResolvedValue([
+      {
+        id: ISSUE_1,
+        companyId: COMPANY_ID,
+        identifier: "ACME-101",
+        title: "Fast index task",
+        status: "in_progress",
+        updatedAt: new Date("2026-04-02T10:02:00.000Z"),
+        externalConversationState: null,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    // Index loaded while live-runs is still pending -> recentSummaries waits for liveRunsReady.
+    expect(api.issueSummaries).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveLiveRuns([makeRun("run-1", ISSUE_1, 0)]);
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Fast index task");
+      expect(api.issueSummaries).toHaveBeenCalledTimes(1);
+    });
+    expect(api.issueSummaries).toHaveBeenCalledWith(COMPANY_ID, [ISSUE_1], expect.anything());
+  });
 });

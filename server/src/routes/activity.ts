@@ -279,10 +279,26 @@ export function activityRoutes(db: Db) {
       skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
+    if (typeof svc.listWithActorNames === "function") {
+      const listed = await svc.listWithActorNames(filters);
+      if (listed.length === 0) {
+        res.json([]);
+        return;
+      }
+      const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
+      const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
+      res.json(sanitized);
+      return;
+    }
     const listed = await svc.list(filters);
-    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
+    if (listed.length === 0) {
+      res.json([]);
+      return;
+    }
     const [sanitized, named] = await Promise.all([
-      redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle),
+      withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed).then((withoutGoogle) =>
+        redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle),
+      ),
       svc.withActorNames(listed),
     ]);
     res.json(

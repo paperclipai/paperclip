@@ -370,6 +370,43 @@ describe("activity routes", () => {
     expect(mockActivityService.list).not.toHaveBeenCalled();
   });
 
+  it("uses listWithActorNames when available to skip the post-list withActorNames round-trip", async () => {
+    const listWithActorNames = vi.fn().mockResolvedValue([
+      {
+        id: "activity-1",
+        companyId: "company-1",
+        actorType: "agent",
+        actorId: "11111111-1111-4111-8111-111111111111",
+        actorName: "Morgan",
+        action: "issue.updated",
+        entityType: "company",
+        entityId: "company-1",
+        agentId: null,
+        runId: null,
+        details: null,
+        createdAt: "2026-08-04T00:00:00.000Z",
+      },
+    ]);
+    (mockActivityService as Record<string, unknown>).listWithActorNames = listWithActorNames;
+    try {
+      const app = await createApp();
+      const res = await requestApp(app, (baseUrl) =>
+        request(baseUrl).get("/api/companies/company-1/activity?limit=10"),
+      );
+
+      expect(res.status).toBe(200);
+      expect(listWithActorNames).toHaveBeenCalledWith(expect.objectContaining({
+        companyId: "company-1",
+        limit: 10,
+      }));
+      expect(mockActivityService.list).not.toHaveBeenCalled();
+      expect(mockActivityService.withActorNames).not.toHaveBeenCalled();
+      expect(res.body).toEqual([expect.objectContaining({ id: "activity-1", actorName: "Morgan" })]);
+    } finally {
+      delete (mockActivityService as Record<string, unknown>).listWithActorNames;
+    }
+  });
+
   it("resolves alphanumeric issue identifiers before loading runs", async () => {
     mockIssueService.getByIdentifier.mockResolvedValue({
       id: "issue-uuid-1",

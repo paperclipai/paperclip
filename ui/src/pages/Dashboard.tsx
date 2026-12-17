@@ -266,10 +266,20 @@ export function Dashboard() {
   });
   const recentIndexRows = useMemo(() => recentTaskIndexRows(issues ?? []), [issues]);
   const recentIds = useMemo(() => recentIndexRows.map((issue) => issue.id).sort(), [recentIndexRows]);
+  const coveredVisibleAgentIssueIds = useMemo(() => {
+    if (visibleAgentIssueIds.length === 0 || visibleAgentSummariesQuery.isError) return null;
+    return new Set(visibleAgentIssueIds);
+  }, [visibleAgentIssueIds, visibleAgentSummariesQuery.isError]);
+  const missingRecentIds = useMemo(() => {
+    if (!coveredVisibleAgentIssueIds) return recentIds;
+    const missing = recentIds.filter((id) => !coveredVisibleAgentIssueIds.has(id));
+    return missing.length > 0 ? missing : EMPTY_ISSUE_IDS;
+  }, [coveredVisibleAgentIssueIds, recentIds]);
   const { data: recentSummaries } = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds),
-    queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, recentIds, { signal }),
-    enabled: !!selectedCompanyId && accountSettled && recentIds.length > 0,
+    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, missingRecentIds),
+    queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, missingRecentIds, { signal }),
+    enabled: !!selectedCompanyId && accountSettled && liveRunsReady && missingRecentIds.length > 0,
+    staleTime: 30_000,
   });
 
   const { data: projects } = useQuery({
@@ -288,9 +298,16 @@ export function Dashboard() {
     [companyMembers?.users],
   );
 
+  const mergedRecentSummaries = useMemo(() => {
+    const visible = visibleAgentSummariesQuery.data;
+    if (!visible?.length) return recentSummaries;
+    if (!recentSummaries?.length) return visible;
+    return [...visible, ...recentSummaries];
+  }, [visibleAgentSummariesQuery.data, recentSummaries]);
+
   const recentIssues = useMemo(
-    () => withTaskSummaries(recentIndexRows, recentSummaries),
-    [recentIndexRows, recentSummaries],
+    () => withTaskSummaries(recentIndexRows, mergedRecentSummaries),
+    [recentIndexRows, mergedRecentSummaries],
   );
   const recentActivity = useMemo(() => (activity ?? []).slice(0, 10), [activity]);
 
@@ -370,8 +387,8 @@ export function Dashboard() {
   }, [issues]);
 
   const agentName = (id: string | null) => {
-    if (!id || !agents) return null;
-    return agents.find((a) => a.id === id)?.name ?? null;
+    if (!id) return null;
+    return agentMap.get(id)?.name ?? null;
   };
 
   if (!selectedCompanyId) {
@@ -656,9 +673,10 @@ export function Dashboard() {
                           <span className="flex min-h-6 min-w-0 items-center gap-2 @xl:contents">
                             <span className="flex min-w-0 flex-1 items-center @xl:col-start-3 @xl:row-start-1 @xl:self-center">
                               {issue.assigneeAgentId && (() => {
-                                const name = agentName(issue.assigneeAgentId);
+                                const assignedAgent = agentMap.get(issue.assigneeAgentId);
+                                const name = assignedAgent?.name ?? null;
                                 return name
-                                  ? <AgentIdentity agent={agents?.find(agent => agent.id === issue.assigneeAgentId) ?? { id: issue.assigneeAgentId ?? undefined, name }} size="sm" className="max-w-32" />
+                                  ? <AgentIdentity agent={assignedAgent ?? { id: issue.assigneeAgentId ?? undefined, name }} size="sm" className="max-w-32" />
                                   : null;
                               })()}
                             </span>
