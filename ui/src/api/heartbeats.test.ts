@@ -80,6 +80,28 @@ describe("heartbeatsApi.liveRunsForCompany", () => {
   });
 });
 
+describe("heartbeatsApi issue live-run signal forwarding", () => {
+  beforeEach(() => {
+    mockApi.get.mockReset();
+    mockApi.get.mockResolvedValue([]);
+  });
+
+  it("omits options when undefined and forwards AbortSignal when provided", async () => {
+    await heartbeatsApi.liveRunsForIssue("ABC-123");
+    expect(mockApi.get).toHaveBeenLastCalledWith("/issues/ABC-123/live-runs");
+
+    const controller = new AbortController();
+    await heartbeatsApi.liveRunsForIssue("ABC-123", { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenLastCalledWith("/issues/ABC-123/live-runs", { signal: controller.signal });
+
+    await heartbeatsApi.activeRunForIssue("ABC-123");
+    expect(mockApi.get).toHaveBeenLastCalledWith("/issues/ABC-123/active-run");
+
+    await heartbeatsApi.activeRunForIssue("ABC-123", { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenLastCalledWith("/issues/ABC-123/active-run", { signal: controller.signal });
+  });
+});
+
 describe("heartbeatsApi.downloadProviderTrace", () => {
   it("initiates tenant-session recovery for a direct trace download", async () => {
     const reload = vi.fn();
