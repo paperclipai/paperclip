@@ -608,7 +608,7 @@ Content-Type: multipart/form-data
 Multipart form fields:
 
 - `file` (required): Binary file upload bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`10 MB` default). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`).
-- `issueCommentId` (optional): UUID of an existing comment on `{issueId}` to link the attachment to (`404` when the comment does not belong to the issue).
+- `issueCommentId` (optional): UUID of an existing comment on `{issueId}` to link the attachment to (`404` when the comment is missing or deleted; `422` when it belongs to another issue or company).
 
 Content-type validation and SVG sanitization:
 
@@ -629,7 +629,7 @@ GET /api/issues/{issueId}/attachments
 GET /api/attachments/{attachmentId}/content
 ```
 
-Active content types (`image/svg+xml` and `text/html`) and non-inline binary types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (such as raster images, PDF, plain text, audio, and video) default to `Content-Disposition: inline` unless `download=1` is passed.
+Active content types (`image/svg+xml` and `text/html`) and non-inline binary types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (such as raster images, PDF, plain text, and video) default to `Content-Disposition: inline` unless `download=1` is passed.
 
 Optional query parameters:
 
