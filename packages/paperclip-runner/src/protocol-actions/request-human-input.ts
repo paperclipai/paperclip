@@ -151,7 +151,7 @@ export const requestHumanInputAction = {
           "payload": questionPayloadSchema,
           "resolverPolicy": {
             "const": "human_only",
-            "description": "Optionally require an authenticated human response. Required output-quality bindings also enforce this server-side."
+            "description": "Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind \"questions\" (omit resolverPolicy for questions). Required output-quality bindings also enforce this server-side."
           },
           "targetRevisionId": {
             "type": [

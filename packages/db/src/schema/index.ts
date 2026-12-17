@@ -317,6 +317,7 @@ export {
 export { channels, channelAccessMembers } from "./channels.js";
 export { companySchemas } from "./company_schemas.js";
 export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";
+export { pluginAvailabilityNotifications } from "./plugin_availability_notifications.js";
 export {
   recordDatabases,
   recordColumns,
@@ -343,3 +344,33 @@ export {
   type RecordAttachmentRow,
   type NewRecordAttachmentRow,
 } from "./records.js";
+export {
+  requirements,
+  databaseRequirementRules,
+  recordRequirements,
+  coordinationDependencyEdges,
+  issueRequirementLinks,
+  responsibilityDatabaseLinks,
+  responsibilityPermissions,
+  routineEventTriggers,
+  routineTriggerEventBuffer,
+  type StoredRecordReviewPhase,
+  type RequirementRow,
+  type NewRequirementRow,
+  type DatabaseRequirementRuleRow,
+  type NewDatabaseRequirementRuleRow,
+  type RecordRequirementRow,
+  type NewRecordRequirementRow,
+  type CoordinationDependencyEdgeRow,
+  type NewCoordinationDependencyEdgeRow,
+  type IssueRequirementLinkRow,
+  type NewIssueRequirementLinkRow,
+  type ResponsibilityDatabaseLinkRow,
+  type NewResponsibilityDatabaseLinkRow,
+  type ResponsibilityPermissionRow,
+  type NewResponsibilityPermissionRow,
+  type RoutineEventTriggerRow,
+  type NewRoutineEventTriggerRow,
+  type RoutineTriggerEventBufferRow,
+  type NewRoutineTriggerEventBufferRow,
+} from "./coordination.js";

@@ -73,10 +73,12 @@ function fixture({
     }
     const jobMatch = path.match(/\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?/);
     if (jobMatch) {
-      const page = Number(new URL(`https://api.github.com${path}`).searchParams.get("page") ?? "1");
+      const params = new URL(`https://api.github.com${path}`).searchParams;
+      const page = Number(params.get("page") ?? "1");
+      const perPage = Number(params.get("per_page") ?? "100");
       return {
         total_count: jobTotal ?? resolvedJobs.length,
-        jobs: resolvedJobs.slice((page - 1) * 100, page * 100),
+        jobs: resolvedJobs.slice((page - 1) * perPage, page * perPage),
       };
     }
     const runMatch = path.match(/\/runs\/(\d+)$/);

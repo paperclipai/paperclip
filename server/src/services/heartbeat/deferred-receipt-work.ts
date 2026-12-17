@@ -1,5 +1,5 @@
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
-import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -82,7 +82,8 @@ export function registerDeferredReceiptWork(
           kind === "native" ? and(
             eq(agentWakeupRequests.requestedByActorType, "system"),
             eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
-            inArray(agentWakeupRequests.status, ["queued", "claimed"]), isNull(agentWakeupRequests.runId),
+            sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
+            isNull(agentWakeupRequests.runId),
           ) : and(sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
             kind === "task_chat" ? and(eq(agentWakeupRequests.reason, "task_retry"),
               sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`) : or(

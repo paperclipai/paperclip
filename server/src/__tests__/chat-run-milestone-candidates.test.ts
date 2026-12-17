@@ -8,7 +8,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
-import { enqueueChatRunMilestones } from "../services/chat-run-publications.js";
+import { enqueueChatRunMilestones, loadChatRunLifecycleMilestoneScopes } from "../services/chat-run-publications.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("chat milestone candidate prefilter", () => {
@@ -174,7 +174,7 @@ const support = await getEmbeddedPostgresTestSupport();
       publicId: endpointId, assignedAgentId: agentId,
     });
 
-    const issueIds = Array.from({ length: 100 }, () => randomUUID());
+    const issueIds = Array.from({ length: 500 }, () => randomUUID());
     await db.insert(issues).values(issueIds.map((id, i) => ({ id, companyId, title: `Plan issue ${i}` })));
     await db.insert(chatConversations).values(issueIds.map((issueId, i) => ({
       companyId,
@@ -187,16 +187,17 @@ const support = await getEmbeddedPostgresTestSupport();
 
     const now = Date.now();
     const runRows = Array.from({ length: 2000 }, (_, i) => {
-      const targetIssueId = issueIds[i % issueIds.length];
+      const companyScoped = i % 3 === 0;
+      const targetIssueId = companyScoped ? null : issueIds[i % issueIds.length];
       return {
         id: randomUUID(),
         companyId,
         agentId,
         status: "succeeded",
-        scopeKind: "issue" as const,
+        scopeKind: companyScoped ? ("company" as const) : ("issue" as const),
         issueId: targetIssueId,
-        nativeIssueId: i % 2 === 0 ? targetIssueId : null,
-        contextSnapshot: { issueId: targetIssueId, source: "chat:slack" },
+        nativeIssueId: !companyScoped && i % 2 === 0 ? targetIssueId : null,
+        contextSnapshot: targetIssueId ? { issueId: targetIssueId, source: "chat:slack" } : { source: "timer" },
         updatedAt: new Date(now - (i % 200) * 60_000),
       };
     });
@@ -206,7 +207,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const since = new Date(now - 60 * 60 * 1000);
     const explainGenericPlan = async (query: { sql: string; params: unknown[] }) => {
       const stmt = `plan_${randomUUID().replaceAll("-", "")}`;
-      const args = query.params.map((p) => `'${String(p).replaceAll("'", "''")}'`).join(", ");
+      const args = query.params
+        .map((p) => (typeof p === "number" || typeof p === "boolean" ? String(p) : `'${String(p).replaceAll("'", "''")}'`))
+        .join(", ");
       const rows = await db.$client.begin(async (tx) => {
         await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
         await tx.unsafe(`PREPARE ${stmt} AS ${query.sql}`);
@@ -221,10 +224,49 @@ const support = await getEmbeddedPostgresTestSupport();
       db.select({ id: heartbeatRuns.id }).from(chatRunMilestoneSource(since)).toSQL(),
     );
     expect(unscopedPlan).not.toMatch(/Seq Scan on heartbeat_runs/);
+    expect(unscopedPlan).toContain("heartbeat_runs_company_bound_issue_updated_idx");
 
     const scopedPlan = await explainGenericPlan(
       db.select({ id: heartbeatRuns.id }).from(chatRunMilestoneSource(since, { companyId, issueId: issueIds[0] })).toSQL(),
     );
     expect(scopedPlan).not.toMatch(/Seq Scan on heartbeat_runs/);
+    expect(scopedPlan).toContain("heartbeat_runs_company_bound_issue_updated_idx");
+
+    let capturedLifecycleQuery: { sql: string; params: unknown[] } | null = null;
+    const wrapBuilder = (obj: Record<string, unknown>): unknown =>
+      new Proxy(obj, {
+        get(t, p, r) {
+          if (p === "limit") {
+            return (...l: unknown[]) => {
+              const finalBuilder = (t.limit as (...a: unknown[]) => { toSQL: () => { sql: string; params: unknown[] } })(...l);
+              capturedLifecycleQuery = finalBuilder.toSQL();
+              return Promise.resolve([]);
+            };
+          }
+          const val = Reflect.get(t, p, r);
+          if (typeof val === "function") {
+            return (...a: unknown[]) => {
+              const res = val.apply(t, a);
+              return res && typeof res === "object" ? wrapBuilder(res as Record<string, unknown>) : res;
+            };
+          }
+          return val;
+        },
+      });
+    const captureDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: unknown[]) =>
+            wrapBuilder((target.select as unknown as (...a: unknown[]) => Record<string, unknown>)(...args));
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await loadChatRunLifecycleMilestoneScopes(captureDb);
+    expect(capturedLifecycleQuery).not.toBeNull();
+    const lifecyclePlan = await explainGenericPlan(capturedLifecycleQuery!);
+    expect(lifecyclePlan).not.toMatch(/Seq Scan on heartbeat_runs/);
+    expect(lifecyclePlan).toContain("heartbeat_runs_company_bound_issue_updated_idx");
+    expect(lifecyclePlan).toContain("chat_conversations_company_active_issue_idx");
   });
 });

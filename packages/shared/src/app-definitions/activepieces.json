@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "slug": "activepieces",
+  "name": "Activepieces",
+  "description": "Connect Activepieces workflows, triggers, and connected app tools through Activepieces hosted MCP.",
+  "categories": [
+    "productivity",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/activepieces.svg"
+  },
+  "urlPatterns": [
+    "https://cloud.activepieces.com/*",
+    "https://mcp.activepieces.com/*",
+    "https://www.activepieces.com/*"
+  ],
+  "docsUrl": "https://www.activepieces.com/docs/ai/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.activepieces.com/docs/ai/mcp",
+    "quarantineNewEntries": true,
+    "unlisted": "write"
+  },
+  "agentInstructions": {
+    "id": "activepieces-default-v1",
+    "version": 1,
+    "title": "Tell agents to use Activepieces",
+    "text": "Use Activepieces to inspect and run workflow automations and connected Activepieces MCP tools in the authorized workspace. Start by checking available Activepieces MCP tools and reading existing workflow or project context before triggering mutations or external workflow runs. Share only the non-secret workflow names, IDs, and structured parameters needed for the user's request, and if a call fails, times out, or returns an unexpected error, report the failure cleanly without retrying write or trigger actions blindly."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Activepieces",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "oauthClientRegistration": "dcr",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in to connect your Activepieces workspace through the official hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.activepieces.com/mcp",
+        "scopesHint": [
+          "mcp",
+          "openid",
+          "email",
+          "profile"
+        ]
+      },
+      "guidanceMd": "Sign in to Activepieces and approve access for your workspace. Paperclip registers an OAuth client automatically via Dynamic Client Registration and exposes the tools enabled on your Activepieces MCP server.",
+      "consoleLinks": {
+        "docs": "https://www.activepieces.com/docs/ai/mcp"
+      },
+      "riskTier": "S3",
+      "recommendedDefaults": {
+        "access": "all_agents",
+        "askFirstRiskLevels": []
+      },
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read and invoke the Activepieces workflows and connected tools authorized for your signed-in workspace."
+      }
+    }
+  ]
+}

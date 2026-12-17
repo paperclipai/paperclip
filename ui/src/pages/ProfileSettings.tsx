@@ -205,7 +205,7 @@ export function ProfileSettings() {
                     {uploadAvatarMutation.isPending ? <LoaderCircle className="size-4 animate-spin" /> : <Camera className="size-4" />}
                   </span>
                   <Avatar size="lg" className="data-[size=lg]:size-24 ring-4 ring-background shadow-xl">
-                    {currentImage ? <AvatarImage src={currentImage} alt={currentName} /> : null}
+                    {currentImage ? <AvatarImage src={currentImage} alt={currentName} thumbnailSize={256} /> : null}
                     <AvatarFallback>{initials}</AvatarFallback>
                   </Avatar>
                 </label>

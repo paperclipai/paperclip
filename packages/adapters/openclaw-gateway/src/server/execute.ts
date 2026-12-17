@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import crypto, { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
+import { createGatewayWebSocket, GatewayOpenTimeoutError, openGatewaySocket, type OpenClawGatewayNetwork } from "./network.js";
 
 type SessionKeyStrategy = "fixed" | "issue" | "run";
 
@@ -84,6 +85,7 @@ type GatewayClientOptions = {
   headers: Record<string, string>;
   onEvent: (frame: GatewayEventFrame) => Promise<void> | void;
   onLog: AdapterExecutionContext["onLog"];
+  network?: OpenClawGatewayNetwork;
 };
 
 type GatewayClientRequestOptions = {
@@ -669,10 +671,11 @@ class GatewayWsClient {
     buildConnectParams: (nonce: string) => Record<string, unknown>,
     timeoutMs: number,
   ): Promise<Record<string, unknown> | null> {
-    this.ws = new WebSocket(this.opts.url, {
+    const socket = await openGatewaySocket(this.opts.network, this.opts.url, timeoutMs);
+    this.ws = createGatewayWebSocket(this.opts.url, {
       headers: this.opts.headers,
       maxPayload: 25 * 1024 * 1024,
-    });
+    }, socket);
 
     const ws = this.ws;
 
@@ -852,6 +855,7 @@ async function autoApproveDevicePairing(params: {
   requestId: string | null;
   deviceId: string | null;
   onLog: AdapterExecutionContext["onLog"];
+  network?: OpenClawGatewayNetwork;
 }): Promise<{ ok: true; requestId: string } | { ok: false; reason: string }> {
   if (!params.authToken && !params.password) {
     return { ok: false, reason: "shared auth token/password is missing" };
@@ -863,6 +867,7 @@ async function autoApproveDevicePairing(params: {
     headers: params.headers,
     onEvent: () => {},
     onLog: params.onLog,
+    network: params.network,
   });
 
   try {
@@ -1050,7 +1055,7 @@ function extractResultText(value: unknown): string | null {
   return nonEmpty(record.text) ?? nonEmpty(record.summary) ?? null;
 }
 
-export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGatewayNetwork): Promise<AdapterExecutionResult> {
   const urlValue = asString(ctx.config.url, "").trim();
   if (!urlValue) {
     return {
@@ -1258,6 +1263,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       headers,
       onEvent,
       onLog: ctx.onLog,
+      network,
     });
 
     try {
@@ -1453,7 +1459,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const lower = message.toLowerCase();
-      const timedOut = lower.includes("timeout");
+      const timedOut = err instanceof GatewayOpenTimeoutError || lower.includes("timeout");
       const pairingRequired = lower.includes("pairing required");
 
       if (
@@ -1478,6 +1484,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           requestId: extractPairingRequestId(err),
           deviceId: deviceIdentity?.deviceId ?? null,
           onLog: ctx.onLog,
+          network,
         });
         if (pairResult.ok) {
           await ctx.onLog(

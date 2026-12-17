@@ -1,0 +1,214 @@
+{
+  "schemaVersion": 1,
+  "slug": "hunter",
+  "name": "Hunter",
+  "description": "Find and verify professional email addresses, enrich companies and people, and manage leads, lists, and outreach sequences via Hunter's official hosted MCP server.",
+  "categories": [
+    "communication",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/hunter.png"
+  },
+  "urlPatterns": [
+    "https://mcp.hunter.io/*",
+    "https://hunter.io/*",
+    "https://api.hunter.io/*"
+  ],
+  "docsUrl": "https://hunter.io/api-documentation",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect with Hunter API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Hunter account directly to Hunter's official hosted MCP server using an API key.",
+      "defaults": {
+        "serverUrl": "https://mcp.hunter.io/mcp"
+      },
+      "guidanceMd": "Open your Hunter dashboard under API (https://hunter.io/api-keys), copy your API key, and paste it here. Paperclip stores the key in its encrypted vault and sends it as `Authorization: Bearer <key>`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Hunter API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Hunter API key",
+          "secret": true,
+          "helperMd": "Hunter API keys grant access to the team's credits, leads, lists, and sequences until revoked."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://hunter.io/api-keys",
+        "docs": "https://hunter.io/api-documentation"
+      }
+    },
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Hunter",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "oauthClientRegistration": "dcr",
+      "whenToUse": "Connect Hunter via browser sign-in (OAuth 2.0 DCR) instead of pasting an API key.",
+      "defaults": {
+        "serverUrl": "https://mcp.hunter.io/mcp",
+        "discoveryUrl": "https://mcp.hunter.io/.well-known/oauth-protected-resource",
+        "scopesHint": [
+          "read",
+          "write"
+        ]
+      },
+      "guidanceMd": "Sign in to your Hunter account in the browser and authorize Paperclip to access your leads, lists, and email search tools.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://hunter.io/api-documentation"
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "Email-Count",
+      "Find-Companies",
+      "Find-People",
+      "Find-Similar-Companies",
+      "Get-Account-Details",
+      "Get-Briefing",
+      "Get-Company-List",
+      "Get-Connected-App",
+      "Get-Custom-Attribute",
+      "Get-Email-Account",
+      "Get-Lead",
+      "Get-Leads-List",
+      "Get-Message-Template",
+      "Get-Opportunity-Results",
+      "Get-Saved-Search",
+      "Get-Sequence",
+      "Get-Sequence-Follow-Up",
+      "Get-Sequence-Stats",
+      "Get-Usage",
+      "Lead-Exists",
+      "List-API-Keys",
+      "List-Company-List-Companies",
+      "List-Company-List-Folders",
+      "List-Company-Lists",
+      "List-Connected-Apps",
+      "List-Custom-Attributes",
+      "List-Email-Account-Sequences",
+      "List-Email-Accounts",
+      "List-Job-Titles",
+      "List-Lead-Tags",
+      "List-Leads",
+      "List-Leads-List-Folders",
+      "List-Leads-Lists",
+      "List-Message-Templates",
+      "List-Monitored-Signals",
+      "List-Opportunities",
+      "List-Saved-Searches",
+      "List-Sequence-Follow-Ups",
+      "List-Sequence-Recipients",
+      "List-Sequences",
+      "List-Signals",
+      "List-Webhooks",
+      "Plan-Prospecting-Flow",
+      "Preview-People"
+    ],
+    "write": [
+      "Add-Company-To-List",
+      "Add-Tag-To-Lead",
+      "Bulk-Domain-Search",
+      "Combined-Enrichment",
+      "Company-Enrichment",
+      "Create-Company-List",
+      "Create-Company-List-Folder",
+      "Create-Custom-Attribute",
+      "Create-Lead",
+      "Create-Lead-If-Missing",
+      "Create-Lead-Tag",
+      "Create-Leads-List",
+      "Create-Leads-List-Folder",
+      "Create-Message-Template",
+      "Create-Saved-Search",
+      "Create-Sequence",
+      "Create-Sequence-Follow-Up",
+      "Domain-Search",
+      "Domain-Search-Found",
+      "Email-Finder",
+      "Email-Verifier",
+      "Favorite-Company-List",
+      "Favorite-Leads-List",
+      "Pause-Sequence",
+      "Person-Enrichment",
+      "Remove-Company-From-List",
+      "Remove-Tag-From-Lead",
+      "Report-API-Feedback",
+      "Reveal-Emails",
+      "Save-Company",
+      "Unfavorite-Company-List",
+      "Unfavorite-Leads-List"
+    ],
+    "destructive": [
+      "Add-Sequence-Recipients",
+      "Archive-Sequence",
+      "Bulk-Copy-Companies",
+      "Bulk-Delete-Companies",
+      "Bulk-Delete-Leads",
+      "Bulk-Move-Companies",
+      "Bulk-Move-Leads",
+      "Create-API-Key",
+      "Create-Or-Update-Lead",
+      "Delete-API-Key",
+      "Delete-Company-List",
+      "Delete-Company-List-Folder",
+      "Delete-Custom-Attribute",
+      "Delete-Lead",
+      "Delete-Lead-Tag",
+      "Delete-Leads-List",
+      "Delete-Leads-List-Folder",
+      "Delete-Message-Template",
+      "Delete-Saved-Search",
+      "Delete-Sequence",
+      "Delete-Sequence-Follow-Up",
+      "Merge-Leads-Lists",
+      "Push-Leads-To-CRM",
+      "Remove-Sequence-Recipients",
+      "Resume-Sequence",
+      "Start-Sequence",
+      "Update-Company-List",
+      "Update-Company-List-Folder",
+      "Update-Custom-Attribute",
+      "Update-Lead",
+      "Update-Lead-Tag",
+      "Update-Leads-List",
+      "Update-Leads-List-Folder",
+      "Update-Message-Template",
+      "Update-Sequence",
+      "Update-Sequence-Follow-Up",
+      "Update-Webhook"
+    ]
+  },
+  "agentInstructions": {
+    "id": "hunter-default-v1",
+    "version": 1,
+    "text": "Use Hunter to discover and verify professional emails, enrich companies/contacts, and manage leads and outreach sequences:\n- Start with zero-credit read tools (`Get-Account-Details`, `Get-Usage`, `Email-Count`, `List-Leads-Lists`, `List-Leads`, `List-Sequences`) to inspect credits and existing state before running credit-consuming lookups (`Domain-Search`, `Email-Finder`, `Email-Verifier`, `Reveal-Emails`).\n- Before retrying a failed creation call, check existing records to avoid duplicates: use `Lead-Exists` / `List-Leads` (or prefer `Create-Lead-If-Missing`) for leads, `List-Leads-Lists` for lead lists, `List-Company-Lists` for company lists, and `List-Sequences` for sequences.\n- Confirm target IDs and recipient lists before invoking destructive or outbound actions (`Start-Sequence`, `Add-Sequence-Recipients`, `Push-Leads-To-CRM`, `Delete-Lead`, `Bulk-Delete-Leads`)."
+  }
+}

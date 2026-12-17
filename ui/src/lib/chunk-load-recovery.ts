@@ -6,6 +6,7 @@ const RELOAD_AT_KEY = DEVICE_STORAGE_KEYS.chunkLoadReloadAt;
 const RELOAD_ATTEMPTS_KEY = DEVICE_STORAGE_KEYS.chunkLoadReloadAttempts;
 const RELOAD_GUARD_MS = 5 * 60 * 1000;
 export const RELOAD_ABANDONED_MS = 10_000;
+export const RELOAD_NAVIGATION_MAX_MS = 60_000;
 // During a deploy, old and new servers can both answer for a few seconds, so a
 // freshly reloaded page can still miss a chunk. Each retry in the guard window
 // waits longer for the rollout to settle; after the last one the error shows.
@@ -24,6 +25,7 @@ export function isChunkLoadError(error: unknown): boolean {
 }
 
 type ReloadStorage = Pick<Storage, "getItem" | "setItem">;
+type ReloadEventSource = Pick<EventTarget, "addEventListener" | "removeEventListener">;
 
 /**
  * Why a chunk-load error did or did not lead to a page reload. Error reports
@@ -32,6 +34,9 @@ type ReloadStorage = Pick<Storage, "getItem" | "setItem">;
 export type ChunkLoadRecoveryOutcome =
   | "reload_pending"
   | "reload_abandoned"
+  | "reload_blocked"
+  | "reload_stalled"
+  | "reload_stopped"
   | "reload_cancelled"
   | "retries_exhausted"
   | "storage_unavailable"
@@ -52,7 +57,20 @@ type ChunkLoadRecoveryOptions = {
   storage?: () => ReloadStorage | null;
   reload?: () => void;
   now?: () => number;
+  navigationEvents?: ReloadEventSource | null;
+  unloadEvents?: ReloadEventSource | null;
 };
+
+type ReloadNavigation = "unknown" | "started" | "blocked";
+
+function browserNavigation(): ReloadEventSource | null {
+  try {
+    const navigation = (globalThis as { navigation?: unknown }).navigation;
+    return navigation instanceof EventTarget ? navigation : null;
+  } catch {
+    return null;
+  }
+}
 
 function browserSessionStorage(): ReloadStorage | null {
   try {
@@ -66,12 +84,18 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   const readStorage = options.storage ?? browserSessionStorage;
   const reload = options.reload ?? (() => window.location.reload());
   const now = options.now ?? Date.now;
+  const navigationEvents = options.navigationEvents !== undefined ? options.navigationEvents : browserNavigation();
+  const unloadEvents = options.unloadEvents !== undefined
+    ? options.unloadEvents
+    : typeof window === "undefined" ? null : window;
   let reloading = false;
   // A reload that never left this document (cancelled, blocked or stalled)
   // is not retried from the same document.
   let reloadAbandoned = false;
   let pendingReloadTimer: ReturnType<typeof setTimeout> | null = null;
   let abandonTimer: ReturnType<typeof setTimeout> | null = null;
+  let navigation: ReloadNavigation = "unknown";
+  let stopWatchingNavigation: (() => void) | null = null;
   const abandonedListeners = new Set<() => void>();
   const outcomes = new WeakMap<Error, ChunkLoadRecoveryOutcome>();
   const waitingErrors = new Set<Error>();
@@ -92,11 +116,66 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     return true;
   }
 
-  function abandonReload() {
+  function watchNavigation() {
+    stopWatchingNavigation?.();
+    navigation = "unknown";
+    const stops: Array<() => void> = [];
+    const listen = (source: ReloadEventSource | null, type: string, listener: (event: Event) => void) => {
+      if (!source) return;
+      try {
+        source.addEventListener(type, listener);
+        stops.push(() => source.removeEventListener(type, listener));
+      } catch {
+        return;
+      }
+    };
+    const onStopped = () => {
+      if (reloading) abandonReload("reload_stopped");
+    };
+    const onNavigate = (event: Event) => {
+      if ((event as Event & { navigationType?: unknown }).navigationType !== "reload") return;
+      if (event.defaultPrevented) {
+        navigation = "blocked";
+        return;
+      }
+      if (navigation === "unknown") navigation = "started";
+      const signal: unknown = (event as Event & { signal?: unknown }).signal;
+      if (signal instanceof EventTarget) listen(signal, "abort", onStopped);
+    };
+    const onBeforeUnload = () => {
+      if (navigation === "unknown") navigation = "started";
+    };
+    listen(navigationEvents, "navigate", onNavigate);
+    listen(unloadEvents, "beforeunload", onBeforeUnload);
+    stopWatchingNavigation = () => {
+      stopWatchingNavigation = null;
+      for (const stop of stops) stop();
+    };
+  }
+
+  function startReload() {
+    watchNavigation();
+    reload();
+  }
+
+  function checkReload() {
+    if (navigation === "started") {
+      abandonTimer = globalThis.setTimeout(
+        () => abandonReload("reload_stalled"),
+        RELOAD_NAVIGATION_MAX_MS - RELOAD_ABANDONED_MS,
+      );
+      return;
+    }
+    abandonReload(navigation === "blocked" ? "reload_blocked" : "reload_abandoned");
+  }
+
+  function abandonReload(outcome: ChunkLoadRecoveryOutcome) {
+    if (abandonTimer !== null) globalThis.clearTimeout(abandonTimer);
     abandonTimer = null;
+    stopWatchingNavigation?.();
     reloading = false;
     reloadAbandoned = true;
-    settleWaitingErrors("reload_abandoned");
+    settleWaitingErrors(outcome);
     const listeners = [...abandonedListeners];
     abandonedListeners.clear();
     for (const listener of listeners) listener();
@@ -126,15 +205,15 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     }
     reloading = true;
     waitForReload(chunkError);
+    abandonTimer = globalThis.setTimeout(checkReload, delayMs + RELOAD_ABANDONED_MS);
     if (delayMs > 0) {
       pendingReloadTimer = globalThis.setTimeout(() => {
         pendingReloadTimer = null;
-        reload();
+        startReload();
       }, delayMs);
     } else {
-      reload();
+      startReload();
     }
-    abandonTimer = globalThis.setTimeout(abandonReload, delayMs + RELOAD_ABANDONED_MS);
     return true;
   }
 

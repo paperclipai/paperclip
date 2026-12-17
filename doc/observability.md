@@ -151,6 +151,10 @@ for this workload; everything else from
 
 ## Other diagnostic switches
 
+- **OpenCode company traces.** When output capture is enabled, the Runner
+  masks values of serialized token fields before exporting tool output and
+  assistant responses. For GitHub diagnostics, report whether the operation
+  connected or failed and include its exit status.
 - **OpenCode performance diagnostics.** Set
   `PAPERCLIP_OPENCODE_PERFORMANCE_DIAGNOSTICS=1` as an agent or environment
   variable. It defaults off, and setting the OTLP endpoint alone does not turn it

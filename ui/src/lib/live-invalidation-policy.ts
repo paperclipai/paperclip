@@ -3,6 +3,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Agent, type InboxMineSnapshot }
 import { toCompanyRelativePath } from "./company-routes";
 import { isLiveReconciledQuery, startsWithQueryKey } from "./live-reconcile";
 import { parseMineOlderPageKey, queryKeys } from "./queryKeys";
+import { runWithVisibleRowDetailInvalidationDispatch } from "./visible-row-details-invalidation";
 
 /**
  * Company-scoped query families whose data is a company-wide list or
@@ -59,8 +60,14 @@ export function isInboxMineLocation(pathname: string, search: string = ""): bool
 }
 
 /** Whether the route renders the shared `/decisions` attention feed query. */
-export function isAttentionFeedLocation(pathname: string): boolean {
-  return toCompanyRelativePath(pathname) === "/decisions";
+export function isAttentionFeedLocation(pathname: string, search: string = ""): boolean {
+  if (toCompanyRelativePath(pathname) !== "/decisions") return false;
+  if (!search) return true;
+  try {
+    return new URLSearchParams(search).get("folder") !== "history";
+  } catch {
+    return true;
+  }
 }
 
 /** Whether the route renders the shared `/issues?view=needs_attention` task index query. */
@@ -79,7 +86,7 @@ export function isAttentionTasksLocation(pathname: string, search: string = ""):
  * attention-affecting event.
  */
 export function isAttentionSurfaceLocation(pathname: string, search: string = ""): boolean {
-  if (isAttentionFeedLocation(pathname) || isAttentionTasksLocation(pathname, search)) {
+  if (isAttentionFeedLocation(pathname, search) || isAttentionTasksLocation(pathname, search)) {
     return true;
   }
   return toCompanyRelativePath(pathname).startsWith("/decisions/");
@@ -216,6 +223,188 @@ export const TERMINAL_OR_RETRY_RUN_STATUSES = new Set([
   "cancelled",
 ]);
 
+const ATTENTION_FAILURE_OR_RETRY_RUN_STATUSES = new Set(["failed", "timed_out", "scheduled_retry"]);
+const ATTENTION_TRACKED_RUN_STATUSES = new Set(["running", "succeeded", "cancelled"]);
+const ATTENTION_CLOSED_STATUSES = new Set(["done", "cancelled"]);
+const ATTENTION_HISTORY_BOARD_ACTIONS = new Set(["board.task.completed", "board.task.cancelled", "board.task.reopened", "board.task.failed"]);
+const ATTENTION_TRIAGE_ACTIONS = new Set(["inbox.dismissed", "inbox.snoozed", "inbox.restored"]);
+const ATTENTION_IMMEDIATE_ENTITIES = new Set(["decision", "approval", "join_request", "budget_incident", "budget_policy"]);
+const ATTENTION_BACKGROUND_ISSUE_ACTIONS = new Set([
+  "issue.created", "issue.updated", "issue.deleted", "issue.status_decision_recorded",
+  "issue.provider_limit_retry_settled", "issue.recovery_action_resolved", "issue.retry_requested",
+]);
+const CHAT_DECISION_PANEL_KINDS = ["chat-handoffs", "pending-questions", "decision-receipts"] as const;
+
+function attentionItemMatchesHeartbeatRun(item: Record<string, unknown>, issueId: string | null, agentId: string | null, runId: string | null): boolean {
+  const related = readRecord(item.relatedIssue);
+  if (issueId && related && (readString(related.id) === issueId || readString(related.identifier) === issueId)) return true;
+  const subject = readRecord(item.subject);
+  const subjectKind = readString(subject?.kind);
+  const subjectId = readString(subject?.id);
+  const metadata = readRecord(subject?.metadata);
+  if (issueId && ((subjectKind === "issue" && subjectId === issueId) || readString(metadata?.issueId) === issueId)) return true;
+  if (runId && ((subjectKind === "run" && subjectId === runId) || readString(metadata?.runId) === runId)) return true;
+  const providerLimit = readRecord(item.providerLimit);
+  if (providerLimit && ((runId && readString(providerLimit.runId) === runId) || (agentId && readString(providerLimit.agentId) === agentId))) return true;
+  const sourceKind = readString(item.sourceKind);
+  return Boolean(agentId && (sourceKind === "failed_run" || sourceKind === "agent_error_alert" || subjectKind === "agent") && (subjectId === agentId || readString(metadata?.agentId) === agentId));
+}
+
+/** Whether a `heartbeat.run.status` event can create or update an active attention card. */
+export function shouldRefreshAttentionForHeartbeatRun(queryClient: Pick<QueryClient, "getQueriesData">, companyId: string, payload: Record<string, unknown>): boolean {
+  const status = readString(payload.status);
+  if (!status) return false;
+  if (ATTENTION_FAILURE_OR_RETRY_RUN_STATUSES.has(status)) return true;
+  if (!ATTENTION_TRACKED_RUN_STATUSES.has(status)) return false;
+  const issueId = readString(payload.issueId);
+  const agentId = readString(payload.agentId);
+  const runId = readString(payload.runId);
+  if ((!issueId && !agentId && !runId) || typeof queryClient.getQueriesData !== "function") return false;
+  for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: queryKeys.attention(companyId) })) {
+    if (queryKey[2] === "history" || queryKey[3] === "run-history") continue;
+    const record = readRecord(data);
+    if (!record) continue;
+    if (Array.isArray(record.items) && record.items.some((e) => { const item = readRecord(e); return item !== null && attentionItemMatchesHeartbeatRun(item, issueId, agentId, runId); })) return true;
+    if (issueId && Array.isArray(record.taskIds) && record.taskIds.includes(issueId)) return true;
+  }
+  return false;
+}
+
+function isIssueCloseOrReopen(details: Record<string, unknown> | null): boolean {
+  if (!details) return false;
+  if (details.reopened === true) return true;
+  return [readString(details.status), readString(details.statusFrom), readString(readRecord(details._previous)?.status)]
+    .some((s) => s !== null && ATTENTION_CLOSED_STATUSES.has(s));
+}
+
+function conversationResetMayExpireAttention(queryClient: Pick<QueryClient, "getQueriesData"> | undefined, companyId: string, entityId: string | null, details: Record<string, unknown> | null): boolean {
+  if (details && Array.isArray(details.expiredInteractionIds)) return details.expiredInteractionIds.length > 0;
+  if (!entityId || !queryClient || typeof queryClient.getQueriesData !== "function") return false;
+  for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: ["issues", "pending-questions"] })) {
+    if (readString(queryKey[2]) === entityId && Array.isArray(data) && data.length > 0) return true;
+  }
+  for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: queryKeys.attention(companyId) })) {
+    if (queryKey[2] === "history" || queryKey[3] === "run-history") continue;
+    const items = readRecord(data)?.items;
+    if (Array.isArray(items) && items.some((e) => { const item = readRecord(e); return item !== null && attentionItemMatchesHeartbeatRun(item, entityId, null, null); })) return true;
+  }
+  return false;
+}
+
+export interface DecisionProjectionActivityDecision {
+  decisionProjectionChanged: boolean;
+  immediate: boolean;
+  includeHistory: boolean;
+}
+
+/** Single classifier for decision-projection activity events (projection, immediacy, history). */
+export function classifyDecisionProjectionActivity(
+  payload: Record<string, unknown>,
+  currentActor: { userId: string | null; agentId: string | null },
+  boardDecisionActions: ReadonlySet<string>,
+  options?: { queryClient?: Pick<QueryClient, "getQueriesData">; companyId?: string },
+): DecisionProjectionActivityDecision {
+  const entityType = readString(payload.entityType);
+  const entityId = readString(payload.entityId);
+  const action = readString(payload.action);
+  const actorType = readString(payload.actorType);
+  const actorId = readString(payload.actorId);
+  const details = readRecord(payload.details);
+
+  if (action === "issue.conversation_session_started") {
+    const expired = options?.companyId
+      ? conversationResetMayExpireAttention(options.queryClient, options.companyId, entityId, details)
+      : Boolean(details && Array.isArray(details.expiredInteractionIds) && details.expiredInteractionIds.length > 0);
+    return { decisionProjectionChanged: expired, immediate: expired, includeHistory: expired };
+  }
+
+  const isThreadInteraction = Boolean(action?.startsWith("issue.thread_interaction_"));
+  const isTriage = Boolean(action && ATTENTION_TRIAGE_ACTIONS.has(action)) || Boolean(action?.startsWith("attention."));
+  const isImmediateEntity = Boolean(entityType && ATTENTION_IMMEDIATE_ENTITIES.has(entityType));
+  const hasHandledReceipt = typeof details?.handledForUserId === "string";
+  const isIssueProjection = (action !== null && ATTENTION_BACKGROUND_ISSUE_ACTIONS.has(action)) || (entityType === "issue" && action !== null && boardDecisionActions.has(action));
+
+  if (!(isImmediateEntity || isTriage || hasHandledReceipt || isThreadInteraction || isIssueProjection)) {
+    return { decisionProjectionChanged: false, immediate: false, includeHistory: false };
+  }
+
+  const ownUserActivity = actorType === "user" && !!currentActor.userId && actorId === currentActor.userId;
+  const immediate = isImmediateEntity || isTriage || hasHandledReceipt || isThreadInteraction || ownUserActivity || isDirectAttentionLiveEvent({ type: "activity.logged", payload }, currentActor);
+  const includeHistory =
+    entityType === "decision" ||
+    (entityType === "approval" && action !== "approval.created") ||
+    (entityType === "join_request" && action !== "join_request.created") ||
+    (entityType === "budget_incident" && (action === "budget.incident_resolved" || Boolean(action?.includes("resolved")))) ||
+    isTriage || hasHandledReceipt ||
+    (isThreadInteraction && action !== "issue.thread_interaction_created" && action !== "issue.thread_interaction_updated") ||
+    action === "issue.recovery_action_resolved" || action === "issue.provider_limit_retry_settled" ||
+    (entityType === "issue" && (action === "issue.deleted" || (action !== null && ATTENTION_HISTORY_BOARD_ACTIONS.has(action)) || (action === "issue.updated" && isIssueCloseOrReopen(details))));
+
+  return { decisionProjectionChanged: true, immediate, includeHistory };
+}
+
+function panelItemsContainIssue(items: unknown[], issueId: string): boolean {
+  return items.some((entry) => {
+    const r = readRecord(entry);
+    if (!r) return false;
+    if (readString(r.id) === issueId || readString(r.identifier) === issueId || readString(r.issueId) === issueId || readString(r.issueIdentifier) === issueId) return true;
+    const rel = readRecord(r.relatedIssue);
+    if (rel && (readString(rel.id) === issueId || readString(rel.identifier) === issueId)) return true;
+    const sub = readRecord(r.subject);
+    return sub !== null && (readString(sub.id) === issueId || readString(readRecord(sub.metadata)?.issueId) === issueId);
+  });
+}
+
+function cachedChatPanelTracksIssue(data: unknown, issueId: string): boolean {
+  if (Array.isArray(data)) return panelItemsContainIssue(data, issueId);
+  const r = readRecord(data);
+  if (!r) return false;
+  if (Array.isArray(r.items) && panelItemsContainIssue(r.items, issueId)) return true;
+  return Array.isArray(r.pages) && r.pages.some((p) => { const items = readRecord(p)?.items; return Array.isArray(items) && panelItemsContainIssue(items, issueId); });
+}
+
+/** Scope chat decision-panel invalidations only when the owning chat is proven. */
+export function resolveTargetChatIdsForDecisionPanels(
+  queryClient: Pick<QueryClient, "getQueriesData">,
+  payload: Record<string, unknown>,
+  subtaskParents?: string[],
+): { scoped: boolean; chatIds: Set<string> } {
+  const entityType = readString(payload.entityType);
+  const entityId = readString(payload.entityId);
+  const action = readString(payload.action);
+  const details = readRecord(payload.details);
+  const chatIds = new Set<string>();
+
+  if (action === "issue.conversation_session_started" && entityId) {
+    chatIds.add(entityId);
+    return { scoped: true, chatIds };
+  }
+
+  const conversationIssueId = readString(details?.conversationIssueId);
+  if (conversationIssueId) chatIds.add(conversationIssueId);
+
+  const candidateIssueId = entityType === "issue" ? entityId : readString(details?.issueId);
+  const cachedChatIds = new Set<string>();
+  if (typeof queryClient.getQueriesData === "function") {
+    for (const kind of CHAT_DECISION_PANEL_KINDS) {
+      for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: ["issues", kind] })) {
+        const chatIssueId = readString(queryKey[2]);
+        if (!chatIssueId) continue;
+        cachedChatIds.add(chatIssueId);
+        if (candidateIssueId && (chatIssueId === candidateIssueId || cachedChatPanelTracksIssue(data, candidateIssueId))) chatIds.add(chatIssueId);
+      }
+    }
+  }
+
+  // Only treat parentId / recentSubtaskParentIds as a target chat when that parent is itself a cached chat.
+  const parentId = readString(details?.parentId);
+  if (parentId && cachedChatIds.has(parentId)) chatIds.add(parentId);
+  if (subtaskParents) {
+    for (const id of subtaskParents) if (id && cachedChatIds.has(id)) chatIds.add(id);
+  }
+  return { scoped: chatIds.size > 0, chatIds };
+}
+
 export function readRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return null;
@@ -267,17 +456,37 @@ export function invalidateVisibleRowDetails(
   issueId?: string | null,
 ) {
   const prefix = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
-  if (!issueId) {
-    queryClient.invalidateQueries({ queryKey: prefix });
-    return;
-  }
-  const matches = queryClient.getQueryCache().findAll({ queryKey: prefix });
-  for (const query of matches) {
-    const visibleIds = query.queryKey[3];
-    if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
-      queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  runWithVisibleRowDetailInvalidationDispatch(queryClient, companyId, issueId, () => {
+    if (!issueId) {
+      queryClient.invalidateQueries({ queryKey: prefix });
+      return;
     }
+    for (const query of queryClient.getQueryCache().findAll({ queryKey: prefix })) {
+      const visibleIds = query.queryKey[3];
+      if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
+        queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+      }
+    }
+  });
+}
+
+function hasCachedCompanyIssues(queryClient: Pick<QueryClient, "getQueriesData">, companyId: string): boolean {
+  if (typeof queryClient.getQueriesData !== "function") return false;
+  const skipped = [
+    queryKeys.issues.labels(companyId),
+    queryKeys.issues.onboardingFirstTask(companyId),
+    queryKeys.issues.starPromptDone(companyId),
+    [...queryKeys.issues.list(companyId), "visible-row-details"] as const,
+  ];
+  for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: queryKeys.issues.list(companyId) })) {
+    if (skipped.some((prefix) => startsWithQueryKey(queryKey, prefix))) continue;
+    if (Array.isArray(data) && data.length > 0) return true;
+    const record = readRecord(data);
+    if (!record) continue;
+    if (Array.isArray(record.issues) && record.issues.length > 0) return true;
+    if (Array.isArray(record.pages) && record.pages.some((p) => Array.isArray(p) && p.length > 0)) return true;
   }
+  return false;
 }
 
 export function shouldRefreshOnboardingFirstTask(
@@ -289,7 +498,9 @@ export function shouldRefreshOnboardingFirstTask(
     queryKeys.issues.onboardingFirstTask(companyId),
   );
   if (!cached) return false;
-  if (cached.length === 0) return action === "issue.created";
+  if (cached.length === 0) {
+    return action === "issue.created" && !hasCachedCompanyIssues(queryClient, companyId);
+  }
   const hasUnfinished = cached.some(
     (issue) =>
       issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
@@ -702,15 +913,30 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["approvals", companyId]) ||
     startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.inboxDismissals(companyId)) ||
-    startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId))
+    startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId)) ||
+    startsWithQueryKey(queryKey, ["tools", companyId]) ||
+    startsWithQueryKey(queryKey, ["tools", "connection"]) ||
+    startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||
+    startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
+    startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
+    startsWithQueryKey(queryKey, ["agents", "detail"]) ||
+    startsWithQueryKey(queryKey, queryKeys.routines.historyPrefix(companyId)) ||
+    startsWithQueryKey(queryKey, ["plugin-chat-embeds"]) ||
+    // Paginated historical feeds (like routines history and tool audit) are not
+    // pushed by incremental WS events; skipping the initial-open blanket
+    // invalidation avoids duplicating a mount fetch while reconnects, tab
+    // returns, stale reads (>= INITIAL_HEALTHY_OPEN_FRESH_MS), and restored
+    // reads still reconcile.
+    startsWithQueryKey(queryKey, ["audit", companyId]) ||
+    startsWithQueryKey(queryKey, ["artifacts", companyId])
   );
 }
 
 /**
  * Predicate for the first healthy socket open right after mount (never for
  * reconnects or tab returns). Keeps per-entity and stale queries reconciled
- * while skipping static, derived, in-flight, and freshly booted company-wide
- * reads that just loaded during page boot.
+ * across the read-before-subscribe gap while skipping static, derived,
+ * in-flight, and freshly booted company-wide or attention reads.
  */
 export function shouldReconcileOnInitialHealthyOpen(
   companyId: string,

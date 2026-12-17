@@ -566,5 +566,23 @@ describeEmbeddedPostgres("headless task workflows, claim filters, and channel ad
         reason: "Delayed stale cancel",
       }),
     ).rejects.toMatchObject({ status: 409, code: "claim_lost" });
+
+    // 4. Agents cannot set humanOnly on ask_user_questions via POST /api/issues/:id/ask, while board callers can
+    const askTask = await board.tasks.create("pub/work", "Ask humanOnly policy");
+    await expect(
+      agentB.ask(askTask.identifier, "Pick a mode?", { choices: ["Fast", "Safe"], humanOnly: true }),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: "interaction_agent_human_only_disallowed",
+    });
+
+    const agentAsk = await agentB.ask(askTask.identifier, "Pick a mode?", { choices: ["Fast", "Safe"] });
+    expect(agentAsk.resolverPolicy).toBe("anyone");
+
+    const boardAsk = await board.ask(askTask.identifier, "Board decision?", {
+      choices: ["Go", "Stop"],
+      humanOnly: true,
+    });
+    expect(boardAsk.resolverPolicy).toBe("human_only");
   });
 });
