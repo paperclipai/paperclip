@@ -14,6 +14,8 @@ import { queryKeys } from "../lib/queryKeys";
 export const AGENTS_PAGE_METADATA_STALE_TIME_MS = 60_000;
 const SHARED_LIVE_RUNS_STALE_TIME_MS = 30_000;
 
+export type InstanceDefaultEnvironmentStatus = "resolved" | "loading" | "error";
+
 export function useAgentsPageQueries(
   selectedCompanyId: string | null,
   effectiveView: "list" | "org",
@@ -21,15 +23,14 @@ export function useAgentsPageQueries(
   const queryClient = useQueryClient();
   const cachedInstanceSettings = queryClient.getQueryData<InstanceSettings>(queryKeys.instance.settings);
 
-  // Share the boot-warmed experimental settings cache entry so wave-1 feature
-  // queries never block on an uncached GET /api/instance/settings waterfall.
+  // Share boot-warmed experimental settings so wave-1 queries never wait on /api/instance/settings.
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () =>
       typeof instanceSettingsApi.getExperimental === "function"
         ? instanceSettingsApi.getExperimental()
         : instanceSettingsApi.get().then((settings) => settings.experimental),
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && !cachedInstanceSettings?.experimental,
     staleTime: LIVE_EVENT_FREE_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
@@ -38,15 +39,20 @@ export function useAgentsPageQueries(
   const builtInAgentsEnabled = experimental?.enableBuiltInAgents === true;
   const environmentsEnabled = experimental?.enableEnvironments === true;
 
-  // Fetch full instance settings only when environments are enabled (to read
-  // defaultEnvironmentId), in parallel with environments rather than serially.
-  const { data: instanceSettings } = useQuery({
+  const instanceSettingsQuery = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
     enabled: !!selectedCompanyId && environmentsEnabled,
     staleTime: AGENTS_PAGE_METADATA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
+  const resolvedInstanceSettings = instanceSettingsQuery.data ?? cachedInstanceSettings;
+  const instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus =
+    !environmentsEnabled || resolvedInstanceSettings !== undefined
+      ? "resolved"
+      : instanceSettingsQuery.isError
+        ? "error"
+        : "loading";
 
   const { data: builtInAgents } = useQuery({
     queryKey: queryKeys.builtInAgents.list(selectedCompanyId!),
@@ -105,15 +111,8 @@ export function useAgentsPageQueries(
   usePublishSharedQueryData(sharedRuns, runs, runsUpdatedAt);
 
   return {
-    agentsQuery,
-    builtInAgentsEnabled,
-    builtInAgents,
-    environmentsEnabled,
-    environments,
-    environmentCapabilities,
-    instanceDefaultEnvironmentId:
-      instanceSettings?.defaultEnvironmentId ?? cachedInstanceSettings?.defaultEnvironmentId ?? null,
-    orgTree,
-    runs,
+    agentsQuery, builtInAgentsEnabled, builtInAgents, environmentsEnabled, environments,
+    environmentCapabilities, orgTree, runs, instanceDefaultEnvironmentStatus,
+    instanceDefaultEnvironmentId: resolvedInstanceSettings?.defaultEnvironmentId ?? null,
   };
 }

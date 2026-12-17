@@ -31,7 +31,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { AlertTriangle, Bot, MessagesSquare } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
-import { useAgentsPageQueries } from "./agents-page-queries";
+import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
 
@@ -69,6 +69,12 @@ const loadingEnvironmentDescriptor: EnvironmentDescriptor = {
   label: "—",
   detail: "Loading environment",
   title: "Loading environment",
+};
+
+const unavailableEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "—",
+  detail: "Environment unavailable",
+  title: "Environment unavailable",
 };
 
 // Agents in these states never appear in the agents list — `terminated` is
@@ -155,14 +161,22 @@ function resolveAgentEnvironment(
   agent: Agent,
   environmentsById: Map<string, Environment>,
   instanceDefaultEnvironmentId: string | null,
+  instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus,
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
-  const environmentId = agent.defaultEnvironmentId ?? instanceDefaultEnvironmentId;
-  if (!environmentId) return localEnvironmentDescriptor;
-  const environment = environmentsById.get(environmentId);
+  if (agent.defaultEnvironmentId) {
+    const environment = environmentsById.get(agent.defaultEnvironmentId);
+    return environment
+      ? describeEnvironment(environment, capabilities)
+      : describeMissingEnvironment(agent.defaultEnvironmentId);
+  }
+  if (instanceDefaultEnvironmentStatus === "loading") return loadingEnvironmentDescriptor;
+  if (instanceDefaultEnvironmentStatus === "error") return unavailableEnvironmentDescriptor;
+  if (!instanceDefaultEnvironmentId) return localEnvironmentDescriptor;
+  const environment = environmentsById.get(instanceDefaultEnvironmentId);
   return environment
     ? describeEnvironment(environment, capabilities)
-    : describeMissingEnvironment(environmentId);
+    : describeMissingEnvironment(instanceDefaultEnvironmentId);
 }
 
 export function filterOrgTree(nodes: OrgNode[], tab: FilterTab, builtInAgentIds: Set<string>, matchingIds?: Set<string>): OrgNode[] {
@@ -225,6 +239,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     environments,
     environmentCapabilities,
     instanceDefaultEnvironmentId,
+    instanceDefaultEnvironmentStatus,
     orgTree,
     runs,
   } = useAgentsPageQueries(selectedCompanyId, effectiveView);
@@ -274,12 +289,13 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
           agent,
           environmentsById,
           instanceDefaultEnvironmentId,
+          instanceDefaultEnvironmentStatus,
           environmentCapabilities,
         ),
       );
     }
     return map;
-  }, [agents, environmentsById, environmentCapabilities, instanceDefaultEnvironmentId]);
+  }, [agents, environmentsById, environmentCapabilities, instanceDefaultEnvironmentId, instanceDefaultEnvironmentStatus]);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Agents" }]);

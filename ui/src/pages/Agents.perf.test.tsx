@@ -19,6 +19,8 @@ const mockEnvironmentsCapabilities = vi.hoisted(() => vi.fn());
 const mockLiveRunsForCompany = vi.hoisted(() => vi.fn());
 const mockInstanceSettingsGet = vi.hoisted(() => vi.fn());
 const mockInstanceSettingsGetExperimental = vi.hoisted(() => vi.fn());
+const mockSharedPollingQuery = vi.hoisted(() => vi.fn());
+const mockSharedPollingLeader = vi.hoisted(() => ({ isLeader: true }));
 
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({
@@ -49,12 +51,23 @@ vi.mock("../hooks/useAgentChatEnabled", () => ({
 }));
 
 vi.mock("../hooks/useSharedPolling", () => ({
-  useSharedPollingQuery: ({ enabled, refetchInterval }: { enabled?: boolean; refetchInterval?: number | false }) => ({
-    isLeader: true,
-    enabled: enabled ?? true,
-    refetchInterval: refetchInterval ?? false,
-    publish: vi.fn(),
-  }),
+  useSharedPollingQuery: (options: {
+    companyId: string | null | undefined;
+    resourceKey: string;
+    queryKey: readonly unknown[];
+    enabled?: boolean;
+    refetchInterval?: number | false;
+    leaderOnly?: boolean;
+  }) => {
+    mockSharedPollingQuery(options);
+    const isLeader = !options.leaderOnly || mockSharedPollingLeader.isLeader;
+    return {
+      isLeader,
+      enabled: (options.enabled ?? true) && isLeader,
+      refetchInterval: isLeader ? (options.refetchInterval ?? false) : false,
+      publish: vi.fn(),
+    };
+  },
   usePublishSharedQueryData: () => {},
 }));
 
@@ -210,6 +223,8 @@ describe.each([
       enableBuiltInAgents: true,
       enableEnvironments: true,
     });
+    mockSharedPollingQuery.mockReset();
+    mockSharedPollingLeader.isLeader = true;
   });
 
   afterEach(async () => {
@@ -383,5 +398,140 @@ describe.each([
     expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
     expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(1);
     expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(0);
+  });
+
+  it("keeps inherited environments in Loading state when environments resolve before /api/instance/settings, then resolves the remote default", async () => {
+    const now = Date.now();
+    const inheritedAgent = makeAgent("agent-inherited", "Ada");
+    const explicitAgent = { ...makeAgent("agent-explicit", "Grace"), defaultEnvironmentId: "env-2" };
+
+    queryClient.setQueryData(
+      experimentalSettingsQueryOptions.queryKey,
+      { enableBuiltInAgents: false, enableEnvironments: true },
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(
+      companyAgentsQuery(COMPANY_ID).queryKey,
+      [inheritedAgent, explicitAgent],
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(liveRunsQueryOptions(COMPANY_ID).queryKey, [], { updatedAt: now });
+    mockAgentsOrg.mockResolvedValue([
+      { id: inheritedAgent.id, name: inheritedAgent.name, role: "engineer", status: "active", reports: [] },
+      { id: explicitAgent.id, name: explicitAgent.name, role: "engineer", status: "active", reports: [] },
+    ]);
+    mockEnvironmentsList.mockResolvedValue([
+      { ...makeEnvironment("env-1", "Remote Sandbox"), driver: "sandbox", config: { provider: "daytona" } },
+      makeEnvironment("env-2", "Secondary Host"),
+    ]);
+
+    let resolveSettings!: (value: { defaultEnvironmentId: string | null; experimental: Record<string, boolean> }) => void;
+    mockInstanceSettingsGet.mockReturnValue(
+      new Promise<{ defaultEnvironmentId: string | null; experimental: Record<string, boolean> }>((resolve) => {
+        resolveSettings = resolve;
+      }),
+    );
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    // Environments have resolved, but instanceSettings is still pending:
+    // inherited agent must stay in Loading environment (never flash Local).
+    expect(container.textContent).toContain("Loading environment");
+    expect(container.textContent).toContain("Secondary Host");
+    expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
+
+    // Once instanceSettings arrives with defaultEnvironmentId: "env-1", inherited agent resolves to Remote Sandbox.
+    await act(async () => {
+      resolveSettings({
+        defaultEnvironmentId: "env-1",
+        experimental: { enableBuiltInAgents: false, enableEnvironments: true },
+      });
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Remote Sandbox");
+    expect(container.textContent).not.toContain("Loading environment");
+    expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
+  });
+
+  it("shows Environment unavailable instead of Local for inherited environments when /api/instance/settings fails", async () => {
+    const now = Date.now();
+    queryClient.setQueryData(
+      experimentalSettingsQueryOptions.queryKey,
+      { enableBuiltInAgents: false, enableEnvironments: true },
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(companyAgentsQuery(COMPANY_ID).queryKey, [makeAgent()], { updatedAt: now });
+    queryClient.setQueryData(liveRunsQueryOptions(COMPANY_ID).queryKey, [], { updatedAt: now });
+    mockInstanceSettingsGet.mockRejectedValue(new Error("settings unavailable"));
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Environment unavailable");
+    expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
+  });
+
+  it("holds feature queries until cold experimentalSettings resolves, then starts them in parallel and shares the live-runs polling channel across leader and follower tabs", async () => {
+    let resolveExperimental!: (value: { enableBuiltInAgents: boolean; enableEnvironments: boolean }) => void;
+    mockInstanceSettingsGetExperimental.mockReturnValue(
+      new Promise<{ enableBuiltInAgents: boolean; enableEnvironments: boolean }>((resolve) => {
+        resolveExperimental = resolve;
+      }),
+    );
+
+    // Follower tab must subscribe to the canonical live-runs channel without issuing /live-runs.
+    mockSharedPollingLeader.isLeader = false;
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(mockSharedPollingQuery).toHaveBeenCalledWith(
+      expect.objectContaining({
+        companyId: COMPANY_ID,
+        resourceKey: "live-runs",
+        queryKey: queryKeys.liveRuns(COMPANY_ID),
+        refetchInterval: false,
+        leaderOnly: true,
+      }),
+    );
+    expect(mockLiveRunsForCompany).toHaveBeenCalledTimes(0);
+    expect(mockInstanceSettingsGetExperimental).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(0);
+    expect(mockBuiltInAgentsList).toHaveBeenCalledTimes(0);
+    expect(mockEnvironmentsList).toHaveBeenCalledTimes(0);
+    expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      resolveExperimental({ enableBuiltInAgents: true, enableEnvironments: true });
+    });
+    await flush();
+
+    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(1);
+    expect(mockBuiltInAgentsList).toHaveBeenCalledTimes(1);
+    expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
+    expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(1);
   });
 });
