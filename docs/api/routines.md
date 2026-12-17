@@ -11,7 +11,13 @@ Routines are recurring tasks that fire on a schedule, webhook, or API call and c
 GET /api/companies/{companyId}/routines
 ```
 
-Returns all routines in the company.
+Returns all routines in the company. By default (when `view` is omitted), each item is a full `RoutineListItem` including triggers, `lastRun`, and `activeIssue`.
+
+Optional query parameter:
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `view` | `autocomplete` | Returns a lightweight `{ id, title, status }[]` projection instead of full `RoutineListItem` objects. Enforces the same company access and filter predicates as the default list. Unknown `view` values return `400 Bad Request`. |
 
 ## Get Routine
 

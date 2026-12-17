@@ -112,7 +112,15 @@ describe("plugin-provided Runner execution", () => {
     release();
     const result = await checked;
     if (preparationStopped) { expect(result).toEqual({ value: "completed", error: null }); expect(operations).toEqual(["stop", "status", "complete"]); }
-    else { expect(result.error?.message).toContain("termination is unconfirmed"); expect(fixture.sets).toContainEqual(expect.objectContaining({ status: "pending_cleanup", cleanupStatus: "failed" })); }
+    else {
+      expect(result.error?.message).toContain("termination is unconfirmed");
+      expect((result.error as { cleanupDiagnostic?: unknown })?.cleanupDiagnostic).toMatchObject({
+        stage: "status",
+        terminationConfirmed: false,
+        reason: "termination_unconfirmed",
+      });
+      expect(fixture.sets).toContainEqual(expect.objectContaining({ status: "pending_cleanup", cleanupStatus: "failed" }));
+    }
   });
   it.each([true, false])("checks startup preparation proof after resume observed the stop (%s)", async preparationStopped => {
     const value = row();

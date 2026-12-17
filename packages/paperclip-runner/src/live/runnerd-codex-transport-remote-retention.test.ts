@@ -27,10 +27,13 @@ const signal = (pid: number | null | undefined, name: NodeJS.Signals) => {
 async function unreachableRemoteRunnerClose(input: {
   retainUnsettledRemoteRunner?: boolean;
   recoveryPurpose?: "execution" | "stop_cleanup";
+  endRunnerEarly?: "while open" | "while closing";
 }) {
   const directory = await mkdtemp(join(tmpdir(), "runnerd-remote-retention-"));
   const children: ReturnType<typeof spawn>[] = [];
   const launch = vi.fn((spec: durableControlPlane.RunnerProcessLaunchSpec) => {
+    // The transport restarts a lost Runner once. Here that restart is refused as well.
+    if (input.endRunnerEarly && children.length > 0) throw new Error("no Runner can start");
     const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: spec.environment, stdio: "ignore" });
     children.push(child);
     return {
@@ -46,7 +49,8 @@ async function unreachableRemoteRunnerClose(input: {
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex,
     codexArgs: fakeCodexArgs(directory, "--linger-after-turn-start"), stateDirectory: directory,
-    runnerReconnectGraceMs: 60_000, runnerProcessLauncher: launch, closeGraceMs: 600,
+    runnerReconnectGraceMs: 60_000, runnerProcessLauncher: launch,
+    closeGraceMs: input.endRunnerEarly ? 10_000 : 600,
     onDiagnostic: message => diagnostics.push(message),
     ...(input.recoveryPurpose ? { recoveryPurpose: input.recoveryPurpose } : {}),
   });
@@ -59,15 +63,21 @@ async function unreachableRemoteRunnerClose(input: {
     await expectTurnStarted(bundle.transport.notifications()[Symbol.asyncIterator]());
     providerPid = bundle.evidence().codexPid;
     const runner = children[0]!;
-    signal(runner.pid, "SIGSTOP");
-    const closed = await bundle.transport.close("native session execution complete",
+    if (input.endRunnerEarly !== "while closing") signal(runner.pid, input.endRunnerEarly ? "SIGKILL" : "SIGSTOP");
+    if (input.endRunnerEarly === "while open") await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    const closeStartedAt = Date.now();
+    const closing = bundle.transport.close("native session execution complete",
       input.retainUnsettledRemoteRunner === undefined ? undefined
         : { retainUnsettledRemoteRunner: input.retainUnsettledRemoteRunner })
       .then(() => null, (error: unknown) => error);
+    if (input.endRunnerEarly === "while closing") signal(runner.pid, "SIGKILL");
+    const closed = await closing;
+    const closeMs = Date.now() - closeStartedAt;
     const runnerState = processState(runner.pid!);
     signal(runner.pid, "SIGCONT");
     const runnerJournal = JSON.parse(await readFile(join(directory, "runner", "runner-state.json"), "utf8")) as Record<string, unknown>;
-    return { closed, runnerState, runnerJournal, launch, diagnostics };
+    const controlPlane = await readFile(join(directory, "control-plane", "control-plane-state.json"), "utf8");
+    return { closed, closeMs, runnerState, runnerJournal, controlPlane, launch, diagnostics };
   } finally {
     for (const child of children) { signal(child.pid, "SIGCONT"); signal(child.pid, "SIGKILL"); }
     signal(providerPid, "SIGKILL");
@@ -94,6 +104,23 @@ it.each([
   const result = await unreachableRemoteRunnerClose(options);
   expect(result.closed).toBeInstanceOf(Error);
   expect(result.runnerState).toBe("gone");
+}, 30_000);
+
+it.each([
+  { endRunnerEarly: "while open", retainUnsettledRemoteRunner: true },
+  { endRunnerEarly: "while open" },
+  { endRunnerEarly: "while closing", retainUnsettledRemoteRunner: true },
+  { endRunnerEarly: "while closing" },
+] as const)("never settles a remote Runner that ended early, and keeps its files: %j", async input => {
+  const result = await unreachableRemoteRunnerClose(input);
+  expect(result.closed).toBeInstanceOf(NativeSessionCloseUnrecoverableError);
+  expect((result.closed as NativeSessionCloseUnrecoverableError).settlement)
+    .toMatchObject({ runnerSuspended: false, runnerRetained: false });
+  expect(result.closeMs).toBeLessThan(5_000);
+  expect(result.runnerState).toBe("gone");
+  // The saved state stays as the Runner left it, without a suspend for the next Runner to obey.
+  expect(result.runnerJournal.lifecycle).toBe("ready");
+  if (input.endRunnerEarly === "while open") expect(JSON.parse(result.controlPlane).commands.some((command: { type: string }) => command.type === "runner.suspend")).toBe(false);
 }, 30_000);
 
 it("keeps a retained remote Runner for the reattaching controller, which continues it without the failed close's suspend", async () => {

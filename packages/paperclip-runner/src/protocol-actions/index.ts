@@ -18,10 +18,16 @@ import { listProjectRepositoriesAction } from "./list-project-repositories.js";
 import { updateRoutineAction } from "./update-routine.js";
 import { updateSkillDetailsAction } from "./update-skill-details.js";
 import {
-  createAreaAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction, fileUnderResponsibilityAction,
-  findResponsibilitiesForAction, getResponsibilityAction, listResponsibilitiesAction, removeFromResponsibilityAction,
-  updateAreaAction, updateResponsibilityAction,
+  createAreaAction, createCoordinatedTasksAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction,
+  fileUnderResponsibilityAction, findResponsibilitiesForAction, getResponsibilityAction, inspectWorkFrontierAction,
+  listResponsibilitiesAction, removeFromResponsibilityAction, setRecordRequirementsAction,
+  updateAreaAction, updateResponsibilityAction, upsertRequirementAction,
 } from "./responsibilities.js";
+import {
+  attachRecordFileAction, createRecordDatabaseAction, getRecordAction, getRecordDatabaseAction,
+  listRecordDatabasesAction, queryRecordsAction, updateRecordAction,
+  updateRecordDatabaseAction, upsertRecordAction,
+} from "./records.js";
 import { searchApiAction } from "./search-api.js";
 import { callApiAction } from "./call-api.js";
 import { administerCompanyAction } from "./administer-company.js";
@@ -99,6 +105,19 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   removeFromResponsibilityAction,
   updateRoutineAction,
   updateSkillDetailsAction,
+  listRecordDatabasesAction,
+  getRecordDatabaseAction,
+  createRecordDatabaseAction,
+  updateRecordDatabaseAction,
+  queryRecordsAction,
+  getRecordAction,
+  upsertRecordAction,
+  updateRecordAction,
+  attachRecordFileAction,
+  upsertRequirementAction,
+  setRecordRequirementsAction,
+  inspectWorkFrontierAction,
+  createCoordinatedTasksAction,
   searchApiAction,
   callApiAction,
   administerCompanyAction,

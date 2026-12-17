@@ -1,4 +1,5 @@
 import { userDisplayName } from "../services/user-display-name.js";
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
 import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -1388,13 +1389,17 @@ async function addCompanyMemberRemovalAccess(
 }
 
 async function loadCompanyUserDirectory(db: Db, companyId: string) {
-  const members = await db
+  const rows = await db
     .select({
       principalId: companyMemberships.principalId,
-      status: companyMemberships.status,
       membershipRole: companyMemberships.membershipRole,
+      userId: authUsers.id,
+      userEmail: authUsers.email,
+      userName: authUsers.name,
+      userImage: authUsers.image,
     })
     .from(companyMemberships)
+    .leftJoin(authUsers, eq(companyMemberships.principalId, authUsers.id))
     .where(
       and(
         eq(companyMemberships.companyId, companyId),
@@ -1404,14 +1409,18 @@ async function loadCompanyUserDirectory(db: Db, companyId: string) {
     )
     .orderBy(desc(companyMemberships.updatedAt));
 
-  const userIds = [...new Set(members.map((member) => member.principalId))];
-  const userMap = await loadUsersById(db, userIds);
-
-  return members.map((member) => ({
-    principalId: member.principalId,
+  return rows.map((row) => ({
+    principalId: row.principalId,
     status: "active" as const,
-    membershipRole: member.membershipRole,
-    user: userMap.get(member.principalId) ?? null,
+    membershipRole: row.membershipRole,
+    user: row.userId
+      ? toUserProfile({
+        id: row.userId,
+        email: row.userEmail,
+        name: row.userName,
+        image: row.userImage,
+      })
+      : null,
   }));
 }
 
@@ -2849,6 +2858,7 @@ export function accessRoutes(
       ) {
         throw unauthorized("Sign in before approving CLI access");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
       if (
         req.actor.source !== "session" &&
         req.actor.source !== "cloud_tenant" &&
@@ -2898,26 +2908,51 @@ export function accessRoutes(
     if (req.actor.type !== "board" || !req.actor.userId) {
       throw unauthorized("User authentication required");
     }
-    const accessSnapshot = await boardAuth.resolveBoardAccess(req.actor.userId);
+    const restrictions =
+      req.actor.source === "board_key" ? await resolveCallingBoardKeyRestrictions(req) : null;
+    const restrictedBoardKey = Boolean(restrictions && hasBoardKeyRestrictions(restrictions));
+    const effectiveAdminOverride =
+      restrictedBoardKey
+        ? false
+        : req.actor.source === "cloud_tenant"
+          ? req.actor.isInstanceAdmin === true
+          : undefined;
+    const accessSnapshot =
+      effectiveAdminOverride === undefined
+        ? await boardAuth.resolveBoardAccess(req.actor.userId)
+        : await boardAuth.resolveBoardAccess(req.actor.userId, db, {
+            isInstanceAdmin: effectiveAdminOverride,
+          });
     let isInstanceAdmin =
-      req.actor.source === "cloud_tenant"
-        ? req.actor.isInstanceAdmin === true
-        : accessSnapshot.isInstanceAdmin;
+      effectiveAdminOverride ?? accessSnapshot.isInstanceAdmin;
     let companyIds = accessSnapshot.companyIds;
     let memberships = accessSnapshot.memberships;
 
-    if (req.actor.source === "board_key") {
-      const restrictions = await resolveCallingBoardKeyRestrictions(req);
-      if (hasBoardKeyRestrictions(restrictions)) {
-        isInstanceAdmin = false;
-        const actorCompanyIds = req.actor.companyIds ?? [];
-        companyIds = restrictions.companyId
-          ? actorCompanyIds.filter((cid) => cid === restrictions.companyId)
-          : actorCompanyIds;
-        memberships = accessSnapshot.memberships.filter((m) =>
-          companyIds.includes(m.companyId),
-        );
-      }
+    if (restrictedBoardKey && restrictions) {
+      isInstanceAdmin = false;
+      const actorCompanyIds = req.actor.companyIds ?? [];
+      companyIds = restrictions.companyId
+        ? actorCompanyIds.filter((cid) => cid === restrictions.companyId)
+        : actorCompanyIds;
+      const hasChannelRestriction = Array.isArray(restrictions.scopes?.channels);
+      const allowedActions = restrictions.scopes?.actions;
+      memberships = (accessSnapshot.memberships ?? [])
+        .filter((m) => companyIds.includes(m.companyId))
+        .map((m) => {
+          if (!Array.isArray(m.permissionKeys)) return m;
+          if (hasChannelRestriction) {
+            return { ...m, permissionKeys: [] };
+          }
+          if (Array.isArray(allowedActions)) {
+            return {
+              ...m,
+              permissionKeys: m.permissionKeys.filter((key) =>
+                allowedActions.some((pattern) => actionMatchesScopePattern(key, pattern)),
+              ),
+            };
+          }
+          return m;
+        });
     }
 
     res.json({
@@ -2956,6 +2991,7 @@ export function accessRoutes(
       if (req.actor.type !== "board" || !req.actor.userId) {
         throw unauthorized("User authentication required");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
 
       const targetCompanyId = req.body.companyId ?? req.body.requestedCompanyId ?? null;
       if (targetCompanyId) {
@@ -3442,6 +3478,7 @@ export function accessRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       await assertCompanyPermission(req, companyId, "users:invite");
+      assertSupportSessionMayMintCredentials(req.actor);
       const { token, created, normalizedAgentMessage } =
         await createCompanyInviteForCompany({
           req,
@@ -3498,6 +3535,7 @@ export function accessRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       await assertCanGenerateOpenClawInvitePrompt(req, companyId);
+      assertSupportSessionMayMintCredentials(req.actor);
       const { token, created, normalizedAgentMessage } =
         await createCompanyInviteForCompany({
           req,
@@ -4318,6 +4356,7 @@ export function accessRoutes(
   router.post(
     "/companies/:companyId/join-requests/:requestId/approve",
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const companyId = req.params.companyId as string;
       const requestId = req.params.requestId as string;
       await assertCompanyPermission(req, companyId, "joins:approve");
@@ -4518,6 +4557,7 @@ export function accessRoutes(
     "/join-requests/:requestId/claim-api-key",
     validate(claimJoinRequestApiKeySchema),
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const requestId = req.params.requestId as string;
       const presentedClaimSecretHash = hashToken(req.body.claimSecret);
       const joinRequest = await db

@@ -30,6 +30,7 @@ import {
   type OpenCodeMemoryKillProbePaths,
 } from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
+import { OPEN_CODE_STOP_RECEIPT, OpenCodeStoppedToolError, OpenCodeStoppedToolResult, type OpenCodeToolStop } from "./stopped-tool-result.js";
 import {
   type OpenCodeProviderTrafficEvidence,
   type OpenCodeProviderTrafficMeter,
@@ -110,6 +111,11 @@ import {
   type OpenCodeMcpBridge,
   type OpenCodeMcpBridgeOptions,
 } from "./mcp-bridge.js";
+import { workspaceRootsFor } from "../../tool-file-changes.js";
+import {
+  mergeOpenCodeWorkspaceChange,
+  openCodeWorkspaceFilesFromPart,
+} from "./workspace-changes.js";
 import { controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
@@ -228,6 +234,8 @@ export interface OpenCodeServerDriverOptions {
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
+  /** False when `dynamicTools` is the complete catalog and a missing completion tool must not be added. Defaults to true. */
+  addCompletionTools?: boolean;
   dynamicToolHandler?: DynamicToolHandler;
   /** Internal native proxy capability: semantic calls have durable PRP ownership. */
   durableToolRequests?: boolean;
@@ -507,6 +515,8 @@ export class OpenCodeServerDriver implements HarnessDriver {
               objective: "Complete the supplied task.",
             }),
           conversationMode: this.#options.conversationMode,
+          completionTools: [PRP_COMPLETION_TOOL_NAME, PRP_BLOCK_TOOL_NAME].filter(name =>
+            (this.#options.addCompletionTools ?? true) || this.#options.dynamicTools?.some(tool => tool.name === name)),
           systemInstructions:
             this.#options.systemInstructions ??
             CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -546,10 +556,12 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #normalizedSessionId: string;
   readonly #providerSessionId: string;
   readonly #workingDirectory: string;
+  readonly #workingRoots: readonly string[];
   readonly #harnessStateDirectory: string | undefined;
   readonly #runnerInstanceId: string;
   readonly #model: string;
   #taskEnvelope: CodexTaskEnvelope;
+  readonly #completionTools: readonly string[];
   readonly #systemInstructions: string;
   readonly #dynamicToolHandler?: DynamicToolHandler;
   readonly #completionFeedback?: OpenCodeCompletionFeedback;
@@ -630,6 +642,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   #interruptedTurnId: string | null = null;
   #pendingToolCalls = 0;
   readonly #runningNativeToolParts = new Set<string>();
+  readonly #recordedWorkspaceToolParts = new Set<string>();
   #abort = new AbortController();
 
   constructor(input: {
@@ -644,6 +657,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     model: string;
     conversationMode?: "task" | "prepared";
     taskEnvelope: CodexTaskEnvelope;
+    completionTools: readonly string[];
     systemInstructions: string;
     dynamicToolHandler?: DynamicToolHandler;
     completionFeedback?: OpenCodeCompletionFeedback;
@@ -665,11 +679,13 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#normalizedSessionId = input.normalizedSessionId;
     this.#providerSessionId = input.providerSessionId;
     this.#workingDirectory = input.workingDirectory;
+    this.#workingRoots = workspaceRootsFor(input.workingDirectory);
     this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#runnerInstanceId = input.runnerInstanceId;
     this.#model = input.model;
     this.#conversationMode = input.conversationMode ?? "task";
     this.#taskEnvelope = input.taskEnvelope;
+    this.#completionTools = input.completionTools;
     this.#systemInstructions = input.systemInstructions;
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
@@ -994,9 +1010,14 @@ class OpenCodeHarnessSession implements HarnessSession {
         : this.#lastControlTokenReplySourceSeq > this.#turnStartSourceSeq
           ? "Your previous response contained raw model control tokens instead of an answer, so it was discarded."
           : "Your response ended without a user-visible final answer or an accepted completion report.";
-    const prompt = attempt === 1
-      ? `${opening} Continue this same request from the work already done. Give the user a concise final answer and submit paperclip_finish (or paperclip_block when blocked) with the current completion contract. Do not repeat completed actions.`
-      : "Your last response was empty again. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, submit paperclip_finish (or paperclip_block when blocked) with the current completion contract. Do not repeat completed actions.";
+    // Never ask for a completion call that this session does not offer.
+    const [call, blockedCall] = this.#completionTools;
+    const submit = `submit ${call}${blockedCall ? ` (or ${blockedCall} when blocked)` : ""} with the current completion contract`;
+    const prompt = !call
+      ? `${opening} Answer this same request again in plain text only. Do not repeat completed actions.`
+      : attempt === 1
+      ? `${opening} Continue this same request from the work already done. Give the user a concise final answer and ${submit}. Do not repeat completed actions.`
+      : `Your last response was empty again. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, ${submit}. Do not repeat completed actions.`;
     void this.#submitPrompt(prompt, "disabled")
       .catch(() => this.#failEmptyResponse(turnId, "OpenCode could not request a final response after an empty completion."));
   }
@@ -1366,7 +1387,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     const turnId = this.#activeTurnId;
     if (turnId === null)
       throw new Error("OpenCode tool call is not bound to an active turn");
-    this.#emit(
+    const toolStartedAt = this.#emit(
       "item.started",
       {
         kind: "dynamicToolCall",
@@ -1468,7 +1489,9 @@ class OpenCodeHarnessSession implements HarnessSession {
           kind: "dynamicToolCall",
           item: { type: "tool_result", id: call.callId, tool_use_id: call.callId,
             is_error: true, error: error instanceof Error ? error.message : String(error) },
-        }, { turnId, itemId: call.callId });
+        }, { turnId, itemId: call.callId }, error instanceof OpenCodeStoppedToolError
+          ? { toolStop: { source: "dispatch" } }
+          : undefined);
         throw error;
       } finally {
         if (settle) {
@@ -1480,7 +1503,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (!this.#dynamicToolHandler)
       throw new Error("Unsupported Paperclip operation");
     try {
-      const result = await this.#dynamicToolHandler({
+      const response = await this.#dynamicToolHandler({
         tool,
         callId: call.callId,
         threadId: this.#providerSessionId,
@@ -1488,6 +1511,8 @@ class OpenCodeHarnessSession implements HarnessSession {
         arguments: call.arguments,
         ...(call.signal ? { signal: call.signal } : {}),
       });
+      const stopped = response instanceof OpenCodeStoppedToolResult ? response : null;
+      const result = stopped ? stopped.content : response;
       this.#emit(
         "item.completed",
         {
@@ -1496,12 +1521,14 @@ class OpenCodeHarnessSession implements HarnessSession {
             type: "tool_result",
             id: call.callId,
             tool_use_id: call.callId,
+            name: tool,
             result,
           },
         },
         { turnId, itemId: call.callId },
+        stopped ? { toolStop: { source: "dispatch", receipt: stopped.receipt } } : { toolStartedAt },
       );
-      return result;
+      return response;
     } catch (error) {
       this.#emit(
         "item.completed",
@@ -2245,11 +2272,12 @@ class OpenCodeHarnessSession implements HarnessSession {
       // commentary messages and later acknowledgement-only messages.
       this.#semanticResultProviderMessageId = messageId;
     }
+    const receipt = record(record(part.state).metadata)[OPEN_CODE_STOP_RECEIPT];
     for (const canonical of canonicalProviderEventsFromOpenCodePart(part)) {
       this.#emit(canonical.eventType, canonical.payload, {
         turnId,
         itemId: canonical.itemId,
-      });
+      }, typeof receipt === "string" ? { toolStop: { source: "provider", receipt } } : undefined);
     }
     if (
       ["tool", "tool-call", "tool_call"].includes(partType) &&
@@ -2262,38 +2290,23 @@ class OpenCodeHarnessSession implements HarnessSession {
       // counts as this turn's work.
       if (turnId === this.#activeTurnId) this.#toolWorkTurnId = turnId;
     }
-    if (partType === "patch") {
-      const paths = Array.isArray(part.files) ? part.files : [];
-      const files = paths
-        .slice(0, 2_000)
-        .flatMap((value): Record<string, unknown>[] => {
-          const path = text(value).replaceAll("\\", "/");
-          if (!path || path.startsWith("/") || path.split("/").includes(".."))
-            return [];
-          return [
-            {
-              path,
-              operation: "modify",
-              previousPath: null,
-              additions: null,
-              deletions: null,
-              binary: false,
-              diff: null,
-            },
-          ];
-        });
-      if (files.length > 0) {
-        const previous = this.#workspaceChangesByTurn.get(turnId);
-        const payload = {
-          schema: "paperclip.workspace.diff.v1",
-          changeSetId: `${turnId}:workspace`,
-          revision: Number(record(previous).revision ?? 0) + 1,
-          source: "harness_reported",
-          complete: false,
-          files,
-          totals: { files: files.length, additions: null, deletions: null },
-          patchArtifactRef: null,
-        };
+    const isCompletedToolPart =
+      ["tool", "tool-call", "tool_call"].includes(partType) &&
+      text(record(part.state).status).toLowerCase() === "completed";
+    const workspaceKey = `${turnId}:${partId}`;
+    if (
+      turnId === this.#activeTurnId &&
+      (partType === "patch" ||
+        (isCompletedToolPart && !this.#recordedWorkspaceToolParts.has(workspaceKey)))
+    ) {
+      const files = openCodeWorkspaceFilesFromPart(part, this.#workingRoots);
+      const payload = mergeOpenCodeWorkspaceChange(
+        this.#workspaceChangesByTurn.get(turnId),
+        turnId,
+        files,
+      );
+      if (payload) {
+        if (isCompletedToolPart) this.#recordedWorkspaceToolParts.add(workspaceKey);
         this.#workspaceChangesByTurn.set(turnId, payload);
         this.#emit("workspace.change.updated", payload, {
           turnId,
@@ -2581,8 +2594,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     eventType: PrpEvent["eventType"],
     payload: Record<string, unknown>,
     refs: { turnId?: string; itemId?: string } = {},
-    options?: { bypassTerminalTurnGate?: boolean },
-  ): void {
+    options?: { bypassTerminalTurnGate?: boolean; toolStop?: OpenCodeToolStop; toolStartedAt?: string },
+  ): string | undefined {
     if (
       !options?.bypassTerminalTurnGate &&
       eventType !== "harness.diagnostic" &&
@@ -2612,6 +2625,13 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
     if (["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"].includes(eventType)) {
       this.#clearEmptyResponseAckTimer();
+      if (refs.turnId) {
+        this.#workspaceChangesByTurn.delete(refs.turnId);
+        const turnPrefix = `${refs.turnId}:`;
+        for (const key of this.#recordedWorkspaceToolParts) {
+          if (key.startsWith(turnPrefix)) this.#recordedWorkspaceToolParts.delete(key);
+        }
+      }
       const performance = this.#runtime.performanceDiagnostics?.take(this.#performanceBoundaryMs);
       this.#performanceBoundaryMs = this.#now().getTime();
       if (performance) this.#emit("harness.diagnostic", performance, refs);
@@ -2636,9 +2656,10 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (this.#activeTraceFrameId !== null) {
       this.#activeTraceEmittedEventIds.push(event.sourceEventId);
     }
-    this.#companyObservability?.observe(event);
+    this.#companyObservability?.observe(event, options?.toolStop, options?.toolStartedAt);
     this.#transcript.push(structuredClone(event));
     this.#events.push(event);
+    return event.emittedAt;
   }
 }
 
@@ -2691,6 +2712,7 @@ async function startRuntime(input: {
   }
   const bridge = await startOpenCodeMcpBridge({
     tools: input.options.dynamicTools,
+    addCompletionTools: input.options.addCompletionTools,
     handler: input.dispatch,
     onRejectedCall: input.onRejectedCall,
     onDiagnostic: input.options.onDiagnostic,
@@ -2787,6 +2809,7 @@ async function startRuntime(input: {
       small_model: input.options.model,
       share: "disabled",
       autoupdate: false,
+      snapshot: false,
       ...(performanceDiagnostics ? { experimental: { openTelemetry: true } } : {}),
       // The configured entry is already composed exactly once into the session
       // system prompt; siblings remain available through the read-only root.

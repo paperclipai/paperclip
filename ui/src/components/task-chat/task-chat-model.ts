@@ -13,6 +13,8 @@
  * CSS motion tokens in ui/src/index.css.
  */
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
+import type { TaskChatRecordActivityItem } from "./record-activity-items";
+export type { TaskChatRecordActivityItem };
 import type {
   Issue,
   TaskBrowser,
@@ -123,6 +125,7 @@ export interface TaskChatTokenUsage {
 
 /** A human/agent/system message bubble. */
 export interface TaskChatMessageItem {
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -719,6 +722,7 @@ export type TaskChatItem =
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
+  | TaskChatRecordActivityItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

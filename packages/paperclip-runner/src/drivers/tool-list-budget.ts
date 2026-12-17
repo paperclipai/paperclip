@@ -74,6 +74,8 @@ const HIGH_PRIORITY_CORE_TOOL_NAMES = new Set<string>([
   "connection_request",
   "search_api",
   "call_api",
+  "search_skills",
+  "load_skill",
   "register_deliverable",
   "set_task_monitor",
   "set_dependencies",
@@ -96,10 +98,9 @@ const FIRST_PARTY_CORE_TOOL_NAMES = new Set<string>([
   "list_chat_attachments",
   "reuse_chat_attachment",
   "read_chat_attachment",
-  "search_skills",
-  "load_skill",
   "download_artifact",
   "generate_image",
+  "run_paperclip_script",
 ]);
 
 function toolBudgetPriorityTier(toolName: string, canonicalizeName: (name: string) => string): 0 | 1 | 2 | 3 {

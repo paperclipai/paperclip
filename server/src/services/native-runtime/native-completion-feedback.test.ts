@@ -81,6 +81,66 @@ describe("native final-response feedback", () => {
     } finally { resolve.mockRestore(); }
   });
 
+  it.each(["work_product", "work-product", "artifact"])(
+    "resolves a declared PR artifact with the %s reference before checking its merge",
+    async prefix => {
+      const value = await fixture();
+      const [product] = await db.insert(issueWorkProducts).values({ companyId: value.companyId, issueId: value.issueId,
+        type: "pull_request", provider: "github", title: "Task fix",
+        url: "https://github.com/example/project/pull/42", status: "active" }).returning();
+      const report = { ...done, artifacts: [{ kind: "pull_request", ref: `${prefix}:${product!.id}` }] };
+      const lookup = vi.fn().mockResolvedValue("merged");
+      const resolver = vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver").mockReturnValue(lookup);
+      try {
+        await expect(nativeCompletionFeedback(db, value.runId, report)).resolves.toContain("Completion report accepted");
+        expect(lookup).toHaveBeenCalledExactlyOnceWith(value.companyId,
+          expect.objectContaining({ owner: "example", repo: "project", number: 42 }), expect.anything());
+        lookup.mockResolvedValue("open");
+        await expect(nativeCompletionFeedback(db, value.runId, report)).rejects.toThrow("not been verified as merged");
+      } finally { resolver.mockRestore(); }
+    },
+  );
+
+  it("rejects declared PR artifact IDs outside the task's eligible PR work products", async () => {
+    const value = await fixture();
+    const otherIssue = await fixture(value.companyId);
+    const otherCompany = await fixture();
+    const url = "https://github.com/example/project/pull/42";
+    const [crossIssue, crossCompany, archived, nonPr] = await db.insert(issueWorkProducts).values([
+      { companyId: value.companyId, issueId: otherIssue.issueId, type: "pull_request", provider: "github", title: "Other issue", status: "active", url },
+      { companyId: otherCompany.companyId, issueId: otherCompany.issueId, type: "pull_request", provider: "github", title: "Other company", status: "active", url },
+      { companyId: value.companyId, issueId: value.issueId, type: "pull_request", provider: "github", title: "Archived", status: "archived", url },
+      { companyId: value.companyId, issueId: value.issueId, type: "artifact", provider: "paperclip", title: "Other type", status: "active", url },
+    ]).returning();
+    const resolver = vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver");
+    try {
+      for (const id of [randomUUID(), crossIssue!.id, crossCompany!.id, archived!.id, nonPr!.id]) {
+        const ref = `work_product:${id}`;
+        await expect(nativeCompletionFeedback(db, value.runId, { ...done, artifacts: [{ kind: "pull_request", ref }] }))
+          .rejects.toThrow("PR artifact work product is unavailable");
+      }
+      const [invalid] = await db.insert(issueWorkProducts).values({ companyId: value.companyId, issueId: value.issueId,
+        type: "pull_request", provider: "github", title: "PR with no identity", status: "active" }).returning();
+      await expect(nativeCompletionFeedback(db, value.runId, { ...done,
+        artifacts: [{ kind: "pull_request", ref: `work_product:${invalid!.id}` }] }))
+        .rejects.toThrow("PR artifact has no verifiable GitHub identity");
+      expect(resolver).not.toHaveBeenCalled();
+    } finally { resolver.mockRestore(); }
+  });
+
+  it("reports conflicting GitHub identities on a declared PR work product", async () => {
+    const value = await fixture();
+    const [product] = await db.insert(issueWorkProducts).values({ companyId: value.companyId, issueId: value.issueId,
+      type: "pull_request", provider: "github", title: "Task fix", status: "active",
+      url: "https://github.com/example/project/pull/42", metadata: { repo: "example/project", number: 43 } }).returning();
+    const report = { ...done, artifacts: [{ kind: "pull_request", ref: `work-product:${product!.id}` }] };
+    const resolver = vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver");
+    try {
+      await expect(nativeCompletionFeedback(db, value.runId, report)).rejects.toThrow("conflicting GitHub identities");
+      expect(resolver).not.toHaveBeenCalled();
+    } finally { resolver.mockRestore(); }
+  });
+
   it("does not gate a chat response or a PR mentioned only as review input", async () => {
     const value = await fixture();
     const lookup = vi.fn();
@@ -491,6 +551,19 @@ describe("native final-response feedback", () => {
       body: "Revision without a matching native publication receipt", baseRevisionId: value.saved.document.latestRevisionId,
       createdByAgentId: value.agentId, createdByRunId: value.runId });
     await expect(nativeCompletionFeedback(db, value.runId, referenced)).rejects.toThrow("requested task document is only a workspace file");
+  });
+  it("accepts the same registered reference forms for a downloadable file", async () => {
+    const value = await fixture();
+    await db.update(issues).set({ title: "Export the results as a CSV", description: "Export the results as a CSV." })
+      .where(eq(issues.id, value.issueId));
+    const url = "https://files.example.test/results.csv";
+    const [product] = await db.insert(issueWorkProducts).values({ companyId: value.companyId, issueId: value.issueId,
+      createdByRunId: value.runId, type: "artifact", provider: "paperclip", title: "Results CSV", status: "active", url })
+      .returning();
+    for (const ref of [url, `work_product:${product!.id}`, `work-product:${product!.id}`, `artifact:${product!.id}`]) {
+      await expect(nativeCompletionFeedback(db, value.runId, { ...done, artifacts: [{ kind: "artifact", ref }] }))
+        .resolves.toContain("Completion report accepted");
+    }
   });
   it("does not use a published document link as the requested downloadable file", async () => {
     const value = await fixture();

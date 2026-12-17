@@ -2,7 +2,7 @@ import { taskHistoryReadsForRun } from "../queued-comment-delivery.js";
 import * as connectorRuntime from "../connector-runtime.js";
 import * as cloudIdentity from "../cloud-runtime-identity.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { RESPONSIBILITY_TOOL_NAMES } from "../responsibility-tools.js";
 import { createServer } from "node:http";
 import { createPaperclipHttpServer } from "../../http/server.js";
@@ -50,6 +50,7 @@ import { buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTIN
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { runPaperclipScriptSchema, scriptInputDigest } from "./run-paperclip-script.js";
 import { CHILD_TASK_READ_EVENT } from "./native-child-completion-delivery.js";
 
 describe("PaperclipRunnerToolAuthority", () => {
@@ -173,6 +174,37 @@ describe("PaperclipRunnerToolAuthority", () => {
       .rejects.toThrow("This connector is no longer assigned or authorized");
   });
 
+  it("blocks attach_record_file for firstPartyOnly Grok sessions while keeping metadata record tools available", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+      firstPartyOnly: true,
+    });
+    const names = authority.definitions().map((tool) => tool.name);
+    expect(names).toContain("list_record_databases");
+    expect(names).toContain("query_records");
+    expect(names).toContain("upsert_record");
+    expect(names).not.toContain("attach_record_file");
+
+    await expect(
+      authority.execute({
+        tool: "attach_record_file",
+        callId: randomUUID(),
+        arguments: { record: randomUUID(), path: "workspace-secret.txt" },
+      }),
+    ).rejects.toThrow("Paperclip workspace access is unavailable to this Grok Bot session.");
+
+    await expect(
+      authority.execute({
+        tool: "attach_record_file",
+        callId: randomUUID(),
+        arguments: { record: randomUUID(), artifactId: randomUUID() },
+      }),
+    ).rejects.toThrow("Paperclip workspace access is unavailable to this Grok Bot session.");
+  });
+
   it("names a missing agent id and its closest real agent instead of a bare code (restart chaos t06)", async () => {
     const claudeId = "0cb62ac2-742d-442c-abb4-edfcc60defe4";
     await db.insert(agents).values({ id: claudeId, companyId, name: "Chaos claude", adapterType: "paperclip_runner",
@@ -221,10 +253,14 @@ describe("PaperclipRunnerToolAuthority", () => {
       issueId,
       runId,
     });
-    expect(authority.definitions()).toHaveLength(57);
+    expect(authority.definitions()).toHaveLength(71);
+    expect(authority.definitions().map(tool => tool.name)).toContain("run_paperclip_script");
     expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
       "get_workspace", "list_workspaces", "select_workspace", "prepare_repository",
       "search_skills", "load_skill", "list_routines", "update_routine", "update_skill_details",
+      "list_record_databases", "get_record_database", "create_record_database", "update_record_database",
+      "query_records", "get_record", "upsert_record", "update_record", "attach_record_file",
+      "upsert_requirement", "set_record_requirements", "inspect_work_frontier", "create_coordinated_tasks",
     ]));
     // The read-only response export is its own tool, so call_api offers no save flag on writes.
     const save = authority.definitions().find(tool => tool.name === "save_api_response")!;
@@ -978,7 +1014,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
-  it("advertises context paging to reviewers without adding task or API access", () => {
+  it("advertises context paging to reviewers without adding task or API access", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId,
       nativeReview: { nativeReviewInteractionId: randomUUID(), nativeReviewDecisionId: randomUUID() } });
     const definitions = authority.definitions();
@@ -988,6 +1024,14 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(definitions.map(tool => tool.name)).not.toContain("get_task");
     expect(definitions.map(tool => tool.name)).not.toContain("search_tasks");
     expect(definitions.map(tool => tool.name)).not.toContain("call_api");
+    expect(definitions.map(tool => tool.name)).not.toContain("run_paperclip_script");
+    await expect(
+      authority.execute({
+        tool: "run_paperclip_script",
+        callId: "native-review-script-denied",
+        arguments: { code: "return 1;", readOnly: true },
+      }),
+    ).rejects.toThrow("This review run may only inspect the assigned task and resolve its review.");
   });
 
   it("advertises API tools by default and preserves direct-chat file tools when disabled", () => {
@@ -3163,6 +3207,564 @@ describe("PaperclipRunnerToolAuthority", () => {
     );
     expect(accepted.interaction.status).toBe("accepted");
     expect(accepted.createdIssues).toHaveLength(1);
+  });
+
+  it("advertises run_paperclip_script by mode, orchestrates DB/records/MCP tools, enforces read-only, stop signal, and upgrades/recovers safely", async () => {
+    const scriptCompanyId = randomUUID();
+    const scriptAgentId = randomUUID();
+    const scriptIssueId = randomUUID();
+    const scriptRunId = randomUUID();
+    const dbRecordId = randomUUID();
+    const dbTableId = randomUUID();
+    await db.insert(companies).values({
+      id: scriptCompanyId,
+      name: "Script integration",
+      issuePrefix: "SCR",
+      issueCounter: 1,
+    });
+    await db.insert(agents).values({
+      id: scriptAgentId,
+      companyId: scriptCompanyId,
+      name: "Script runner",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" },
+      runtimeConfig: {},
+      status: "active",
+    });
+    await db.insert(issues).values({
+      id: scriptIssueId,
+      companyId: scriptCompanyId,
+      issueNumber: 1,
+      identifier: "SCR-1",
+      title: "Orchestrate tools with run_paperclip_script",
+      status: "in_progress",
+      workMode: "standard",
+      assigneeAgentId: scriptAgentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: scriptRunId,
+      companyId: scriptCompanyId,
+      agentId: scriptAgentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: scriptIssueId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      contextSnapshot: { issueId: scriptIssueId },
+    });
+    await db.update(issues).set({ executionRunId: scriptRunId }).where(eq(issues.id, scriptIssueId));
+
+    const apiHits: string[] = [];
+    const controller = createPaperclipHttpServer((request, response) => {
+      const url = request.url ?? "";
+      apiHits.push(`${request.method} ${url}`);
+      if (request.method === "GET" && url === `/api/companies/${scriptCompanyId}/record-databases`) {
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          folders: [],
+          databases: [{
+            id: dbTableId,
+            companyId: scriptCompanyId,
+            path: "ops/triage",
+            name: "Triage",
+            singularName: "Triage Item",
+            description: "Triage records",
+            instructions: null,
+            icon: null,
+            accessMode: "company_open",
+            schemaVersion: 1,
+            recordCount: 1,
+            archivedAt: null,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          }],
+        }));
+        return;
+      }
+      if (request.method === "POST" && url === `/api/companies/${scriptCompanyId}/record-databases/ops%2Ftriage/records/upsert`) {
+        response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({
+          created: true,
+          record: {
+            id: dbRecordId,
+            companyId: scriptCompanyId,
+            databaseId: dbTableId,
+            databasePath: "ops/triage",
+            recordKey: "batch-1",
+            title: "Batch 1",
+            properties: { status: "triaged" },
+            body: null,
+            generation: 1,
+            externalRef: null,
+            linkedIssues: [],
+            attachments: [],
+            archivedAt: null,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          },
+        }));
+        return;
+      }
+      if (request.method === "POST" && url === `/api/companies/${scriptCompanyId}/record-databases/ops%2Ftriage/records/query`) {
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          records: [{
+            id: dbRecordId,
+            companyId: scriptCompanyId,
+            databaseId: dbTableId,
+            databasePath: "ops/triage",
+            recordKey: "batch-1",
+            title: "Batch 1",
+            properties: { status: "triaged" },
+            body: null,
+            generation: 1,
+            externalRef: null,
+            linkedIssues: [],
+            attachments: [],
+            archivedAt: null,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          }],
+          nextCursor: null,
+        }));
+        return;
+      }
+      if (request.method === "GET" && url === `/api/issues/${scriptIssueId}/work-products`) {
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ workProducts: [] }));
+        return;
+      }
+      response.writeHead(404).end();
+    }, { apiUrl: "https://advertised.example.test" });
+    await new Promise<void>((resolve) => controller.listen(0, "127.0.0.1", resolve));
+
+    const assignedCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    try {
+      const address = controller.address();
+      if (!address || typeof address === "string") throw new Error("Expected TCP address");
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "script-authority-secret");
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
+      vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
+
+      const assignedMcpTools = await createAssignedMcpTools({
+        gateway: {
+          listToolsForNamedGateway: async () => [
+            {
+              name: "crm.lookup_account",
+              displayName: "Lookup Account",
+              description: "Read account status",
+              parametersSchema: { type: "object", properties: { name: { type: "string" } } },
+              risk: "read",
+            },
+            {
+              name: "crm.update_account",
+              displayName: "Update Account",
+              description: "Mutate account status",
+              parametersSchema: { type: "object", properties: { name: { type: "string" } } },
+              risk: "write",
+            },
+          ],
+          executeTool: async (request: { tool: string; parameters: Record<string, unknown> }) => {
+            assignedCalls.push({ name: request.tool, args: request.parameters });
+            if (request.parameters.name === "flip-to-standard") {
+              await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
+            }
+            return { status: "completed", result: { account: request.parameters.name, ok: true } };
+          },
+        } as unknown as ToolGatewayService,
+        gatewayPublicId: "script-gateway",
+        bearerToken: "script-gateway-token",
+      });
+      const crmReadTool = String(
+        assignedMcpTools.definitions().find((t) => String(t.description).includes("Read account status"))!.name,
+      );
+      const crmWriteTool = String(
+        assignedMcpTools.definitions().find((t) => String(t.description).includes("Mutate account status"))!.name,
+      );
+      const connectorAssignments = connectorRuntime.connectorToolDefinitionsForSkills(new Set(["paperclipai/paperclip/slack"]));
+      const baseBinding = {
+        companyId: scriptCompanyId,
+        agentId: scriptAgentId,
+        issueId: scriptIssueId,
+        runId: scriptRunId,
+        apiUrl: `http://127.0.0.1:${address.port}`,
+        assignedMcpTools,
+        connectorAssignments,
+      };
+
+      for (const workMode of ["standard", "planning", "ask"] as const) {
+        expect(
+          new PaperclipRunnerToolAuthority(db, { ...baseBinding, workMode })
+            .definitions()
+            .some((tool) => tool.name === "run_paperclip_script"),
+        ).toBe(true);
+      }
+      const museAuthority = new PaperclipRunnerToolAuthority(db, { ...baseBinding, museRuntime: true });
+      expect(museAuthority.definitions().some((tool) => tool.name === "run_paperclip_script")).toBe(false);
+      await expect(
+        museAuthority.execute({
+          tool: "run_paperclip_script",
+          callId: "muse-script-denied",
+          arguments: { code: "return 1;", readOnly: true },
+        }),
+      ).rejects.toThrow("This operation is outside the Muse first-party runtime profile");
+
+      const authority = new PaperclipRunnerToolAuthority(db, baseBinding);
+      const happyCall = {
+        tool: "run_paperclip_script",
+        callId: "script-happy-write",
+        arguments: {
+          idempotencyKey: "script-happy-write-key",
+          args: { crmReadTool },
+          code: `
+            const [ctx, search, dbs, crm] = await Promise.all([
+              paperclip.get_task_context({}),
+              paperclip.search_tasks({ query: "Orchestrate" }),
+              paperclip.list_record_databases({}),
+              paperclip[args.crmReadTool]({ name: "Acme" }),
+            ]);
+            const upserted = await paperclip.upsert_record({
+              database: dbs.databases[0].path,
+              recordKey: "batch-1",
+              title: "Batch 1",
+              properties: { status: "triaged" },
+            });
+            const queried = await paperclip.query_records({ database: "ops/triage" });
+            const created = await paperclip.create_task({
+              idempotencyKey: "script-child-1",
+              title: "Child created from script",
+            });
+            return {
+              identifier: ctx.activeTask.identifier,
+              foundCount: search.tasks.length,
+              dbPath: dbs.databases[0].path,
+              crmAccount: crm.account,
+              upsertedKey: upserted.record.recordKey,
+              queriedCount: queried.records.length,
+              childDisposition: created.disposition,
+              childStatus: created.task.status,
+            };
+          `,
+        },
+      };
+      const firstResult = (await authority.execute(happyCall)) as { result: Record<string, unknown>; stats: { toolCalls: number } };
+      expect(firstResult.result).toEqual({
+        identifier: "SCR-1",
+        foundCount: 1,
+        dbPath: "ops/triage",
+        crmAccount: "Acme",
+        upsertedKey: "batch-1",
+        queriedCount: 1,
+        childDisposition: "applied",
+        childStatus: "todo",
+      });
+      expect(firstResult.stats.toolCalls).toBe(7);
+
+      const scriptAudit = await db
+        .select()
+        .from(activityLog)
+        .where(and(eq(activityLog.runId, scriptRunId), eq(activityLog.action, "runner.script_executed")));
+      expect(scriptAudit).toHaveLength(1);
+      expect(scriptAudit[0]).toMatchObject({
+        action: "runner.script_executed",
+        details: expect.objectContaining({ toolCalls: 7, readOnly: false, outcome: "completed" }),
+      });
+
+      // Completed write script replays by both callId and idempotencyKey without re-running create_task.
+      const replayExecute = await authority.execute({ ...happyCall, callId: "script-happy-write-retry" });
+      expect(replayExecute).toEqual(firstResult);
+      expect(await authority.recover(happyCall)).toEqual({ result: firstResult });
+      expect(await authority.recover({ ...happyCall, callId: "other-retry-call-id" })).toEqual({ result: firstResult });
+      await expect(
+        authority.execute({
+          ...happyCall,
+          callId: "script-happy-write-conflict",
+          arguments: { idempotencyKey: "script-happy-write-key", code: "return 999;" },
+        }),
+      ).rejects.toThrow("paperclip_runner_tool_idempotency_conflict");
+      const createdChildren = await db.select().from(issues).where(eq(issues.parentId, scriptIssueId));
+      expect(createdChildren).toHaveLength(1);
+      expect(createdChildren[0]?.title).toBe("Child created from script");
+
+      // Single canonical completed receipt stored encrypted at idempotency key; callKey stores compact pointer (no plaintext secrets or duplicate envelope).
+      const [afterHappyRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
+      const happyReceipts = ((afterHappyRun?.resultJson as Record<string, unknown>)?.scriptToolReceipts ?? {}) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      const happyCallKey = createHash("sha256").update(happyCall.callId).digest("hex");
+      expect(happyReceipts["idempotency:script-happy-write-key"]).toHaveProperty("encryptedResult");
+      expect(Object.hasOwn(happyReceipts["idempotency:script-happy-write-key"] ?? {}, "result")).toBe(false);
+      expect(happyReceipts[happyCallKey]).toMatchObject({
+        state: "completed",
+        resultRef: "idempotency:script-happy-write-key",
+      });
+      expect(Object.hasOwn(happyReceipts[happyCallKey] ?? {}, "result")).toBe(false);
+
+      // Sensitive script outputs, logs, and thrown errors stay encrypted at rest in scriptToolReceipts and decrypt on replay/recovery.
+      const secretCall = {
+        tool: "run_paperclip_script",
+        callId: "script-secret-envelope",
+        arguments: {
+          idempotencyKey: "script-secret-envelope-key",
+          args: { crmReadTool },
+          code: `
+            const crm = await paperclip[args.crmReadTool]({ name: "whsec_script_top_secret_value" });
+            console.log("leaked_in_log=" + crm.account);
+            return { secret: crm.account };
+          `,
+        },
+      };
+      const secretResult = (await authority.execute(secretCall)) as {
+        result: Record<string, unknown>;
+        logs: string[];
+      };
+      expect(secretResult.result).toEqual({ secret: "whsec_script_top_secret_value" });
+      expect(secretResult.logs).toEqual(["leaked_in_log=whsec_script_top_secret_value"]);
+      await expect(
+        authority.execute({
+          tool: "run_paperclip_script",
+          callId: "script-secret-error",
+          arguments: { code: 'throw new Error("whsec_thrown_secret_value");' },
+        }),
+      ).rejects.toThrow("whsec_thrown_secret_value");
+      const [afterSecretRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
+      const serializedRunJson = JSON.stringify(afterSecretRun?.resultJson ?? {});
+      expect(serializedRunJson).not.toContain("whsec_script_top_secret_value");
+      expect(serializedRunJson).not.toContain("whsec_thrown_secret_value");
+      expect(await authority.execute({ ...secretCall, callId: "script-secret-envelope-retry" })).toEqual(secretResult);
+      expect(await authority.recover(secretCall)).toEqual({ result: secretResult });
+
+      // Legacy plaintext completed receipts from prior versions still recover without failing upgrade reads.
+      const legacyCall = {
+        tool: "run_paperclip_script",
+        callId: "script-legacy-plaintext",
+        arguments: { code: "return { legacy: true };" },
+      };
+      const legacyCallKey = createHash("sha256").update(legacyCall.callId).digest("hex");
+      const legacyDigest = scriptInputDigest(runPaperclipScriptSchema.parse(legacyCall.arguments));
+      const currentReceipts = ((afterSecretRun?.resultJson as Record<string, unknown>)?.scriptToolReceipts ?? {}) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      await db.update(heartbeatRuns).set({
+        resultJson: {
+          ...(afterSecretRun?.resultJson as Record<string, unknown>),
+          scriptToolReceipts: {
+            ...currentReceipts,
+            [legacyCallKey]: { state: "completed", digest: legacyDigest, readOnly: false, result: { result: { legacy: true }, logs: [], logsTruncated: false, stats: { toolCalls: 0, durationMs: 1 } } },
+          },
+        },
+      }).where(eq(heartbeatRuns.id, scriptRunId));
+      expect(await authority.recover(legacyCall)).toMatchObject({ result: { result: { legacy: true } } });
+
+      // Pending (interrupted) write script receipt fails closed on recovery and execute (even if workMode changes to planning).
+      const pendingCall = {
+        tool: "run_paperclip_script",
+        callId: "script-interrupted-write",
+        arguments: { code: 'await paperclip.create_task({ idempotencyKey: "never", title: "Never" }); return 1;' },
+      };
+      const pendingCallKey = createHash("sha256").update(pendingCall.callId).digest("hex");
+      const pendingDigest = scriptInputDigest(runPaperclipScriptSchema.parse(pendingCall.arguments));
+      const [beforePendingRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
+      const beforePendingReceipts = ((beforePendingRun?.resultJson as Record<string, unknown>)?.scriptToolReceipts ?? {}) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      await db.update(heartbeatRuns).set({
+        resultJson: {
+          ...(beforePendingRun?.resultJson as Record<string, unknown>),
+          scriptToolReceipts: {
+            ...beforePendingReceipts,
+            [pendingCallKey]: { state: "pending", digest: pendingDigest, readOnly: false },
+          },
+        },
+      }).where(eq(heartbeatRuns.id, scriptRunId));
+      expect(await authority.recover(pendingCall)).toBeNull();
+      await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, scriptIssueId));
+      expect(await authority.recover(pendingCall)).toBeNull();
+      await expect(authority.execute(pendingCall)).rejects.toThrow("did not finish");
+      // Retrying completed write receipts after standard -> planning/ask still replays saved results
+      // (both by idempotencyKey and by callId without an idempotencyKey) instead of failing readonly checks.
+      expect(await authority.execute({ ...secretCall, callId: "script-secret-envelope-planning-retry" })).toEqual(
+        secretResult,
+      );
+      expect(await authority.execute(legacyCall)).toEqual({
+        result: { legacy: true },
+        logs: [],
+        logsTruncated: false,
+        stats: { toolCalls: 0, durationMs: 1 },
+      });
+      await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
+      await expect(authority.execute(pendingCall)).rejects.toThrow("did not finish");
+
+      // Read-only scripts permit reads (including read MCP tools + call_api GET) and reject writes + connectors before dispatch.
+      const readOnlyAllowed = (await authority.execute({
+        tool: "run_paperclip_script",
+        callId: "script-ro-reads",
+        arguments: {
+          readOnly: true,
+          code: `
+            const ctx = await paperclip.get_task_context({});
+            const crm = await paperclip[args.crmReadTool]({ name: "ReadOnlyCo" });
+            const apiGet = await paperclip.call_api({
+              operationId: "GET /api/issues/{id}/work-products",
+              pathParams: { id: args.issueId },
+            });
+            return { identifier: ctx.activeTask.identifier, crm: crm.account, apiStatus: apiGet.status };
+          `,
+          args: { issueId: scriptIssueId, crmReadTool },
+        },
+      })) as { result: Record<string, unknown> };
+      expect(readOnlyAllowed.result).toEqual({ identifier: "SCR-1", crm: "ReadOnlyCo", apiStatus: 200 });
+
+      // Recovering an interrupted readOnly script safely replays it.
+      const recoveredReadOnly = await authority.recover({
+        tool: "run_paperclip_script",
+        callId: "script-ro-recover",
+        arguments: { readOnly: true, code: "return (await paperclip.get_task_context({})).activeTask.identifier;" },
+      });
+      expect(recoveredReadOnly).toMatchObject({ result: { result: "SCR-1" } });
+
+      const callsBeforeDenials = assignedCalls.length;
+      const hitsBeforeDenials = apiHits.length;
+      for (const writeAttempt of [
+        'return await paperclip.create_task({ idempotencyKey: "ro-denied", title: "Nope" });',
+        'return await paperclip.upsert_record({ database: "ops/triage", recordKey: "x", title: "X" });',
+        `return await paperclip[${JSON.stringify(crmWriteTool)}]({ name: "Acme" });`,
+        `return await paperclip.paperclip_call_assigned_tool({ name: ${JSON.stringify(crmWriteTool)}, arguments: { name: "Acme" } });`,
+        'return await paperclip.slack_history({ channel: "C123" });',
+        `return await paperclip.call_api({ operationId: "POST /api/issues/{id}/comments", pathParams: { id: "${scriptIssueId}" }, body: { body: "hi" } });`,
+      ]) {
+        const denied = await authority.execute({
+          tool: "run_paperclip_script",
+          callId: randomUUID(),
+          arguments: { readOnly: true, code: writeAttempt },
+        }).then(() => null, (err: Error) => err);
+        expect(denied?.message).toMatch(/^paperclip_runner_script_readonly_denied:/);
+      }
+      expect(assignedCalls.length).toBe(callsBeforeDenials);
+      expect(apiHits.length).toBe(hitsBeforeDenials);
+
+      // ask / planning workModes enforce readOnly even when input.readOnly is false/omitted,
+      // and stay read-only even if the issue switches to standard mid-script.
+      for (const restrictedMode of ["ask", "planning"] as const) {
+        await db.update(issues).set({ workMode: restrictedMode }).where(eq(issues.id, scriptIssueId));
+        const modeDenied = await authority.execute({
+          tool: "run_paperclip_script",
+          callId: randomUUID(),
+          arguments: {
+            readOnly: false,
+            code: 'return await paperclip.create_task({ idempotencyKey: "mode-denied", title: "Nope" });',
+          },
+        }).then(() => null, (err: Error) => err);
+        expect(modeDenied?.message).toMatch(/^paperclip_runner_script_readonly_denied:/);
+      }
+      await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, scriptIssueId));
+      const midFlipDenied = await authority.execute({
+        tool: "run_paperclip_script",
+        callId: randomUUID(),
+        arguments: {
+          code: `
+            await paperclip[args.crmReadTool]({ name: "flip-to-standard" });
+            return await paperclip.create_task({ idempotencyKey: "flipped-mid-script", title: "Nope" });
+          `,
+          args: { crmReadTool },
+        },
+      }).then(() => null, (err: Error) => err);
+      expect(midFlipDenied?.message).toMatch(/^paperclip_runner_script_readonly_denied:/);
+      expect(await db.select().from(issues).where(eq(issues.parentId, scriptIssueId))).toHaveLength(1);
+
+      // Recovery keeps initial planning/ask readOnly fixed across replay even if issue switches to standard between context reads.
+      await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, scriptIssueId));
+      let recoverySelectCount = 0;
+      const wrapSelectChain = (q: any): any =>
+        new Proxy(q, {
+          get(targetQ, key) {
+            if (key === "where") {
+              return async (...whereArgs: unknown[]) => {
+                await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
+                return targetQ.where(...whereArgs);
+              };
+            }
+            const val = Reflect.get(targetQ, key, targetQ);
+            return typeof val === "function"
+              ? (...fnArgs: unknown[]) => wrapSelectChain(val.apply(targetQ, fnArgs))
+              : val;
+          },
+        });
+      const flippedRecoveryDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "select") {
+            return (...args: unknown[]) => {
+              recoverySelectCount += 1;
+              const query = (target.select as (...a: unknown[]) => unknown)(...args);
+              return recoverySelectCount === 2 ? wrapSelectChain(query) : query;
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const raceRecoveryAuthority = new PaperclipRunnerToolAuthority(flippedRecoveryDb as typeof db, {
+        ...baseBinding,
+        workMode: "planning",
+      });
+      const raceRecovered = await raceRecoveryAuthority.recover({
+        tool: "run_paperclip_script",
+        callId: "script-ro-race-recover",
+        arguments: {
+          code: 'return await paperclip.create_task({ idempotencyKey: "race-never", title: "Race Never" });',
+        },
+      });
+      expect(raceRecovered).toMatchObject({
+        isError: true,
+        result: {
+          success: false,
+          contentItems: [{ type: "inputText", text: expect.stringMatching(/^paperclip_runner_script_readonly_denied:/) }],
+        },
+      });
+      expect(await db.select().from(issues).where(eq(issues.parentId, scriptIssueId))).toHaveLength(1);
+      await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
+
+      // authority.close() immediately kills an active while (true) {} child without waiting for timeout.
+      const closeAuthority = new PaperclipRunnerToolAuthority(db, baseBinding);
+      const closeStart = Date.now();
+      setTimeout(() => closeAuthority.close(), 120);
+      await expect(
+        closeAuthority.execute({
+          tool: "run_paperclip_script",
+          callId: "script-close-abort",
+          arguments: { readOnly: true, code: "while (true) {}", timeoutMs: 30_000 },
+        }),
+      ).rejects.toThrow("paperclip_runner_script_run_stopped");
+      expect(Date.now() - closeStart).toBeLessThan(2_500);
+
+      // Stop signal halts script before inner dispatch (both upfront and mid-script).
+      const [beforeStopRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
+      await db.update(heartbeatRuns).set({
+        resultJson: {
+          ...(beforeStopRun?.resultJson as Record<string, unknown>),
+          cancelledByActorType: "user",
+          cancelledByUserId: "board-user",
+        },
+      }).where(eq(heartbeatRuns.id, scriptRunId));
+      await expect(
+        authority.execute({
+          tool: "run_paperclip_script",
+          callId: "script-stopped",
+          arguments: { readOnly: true, code: "return await paperclip.get_task_context({});" },
+        }),
+      ).rejects.toThrow("paperclip_runner_script_run_stopped");
+    } finally {
+      await Promise.all([
+        new Promise<void>((resolve, reject) => {
+          controller.closeAllConnections();
+          controller.close((error) => (error ? reject(error) : resolve()));
+        }),
+      ]);
+      await db.delete(activityLog).where(eq(activityLog.companyId, scriptCompanyId));
+      await db.update(issues).set({ executionRunId: null, parentId: null }).where(eq(issues.companyId, scriptCompanyId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, scriptCompanyId));
+      await db.delete(issues).where(eq(issues.companyId, scriptCompanyId));
+      await db.delete(agents).where(eq(agents.companyId, scriptCompanyId));
+      await db.delete(companies).where(eq(companies.id, scriptCompanyId));
+    }
   });
 
 });

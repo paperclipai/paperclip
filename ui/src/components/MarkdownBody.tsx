@@ -1,4 +1,5 @@
 import { PatchLines } from "./PatchLines";
+import { MermaidDiagramBlock } from "./MermaidDiagramBlock";
 import {
   parseJsonSchemaBlock,
   parseSchemaFenceMeta,
@@ -6,7 +7,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { isValidElement, memo, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -18,6 +19,8 @@ import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
+import { MarkdownRecordLink } from "./MarkdownRecordLink";
+import { parseRecordLinkHref } from "../lib/record-link";
 import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
@@ -145,8 +148,6 @@ interface MarkdownBodyProps {
    */
   replayContent?: "customer" | "work";
 }
-
-let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
 
 function MarkdownIssueLink({
   issuePathId,
@@ -295,13 +296,6 @@ function MarkdownExternalLink({
       {children}
     </a>
   );
-}
-
-function loadMermaid() {
-  if (!mermaidLoaderPromise) {
-    mermaidLoaderPromise = import("mermaid").then((module) => module.default);
-  }
-  return mermaidLoaderPromise;
 }
 
 const wrapAnywhereStyle: React.CSSProperties = {
@@ -741,61 +735,6 @@ function CodeBlock({
   );
 }
 
-function MermaidDiagramBlock({ source, darkMode }: { source: string; darkMode: boolean }) {
-  const renderId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  const [svg, setSvg] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    setSvg(null);
-    setError(null);
-
-    loadMermaid()
-      .then(async (mermaid) => {
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: "strict",
-          theme: darkMode ? "dark" : "default",
-          fontFamily: "inherit",
-          suppressErrorRendering: true,
-        });
-        const rendered = await mermaid.render(`paperclip-mermaid-${renderId}`, source);
-        if (!active) return;
-        setSvg(rendered.svg);
-      })
-      .catch((err) => {
-        if (!active) return;
-        const message =
-          err instanceof Error && err.message
-            ? err.message
-            : "Failed to render Mermaid diagram.";
-        setError(message);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [darkMode, renderId, source]);
-
-  return (
-    <div className="paperclip-mermaid">
-      {svg ? (
-        <div dangerouslySetInnerHTML={{ __html: svg }} />
-      ) : (
-        <>
-          <p className={cn("paperclip-mermaid-status", error && "paperclip-mermaid-status-error")}>
-            {error ? `Unable to render Mermaid diagram: ${error}` : "Rendering Mermaid diagram..."}
-          </p>
-          <pre className="paperclip-mermaid-source">
-            <code className="language-mermaid">{source}</code>
-          </pre>
-        </>
-      )}
-    </div>
-  );
-}
-
 function MarkdownBodyImpl({
   children,
   className,
@@ -914,7 +853,7 @@ function MarkdownBodyImpl({
     pre: ({ node: _node, children: preChildren, ...preProps }) => {
       const mermaidSource = extractMermaidSource(preChildren);
       if (mermaidSource && mediaMode === "render") {
-        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} />;
+        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} replayContent={replayContent} />;
       }
       const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
       if (schemaBlock) {
@@ -968,6 +907,19 @@ function MarkdownBodyImpl({
           <MarkdownIssueLink issuePathId={issueRef.issuePathId} href={issueRef.href} documentLink={documentLink}>
             {linkChildren}
           </MarkdownIssueLink>
+        );
+      }
+
+      const recordRef = parseRecordLinkHref(href);
+      if (recordRef) {
+        return (
+          <MarkdownRecordLink
+            parsed={recordRef}
+            title={anchorProps.title}
+            style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}
+          >
+            {linkChildren}
+          </MarkdownRecordLink>
         );
       }
 
@@ -1039,7 +991,7 @@ function MarkdownBodyImpl({
         </span>
       );
     } else if (resolveImageSrc || onImageClick) {
-      map.img = ({ node: _node, src, alt, ...imgProps }) => {
+      map.img = ({ node: _node, src, alt, loading, decoding, ...imgProps }) => {
         const resolved = resolveImageSrc && src ? resolveImageSrc(src) : null;
         const finalSrc = resolved ?? src;
         const clickSrc = onImageClick ? safeNavigableUrl(finalSrc) : null;
@@ -1048,6 +1000,9 @@ function MarkdownBodyImpl({
             {...imgProps}
             src={finalSrc}
             alt={alt ?? ""}
+            loading={loading ?? "lazy"}
+            decoding={decoding ?? "async"}
+            data-markdown-image="true"
             role={clickSrc ? "button" : undefined}
             tabIndex={clickSrc ? 0 : undefined}
             aria-label={clickSrc ? `Open image: ${alt || "Untitled image"}` : undefined}
@@ -1068,7 +1023,7 @@ function MarkdownBodyImpl({
       };
     }
     return map;
-  }, [theme, coordinator, linkIssueReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
+  }, [theme, coordinator, linkIssueReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, replayContent, knownPrefixes, knownPrefixSet]);
 
   return (
     <div

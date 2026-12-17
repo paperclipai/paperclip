@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
   index,
@@ -64,5 +65,9 @@ export const executionWorkspaces = pgTable(
       table.companyId,
       table.branchName,
     ),
+    abandonedEpochsIdx: index("execution_workspaces_abandoned_epochs_idx")
+      .on(table.companyId, table.id)
+      .where(sql`${table.metadata} ? 'remoteWorkspaceAbandonedEpochs'`)
+      .concurrently(),
   }),
 );

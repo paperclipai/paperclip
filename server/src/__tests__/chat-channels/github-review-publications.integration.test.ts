@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq } from "drizzle-orm";
+import { trace, type Span } from "@opentelemetry/api";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
@@ -7,11 +8,14 @@ import {
   chatActions,
   chatDeliveries,
   chatEndpoints,
+  chatGitHubReviews,
   companySkills,
   companies,
   heartbeatRuns,
   issueComments,
   issues,
+  toolCatalogEntries,
+  toolInvocations,
   toolPolicies,
 } from "@paperclipai/db";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
@@ -24,6 +28,8 @@ import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
+import { formatAssignedToolGatewayError } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { ToolGatewayHttpError } from "../../services/tool-gateway.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { conflict } from "../../errors.js";
@@ -254,6 +260,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       const f = await subscribedGitHubFixture(threadId);
       await addPeerGitHubBot(f);
       const wakeCount = f.wakeup.mock.calls.length;
+      const reactionsBefore = [...(f.runtime.endpoints.get(f.endpoint.id)?.reactions ?? [])];
       const message = makeMessage({ id: "41902", text: "@GONZO[bot] tell me a joke", userId: "42", userName: "octocat" });
       const send = () => deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread: f.thread, trigger: "subscribed_message", message });
       await send(); await send();
@@ -264,8 +271,8 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(JSON.stringify(rows[0].normalizedEvent)).not.toContain("tell me a joke");
       expect(await readIssueCommentsByIssueId(f.conversation.issueId!)).toHaveLength(1);
       expect(f.wakeup).toHaveBeenCalledTimes(wakeCount);
-      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual([]);
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual(reactionsBefore);
+      expect(f.responseWrites).toHaveLength(0);
       expect(await f.service.listActivity(f.endpoint.id)).toEqual(expect.arrayContaining([
         expect.objectContaining({ status: "filtered", detail: "GitHub message explicitly addresses a different recipient" }),
       ]));
@@ -358,6 +365,164 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect([...f.responseComments.values()][0].body).toContain(limitation);
     });
 
+    it("surfaces stable 4xx reason codes for submit_review coverage/validation refusals without exposing 5xx upstream errors", async () => {
+      const f = await publicationRetryFixture();
+      let failPullReadWith502 = false;
+      const wrappedFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (failPullReadWith502 && url.includes("/pulls/")) {
+          return new Response("upstream internal secret detail", { status: 502 });
+        }
+        if (url.includes("/files?")) {
+          return Response.json([
+            { filename: "src/math.ts", status: "modified", additions: 2, deletions: 1, patch: "@@ -1,1 +1,2 @@\n+export const x = 1;" },
+            { filename: "server/backend.ts", status: "modified", additions: 1, deletions: 0, patch: "@@ -1,1 +1,2 @@\n+export const y = 2;" },
+          ]);
+        }
+        return f.providerFetch(input, init);
+      };
+      vi.stubGlobal("fetch", wrappedFetch);
+      onTestFinished(() => { vi.unstubAllGlobals(); });
+      const { createToolGatewayService } = await import("../../services/tool-gateway.js");
+      const gateway = createToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
+      const tool = (await githubBotToolsForSession(db, f.session)).find(t => t.upstreamToolName === "submit_review")!;
+
+      // 1. Complete assessment omitting a changed file -> 409 github_review_coverage_incomplete, prefixed for ACPX.
+      const incompleteKey = randomUUID();
+      const coverageError = await gateway.executeTool({
+        sessionToken: session.token,
+        tool: tool.name,
+        idempotencyKey: incompleteKey,
+        parameters: {
+          ...f.assessment,
+          complete: true,
+          coverage: {
+            reviewedPaths: ["src/math.ts"],
+            omittedPaths: ["server/backend.ts"],
+            limitations: ["Backend file out of scope."],
+          },
+        },
+      }).catch((err) => err);
+      expect(coverageError).toBeInstanceOf(ToolGatewayHttpError);
+      expect(coverageError).toMatchObject({
+        status: 409,
+        reasonCode: "github_review_coverage_incomplete",
+      });
+      expect(coverageError.message).toContain("A complete assessment must cover every non-excluded changed file");
+      const formattedCoverage = formatAssignedToolGatewayError(coverageError) as ToolGatewayHttpError;
+      expect(formattedCoverage).toBeInstanceOf(ToolGatewayHttpError);
+      expect(formattedCoverage.message).toMatch(/^github_review_coverage_incomplete: /);
+      const [coverageInvocation] = await db
+        .select()
+        .from(toolInvocations)
+        .where(and(eq(toolInvocations.companyId, f.companyId), eq(toolInvocations.idempotencyKey, incompleteKey)));
+      expect(coverageInvocation).toMatchObject({ status: "failed", errorCode: "github_review_coverage_incomplete" });
+
+      // 2. Schema validation failure -> 400 github_review_assessment_invalid, prefixed for ACPX.
+      const invalidKey = randomUUID();
+      const validationError = await gateway.executeTool({
+        sessionToken: session.token,
+        tool: tool.name,
+        idempotencyKey: invalidKey,
+        parameters: { ...f.assessment, score: 99 },
+      }).catch((err) => err);
+      expect(validationError).toBeInstanceOf(ToolGatewayHttpError);
+      expect(validationError).toMatchObject({
+        status: 400,
+        reasonCode: "github_review_assessment_invalid",
+      });
+      const formattedValidation = formatAssignedToolGatewayError(validationError) as ToolGatewayHttpError;
+      expect(formattedValidation.message).toMatch(/^github_review_assessment_invalid: /);
+
+      // 3. Safety regression: 502 upstream response never leaks raw upstream body, and 5xx gateway errors stay unprefixed.
+      failPullReadWith502 = true;
+      const upstreamError = await gateway.executeTool({
+        sessionToken: session.token,
+        tool: tool.name,
+        idempotencyKey: randomUUID(),
+        parameters: f.assessment,
+      }).catch((err) => err);
+      failPullReadWith502 = false;
+      expect(upstreamError).toBeInstanceOf(ToolGatewayHttpError);
+      expect(upstreamError).toMatchObject({
+        status: 422,
+        reasonCode: "github_bot_operation_failed",
+        details: { providerStatus: 502, retryable: true },
+      });
+      const formattedUpstream = formatAssignedToolGatewayError(upstreamError) as ToolGatewayHttpError;
+      expect(formattedUpstream.message).not.toContain("upstream internal secret detail");
+      const serverError = new ToolGatewayHttpError(502, "Internal upstream failure", "github_operation_rejected");
+      expect(formatAssignedToolGatewayError(serverError)).toBe(serverError);
+
+      // 4. Sibling success path: once coverage.reviewedPaths covers all changed files, submission succeeds.
+      await expect(gateway.executeTool({
+        sessionToken: session.token,
+        tool: tool.name,
+        idempotencyKey: randomUUID(),
+        parameters: {
+          ...f.assessment,
+          coverage: { reviewedPaths: ["src/math.ts", "server/backend.ts"], omittedPaths: [], limitations: [] },
+        },
+      })).resolves.toMatchObject({
+        status: "completed",
+        result: { data: { status: "processed", score: 3 } },
+      });
+    });
+
+    it("serves updated canonical submit_review guidance during discovery for pre-existing catalog entries without mutating permissions or quarantine", async () => {
+      const f = await publicationRetryFixture();
+      const [existing] = await db
+        .select()
+        .from(toolCatalogEntries)
+        .where(
+          and(
+            eq(toolCatalogEntries.connectionId, f.endpoint.connectionId),
+            eq(toolCatalogEntries.name, "github_bot:submit_review"),
+          ),
+        );
+      expect(existing).toBeDefined();
+
+      // Simulate an already-configured bot whose stored catalog entry predates this change.
+      const reviewedSchema = { type: "object", properties: { reviewedCommit: { type: "string" } } };
+      await db
+        .update(toolCatalogEntries)
+        .set({
+          description: "Legacy submit_review description without complete: true guidance.",
+          inputSchema: reviewedSchema,
+        })
+        .where(eq(toolCatalogEntries.id, existing!.id));
+
+      const discovered = (await githubBotToolsForSession(db, f.session)).find(
+        (tool) => tool.upstreamToolName === "submit_review",
+      );
+      expect(discovered).toBeDefined();
+      expect(discovered!.catalogEntryId).toBe(existing!.id);
+      expect(discovered!.description).toContain("complete: true");
+      expect(discovered!.description).toContain("coverage.omittedPaths must be empty");
+      expect(discovered!.description).toContain("complete: false");
+      // Keep parametersSchema pinned to the reviewed catalog entry so it matches stored schemaHash.
+      expect(discovered!.parametersSchema).toEqual(reviewedSchema);
+
+      // Discovery must remain read-only on the catalog entry and respect quarantine.
+      const [afterDiscovery] = await db
+        .select()
+        .from(toolCatalogEntries)
+        .where(eq(toolCatalogEntries.id, existing!.id));
+      expect(afterDiscovery!.status).toBe(existing!.status);
+      expect(afterDiscovery!.reviewedByUserId).toBe(existing!.reviewedByUserId);
+      expect(afterDiscovery!.quarantinedAt).toBeNull();
+
+      await db
+        .update(toolCatalogEntries)
+        .set({ quarantinedAt: new Date() })
+        .where(eq(toolCatalogEntries.id, existing!.id));
+      const quarantinedDiscovery = (await githubBotToolsForSession(db, f.session)).find(
+        (tool) => tool.upstreamToolName === "submit_review",
+      );
+      expect(quarantinedDiscovery).toBeUndefined();
+    });
+
     it.each(["same_head", "new_head"] as const)("reuses one main GitHub PR comment across review requests: %s", async headCase => {
       const f = await publicationRetryFixture();
       await f.service.execute(f.session, "submit_review", f.assessment, "first-review");
@@ -398,7 +563,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(delivery.state).toBe("filtered");
       expect(f.wakeup).toHaveBeenCalledTimes(wakeCount);
       expect(await readIssueCommentsByIssueId(f.conversation.issueId!)).toHaveLength(1);
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.responseWrites).toHaveLength(0);
     });
 
     it("reconciles a GitHub working comment when execution stops without a publication", async () => {
@@ -417,12 +582,66 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect([...f.responseComments.values()][0].body).toContain("paused");
     });
 
+    it("traces the delayed GitHub check write separately from its durable receipt", async () => {
+      const f = await publicationRetryFixture();
+      const active = new Set<string>();
+      const completed: string[] = [];
+      const writePhases: string[][] = [];
+      const originalGetTracer = trace.getTracer.bind(trace);
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
+      const tracer = vi.spyOn(trace, "getTracer").mockImplementation((name, version) => {
+        const original = originalGetTracer(name, version);
+        if (name !== "paperclip.github-publication") return original;
+        return {
+          ...original,
+          startActiveSpan: (spanName: string, _options: unknown, work: (span: Span) => unknown) => {
+            active.add(spanName);
+            return work({ end: () => {
+              active.delete(spanName);
+              completed.push(spanName);
+            } } as Span);
+          },
+        } as typeof original;
+      });
+      onTestFinished(() => { tracer.mockRestore(); vi.unstubAllEnvs(); });
+      const checkWrite = Promise.withResolvers<void>();
+      f.setSupplementalProviderFetch(async (input, init) => {
+        if (init?.method === "POST" && String(input).endsWith("/check-runs")) {
+          writePhases.push([...active]);
+          queueMicrotask(checkWrite.resolve);
+          await checkWrite.promise;
+          writePhases.push([...active]);
+        }
+        return f.provider(input, init);
+      });
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "timed-check-write");
+      expect(result).toMatchObject({ status: "processed", receipt: { checkUrl: expect.any(String), summaryUrl: expect.any(String) } });
+      if (!("receipt" in result)) throw new Error("Expected a review publication receipt");
+      expect((await f.action()).result).toEqual(result.receipt);
+      expect(writePhases).toEqual(Array.from({ length: 2 }, () => [
+        "github.publication.attempt", "github.publication.provider.write",
+      ]));
+      expect(completed).toEqual(expect.arrayContaining([
+        "github.publication.preflight.scope",
+        "github.publication.preflight.token",
+        "github.publication.preflight.pull",
+        "github.publication.preflight.review",
+        "github.publication.preflight.files",
+      ]));
+      expect(completed).toContain("github.publication.stage");
+      expect(completed).toContain("github.publication.lease.claim");
+      expect(completed).toContain("github.publication.provider.read");
+      expect(completed.indexOf("github.publication.receipt.commit")).toBeGreaterThan(completed.lastIndexOf("github.publication.provider.write"));
+      expect(completed.indexOf("github.publication.receipt.read")).toBeGreaterThan(completed.indexOf("github.publication.receipt.commit"));
+      expect(active.size).toBe(0);
+    });
+
     it("recovers lost inline and check responses without duplicate GitHub publications", async () => {
       const f = await publicationRetryFixture();
       const lost = new Set<string>();
       f.setSupplementalProviderFetch(async (input, init) => {
         const response = await f.provider(input, init);
-        if (init?.method === "POST" && /\/(?:comments|check-runs)$/.test(String(input)) && !lost.has(String(input))) {
+        if (init?.method === "POST" && /\/(?:pulls\/\d+\/comments|check-runs)$/.test(String(input)) && !lost.has(String(input))) {
           lost.add(String(input));
           throw new Error("Provider accepted the write but the response was lost");
         }
@@ -454,7 +673,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
           checks.push(JSON.parse(String(init.body)));
           return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
         }
-        if (url.includes("/issues/comments/") && init?.method === "PATCH" && ++summaryAttempts === 1)
+        if (url.endsWith("/issues/418/comments") && init?.method === "POST" && ++summaryAttempts === 1)
           return new Response("Temporary provider failure", { status: providerStatus, headers: { "retry-after": "1" } });
         return undefined;
       });
@@ -487,5 +706,265 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: assessment, idempotencyKey })).rejects.toThrow();
       expect(summaryAttempts).toBe(2);
     }, 25_000);
+
+    it("publishes GitHub check runs under the configured custom checkName", async () => {
+      const f = await publicationRetryFixture();
+      await db.update(chatGitHubReviews).set({
+        policySnapshot: sql`jsonb_set(${chatGitHubReviews.policySnapshot}, '{checkName}', '"Nuclear Review"'::jsonb)`,
+      }).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const checkQueries: string[] = [];
+      const checkBodies: Record<string, unknown>[] = [];
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/check-runs?")) checkQueries.push(url);
+        if (url.endsWith("/check-runs") && init?.method === "POST")
+          checkBodies.push(JSON.parse(String(init.body)));
+        return f.provider(input, init);
+      });
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "custom-check-name");
+      expect(result).toMatchObject({ status: "processed", score: 3, conclusion: "neutral" });
+      expect(checkBodies).toEqual([expect.objectContaining({ name: "Nuclear Review", status: "completed" })]);
+      expect(checkQueries.some(url => url.includes("check_name=Nuclear%20Review"))).toBe(true);
+    });
+
+    it("completes an existing in_progress check by external_id even if checkName was renamed mid-review", async () => {
+      const f = await publicationRetryFixture();
+      await db.update(chatGitHubReviews).set({
+        policySnapshot: sql`jsonb_set(${chatGitHubReviews.policySnapshot}, '{checkName}', '"Renamed Review"'::jsonb)`,
+      }).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const externalId = `${f.endpoint.id}:418:${f.assessment.reviewedCommit}`;
+      const patched: Array<{ path: string; body: Record<string, unknown> }> = [];
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/check-runs?check_name=")) return Response.json({ check_runs: [] });
+        if (url.includes("/check-runs?per_page=100")) {
+          return Response.json({
+            check_runs: [
+              {
+                id: 776,
+                name: "Older Completed Review",
+                status: "completed",
+                external_id: externalId,
+                app: { id: Number(f.endpoint.botExternalId) },
+              },
+              {
+                id: 777,
+                name: "Original Review",
+                status: "in_progress",
+                external_id: externalId,
+                app: { id: Number(f.endpoint.botExternalId) },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/check-runs/777") && init?.method === "PATCH") {
+          patched.push({ path: url, body: JSON.parse(String(init.body)) });
+          return Response.json({ id: 777, html_url: "https://github.com/checks/777" });
+        }
+        return f.provider(input, init);
+      });
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "renamed-check-completion");
+      expect(result).toMatchObject({ status: "processed", score: 3, conclusion: "neutral" });
+      expect(patched).toEqual([
+        expect.objectContaining({
+          body: expect.objectContaining({ name: "Original Review", status: "completed", conclusion: "neutral" }),
+        }),
+      ]);
+    });
+
+    it("backfills read_artifacts and publish_artifact on discovery and executes both against the bound PR", async () => {
+      const f = await publicationRetryFixture();
+      // Simulate an existing bot configured before artifact tools existed.
+      await db.delete(toolCatalogEntries).where(
+        and(
+          eq(toolCatalogEntries.companyId, f.companyId),
+          sql`${toolCatalogEntries.name} IN ('github_bot:read_artifacts', 'github_bot:publish_artifact')`,
+        ),
+      );
+      const discovered = await githubBotToolsForSession(db, f.session);
+      expect(discovered.map((t) => t.upstreamToolName)).toEqual(
+        expect.arrayContaining(["read_artifacts", "publish_artifact"]),
+      );
+
+      const artifacts = new Map<
+        string,
+        { id: number; number: number; type: string; name: string; body: string; commit_oid: string }
+      >();
+      let putCount = 0;
+      let failOrderedOnce = true;
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        if (method === "PUT" && url.pathname.endsWith("/pulls/418/artifacts/ordered-report") && failOrderedOnce) {
+          failOrderedOnce = false;
+          return Response.json({ message: "Service Unavailable" }, { status: 503, headers: { "retry-after": "60" } });
+        }
+        if (method === "PUT" && /\/pulls\/418\/artifacts\/[^/]+$/.test(url.pathname)) {
+          putCount++;
+          const name = decodeURIComponent(url.pathname.split("/").at(-1)!);
+          const payload = JSON.parse(String(init?.body)) as {
+            type: string;
+            body: string;
+            commit_oid: string;
+          };
+          const existing = artifacts.get(name);
+          const number = existing?.number ?? artifacts.size + 1;
+          const saved = {
+            id: 900 + number,
+            number,
+            type: payload.type,
+            name,
+            body: payload.body,
+            commit_oid: payload.commit_oid,
+          };
+          artifacts.set(name, saved);
+          return Response.json(saved, { status: existing ? 200 : 201 });
+        }
+        if (method === "GET" && url.pathname.endsWith("/pulls/418/artifacts")) {
+          return Response.json([...artifacts.values()]);
+        }
+        if (method === "GET" && /\/pulls\/418\/artifacts\/\d+$/.test(url.pathname)) {
+          const num = Number(url.pathname.split("/").at(-1));
+          const found = [...artifacts.values()].find((a) => a.number === num);
+          if (!found) return Response.json({ message: "Not Found" }, { status: 404 });
+          return Response.json({
+            artifact: found,
+            versions: [{ version: 1, name: found.name, body: found.body, commit_oid: found.commit_oid }],
+            has_next_page: false,
+          });
+        }
+        return f.provider(input, init);
+      });
+
+      // Stale commit must be rejected before staging.
+      await expect(
+        f.service.execute(
+          f.session,
+          "publish_artifact",
+          {
+            name: "storie-visual-diff",
+            format: "html",
+            body: "<h1>Diff</h1>",
+            reviewedCommit: "0".repeat(40),
+            idempotencyKey: "stale-artifact",
+          },
+          "inv-stale",
+        ),
+      ).rejects.toThrow(/PR head changed/);
+      expect(putCount).toBe(0);
+
+      const htmlInput = {
+        name: "storie-visual-diff",
+        format: "html" as const,
+        body: '<img src="data:image/jpeg;base64,/9j/4AAQ==" /><p>ghp_123456789012345678901234567890123456</p>',
+        reviewedCommit: f.assessment.reviewedCommit,
+        idempotencyKey: "visual-diff-v1",
+      };
+      const published = await f.service.execute(f.session, "publish_artifact", htmlInput, "inv-artifact-1");
+      expect(published).toMatchObject({
+        status: "processed",
+        receipt: {
+          id: "901",
+          number: 1,
+          name: "storie-visual-diff",
+          format: "html",
+          commitOid: f.assessment.reviewedCommit,
+          url: "https://github.com/paperclipai/paperclip/pull/418/artifacts/1",
+        },
+      });
+      expect(putCount).toBe(1);
+      expect(artifacts.get("storie-visual-diff")?.type).toBe("embedded_html");
+      expect(artifacts.get("storie-visual-diff")?.body).toContain('src="data:image/jpeg;base64,/9j/4AAQ=="');
+      expect(artifacts.get("storie-visual-diff")?.body).not.toContain("ghp_123456789012345678901234567890123456");
+
+      // Idempotent replay by invocationId returns the durable receipt without re-writing.
+      const replayed = await f.service.execute(f.session, "publish_artifact", htmlInput, "inv-artifact-1");
+      expect(replayed).toEqual(published);
+      expect(putCount).toBe(1);
+
+      // List and read single artifact.
+      const listed = await f.service.execute(f.session, "read_artifacts", { commitOid: "current" });
+      expect(listed).toMatchObject({
+        untrusted: true,
+        reviewedCommit: f.assessment.reviewedCommit,
+        items: [
+          expect.objectContaining({
+            number: 1,
+            name: "storie-visual-diff",
+            format: "html",
+            url: "https://github.com/paperclipai/paperclip/pull/418/artifacts/1",
+          }),
+        ],
+      });
+      const single = await f.service.execute(f.session, "read_artifacts", { number: 1 });
+      expect(single).toMatchObject({
+        untrusted: true,
+        artifact: expect.objectContaining({ number: 1, name: "storie-visual-diff", format: "html" }),
+        versions: [expect.objectContaining({ version: 1, name: "storie-visual-diff" })],
+      });
+
+      // Published artifact action settles cleanly in idle-history proof.
+      const [artifactAction] = await db
+        .select({ id: chatActions.id })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.companyId, f.companyId),
+            eq(chatActions.kind, "github_review_publication"),
+            sql`${chatActions.payload}->>'operation' = 'publish_artifact'`,
+          ),
+        );
+      expect(artifactAction).toBeDefined();
+      expect(await chatHistoryActionBlocks(db, artifactAction!.id)).toBe(false);
+
+      // A retrying older publication for the same artifact name must not overwrite a newer report.
+      const olderAttempt = await f.service.execute(
+        f.session,
+        "publish_artifact",
+        {
+          name: "ordered-report",
+          format: "markdown",
+          body: "older body",
+          reviewedCommit: f.assessment.reviewedCommit,
+          idempotencyKey: "ordered-v1",
+        },
+        "inv-ordered-1",
+      );
+      expect(olderAttempt).toMatchObject({ status: "failed", receipt: { retryable: true } });
+
+      const newerAttempt = await f.service.execute(
+        f.session,
+        "publish_artifact",
+        {
+          name: "ordered-report",
+          format: "markdown",
+          body: "newer body",
+          reviewedCommit: f.assessment.reviewedCommit,
+          idempotencyKey: "ordered-v2",
+        },
+        "inv-ordered-2",
+      );
+      expect(newerAttempt).toMatchObject({ status: "processed" });
+
+      // Force the older failed action due now and run processPending; it must cancel instead of overwriting.
+      const [olderAction] = await db
+        .select()
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.companyId, f.companyId),
+            eq(chatActions.kind, "github_review_publication"),
+            sql`${chatActions.payload}->>'invocationId' = 'inv-ordered-1'`,
+          ),
+        );
+      await db
+        .update(chatActions)
+        .set({ result: { ...olderAction!.result, retryAt: new Date(0).toISOString() } })
+        .where(eq(chatActions.id, olderAction!.id));
+      await f.service.processPending();
+      const [afterRetry] = await db.select().from(chatActions).where(eq(chatActions.id, olderAction!.id));
+      expect(afterRetry?.status).toBe("cancelled");
+      expect(artifacts.get("ordered-report")?.body).toBe("newer body");
+    });
   });
 });

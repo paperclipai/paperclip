@@ -33,6 +33,11 @@ function semanticToolOf(event: Record<string, unknown>): Record<string, unknown>
   return record(record(record(record(event.envelope).payload).payload).semantic_tool);
 }
 
+export function toolInputCallId(event: Record<string, unknown>): string | null {
+  const callId = semanticToolOf(event).callId;
+  return typeof callId === "string" && callId.length > 0 ? callId : null;
+}
+
 function describeAnswer(event: Record<string, unknown>, commands: readonly Record<string, unknown>[]): string {
   const results = commands.filter(command => command.type === "semantic_tool.result");
   const bound = results.filter(command => record(command.payload).sourceEventId === event.sourceEventId);

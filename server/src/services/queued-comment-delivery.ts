@@ -1,12 +1,71 @@
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
+
+/** Validate the whole saved queue, preserving order and original authors.
+ * Call again under the task lock before adopting IDs into a new run.
+ */
+export async function undeliveredLegacyUserCommentIds(
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+): Promise<string[]> {
+  if (!commentIds.length) return [];
+  const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+    inArray(issueComments.id, commentIds), eq(issueComments.authorType, "user"),
+    isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+    sql`nullif(trim(${issueComments.body}), '') is not null`,
+    sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
+  ));
+  const valid = new Set(comments.map(comment => comment.id));
+  if (valid.size === 0) return [];
+  const validIdsCsv = [...valid].join(",");
+  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
+    with candidate_runs as materialized (
+      select
+        company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
+      from ${heartbeatRuns}
+      where company_id = ${companyId}::uuid
+        and (context_snapshot->>'wakeCommentId') = any(string_to_array(${validIdsCsv}, ','))
+      union all
+      select
+        company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
+      from ${heartbeatRuns}
+      where company_id = ${companyId}::uuid
+        and jsonb_typeof(context_snapshot->'wakeCommentIds') = 'array'
+        and (context_snapshot->'wakeCommentIds') ?| string_to_array(${validIdsCsv}, ',')
+    )
+    select
+      ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
+      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+    from candidate_runs as heartbeat_runs
+    where ${heartbeatRuns.companyId} = ${companyId}::uuid
+      and ${heartbeatRuns.agentId} = ${agentId}::uuid
+      and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
+      and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)
+      and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
+        and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
+        and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
+      and not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)
+  `);
+  for (const row of previous) {
+    if (typeof row.wakeCommentId === "string") valid.delete(row.wakeCommentId);
+    if (Array.isArray(row.wakeCommentIds)) {
+      for (const id of row.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+    }
+  }
+  if (valid.size === 0) return [];
+  const firstTurn = await firstTurnDeliveredCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] });
+  const historyRead = await historyReadDeliveredCommentIds(db, { companyId, issueId, agentId,
+    commentIds: [...valid].filter(id => !firstTurn.has(id)) });
+  return commentIds.filter(id => valid.has(id) && !firstTurn.has(id) && !historyRead.has(id));
+}
 
 /**
  * Per-comment consumption (work-intent outbox, invariant 4). A succeeded run
@@ -82,7 +141,8 @@ function swarmRunDeliversOnlyItsRequest(run: SQL) {
 export function recordedSwarmRequestSql(companyId: string, comment: SQL) {
   return sql`(${comment}.author_user_id is not null and ${comment}.author_agent_id is null
     and exists (select 1 from ${activityLog} swarm_record
-      where swarm_record.company_id = ${companyId} and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
+      where swarm_record.company_id = ${companyId} and swarm_record.entity_type = 'issue'
+        and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
         and swarm_record.entity_id = ${comment}.issue_id::text and swarm_record.actor_type = 'user'
         and swarm_record.actor_id = ${comment}.author_user_id
         and swarm_record.details->>'commentId' = ${comment}.id::text))`;

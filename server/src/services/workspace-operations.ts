@@ -7,7 +7,8 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { workspaceOperations } from "@paperclipai/db";
 import type { WorkspaceOperation, WorkspaceOperationPhase, WorkspaceOperationStatus } from "@paperclipai/shared";
-import { asc, desc, eq, gte, inArray, isNull, lt, or, and } from "drizzle-orm";
+import { asc, desc, eq, gte, inArray, isNull, lt, and } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import { conflict, notFound } from "../errors.js";
 import { redactCurrentUserText, redactCurrentUserValue } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -852,30 +853,56 @@ export function workspaceOperationService(db: Db) {
       };
     },
 
-    listForRun: async (runId: string, executionWorkspaceId?: string | null) => {
-      const conditions = [eq(workspaceOperations.heartbeatRunId, runId)];
-      if (executionWorkspaceId) {
-        const cleanupCondition = and(
-          eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId)!,
-          isNull(workspaceOperations.heartbeatRunId),
-        )!;
-        if (cleanupCondition) conditions.push(cleanupCondition);
-      }
+    listForRun: async (runId: string, executionWorkspaceId?: string | null, companyId?: string | null) => {
+      const runCondition = companyId
+        ? and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.heartbeatRunId, runId))!
+        : eq(workspaceOperations.heartbeatRunId, runId);
 
-      const rows = await db
+      const runQuery = db
         .select()
         .from(workspaceOperations)
-        .where(conditions.length === 1 ? conditions[0]! : or(...conditions)!)
-        .orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id));
+        .where(runCondition);
+
+      const rows = executionWorkspaceId
+        ? await unionAll(
+            runQuery,
+            db
+              .select()
+              .from(workspaceOperations)
+              .where(
+                companyId
+                  ? and(
+                      eq(workspaceOperations.companyId, companyId),
+                      eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+                      isNull(workspaceOperations.heartbeatRunId),
+                    )!
+                  : and(
+                      eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+                      isNull(workspaceOperations.heartbeatRunId),
+                    )!,
+              ),
+          ).orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id))
+        : await runQuery.orderBy(
+            asc(workspaceOperations.startedAt),
+            asc(workspaceOperations.createdAt),
+            asc(workspaceOperations.id),
+          );
 
       return rows.map(toWorkspaceOperation);
     },
 
-    listForExecutionWorkspace: async (executionWorkspaceId: string) => {
+    listForExecutionWorkspace: async (executionWorkspaceId: string, companyId?: string | null) => {
       const rows = await db
         .select()
         .from(workspaceOperations)
-        .where(eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId))
+        .where(
+          companyId
+            ? and(
+                eq(workspaceOperations.companyId, companyId),
+                eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+              )!
+            : eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+        )
         .orderBy(desc(workspaceOperations.startedAt), desc(workspaceOperations.createdAt));
       return rows.map(toWorkspaceOperation);
     },

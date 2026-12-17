@@ -19,6 +19,7 @@ import {
 import { reportRunFailure } from "../run-failure-report.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
+import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE, ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 
@@ -274,6 +275,49 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     const run = catalogUnavailableRun(overrides);
     await reportRunFailure(db, run, { phase: "setup", error: new RepositoryCatalogUnavailableError(),
       ...(repositoryCatalogRetry ? { repositoryCatalogRetry } : {}) });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+  });
+
+  function projectAuthCheckUnavailableRun(
+    overrides: Partial<typeof heartbeatRuns.$inferSelect> = {},
+  ): typeof heartbeatRuns.$inferSelect {
+    return {
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "failed",
+      error: new ManagedProjectAuthCheckUnavailableError("timed out").message,
+      errorCode: MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      nativeIssueId: null,
+      contextSnapshot: null,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      ...overrides,
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+  }
+
+  it("keeps an unfinished project authentication check local until its retry decision, and after a scheduled retry", async () => {
+    const run = projectAuthCheckUnavailableRun();
+    const error = new ManagedProjectAuthCheckUnavailableError("timed out");
+    await reportRunFailure(db, run, { phase: "setup", error, projectAuthCheckRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, projectAuthCheckRetry: "scheduled" });
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+    await reportRunFailure(db, run, { phase: "setup", error, projectAuthCheckRetry: "pending" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
+    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["every run failure is reported", {}, "scheduled", "all"],
+    ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
+  ] as const)("reports an unfinished project authentication check when %s", async (_label, overrides, projectAuthCheckRetry, mode) => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    const run = projectAuthCheckUnavailableRun(overrides);
+    await reportRunFailure(db, run, { phase: "setup", error: new ManagedProjectAuthCheckUnavailableError("exit 255"),
+      ...(projectAuthCheckRetry ? { projectAuthCheckRetry } : {}) });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
   });

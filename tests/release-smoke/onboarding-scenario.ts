@@ -86,14 +86,14 @@ export async function completeOnboarding(page: Page, {
     ).toEqual([]);
   }
 
-  await page
-    .getByRole("button", { name: "Use API key instead", exact: true })
-    .click();
   const claudeSourceTile = page
     .getByRole("radiogroup", { name: "Model source" })
     .getByRole("radio", { name: /Claude/ });
   await expect(claudeSourceTile).toBeVisible({ timeout: 10_000 });
   await claudeSourceTile.click();
+  await page
+    .getByRole("button", { name: "Use API key instead", exact: true })
+    .click();
   const apiKeyField = page.getByLabel("API key");
   await expect(apiKeyField).toBeVisible({ timeout: 10_000 });
   await apiKeyField.fill(anthropicApiKey);
@@ -166,11 +166,12 @@ export async function completeOnboarding(page: Page, {
   ).toBeVisible({ timeout: 20_000 });
   const choices = page.getByTestId("task-chat-composer-takeover");
   await expect(choices).toBeVisible({ timeout: 20_000 });
-  await expect(choices.getByRole("radio")).toHaveCount(3);
+  await expect(choices.getByRole("radio")).toHaveCount(4);
   for (const label of [
     "Interview me about my goals",
     "Tell me what Paperclip can do",
     "Help me accomplish a task",
+    "Other",
   ]) {
     await expect(choices.getByRole("radio", { name: label, exact: true })).toBeVisible();
   }

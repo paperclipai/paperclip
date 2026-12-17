@@ -546,7 +546,7 @@ the same deterministic company Arcade gateway as the positive control, with
 no agent install or allowed tool at task creation. Public effective-access
 readback verifies that precondition. The positive case selects Arcade, then
 approves its separate scoped access card through the browser. Only that grant
-permits the single HubSpot call. Decline has a real zero-call counter.
+permits the single Salesforce call. Decline has a real zero-call counter.
 The browser matches the task route and visible identifier, so agent title
 changes cannot invalidate the checkpoint.
 

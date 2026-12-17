@@ -9,6 +9,7 @@ import { notifyExternalAgentSettlement } from "../../modules/external-agents/ind
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
+import { isNativeWorkspaceFinalizationDeferral } from "./native-workspace-finalization-state.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { lockCurrentNativeCompletionContract } from "./completion-contracts.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
@@ -1835,7 +1836,23 @@ export async function commitNativeStatusDecision(input: {
     if (input.requireReassessmentSource) {
       const expected = input.requireReassessmentSource;
       const now = Date.now();
+      const pendingDecision = coordinator.phase !== "committed" && coordinator.decisionId
+        ? await tx.select({ reasonCode: statusDecisions.reasonCode })
+            .from(statusDecisions)
+            .where(and(
+              eq(statusDecisions.id, coordinator.decisionId),
+              eq(statusDecisions.companyId, input.companyId),
+              eq(statusDecisions.issueId, input.issueId),
+            ))
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : null;
       if (coordinator.phase === "terminal_failure" || coordinator.phase !== expected.phase ||
+          isNativeWorkspaceFinalizationDeferral({
+            coordinatorPhase: coordinator.phase,
+            failureCode: coordinator.failureCode,
+            decisionReasonCode: pendingDecision?.reasonCode,
+          }) ||
           coordinator.resultId !== expected.resultId || coordinator.assessmentId !== expected.assessmentId ||
           coordinator.decisionId !== expected.decisionId ||
           (coordinator.nextAttemptAt !== null && coordinator.nextAttemptAt.getTime() > now) ||
@@ -2710,25 +2727,35 @@ export async function commitNativeStatusDecision(input: {
       }
     }
 
-    for (const [index, effect] of materialized.entries()) {
-      await tx
-        .insert(statusDecisionEffects)
-        .values({
-          companyId: input.companyId,
-          issueId: input.issueId,
-          decisionId: decisionRow.id,
-          ordinal: index + 1,
-          effectKind: effect.effectKind,
-          targetType: effect.targetType,
-          targetId: effect.targetId,
-          idempotencyKey: `native-status:${decisionRow.id}:${index + 1}`,
-          payload: effect.payload,
-          deliveryState: effect.deliveryState ?? "delivered",
-          attemptCount: 1,
-          deliveredAt: effect.deliveryState === "skipped" ? null : new Date(),
-          lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
-        })
-        .onConflictDoNothing();
+    if (materialized.length > 0) {
+      const deliveredAt = new Date();
+      const batchSize = 500;
+      for (let offset = 0; offset < materialized.length; offset += batchSize) {
+        const chunk = materialized.slice(offset, offset + batchSize);
+        await tx
+          .insert(statusDecisionEffects)
+          .values(
+            chunk.map((effect, chunkIndex) => {
+              const ordinal = offset + chunkIndex + 1;
+              return {
+                companyId: input.companyId,
+                issueId: input.issueId,
+                decisionId: decisionRow.id,
+                ordinal,
+                effectKind: effect.effectKind,
+                targetType: effect.targetType,
+                targetId: effect.targetId,
+                idempotencyKey: `native-status:${decisionRow.id}:${ordinal}`,
+                payload: effect.payload,
+                deliveryState: effect.deliveryState ?? "delivered",
+                attemptCount: 1,
+                deliveredAt: effect.deliveryState === "skipped" ? null : deliveredAt,
+                lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
+              };
+            }),
+          )
+          .onConflictDoNothing();
+      }
     }
     const shadowOnly = input.decision.effects.some(
       (effect) => effect.kind === "record_shadow_decision",
@@ -2844,8 +2871,9 @@ export async function commitNativeStatusDecision(input: {
   });
 
   for (const publication of publications) publishActivity(publication);
-  for (const terminalRun of terminalRunsToEmit)
-    await emitAgentTaskRun(input.db, terminalRun);
+  if (terminalRunsToEmit.length > 0) {
+    await Promise.all(terminalRunsToEmit.map((terminalRun) => emitAgentTaskRun(input.db, terminalRun)));
+  }
   if (completedTask && !committed.replayed)
     void emitAgentTaskCompleted(input.db, completedTask);
   return committed;

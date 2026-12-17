@@ -75,12 +75,16 @@ export function canEnterAppsConnect(
   // before rendering the pool wizard; unknown/uninstalled routers show its
   // actionable unavailable state rather than bouncing back to the catalog.
   if (/^ai-router-(?:[a-f0-9]{2})+$/.test(source)) return true;
+  // Plugin-provided AI providers follow the same reserved slug pattern:
+  // AppsConnect resolves them against the host gallery and shows an actionable
+  // unavailable state when the plugin is missing or disabled.
+  if (/^ai-provider-(?:[a-f0-9]{2})+$/.test(source)) return true;
   // Plugin-provided connectors are resolved the same way: AppsConnect loads
   // the host gallery first and shows an unavailable state for a disabled
   // plugin instead of bouncing back to the catalog.
   if (isPluginAppSlug(source)) return true;
   const entry = getAppStoreDefinition(source);
-  const alwaysAvailableChannel = source === "agentmail" || source === "github-code-review-bot";
+  const alwaysAvailableChannel = source === "agentmail" || source === "github-code-review-bot" || source === "speko";
   const channelEnabled = alwaysAvailableChannel || chatConnectorsEnabled;
   if (
     !channelEnabled &&

@@ -54,9 +54,9 @@ export const GMAIL_CONNECTOR_SCOPES = [
 export { GOOGLE_WORKSPACE_CONNECTOR_PROFILES };
 
 export type PaperclipCloudConnectorEnvironment = "development" | "test" | "staging" | "production";
-export type PaperclipCloudConnectorOperation = "status" | "session" | "oauth-relay-session" | "claim" | "refresh" | "revoke" | "webhook-bind" | "event-lease" | "event-ack" | "github-app" | "slack-events" | "slack-forms" | "mcp-client-mirror" | "mcp-revocation-index" | "mcp-dot-subscription-authority";
+export type PaperclipCloudConnectorOperation = "status" | "session" | "oauth-relay-session" | "claim" | "refresh" | "revoke" | "webhook-bind" | "event-lease" | "event-ack" | "github-app" | "slack-events" | "slack-forms" | "photon-receiver" | "mcp-client-mirror" | "mcp-revocation-index" | "mcp-dot-subscription-authority";
 export type PaperclipCloudConnectorProfileId = GoogleWorkspaceConnectorProfileId | GitHubConnectorProfileId | AsanaConnectorProfileId | BufferConnectorProfileId | LinkedInConnectorProfileId | "slack.manager" | "github.bot" | "tailscale.tailnet";
-export type PaperclipCloudConnectorProvider = "google" | "github" | "asana" | "buffer" | "linkedin" | "slack" | "tailscale";
+export type PaperclipCloudConnectorProvider = "google" | "github" | "asana" | "buffer" | "linkedin" | "slack" | "imessage-photon" | "tailscale";
 type SealedEnvelopeProvider = PaperclipCloudConnectorProvider | "mcp";
 
 export type PaperclipCloudConnectorConfig = {
@@ -95,7 +95,7 @@ export type SealedConnectorEvents = {
   leaseId: string;
   events: Array<{
     id: string;
-    provider: "github" | "slack";
+    provider: "github" | "slack" | "imessage-photon";
     event: string;
     action: string | null;
     installationId: string | null;
@@ -106,7 +106,7 @@ export type SealedConnectorEvents = {
   }>;
 };
 
-type SealedEnvelopeProfileId = PaperclipCloudConnectorProfileId | "slack.events.v1" | "slack.form-open.v1" | "slack.callbacks.v1" | "mcp.oauth_relay";
+type SealedEnvelopeProfileId = PaperclipCloudConnectorProfileId | "slack.events.v1" | "slack.form-open.v1" | "slack.callbacks.v1" | "photon.events.v1" | "mcp.oauth_relay";
 
 type SealedEnvelope = {
   v: 1;
@@ -143,12 +143,14 @@ type ConnectorResponse = {
   state?: unknown;
   callbackUrl?: unknown;
   slackForm?: unknown;
+  photonReceiver?: unknown;
   enrollment?: unknown;
   retirement?: unknown;
   eventWakeVersion?: unknown;
 };
 
 const ENDPOINTS: Record<PaperclipCloudConnectorOperation, string> = {
+  "photon-receiver": "/v1/connector/photon-receiver",
   "mcp-client-mirror": "/v1/connector/mcp-client-mirror",
   "mcp-dot-subscription-authority": "/v1/connector/mcp-dot-subscription-authority",
   "mcp-revocation-index": "/v1/connector/mcp-revocation-index",
@@ -340,7 +342,7 @@ export function paperclipCloudConnectorConfigFromEnv(
   };
 }
 
-export function createPaperclipCloudConnector(input: {
+function createPaperclipCloudConnectorInternal(input: {
   config: PaperclipCloudConnectorConfig;
   request?: typeof fetch;
   now?: () => number;
@@ -524,6 +526,7 @@ export function createPaperclipCloudConnector(input: {
     profiles: PaperclipCloudConnectorProfileId[];
     mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
     confirmed: boolean;
+    transientFailure: boolean;
   }> {
     const generation = savedAnswerGeneration;
     const cacheGeneration = capabilityCacheGeneration;
@@ -544,6 +547,7 @@ export function createPaperclipCloudConnector(input: {
           profiles: lastKnownCapabilities.get(configKey) ?? [],
           mcpOAuthRelay: relay,
           confirmed: false,
+          transientFailure: true,
         };
       }
       // A rejection (for example a removed registration) is an answer: a
@@ -554,6 +558,7 @@ export function createPaperclipCloudConnector(input: {
         profiles: remember(lastKnownCapabilities, [], generation),
         mcpOAuthRelay: relay,
         confirmed: false,
+        transientFailure: false,
       };
     }
     if (response.active !== true || response.status !== "active" || !Array.isArray(response.profiles)) {
@@ -563,6 +568,7 @@ export function createPaperclipCloudConnector(input: {
         profiles: remember(lastKnownCapabilities, [], generation),
         mcpOAuthRelay: relay,
         confirmed: true,
+        transientFailure: false,
       };
     }
     const relay = remember(
@@ -577,6 +583,7 @@ export function createPaperclipCloudConnector(input: {
       ))], generation),
       mcpOAuthRelay: relay,
       confirmed: true,
+      transientFailure: false,
     };
   }
 
@@ -655,7 +662,8 @@ export function createPaperclipCloudConnector(input: {
         remember(lastKnownMcpOAuthRelay, null, generation);
         savedAnswerGeneration += 1;
         capabilityCacheGeneration += 1;
-        if (capabilityCache?.key === configKey) capabilityCache = null;
+        capabilityCache.delete(configKey);
+        capabilityInFlight.delete(configKey);
       }
       return status;
     };
@@ -679,7 +687,7 @@ export function createPaperclipCloudConnector(input: {
     throw new PaperclipCloudConnectorError("Paperclip Cloud connector returned an invalid instance status", "CONNECTOR_BAD_RESPONSE");
   }
 
-  return {
+  const connector = {
     instanceIdentity: () => Object.freeze({ instanceId: config.instanceId, environment: config.environment }),
     async syncMcpClientMirror(serialized: string): Promise<unknown> {
       const response = await call("mcp-client-mirror", {subject:"instance-client-metadata",companyId:"instance-client-metadata"}, {field:"binding",value:serialized});
@@ -700,6 +708,21 @@ export function createPaperclipCloudConnector(input: {
     async slackEventsAvailable() {
       const response = await call("status", { subject: "instance-capabilities", companyId: "instance-capabilities" });
       return response.active === true && response.slackEvents?.version === 1;
+    },
+    async photonReceiverAvailable(): Promise<boolean> {
+      const response = await call("status", { subject: "instance-capabilities", companyId: "instance-capabilities" });
+      if (response.active !== true || response.status !== "active" || (!Array.isArray(response.profiles) || !response.profiles.every(value => typeof value === "string"))) throw badEnvelope();
+      // Only a valid authenticated legacy status is positive lack of support.
+      // Unknown versions, malformed responses and rejected requests retain debt.
+      if (response.photonReceiver === undefined) return false;
+      if (!isRecord(response.photonReceiver) || response.photonReceiver.version !== 1) throw badEnvelope();
+      if (response.photonReceiver.enrollmentEnabled !== undefined && typeof response.photonReceiver.enrollmentEnabled !== "boolean") throw badEnvelope();
+      return response.photonReceiver.enrollmentEnabled !== false;
+    },
+    async photonReceiverOperation(values: { subject: string; companyId: string; operation: Record<string, unknown> }): Promise<unknown> {
+      const response = await call("photon-receiver", values, { field: "operation", value: JSON.stringify(values.operation) });
+      if (!isRecord(response.photonReceiver)) throw badEnvelope();
+      return response.photonReceiver;
     },
     async slackFormOperation(values: { subject: string; companyId: string; operation: Record<string, unknown> }) {
       const response = await call("slack-forms", values, { field: "operation", value: JSON.stringify(values.operation) });
@@ -937,6 +960,16 @@ export function createPaperclipCloudConnector(input: {
             event.payload = { slackEvent: delivery };
             }
           }
+          if (event.provider === "imessage-photon") {
+            const packet = event.payload.photonEvent;
+            if (!isRecord(packet) || typeof packet.bindingId !== "string" || packet.sealed === undefined) throw badEnvelope();
+            const sealed = parseEnvelope(packet.sealed, "events", "imessage-photon", "photon.events.v1");
+            const delivery = decryptEnvelope(sealed, sealKey, config.instanceId, config.environment, "imessage-photon", "photon.events.v1", []);
+            if (!isRecord(delivery) || delivery.version !== 1 || !isRecord(delivery.binding)
+              || delivery.binding.instanceId !== config.instanceId || delivery.binding.environment !== config.environment
+              || delivery.binding.bindingId !== packet.bindingId || delivery.acceptedAt !== event.createdAt) throw badEnvelope();
+            event.payload = { photonEvent: delivery };
+          }
           events.push(event);
         } catch {
           failedEventIds.push(event.id);
@@ -968,6 +1001,15 @@ export function createPaperclipCloudConnector(input: {
       return acknowledged;
     },
   };
+  return { connector, readStatusCapabilities };
+}
+
+export function createPaperclipCloudConnector(input: {
+  config: PaperclipCloudConnectorConfig;
+  request?: typeof fetch;
+  now?: () => number;
+}) {
+  return createPaperclipCloudConnectorInternal(input).connector;
 }
 
 function parseCloudHandoff(value: unknown): { kind: "paperclip_cloud"; session: string } | undefined {
@@ -993,11 +1035,15 @@ export type PaperclipCloudConnector = Omit<
   ReturnType<typeof createPaperclipCloudConnector>,
   | "instanceIdentity"
   | "slackFormOperation"
+  | "photonReceiverOperation"
+  | "photonReceiverAvailable"
   | "readCapabilities"
   | "mcpOAuthRelay"
 > & {
   readCapabilities?: ReturnType<typeof createPaperclipCloudConnector>["readCapabilities"];
   instanceIdentity?: () => Readonly<{ instanceId: string; environment: PaperclipCloudConnectorEnvironment }>;
+  photonReceiverOperation?: ReturnType<typeof createPaperclipCloudConnector>["photonReceiverOperation"];
+  photonReceiverAvailable?: ReturnType<typeof createPaperclipCloudConnector>["photonReceiverAvailable"];
   slackFormOperation?: ReturnType<typeof createPaperclipCloudConnector>["slackFormOperation"];
   mcpOAuthRelay?: PaperclipCloudMcpOAuthRelayClient;
 };
@@ -1035,30 +1081,86 @@ export function paperclipCloudConnectorConsentAllowed(profile: string): boolean 
   return !isGoogleWorkspaceConnectorProfileId(profile) || googleWorkspaceProfileWithinSubmittedScopes(profile);
 }
 
-let capabilityCache: {
-  key: string;
-  expiresAt: number;
+type CapabilityState = {
   profiles: PaperclipCloudConnectorProfileId[];
   mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
-} | null = null;
+};
+type CapabilityCacheEntry = CapabilityState & {
+  expiresAt: number;
+  staleUntil: number;
+  confirmed: boolean;
+};
+
+const capabilityCache = new Map<string, CapabilityCacheEntry>();
+const capabilityInFlight = new Map<string, Promise<CapabilityState>>();
 let capabilityCacheGeneration = 0;
+const CONFIRMED_CAPABILITIES_TTL_MS = 60_000;
+const CONFIRMED_CAPABILITIES_MAX_STALE_MS = 10 * 60_000;
 const UNCONFIRMED_CAPABILITIES_TTL_MS = 5_000;
+const CAPABILITY_CACHE_MAX_ENTRIES = 16;
 
 export function invalidatePaperclipCloudConnectorCapabilities(): void {
   capabilityCacheGeneration += 1;
-  capabilityCache = null;
+  capabilityCache.clear();
+  capabilityInFlight.clear();
   savedAnswerGeneration += 1;
   lastKnownCapabilities.clear();
   lastKnownMcpOAuthRelay.clear();
   lastKnownInstanceStatus.clear();
 }
 
+function refreshCapabilitiesForKey(
+  config: PaperclipCloudConnectorConfig,
+  key: string,
+): Promise<CapabilityState> {
+  const existing = capabilityInFlight.get(key);
+  if (existing) return existing;
+
+  const generation = capabilityCacheGeneration;
+  const promise = (async (): Promise<CapabilityState> => {
+    const { readStatusCapabilities } = createPaperclipCloudConnectorInternal({ config });
+    const { profiles, mcpOAuthRelay, confirmed, transientFailure } = await readStatusCapabilities();
+    const nowMs = Date.now();
+    // An unanswered check keeps its fallback only briefly, so the next gallery
+    // read soon asks Cloud again without sending one request per read to a
+    // broker that is already failing. If a confirmed entry is already within
+    // its stale-while-revalidate window, preserve that window across transient
+    // broker errors while backing off retries by UNCONFIRMED_CAPABILITIES_TTL_MS.
+    if (generation === capabilityCacheGeneration) {
+      const previous = capabilityCache.get(key);
+      const preserveConfirmedStaleWindow =
+        !confirmed && transientFailure && Boolean(previous?.confirmed) && previous!.staleUntil > nowMs;
+      if (capabilityCache.has(key)) capabilityCache.delete(key);
+      capabilityCache.set(key, {
+        expiresAt: nowMs + (confirmed ? CONFIRMED_CAPABILITIES_TTL_MS : UNCONFIRMED_CAPABILITIES_TTL_MS),
+        staleUntil: confirmed
+          ? nowMs + CONFIRMED_CAPABILITIES_TTL_MS + CONFIRMED_CAPABILITIES_MAX_STALE_MS
+          : preserveConfirmedStaleWindow
+            ? previous!.staleUntil
+            : nowMs + UNCONFIRMED_CAPABILITIES_TTL_MS,
+        confirmed: confirmed || preserveConfirmedStaleWindow,
+        profiles,
+        mcpOAuthRelay,
+      });
+      while (capabilityCache.size > CAPABILITY_CACHE_MAX_ENTRIES) {
+        const oldestKey = capabilityCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        capabilityCache.delete(oldestKey);
+      }
+    }
+    return { profiles, mcpOAuthRelay };
+  })().finally(() => {
+    if (capabilityInFlight.get(key) === promise) {
+      capabilityInFlight.delete(key);
+    }
+  });
+  capabilityInFlight.set(key, promise);
+  return promise;
+}
+
 async function paperclipCloudConnectorStateFromEnv(
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{
-  profiles: PaperclipCloudConnectorProfileId[];
-  mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
-}> {
+): Promise<CapabilityState> {
   let config: PaperclipCloudConnectorConfig | null;
   try {
     config = paperclipCloudConnectorConfigFromEnv(env);
@@ -1072,28 +1174,22 @@ async function paperclipCloudConnectorStateFromEnv(
   }
   if (!config) return { profiles: [], mcpOAuthRelay: null };
   const key = connectorConfigKey(config);
-  if (capabilityCache?.key === key && capabilityCache.expiresAt > Date.now()) {
+  const cached = capabilityCache.get(key);
+  const nowMs = Date.now();
+  if (cached && cached.expiresAt > nowMs) {
     return {
-      profiles: capabilityCache.profiles,
-      mcpOAuthRelay: capabilityCache.mcpOAuthRelay,
+      profiles: cached.profiles,
+      mcpOAuthRelay: cached.mcpOAuthRelay,
     };
   }
-  const generation = capabilityCacheGeneration;
-  const connector = createPaperclipCloudConnector({ config });
-  const { profiles, confirmed } = await connector.readCapabilities();
-  const mcpOAuthRelay = lastKnownMcpOAuthRelay.get(key) ?? null;
-  // An unanswered check keeps its fallback only briefly, so the next gallery
-  // read soon asks Cloud again without sending one request per read to a
-  // broker that is already failing.
-  if (generation === capabilityCacheGeneration) {
-    capabilityCache = {
-      key,
-      expiresAt: Date.now() + (confirmed ? 60_000 : UNCONFIRMED_CAPABILITIES_TTL_MS),
-      profiles,
-      mcpOAuthRelay,
+  if (cached && cached.confirmed && cached.staleUntil > nowMs) {
+    void refreshCapabilitiesForKey(config, key).catch(() => {});
+    return {
+      profiles: cached.profiles,
+      mcpOAuthRelay: cached.mcpOAuthRelay,
     };
   }
-  return { profiles, mcpOAuthRelay };
+  return await refreshCapabilitiesForKey(config, key);
 }
 
 export async function paperclipCloudConnectorCapabilitiesFromEnv(
@@ -1193,7 +1289,7 @@ function unsealEvents(
     if (parsed.v !== 1 || parsed.instanceId !== instanceId || parsed.environment !== environment
       || typeof parsed.leaseId !== "string" || !Array.isArray(parsed.events)) throw badEnvelope();
     for (const event of parsed.events) {
-      if (!isRecord(event) || typeof event.id !== "string" || !["github", "slack"].includes(event.provider)
+      if (!isRecord(event) || typeof event.id !== "string" || !["github", "slack", "imessage-photon"].includes(event.provider)
         || typeof event.event !== "string" || !isRecord(event.payload) || !Array.isArray(event.bindingIds)
         || !event.bindingIds.every((id) => typeof id === "string")) throw badEnvelope();
     }

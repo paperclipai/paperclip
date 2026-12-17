@@ -580,7 +580,7 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     const config = { ...saved.config };
     if (marker === "missing") delete config.sourceTemplateKey;
     else config.sourceTemplateKey = "fireflies";
-    await f.service.updateConnection(f.connected.connectionId, { config });
+    await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, f.connected.connectionId));
     await f.settings.updateExperimental({ enablePaperclipNotebook: false });
     const calls = f.fixture.requests.length, secretAccess = await db.select().from(secretAccessEvents);
     await expect(f.context("resources/list")).resolves.toEqual({ resources: [] });
@@ -641,7 +641,7 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     const config = { ...saved.config };
     delete config.sourceTemplateKey;
     if (marker === "relabelled") config.sourceTemplateKey = "custom-mcp";
-    await service.updateConnection(connected.connectionId, { config });
+    await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connected.connectionId));
     await settings.updateExperimental({ enablePaperclipNotebook: false });
     await expect(service.completeOAuthCallback({ state: new URL(start.authorizationUrl).searchParams.get("state")!,
       code: fixture.issueAuthorizationCode(start.authorizationUrl), iss: ISSUER, redirectUri: REDIRECT_URI, actor }))
@@ -746,7 +746,7 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     const saved = await service.getConnection(connected.connectionId, company.id);
     const config = { ...saved.config };
     delete config.sourceTemplateKey;
-    await service.updateConnection(connected.connectionId, { config });
+    await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connected.connectionId));
     const [currentGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grant!.id));
     await db.update(connectionGrants).set({ providerTenant: { ...currentGrant!.providerTenant, oauth: {
       ...currentGrant!.providerTenant?.oauth, accessTokenExpiresAt: new Date(0).toISOString(),
@@ -867,7 +867,6 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       const policy = toolAccessPolicyService(db);
       const entry = refreshed.catalog.find((item) => item.toolName === "fireflies_share_meeting")!;
       // Re-authentication must retain both Off and Ask first selections.
-      // Newly discovered tools still receive the normal connection defaults.
       availableTools.push({ name: "fixture_new_read", annotations: { readOnlyHint: true } });
       if (methodKey === "mcp-oauth") {
         const actor = { actorType: "user" as const, actorId: "board-user" };
@@ -879,12 +878,30 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
         });
         expect(reconnected.connection.id).toBe(connected.connectionId);
       }
-      await service.refreshCatalog(connected.connectionId, { actorType: "user", actorId: "board-user" });
+      const afterRefresh = await service.refreshCatalog(connected.connectionId, { actorType: "user", actorId: "board-user" });
+      const newEntry = afterRefresh.catalog.find((item) => item.toolName === "fixture_new_read");
+      expect(newEntry).toMatchObject({
+        status: "quarantined",
+        quarantineReason: "pending_review",
+        riskLevel: "write",
+      });
+      await expect(gateway.executeTestCall({ companyId: company.id, connectionId: connected.connectionId, agentId: agent!.id, userId: "board-user", toolName: "fixture_new_read", parameters: {} }))
+        .rejects.toMatchObject({ status: 404, reasonCode: "tool_not_found" });
+      await expect(policy.decide({ companyId: company.id, actor: { actorType: "agent", actorId: agent!.id, agentId: agent!.id }, request: { connectionId: connected.connectionId, catalogEntryId: entry.id, toolName: entry.toolName } }))
+        .resolves.toMatchObject({ allowed: false, decision: "require_approval" });
+      const offEntry = refreshed.catalog.find((item) => item.toolName === "fireflies_move_meeting")!;
+      await expect(policy.decide({ companyId: company.id, actor: { actorType: "agent", actorId: agent!.id, agentId: agent!.id }, request: { connectionId: connected.connectionId, catalogEntryId: offEntry.id, toolName: offEntry.toolName } }))
+        .resolves.toMatchObject({ allowed: false, decision: "deny" });
+      await service.finishGalleryAppConnection(company.id, connected.connectionId, {
+        enabledCatalogEntryIds: afterRefresh.catalog.filter((item) => item.toolName !== "fireflies_move_meeting").map((item) => item.id),
+        askFirstCatalogEntryIds: afterRefresh.catalog.filter((item) => item.toolName === "fireflies_share_meeting").map((item) => item.id),
+        reviewedCatalogEntryIds: [newEntry!.id],
+        access: { agentIds: [agent!.id] },
+      }, { actorType: "user", actorId: "board-user" });
       await expect(gateway.executeTestCall({ companyId: company.id, connectionId: connected.connectionId, agentId: agent!.id, userId: "board-user", toolName: "fixture_new_read", parameters: {} }))
         .resolves.toMatchObject({ decision: "allowed" });
       await expect(policy.decide({ companyId: company.id, actor: { actorType: "agent", actorId: agent!.id, agentId: agent!.id }, request: { connectionId: connected.connectionId, catalogEntryId: entry.id, toolName: entry.toolName } }))
         .resolves.toMatchObject({ allowed: false, decision: "require_approval" });
-      const offEntry = refreshed.catalog.find((item) => item.toolName === "fireflies_move_meeting")!;
       await expect(policy.decide({ companyId: company.id, actor: { actorType: "agent", actorId: agent!.id, agentId: agent!.id }, request: { connectionId: connected.connectionId, catalogEntryId: offEntry.id, toolName: offEntry.toolName } }))
         .resolves.toMatchObject({ allowed: false, decision: "deny" });
       await expect(gateway.executeTestCall({ companyId: randomUUID(), connectionId: connected.connectionId, agentId: agent!.id, userId: "board-user", toolName: names[0]!, parameters: {} })).rejects.toThrow();
@@ -4411,6 +4428,100 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
         .send({ link: MCP_URL, name: "Direct Despite Partial Cloud Config" })
         .expect(201);
       expect(new URL(directConnected.body.auth.startUrl as string).searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
+    });
+  });
+
+  describe("manual OAuth code / callback URL completion", () => {
+    it("completes custom MCP OAuth from a raw authorization code and active state", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      const fixture = installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: false, issParameterSupported: false });
+      const app = createRouteApp(db);
+
+      const started = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Circleback-like MCP" })
+        .expect(201);
+      const connectionId = started.body.connectionId as string;
+      const startUrl = started.body.auth.startUrl as string;
+      const state = new URL(startUrl).searchParams.get("state")!;
+      const code = fixture.issueAuthorizationCode(startUrl);
+      expect(state).toBeTruthy();
+
+      // Reject mismatched state without consuming the active state.
+      await request(app)
+        .post(`/api/tools/oauth/${connectionId}/complete-code`)
+        .send({
+          input: `${REDIRECT_URI}?code=${encodeURIComponent(code)}&state=different-state`,
+          state,
+        })
+        .expect(400);
+
+      // Complete with raw authorization code + active state.
+      const completed = await request(app)
+        .post(`/api/tools/oauth/${connectionId}/complete-code`)
+        .send({
+          input: code,
+          state,
+        })
+        .expect(200);
+
+      expect(completed.body.connection.id).toBe(connectionId);
+      expect(completed.body.connection.status).toBe("active");
+      expect(completed.body.catalog.length).toBeGreaterThanOrEqual(2);
+
+      const events = await db
+        .select()
+        .from(activityLog)
+        .where(and(eq(activityLog.companyId, company.id), eq(activityLog.entityId, connectionId)));
+      expect(
+        events.some(
+          (event) =>
+            event.action === "tool_app.oauth_connected"
+            && (event.details as Record<string, unknown> | null)?.completionMode === "manual_code",
+        ),
+      ).toBe(true);
+    });
+
+    it("preserves OAuth state when RFC 9207 iss is missing from a raw code, then succeeds with full callback URL", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      const fixture = installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: false, issParameterSupported: true });
+      const app = createRouteApp(db);
+
+      const started = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Notion-like MCP" })
+        .expect(201);
+      const connectionId = started.body.connectionId as string;
+      const startUrl = started.body.auth.startUrl as string;
+      const state = new URL(startUrl).searchParams.get("state")!;
+      const code = fixture.issueAuthorizationCode(startUrl);
+
+      // Raw code without iss is rejected cleanly before consuming state.
+      const missingIss = await request(app)
+        .post(`/api/tools/oauth/${connectionId}/complete-code`)
+        .send({
+          input: code,
+          state,
+        })
+        .expect(400);
+      expect(missingIss.body).toMatchObject({
+        details: { code: "oauth_issuer_missing" },
+      });
+
+      // Pasting the full callback URL (with iss) succeeds on the same state.
+      const completed = await request(app)
+        .post(`/api/tools/oauth/${connectionId}/complete-code`)
+        .send({
+          input: `${REDIRECT_URI}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(ISSUER)}`,
+          state,
+        })
+        .expect(200);
+
+      expect(completed.body.connection.id).toBe(connectionId);
+      expect(completed.body.connection.status).toBe("active");
+      expect(completed.body.catalog.length).toBeGreaterThanOrEqual(2);
     });
   });
 });
