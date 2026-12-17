@@ -21,6 +21,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { PageSkeleton } from "../../components/PageSkeleton";
 import { InlineBanner } from "../../components/InlineBanner";
+import { QueryErrorState, useQueryView } from "../../components/QueryView";
 import {
   applyAgentSkillSnapshot,
   isReadOnlyUnmanagedSkillEntry,
@@ -123,7 +124,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     refetchOnWindowFocus: false,
   });
 
-  const { data: serverSearchMatches } = useQuery({
+  const serverSearchQuery = useQuery({
     queryKey: [
       ...queryKeys.companySkills.list(companyId ?? ""),
       "list",
@@ -139,10 +140,11 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+  const serverSearchView = useQueryView(serverSearchQuery);
 
   const serverMatchedSkillKeys = useMemo(
-    () => new Set((serverSearchMatches ?? []).map((skill) => skill.key)),
-    [serverSearchMatches],
+    () => new Set((serverSearchQuery.data ?? []).map((skill) => skill.key)),
+    [serverSearchQuery.data],
   );
 
   // Beta skills experimental flag — gates the per-agent release picker entirely.
@@ -527,6 +529,16 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
             </Button>
           </div>
         </div>
+
+        {debouncedSearch && trimmedSearch === debouncedSearch && serverSearchView.kind === "error" ? (
+          <QueryErrorState
+            size="inline"
+            error={serverSearchQuery.error}
+            action="search full skill descriptions"
+            onRetry={serverSearchView.retry}
+            retrying={serverSearchView.isFetching}
+          />
+        ) : null}
 
         {syncSkills.isError ? ( // query-error-ok: syncSkills is a save mutation result; copy rendered from the mutation error below
           syncLimitExceeded ? (

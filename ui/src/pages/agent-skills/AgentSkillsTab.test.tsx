@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { AnchorHTMLAttributes, ReactNode } from "react";
+import { Profiler, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -556,48 +556,82 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
     expect(container.textContent).toContain("Skill 1");
   });
 
-  it("queries server search with ?view=list&q= so truncated descriptions still match", async () => {
+  it("searches full descriptions via ?view=list&q on a 240-skill library, surfaces search errors with retry, and bounds render commits", async () => {
     const agent = makeAgent("paperclip_runner");
-    const library = makeLibrarySkills(2);
-    const tailSkill = library[1]!;
+    const totalSkills = 240;
+    const targetIndex = 187;
+    const tailNeedle = "tailneedle-187";
+    const library = makeLibrarySkills(totalSkills);
+    const tailSkill = library[targetIndex]!;
+    let failFirstSearch = true;
+    let searchCalls = 0;
     const getSpy = vi.spyOn(api, "get").mockImplementation(async (path: string) => {
-      if (path === "/companies/company-1/skills?view=list&q=tailneedle") {
+      if (path === `/companies/company-1/skills?view=list&q=${tailNeedle}`) {
+        searchCalls += 1;
+        if (failFirstSearch) {
+          failFirstSearch = false;
+          throw new ApiError("Search backend temporarily unavailable", 500, {
+            error: "Search backend temporarily unavailable",
+          });
+        }
         return [tailSkill];
       }
       return library;
     });
-    mockAgentsApi.skills.mockResolvedValue(makeSnapshot([library[0]!.key]));
+    mockAgentsApi.skills.mockResolvedValue(
+      makeSnapshot(library.slice(0, 8).map((skill) => skill.key)),
+    );
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
 
+    let profilerCommits = 0;
     flushSync(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
           <TooltipProvider>
-            <AgentSkillsTab agent={agent} companyId="company-1" />
+            <Profiler id="agent-skills-tab" onRender={() => { profilerCommits += 1; }}>
+              <AgentSkillsTab agent={agent} companyId="company-1" />
+            </Profiler>
           </TooltipProvider>
         </QueryClientProvider>,
       );
     });
     await flushReact();
 
+    const commitsAfterInitialLoad = profilerCommits;
     const input = container.querySelector('input[aria-label="Search skills"]') as HTMLInputElement | null;
     expect(input).toBeTruthy();
 
     const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
     flushSync(() => {
-      valueSetter?.call(input, "tailneedle");
+      valueSetter?.call(input, tailNeedle);
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await new Promise((resolve) => window.setTimeout(resolve, 250));
     await flushReact();
 
+    expect(searchCalls).toBe(1);
+    expect(container.textContent).toContain("Search backend temporarily unavailable");
+
+    const retryButton = [...container.querySelectorAll("button")].find((button) =>
+      /retry|try again/i.test(button.textContent ?? ""),
+    );
+    expect(retryButton).toBeTruthy();
+
+    flushSync(() => {
+      retryButton!.click();
+    });
+    await flushReact();
+
+    expect(searchCalls).toBe(2);
     expect(getSpy).toHaveBeenCalledWith(
-      "/companies/company-1/skills?view=list&q=tailneedle",
+      `/companies/company-1/skills?view=list&q=${tailNeedle}`,
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-    expect(container.textContent).toContain("Skill 2");
+    expect(container.textContent).toContain(`Skill ${targetIndex + 1}`);
+    expect(container.textContent).not.toContain("Search backend temporarily unavailable");
+    expect(profilerCommits - commitsAfterInitialLoad).toBeLessThanOrEqual(12);
   });
 });
