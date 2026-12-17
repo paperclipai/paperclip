@@ -966,8 +966,12 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     const seed = await seedCompany(runLogs);
     const [issue] = await db.insert(issues).values({ companyId: seed.company.id, title: "Decision view scrub" }).returning();
     await db.update(heartbeatRuns).set({ sessionIdAfter: "tainted-decision-session" }).where(eq(heartbeatRuns.id, seed.settledRun.id));
+    const lowContinuationId = `00000000-${randomUUID().slice(9)}`;
+    const continuationLogRef = `${seed.company.id}/continuation.ndjson`;
+    runLogs.logs.set(continuationLogRef, SECRET);
     const [continuationRun, interactionOnlyRun] = await db.insert(heartbeatRuns).values([
       {
+        id: lowContinuationId,
         companyId: seed.company.id,
         agentId: seed.agent.id,
         issueId: issue!.id,
@@ -975,6 +979,10 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
         finishedAt: new Date(Date.now() - 30_000),
         sessionIdBefore: "tainted-decision-session",
         sessionIdAfter: "tainted-decision-session",
+        logStore: "local_file",
+        logRef: continuationLogRef,
+        stdoutExcerpt: SECRET,
+        resultJson: { summary: SECRET },
       },
       {
         companyId: seed.company.id,
@@ -1140,7 +1148,7 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
       },
     ]).returning();
 
-    const [suggestTasksCard, suggestRoutineCard, checkboxCard] = await db.insert(issueThreadInteractions).values([
+    const [suggestTasksCard, suggestRoutineCard, checkboxCard, dashboardChangesCard] = await db.insert(issueThreadInteractions).values([
       {
         companyId: seed.company.id,
         issueId: issue!.id,
@@ -1153,7 +1161,7 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
           version: 1,
           tasks: [
             {
-              clientKey: "task-1",
+              clientKey: `key-${SECRET}`,
               title: `Draft ${SECRET}`,
               description: `Body ${SECRET}`,
               initialPlan: `Full confidential plan: ${SECRET}`,
@@ -1172,7 +1180,7 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
           rejectionReason: `Reject ${SECRET}`,
           createdTasks: [
             {
-              clientKey: "task-1",
+              clientKey: `key-${SECRET}`,
               issueId: issue!.id,
               identifier: "TST-1",
               title: `Created ${SECRET}`,
@@ -1217,21 +1225,87 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
           version: 1,
           prompt: `Confirm ${SECRET}`,
           detailsMarkdown: `Details ${SECRET}`,
-          options: [{ id: "opt-1", label: `Option ${SECRET}`, description: `Desc ${SECRET}` }],
-          defaultSelectedOptionIds: ["opt-1"],
+          options: [{ id: `opt-${SECRET}`, label: `Option ${SECRET}`, description: `Desc ${SECRET}` }],
+          defaultSelectedOptionIds: [`opt-${SECRET}`],
           minSelected: 0,
         } as never,
         result: {
           version: 1,
           outcome: "accepted",
           reason: `Reason ${SECRET}`,
-          selectedOptionIds: ["opt-1"],
+          selectedOptionIds: [`opt-${SECRET}`],
+        } as never,
+      },
+      {
+        companyId: seed.company.id,
+        issueId: issue!.id,
+        kind: "propose_dashboard_changes",
+        status: "resolved",
+        sourceRunId: continuationRun!.id,
+        payload: {
+          version: 1,
+          ownerUserId: "board-user",
+          mode: "edit",
+          message: `Dashboard ${SECRET}`,
+          changes: [
+            {
+              index: 0,
+              op: "add_area",
+              reason: `Why ${SECRET}`,
+              dependsOn: [],
+              groupAreaId: null,
+              groupRef: `secret-ref-${SECRET}`,
+              groupName: `Area ${SECRET}`,
+              name: `Area ${SECRET}`,
+              fromName: null,
+              responsibilityId: null,
+              sentence: null,
+              fromSentence: null,
+              fromAreaId: null,
+              fromAreaName: null,
+              lettingGo: [],
+              sharedWith: 0,
+            },
+            {
+              index: 1,
+              op: "add_responsibility",
+              reason: `Why ${SECRET}`,
+              dependsOn: [0],
+              groupAreaId: null,
+              groupRef: `secret-ref-${SECRET}`,
+              groupName: `Area ${SECRET}`,
+              name: null,
+              fromName: null,
+              responsibilityId: null,
+              sentence: `Own ${SECRET}`,
+              fromSentence: null,
+              fromAreaId: null,
+              fromAreaName: null,
+              lettingGo: [],
+              sharedWith: 0,
+            },
+          ],
+        } as never,
+        result: {
+          version: 1,
+          outcome: "accepted",
+          reason: `Result ${SECRET}`,
+          summary: `Summary ${SECRET}`,
         } as never,
       },
     ]).returning();
 
     const { deletion } = await service.request(seed.connection, { actorType: "user", actorId: "board-user" });
     await service.process(deletion.id, new AbortController().signal);
+
+    const [cleanedContinuation] = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, continuationRun!.id));
+    expect(cleanedContinuation!.logRef).toBeNull();
+    expect(cleanedContinuation!.stdoutExcerpt).toBeNull();
+    expect(JSON.stringify(cleanedContinuation!.resultJson)).not.toContain(SECRET);
+    expect(runLogs.logs.has(continuationLogRef)).toBe(false);
 
     const rowsById = new Map(
       (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue!.id)))
@@ -1245,6 +1319,7 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
       suggestTasksCard!.id,
       suggestRoutineCard!.id,
       checkboxCard!.id,
+      dashboardChangesCard!.id,
     ];
     for (const taintedId of allTaintedIds) {
       const row = rowsById.get(taintedId)!;
@@ -1264,7 +1339,7 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     expect(JSON.stringify(untaintedRow.payload)).toContain(SECRET);
 
     const hydrated = await issueThreadInteractionService(db).listForIssue(issue!.id);
-    expect(hydrated).toHaveLength(8);
+    expect(hydrated).toHaveLength(9);
     const hydratedDecision = hydrated.find((item) => item.id === decisionView!.id)!;
     expect(hydratedDecision.kind).toBe("request_decision_view");
     if (hydratedDecision.kind === "request_decision_view") {
@@ -1278,9 +1353,17 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     expect(hydratedTasks.kind).toBe("suggest_tasks");
     if (hydratedTasks.kind === "suggest_tasks") {
       expect(hydratedTasks.payload.tasks[0]!.initialPlan).toBeNull();
+      expect(hydratedTasks.payload.tasks[0]!.clientKey).toMatch(/^task-[0-9a-f]{12}$/);
+      expect(hydratedTasks.result?.createdTasks?.[0]?.clientKey).toBe(hydratedTasks.payload.tasks[0]!.clientKey);
       expect(hydratedTasks.payload.tasks[0]!.requiredQualityReview?.deliverables).toEqual([
-        { key: "board-brief", label: DELETED_TEXT },
+        { key: expect.stringMatching(/^item-[0-9a-f]{12}$/), label: DELETED_TEXT },
       ]);
+    }
+    const hydratedDashboard = hydrated.find((item) => item.id === dashboardChangesCard!.id)!;
+    expect(hydratedDashboard.kind).toBe("propose_dashboard_changes");
+    if (hydratedDashboard.kind === "propose_dashboard_changes") {
+      expect(hydratedDashboard.payload.changes[0]!.groupRef).toMatch(/^area-[0-9a-f]{12}$/);
+      expect(hydratedDashboard.payload.changes[1]!.groupRef).toBe(hydratedDashboard.payload.changes[0]!.groupRef);
     }
     const hydratedRoutine = hydrated.find((item) => item.id === suggestRoutineCard!.id)!;
     expect(hydratedRoutine.kind).toBe("suggest_routine");
@@ -1332,13 +1415,43 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
       .where(eq(heartbeatRuns.id, runningContinuation!.id));
     expect(afterSessionForget!.sessionIdBefore).toBeNull();
     expect(afterSessionForget!.sessionIdAfter).toBeNull();
+    expect((await service.storedContent(seed.connection)).stored).toMatchObject({
+      runs: 1,
+      runsInProgress: 1,
+    });
+
+    const [chainedContinuation] = await db.insert(heartbeatRuns).values({
+      companyId: seed.company.id,
+      agentId: seed.agent.id,
+      issueId: issue!.id,
+      status: "running",
+      sessionIdBefore: "live-continuation-session-2",
+    }).returning();
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: new Date(), sessionIdAfter: "live-continuation-session-2" })
+      .where(eq(heartbeatRuns.id, runningContinuation!.id));
+    await db
+      .update(toolConnectionContentDeletions)
+      .set({ notBefore: new Date(Date.now() - 1_000) })
+      .where(eq(toolConnectionContentDeletions.id, deletion.id));
+
+    const restarted = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    await restarted.process(deletion.id, new AbortController().signal);
+    await restarted.process(deletion.id, new AbortController().signal);
+
+    const [stillWaitingForChained] = await db
+      .select()
+      .from(toolConnectionContentDeletions)
+      .where(eq(toolConnectionContentDeletions.id, deletion.id));
+    expect(stillWaitingForChained!.status).toBe("pending");
 
     const [lateCard] = await db.insert(issueThreadInteractions).values({
       companyId: seed.company.id,
       issueId: issue!.id,
       kind: "request_decision_view",
       status: "pending",
-      sourceRunId: runningContinuation!.id,
+      sourceRunId: chainedContinuation!.id,
       title: `Late ${SECRET}`,
       payload: {
         version: 1,
@@ -1351,13 +1464,12 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     await db
       .update(heartbeatRuns)
       .set({ status: "succeeded", finishedAt: new Date() })
-      .where(eq(heartbeatRuns.id, runningContinuation!.id));
+      .where(eq(heartbeatRuns.id, chainedContinuation!.id));
     await db
       .update(toolConnectionContentDeletions)
       .set({ notBefore: new Date(Date.now() - 1_000) })
       .where(eq(toolConnectionContentDeletions.id, deletion.id));
 
-    const restarted = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
     await restarted.process(deletion.id, new AbortController().signal);
     await restarted.process(deletion.id, new AbortController().signal);
 

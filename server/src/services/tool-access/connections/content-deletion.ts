@@ -177,6 +177,9 @@ export function runUsedToolsSql(companyId: string): SQL {
 export function runsWithStoredContentSql(scope: Scope): SQL {
   const resultText = sql.join(RESULT_TEXT_KEYS.map((key) =>
     sql.raw(`jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.**.${key} ? (@.type() == "string" && @ != "" && @ != "${DELETED_TEXT}")')`)), sql` or `);
+  const taintedContinuationSql = scope.connectionId
+    ? taintedContinuationForConnectionSql(scope.connectionId)
+    : taintedContinuationForIssueSql(scope.issueId);
   const inScope = scope.connectionId && scope.cutoff
     ? runsCallingConnectionSql({ ...scope, connectionId: scope.connectionId, cutoff: scope.cutoff })
     : sql`((${heartbeatRuns.id} = any(${uuidList(scope.runIds)}) and ${runUsedToolsSql(scope.companyId)}) or ${taintedContinuationForIssueSql(scope.issueId)})`;
@@ -190,6 +193,7 @@ export function runsWithStoredContentSql(scope: Scope): SQL {
       or ${heartbeatRuns.stdoutExcerpt} is not null or ${heartbeatRuns.stderrExcerpt} is not null
       or ${resultText}
       or ${answerCopiesRemainSql}
+      or (${taintedContinuationSql} and not coalesce(${heartbeatRuns.resultJson} ? ${RUN_CONTENT_DELETED_MARKER}, false))
       or ${runCopiesRemainSql({ id: sql`${heartbeatRuns.id}`, companyId: sql`${heartbeatRuns.companyId}`, issueId: sql`${heartbeatRuns.issueId}`, error: sql`${heartbeatRuns.error}` })}
       or ${runInteractionsRemainSql(sql`${heartbeatRuns.id}`, sql`${heartbeatRuns.companyId}`)}
       or exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
@@ -661,8 +665,19 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)));
     await forgetRunInTrainingExamples(tx, companyId, run);
     await forgetRunCopies(tx, companyId, run, row);
-    const { unsettledContinuationCount } = await forgetRunInteractions(tx, scope, run, row, deletedAt);
+    const { unsettledContinuationCount, newlyMarkedSettledRunIds } = await forgetRunInteractions(
+      tx,
+      scope,
+      run,
+      row,
+      deletedAt,
+    );
     progress.counts.runsInProgress += unsettledContinuationCount;
+    for (const continuationRunId of newlyMarkedSettledRunIds) {
+      if (!progress.pendingRuns.includes(continuationRunId)) {
+        progress.pendingRuns.push(continuationRunId);
+      }
+    }
     if (await forgetRunSessions(tx, companyId, run.id, row)) run.changed = true;
   }
 
