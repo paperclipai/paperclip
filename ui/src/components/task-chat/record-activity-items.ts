@@ -33,6 +33,7 @@ export const RECORD_ACTIVITY_ACTIONS = new Set([
   "record.document_updated",
   "record.attachment_uploaded",
   "record.relations_linked",
+  "record.relations_unlinked",
 ]);
 
 export interface RecordActivityReceipt {
@@ -89,6 +90,11 @@ export type TaskChatRecordActivityPresentation =
     }
   | {
       variant: "redacted";
+      notice: ChatRecordEdgeNotice;
+    }
+  | {
+      variant: "error";
+      recordIds: string[];
       notice: ChatRecordEdgeNotice;
     };
 
@@ -551,9 +557,20 @@ export function extractRecordActivityReceipts(
       fields: Array.isArray(details.fields)
         ? details.fields.filter((f): f is string => typeof f === "string")
         : [],
-      propertyKeys: Array.isArray(details.propertyKeys)
-        ? details.propertyKeys.filter((k): k is string => typeof k === "string")
-        : [],
+      propertyKeys: (() => {
+        const keys = Array.isArray(details.propertyKeys)
+          ? details.propertyKeys.filter((k): k is string => typeof k === "string")
+          : [];
+        if (
+          (event.action === "record.relations_linked" ||
+            event.action === "record.relations_unlinked") &&
+          typeof details.column === "string" &&
+          !keys.includes(details.column)
+        ) {
+          keys.push(details.column);
+        }
+        return keys;
+      })(),
       generation: typeof details.generation === "number" ? details.generation : null,
       archived,
       archivedChange,
@@ -646,13 +663,21 @@ function mergeBurstByRecord(burst: readonly RecordActivityReceipt[]): MergedReco
  * Pure mapper turning raw `record.*` activity events + authorized record/database
  * reads into rich chat thread items (matching `projectCreatedItems` / `skillCreatedItems`).
  */
+export interface BuildRecordActivityOptions {
+  failedRecordErrors?: ReadonlyMap<string, string>;
+  omittedRecordIds?: ReadonlySet<string>;
+}
+
 export function buildRecordActivityItems(
   events: readonly ActivityEvent[],
   recordsById: ReadonlyMap<string, CompanyRecordDetail>,
   databasesById: ReadonlyMap<string, RecordDatabaseDetail>,
   redactedRecordIds: ReadonlySet<string> = new Set(),
   redactedDatabaseIds: ReadonlySet<string> = new Set(),
+  options?: BuildRecordActivityOptions,
 ): TaskChatRecordActivityItem[] {
+  const failedRecordErrors = options?.failedRecordErrors;
+  const omittedRecordIds = options?.omittedRecordIds;
   const receipts = extractRecordActivityReceipts(events);
   const bursts = groupReceiptsIntoBursts(receipts);
   const items: TaskChatRecordActivityItem[] = [];
@@ -711,11 +736,58 @@ export function buildRecordActivityItems(
       continue;
     }
 
-    // Still loading — wait until at least one record resolves so we don't flash broken cards.
-    if (hydrated.length === 0) continue;
+    if (hydrated.length === 0) {
+      const failedEntries: MergedRecordMutation[] = [];
+      const omittedEntries: MergedRecordMutation[] = [];
+      let pendingCount = 0;
+      for (const entry of nonRedacted) {
+        if (failedRecordErrors?.has(entry.recordId)) {
+          failedEntries.push(entry);
+        } else if (omittedRecordIds?.has(entry.recordId)) {
+          omittedEntries.push(entry);
+        } else {
+          pendingCount += 1;
+        }
+      }
 
-    // 1. All archived -> CleanupArchiveCard
-    if (nonRedacted.every((entry) => entry.mutation === "archived")) {
+      // Still loading — wait until in-flight record reads settle before showing
+      // an error or fallback summary.
+      if (pendingCount > 0) continue;
+
+      if (failedEntries.length > 0) {
+        const firstEntry = failedEntries[0]!;
+        const db = firstEntry.databaseId ? databasesById.get(firstEntry.databaseId) : undefined;
+        const dbPath = db?.path ?? firstEntry.databasePath ?? "records";
+        const firstError = failedRecordErrors?.get(firstEntry.recordId);
+        items.push({
+          id: burstKey,
+          kind: "record_activity",
+          timestamp: latestTimestamp,
+          presentation: {
+            variant: "error",
+            recordIds: failedEntries.map((entry) => entry.recordId),
+            notice: {
+              kind: "error",
+              databasePath: dbPath,
+              message:
+                failedEntries.length === 1
+                  ? "Couldn’t load record"
+                  : `Couldn’t load ${failedEntries.length} records`,
+              detail:
+                firstError && firstError.trim().length > 0
+                  ? firstError
+                  : "A network or server error prevented loading this record. Try again.",
+            },
+          },
+        });
+        continue;
+      }
+
+      if (omittedEntries.length === 0) continue;
+    }
+
+    // 1. All archived -> CleanupArchiveCard (requires hydrated items)
+    if (hydrated.length > 0 && nonRedacted.every((entry) => entry.mutation === "archived")) {
       items.push({
         id: burstKey,
         kind: "record_activity",
@@ -875,13 +947,22 @@ export function buildRecordActivityItems(
         };
       });
 
+    const allCreated = nonRedacted.every((entry) => entry.mutation === "created");
+    const allArchived = nonRedacted.every((entry) => entry.mutation === "archived");
+    const verb = allCreated ? "Created" : allArchived ? "Archived" : "Updated";
+    const recordNoun = nonRedacted.length === 1 ? "record" : "records";
+    const scopeSuffix =
+      groups.length === 1
+        ? `in ${groups[0]!.database.name}`
+        : `across ${groups.length} databases`;
+
     items.push({
       id: burstKey,
       kind: "record_activity",
       timestamp: latestTimestamp,
       presentation: {
         variant: "bulk",
-        headline: `Updated ${nonRedacted.length} records across ${groups.length} ${groups.length === 1 ? "database" : "databases"}`,
+        headline: `${verb} ${nonRedacted.length} ${recordNoun} ${scopeSuffix}`,
         groups,
       },
     });

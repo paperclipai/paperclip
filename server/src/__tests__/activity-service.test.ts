@@ -1023,6 +1023,16 @@ describeEmbeddedPostgres("activity service", () => {
           createdAt: new Date("2026-12-04T10:02:30Z"),
         },
         {
+          companyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "record.relations_unlinked",
+          entityType: "record",
+          entityId: randomUUID(),
+          details: { sourceIssueId: issueId, databasePath: "marketing/campaigns", column: "campaign" },
+          createdAt: new Date("2026-12-04T10:02:45Z"),
+        },
+        {
           companyId: otherCompanyId,
           actorType: "agent",
           actorId: randomUUID(),
@@ -1049,6 +1059,7 @@ describeEmbeddedPostgres("activity service", () => {
       const inferred = await service.forIssue(issueId);
       const batched = await service.forIssues(companyId, [issueId]);
       expect(scoped.map((row) => row.action)).toEqual([
+        "record.relations_unlinked",
         "record.created",
         "company.skill_created",
         "project.created",

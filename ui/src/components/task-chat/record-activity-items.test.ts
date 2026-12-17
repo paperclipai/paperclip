@@ -620,4 +620,67 @@ describe("record-activity-items", () => {
       );
     }
   });
+
+  it("renders an updated card with relation diff for record.relations_unlinked", () => {
+    const baseDb = dbs.get(DB_DELIVERABLES_ID)!;
+    const dbWithRelation: RecordDatabaseDetail = {
+      ...baseDb,
+      columns: [
+        ...baseDb.columns,
+        {
+          id: "col-rel-campaign",
+          companyId: "co-1",
+          databaseId: DB_DELIVERABLES_ID,
+          key: "campaign",
+          name: "Campaign",
+          description: null,
+          kind: "relation",
+          required: false,
+          position: 3,
+          config: {},
+          relationTargetDatabaseId: DB_CAMPAIGNS_ID,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: true,
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+    };
+    const rec = makeRecord({
+      id: "rec-unlinked-1",
+      title: "Unlinked Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+      relationsByColumnId: { "col-rel-campaign": [] },
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-unlink-1",
+          action: "record.relations_unlinked",
+          entityId: rec.id,
+          details: {
+            databaseId: DB_DELIVERABLES_ID,
+            databasePath: "marketing/deliverables",
+            column: "campaign",
+            targetCount: 1,
+          },
+        }),
+      ],
+      new Map([[rec.id, rec]]),
+      new Map([[DB_DELIVERABLES_ID, dbWithRelation]]),
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("updated");
+    if (items[0]?.presentation.variant === "updated") {
+      expect(items[0].presentation.diffs).toEqual([
+        {
+          key: "campaign",
+          label: "Campaign",
+          kind: "relation",
+          after: { text: "Cleared" },
+        },
+      ]);
+    }
+  });
 });

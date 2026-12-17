@@ -752,6 +752,7 @@ export function activityService(db: Db) {
               "record.document_updated",
               "record.attachment_uploaded",
               "record.relations_linked",
+              "record.relations_unlinked",
             ]),
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
           ),

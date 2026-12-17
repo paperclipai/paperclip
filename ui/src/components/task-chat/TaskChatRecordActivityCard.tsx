@@ -23,7 +23,24 @@ export function TaskChatRecordActivityCard({
   const queryClient = useQueryClient();
   const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set());
   const [errorsById, setErrorsById] = useState<Record<string, string>>({});
+  const [retryingLoad, setRetryingLoad] = useState(false);
   const { presentation } = item;
+
+  const handleRetryLoad = async (recordIds: readonly string[]) => {
+    if (!companyId || recordIds.length === 0 || retryingLoad) return;
+    setRetryingLoad(true);
+    try {
+      await Promise.all(
+        recordIds.map((recordId) =>
+          queryClient.refetchQueries({
+            queryKey: queryKeys.records.detail(companyId, recordId),
+          }),
+        ),
+      );
+    } finally {
+      setRetryingLoad(false);
+    }
+  };
 
   const handleToggleRestore = async (recordId: string, restore: boolean) => {
     if (!companyId) return;
@@ -99,5 +116,13 @@ export function TaskChatRecordActivityCard({
       );
     case "redacted":
       return <RecordEdgeNoticeCard notice={presentation.notice} />;
+    case "error":
+      return (
+        <RecordEdgeNoticeCard
+          notice={presentation.notice}
+          retrying={retryingLoad}
+          onRetry={companyId ? () => void handleRetryLoad(presentation.recordIds) : undefined}
+        />
+      );
   }
 }

@@ -708,23 +708,29 @@ export function CleanupArchiveCard({
 
 export function RecordEdgeNoticeCard({
   notice,
+  onRetry,
+  retrying = false,
 }: {
   notice: ChatRecordEdgeNotice;
+  onRetry?: () => void;
+  retrying?: boolean;
 }) {
   const isConflict = notice.kind === "conflict";
+  const isError = notice.kind === "error";
+  const isDestructive = isConflict || isError;
   return (
     <article
       data-testid={`chat-record-edge-${notice.kind}`}
       className={cn(
         "w-full min-w-0 rounded-lg border px-3 py-2.5 text-xs sm:px-4 sm:py-3",
-        isConflict
+        isDestructive
           ? "border-destructive/30 bg-destructive/10 text-foreground"
           : "border-border bg-muted/35 text-foreground",
       )}
     >
       <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start">
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
-          {isConflict ? (
+          {isDestructive ? (
             <AlertTriangle
               className="mt-0.5 size-4 shrink-0 text-destructive"
               aria-hidden="true"
@@ -773,6 +779,17 @@ export function RecordEdgeNoticeCard({
               View latest
               <ArrowUpRight className="size-3.5" aria-hidden="true" />
             </Link>
+          </Button>
+        ) : isError && onRetry ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="self-start sm:shrink-0"
+            disabled={retrying}
+            onClick={onRetry}
+          >
+            {retrying ? "Retrying…" : "Retry"}
           </Button>
         ) : null}
       </div>

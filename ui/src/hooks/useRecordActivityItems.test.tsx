@@ -351,7 +351,7 @@ describe("useRecordActivityItems", () => {
     expect(latestBulkItems[0]?.presentation.variant).toBe("bulk");
     if (latestBulkItems[0]?.presentation.variant === "bulk") {
       expect(latestBulkItems[0].presentation.headline).toBe(
-        "Updated 45 records across 2 databases",
+        "Created 45 records across 2 databases",
       );
       expect(latestBulkItems[0].presentation.groups).toHaveLength(2);
       const groupA = latestBulkItems[0].presentation.groups.find((g) => g.id === DATABASE.id);
@@ -439,5 +439,83 @@ describe("useRecordActivityItems", () => {
     expect(latestItems).toHaveLength(1);
     expect(latestItems[0]?.presentation.variant).toBe("redacted");
     expect(JSON.stringify(latestItems)).not.toContain("Secret Cached Title");
+  });
+
+  it("emits an inline error card when a record fetch fails with a non-403/404 server error", async () => {
+    const event = makeEvent("evt-server-err", "rec-server-err", 100);
+    vi.mocked(recordsApi.getRecord).mockRejectedValue(
+      new ApiError("Service Unavailable", 503, { error: "Service Unavailable" }),
+    );
+    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([event], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+    if (latestItems[0]?.presentation.variant === "error") {
+      expect(latestItems[0].presentation.recordIds).toEqual(["rec-server-err"]);
+      expect(latestItems[0].presentation.notice.kind).toBe("error");
+      expect(latestItems[0].presentation.notice.message).toBe("Couldn’t load record");
+    }
+  });
+
+  it("keeps earlier run bursts visible as receipt summaries when later runs exceed the 40-record fetch cap", async () => {
+    const earlierEvent: ActivityEvent = {
+      ...makeEvent("evt-early-1", "rec-early-1", 0),
+      runId: "run-early",
+    };
+    const laterEvents: ActivityEvent[] = Array.from({ length: 40 }, (_, idx) => ({
+      ...makeEvent(`evt-late-${idx + 1}`, `rec-late-${idx + 1}`, 120_000 + idx * 100),
+      runId: "run-late",
+    }));
+
+    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+    vi.mocked(recordsApi.getRecord).mockImplementation(async (_companyId, recordId) =>
+      makeRecord(recordId, `Record ${recordId}`),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([earlierEvent, ...laterEvents], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    // Fetch cap is still enforced at 40 unique records (the latest run).
+    expect(vi.mocked(recordsApi.getRecord)).toHaveBeenCalledTimes(40);
+    // Both the earlier capped burst and the later hydrated burst remain visible.
+    expect(latestItems).toHaveLength(2);
+    expect(latestItems[0]?.presentation.variant).toBe("bulk");
+    if (latestItems[0]?.presentation.variant === "bulk") {
+      expect(latestItems[0].presentation.groups).toHaveLength(1);
+      expect(latestItems[0].presentation.groups[0]?.totalCount).toBe(1);
+      expect(latestItems[0].presentation.groups[0]?.rows).toHaveLength(0);
+    }
+    expect(latestItems[1]?.presentation.variant).toBe("table");
   });
 });

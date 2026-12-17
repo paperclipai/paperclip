@@ -120,7 +120,8 @@ export function buildRankedActivityForIssuesSubquery(
                   'record.updated',
                   'record.document_updated',
                   'record.attachment_uploaded',
-                  'record.relations_linked'
+                  'record.relations_linked',
+                  'record.relations_unlinked'
                 )
               )
             )

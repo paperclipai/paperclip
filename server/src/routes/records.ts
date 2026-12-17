@@ -637,6 +637,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const updated = await service.removeRecordRelations(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.relations_unlinked", "record", updated.id, {
         databaseId: updated.databaseId,
+        databasePath: updated.databasePath,
         column: body.column,
         targetCount: body.targetRecords.length,
         generation: updated.generation,

@@ -387,4 +387,29 @@ describe("ChatRecordCards", () => {
     expect(el.querySelector('[data-testid="chat-record-edge-redacted"]')).not.toBeNull();
     expect(el.textContent).toContain("Restricted record");
   });
+
+  it("renders error RecordEdgeNoticeCard with a Retry button", async () => {
+    const onRetry = vi.fn();
+    const el = mount(
+      <RecordEdgeNoticeCard
+        notice={{
+          kind: "error",
+          databasePath: "marketing/deliverables",
+          message: "Couldn’t load record",
+          detail: "Temporary server failure.",
+        }}
+        onRetry={onRetry}
+      />,
+    );
+    expect(el.querySelector('[data-testid="chat-record-edge-error"]')).not.toBeNull();
+    expect(el.textContent).toContain("Couldn’t load record");
+    const retryButton = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Retry"),
+    );
+    expect(retryButton).toBeDefined();
+    await act(async () => {
+      retryButton!.click();
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
 });

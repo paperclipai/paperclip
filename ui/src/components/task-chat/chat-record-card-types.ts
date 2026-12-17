@@ -131,7 +131,7 @@ export interface ChatRecordCleanupItem {
 }
 
 export interface ChatRecordEdgeNotice {
-  kind: "redacted" | "conflict";
+  kind: "redacted" | "conflict" | "error";
   databasePath: string;
   recordTitle?: string;
   recordHref?: string;

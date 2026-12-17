@@ -6,6 +6,7 @@ import type {
   RecordDatabaseDetail,
 } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
+import { describeError } from "@/api/errors";
 import { recordsApi } from "@/api/records";
 import { queryKeys } from "@/lib/queryKeys";
 import {
@@ -34,10 +35,11 @@ export function useRecordActivityItems(
 ): TaskChatRecordActivityItem[] {
   const receipts = useMemo(() => extractRecordActivityReceipts(events), [events]);
 
-  const { recordIds, databaseIds, preRedactedIds } = useMemo(() => {
+  const { recordIds, databaseIds, preRedactedIds, omittedRecordIds } = useMemo(() => {
     const recSet = new Set<string>();
     const dbSet = new Set<string>();
     const redactedSet = new Set<string>();
+    const omittedSet = new Set<string>();
     for (const r of receipts) {
       if (r.redacted) {
         redactedSet.add(r.recordId);
@@ -51,6 +53,8 @@ export function useRecordActivityItems(
       }
       if (recSet.size < MAX_HYDRATED_RECORDS) {
         recSet.add(r.recordId);
+      } else if (!recSet.has(r.recordId)) {
+        omittedSet.add(r.recordId);
       }
       if (r.databaseId) {
         dbSet.add(r.databaseId);
@@ -60,6 +64,7 @@ export function useRecordActivityItems(
       recordIds: Array.from(recSet),
       databaseIds: Array.from(dbSet),
       preRedactedIds: redactedSet,
+      omittedRecordIds: omittedSet,
     };
   }, [receipts]);
 
@@ -78,6 +83,7 @@ export function useRecordActivityItems(
     (results: UseQueryResult<CompanyRecordDetail>[]) => {
       const records = new Map<string, CompanyRecordDetail>();
       const redacted = new Set<string>(preRedactedIds);
+      const failed = new Map<string, string>();
       results.forEach((result, idx) => {
         const id = recordIds[idx];
         if (!id) return;
@@ -87,9 +93,11 @@ export function useRecordActivityItems(
           redacted.add(id);
         } else if (result.data) {
           records.set(id, result.data);
+        } else if (result.error) {
+          failed.set(id, describeError(result.error, { action: "load record" }).body);
         }
       });
-      return { records, redacted };
+      return { records, redacted, failed };
     },
     [recordIds, preRedactedIds],
   );
@@ -150,13 +158,19 @@ export function useRecordActivityItems(
         databaseResults.databases,
         recordResults.redacted,
         databaseResults.redactedDatabases,
+        {
+          failedRecordErrors: recordResults.failed,
+          omittedRecordIds,
+        },
       ),
     [
       events,
       recordResults.records,
       recordResults.redacted,
+      recordResults.failed,
       databaseResults.databases,
       databaseResults.redactedDatabases,
+      omittedRecordIds,
     ],
   );
 }
