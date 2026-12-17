@@ -959,4 +959,79 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       expect(refreshedRecent?.find((s) => s.id === ISSUE_1)?.externalConversationState).toBe("waiting");
     });
   });
+
+  it("loads recent summaries after the bounded fallback when a follower tab receives no shared live-runs broadcast", async () => {
+    sharedPollingState.leaderOnlyEnabled = false;
+    api.dashboardSummary.mockResolvedValue(makeDashboardSummary());
+    api.listCompactIssues.mockResolvedValue([
+      { id: ISSUE_1, identifier: "ACME-101", title: "Follower fallback task", status: "in_progress", updatedAt: "2026-04-02T10:02:00.000Z" },
+    ] as unknown as CompactIssue[]);
+    api.issueSummaries.mockResolvedValue([
+      {
+        id: ISSUE_1,
+        companyId: COMPANY_ID,
+        identifier: "ACME-101",
+        title: "Follower fallback task",
+        status: "in_progress",
+        displayStatus: "in_review",
+        updatedAt: new Date("2026-04-02T10:02:00.000Z"),
+        externalConversationState: "waiting",
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(api.issueSummaries).not.toHaveBeenCalled();
+
+    await vi.waitFor(() => {
+      expect(api.issueSummaries).toHaveBeenCalledTimes(1);
+    });
+    expect(api.issueSummaries).toHaveBeenCalledWith(COMPANY_ID, [ISSUE_1], expect.anything());
+  });
+
+  it("falls back to fetching recent summaries when recentIds exactly matches a rejected visible summaries batch", async () => {
+    api.dashboardSummary.mockResolvedValue(makeDashboardSummary());
+    api.liveRuns.mockResolvedValue([makeRun("run-1", ISSUE_1, 0)]);
+    api.listCompactIssues.mockResolvedValue([
+      { id: ISSUE_1, identifier: "ACME-101", title: "Exact match task", status: "in_progress", updatedAt: "2026-04-02T10:04:00.000Z" },
+    ] as unknown as CompactIssue[]);
+    let callCount = 0;
+    api.issueSummaries.mockImplementation(async (_companyId: string, ids: string[]) => {
+      callCount += 1;
+      if (callCount === 1) throw new Error("visible exact-match batch failed");
+      return ids.map((id) => ({
+        id,
+        companyId: COMPANY_ID,
+        identifier: "ACME-101",
+        title: "Exact match task",
+        status: "in_progress",
+        displayStatus: "in_review",
+        updatedAt: new Date("2026-04-02T10:00:00.000Z"),
+        externalConversationState: "waiting",
+      }));
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      const fallbackData = client.getQueryData<IssueSummary[]>([
+        ...queryKeys.issues.summaryBatch(COMPANY_ID, "user-1", [ISSUE_1]),
+        "fallback",
+      ]);
+      expect(fallbackData?.[0]?.displayStatus).toBe("in_review");
+      expect(fallbackData?.[0]?.externalConversationState).toBe("waiting");
+    });
+  });
 });
