@@ -17,8 +17,9 @@ use sha2::{Digest, Sha256};
 
 use crate::acpx_provider_capabilities::{run_attachment_policy, RunAttachmentPolicy};
 use crate::acpx_provider_session::{
-    goal_is_dormant, AcpxPermissionMode, AcpxProviderRuntimePolicy, AcpxProviderSession,
-    AcpxProviderSessionConfig, AcpxProviderSessionIdentity, AcpxTurnControlCapabilities,
+    goal_is_dormant, validate_session_open_frame_budget, AcpxPermissionMode,
+    AcpxProviderRuntimePolicy, AcpxProviderSession, AcpxProviderSessionConfig,
+    AcpxProviderSessionIdentity, AcpxSessionOpenFrameParams, AcpxTurnControlCapabilities,
     PiThinkingLevel,
 };
 use crate::acpx_sidecar_transport::AcpxSidecarTransportConfig;
@@ -421,6 +422,70 @@ impl AcpxProviderDescriptor {
         Ok(())
     }
 
+    fn provider_tool_set(
+        tool_set: &AuthorizedToolSet,
+    ) -> Result<AuthorizedToolSet, DurableRunnerError> {
+        // Keep the controller's full authority catalog durable so terminal
+        // semantic results can be correlated through the reserved bridge.
+        // The ACPX provider session receives only dynamic operations: its
+        // reserved finish/block contract is runner-owned and validated by
+        // AcpxProviderSession itself.
+        let provider_operations = tool_set
+            .operations
+            .iter()
+            .filter(|tool| !is_reserved_terminal_operation_id(&tool.operation_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(AuthorizedToolSet {
+            schema: tool_set.schema.clone(),
+            schema_version: tool_set.schema_version,
+            catalog_digest: authorized_tool_catalog_digest(&provider_operations).map_err(
+                |error| {
+                    DurableRunnerError::invalid(format!(
+                        "ACPX provider tool catalog is invalid: {error}"
+                    ))
+                },
+            )?,
+            operations: provider_operations,
+        })
+    }
+
+    fn validate_session_open_frame_budget(
+        &self,
+        tool_set: &AuthorizedToolSet,
+        expected_identity: Option<&AcpxProviderSessionIdentity>,
+        candidate_admission: Option<&crate::acpx_candidate_admission::AcpxCandidateAdmission>,
+    ) -> Result<(), DurableRunnerError> {
+        let provider_tool_set = Self::provider_tool_set(tool_set)?;
+        let system_instructions = crate::task_memory::instructions_with_memory_note(
+            &self.instructions,
+            crate::acpx_provider_session::MAX_SYSTEM_INSTRUCTIONS_BYTES,
+        );
+        validate_session_open_frame_budget(&AcpxSessionOpenFrameParams {
+            runtime_directory: &self.runtime_directory,
+            harness_state_directory: self.harness_state_directory.as_deref(),
+            normalized_session_id: &self.normalized_session_id,
+            working_directory: Path::new(&self.cwd),
+            agent: &self.agent,
+            model: &self.model,
+            permission_mode: self.permission_mode,
+            permission_mode_pinned: self.permission_mode_pinned,
+            provider_policy: self.provider_policy.as_ref(),
+            system_instructions: system_instructions.as_ref(),
+            runtime_context: &self.runtime_context,
+            tool_set: &provider_tool_set,
+            expected_identity,
+            candidate_admission,
+            claude_effort: self.claude_effort.as_deref(),
+            grok_effort: self.grok_effort.as_deref(),
+            grok_disable_web_search: self.grok_disable_web_search,
+            pi_thinking_level: self.pi_thinking_level,
+            mode: self.mode.as_deref(),
+        })
+        .map(|_| ())
+        .map_err(|error| DurableRunnerError::invalid(error.to_string()))
+    }
+
     fn session_config(
         &self,
         tool_set: AuthorizedToolSet,
@@ -441,28 +506,7 @@ impl AcpxProviderDescriptor {
         }
         secure_directory(&self.runtime_directory, "ACPX runtime")?;
         let transport = self.verified_transport(launch_profile)?;
-        // Keep the controller's full authority catalog durable so terminal
-        // semantic results can be correlated through the reserved bridge.
-        // The ACPX provider session receives only dynamic operations: its
-        // reserved finish/block contract is runner-owned and validated by
-        // AcpxProviderSession itself.
-        let provider_operations = tool_set
-            .operations
-            .into_iter()
-            .filter(|tool| !is_reserved_terminal_operation_id(&tool.operation_id))
-            .collect::<Vec<_>>();
-        let provider_tool_set = AuthorizedToolSet {
-            schema: tool_set.schema.clone(),
-            schema_version: tool_set.schema_version,
-            catalog_digest: authorized_tool_catalog_digest(&provider_operations).map_err(
-                |error| {
-                    DurableRunnerError::invalid(format!(
-                        "ACPX provider tool catalog is invalid: {error}"
-                    ))
-                },
-            )?,
-            operations: provider_operations,
-        };
+        let provider_tool_set = Self::provider_tool_set(&tool_set)?;
         Ok(AcpxProviderSessionConfig {
             candidate_admission,
             transport,
@@ -1800,6 +1844,11 @@ impl AcpxCommandExecutor {
                 .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
         }
         let tool_set = authorized_tool_set(payload)?;
+        descriptor.validate_session_open_frame_budget(
+            &tool_set,
+            None,
+            self.candidate_admission(),
+        )?;
         let launch_profile_digest = self.launch_profile_digest()?;
         if let Some(state) = self.state.as_ref() {
             if state.descriptor != descriptor || state.tool_set != tool_set {
@@ -1933,6 +1982,13 @@ impl AcpxCommandExecutor {
             .state
             .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("ACPX provider has not been prepared"))?;
+        descriptor.validate_session_open_frame_budget(
+            &tool_set,
+            state.identity.as_ref(),
+            next_candidate
+                .as_ref()
+                .or_else(|| self.candidate_admission()),
+        )?;
         // The controller attaches with the payload it saved before an upgrade
         // moved the install. A launch of the same shape names the same files;
         // the runner-owned qualified profile says where they live now.
@@ -1986,12 +2042,22 @@ impl AcpxCommandExecutor {
             durable_descriptor.instructions = previous_descriptor.instructions.clone();
             durable_descriptor.runtime_context = previous_descriptor.runtime_context.clone();
         }
-        if !settled_checkpoint_blockers(state).is_empty()
-            || durable_descriptor != previous_descriptor
-        {
+        if !settled_checkpoint_blockers(state).is_empty() {
             return Err(DurableRunnerError::invalid(
                 "run.attach requires the same settled ACPX provider profile and session",
             ));
+        }
+        if durable_descriptor != previous_descriptor {
+            // The saved conversation is settled: no turn, provider exit or
+            // event is in flight. Its provider profile differs from this
+            // attachment's (a deploy or a configuration change), so this
+            // build cannot resume it, and retrying refuses the same way.
+            // Name the class so the controller can continue the task in a
+            // fresh provider session instead of leaving it for a person.
+            return Err(DurableRunnerError::invalid(
+                "run.attach requires the same settled ACPX provider profile and session",
+            )
+            .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
         let different_run = state.descriptor.run_id != attachment_context.run_id;
         if !self.rebind_prepared_session(&descriptor, &tool_set, next_candidate.is_some()) {
@@ -3699,12 +3765,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn temporary_directory(label: &str) -> PathBuf {
+        static NEXT_DIRECTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let directory = std::env::temp_dir().join(format!(
-            "paperclip-acpx-backend-{label}-{}-{nonce}",
+            "paperclip-acpx-backend-{label}-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&directory).unwrap();
@@ -4303,6 +4371,52 @@ mod tests {
     }
 
     #[test]
+    fn prepare_rejects_session_open_payload_exceeding_frame_limit() {
+        let directory = temporary_directory("acpx-prepare-frame-budget");
+        let profile = AcpxLaunchProfile {
+            candidate_admission: None,
+            authority_digest: format!("sha256:{}", "a".repeat(64)),
+            command: PathBuf::from("/qualified/node"),
+            args: vec!["/qualified/acpx-sidecar.js".to_owned()],
+            artifacts: Vec::new(),
+        };
+        let config = test_config(&directory, Some(profile));
+        let mut executor = AcpxCommandExecutor::with_runner_config(&directory, &config);
+        let mut provider = descriptor("claude");
+        provider["instructions"] = json!("x".repeat(950 * 1024));
+        let skills = (0..300)
+            .map(|index| {
+                json!({
+                    "key": format!("company/skill-{index:03}"),
+                    "slug": format!("skill-{index:03}"),
+                    "runtimeName": format!("skill-{index:03}"),
+                    "bundle": {
+                        "rootPath": format!("/var/lib/paperclip/runtime-assets/bundles/{index:064x}"),
+                        "entryPath": "SKILL.md",
+                        "digest": format!("sha256:{index:064x}"),
+                        "fileCount": 4,
+                        "byteSize": 2048
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        provider["runtimeContext"] = json!({
+            "schema": "paperclip.native-runtime-context.v1",
+            "skills": skills,
+        });
+        let error = executor
+            .prepare(&json!({ "provider": provider }))
+            .expect_err("run.prepare must reject payloads whose session.open frame exceeds 1 MiB")
+            .to_string();
+        assert!(
+            error.contains("frame limit"),
+            "expected frame limit error, got: {error}"
+        );
+        assert!(!executor.state_path().exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn authoritative_clear_fences_queued_and_unsequenced_goal_notifications() {
         assert!(!goal_notification_is_newer(Some(3), Some(4)));
         assert!(!goal_notification_is_newer(Some(4), Some(4)));
@@ -4514,7 +4628,7 @@ mod tests {
         value["agentServerPackage"] = json!("pi-acp");
         value["agentServerVersion"] = json!("0.0.33");
         value["agentRuntimePackage"] = json!("@earendil-works/pi-coding-agent");
-        value["agentRuntimeVersion"] = json!("1.0.0");
+        value["agentRuntimeVersion"] = json!("1.7.0");
         value["piThinkingLevel"] = json!("low");
         value["providerPolicy"] = json!({"readOnly": true});
         value["commandDigest"] = json!(current_digest);
@@ -4523,7 +4637,7 @@ mod tests {
 
         // The last source-bound Pi identity is refused.
         value["commandDigest"] =
-            json!("sha256:faafb66c09c1efc7eb4eda6baaa5813c975e8a992f9cd333687695aa5522d7dc");
+            json!("sha256:42e186b921f36accf3087cf64986a88346dcdb0bdf78c2ef44a2c4f8abd3453a");
         let rejected: AcpxProviderDescriptor = serde_json::from_value(value).unwrap();
         assert!(rejected.validate(&context()).is_err());
     }
@@ -6163,6 +6277,9 @@ mod tests {
         assert!(attach_error
             .to_string()
             .contains("requires the same settled ACPX provider profile and session"));
+        // An unconfirmed provider exit may still own work; the controller must
+        // not replace this conversation automatically.
+        assert_eq!(attach_error.classification(), None);
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
         let cleanup = std::thread::spawn(move || {

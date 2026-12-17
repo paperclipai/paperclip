@@ -95,6 +95,15 @@ export interface McpConnectionCredentialRef {
   prefix?: string | null;
 }
 
+/** Origins that receive a connection's saved credentials. */
+export interface ConnectionCredentialDestinations {
+  endpoint?: string;
+  tokenEndpoint?: string;
+  broker?: string[];
+  /** Connection settings that a provider client turns into its host, such as a cluster or a region. */
+  settings?: Record<string, string>;
+}
+
 export interface ToolCredentialSecretRef {
   secretId: string;
   versionSelector?: number | "latest";
@@ -340,6 +349,8 @@ export interface ConnectionGrantsResponse {
   capabilities: ToolConnectionCapabilities;
   currentUserId: string | null;
   members: ConnectionAudienceMember[];
+  dedicatedAgentIds?: string[];
+  canShareDedicatedIdentity?: boolean;
 }
 
 /** A company member that can appear in an organization grant's audience. */
@@ -421,6 +432,7 @@ export interface ToolConnectionRemovalSummary {
   gatewayTokensRevoked: number;
   gatewaySessionsRevoked: number;
   applicationArchived: boolean;
+  openToolCallsClosed: number;
   externalCredentialCleanup?: {
     provider: "vercel_connect";
     userSubjectsAttempted: number;
@@ -919,6 +931,18 @@ export interface ToolProfileNewToolsReviewResult {
   reviewedCatalogEntryIds: string[];
 }
 
+export type ToolCatalogSummaryEntry = Pick<
+  ToolCatalogEntry,
+  | "id"
+  | "connectionId"
+  | "toolName"
+  | "title"
+  | "riskLevel"
+  | "isReadOnly"
+  | "isWrite"
+  | "isDestructive"
+>;
+
 export interface ToolProfileEffectiveSummary {
   agentId: string;
   profiles: ToolProfileWithDetails[];
@@ -926,6 +950,18 @@ export interface ToolProfileEffectiveSummary {
   bindings: ToolProfileBinding[];
   allowedTools: ToolCatalogEntry[];
   allowedToolNames: string[];
+  installedConnections: ToolConnection[];
+}
+
+export interface ToolProfileEffectiveSummaryView
+  extends Omit<ToolProfileEffectiveSummary, "allowedTools"> {
+  allowedTools: ToolCatalogSummaryEntry[];
+}
+
+export interface ToolProfileEffectiveConnectionsView {
+  agentId: string;
+  profileIds: string[];
+  allowedConnectionIds: string[];
   installedConnections: ToolConnection[];
 }
 
@@ -1380,6 +1416,24 @@ export interface ToolAppMetadataPreflightAttempt {
   status: number;
   ok: boolean;
   contentType: string | null;
+}
+
+export type GenericMcpProbeAuthKind =
+  | "none"
+  | "oauth_auto"
+  | "oauth_manual"
+  | "bearer";
+
+/** Read-only auto-detection summary for a pasted custom MCP server URL. */
+export interface GenericMcpProbeResult {
+  endpointUrl: string;
+  detectedAuth: GenericMcpProbeAuthKind;
+  registrationMethod: "cimd" | "dcr" | null;
+  authorizationHost: string | null;
+  issuer: string | null;
+  suggestedName: string | null;
+  toolCount: number | null;
+  oauthCallbackUrl: string | null;
 }
 
 /** Credential-free inspection of a curated app's public MCP/OAuth metadata. */

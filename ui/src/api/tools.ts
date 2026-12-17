@@ -32,7 +32,8 @@ import type {
   ToolProfileBinding,
   ToolProfileBindingTargetType,
   ToolProfileDefaultAction,
-  ToolProfileEffectiveSummary,
+  ToolProfileEffectiveConnectionsView,
+  ToolProfileEffectiveSummaryView,
   ToolProfileEntry,
   ToolProfileEntryEffect,
   ToolProfileEntrySelectorType,
@@ -107,6 +108,8 @@ export type ToolGalleryResponse = {
   pluginApps?: AppDefinition[];
   /** Server-authoritative OAuth callback URI, omitted when this deployment has no supported browser origin. */
   oauthCallbackUrl?: string;
+  /** Fixed Cloud OAuth callback relay URI for custom/BYO MCP servers when active on this instance. */
+  mcpOAuthCallbackUrl?: string;
   capabilities: ToolConnectionCreateCapabilities;
   credentialSources: {
     vercelConnect: {
@@ -327,6 +330,11 @@ export const toolsApi = {
   },
   connectApp: (companyId: string, input: ConnectToolApp) =>
     api.post<ConnectToolAppResult>(`/companies/${companyId}/tools/apps/connect`, input),
+  probeGenericMcp: (companyId: string, input: { link: string }) =>
+    api.post<import("@paperclipai/shared").GenericMcpProbeResult>(
+      `/companies/${companyId}/tools/apps/probe-mcp`,
+      input,
+    ),
   createMachineSignIn: (companyId: string, input: import("@paperclipai/shared").CreateMachineSignIn) =>
     api.post<import("@paperclipai/shared").MachineSignInSetupResult>(`/companies/${companyId}/tools/machine-sign-in`, input),
   getAwsSetup: (connectionId: string, accessLevel?: "read_only" | "full") =>
@@ -351,6 +359,11 @@ export const toolsApi = {
     } = {},
   ) =>
     api.post<ToolOAuthStartResult>(`/tools/oauth/${connectionId}/start`, input),
+  completeOAuthCode: (
+    connectionId: string,
+    input: { input: string; state?: string },
+  ) =>
+    api.post<ConnectToolAppResult>(`/tools/oauth/${connectionId}/complete-code`, input),
   finalizeOAuthAccess: (
     companyId: string,
     connectionId: string,
@@ -432,6 +445,11 @@ export const toolsApi = {
       `/tool-connections/${connectionId}/grants/${grantId}/members`,
       { memberUserIds },
     ),
+  replaceDedicatedAccountAgents: (connectionId: string, grantId: string, agentIds: string[]) =>
+    api.put<{ grantId: string; agentIds: string[] }>(
+      `/tool-connections/${connectionId}/grants/${grantId}/shared-agents`,
+      { agentIds },
+    ),
   /**
    * Start the signed-in user's own personal authorization. `subjectUserId` must
    * be the caller: the server refuses any other subject, so there is no way to
@@ -492,12 +510,12 @@ export const toolsApi = {
     ),
   setupComposioApp: (connectionId: string, toolkit: string, input: ComposioAppSetupInput) =>
     api.post<ComposioAppSetupResult>(`/tool-connections/${connectionId}/composio/apps/${encodeURIComponent(toolkit)}/setup`, input),
-  listAggregatorApps: (connectionId: string) => {
+  listAggregatorApps: (connectionId: string, options?: RequestOptions) => {
     const path = `/tool-connections/${connectionId}/aggregator/apps`;
     // React Query already deduplicates within a viewing-user key. Path-only
     // request coalescing could hand a previous user's in-flight response to a new account.
     detachInflightGet(path);
-    return api.get<AggregatorAppsResponse>(path, { cache: "no-store" });
+    return api.get<AggregatorAppsResponse>(path, { ...options, cache: "no-store" });
   },
   syncAggregatorApps: (connectionId: string, force = false) => api.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/sync`, { force }),
   refreshAggregatorApps: (connectionId: string, toolkits: string[] = []) => api.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/refresh`, { toolkits }),
@@ -565,8 +583,12 @@ export const toolsApi = {
   unbindProfile: (companyId: string, profileId: string, input: UnbindToolProfileInput) =>
     api.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
   getEffectiveProfilesForAgent: (companyId: string, agentId: string) =>
-    api.get<ToolProfileEffectiveSummary>(
-      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}`,
+    api.get<ToolProfileEffectiveSummaryView>(
+      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
+    ),
+  getEffectiveProfileConnectionsForAgent: (companyId: string, agentId: string) =>
+    api.get<ToolProfileEffectiveConnectionsView>(
+      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=connections`,
     ),
 
   // --- Runtime ---

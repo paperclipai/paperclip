@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLinkPreviewService, type LinkPreviewProvider } from "../services/link-previews.js";
-import type { StoredLinkPreview } from "../services/link-preview-store.js";
+import { createLinkPreviewStore, type StoredLinkPreview } from "../services/link-preview-store.js";
 import { recognizeLinkPreview } from "@paperclipai/shared";
 
 const scope = { companyId: "company-a", userId: "alice" };
@@ -186,5 +186,91 @@ describe("demand-driven link preview cache", () => {
       server.closeAllConnections();
       await new Promise<void>(done => server.close(() => done()));
     }
+  });
+  it("performs lock-free single-statement upserts and throttles advisory-locked retention pruning", async () => {
+    const insertCalls: unknown[] = [];
+    const txExecuteCalls: unknown[] = [];
+    const txDeleteCalls: unknown[] = [];
+    let tryLockAcquired = true;
+
+    const mockInsertChain = {
+      values: (val: unknown) => {
+        insertCalls.push(val);
+        return { onConflictDoUpdate: vi.fn(async () => {}) };
+      },
+    };
+    const mockTx = {
+      execute: vi.fn(async (query: unknown) => {
+        txExecuteCalls.push(query);
+        return [{ acquired: tryLockAcquired }];
+      }),
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            orderBy: () => ({ offset: () => ({}) }),
+          }),
+        }),
+      })),
+      delete: vi.fn(() => ({
+        where: vi.fn(async (cond: unknown) => {
+          txDeleteCalls.push(cond);
+        }),
+      })),
+    };
+    const mockDb = {
+      insert: vi.fn(() => mockInsertChain),
+      transaction: vi.fn(async (fn: (tx: typeof mockTx) => Promise<void>) => fn(mockTx)),
+    };
+
+    const store = createLinkPreviewStore(mockDb as unknown as import("@paperclipai/db").Db);
+    const target = recognizeLinkPreview(url)!;
+    const entry = {
+      result: {
+        preview: { target, title: "Merged PR", state: "merged" as const, author: "alice", updatedAt: null },
+        maxAgeMs: 30 * 60_000,
+      },
+      expiresAt: 1_800_000,
+    };
+
+    for (let i = 0; i < 49; i++) {
+      await store.write(scope, target, entry, 1_000 + i);
+    }
+    expect(insertCalls).toHaveLength(49);
+    expect(mockDb.transaction).not.toHaveBeenCalled();
+    expect(txDeleteCalls).toHaveLength(0);
+
+    // 50th write triggers non-blocking periodic prune.
+    await store.write(scope, target, entry, 2_000);
+    expect(insertCalls).toHaveLength(50);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(1);
+    expect(txDeleteCalls).toHaveLength(1);
+
+    // If another concurrent writer holds the scope prune lock (or returns an unrecognized result shape),
+    // skip deleting without resetting the counter so the very next write retries pruning.
+    let lockResultShape: unknown = [{ acquired: false }];
+    mockTx.execute.mockImplementation(async (query: unknown) => {
+      txExecuteCalls.push(query);
+      return lockResultShape as Array<{ acquired: boolean }>;
+    });
+    for (let i = 0; i < 50; i++) {
+      await store.write(scope, target, entry, 3_000 + i);
+    }
+    expect(mockDb.transaction).toHaveBeenCalledTimes(2);
+    expect(txDeleteCalls).toHaveLength(1);
+
+    // Unrecognized driver result shapes also fail closed without pruning or resetting the counter.
+    lockResultShape = {};
+    await store.write(scope, target, entry, 4_000);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(3);
+    expect(txDeleteCalls).toHaveLength(1);
+
+    // Once the lock becomes available, the next write completes the deferred prune and resets the 50-write counter.
+    lockResultShape = [{ acquired: true }];
+    await store.write(scope, target, entry, 4_001);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(4);
+    expect(txDeleteCalls).toHaveLength(2);
+
+    await store.write(scope, target, entry, 4_002);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(4);
   });
 });

@@ -31,10 +31,8 @@ const mockAgentActionAuditService = vi.hoisted(() => ({
   list: vi.fn(),
 }));
 
-const caseReadCondition = vi.hoisted(() => ({ policy: "authorized-cases" }));
-vi.mock("../services/case-activity-access.js", () => ({
-  caseActivityReadSqlCondition: vi.fn(async () => caseReadCondition),
-}));
+const mockIssueContextUsage = vi.hoisted(() => vi.fn());
+const mockContextCompactionAvailability = vi.hoisted(() => vi.fn());
 
 vi.mock("../services/activity.js", () => ({
   activityService: () => mockActivityService,
@@ -60,6 +58,16 @@ vi.mock("../services/authorization.js", async (importOriginal) => {
 
 vi.mock("../services/agent-action-audit.js", () => ({
   agentActionAuditService: () => mockAgentActionAuditService,
+}));
+
+vi.mock("../services/issue-context-usage.js", () => ({
+  issueContextUsage: (...args: unknown[]) => mockIssueContextUsage(...args),
+}));
+
+vi.mock("../services/context-compaction.js", () => ({
+  contextCompactionService: () => ({
+    availability: (...args: unknown[]) => mockContextCompactionAvailability(...args),
+  }),
 }));
 
 async function createApp(
@@ -130,6 +138,8 @@ describe("activity routes", () => {
     mockAccessService.decide.mockReset();
     mockAccessService.canUser.mockReset();
     mockAgentActionAuditService.list.mockReset();
+    mockIssueContextUsage.mockReset();
+    mockContextCompactionAvailability.mockReset();
     mockAccessService.decide.mockResolvedValue({
       allowed: true,
       action: "company_scope:read",
@@ -151,7 +161,7 @@ describe("activity routes", () => {
     expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
       action: "issue:read", resource: expect.objectContaining({ companyId: "company-1", issueId: "issue-1" }),
     }));
-    expect(mockActivityService.forIssue).toHaveBeenCalledWith("issue-1");
+    expect(mockActivityService.forIssue).toHaveBeenCalledWith("issue-1", undefined, "company-1");
     expect(res.body).toEqual([{ action: "issue.recovery_action_resolved", actorType: "system" }]);
   });
 
@@ -215,7 +225,6 @@ describe("activity routes", () => {
       dashboardUserId: "user-1",
       actorScope: "all",
       limit: 50,
-      caseReadCondition,
     });
     expect(res.body.items[0]).toMatchObject({
       actorType: "plugin",
@@ -266,7 +275,6 @@ describe("activity routes", () => {
       actorScope: "all",
       actorType: "system",
       limit: 50,
-      caseReadCondition,
     });
     expect(res.body.items[0]).toMatchObject({
       agentId: "agent-1",
@@ -292,7 +300,7 @@ describe("activity routes", () => {
       entityId: undefined,
       limit: 100,
       readCondition: expect.anything(),
-      caseReadCondition,
+      skillCondition: expect.anything(),
     });
   });
 
@@ -338,8 +346,28 @@ describe("activity routes", () => {
       entityId: undefined,
       limit: 500,
       readCondition: expect.anything(),
-      caseReadCondition,
+      skillCondition: expect.anything(),
     });
+  });
+
+  it("denies unauthorized company_scope:read before computing issueReadSqlCondition or listing activity", async () => {
+    mockAccessService.decide.mockResolvedValue({
+      allowed: false,
+      action: "company_scope:read",
+      reason: "deny_test",
+      explanation: "Denied by test mock.",
+    });
+    const app = await createApp();
+    const { issueReadSqlCondition } = await import("../services/authorization.js");
+    vi.mocked(issueReadSqlCondition).mockClear();
+
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).get("/api/companies/company-1/activity?limit=10"),
+    );
+
+    expect(res.status).toBe(403);
+    expect(issueReadSqlCondition).not.toHaveBeenCalled();
+    expect(mockActivityService.list).not.toHaveBeenCalled();
   });
 
   it("resolves alphanumeric issue identifiers before loading runs", async () => {
@@ -371,7 +399,14 @@ describe("activity routes", () => {
     const app = await createApp();
     const response = await requestApp(app, base => request(base).get(`/api/issues/PAP-1/runs?runIds=${runId}`));
     expect(response.status).toBe(200);
-    expect(mockActivityService.runsForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1", "user-1", undefined, [runId]);
+    expect(mockActivityService.runsForIssue).toHaveBeenCalledWith(
+      "company-1",
+      "issue-uuid-1",
+      "user-1",
+      undefined,
+      [runId],
+      { skipLivenessBackfill: true },
+    );
     for (const ids of ["", "not-a-uuid", Array.from({ length: 101 }, () => runId).join(",")]) {
       const denied = await requestApp(app, base => request(base).get("/api/issues/PAP-1/runs").query({ runIds: ids }));
       expect(denied.status).toBe(400);
@@ -499,5 +534,74 @@ describe("activity routes", () => {
     expect(res.body).toEqual([]);
     expect(mockActivityService.issuesForRun).not.toHaveBeenCalled();
     expect(mockHeartbeatService.getRun).not.toHaveBeenCalled();
+  });
+
+  it("overlaps context usage and compaction availability reads for assigned issues", async () => {
+    mockIssueService.getByIdentifier.mockResolvedValue({
+      id: "issue-uuid-1",
+      companyId: "company-1",
+      assigneeAgentId: "agent-1",
+      status: "in_progress",
+    });
+
+    let resolveUsage!: (value: unknown) => void;
+    let resolveCompaction!: (value: unknown) => void;
+    const events: string[] = [];
+
+    mockIssueContextUsage.mockImplementation(() => {
+      events.push("usage:start");
+      return new Promise((resolve) => {
+        resolveUsage = resolve;
+      });
+    });
+    mockContextCompactionAvailability.mockImplementation(() => {
+      events.push("compaction:start");
+      return new Promise((resolve) => {
+        resolveCompaction = resolve;
+      });
+    });
+
+    const app = await createApp();
+    const reqPromise = requestApp(app, (baseUrl) => request(baseUrl).get("/api/issues/TEST-1/context-usage"));
+
+    await vi.waitFor(() => {
+      expect(events).toEqual(["usage:start", "compaction:start"]);
+    });
+
+    const usagePayload = {
+      runId: "run-1",
+      agentId: "agent-1",
+      sessionId: "session-1",
+      usedTokens: 12_000,
+      windowTokens: 200_000,
+      observedAt: "2026-11-05T10:00:00.000Z",
+      totals: { inputTokens: 10_000, cachedInputTokens: 2_000, outputTokens: 500 },
+      costUsd: null,
+      compactions: 0,
+    };
+    const compactionPayload = { status: "available", reasonCode: null, reason: null };
+    resolveUsage(usagePayload);
+    resolveCompaction(compactionPayload);
+
+    const res = await reqPromise;
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ...usagePayload, compaction: compactionPayload });
+  });
+
+  it("returns null without querying usage or compaction when the issue is unassigned", async () => {
+    mockIssueService.getByIdentifier.mockResolvedValue({
+      id: "issue-uuid-1",
+      companyId: "company-1",
+      assigneeAgentId: null,
+      status: "todo",
+    });
+
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get("/api/issues/TEST-1/context-usage"));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toBeNull();
+    expect(mockIssueContextUsage).not.toHaveBeenCalled();
+    expect(mockContextCompactionAvailability).not.toHaveBeenCalled();
   });
 });

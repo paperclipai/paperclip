@@ -11,6 +11,7 @@ import { usePageVisibility } from "../../lib/page-visibility";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
+import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
@@ -77,7 +78,9 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   const { data: workspaceOperations = [] } = useQuery({
     queryKey: queryKeys.runWorkspaceOperations(run.id),
     queryFn: () => heartbeatsApi.workspaceOperations(run.id),
-    refetchInterval: isLive ? 2000 : false,
+    refetchInterval: isLive ? 10_000 : false,
+    staleTime: 5_000,
+    refetchOnWindowFocus: false,
   });
 
   function isRunLogUnavailable(err: unknown): boolean {
@@ -135,10 +138,15 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   const retainedEventHistoryThroughRef = useRef(0);
   const logIdentityRef = useRef<string | null>(run.logRef ?? null);
   const retiredLogRefs = useRef(new Set<string>());
+  const [discoveredLogRef, setDiscoveredLogRef] = useState<string | null>(null);
+  const [logUnavailableWithoutRef, setLogUnavailableWithoutRef] = useState(false);
   const wasLiveRef = useRef(isLive);
   const bindLog = (ref: unknown): "same" | "changed" | "stale" => {
-    if (typeof ref !== "string" || !ref || ref === logIdentityRef.current) return "same";
+    if (typeof ref !== "string" || !ref) return "same";
     if (retiredLogRefs.current.has(ref)) return "stale";
+    setDiscoveredLogRef((current) => (current === ref ? current : ref));
+    setLogUnavailableWithoutRef(false);
+    if (ref === logIdentityRef.current) return "same";
     const prior = logIdentityRef.current;
     logIdentityRef.current = ref;
     if (!prior) return "same";
@@ -154,9 +162,13 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     eventsReadCursorRef.current = 0; eventsCatchupCursorRef.current = 0; retainedEventHistoryThroughRef.current = 0; eventSequenceRef.current = new TranscriptSequence(); logSequenceRef.current = new TranscriptSequence();
     wasLiveRef.current = isLive;
     logIdentityRef.current = run.logRef ?? null; retiredLogRefs.current.clear();
+    setDiscoveredLogRef(null);
     hasMoreEventsRef.current = false; setHasMoreEvents(false); setLoadingMoreEvents(false); setEventsError(null);
     setEvents([]); setLoading(true);
   }, [run.id, run.companyId]);
+  useEffect(() => {
+    setLogUnavailableWithoutRef(false);
+  }, [run.id, run.logRef, run.status]);
   useEffect(() => { if (isLive) wasLiveRef.current = true; }, [isLive]);
 
   function appendEvents(rows: HeartbeatRunEvent[], retainHistory = false) {
@@ -360,18 +372,23 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   }, [run.id, run.logRef, setLogOffset]);
 
   const pendingLogRefresh = useRef(false);
-  const logSourceEnabled = Boolean(run.logRef) || shouldPollShellLog;
+  const hasLogRef = Boolean(run.logRef || discoveredLogRef);
+  const canProbeShellLog = shouldPollShellLog && !stream.healthy && !logUnavailableWithoutRef;
+  const logSourceEnabled = hasLogRef || canProbeShellLog;
   const persistedLog = useResilientFetch({
     key: ["run-log", run.companyId, run.id, run.logRef ?? null, isLive ? null : run.logBytes, shouldPollShellLog],
     enabled: visible && logSourceEnabled,
-    refetchInterval: logSequenceRef.current.needsCatchup || (shouldPollShellLog && !stream.healthy) ? 2000 : false,
+    refetchInterval: logSequenceRef.current.needsCatchup || (shouldPollShellLog && !stream.healthy && !logUnavailableWithoutRef) ? 2000 : false,
     fetcher: async (signal) => {
       const offset = logOffsetRef.current;
       try {
         const result = await readTranscriptRequest(signal => heartbeatsApi.log(run.id, offset, RUN_LOG_PAGE_BYTES, { signal }), signal);
         return { offset, result };
       } catch (error) {
-        if (shouldPollShellLog && isRunLogUnavailable(error)) return { offset, result: null };
+        if (shouldPollShellLog && isRunLogUnavailable(error)) {
+          if (!hasLogRef) setLogUnavailableWithoutRef(true);
+          return { offset, result: null };
+        }
         throw error;
       }
     },
@@ -398,11 +415,12 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   const loadingMoreLog = persistedLog.isFetching;
   useEffect(() => {
     refreshLogRef.current = () => {
+      if (!visible || !logSourceEnabled) return;
       if (persistedLog.isFetching) pendingLogRefresh.current = true;
       else persistedLog.refetch();
     };
     return () => { refreshLogRef.current = null; };
-  }, [persistedLog.refetch, persistedLog.isFetching]);
+  }, [visible, logSourceEnabled, persistedLog.refetch, persistedLog.isFetching]);
   const previousStream = useRef({ runId: run.id, epoch: stream.epoch });
   useEffect(() => {
     const previous = previousStream.current;
@@ -436,11 +454,42 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     () => buildTranscript(logLines, adapter, { censorUsernameInLogs }),
     [adapter, censorUsernameInLogs, logLines, parserTick],
   );
+  const boardAccess = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: Boolean(run.companyId && run.id),
+    staleTime: 60_000,
+  });
+  const decisionPermission = evaluateBoardAccessPermission(boardAccess.data, run.companyId, "tools:view_audit");
+  const canReadToolDecisions = useMemo(() => {
+    if (!run.companyId || !run.id) return false;
+    if (boardAccess.isLoading) return false;
+    if (decisionPermission === "granted") return true;
+    if (decisionPermission === "denied") return false;
+    if (boardAccess.isError || !boardAccess.data || !Array.isArray(boardAccess.data.memberships)) return true;
+    const membership =
+      boardAccess.data.memberships.find((m) => m.companyId === run.companyId && m.status === "active") ?? null;
+    return Boolean(membership && membership.membershipRole !== "viewer");
+  }, [boardAccess.data, boardAccess.isError, boardAccess.isLoading, decisionPermission, run.companyId, run.id]);
+
   const toolDecisionLookup = useQuery({
     queryKey: queryKeys.tools.runDecisions(run.companyId, run.id),
     queryFn: () => toolsApi.getRunDecisionLookup(run.companyId, run.id),
-    enabled: Boolean(run.companyId && run.id),
-    refetchInterval: isLive ? 3000 : false,
+    enabled: canReadToolDecisions,
+    retry: (failureCount, error) => {
+      if (error instanceof ApiError && (error.status === 403 || error.status === 401)) {
+        return false;
+      }
+      return failureCount < 2;
+    },
+    refetchInterval: (query) =>
+      isLive &&
+      !(
+        query.state.error instanceof ApiError &&
+        (query.state.error.status === 403 || query.state.error.status === 401)
+      )
+        ? 3000
+        : false,
     staleTime: isLive ? 1000 : 30_000,
   });
 

@@ -59,17 +59,38 @@ export async function pluginForAgentEnvironment(db: Db, environment: AgentEnviro
   return plugin && pluginServesAgentEnvironment(plugin, environment) ? plugin : null;
 }
 
+export async function agentSetupTarget(db: Db, environment: AgentEnvironmentRef | null | undefined) {
+  const plugin = environment ? await pluginForAgentEnvironment(db, environment) : null;
+  return plugin ? { pluginId: plugin.id, driverKey: environment!.config?.driverKey } : null;
+}
+
+export function sameAgentSetupTarget(a: { pluginId: string; driverKey: unknown } | null, b: { pluginId: string; driverKey: unknown } | null) {
+  return a !== null && b !== null && a.pluginId === b.pluginId && a.driverKey === b.driverKey;
+}
+
+export async function environmentChangeRequiresAgentSetup(db: Db, before: AgentEnvironmentRef | null | undefined,
+  after: AgentEnvironmentRef | null | undefined, selectedPluginIds: string[] | null) {
+  const target = await agentSetupTarget(db, after);
+  if (!target) return false;
+  if (!selectedPluginIds?.includes(target.pluginId)) return true;
+  return !sameAgentSetupTarget(await agentSetupTarget(db, before), target);
+}
+
 /** Whether a saved environment change would give active agents a plugin that has not prepared them. */
 export async function agentsNeedSetupForEnvironmentChange(db: Db, before: AgentEnvironmentRef | null | undefined,
   after: AgentEnvironmentRef | null | undefined, users: { environmentId?: string; inheritsDefault: boolean }) {
-  const plugin = after ? await pluginForAgentEnvironment(db, after) : null;
-  if (!plugin || (before && (await pluginForAgentEnvironment(db, before))?.id === plugin.id)) return false;
+  const target = await agentSetupTarget(db, after);
+  if (!target) return false;
+  const previous = await agentSetupTarget(db, before);
+  if (sameAgentSetupTarget(previous, target)) return false;
   const usesEnvironment = or(users.environmentId ? eq(agents.defaultEnvironmentId, users.environmentId) : undefined,
     users.inheritsDefault ? isNull(agents.defaultEnvironmentId) : undefined);
   if (!usesEnvironment) return false;
+  const changesDriver = previous?.pluginId === target.pluginId;
+  const unprepared = changesDriver ? undefined
+    : sql`not coalesce(${agents.lifecycleRequiredPluginIds}, '[]'::jsonb) @> ${JSON.stringify([target.pluginId])}::jsonb`;
   const [waiting] = await db.select({ id: agents.id }).from(agents).where(and(usesEnvironment,
-    inArray(agents.lifecycleState, ["ready", "verifying"]),
-    sql`not coalesce(${agents.lifecycleRequiredPluginIds}, '[]'::jsonb) @> ${JSON.stringify([plugin.id])}::jsonb`)).limit(1);
+    inArray(agents.lifecycleState, changesDriver ? ["ready", "preparing", "verifying"] : ["ready", "verifying"]), unprepared)).limit(1);
   return Boolean(waiting);
 }
 
@@ -288,10 +309,20 @@ const MAX_CACHED_PROVIDER_SCHEMA_BYTES = 64 * 1024;
 export const PROVIDER_SCHEMA_REUSE_MS = 5_000;
 let providerSchemaLookups = 0;
 
+function deepFreezeJson<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) {
+    deepFreezeJson(child);
+  }
+  return value;
+}
+
 export async function resolvePluginSandboxProviderConfigSchema(input: {
-  db: Db; driverKey: string;
+  db: Db; driverKey: string; clone?: boolean;
 }): Promise<Record<string, unknown> | null> {
   const { db, driverKey } = input;
+  const shouldClone = input.clone !== false;
   let cache = providerSchemas.get(db);
   const cached = cache?.get(driverKey);
   const manifestRevision = pluginManifestRevision();
@@ -299,7 +330,7 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
   const lookup = ++providerSchemaLookups;
   if (cached && cached.manifestRevision === manifestRevision
     && startedAt >= cached.checkedAt && startedAt - cached.checkedAt < PROVIDER_SCHEMA_REUSE_MS) {
-    return structuredClone(cached.schema);
+    return shouldClone ? structuredClone(cached.schema) : cached.schema;
   }
   const unchanged = sql`coalesce(plugin_id = ${cached?.pluginId ?? null}::uuid
     and revision = ${cached?.revision ?? null}, false)`;
@@ -334,7 +365,7 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
       throw new Error("Sandbox provider schema revision did not match the retained definition");
     }
     if (cache!.get(driverKey) === cached) cache!.set(driverKey, { ...cached, checkedAt: startedAt, manifestRevision, lookup });
-    return structuredClone(cached.schema);
+    return shouldClone ? structuredClone(cached.schema) : cached.schema;
   }
   const schema = row.configSchema && typeof row.configSchema === "object" && !Array.isArray(row.configSchema)
     ? row.configSchema as Record<string, unknown> : null;
@@ -345,7 +376,12 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
     if (!cache) { cache = new Map(); providerSchemas.set(db, cache); }
     if (cache.size >= MAX_CACHED_PROVIDER_SCHEMAS) cache.delete(cache.keys().next().value!);
     cache.set(driverKey, {
-      pluginId: row.pluginId, revision: row.revision, schema: structuredClone(schema), checkedAt: startedAt, manifestRevision, lookup,
+      pluginId: row.pluginId,
+      revision: row.revision,
+      schema: deepFreezeJson(structuredClone(schema)),
+      checkedAt: startedAt,
+      manifestRevision,
+      lookup,
     });
   }
   return schema;

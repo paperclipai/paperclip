@@ -6,7 +6,7 @@ import { AGGREGATOR_NAMES, isAppAggregator, type AggregatorAppsResponse, type Ar
 import { resolveAggregatorApp, type AppCatalogAggregator } from "@paperclipai/shared/aggregator-app-catalog";
 import { AggregatorDiscoveryUnavailableError, discoverArcadeApps, discoverExecutorApps, type DiscoveredApp } from "../../aggregator-app-discovery.js";
 import { COMPOSIO_APP_TOOLKITS, findComposioCatalogApp } from "@paperclipai/shared/aggregator-app-catalog";
-import type { ComposioAppAccount, ComposioAppAccountInput, ComposioAppSetupInput, ComposioAppSetupResult, ComposioAppSnapshot, ComposioAppsResponse } from "@paperclipai/shared";
+import { COMPOSIO_SIGN_IN_LINK_MISSING, type ComposioAppAccount, type ComposioAppAccountInput, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppSnapshot, type ComposioAppsResponse } from "@paperclipai/shared";
 import { composioAddAccountLink, composioAppAccounts, composioAppSetupResult } from "../../composio-app-setup.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
@@ -78,8 +78,12 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
         ? { headers: projectedConnectionHeaders(connection), managementUrl: connection.config.managementUrl } : {}), endpoint: remoteEndpoint(connection.config), policy: connection.credentialPolicy, connectedAt: asRecord(connection.config.oauth)?.connectedAt })).digest("hex");
   }
 
-  async function cachedComposioApps(connection: typeof toolConnections.$inferSelect, actor: ActorInfo): Promise<ComposioAppSnapshot[]> {
-    const credentialKey = await composioCredentialKey(connection, actor);
+  async function cachedComposioApps(
+    connection: typeof toolConnections.$inferSelect,
+    actor: ActorInfo,
+    precomputedCredentialKey?: string,
+  ): Promise<ComposioAppSnapshot[]> {
+    const credentialKey = precomputedCredentialKey ?? await composioCredentialKey(connection, actor);
     const rows = await db.select().from(toolConnectionAppSnapshots).where(and(
       eq(toolConnectionAppSnapshots.companyId, connection.companyId), eq(toolConnectionAppSnapshots.connectionId, connection.id),
       eq(toolConnectionAppSnapshots.userId, aggregatorUserId(actor)), eq(toolConnectionAppSnapshots.credentialKey, credentialKey),
@@ -88,20 +92,74 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       checkedAt: row.checkedAt.toISOString(), errorAt: row.errorAt?.toISOString() ?? null }));
   }
 
-  async function composioAppsResponse(connection: typeof toolConnections.$inferSelect, actor: ActorInfo): Promise<ComposioAppsResponse> {
-    const credentialKey = await composioCredentialKey(connection, actor);
-    const [sync] = await db.select().from(toolConnectionAppSyncs).where(and(
-      eq(toolConnectionAppSyncs.companyId, connection.companyId), eq(toolConnectionAppSyncs.connectionId, connection.id),
-      eq(toolConnectionAppSyncs.userId, aggregatorUserId(actor)), eq(toolConnectionAppSyncs.credentialKey, credentialKey),
-    ));
+  async function loadComposioAppsAndSync(
+    connection: typeof toolConnections.$inferSelect,
+    actor: ActorInfo,
+    precomputedCredentialKey?: string,
+  ) {
+    const credentialKey = precomputedCredentialKey ?? await composioCredentialKey(connection, actor);
+    const [[sync], apps] = await Promise.all([
+      db.select().from(toolConnectionAppSyncs).where(and(
+        eq(toolConnectionAppSyncs.companyId, connection.companyId), eq(toolConnectionAppSyncs.connectionId, connection.id),
+        eq(toolConnectionAppSyncs.userId, aggregatorUserId(actor)), eq(toolConnectionAppSyncs.credentialKey, credentialKey),
+      )),
+      cachedComposioApps(connection, actor, credentialKey),
+    ]);
     const interrupted = sync?.status === "syncing" && sync.updatedAt.getTime() < Date.now() - composioSyncLeaseMs;
-    return { apps: await cachedComposioApps(connection, actor), sync: {
+    const response: ComposioAppsResponse = { apps, sync: {
       status: interrupted || sync?.status === "unsupported" ? "error" : sync?.status ?? "idle", coverage: "supported_catalog",
       checked: sync?.checked ?? 0, total: sync?.total ?? 0, failed: sync?.failed ?? 0,
       lastCompletedAt: sync?.lastCompletedAt?.toISOString() ?? null,
       error: interrupted ? "App checks were interrupted. Refresh to try again."
         : (sync?.status === "error" || sync?.status === "unsupported") ? "Couldn’t finish checking Composio apps. Refresh to try again." : null,
     } };
+    return { response, credentialKey, syncStatus: sync?.status ?? null };
+  }
+
+  async function composioAppsResponse(connection: typeof toolConnections.$inferSelect, actor: ActorInfo): Promise<ComposioAppsResponse> {
+    return (await loadComposioAppsAndSync(connection, actor)).response;
+  }
+
+  async function hasActiveDiscoveryTool(
+    connection: typeof toolConnections.$inferSelect,
+    provider: "composio" | "executor",
+  ): Promise<boolean> {
+    const query = provider === "composio"
+      ? sql`
+          select exists (
+            select 1
+            from ${toolCatalogEntries}
+            where ${toolCatalogEntries.companyId} = ${connection.companyId}
+              and ${toolCatalogEntries.connectionId} = ${connection.id}
+              and ${toolCatalogEntries.status} = 'active'
+              and ${toolCatalogEntries.name} = 'COMPOSIO_MANAGE_CONNECTIONS'
+              and ${toolCatalogEntries.toolName} = 'COMPOSIO_MANAGE_CONNECTIONS'
+          ) as "hasDiscoveryTool"
+        `
+      : sql`
+          select (
+            exists (
+              select 1
+              from ${toolCatalogEntries}
+              where ${toolCatalogEntries.companyId} = ${connection.companyId}
+                and ${toolCatalogEntries.connectionId} = ${connection.id}
+                and ${toolCatalogEntries.status} = 'active'
+                and ${toolCatalogEntries.name} = 'integrations'
+                and ${toolCatalogEntries.toolName} = 'integrations'
+            )
+            or exists (
+              select 1
+              from ${toolCatalogEntries}
+              where ${toolCatalogEntries.companyId} = ${connection.companyId}
+                and ${toolCatalogEntries.connectionId} = ${connection.id}
+                and ${toolCatalogEntries.status} = 'active'
+                and ${toolCatalogEntries.name} = 'execute'
+                and ${toolCatalogEntries.toolName} = 'execute'
+            )
+          ) as "hasDiscoveryTool"
+        `;
+    const rows = await db.execute<{ hasDiscoveryTool: boolean }>(query);
+    return Boolean(Array.from(rows)[0]?.hasDiscoveryTool);
   }
 
   async function openComposioGateway(connectionId: string, actor: ActorInfo) {
@@ -110,10 +168,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     if (!connectionActorUserId(actor)) throw forbidden("An authorized responsible user is required");
     if (connection.config.sourceTemplateKey !== "composio" || connection.transport !== "mcp_remote"
       || connection.status !== "active" || !connection.enabled) throw unprocessable("Connect your Composio gateway first");
-    const catalog = await db.select().from(toolCatalogEntries).where(and(
-      eq(toolCatalogEntries.companyId, connection.companyId), eq(toolCatalogEntries.connectionId, connection.id),
-    ));
-    if (!catalog.some(tool => tool.toolName === "COMPOSIO_MANAGE_CONNECTIONS" && tool.status === "active")) {
+    if (!(await hasActiveDiscoveryTool(connection, "composio"))) {
       throw unprocessable("Refresh your Composio gateway's actions before configuring this app");
     }
     const endpoint = await resolvedRemoteEndpoint(connection, actor);
@@ -190,13 +245,13 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       return { payload, failedToolkits };
       } catch (error) { await markFailed(); throw error; }
     }
-    return { connection, catalog, credentialKey, manage: async (...args: Parameters<typeof manage>) => (await manage(...args)).payload, checkBatch: manage };
+    return { connection, credentialKey, manage: async (...args: Parameters<typeof manage>) => (await manage(...args)).payload, checkBatch: manage };
   }
 
   async function startComposioAppSync(connectionId: string, force: boolean, actor: ActorInfo) {
     const opened = await openComposioGateway(connectionId, actor);
     const { connection, credentialKey } = opened;
-    const existing = await cachedComposioApps(connection, actor);
+    const existing = await cachedComposioApps(connection, actor, credentialKey);
     const catalog = options.composioAppToolkits ?? COMPOSIO_APP_TOOLKITS;
     const toolkits = [...new Set([...existing.filter(app => app.accounts.length > 0).map(app => app.toolkit), ...catalog])];
     const leaseId = randomUUID();
@@ -256,12 +311,19 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     return provider;
   }
 
-  async function assertDiscoveryActor(actor: ActorInfo) {
-    await actor.managementContext?.reauthorize();
+  async function assertDiscoveryActor(actor: ActorInfo, readOptions?: { alreadyAuthorized?: boolean }) {
+    if (!readOptions?.alreadyAuthorized) {
+      await actor.managementContext?.reauthorize();
+    }
     if (!connectionActorUserId(actor)) throw forbidden("An authorized responsible user is required");
   }
 
-  async function aggregatorDiscoveryState(connection: typeof toolConnections.$inferSelect, actor: ActorInfo, retryUnsupported = false): Promise<AggregatorAppsResponse["discovery"]> {
+  async function aggregatorDiscoveryState(
+    connection: typeof toolConnections.$inferSelect,
+    actor: ActorInfo,
+    retryUnsupported = false,
+    precomputed?: { credentialKey: string; syncStatus: string | null },
+  ): Promise<AggregatorAppsResponse["discovery"]> {
     const provider = aggregatorProvider(connection);
     if (connection.status !== "active" || !connection.enabled) return { availability: "disabled", message: "Restore this gateway to check its accounts." };
     if (provider === "arcade") {
@@ -274,30 +336,35 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       if ((!discovery.secretId || !discovery.userId) && !(hasUserId && connection.authKind === "api_key")) {
         return { availability: "setup_required", message: "Set up account sync to see your Arcade apps here." };
       }
+      return { availability: "available", message: null };
     }
-    const catalog = await db.select({ name: toolCatalogEntries.toolName }).from(toolCatalogEntries).where(and(
-      eq(toolCatalogEntries.companyId, connection.companyId), eq(toolCatalogEntries.connectionId, connection.id), eq(toolCatalogEntries.status, "active"),
-    ));
-    if ((provider === "executor" && !catalog.some(tool => ["integrations", "execute"].includes(tool.name)))
-      || (provider === "composio" && !catalog.some(tool => tool.name === "COMPOSIO_MANAGE_CONNECTIONS"))) {
+    if (!(await hasActiveDiscoveryTool(connection, provider))) {
       return { availability: "unsupported", message: `${AGGREGATOR_NAMES[provider]} account discovery is unavailable on this gateway. Refresh its actions or check its setup.` };
     }
     if (!retryUnsupported && provider === "executor") {
-      const credentialKey = await composioCredentialKey(connection, actor);
-      const [sync] = await db.select({ status: toolConnectionAppSyncs.status }).from(toolConnectionAppSyncs).where(and(
-        eq(toolConnectionAppSyncs.companyId, connection.companyId), eq(toolConnectionAppSyncs.connectionId, connection.id),
-        eq(toolConnectionAppSyncs.userId, aggregatorUserId(actor)), eq(toolConnectionAppSyncs.credentialKey, credentialKey),
-      ));
-      if (sync?.status === "unsupported") return { availability: "unsupported", message: "Executor account discovery is unavailable on this server. You can still use the gateway’s actions." };
+      let syncStatus = precomputed?.syncStatus;
+      if (syncStatus === undefined) {
+        const credentialKey = await composioCredentialKey(connection, actor);
+        const [sync] = await db.select({ status: toolConnectionAppSyncs.status }).from(toolConnectionAppSyncs).where(and(
+          eq(toolConnectionAppSyncs.companyId, connection.companyId), eq(toolConnectionAppSyncs.connectionId, connection.id),
+          eq(toolConnectionAppSyncs.userId, aggregatorUserId(actor)), eq(toolConnectionAppSyncs.credentialKey, credentialKey),
+        ));
+        syncStatus = sync?.status ?? null;
+      }
+      if (syncStatus === "unsupported") return { availability: "unsupported", message: "Executor account discovery is unavailable on this server. You can still use the gateway’s actions." };
     }
     return { availability: "available", message: null };
   }
 
-  async function aggregatorAppsResponse(connection: typeof toolConnections.$inferSelect, actor: ActorInfo): Promise<AggregatorAppsResponse> {
-    await assertDiscoveryActor(actor);
+  async function aggregatorAppsResponse(
+    connection: typeof toolConnections.$inferSelect,
+    actor: ActorInfo,
+    readOptions?: { alreadyAuthorized?: boolean },
+  ): Promise<AggregatorAppsResponse> {
+    await assertDiscoveryActor(actor, readOptions);
     const provider = aggregatorProvider(connection);
-    const result = await composioAppsResponse(connection, actor);
-    const discovery = await aggregatorDiscoveryState(connection, actor);
+    const { response: result, credentialKey, syncStatus } = await loadComposioAppsAndSync(connection, actor);
+    const discovery = await aggregatorDiscoveryState(connection, actor, false, { credentialKey, syncStatus });
     return { provider, discovery, apps: result.apps.map(snapshot => {
       const app = resolveAggregatorApp(provider, snapshot.toolkit, snapshot.accounts[0]?.appName);
       return { ...snapshot, provider, freshness: discovery.availability !== "available" || snapshot.errorAt || result.sync.status === "error" || connection.status !== "active" || !connection.enabled || Date.now() - new Date(snapshot.checkedAt).getTime() > composioSyncTtlMs ? "stale" as const : "fresh" as const, appSlug: app.slug.startsWith(`${provider}:`) ? `${provider}:${connection.id}:${snapshot.toolkit}` : snapshot.accounts[0]?.appSlug ?? app.slug, appName: snapshot.accounts[0]?.appName ?? app.name };
@@ -360,10 +427,10 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     let connection = await getConnectionRow(connectionId);
     const provider = aggregatorProvider(connection);
     const discovery = await aggregatorDiscoveryState(connection, actor, force);
-    if (discovery.availability !== "available") return aggregatorAppsResponse(connection, actor);
+    if (discovery.availability !== "available") return aggregatorAppsResponse(connection, actor, { alreadyAuthorized: true });
     if (provider === "composio") {
       await startComposioAppSync(connectionId, force, actor);
-      return aggregatorAppsResponse(await getConnectionRow(connectionId), actor);
+      return aggregatorAppsResponse(await getConnectionRow(connectionId), actor, { alreadyAuthorized: true });
     }
     // Resolve/refresh the caller's gateway credentials before fingerprinting the lease.
     await resolveCredentialHeaders(connection, actor);
@@ -414,11 +481,10 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       composioSyncJobs.set(leaseId, job);
       void job.finally(() => composioSyncJobs.delete(leaseId)).catch(() => undefined);
     }
-    return aggregatorAppsResponse(await getConnectionRow(connectionId), actor);
+    return aggregatorAppsResponse(await getConnectionRow(connectionId), actor, { alreadyAuthorized: true });
   }
 
   async function configureArcadeDiscovery(connectionId: string, input: ArcadeDiscoverySetupInput, actor: ActorInfo) {
-    await actor?.managementContext?.reauthorize();
     await assertDiscoveryActor(actor);
     const companyId = (await getConnectionRow(connectionId)).companyId;
     await db.transaction(async tx => {
@@ -454,7 +520,11 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
         result = composioAppSetupResult(await opened.manage([{ name: toolkit, action: "list" }]), toolkit);
         if (input.action === "start" && result.status !== "connected") {
           result = composioAppSetupResult(await opened.manage([{ name: toolkit, action: "add" }]), toolkit);
-          if (result.status === "not_connected") throw unprocessable("Composio did not return a sign-in link for this app. Manage it in Composio to check its setup requirements.");
+          if (result.status === "not_connected") {
+            throw unprocessable("Composio did not return a sign-in link for this app. Manage it in Composio to check its setup requirements.", {
+              code: COMPOSIO_SIGN_IN_LINK_MISSING,
+            });
+          }
         }
       } catch (error) {
         requested("failed");
@@ -472,7 +542,16 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
         details: { toolkit, action: input.action, status: result.status } });
       return result;
     },
-    listAggregatorApps: async (connectionId: string, actor: ActorInfo) => aggregatorAppsResponse(await getConnectionRow(connectionId), actor),
+    listAggregatorApps: async (
+      connectionOrId: string | typeof toolConnections.$inferSelect,
+      actor: ActorInfo,
+      readOptions?: { alreadyAuthorized?: boolean },
+    ) => {
+      const connection = typeof connectionOrId === "string"
+        ? await getConnectionRow(connectionOrId)
+        : connectionOrId;
+      return aggregatorAppsResponse(connection, actor, readOptions);
+    },
     refreshAggregatorApps: async (connectionId: string, requested: string[], actor: ActorInfo) => {
     await actor?.managementContext?.reauthorize();
       const connection = await getConnectionRow(connectionId);
@@ -480,14 +559,22 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
         const { manage } = await openComposioGateway(connectionId, actor);
         if (requested.some(toolkit => !findComposioCatalogApp(toolkit))) throw notFound("This Composio app is not in the catalog");
         await manage(requested.map(name => ({ name, action: "list" })));
-        return aggregatorAppsResponse(connection, actor);
+        return aggregatorAppsResponse(connection, actor, { alreadyAuthorized: true });
       }
       return syncAggregatorApps(connectionId, true, actor);
     },
     syncComposioApps: startComposioAppSync,
-    async listComposioApps(connectionId: string, actor: ActorInfo) {
-      const connection = await getConnectionRow(connectionId);
-      await actor.managementContext?.reauthorize();
+    async listComposioApps(
+      connectionOrId: string | typeof toolConnections.$inferSelect,
+      actor: ActorInfo,
+      readOptions?: { alreadyAuthorized?: boolean },
+    ) {
+      const connection = typeof connectionOrId === "string"
+        ? await getConnectionRow(connectionOrId)
+        : connectionOrId;
+      if (!readOptions?.alreadyAuthorized) {
+        await actor.managementContext?.reauthorize();
+      }
       if (!connectionActorUserId(actor)) throw forbidden("An authorized responsible user is required");
       if (connection.config.sourceTemplateKey !== "composio") throw notFound("Composio gateway not found");
       return composioAppsResponse(connection, actor);

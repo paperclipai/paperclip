@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { CoordinatorNeedsYou } from "../components/coordinator/CoordinatorNeedsYou";
 import { CheckCircle2, History, Inbox } from "lucide-react";
 import type { Agent, AttentionItem, AttentionPersonalView, AttentionSubject } from "@paperclipai/shared";
@@ -11,7 +12,7 @@ import { agentsApi } from "../api/agents";
 import { decisionsApi } from "../api/decisions";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { useAttentionBadge, useAttentionCloseActions, useAttentionEveryoneView, useClaimAttentionItem, useDismissAttentionReceipt } from "../hooks/useAttentionViews";
+import { ATTENTION_VIEW_FEED_STALE_TIME_MS, useAttentionBadge, useAttentionCloseActions, useAttentionEveryoneView, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt } from "../hooks/useAttentionViews";
 import { ATTENTION_VIEW_PARAM, parseAttentionView } from "../lib/attention-views";
 import { buildCompanyUserLabelMap } from "../lib/company-members";
 import { AttentionReceiptList, AttentionUnassignedBanner, AttentionViewSwitch } from "../components/AttentionViews";
@@ -180,10 +181,12 @@ function ClassicWhatNeedsMe() {
     setCollapsedGroupKeys(loadCollapsedAttentionGroupKeys(selectedCompanyId));
   }, [selectedCompanyId]);
 
-  const feedQuery = useQuery({
-    // Distinct from the sidebar badge's `queryKeys.attention` so dismissed rows
-    // (needed for the curtains) never inflate the badge count. Invalidating the
-    // `["attention", companyId]` prefix still cascades to this query.
+  const hasActivityBounds = Boolean(activityBounds.activitySince || activityBounds.activityUntil);
+  const useSharedMineFeed = view === "mine" && !hasActivityBounds;
+  const sharedMineFeedQuery = useAttentionViewFeed(selectedCompanyId, "mine", {
+    enabled: useSharedMineFeed,
+  });
+  const customFeedQuery = useQuery({
     queryKey: [
       ...queryKeys.attention(selectedCompanyId!),
       currentUserId,
@@ -197,11 +200,15 @@ function ClassicWhatNeedsMe() {
       view,
       ...activityBounds,
     }),
-    enabled: !!selectedCompanyId && !!currentUserId,
-    refetchOnWindowFocus: true,
+    enabled: !!selectedCompanyId && !!currentUserId && !useSharedMineFeed,
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
+  const feedQuery = useSharedMineFeed ? sharedMineFeedQuery : customFeedQuery;
   const { data: feed, isLoading } = feedQuery;
   const feedView = useQueryView(feedQuery);
+  const feedWaiting = feedView.kind === "loading" || feedView.kind === "reconnecting";
+  usePageContentReady(!selectedCompanyId || !currentUserId || !feedWaiting);
 
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId!),

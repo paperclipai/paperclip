@@ -210,7 +210,7 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     })));
     expect(pushToast).toHaveBeenCalledTimes(eligibility === true ? 1 : 0);
     if (eligibility === true) expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Fix task notifications", body: "Nibbler: Ready for review",
+      title: "Nibbler", body: "Ready for review",
       action: { label: "View task", href: "/issues/PAP-1234" },
     }));
   });

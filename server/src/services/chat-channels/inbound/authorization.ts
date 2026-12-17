@@ -214,7 +214,7 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
           eq(chatIdentityLinks.principalId, principalId),
         ),
       )
-      .for("update")
+      .for("share")
       .then((rows) => rows[0] ?? null);
     if (link?.status === "linked") {
       if (!link.userId) {
@@ -233,7 +233,7 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
             eq(companyMemberships.principalId, link.userId),
           ),
         )
-        .for("update")
+        .for("share")
         .then((rows) => rows[0] ?? null);
       const allowed =
         membership?.status === "active" &&
@@ -263,7 +263,7 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
           eq(companyMemberships.principalId, endpoint.sponsorUserId),
         ),
       )
-      .for("update")
+      .for("share")
       .then((rows) => rows[0] ?? null);
     return {
       allowed:

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, lt, ne, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
+import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
   agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl,
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS, agentRuntimeConfigSchema, getAgentWorkEligibility,
@@ -75,6 +76,7 @@ export interface ClaudeLoginContext {
 }
 
 export interface UpdateAgentOptions {
+  responsibleUserId?: string | null;
   expectedConfigurationRevision?: string;
   expectedConfiguration?: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
   recordRevision?: RevisionMetadata;
@@ -121,7 +123,23 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
 }
 
 export function jsonEqual(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return canonicalJson(left) === canonicalJson(right);
+}
+
+const INSTRUCTION_CONFIGURATION_KEYS = [
+  "instructionsBundleMode",
+  "instructionsRootPath",
+  "instructionsEntryFile",
+  "instructionsFilePath",
+  "agentsMdPath",
+  "promptTemplate",
+  "bootstrapPromptTemplate",
+];
+
+export function adapterConfigWithoutInstructions(adapterConfig: unknown) {
+  return adapterConfig && typeof adapterConfig === "object" && !Array.isArray(adapterConfig)
+    ? Object.fromEntries(Object.entries(adapterConfig).filter(([key]) => !INSTRUCTION_CONFIGURATION_KEYS.includes(key)))
+    : adapterConfig;
 }
 
 export function buildConfigSnapshot(
@@ -219,13 +237,13 @@ function parseFiniteNumberLike(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-export function normalizeRuntimeConfigForNewAgent(runtimeConfig: unknown): Record<string, unknown> {
+export function normalizeRuntimeConfigForNewAgent(runtimeConfig: unknown, defaultMaxConcurrentRuns = AGENT_DEFAULT_MAX_CONCURRENT_RUNS): Record<string, unknown> {
   const normalizedRuntimeConfig = isPlainRecord(runtimeConfig) ? { ...runtimeConfig } : {};
   const heartbeat = isPlainRecord(normalizedRuntimeConfig.heartbeat)
     ? { ...normalizedRuntimeConfig.heartbeat }
     : {};
   if (parseFiniteNumberLike(heartbeat.maxConcurrentRuns) == null) {
-    heartbeat.maxConcurrentRuns = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
+    heartbeat.maxConcurrentRuns = defaultMaxConcurrentRuns;
   }
   normalizedRuntimeConfig.heartbeat = heartbeat;
   return normalizedRuntimeConfig;
@@ -378,6 +396,20 @@ export function agentRecordQueries(db: Db) {
     return db.select().from(agents).where(eq(agents.companyId, companyId));
   }
 
+  async function listCompanyOrgAgentRows(companyId: string) {
+    return db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        role: agents.role,
+        status: agents.status,
+        reportsTo: agents.reportsTo,
+      })
+      .from(agents)
+      .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated")));
+  }
+
   async function listCompanyAgentEligibilityRows(companyId: string): Promise<AgentEligibilityRow[]> {
     return db.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
       status: agents.status, reportsTo: agents.reportsTo }).from(agents).where(eq(agents.companyId, companyId));
@@ -427,6 +459,29 @@ export function agentRecordQueries(db: Db) {
       hydrateAgentSpend([row]).then((rows) => rows[0]!),
     ]);
     return normalizeAgentRow(hydrated, chainRows);
+  }
+
+  async function getIdentityById(id: string) {
+    const row = await db
+      .select({
+        id: agents.id,
+        name: agents.name,
+        appearance: agents.appearance,
+        adapterType: agents.adapterType,
+      })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!row) return null;
+    const appearance = resolveAgentAppearance(row.appearance, row.id);
+    return {
+      id: row.id,
+      name: row.name,
+      appearance,
+      avatarUrl: agentAvatarUrl(appearance),
+      adapterType: row.adapterType,
+    };
   }
 
   async function ensureManager(companyId: string, managerId: string) {
@@ -490,6 +545,6 @@ export function agentRecordQueries(db: Db) {
     });
   }
 
-  return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+  return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyOrgAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
+    getById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

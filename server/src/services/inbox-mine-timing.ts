@@ -1,7 +1,9 @@
 import type { IssueListPhase } from "./issues.js";
+import { runObservedPhase } from "./issue-list-timing.js";
 
-// Closed, content-free phase names for the Mine snapshot. This is a response
-// header only (inspectable in DevTools); it emits no telemetry or spans.
+// Closed, content-free phase names for the Mine snapshot. Emits Server-Timing
+// headers (inspectable in DevTools) and endpoint-gated OTel child spans when
+// OTEL_EXPORTER_OTLP_ENDPOINT is configured.
 export type InboxMinePhase =
   | "access" | "issues" | "parents" | "failures" | "failure_context"
   | `issues_${IssueListPhase}`;
@@ -11,15 +13,16 @@ export type InboxMinePhaseDurations = ReadonlyArray<readonly [InboxMinePhase, nu
 export function createInboxMineTiming() {
   const start = performance.now();
   const durations = new Map<InboxMinePhase, number>();
-  const time = async <T>(phase: InboxMinePhase, read: () => Promise<T>): Promise<T> => {
-    const phaseStart = performance.now();
-    try {
-      return await read();
-    } finally {
-      // Batched reads (context loads in chunks) accumulate into one phase.
-      durations.set(phase, (durations.get(phase) ?? 0) + performance.now() - phaseStart);
-    }
-  };
+  const time = <T>(phase: InboxMinePhase, read: () => Promise<T>): Promise<T> =>
+    runObservedPhase(`inbox.mine.${phase}`, async () => {
+      const phaseStart = performance.now();
+      try {
+        return await read();
+      } finally {
+        // Batched reads (context loads in chunks) accumulate into one phase.
+        durations.set(phase, (durations.get(phase) ?? 0) + performance.now() - phaseStart);
+      }
+    });
   return {
     time,
     /** Adapts the timer to the issue list's internal phases under an `issues_` prefix. */

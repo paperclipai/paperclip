@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
+  PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_COMPLETION_TOOL_DESCRIPTION,
 } from "../../contracts/completion-result.js";
@@ -134,10 +136,73 @@ describe("OpenCode MCP bridge", () => {
     expect(await listed.json()).toMatchObject({
       result: { tools: [
         { name: "documents.read" },
-        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA },
-        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA },
+        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA },
+        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA },
       ] },
     });
+  });
+
+  it("advertises slimmer schemas for caller-supplied terminal tools and request_human_input while preserving full call validation", async () => {
+    const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../../semantic-tools/catalog.js");
+    const rhi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "request_human_input")!;
+    const bridge = await startOpenCodeMcpBridge({
+      secret: "session-secret",
+      tools: [
+        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: structuredClone(PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA) },
+        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: structuredClone(PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA) },
+        { name: "request_human_input", description: rhi.description, inputSchema: structuredClone(rhi.inputSchema as Record<string, unknown>) },
+      ],
+      handler: async () => ({ ok: true }),
+    });
+    bridges.push(bridge);
+    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
+      result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
+    };
+    const byName = new Map(listed.result.tools.map(tool => [tool.name, tool.inputSchema]));
+    expect(byName.get("paperclip_finish")).toEqual(PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA);
+    expect(byName.get("paperclip_block")).toEqual(PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA);
+    expect(((byName.get("request_human_input")?.properties as Record<string, { properties?: Record<string, unknown> }>)?.payload?.properties)).not.toHaveProperty("questions");
+
+    // Supplied call validator still admits legacy aliases on paperclip_finish.
+    const legacyFinish = await (await rpc(bridge, {
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "paperclip_finish",
+        arguments: {
+          schema: "paperclip_finish",
+          reportedWorkDisposition: "completed",
+          summary: "Done.",
+          completionClaim: {
+            contractRevision: "rev-1",
+            objectiveSatisfied: true,
+            criteria: [{ criterionId: "c1", status: "passed", evidenceRefs: ["e1"] }],
+            remainingWork: [],
+          },
+          evidence: [{ ref: "e1" }],
+          verification: [{ command: "pnpm test", status: "pass" }],
+        },
+      },
+    })).json() as { result: { isError?: boolean } };
+    expect(legacyFinish.result.isError).not.toBe(true);
+
+    // Supplied call validator still rejects malformed legacy payload.questions shapes.
+    const malformedLegacyQuestions = await (await rpc(bridge, {
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "request_human_input",
+        arguments: {
+          idempotencyKey: "bad-legacy-q",
+          interactionKind: "questions",
+          title: "Pick one",
+          prompt: "Choose",
+          continuationPolicy: "wake_assignee",
+          payload: { questions: [{ id: "q1", prompt: "Missing selectionMode and options" }] },
+        },
+      },
+    })).json() as { result: { isError?: boolean } };
+    expect(malformedLegacyQuestions.result.isError).toBe(true);
   });
 
   it("delivers a complete large assigned-tool result and replays its receipt without repeating the action", async () => {
@@ -420,40 +485,39 @@ it("returns missing-field guidance before dispatch and accepts an explicit retry
 });
 
 describe("repeated identical tool input rejections", () => {
-  // Recorded in chat-eval cohort 12 (cases.handoff-same-task): on some hosts
-  // handoff_case arrived with no arguments on every call, and the runner
-  // returned the same rejection each time, before the control plane could see it.
-  const handoff = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "handoff_case")!;
-  const call = (bridge: OpenCodeMcpBridge, id: string, args: unknown, name = "paperclip_handoff_case") =>
+  // On some hosts a tool call can arrive with no arguments on every call; the
+  // runner corrects the second identical rejection and stops the third.
+  const reassign = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "reassign_task")!;
+  const call = (bridge: OpenCodeMcpBridge, id: string, args: unknown, name = "paperclip_reassign_task") =>
     rpc(bridge, { id, method: "tools/call", params: { name, arguments: args } })
       .then(response => response.json() as Promise<{ result: { isError?: boolean; content: Array<{ text: string }> } }>);
 
   it("corrects the second identical rejection with the expected properties and stops the third", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const bridge = await startOpenCodeMcpBridge({
-      tools: [{ name: "handoff_case", description: handoff.description, inputSchema: handoff.inputSchema }], handler,
+      tools: [{ name: "reassign_task", description: reassign.description, inputSchema: reassign.inputSchema }], handler,
     });
     bridges.push(bridge);
     const first = (await call(bridge, "1", {})).result.content[0]!.text;
-    expect(first).toMatch(/^Invalid tool input: missing required fields: idempotencyKey, case, instructions\./);
+    expect(first).toMatch(/^Invalid tool input: missing required fields: idempotencyKey, taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason\./);
     expect(first).not.toContain("rejected");
 
     const second = (await call(bridge, "2", {})).result.content[0]!.text;
     expect(second.startsWith(first)).toBe(true);
     expect(second).toContain("This exact call has now been rejected 2 times with the same arguments. Arguments received each time: none.");
-    expect(second).toContain("Expected properties: required idempotencyKey, case, instructions; optional to, toAgentId, phase,");
-    expect(second).toContain("Required fields idempotencyKey, case, instructions did not arrive; if you sent them, send every field as a top-level argument of handoff_case in one call.");
+    expect(second).toContain("Expected properties: required idempotencyKey, taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason; optional assigneeUserId, expectedAssigneeUserId.");
+    expect(second).toContain("Required fields idempotencyKey, taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason did not arrive; if you sent them, send every field as a top-level argument of reassign_task in one call.");
     expect(second).not.toContain("wrong type");
 
     const third = (await call(bridge, "3", {})).result.content[0]!.text;
-    expect(third).toMatch(/^This call was not accepted: handoff_case was already rejected 2 times in this run with these exact arguments\./);
-    expect(third).toContain("Stop calling handoff_case with these arguments: change them, or stop and tell the user what blocked you.");
+    expect(third).toMatch(/^This call was not accepted: reassign_task was already rejected 2 times in this run with these exact arguments\./);
+    expect(third).toContain("Stop calling reassign_task with these arguments: change them, or stop and tell the user what blocked you.");
     expect((await call(bridge, "4", {})).result.content[0]!.text).toContain("already rejected 3 times");
 
     // Changed arguments are judged afresh, and a valid call still runs.
     const changed = (await call(bridge, "5", { idempotencyKey: "k" })).result.content[0]!.text;
-    expect(changed).toMatch(/^Invalid tool input: missing required fields: case, instructions\./);
-    const valid = { idempotencyKey: "k", case: { id: "00000000-0000-4000-8000-000000000001" }, toAgentId: "00000000-0000-4000-8000-000000000002", phase: "build", instructions: "Go." };
+    expect(changed).toMatch(/^Invalid tool input: missing required fields: taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason\./);
+    const valid = { idempotencyKey: "k", taskId: "task-1", assigneeActorId: "agent-2", expectedAssigneeActorId: "agent-1", expectedStatusVersion: 1, reason: "Go." };
     expect((await call(bridge, "6", valid)).result.isError).toBeUndefined();
     expect(handler).toHaveBeenCalledOnce();
   });

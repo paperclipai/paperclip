@@ -303,6 +303,10 @@ When a `run.attach` from a different run succeeds, the wait ends and Runner
 discards the held `run.terminal`. If that attach fails, the wait and its held
 `run.terminal` stay with the old run. A `run.attach` from the same run publishes
 the held `run.terminal`.
+When a controller closes the transport while its run's last turn is still
+awaiting, it sends `turn.stop` before its closing drain. Runner then ends the
+wait and publishes the held `run.terminal`, and the drain commits it. A
+`run.terminal` published only by `runner.suspend` would miss that drain.
 Runner saves the wait with its held `run.terminal` in the provider state; a
 Runner restart during the wait publishes that `run.terminal` once and resumes
 in a fresh process.

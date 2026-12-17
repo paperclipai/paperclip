@@ -3,6 +3,7 @@ import { parseObject } from "../adapters/utils.js";
 import { isResolvedInteractionContinuationWakeContext } from "../modules/run-dispatch/index.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-unavailable-error.js";
+import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "./plugin-worker-unavailable-error.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
@@ -10,7 +11,7 @@ import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-e
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
-import { WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -20,8 +21,20 @@ export const TRANSIENT_WORKSPACE_PREPARATION_CODES: readonly string[] = [
   REMOTE_WORKSPACE_RESTORE_FAILED_CODE, PLUGIN_WORKER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   REPOSITORY_CATALOG_UNAVAILABLE_CODE, REVIEWED_CHAT_BINDING_NOT_READY,
-  STORAGE_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE,
+  STORAGE_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
 ];
+
+/** Transient setup codes whose accepted-interaction wakes stay on the interaction continuation retry lane. */
+export const INTERACTION_OWNED_TRANSIENT_SETUP_CODES: readonly string[] = [
+  PLUGIN_WORKER_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, REPOSITORY_CATALOG_UNAVAILABLE_CODE,
+  REVIEWED_CHAT_BINDING_NOT_READY,
+];
+
+export function isInteractionOwnedTransientSetupCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && INTERACTION_OWNED_TRANSIENT_SETUP_CODES.includes(code);
+}
 
 export function isTransientWorkspacePreparationCode(code: string | null | undefined): boolean {
   return typeof code === "string" && TRANSIENT_WORKSPACE_PREPARATION_CODES.includes(code);
@@ -45,8 +58,6 @@ export function failedPreparationOwnsBoundedRetry(run: Pick<HeartbeatRun,
   if (run.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE)
     return parseObject(run.resultJson?.remoteWorkspaceRestore).retryable === true;
   // An accepted interaction keeps its own continuation retry.
-  return !((run.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE || run.errorCode === WORKSPACE_STORAGE_PENDING_CODE
-    || run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-    || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE || run.errorCode === REVIEWED_CHAT_BINDING_NOT_READY)
+  return !(isInteractionOwnedTransientSetupCode(run.errorCode)
     && isResolvedInteractionContinuationWakeContext(run.contextSnapshot));
 }

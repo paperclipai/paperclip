@@ -12,6 +12,7 @@ import { hasPendingPauseResume } from "./issue-tree-resume.js";
 import { hasPendingBudgetResume } from "./budget-resume-continuation.js";
 import { continuationDeliveryDue } from "./recovery/continuation-delivery-attempt.js";
 import { nextNativeInterruptionCheckAt } from "./native-interruption-continuation.js";
+import { pendingAutoRetryDecisionCondition } from "./execution-status-delivery.js";
 
 export function registerExecutionControlWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -97,7 +98,7 @@ export function executionControlSchedule(db: Db) {
     },
     async continuation() {
       const pending = and(
-        eq(issueRecoveryActions.status, "resolved"),
+        sql`${issueRecoveryActions.status} = 'resolved'`,
         sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
       );
       const rows = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
@@ -108,9 +109,13 @@ export function executionControlSchedule(db: Db) {
       return deadline([waiting?.at ? new Date(waiting.at) : null]);
     },
     async status() {
-      const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-        .where(isNotNull(heartbeatRuns.executionStatusDeliveryId)).limit(1);
-      return rows.length ? retry() : null;
+      const [row] = await db.select({
+        hasReady: sql<boolean | null>`bool_or((${pendingAutoRetryDecisionCondition()}) is not true)`,
+        nextDueAt: sql<string | null>`min(${heartbeatRuns.updatedAt} + interval '60 seconds') filter (where (${pendingAutoRetryDecisionCondition()}) is true)`,
+      }).from(heartbeatRuns)
+        .where(isNotNull(heartbeatRuns.executionStatusDeliveryId));
+      if (row?.hasReady) return retry();
+      return deadline([row?.nextDueAt ? new Date(row.nextDueAt) : null]);
     },
     async disposition() {
       const now = new Date();

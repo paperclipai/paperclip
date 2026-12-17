@@ -260,6 +260,7 @@ fn acpx_projection_matches_shared_plan_question_final_and_terminal_identity() {
                     .as_str()
                     .expect("final text")
                     .to_owned(),
+                segment: 0,
             },
         )
         .expect("project ACPX final"),

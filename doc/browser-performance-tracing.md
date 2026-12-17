@@ -162,7 +162,7 @@ Pages with an explicit content signal:
 | Page | Route | Loaded when |
 | --- | --- | --- |
 | Task (issue) page | `/:companyPrefix/issues/:issueId` | The conversation content has painted: the same point as the `issue-detail:navigate→content-paint` User Timing measure. |
-| All-tasks list (plain task list) | `/:companyPrefix/issues` | The first page of task rows has rendered (or the list shows its error state). The combined inbox and coordinator task views use the idle signal. |
+| All-tasks list (plain task list, combined inbox, and coordinator task views) | `/:companyPrefix/issues` | The primary task rows for the active view have rendered (or the list shows its error state), without waiting for off-list sidebar or metadata queries such as `attention/summary`, `projects`, `agents`, or row-detail enrichment. |
 
 An agent chat with no saved task has no content signal and uses the idle rule.
 
@@ -242,11 +242,13 @@ They differ from live fetch spans in three ways:
 - `http.response.status_code` is present only where the browser exposes
   `responseStatus` (Chromium); it is never guessed.
 - No `traceparent` was sent with these requests, so they do not join the
-  server's spans. Use `paperclip.api.area` and the timings; for the server
+  server's spans. Use `paperclip.api.route`, `paperclip.api.server_ms` (from
+  the response's `Server-Timing` header), and the timings; for the server
   side, query server spans by time.
 
 They carry `paperclip.api.timing_source = resource_timing`. The URL is reduced
-to `paperclip.api.area` by the same sanitizer as live fetch spans.
+to `paperclip.api.area` and `paperclip.api.route` by the same sanitizer as live
+fetch spans.
 
 ### Attributes
 
@@ -266,7 +268,9 @@ Attributes (the complete allowlist):
 | `paperclip.web_vital.name` | `web_vital.*` | `LCP`, `INP`, `CLS` |
 | `paperclip.web_vital.value` | `web_vital.*` | ms for LCP and INP; unitless for CLS |
 | `paperclip.web_vital.rating` | `web_vital.*` | `good`, `needs-improvement`, `poor` |
-| `paperclip.api.area` | fetch | First path segment after `/api/` when it is a fixed word (`issues`, `companies`, …), else `other`. Use the joined server span's route for detail. |
+| `paperclip.api.area` | fetch, backfilled `HTTP` | First path segment after `/api/` when it is a fixed word (`issues`, `companies`, …), else `other`. |
+| `paperclip.api.route` | fetch, backfilled `HTTP` | Low-cardinality route template from a closed allowlist (for example `/companies/:id/inbox/mine`, `/companies/:id/attention/summary`, `/companies/:id/issues/summaries`, `/issues/:id/chat-bootstrap`), falling back to `/companies/:id/other`, `/issues/:id/other`, or `/other`. Raw UUIDs, task identifiers, slugs, and query values are never kept. |
+| `paperclip.api.server_ms` | fetch, backfilled `HTTP` | Server processing duration in ms extracted from `Server-Timing` (`paperclip_api`, falling back to `paperclip_inbox`), from `PerformanceResourceTiming.serverTiming` on backfilled spans and the `Server-Timing` response header on live spans; absent when unavailable. |
 | `paperclip.api.timing_source` | backfilled `HTTP` | `resource_timing` |
 | `http.request.method`, `http.response.status_code`, `error.type` | fetch | OpenTelemetry HTTP semantics (backfilled spans: status only, where the browser exposes it) |
 | `SampleRate` | all, when sampling | 1-in-N weight |
@@ -320,10 +324,10 @@ GROUP BY   paperclip.page.load_type
 **API requests during hard loads of the all-tasks page**
 
 ```text
-VISUALIZE  P95(duration_ms), COUNT
+VISUALIZE  P95(duration_ms), P95(paperclip.api.server_ms), COUNT
 WHERE      paperclip.api.timing_source = resource_timing
            paperclip.page.route = /:companyPrefix/issues
-GROUP BY   paperclip.api.area
+GROUP BY   paperclip.api.route
 ```
 
 Group by `service.version` to compare builds. For a timeout rate, count

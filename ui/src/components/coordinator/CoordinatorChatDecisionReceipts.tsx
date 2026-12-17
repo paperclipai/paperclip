@@ -2,26 +2,27 @@ import { useMemo } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import type { DecisionHistoryItem, DecisionHistoryPage } from "@paperclipai/shared";
 import { ArrowUpRight, Check, MessageSquare, RotateCcw, X } from "lucide-react";
-import { api, detachInflightGet } from "@/api/client";
 import { Link } from "@/lib/router";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 import { Button } from "@/components/ui/button";
+import {
+  COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
+  getViewerScopedChatProjection,
+} from "./CoordinatorChatTaskHandoffs";
 
 export function useCoordinatorChatDecisionReceipts(issueId: string | null, conversationMode: boolean | undefined) {
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
   const query = useInfiniteQuery({
     queryKey: ["issues", "decision-receipts", issueId, userId],
     enabled: enabled && !!issueId && !!userId && conversationMode === true,
+    staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: "100" });
       if (pageParam) params.set("cursor", pageParam);
       const path = `/issues/${issueId}/decision-receipts?${params}`;
-      // React Query deduplicates by viewer; never join an older account's
-      // URL-only HTTP request after its session has changed.
-      detachInflightGet(path);
-      return api.get<DecisionHistoryPage>(path, { signal, cache: "no-store" });
+      return getViewerScopedChatProjection<DecisionHistoryPage>(path, userId!, signal);
     },
     getNextPageParam: page => page.nextCursor,
     });

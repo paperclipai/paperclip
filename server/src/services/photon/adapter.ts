@@ -1,9 +1,12 @@
+import { createOwnedPhotonClient } from "./owned-client.js";
+import { PhotonUsefulClient, type PhotonUsefulCloseReceipt } from "./useful-client.js";
 import { PhotonRecoveryTransport } from "./recovery-transport.js";
 import { createHash } from "node:crypto";
 import {
-  createGrpcClient,
   type GrpcAdvancedIMessage,
   type Message as PhotonMessage,
+  type MessageReaction as PhotonMessageReaction,
+  type SettableMessageReaction as PhotonSettableReaction,
   type Chat as PhotonChat,
 } from "@photon-ai/advanced-imessage";
 import {
@@ -13,6 +16,7 @@ import {
   type Adapter,
   type AdapterPostableMessage,
   type ChatInstance,
+  type EmojiValue,
   type FileUpload,
   type FormattedContent,
   type FetchOptions,
@@ -30,6 +34,10 @@ import {
   type PhotonAttachmentLocator,
 } from "./attachments.js";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import {
+  extractPhotonLinkPreviewUrls,
+  isStandalonePhotonRichLinkText,
+} from "./rich-links.js";
 
 export interface PhotonThread {
   lineId: string;
@@ -88,20 +96,192 @@ export function splitPhotonText(text: string, maximum = 4000): string[] {
   if (points.length) result.push(points.join(""));
   return result;
 }
-function textOf(message: AdapterPostableMessage): string {
-  if (typeof message === "string") return message;
-  if ("markdown" in message) return message.markdown;
-  if ("raw" in message) return message.raw;
-  if ("ast" in message) return stringifyMarkdown(message.ast);
-  if ("fallbackText" in message) return message.fallbackText ?? "";
+export function formatPhotonPlainText(input: string): string {
+  const normalized = input.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const out: string[] = [];
+  let inCodeBlock = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock) {
+      out.push(line);
+      continue;
+    }
+    const codeSpans: string[] = [];
+    let next = line.replace(/`([^`\n]+)`/g, (_m, code: string) => {
+      const token = `\uE000PHOTONCODE${codeSpans.length}\uE001`;
+      codeSpans.push(code);
+      return token;
+    });
+    next = next
+      .replace(/^(\s*)#{1,6}\s+/, "$1")
+      .replace(/^(\s*)>\s?/, "$1")
+      .replace(/^(\s*)[-*]\s+/, "$1• ");
+    next = next.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_m, alt: string, url: string) => {
+      const label = alt.trim();
+      return label && label !== url ? `${label} (${url})` : url;
+    });
+    next = next.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
+      const clean = label.trim();
+      return clean && clean !== url ? `${clean} (${url})` : url;
+    });
+    next = next.replace(/\*\*([^*\n]+)\*\*/g, "$1");
+    next = next.replace(/(^|[\s([{"'])__([^_\n]+)__(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
+    next = next.replace(/~~([^~\n]+)~~/g, "$1");
+    next = next.replace(/(^|[\s([{"'])\*([^*\n]+)\*(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
+    next = next.replace(/(^|[\s([{"'])_([^_\n]+)_(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
+    if (codeSpans.length > 0) {
+      next = next.replace(/\uE000PHOTONCODE(\d+)\uE001/g, (_m, idx: string) => codeSpans[Number(idx)] ?? "");
+    }
+    out.push(next);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function rawTextOf(message: AdapterPostableMessage): { text: string; formatMarkdown: boolean } {
+  if (typeof message === "string") return { text: message, formatMarkdown: true };
+  if ("markdown" in message) return { text: message.markdown, formatMarkdown: true };
+  if ("raw" in message) return { text: message.raw, formatMarkdown: false };
+  if ("ast" in message) return { text: stringifyMarkdown(message.ast), formatMarkdown: true };
+  if ("fallbackText" in message) return { text: message.fallbackText ?? "", formatMarkdown: true };
   throw new Error("Photon requires a reviewed text or poll publication");
+}
+
+export function toPhotonReaction(
+  emoji: EmojiValue | string,
+): PhotonSettableReaction {
+  const raw = (typeof emoji === "string" ? emoji : emoji.name).trim();
+  const normalized = raw.replace(/^:+|:+$/g, "").toLowerCase();
+  switch (normalized) {
+    case "eyes":
+    case "👀":
+      return { kind: "emoji", emoji: "👀" };
+    case "thumbs_up":
+    case "thumbsup":
+    case "+1":
+    case "like":
+    case "👍":
+      return { kind: "like" };
+    case "thumbs_down":
+    case "thumbsdown":
+    case "-1":
+    case "dislike":
+    case "👎":
+      return { kind: "dislike" };
+    case "heart":
+    case "love":
+    case "❤️":
+    case "❤":
+      return { kind: "love" };
+    case "laugh":
+    case "laughing":
+    case "joy":
+    case "😂":
+      return { kind: "laugh" };
+    case "exclamation":
+    case "emphasize":
+    case "‼️":
+    case "‼":
+      return { kind: "emphasize" };
+    case "question":
+    case "❓":
+      return { kind: "question" };
+    case "white_check_mark":
+    case "check":
+    case "✅":
+      return { kind: "emoji", emoji: "✅" };
+    case "warning":
+    case "⚠️":
+      return { kind: "emoji", emoji: "⚠️" };
+    case "x":
+    case "❌":
+      return { kind: "emoji", emoji: "❌" };
+    case "hourglass":
+    case "hourglass_flowing_sand":
+    case "⏳":
+      return { kind: "emoji", emoji: "⏳" };
+    default:
+      if (/[^\x00-\x7F]/.test(raw)) return { kind: "emoji", emoji: raw };
+      return { kind: "like" };
+  }
+}
+
+export function fromPhotonReaction(
+  reaction: PhotonMessageReaction,
+): { name: string; rawEmoji: string } | null {
+  switch (reaction.kind) {
+    case "love":
+      return { name: "heart", rawEmoji: "❤️" };
+    case "like":
+      return { name: "thumbs_up", rawEmoji: "👍" };
+    case "dislike":
+      return { name: "thumbs_down", rawEmoji: "👎" };
+    case "laugh":
+      return { name: "laugh", rawEmoji: "😂" };
+    case "emphasize":
+      return { name: "exclamation", rawEmoji: "‼️" };
+    case "question":
+      return { name: "question", rawEmoji: "❓" };
+    case "emoji": {
+      const emoji = reaction.emoji?.trim();
+      if (!emoji) return null;
+      if (emoji === "👀") return { name: "eyes", rawEmoji: emoji };
+      if (emoji === "✅") return { name: "white_check_mark", rawEmoji: emoji };
+      if (emoji === "👍") return { name: "thumbs_up", rawEmoji: emoji };
+      if (emoji === "👎") return { name: "thumbs_down", rawEmoji: emoji };
+      if (emoji === "❤️" || emoji === "❤") return { name: "heart", rawEmoji: emoji };
+      return { name: emoji, rawEmoji: emoji };
+    }
+    default:
+      return null;
+  }
 }
 
 export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
   readonly name = "imessage-photon";
   readonly lockScope = "channel" as const;
   readonly botUserId: string;
-  readonly client: GrpcAdvancedIMessage;
+  private localClient?: GrpcAdvancedIMessage;
+  private usefulClient?: PhotonUsefulClient<GrpcAdvancedIMessage>;
+  onUsefulClientDebt?: () => Promise<void>;
+  async drainUsefulClient(afterClose?: PhotonUsefulCloseReceipt): Promise<void> {
+    if (afterClose) await this.externalClientOwner().drain(afterClose);
+    else await this.usefulClient?.drain();
+  }
+  hasUnrecordedUsefulClientDebt(): boolean { return this.usefulClient?.hasUnrecordedCleanupDebt() ?? false; }
+  inspectPhysicalIdle(): "none" | "present" | "unknown" {
+    if (this.disconnectRunning) return "unknown";
+    if (this.localClient || this.recovery || this.typing.size) return "present";
+    // A missing lazy owner is not evidence that the initial client was joined.
+    return this.usefulClient?.inspectIdle() ?? "unknown";
+  }
+  private makeClient(): GrpcAdvancedIMessage {
+    return createOwnedPhotonClient({ address: this.authentication.address, token: () => this.authentication.token(), tls: true,
+      retry: false, autoIdempotency: false, timeout: 25_000,
+      channelOptions: { "grpc.max_receive_message_length": MAX_ATTACHMENT_BYTES + 1024 * 1024 } });
+  }
+  get client(): GrpcAdvancedIMessage {
+    if (this.usefulClient) throw new Error("External Photon unary calls require their useful-operation owner");
+    if (!this.localClient) throw new Error("Photon local client is closed");
+    return this.localClient;
+  }
+  private externalClientOwner(): PhotonUsefulClient<GrpcAdvancedIMessage> {
+    if (!this.usefulClient) {
+      if (!this.localClient) throw new Error("Photon useful cleanup has no original client owner");
+      this.usefulClient = new PhotonUsefulClient(() => this.makeClient(), this.localClient, async () => { if (!this.onUsefulClientDebt) throw new Error("Photon physical debt owner is unavailable"); await this.onUsefulClientDebt(); });
+      this.localClient = undefined;
+    }
+    return this.usefulClient;
+  }
+  async useExternalIntake(): Promise<void> {
+    await this.externalClientOwner().drain();
+  }
+  withClient<T>(action: (client: GrpcAdvancedIMessage) => Promise<T>): Promise<T> {
+    return this.usefulClient ? this.usefulClient.run(action) : action(this.client);
+  }
   private closed = false;
   private recovery?: PhotonRecoveryTransport;
   private readonly typing = new Map<string, ReturnType<typeof setTimeout>>();
@@ -117,30 +297,39 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     client?: GrpcAdvancedIMessage,
   ) {
     this.botUserId = authentication.identity.phoneNumber;
-    this.client =
-      client ??
-      createGrpcClient({
-        address: authentication.address,
-        token: () => authentication.token(),
-        tls: true,
-        retry: false,
-        autoIdempotency: false,
-        timeout: 25_000,
-        channelOptions: {
-          "grpc.max_receive_message_length": MAX_ATTACHMENT_BYTES + 1024 * 1024,
-        },
-      });
+    this.localClient = client ?? this.makeClient();
   }
   async initialize(_chat: ChatInstance): Promise<void> {
     await this.authentication.token();
   }
+  private disconnectAttempt?: Promise<void>;
+  private disconnectRunning = false;
+  /** Observe exactly the normal Chat SDK's last disconnect invocation. This
+   * does not start another close or convert missing ownership into success. */
+  async joinDisconnectAttempt(): Promise<void> {
+    if (!this.disconnectAttempt) throw new Error("Photon normal adapter disconnect was not attempted");
+    await this.disconnectAttempt;
+  }
   async disconnect(): Promise<void> {
+    if (this.disconnectRunning) return await this.disconnectAttempt;
+    const attempt = this.disconnectResources();
+    this.disconnectAttempt = attempt;
+    this.disconnectRunning = true;
+    try { await attempt; }
+    finally { if (this.disconnectAttempt === attempt) this.disconnectRunning = false; }
+  }
+  private async disconnectResources(): Promise<void> {
     this.closed = true;
     for (const timer of this.typing.values()) clearTimeout(timer);
     this.typing.clear();
     this.authentication.retire();
-    this.recovery?.close();
-    await this.client.close();
+    const localClient = this.localClient;
+    const closed = await Promise.allSettled([
+      ...(this.recovery ? [this.recovery.close()] : []),
+      ...(this.usefulClient ? [this.usefulClient.close()] : localClient ? [localClient.close().then(() => { if (this.localClient === localClient) this.localClient = undefined; })] : []),
+    ]);
+    const errors = closed.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (errors.length) throw new AggregateError(errors, "Photon receiver and useful sender shutdown remain incomplete");
   }
   encodeThreadId(value: PhotonThread): string {
     if (value.isGroup && this.authentication.identity.allocation === "shared")
@@ -167,11 +356,11 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
   async chatInfo(id: string): Promise<PhotonChat> {
     if (this.closed) throw new Error("Photon runtime retired");
     const identity = this.decodeThreadId(id);
-    const chat = await this.client.chats
+    const chat = await this.withClient(client => client.chats
       .get(identity.chatGuid)
       .catch((error) => {
         throw photonFailure(error);
-      });
+      }));
     if (
       chat.guid !== identity.chatGuid ||
       chat.isGroup !== identity.isGroup ||
@@ -254,15 +443,18 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
             attachmentGuid: locator.attachmentGuid,
           },
           fetchData: () =>
-            downloadPhotonAttachment(
-              this.client,
+            this.withClient(client => downloadPhotonAttachment(
+              client,
               this.authentication.identity.lineId,
               locator,
               this.authentication.identity.allocation,
-            ),
+            )),
         };
       });
-    const text = raw.content.text ?? "";
+    const rawText = raw.content.text ?? "";
+    const text = rawText.includes("\uFFFC")
+      ? rawText.replace(/\uFFFC/g, "").trim()
+      : rawText;
     return new Message({
       id: raw.guid,
       threadId,
@@ -301,22 +493,22 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
   async fetchMessage(id: string, messageId: string) {
     const chat = await this.chatInfo(id);
     return this.normalize(
-      await this.client.messages.get(messageId).catch((error) => {
+      await this.withClient(client => client.messages.get(messageId).catch((error) => {
         throw photonFailure(error);
-      }),
+      })),
       chat,
     );
   }
   async fetchMessages(id: string, options?: FetchOptions) {
     const chat = await this.chatInfo(id);
-    const page = await this.client.messages
+    const page = await this.withClient(client => client.messages
       .listInChat(chat.guid, {
         pageSize: Math.min(options?.limit ?? 50, 100),
         pageToken: options?.cursor,
       })
       .catch((error) => {
         throw photonFailure(error);
-      });
+      }));
     return {
       messages: page.messages
         .map((message) => this.normalize(message, chat))
@@ -348,11 +540,11 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     if (this.closed) return;
     if (this.typing.has(id)) clearTimeout(this.typing.get(id));
     await this.typingGuard?.(refresh ? id : undefined);
-    await this.client.chats
+    await this.withClient(client => client.chats
       .setTyping(this.decodeThreadId(id).chatGuid, true)
       .catch((error) => {
         throw photonFailure(error);
-      });
+      }));
     if (this.closed) return;
     // Refresh while work is running; final/prompt publication or runtime
     // retirement clears this timer. Every refresh checks endpoint ownership.
@@ -367,9 +559,9 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     if (this.typing.has(id)) clearTimeout(this.typing.get(id));
     this.typing.delete(id);
     if (!this.closed)
-      await this.client.chats
+      await this.withClient(client => client.chats
         .setTyping(this.decodeThreadId(id).chatGuid, false)
-        .catch(() => {});
+        .catch(() => {}));
   }
   async postMessage(
     _id: string,
@@ -391,11 +583,27 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
   async deleteMessage(): Promise<never> {
     throw new Error("Photon message deletion is not supported");
   }
-  async addReaction(): Promise<void> {
-    /* Receipt reactions are intentionally not published. */
+  async addReaction(
+    threadId: string,
+    messageId: string,
+    emoji: EmojiValue | string,
+  ): Promise<void> {
+    const { chatGuid } = this.decodeThreadId(threadId);
+    const reaction = toPhotonReaction(emoji);
+    await this.withClient((client) =>
+      client.messages.setReaction(chatGuid, messageId, reaction, true),
+    );
   }
-  async removeReaction(): Promise<void> {
-    /* Reactions never represent approvals. */
+  async removeReaction(
+    threadId: string,
+    messageId: string,
+    emoji: EmojiValue | string,
+  ): Promise<void> {
+    const { chatGuid } = this.decodeThreadId(threadId);
+    const reaction = toPhotonReaction(emoji);
+    await this.withClient((client) =>
+      client.messages.setReaction(chatGuid, messageId, reaction, false),
+    );
   }
 
   async publish(
@@ -406,12 +614,71 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       replyTo?: string;
       replaceMessageId?: string;
       retryUnknown?: boolean;
+      resolvePreviewUrl?: (url: string) => Promise<string>;
       assertCurrent(): Promise<void>;
     },
   ): Promise<{ id: string; messageIds: string[] }> {
     const chat = await this.chatInfo(id);
     if (chat.isArchived) throw new Error("Photon conversation is unavailable");
-    const text = textOf(message);
+    const extracted = rawTextOf(message);
+    const renderedKey = `rendered-text:${publicationId}`;
+    let text = extracted.text;
+    if (extracted.formatMarkdown) {
+      const sourceDigest = createHash("sha256")
+        .update(extracted.text)
+        .digest("hex");
+      const existingRendered = await this.state.read<{
+        schema: 1;
+        sourceDigest: string;
+        text: string;
+      }>(renderedKey);
+      if (existingRendered) {
+        if (existingRendered.sourceDigest !== sourceDigest) {
+          throw new Error("Photon publication payload changed after preparation");
+        }
+        text = existingRendered.text;
+      } else {
+        const formatted = formatPhotonPlainText(extracted.text);
+        let chosen = formatted;
+        if (formatted !== extracted.text) {
+          const existingFirstPart = await this.state.read<SendRecord>(
+            `send:${publicationId}:text-0`,
+          );
+          if (existingFirstPart) {
+            const rawFirstPart = splitPhotonText(extracted.text)[0];
+            const rawDigest = createHash("sha256")
+              .update(
+                JSON.stringify({
+                  chatGuid: chat.guid,
+                  text: rawFirstPart,
+                  replyTo: options.replyTo,
+                  replaceMessageId: options.replaceMessageId,
+                }),
+              )
+              .digest("hex");
+            if (existingFirstPart.digest === rawDigest) {
+              chosen = extracted.text;
+            }
+          }
+        }
+        const pinned = await this.state.update<{
+          schema: 1;
+          sourceDigest: string;
+          text: string;
+        }>(renderedKey, (current) => {
+          if (current) {
+            if (current.sourceDigest !== sourceDigest) {
+              throw new Error(
+                "Photon publication payload changed after preparation",
+              );
+            }
+            return current;
+          }
+          return { schema: 1, sourceDigest, text: chosen };
+        });
+        text = pinned.text;
+      }
+    }
     const files =
       typeof message !== "string" && "files" in message
         ? (message.files ?? [])
@@ -419,20 +686,109 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     const parts = splitPhotonText(text);
     if (options.replaceMessageId && (parts.length !== 1 || files.length))
       throw new Error("Photon cannot edit a multipart publication");
+    const singleStandaloneLink =
+      !options.replaceMessageId &&
+      parts.length === 1 &&
+      isStandalonePhotonRichLinkText(parts[0]!);
+    const previewUrls = options.replaceMessageId
+      ? []
+      : extractPhotonLinkPreviewUrls(text);
+    const urlsToResolve = singleStandaloneLink
+      ? [parts[0]!]
+      : previewUrls;
+    let resolvedPreviewMap: Record<string, string> = {};
+    if (options.resolvePreviewUrl && urlsToResolve.length > 0) {
+      const previewSourceDigest = createHash("sha256")
+        .update(JSON.stringify(urlsToResolve))
+        .digest("hex");
+      const previewLinksKey = `rendered-preview-links:${publicationId}`;
+      const existingLinks = await this.state.read<{
+        schema: 1;
+        sourceDigest: string;
+        urls: Record<string, string>;
+      }>(previewLinksKey);
+      if (existingLinks) {
+        if (existingLinks.sourceDigest !== previewSourceDigest) {
+          throw new Error("Photon publication payload changed after preparation");
+        }
+        resolvedPreviewMap = existingLinks.urls;
+      } else {
+        const hasLegacySendRecord = Boolean(
+          await this.state.read<SendRecord>(
+            singleStandaloneLink
+              ? `send:${publicationId}:text-0`
+              : `send:${publicationId}:link-0`,
+          ),
+        );
+        const resolved: Record<string, string> = {};
+        if (!hasLegacySendRecord) {
+          for (const candidate of urlsToResolve) {
+            try {
+              const substituted = await options.resolvePreviewUrl(candidate);
+              if (substituted && substituted !== candidate) {
+                resolved[candidate] = substituted;
+              }
+            } catch {
+            }
+          }
+        }
+        const pinnedLinks = await this.state.update<{
+          schema: 1;
+          sourceDigest: string;
+          urls: Record<string, string>;
+        }>(previewLinksKey, (current) => {
+          if (current) {
+            if (current.sourceDigest !== previewSourceDigest) {
+              throw new Error(
+                "Photon publication payload changed after preparation",
+              );
+            }
+            return current;
+          }
+          return {
+            schema: 1,
+            sourceDigest: previewSourceDigest,
+            urls: resolved,
+          };
+        });
+        resolvedPreviewMap = pinnedLinks.urls;
+      }
+    }
     let lastId: string | undefined;
     const messageIds: string[] = [];
     for (let index = 0; index < parts.length; index++) {
+      const partText =
+        singleStandaloneLink && index === 0
+          ? (resolvedPreviewMap[parts[0]!] ?? parts[0]!)
+          : parts[index]!;
       lastId = await this.sendPart(
         publicationId,
         `text-${index}`,
         {
           chatGuid: chat.guid,
-          text: parts[index],
+          text: partText,
           replyTo: options.replyTo,
           replaceMessageId: options.replaceMessageId,
         },
         undefined,
-        options,
+        singleStandaloneLink
+          ? { ...options, enableLinkPreview: true }
+          : options,
+      );
+      messageIds.push(lastId);
+    }
+    for (let index = 0; index < previewUrls.length; index++) {
+      const previewUrl = resolvedPreviewMap[previewUrls[index]!] ?? previewUrls[index]!;
+      lastId = await this.sendPart(
+        publicationId,
+        `link-${index}`,
+        {
+          chatGuid: chat.guid,
+          text: previewUrl,
+          replyTo: options.replyTo,
+        },
+        undefined,
+        { ...options, enableLinkPreview: true },
       );
       messageIds.push(lastId);
     }
@@ -474,7 +830,11 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       replaceMessageId?: string;
     },
     file: FileUpload | undefined,
-    options: { retryUnknown?: boolean; assertCurrent(): Promise<void> },
+    options: {
+      retryUnknown?: boolean;
+      enableLinkPreview?: boolean;
+      assertCurrent(): Promise<void>;
+    },
   ): Promise<string> {
     const key = `send:${publicationId}:${part}`;
     const digest = createHash("sha256")
@@ -506,10 +866,10 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       await options.assertCurrent();
       await save({ phase: "uploading" });
       try {
-        const uploaded = await this.client.attachments.upload({
+        const uploaded = await this.withClient(client => client.attachments.upload({
           fileName: file.filename,
           data: file.data as Buffer,
-        });
+        }));
         if (!uploaded.attachment.guid)
           throw new PhotonError(
             "delivery_unknown",
@@ -527,8 +887,9 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       }
     }
     await options.assertCurrent();
-    if (payload.replaceMessageId) {
-      const original = await this.client.messages.get(payload.replaceMessageId);
+    const replaceMessageId = payload.replaceMessageId;
+    if (replaceMessageId) {
+      const original = await this.withClient(client => client.messages.get(replaceMessageId));
       if (
         !original.isFromMe ||
         !original.chatGuids.includes(payload.chatGuid) ||
@@ -543,25 +904,30 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     const clientMessageId = createHash("sha256")
       .update(`${this.state.scope.endpointId}:${publicationId}:${part}`)
       .digest("hex");
+    const attachmentGuid = record.attachmentGuid;
     try {
-      const result = record.attachmentGuid
-        ? await this.client.messages.sendAttachment(
+      const result = attachmentGuid
+        ? await this.withClient(client => client.messages.sendAttachment(
             payload.chatGuid,
-            record.attachmentGuid,
+            attachmentGuid,
             { clientMessageId, replyTo: payload.replyTo },
-          )
-        : payload.replaceMessageId
-          ? await this.client.messages.edit(
+          ))
+        : replaceMessageId
+          ? await this.withClient(client => client.messages.edit(
               payload.chatGuid,
-              payload.replaceMessageId,
+              replaceMessageId,
               payload.text!,
               { clientMessageId },
-            )
-          : await this.client.messages.sendText(
+            ))
+          : await this.withClient(client => client.messages.sendText(
               payload.chatGuid,
               payload.text!,
-              { clientMessageId, replyTo: payload.replyTo },
-            );
+              {
+                clientMessageId,
+                replyTo: payload.replyTo,
+                ...(options.enableLinkPreview ? { enableLinkPreview: true } : {}),
+              },
+            ));
       if (!result.guid || !result.chatGuids.includes(payload.chatGuid))
         throw new Error("Photon returned an invalid send receipt");
       await save({ phase: "sent", messageGuid: result.guid });

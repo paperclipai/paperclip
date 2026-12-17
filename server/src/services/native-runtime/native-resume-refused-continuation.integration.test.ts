@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions,
-  issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
+  issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
+import { executeEnvironmentTask } from "../environment-task-runtime.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 
 const provider = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => ({
@@ -37,7 +41,7 @@ describe("native run whose environment refuses to resume its saved session", () 
   afterAll(async () => { await temporary?.cleanup(); });
 
   async function refuseAdmission(input: { reason: Reason; resumedFrom: string | null; scheduledRetryReason?: string;
-    scheduledRetryAttempt?: number; resultJson?: Record<string, unknown> }) {
+    scheduledRetryAttempt?: number; resultJson?: Record<string, unknown>; attachFailure?: Record<string, unknown>; priorTurn?: boolean }) {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Write the brief", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId, createdByUserId: "board-user", responsibleUserId: "board-user" });
@@ -67,7 +71,14 @@ describe("native run whose environment refuses to resume its saved session", () 
       interactionResponses: [], credentialBindings: [],
     };
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
-    provider.execute.mockReset().mockRejectedValue(new Error(`runner_task_admission_rejected: ${input.reason}`));
+    if (input.priorTurn) await db.insert(heartbeatRunEvents).values({
+      companyId, runId, agentId, seq: 1, eventType: "turn.started", stream: "system", level: "info",
+    });
+    const message = input.attachFailure
+      ? `PRP command run.attach failed: ${JSON.stringify({ commandType: "run.attach", status: "failed",
+          result: { code: "command_execution_failed", ...input.attachFailure } })}`
+      : `runner_task_admission_rejected: ${input.reason}`;
+    provider.execute.mockReset().mockRejectedValue(new Error(message));
     await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend: {
       descriptor: async () => { throw new Error("Unexpected provider call"); },
       openSession: async () => { throw new Error("Unexpected provider call"); },
@@ -76,7 +87,7 @@ describe("native run whose environment refuses to resume its saved session", () 
     const retries = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return { issueId, runId, coordinator, retries, holds, issue: updatedIssue! };
+    return { issueId, runId, normalizedSessionId: native.normalizedSessionId, coordinator, retries, holds, issue: updatedIssue! };
   }
 
   function expectPermanentRefusal(refused: Awaited<ReturnType<typeof refuseAdmission>>) {
@@ -113,6 +124,38 @@ describe("native run whose environment refuses to resume its saved session", () 
     await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, retry!.id));
   }, 120_000);
 
+  const savedIdentityRefusal = { sidecarRejection: { command: "session.open", code: "ACPX_ADMISSION_IDENTITY",
+    message: "ACPX recovery identity does not match the persisted runtime record" } };
+
+  it.each([savedIdentityRefusal, { classification: "provider_state_incompatible" }])(
+    "continues an incompatible provider attachment once without a plugin admission rejection", async attachFailure => {
+      const refused = await refuseAdmission({ reason: "session_state_incompatible", resumedFrom: null, attachFailure });
+      expect(refused.retries).toHaveLength(1);
+      const [retry] = refused.retries;
+      expect(retry).toMatchObject({ retryOfRunId: refused.runId, scheduledRetryAttempt: 1,
+        status: "scheduled_retry", contextSnapshot: { forceFreshSession: true, issueId: refused.issueId } });
+      expect(refused.coordinator.failureDetail).toMatchObject({ successorRunId: retry!.id,
+        nextAction: nativeResumeRefusedMessage("session_state_incompatible") });
+      expect(refused.issue.status).toBe("in_progress");
+      expect(refused.holds).toHaveLength(0);
+      expect(await heartbeatService(db, { runtimeEnv: {} }).promoteDueScheduledRetries(retry!.scheduledRetryAt!))
+        .toMatchObject({ promoted: 1, runIds: [retry!.id] });
+      const prepared = await prepareNativeHeartbeatRun({ db, run: retry!, issue: refused.issue, environmentLeaseId: randomUUID() });
+      expect(prepared.normalizedSessionId).not.toBe(refused.normalizedSessionId);
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, retry!.id));
+    }, 120_000);
+
+  it.each([
+    { attachFailure: savedIdentityRefusal, priorTurn: true },
+    { attachFailure: { ...savedIdentityRefusal, classification: "provider_side_effect_pending" } },
+    { attachFailure: { classification: "provider_attach_refused" } },
+    { attachFailure: savedIdentityRefusal, scheduledRetryReason: NATIVE_RESUME_REFUSED_CONTINUATION_CODE, scheduledRetryAttempt: 1 },
+  ])("keeps a provider refusal terminal when work, settlement or the retry budget prohibits continuation", async options => {
+    const refused = await refuseAdmission({ reason: "session_state_incompatible", resumedFrom: null, ...options });
+    expect(refused.retries).toHaveLength(0);
+    expect(refused.coordinator.failureDetail).not.toHaveProperty("successorRunId");
+  }, 120_000);
+
   it("names why the saved session could not be resumed", () => {
     expect(nativeResumeRefusedHint("account_binding_mismatch")).toContain("account binding changed");
     expect(nativeResumeRefusedHint("session_state_unavailable")).toContain("could not find the saved session state");
@@ -132,5 +175,68 @@ describe("native run whose environment refuses to resume its saved session", () 
       resultJson: { cancelledByActorType: "user" } });
     expect(refused.retries).toHaveLength(0);
     expect(refused.coordinator.failureDetail).not.toHaveProperty("successorRunId");
+  }, 120_000);
+
+  it("continues a resumed session refused through executeEnvironmentTask even after runnerTaskResumeFrom is cleared", async () => {
+    const issueId = randomUUID(), runId = randomUUID(), priorRunId = randomUUID();
+    const environmentId = randomUUID(), pluginId = randomUUID(), priorLeaseId = randomUUID(), leaseId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Resume via executeEnvironmentTask", status: "in_progress",
+      workMode: "standard", assigneeAgentId: agentId, createdByUserId: "board-user", responsibleUserId: "board-user" });
+    await db.insert(environments).values({ id: environmentId, name: `Env ${environmentId}`, driver: "plugin",
+      config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: `fixture-${pluginId}`, version: "1.0.0",
+      status: "ready", manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }] } as never });
+    await db.insert(heartbeatRuns).values([
+      { id: priorRunId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
+        responsibleUserId: "board-user", invocationSource: "automation", triggerDetail: "system" },
+      { id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
+        responsibleUserId: "board-user", invocationSource: "automation", triggerDetail: "system",
+        contextSnapshot: { issueId, wakeCommentId: "original-message" } },
+    ]);
+    const pin = { driver: "plugin", pluginId, driverKey: "tasks", environmentId, runnerTaskLease: true,
+      runnerTaskProjectAuthValidation: { configurationId: "fixture", provider: "openai", projectIds: [] } };
+    const priorRunner = { runnerId: "runner", leaseId: priorLeaseId, runId: priorRunId, sessionId: "session", turnId: "turn-1", itemId: "item-1", harness: "codex" as const, protocolMin: 1, protocolMax: 1 };
+    const priorLease = { id: priorLeaseId, companyId, issueId, environmentId, heartbeatRunId: priorRunId, provider: "plugin:fixture:tasks", providerLeaseId: "prior-task" };
+    await db.insert(environmentLeases).values([
+      { ...priorLease, status: "released", cleanupStatus: "success", releasedAt: new Date(), metadata: {
+        ...pin, runnerTaskDispatched: true, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: true,
+        runnerTaskIdentity: priorRunner,
+        remoteExecutionTermination: remoteTerminationReceipt(priorLease, { providerLeaseId: "prior-task", state: "stopped" }),
+      } },
+      { id: leaseId, companyId, issueId, environmentId, heartbeatRunId: runId, provider: priorLease.provider,
+        providerLeaseId: "attempt-task", status: "active", metadata: pin },
+    ]);
+    const workers = {
+      getWorker: () => ({ supportedMethods: ["environmentTask"] }),
+      call: vi.fn(async () => ({ kind: "admission_rejected", taskId: "attempt-task", reason: "session_state_unavailable" })),
+    } as unknown as PluginWorkerManager;
+
+    const result = await executeEnvironmentTask(db, workers, {
+      companyId,
+      leaseId,
+      operation: {
+        kind: "submit",
+        preparedLaunchId: "fixture",
+        projectIds: [],
+        bootstrapTicket: "fixture",
+        runner: { ...priorRunner, runId },
+        resumeFrom: "prior-task",
+      },
+    });
+    expect(result).toMatchObject({ kind: "admission_rejected", reason: "session_state_unavailable" });
+
+    const [leaseAfter] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(leaseAfter?.metadata?.runnerTaskResumeFrom).toBeUndefined();
+    expect(leaseAfter?.metadata?.runnerTaskAdmissionRejection).toEqual({
+      taskId: "attempt-task",
+      reason: "session_state_unavailable",
+      resumeFrom: "prior-task",
+    });
+
+    const continuation = await db.transaction(tx =>
+      materializeNativeResumeRefusedContinuation({ tx: tx as unknown as typeof db, companyId, issueId, runId, agentId }),
+    );
+    expect(continuation).toMatchObject({ reason: "session_state_unavailable" });
+    expect(continuation?.retryId).toBeTruthy();
   }, 120_000);
 });

@@ -62,7 +62,7 @@ const BROWSE_HREF = "/apps";
 type StatusFilter = "all" | "attention";
 
 type AppStatus = {
-  label: "Healthy" | "Needs attention" | "Paused" | "Not connected" | "Retired";
+  label: "Healthy" | "Needs attention" | "Setup incomplete" | "Paused" | "Not connected" | "Retired";
   tone: "connected" | "attention" | "paused" | "not_connected";
 };
 
@@ -89,6 +89,12 @@ function statusFor(application: ToolApplication, connections: ToolConnection[]):
   if (connections.some(isRetiredComposioConnection)) return { label: "Retired", tone: "attention" };
   if (connections.length === 0) {
     return { label: "Not connected", tone: "not_connected" };
+  }
+  if (connections.every((connection) => connection.status === "draft" && (connection.firstSignInPending === true || connection.authKind !== "oauth"))) {
+    return { label: "Setup incomplete", tone: "attention" };
+  }
+  if (connections.every((connection) => connection.status === "draft")) {
+    return { label: "Needs attention", tone: "attention" };
   }
   if (
     application.status === "disabled" ||

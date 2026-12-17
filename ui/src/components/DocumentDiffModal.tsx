@@ -25,7 +25,7 @@ import { cn } from "@/lib/utils";
 
 function getRevisionLabel(revision: DocumentRevision) {
   const actor = revision.createdByUserId
-    ? "board"
+    ? "user"
     : revision.createdByAgentId
       ? "agent"
       : "system";

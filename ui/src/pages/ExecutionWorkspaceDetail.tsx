@@ -53,6 +53,7 @@ import {
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { safeExternalHttpUrl } from "@/lib/safe-url";
+import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 type WorkspaceFormState = {
   name: string;
@@ -666,6 +667,7 @@ function ExecutionWorkspaceRoutinesList({
     [routinesQuery.data],
   );
 
+  const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
   const runRoutine = useMutation({
     mutationFn: ({ id, data }: { id: string; data?: RoutineRunDialogSubmitData }) => routinesApi.run(id, {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
@@ -682,7 +684,8 @@ function ExecutionWorkspaceRoutinesList({
     onMutate: ({ id }) => {
       setRunningRoutineId(id);
     },
-    onSuccess: async (_, { id }) => {
+    onSuccess: async (run, { id }) => {
+      recordRoutineRunInRecents(run);
       setRunDialogRoutine(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["routines", workspace.companyId] }),

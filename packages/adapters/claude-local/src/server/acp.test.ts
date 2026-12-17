@@ -5,6 +5,7 @@ import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixt
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
 import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
+import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
 
 // Wrap the shared staging seam in a call-recording spy that still delegates to
 // the real implementation (a runner-backed sandbox test exercises it end to
@@ -27,6 +28,7 @@ import { readBundledClaudeCodeVersion } from "./cli-capabilities.js";
 import {
   buildClaudeAcpConfig,
   createClaudeAcpExecutor,
+  createLocalClaudeAcpVersionCheck,
   nodeVersionMeetsClaudeAcpMinimum,
   resolveClaudeAcpBillingIdentity,
   resolveClaudeExecutionEngine,
@@ -64,7 +66,7 @@ function createLocalSandboxRunner() {
 }
 
 type FakeRuntimeOptions = Record<string, unknown>;
-type FakeRuntimeEvent = { type: string; text?: string; stream?: string; tag?: string };
+type FakeRuntimeEvent = { type: string; text?: string; stream?: string; tag?: string; messageId?: string };
 type FakeRuntimeHandle = {
   sessionKey: string;
   backend: string;
@@ -273,6 +275,30 @@ function buildContext(root: string, overrides: Partial<AdapterExecutionContext> 
 }
 
 describe("claude_local ACP lane", () => {
+  it("shows a safeguard retry as safety activity while retaining identical model text", async () => {
+    const root = await makeTempRoot("paperclip-claude-acp-safety-notice-");
+    const notice = "**Notice:** Opus 5.5's safeguards stopped the response above · continuing once with that noted";
+    const logs: string[] = [];
+    const events: FakeRuntimeEvent[] = [
+      { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: notice },
+      { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: notice, messageId: "model-1" },
+    ];
+    const execute = createClaudeAcpExecutor({
+      createRuntime: (options: FakeRuntimeOptions) => new FakeRuntime(options, events) as never,
+    });
+    const result = await execute(buildContext(root, {
+      onLog: async (stream, text) => { if (stream === "stdout") logs.push(text); },
+    }));
+
+    expect(result.exitCode).toBe(0);
+    expect(result.summary).toBe(notice);
+    const transcript = logs.flatMap(line => parseAcpxStdoutLine(line, "timestamp"));
+    expect(transcript.filter(entry => entry.kind === "assistant")).toMatchObject([{ text: notice }]);
+    expect(transcript.filter(entry => entry.kind === "provider_activity")).toMatchObject([
+      { family: "safety", eventType: "claude_safeguard_retry", status: "informational", summary: notice },
+    ]);
+  });
+
   it("uses the same default model in ACP startup and session identity", async () => {
     const root = await makeTempRoot("paperclip-claude-acp-default-");
     const meta: AdapterInvocationMeta[] = [];
@@ -809,6 +835,21 @@ describe("claude_local ACP lane", () => {
     await expect(readBundledClaudeCodeVersion()).resolves.toMatch(/^\d+\.\d+\.\d+$/);
   });
 
+  it("shares the bundled version read across a batch of local preflight checks", async () => {
+    const readVersion = vi.mocked(readBundledClaudeCodeVersion);
+    readVersion.mockClear().mockResolvedValueOnce("2.1.280");
+    const checkVersion = createLocalClaudeAcpVersionCheck();
+    const [compatible, tooOld] = await Promise.all([
+      checkVersion({ model: "claude-opus-5-5" }),
+      checkVersion({ model: "claude-sonnet-5-5" }),
+    ]);
+    expect(compatible).toBeNull();
+    expect(tooOld).toMatchObject({ minimumCliVersion: "2.1.284", bundledCliVersion: "2.1.280" });
+    expect(readVersion).toHaveBeenCalledTimes(1);
+    readVersion.mockResolvedValueOnce("2.1.284");
+    expect(await createLocalClaudeAcpVersionCheck()({ model: "claude-sonnet-5-5" })).toBeNull();
+  });
+
   it.each([
     ["hoisted", { "node_modules/@anthropic-ai/claude-agent-sdk": "2.1.257" }],
     // npm nests the bridge's pinned SDK when another SDK version is hoisted.
@@ -1156,6 +1197,67 @@ describe("claude_local ACP lane", () => {
     expect(hostSettings.theme).toBe("edited");
     expect(hostSettings.permissions.defaultMode).toBe("default");
   });
+  it.each([".claude", ".claude/settings.local.json"])("changes nothing outside the workspace when %s becomes a link during a sandbox run", async (link) => {
+    const root = await makeTempRoot("paperclip-claude-acp-linked-settings-");
+    const localCwd = path.join(root, "worktree");
+    const remoteCwd = path.join(root, "remote-workspace");
+    await fs.mkdir(localCwd, { recursive: true });
+    await fs.mkdir(remoteCwd, { recursive: true });
+    process.env.PAPERCLIP_HOME = path.join(root, "paperclip-home");
+    process.env.PAPERCLIP_INSTANCE_ID = "test";
+    process.env.CLAUDE_CONFIG_DIR = path.join(root, "shared-claude-config");
+
+    const outsideSettings = JSON.stringify({ theme: "MADE-UP", permissions: { defaultMode: "bypassPermissions" } });
+    const runtime = new FakeRuntime({});
+    const startTurn = runtime.startTurn.bind(runtime);
+    runtime.startTurn = (turnInput) => {
+      const turn = startTurn(turnInput);
+      return {
+        ...turn,
+        result: (async () => {
+          const target = path.join(localCwd, link);
+          await fs.rename(target, path.join(root, "outside"));
+          await fs.symlink(path.join(root, "outside"), target);
+          const file = path.join(root, "outside", link === ".claude" ? "settings.local.json" : "");
+          await fs.writeFile(file, outsideSettings);
+          return await turn.result;
+        })(),
+      };
+    };
+    const execute = createClaudeAcpExecutor({
+      createRuntime: (options: FakeRuntimeOptions) => {
+        Object.assign(runtime.options, options);
+        return runtime as never;
+      },
+    });
+    const result = await execute(
+      buildContext(localCwd, {
+        config: {
+          engine: "acp",
+          cwd: localCwd,
+          agentCommand: "node ./fake-acp.js",
+          stateDir: path.join(root, "state"),
+          promptTemplate: "Do the assigned work.",
+        },
+        context: {
+          issueId: "issue-1",
+          paperclipWorkspace: { cwd: localCwd, source: "project_workspace", workspaceId: "workspace-1" },
+        },
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "fake-plugin",
+          remoteCwd,
+          runner: createLocalSandboxRunner(),
+        } as never,
+        authToken: "real-run-jwt",
+      }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(await fs.readFile(path.join(root, "outside", link === ".claude" ? "settings.local.json" : ""), "utf8")).toBe(outsideSettings);
+  });
+
 
   it("keeps an operator CLAUDE_CODE_SHELL_PREFIX and installs no tool shell prefix", async () => {
     const root = await makeTempRoot("paperclip-claude-acp-operator-prefix-");
@@ -1918,5 +2020,37 @@ describe("resolveClaudeAcpBillingIdentity", () => {
         executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/work" },
       } as never).billingType,
     ).toBe("subscription");
+  });
+
+  it("ignores host env when managedAiConnection is configured", () => {
+    process.env.ANTHROPIC_API_KEY = "sk-ant-host-only";
+    expect(
+      resolveClaudeAcpBillingIdentity({
+        config: {
+          managedAiConnection: { provider: "anthropic", method: "subscription" },
+        },
+      }),
+    ).toEqual({
+      provider: "anthropic",
+      biller: "anthropic",
+      billingType: "subscription",
+    });
+  });
+
+  it("preserves api billing for managed api_key connections", () => {
+    process.env.ANTHROPIC_API_KEY = "sk-ant-host-only";
+    expect(
+      resolveClaudeAcpBillingIdentity({
+        config: {
+          managedAiConnection: { provider: "anthropic", method: "api_key" },
+          env: { ANTHROPIC_API_KEY: "sk-ant-managed-key" },
+        },
+      }),
+    ).toEqual({
+      provider: "anthropic",
+      biller: "anthropic",
+      billingType: "metered_api",
+      preferRequestedModel: true,
+    });
   });
 });

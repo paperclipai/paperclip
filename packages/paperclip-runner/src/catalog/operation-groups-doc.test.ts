@@ -58,7 +58,7 @@ describe("canonical operation-groups specification", () => {
     }
   });
 
-  it("accounts for every operation and all 16/106 behavior groups", () => {
+  it("accounts for every operation and all 16/103 behavior groups", () => {
     const behaviorOperationIds = new Set(
       input.source.behaviorGroups.flatMap((group) => group.operationIds),
     );
@@ -66,8 +66,8 @@ describe("canonical operation-groups specification", () => {
       new Set(input.canonicalOperations.map((operation) => operation.operationId)),
     );
     expect(input.source.behaviorGroups).toHaveLength(16);
-    expect(input.scenarios).toHaveLength(106);
-    expect(new Set(input.scenarios.map((scenario) => scenario.id)).size).toBe(106);
+    expect(input.scenarios).toHaveLength(103);
+    expect(new Set(input.scenarios.map((scenario) => scenario.id)).size).toBe(103);
     expect(input.eventTypes).toHaveLength(108);
     expect(input.eventTypes).toContain("plan.proposed");
     expect(input.eventTypes).toContain("runtime.activity.recorded");

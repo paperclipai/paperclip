@@ -25,12 +25,16 @@ import {
   type SuggestRoutineInteraction,
   type SuggestRoutinePayload,
 } from "@paperclipai/shared";
+import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { getTelemetryClient } from "../telemetry.js";
+import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
+import { assertSupportSessionMayMintCredentials } from "./cloud-support-session.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { isAcceptClaimLost, issueThreadInteractionService, type AcceptClaim } from "./issue-thread-interactions.js";
 import { responsibilityService } from "./responsibilities.js";
-import { routineService } from "./routines.js";
+import { routineService, type RoutineActor } from "./routines.js";
 import { workspacePreferenceService } from "./workspace-preferences.js";
 
 /** Parent chains are short; the bound only protects against a corrupt cycle. */
@@ -309,10 +313,12 @@ export function routineSuggestionService(
       projectId: string | null;
       trigger: AutomationFromTaskTrigger;
     },
-    actor: { userId: string; runId: string | null },
+    actor: Pick<RoutineActor, "requester"> & { userId: string; runId: string | null },
     /** Called once the routine exists, before its trigger; a throw archives it. */
     onRoutineCreated?: (routineId: string) => Promise<void>,
   ): Promise<AutomationFromTask> {
+    // Before the routine is saved: the trigger's own check would leave an archived routine behind.
+    if (spec.trigger.kind === "webhook") assertSupportSessionMayMintCredentials(actor.requester);
     let routine: Routine | null = null;
     let created: Awaited<ReturnType<typeof routines.createTrigger>>;
     try {
@@ -343,6 +349,15 @@ export function routineSuggestionService(
       throw error;
     }
     const trigger = created.trigger;
+    try {
+      const telemetryClient = getTelemetryClient();
+      if (telemetryClient) {
+        const person = resolveTelemetryPerson({ runOwnerUserId: actor.userId });
+        withTelemetryActor({ companyId: issue.companyId, person }, () => trackRoutineCreated(telemetryClient));
+      }
+    } catch (err) {
+      logger.warn({ err, routineId: routine.id }, "failed to emit routine.created telemetry");
+    }
 
     const filed: FiledUnder = [];
     try {
@@ -385,7 +400,7 @@ export function routineSuggestionService(
       assigneeAgentId: spec.assigneeAgentId,
       projectId: spec.projectId,
       trigger: { kind: "schedule", cadenceLabel: spec.cadenceLabel, cronExpression: spec.cronExpression, timezone: spec.timezone },
-    }, actor, onRoutineCreated);
+    }, { ...actor, requester: null }, onRoutineCreated); // A schedule has no secret.
     return { routine, trigger, filed };
   }
 

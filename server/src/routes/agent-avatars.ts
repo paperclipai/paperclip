@@ -1,11 +1,27 @@
-import { finished, pipeline } from "node:stream/promises";
-import { Router } from "express";
+import { createHash } from "node:crypto";
+import { Router, type Response } from "express";
 import { z } from "zod";
 import { AGENT_PALETTE_IDS, AGENT_AVATAR_SIZES, CHARACTER_STATES, appearanceForPalette, type AgentAvatarSize } from "@paperclipai/shared";
-import { AvatarAdmissionError, createAgentAvatarService } from "../services/agent-avatars.js";
-import { createStorageProviderFromConfig } from "../storage/provider-registry.js";
-import { loadConfig } from "../config.js";
+import { AvatarAdmissionError, avatarCacheKey, createAgentAvatarService, type AgentAvatarRequest } from "../services/agent-avatars.js";
 import { logger } from "../middleware/logger.js";
+
+const AVATAR_ETAG_VERSION = "cap-v1-png-cl2-af0";
+
+function presetAvatarEtag(request: AgentAvatarRequest): string {
+  const sha256 = createHash("sha256")
+    .update(AVATAR_ETAG_VERSION)
+    .update("\0")
+    .update(avatarCacheKey(request))
+    .digest("hex");
+  return `"${sha256}"`;
+}
+
+function setAvatarSuccessHeaders(res: Response, etag: string): void {
+  res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+  res.setHeader("ETag", etag);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.type("png");
+}
 
 const requestSchema = z.object({
   version: z.literal("cap-v1"),
@@ -36,23 +52,31 @@ export function agentAvatarRoutes(injected?: ReturnType<typeof createAgentAvatar
       res.status(400).json({ error: "Unsupported avatar version, palette, pose, size, or scale" }); return;
     }
     const { palette, pose, size, scale, background, view } = parsed.data;
+    const avatarRequest: AgentAvatarRequest = {
+      appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette),
+      muted: palette === "muted-dream",
+      pose,
+      size: size as AgentAvatarSize,
+      scale: Number(scale) as 1 | 2,
+      background,
+      view,
+    };
+    const etag = presetAvatarEtag(avatarRequest);
+    const validators = req.get("if-none-match")?.split(",").map(value => value.trim().replace(/^W\//, ""));
+    if (validators?.some(value => value === "*" || value === etag)) {
+      setAvatarSuccessHeaders(res, etag);
+      res.status(304).end();
+      return;
+    }
     try {
-      service ??= createAgentAvatarService(createStorageProviderFromConfig(loadConfig()));
-      const { stream, byteSize, etag } = await service.get({ appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette), muted: palette === "muted-dream", pose, size: size as AgentAvatarSize, scale: Number(scale) as 1 | 2, background, view }, req.ip || req.socket.remoteAddress || "unknown");
-      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      res.setHeader("ETag", etag);
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      res.type("png");
-      const validators = req.get("if-none-match")?.split(",").map(value => value.trim().replace(/^W\//, ""));
-      if (validators?.some(value => value === "*" || value === etag)) {
-        // ReadStream opens asynchronously. Await disposal so a concurrent cache
-        // deletion cannot emit an unhandled open error after the 304 is sent.
-        stream.destroy();
-        await finished(stream, { cleanup: true }).catch(() => {});
-        res.status(304).end(); return;
-      }
+      service ??= createAgentAvatarService();
+      const { bytes, byteSize } = await service.get(avatarRequest, req.ip || req.socket.remoteAddress || "unknown");
+      setAvatarSuccessHeaders(res, etag);
       res.setHeader("Content-Length", byteSize);
-      await pipeline(stream, res);
+      if (req.method === "HEAD") {
+        res.status(200).end(); return;
+      }
+      res.status(200).end(bytes);
     } catch (error) {
       if (!(error instanceof AvatarAdmissionError)) logger.warn({ err: error }, "Could not render agent avatar");
       if (res.headersSent || res.destroyed) { res.destroy(); return; }

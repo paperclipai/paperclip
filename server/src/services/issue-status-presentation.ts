@@ -14,25 +14,68 @@ import { issueService } from "./issues.js";
  * this helper. A sampled blocker identifier is kept only when the caller
  * confirms that the actor can read that blocker.
  */
+type StatusBlockerNodeRow = {
+  id: string;
+  status: string;
+  companyId?: string;
+  parentId?: string | null;
+  identifier?: string | null;
+  title?: string;
+  executionRunId?: string | null;
+  assigneeAgentId?: string | null;
+  assigneeUserId?: string | null;
+};
+
+function hasFullBlockerNodeFields(row: StatusBlockerNodeRow, companyId: string): row is {
+  id: string;
+  companyId: string;
+  parentId: string | null;
+  identifier: string | null;
+  title: string;
+  status: string;
+  executionRunId: string | null;
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+} {
+  return (
+    row.companyId === companyId &&
+    row.parentId !== undefined &&
+    row.identifier !== undefined &&
+    row.title !== undefined &&
+    row.executionRunId !== undefined &&
+    row.assigneeAgentId !== undefined &&
+    row.assigneeUserId !== undefined
+  );
+}
+
 export async function listIssueStatusBlockerAttention(
   db: Db,
   companyId: string,
-  rows: ReadonlyArray<{ id: string; status: string }>,
+  rows: ReadonlyArray<StatusBlockerNodeRow>,
   readableIssueIds?: (ids: string[]) => Promise<ReadonlySet<string>>,
 ): Promise<Map<string, IssueBlockerAttention>> {
-  const blockedIds = [...new Set(rows.filter((row) => row.status === "blocked").map((row) => row.id))];
+  const blockedById = new Map<string, StatusBlockerNodeRow>();
+  for (const row of rows) {
+    if (row.status === "blocked" && !blockedById.has(row.id)) {
+      blockedById.set(row.id, row);
+    }
+  }
+  const blockedIds = [...blockedById.keys()];
   if (blockedIds.length === 0) return new Map();
-  const nodes = await db.select({
-    id: issues.id,
-    companyId: issues.companyId,
-    parentId: issues.parentId,
-    identifier: issues.identifier,
-    title: issues.title,
-    status: issues.status,
-    executionRunId: issues.executionRunId,
-    assigneeAgentId: issues.assigneeAgentId,
-    assigneeUserId: issues.assigneeUserId,
-  }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, blockedIds)));
+  const providedNodes = [...blockedById.values()];
+  const nodes = providedNodes.every((row) => hasFullBlockerNodeFields(row, companyId))
+    ? providedNodes
+    : await db.select({
+        id: issues.id,
+        companyId: issues.companyId,
+        parentId: issues.parentId,
+        identifier: issues.identifier,
+        title: issues.title,
+        status: issues.status,
+        executionRunId: issues.executionRunId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+      }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, blockedIds)));
   const attention = await issueService(db).listBlockerAttention(companyId, nodes);
   const sampledIds = [...new Set([...attention.values()].flatMap((item) => item.terminalBlocker ? [item.terminalBlocker.id] : []))];
   const readable = readableIssueIds && sampledIds.length > 0 ? await readableIssueIds(sampledIds) : new Set<string>();

@@ -1,0 +1,169 @@
+import fs from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { materializeAsset, materializeSelectedSkills } from "./runtime-context.js";
+import { cachedSkillAsset, verifyCachedPublishedAsset } from "./skill-asset-cache.js";
+
+const temporaryRoots: string[] = [];
+let previousPaperclipHome: string | undefined;
+let previousInstanceId: string | undefined;
+
+async function makeTreeWritable(target: string): Promise<void> {
+  const metadata = await fs.lstat(target).catch(() => null);
+  if (!metadata) return;
+  if (metadata.isSymbolicLink()) return;
+  if (metadata.isDirectory()) {
+    await chmod(target, 0o700);
+    for (const entry of await readdir(target)) {
+      await makeTreeWritable(path.join(target, entry));
+    }
+  } else {
+    await chmod(target, 0o600);
+  }
+}
+
+beforeEach(async () => {
+  previousPaperclipHome = process.env.PAPERCLIP_HOME;
+  previousInstanceId = process.env.PAPERCLIP_INSTANCE_ID;
+  const root = await mkdtemp(path.join(tmpdir(), "paperclip-skill-asset-cache-"));
+  temporaryRoots.push(root);
+  process.env.PAPERCLIP_HOME = root;
+  process.env.PAPERCLIP_INSTANCE_ID = "skill_asset_cache_test";
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+  else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+  if (previousInstanceId === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
+  else process.env.PAPERCLIP_INSTANCE_ID = previousInstanceId;
+  while (temporaryRoots.length) {
+    const root = temporaryRoots.pop()!;
+    await makeTreeWritable(root);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+describe("skill-asset-cache", () => {
+  it("verifies 20 warm multi-file skill bundles without readdir, readFile, or open", async () => {
+    const skillsRoot = path.join(temporaryRoots.at(-1)!, "skills");
+    await mkdir(skillsRoot, { recursive: true });
+    const entries = [];
+    const desiredSkills = [];
+    for (let i = 0; i < 20; i++) {
+      const name = `skill-${String(i).padStart(2, "0")}`;
+      const dir = path.join(skillsRoot, name);
+      await mkdir(path.join(dir, "references"), { recursive: true });
+      await writeFile(path.join(dir, "SKILL.md"), `# ${name}\n`);
+      await writeFile(path.join(dir, "references", "guide.md"), `Guide ${i}\n`);
+      entries.push({ key: `company-1/${name}`, runtimeName: name, source: dir, versionId: `v-${i}` });
+      desiredSkills.push(`company-1/${name}`);
+    }
+
+    const cold = await materializeSelectedSkills({ paperclipSkillSync: { desiredSkills } }, entries, true);
+    expect(cold).toHaveLength(20);
+
+    const readdirSpy = vi.spyOn(fs, "readdir");
+    const readFileSpy = vi.spyOn(fs, "readFile");
+    const openSpy = vi.spyOn(fs, "open");
+
+    const warm = await materializeSelectedSkills({ paperclipSkillSync: { desiredSkills } }, entries, true);
+    expect(warm.map((skill) => skill.bundle.digest)).toEqual(cold.map((skill) => skill.bundle.digest));
+    expect(readdirSpy).not.toHaveBeenCalled();
+    expect(readFileSpy).not.toHaveBeenCalled();
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("detects source edits, added files in empty subdirectories, symlinks, bundle tampering, and manifest corruption", async () => {
+    const skillDir = path.join(temporaryRoots.at(-1)!, "skill-tamper");
+    await mkdir(path.join(skillDir, "empty-sub"), { recursive: true });
+    await writeFile(path.join(skillDir, "SKILL.md"), "# Original\n");
+    const entry = { key: "company-1/tamper", runtimeName: "tamper", source: skillDir, versionId: "v-1" };
+    const config = { paperclipSkillSync: { desiredSkills: [entry.key] } };
+
+    const initial = await materializeSelectedSkills(config, [entry], true);
+    expect(await cachedSkillAsset(skillDir)).toEqual(initial[0]!.bundle);
+
+    await writeFile(path.join(skillDir, "empty-sub", "injected.md"), "extra file\n");
+    expect(await cachedSkillAsset(skillDir)).toBeNull();
+
+    const withExtra = await materializeSelectedSkills(config, [entry], true);
+    expect(withExtra[0]!.bundle.digest).not.toBe(initial[0]!.bundle.digest);
+    expect(await cachedSkillAsset(skillDir)).toEqual(withExtra[0]!.bundle);
+
+    await writeFile(path.join(skillDir, "SKILL.md"), "# Modified\n");
+    expect(await cachedSkillAsset(skillDir)).toBeNull();
+
+    const modified = await materializeSelectedSkills(config, [entry], true);
+    const manifestPath = path.join(
+      process.env.PAPERCLIP_HOME!,
+      "instances",
+      process.env.PAPERCLIP_INSTANCE_ID!,
+      "runtime-context-assets",
+      "manifests",
+      `${modified[0]!.bundle.digest}.json`,
+    );
+    const future = new Date(Date.now() + 5_000);
+    await utimes(manifestPath, future, future);
+    expect(await cachedSkillAsset(skillDir)).toEqual(modified[0]!.bundle);
+
+    await chmod(manifestPath, 0o600);
+    await writeFile(manifestPath, "{\"corrupted\":true}\n");
+    expect(await cachedSkillAsset(skillDir)).toBeNull();
+
+    const repaired = await materializeSelectedSkills(config, [entry], true);
+    expect(repaired[0]!.bundle.digest).toBe(modified[0]!.bundle.digest);
+
+    const symlinkTarget = path.join(temporaryRoots.at(-1)!, "outside.txt");
+    await writeFile(symlinkTarget, "outside\n");
+    await rm(path.join(skillDir, "SKILL.md"));
+    await symlink(symlinkTarget, path.join(skillDir, "SKILL.md"));
+    expect(await cachedSkillAsset(skillDir)).toBeNull();
+    await expect(materializeSelectedSkills(config, [entry], true)).rejects.toThrow("symlinks");
+  });
+
+  it("verifies cached published bundles without readdir or readFile and invalidates on disk corruption", async () => {
+    const files = [
+      { path: "AGENTS.md", content: Buffer.from("# Instructions\n"), mode: 0o444 },
+      { path: "references/rules.md", content: Buffer.from("# Rules\n"), mode: 0o444 },
+    ];
+    const cold = await materializeAsset(files);
+
+    const readdirSpy = vi.spyOn(fs, "readdir");
+    const readFileSpy = vi.spyOn(fs, "readFile");
+    const cached = await verifyCachedPublishedAsset(cold.digest, cold.manifestDigest);
+    expect(cached?.bundle).toEqual(cold);
+    const warm = await materializeAsset(files);
+    expect(warm).toEqual(cold);
+    expect(readdirSpy).not.toHaveBeenCalled();
+    expect(readFileSpy).not.toHaveBeenCalled();
+    readdirSpy.mockRestore();
+    readFileSpy.mockRestore();
+
+    const target = path.join(cold.rootPath, "AGENTS.md");
+    await chmod(target, 0o644);
+    await writeFile(target, "# Tampered\n");
+    expect(await verifyCachedPublishedAsset(cold.digest, cold.manifestDigest)).toBeNull();
+
+    const repaired = await materializeAsset(files);
+    expect(repaired.digest).toBe(cold.digest);
+    expect(await fs.readFile(target, "utf8")).toBe("# Instructions\n");
+
+    await chmod(repaired.rootPath, 0o755);
+    await mkdir(path.join(repaired.rootPath, "extra-dir"));
+    await chmod(repaired.rootPath, 0o555);
+    expect(await verifyCachedPublishedAsset(repaired.digest, repaired.manifestDigest)).toBeNull();
+    const refreshed = await materializeAsset(files);
+    expect(refreshed.digest).toBe(cold.digest);
+
+    await chmod(path.join(refreshed.rootPath, "extra-dir"), 0o755);
+    await writeFile(path.join(refreshed.rootPath, "extra-dir", "smuggled.txt"), "bad\n");
+    await chmod(path.join(refreshed.rootPath, "extra-dir"), 0o555);
+    expect(await verifyCachedPublishedAsset(refreshed.digest, refreshed.manifestDigest)).toBeNull();
+    const rebuilt = await materializeAsset(files);
+    expect(rebuilt.digest).toBe(cold.digest);
+    await expect(fs.lstat(path.join(rebuilt.rootPath, "extra-dir", "smuggled.txt"))).rejects.toThrow();
+  });
+});

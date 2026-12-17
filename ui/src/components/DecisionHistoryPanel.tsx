@@ -1,5 +1,5 @@
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { Agent, DecisionHistoryScope } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
@@ -30,11 +30,13 @@ export function DecisionHistoryPanel({
   agents,
   userLabelMap,
   afterControls,
+  onReadyChange,
 }: {
   companyId: string;
   agents: Agent[];
   userLabelMap?: ReadonlyMap<string, string>;
   afterControls?: ReactNode;
+  onReadyChange?: (ready: boolean) => void;
 }) {
   const navigate = useNavigate();
   const [search, setSearch] = useState("");
@@ -47,15 +49,24 @@ export function DecisionHistoryPanel({
   const projects = useQuery({ queryKey: queryKeys.projects.list(companyId), queryFn: () => projectsApi.list(companyId) });
   const history = useInfiniteQuery({
     queryKey: [...queryKeys.attention(companyId), "history", { search, outcome, agentId, projectId, sort, scope }],
-    queryFn: ({ pageParam }) => attentionApi.history(companyId, {
-      search, agentId, projectId, sort, scope, cursor: pageParam, limit: 40,
-      ...(outcome === HANDLED_FOR_ME ? { handledForMe: true } : { outcome }),
-    }),
+    queryFn: ({ pageParam, signal }) => attentionApi.history(
+      companyId,
+      {
+        search, agentId, projectId, sort, scope, cursor: pageParam, limit: 40,
+        ...(outcome === HANDLED_FOR_ME ? { handledForMe: true } : { outcome }),
+      },
+      { signal },
+    ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.nextCursor ?? undefined,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const historyView = useQueryView(history);
   const waiting = historyView.kind === "loading" || historyView.kind === "reconnecting";
+  useEffect(() => {
+    onReadyChange?.(!waiting);
+  }, [onReadyChange, waiting]);
   const items = history.data?.pages.flatMap((page) => page.items) ?? [];
   const groups = new Map<string, typeof items>();
   for (const item of items) {

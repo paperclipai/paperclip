@@ -1,3 +1,4 @@
+import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
@@ -13,6 +14,7 @@ import { toolAccessPolicyService } from "../../tool-access-policy.js";
 import type { ToolAccessAudit } from "../audit.js";
 import { createTokenBrokerAdmission, lockAuthorizedBrokerResponsibleMembership } from "./admission.js";
 import { createTokenIssuanceRecorder } from "./issuance.js";
+import { agentGrantPreference, agentGrantScope } from "../connections/agent-grant.js";
 import { createConnectionTokenExchange } from "./exchange.js";
 import { CONNECTION_TOKEN_MINT_TOOL_NAME, assertScopeSubset, bearerTokenHash, connectionTokenBrokerEnabled, defaultScopesForConnection, inferConnectionTokenPath, normalizeConnectionTokenScopes, parentScopesForConnection, requestedTtlSeconds } from "./configuration.js";
 type TokenBrokerDependencies = {
@@ -228,9 +230,10 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
               eq(connectionGrants.companyId, connection.companyId),
               eq(connectionGrants.connectionId, connection.id),
               eq(connectionGrants.kind, "agent"),
-              eq(connectionGrants.subjectAgentId, input.agentId),
+              agentGrantScope(db, input.agentId),
             ),
           )
+          .orderBy(...agentGrantPreference(input.agentId))
           .limit(1);
         if (!grant) {
           await fail(
@@ -660,6 +663,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
             },
             tx,
           );
+          await assertCredentialDestination(tx as unknown as Db, connection);
           const minted = await mintExchangeConnectionToken(
             {
               connection: credentialConnection,

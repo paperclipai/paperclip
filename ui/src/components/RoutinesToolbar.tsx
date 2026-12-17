@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { ArrowUpDown, Check, Columns3, Filter, Layers, Plus } from "lucide-react";
+import { ArrowUpDown, Check, Columns3, Filter, Layers, PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import { Link } from "@/lib/router";
+import { cn } from "@/lib/utils";
 import { defaultRoutineView, routineColumns, routineFilterKeys, type RoutineColumn, type RoutineFilterKey, type RoutineViewState, type RoutineGroupBy, type RoutineSortField, type RoutineSortDir } from "@/lib/routine-list-view";
 import { ToolbarSearch } from "./ToolbarSearch";
 import { FilterGroup, FilterRow } from "./CollectionFilterOptions";
@@ -11,7 +12,7 @@ import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMe
 export type { RoutineGroupBy, RoutineSortField, RoutineSortDir } from "@/lib/routine-list-view";
 export type RoutineFilterOptions = Partial<Record<RoutineFilterKey, { id: string; name: string }[]>>;
 
-export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, groupBy, onSortChange, onGroupChange, onNewFolder, onCreateRoutine, tasksHref, filters = defaultRoutineView, filterOptions = {}, onFiltersChange, columns = defaultRoutineView.columns, onColumnsChange, showListControls = true }: {
+export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, groupBy, onSortChange, onGroupChange, onNewFolder, onCreateRoutine, tasksHref, filters = defaultRoutineView, filterOptions = {}, onFiltersChange, columns = defaultRoutineView.columns, onColumnsChange, showListControls = true, folderRailCollapsed = false, onToggleFolderRail }: {
   showListControls?: boolean;
   query: string;
   onQueryChange: (value: string) => void;
@@ -28,10 +29,24 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
   onFiltersChange?: (patch: Partial<RoutineViewState>) => void;
   columns?: RoutineColumn[];
   onColumnsChange?: (columns: RoutineColumn[]) => void;
+  folderRailCollapsed?: boolean;
+  onToggleFolderRail?: () => void;
 }) {
   const [optionQueries, setOptionQueries] = useState<Record<string, string>>({});
   const activeFilters = routineFilterKeys.reduce((count, key) => count + filters[key].length, 0);
   return <FlyoutAppearanceProvider appearance="refreshed"><div data-canonical-toolbar="routines" role="toolbar" aria-label="Routines controls" className="design-page-toolbar">
+    {onToggleFolderRail ? (
+      <Button
+        variant="outline"
+        className={cn("design-toolbar-button hidden md:inline-flex", !folderRailCollapsed && "design-toolbar-icon")}
+        title={folderRailCollapsed ? "Show folders" : "Hide folders"}
+        aria-label={folderRailCollapsed ? "Show folders" : "Hide folders"}
+        aria-expanded={!folderRailCollapsed}
+        onClick={onToggleFolderRail}
+      >
+        {folderRailCollapsed ? <><PanelLeftOpen aria-hidden />Folders</> : <PanelLeftClose aria-hidden />}
+      </Button>
+    ) : null}
     <Button variant="outline" className="design-toolbar-button" data-toolbar-primary onClick={onCreateRoutine}><Plus aria-hidden />New routine</Button>
     <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
       {showListControls ? <>

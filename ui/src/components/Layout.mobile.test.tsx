@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Layout } from "./Layout";
+import { Layout as ProductionLayout } from "./Layout.production";
 import { queryKeys } from "@/lib/queryKeys";
 
 const mockSidebarState = {
@@ -16,6 +17,13 @@ const mockSidebarState = {
 };
 
 const mockUsePluginSlots = vi.fn();
+const mockHealthGet = vi.fn();
+
+vi.mock("../api/health", () => ({
+  healthApi: {
+    get: (...args: unknown[]) => mockHealthGet(...args),
+  },
+}));
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => mockSidebarState,
@@ -93,7 +101,51 @@ vi.mock("../plugins/slots", () => ({
 }));
 
 vi.mock("./Sidebar", () => ({
-  Sidebar: () => <nav data-testid="global-workspace-sidebar">Global Workspace Sidebar</nav>,
+  Sidebar: () => (
+    <nav data-testid="global-workspace-sidebar">
+      <button type="button">Global Workspace Sidebar</button>
+    </nav>
+  ),
+}));
+
+vi.mock("./Sidebar.production", () => ({
+  Sidebar: () => (
+    <nav data-testid="global-workspace-sidebar">
+      <button type="button">Global Workspace Sidebar</button>
+    </nav>
+  ),
+}));
+
+vi.mock("./CompanySettingsSidebar.production", () => ({
+  CompanySettingsSidebar: () => <div data-testid="settings-sidebar">Settings Sidebar</div>,
+}));
+
+vi.mock("./AppsSidebar.production", () => ({
+  AppsSidebar: () => <div data-testid="apps-sidebar">Apps Sidebar</div>,
+}));
+
+vi.mock("./AppConnectionSidebar.production", () => ({
+  AppDetailSidebar: () => <div data-testid="app-detail-sidebar">App Detail Sidebar</div>,
+}));
+
+vi.mock("./SidebarShell.production", () => ({
+  SidebarShell: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+}));
+
+vi.mock("./SecondarySidebar.production", () => ({
+  SecondarySidebar: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+}));
+
+vi.mock("./SidebarAccountMenu.production", () => ({
+  SidebarAccountMenu: () => <div data-testid="account-menu" />,
+}));
+
+vi.mock("./BreadcrumbBar.production", () => ({
+  BreadcrumbBar: () => (
+    <div data-testid="breadcrumb-bar">
+      <button type="button" aria-label="Open sidebar">Open sidebar</button>
+    </div>
+  ),
 }));
 
 vi.mock("./AgentContextualSidebar", () => ({
@@ -148,7 +200,11 @@ vi.mock("./MobileBottomNav", () => ({
 }));
 
 vi.mock("./BreadcrumbBar", () => ({
-  BreadcrumbBar: () => <div data-testid="breadcrumb-bar">Breadcrumb</div>,
+  BreadcrumbBar: () => (
+    <div data-testid="breadcrumb-bar">
+      <button type="button" aria-label="Open sidebar">Open sidebar</button>
+    </div>
+  ),
 }));
 
 vi.mock("./PropertiesPanel", () => ({ PropertiesPanel: () => null }));
@@ -174,6 +230,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
     mockSidebarState.sidebarOpen = true;
     mockSidebarState.isMobile = true;
     mockUsePluginSlots.mockReturnValue({ slots: [] });
+    mockHealthGet.mockResolvedValue({ status: "ok", deploymentMode: "local_trusted" });
   });
 
   afterEach(() => {
@@ -186,7 +243,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
   function renderAt(path: string) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
-    root = createRoot(container);
+    if (!root) root = createRoot(container);
     flushSync(() => {
       root!.render(
         <QueryClientProvider client={queryClient}>
@@ -270,4 +327,143 @@ describe("Layout mobile drawer & contextual navigation", () => {
     });
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
   });
+
+  it("marks closed mobile drawer inert in ProductionLayout and returns focus to menu button when closed", () => {
+    function renderProductionAt(path: string) {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
+      if (!root) root = createRoot(container);
+      flushSync(() => {
+        root!.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[path]}>
+              <Routes>
+                <Route path="/:companyPrefix" element={<ProductionLayout />}>
+                  <Route path="tasks" element={<div>Tasks Page</div>} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+    }
+
+    mockSidebarState.sidebarOpen = false;
+    renderProductionAt("/PAP/tasks");
+
+    const closedDrawer = container.querySelector('[data-mobile-drawer="true"]') as HTMLDivElement | null;
+    expect(closedDrawer).not.toBeNull();
+    expect(closedDrawer?.hasAttribute("inert") || Boolean(closedDrawer?.inert)).toBe(true);
+
+    mockSidebarState.setSidebarOpen.mockImplementation((next: boolean) => {
+      mockSidebarState.sidebarOpen = next;
+      renderProductionAt("/PAP/tasks");
+    });
+
+    const menuButton = container.querySelector('button[aria-label="Open sidebar"]') as HTMLButtonElement;
+    expect(menuButton).not.toBeNull();
+
+    mockSidebarState.sidebarOpen = true;
+    renderProductionAt("/PAP/tasks");
+    const openDrawer = container.querySelector('[data-mobile-drawer="true"]') as HTMLDivElement;
+    expect(openDrawer.hasAttribute("inert")).toBe(false);
+
+    const drawerButton = openDrawer.querySelector("button") as HTMLButtonElement;
+    drawerButton.focus();
+    expect(document.activeElement).toBe(drawerButton);
+
+    const backdrop = container.querySelector('[data-slot="mobile-drawer-backdrop"]') as HTMLButtonElement;
+    expect(backdrop).not.toBeNull();
+    flushSync(() => {
+      backdrop.click();
+    });
+    expect(document.activeElement).toBe(menuButton);
+  });
+
+  it("closes mobile drawer on Escape and restores focus to menu button in Layout", () => {
+    mockSidebarState.setSidebarOpen.mockImplementation((next: boolean) => {
+      mockSidebarState.sidebarOpen = next;
+      renderAt("/PAP/agents/codexcoder/overview");
+    });
+
+    mockSidebarState.sidebarOpen = true;
+    renderAt("/PAP/agents/codexcoder/overview");
+    const menuButton = container.querySelector('button[aria-label="Open sidebar"]') as HTMLButtonElement;
+    const openDrawer = container.querySelector('[data-mobile-drawer="true"]') as HTMLDivElement;
+    const drawerButton = openDrawer.querySelector("button") as HTMLButtonElement;
+    drawerButton.focus();
+    expect(document.activeElement).toBe(drawerButton);
+
+    flushSync(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+
+    expect(mockSidebarState.sidebarOpen).toBe(false);
+    expect(document.activeElement).toBe(menuButton);
+  });
+
+  it.each([
+    ["Layout", Layout, "/PAP/agents/codexcoder/overview", "agents/:agentId/:tab"],
+    ["ProductionLayout", ProductionLayout, "/PAP/tasks", "tasks"],
+  ] as const)(
+    "keeps %s health query fresh for 5 minutes when devServer is disabled while preserving devServer polling and explicit invalidation",
+    async (_label, LayoutComponent, initialPath, childPath) => {
+      vi.useFakeTimers();
+      try {
+        mockHealthGet.mockReset();
+        mockHealthGet.mockResolvedValue({
+          status: "ok",
+          deploymentMode: "authenticated",
+          devServer: { enabled: false },
+        });
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+        root = createRoot(container);
+
+        const renderLayout = () => {
+          flushSync(() => {
+            root!.render(
+              <QueryClientProvider client={queryClient}>
+                <MemoryRouter initialEntries={[initialPath]}>
+                  <Routes>
+                    <Route path="/:companyPrefix" element={<LayoutComponent />}>
+                      <Route path={childPath} element={<div>Child Page</div>} />
+                    </Route>
+                  </Routes>
+                </MemoryRouter>
+              </QueryClientProvider>,
+            );
+          });
+        };
+
+        renderLayout();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mockHealthGet).toHaveBeenCalledTimes(1);
+
+        // Remount after 45s (past global 30s staleTime, within 5m health staleTime) -> 0 refetch.
+        flushSync(() => root!.unmount());
+        await vi.advanceTimersByTimeAsync(45_000);
+        root = createRoot(container);
+        renderLayout();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mockHealthGet).toHaveBeenCalledTimes(1);
+
+        // Explicit invalidation still refreshes immediately.
+        mockHealthGet.mockResolvedValue({
+          status: "ok",
+          deploymentMode: "local_trusted",
+          devServer: { enabled: true },
+        });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.health });
+        expect(mockHealthGet).toHaveBeenCalledTimes(2);
+
+        // When devServer.enabled becomes true, 2s polling remains active.
+        await vi.advanceTimersByTimeAsync(2_100);
+        expect(mockHealthGet).toHaveBeenCalledTimes(3);
+
+        queryClient.clear();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });

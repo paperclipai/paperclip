@@ -1,7 +1,7 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { expect, it } from "vitest";
 import { toolInputError } from "./tool-input-error.js";
-import { createCaseAction } from "../protocol-actions/case-data.js";
+import { reassignTaskAction } from "../protocol-actions/reassign-task.js";
 
 it("leaves ordinary validation errors unchanged and excludes guidance from unrelated scopes", () => {
   const validate = new Ajv2020({ allErrors: true }).compile({ type: "object", required: ["id", "child"], properties: {
@@ -25,14 +25,14 @@ it("bounds and deduplicates direct missing-property descriptions", () => {
   expect(result).not.toContain("a".repeat(1001));
 });
 
-it("names the missing create_case fields, what the call included, and a short example", () => {
-  const validate = new Ajv2020({ allErrors: true, strict: false }).compile(createCaseAction.live.descriptor.inputSchema);
-  const input = { workflow_document_text: "Investigate, then verify." };
+it("names the missing reassign_task fields, what the call included, and a short example", () => {
+  const validate = new Ajv2020({ allErrors: true, strict: false }).compile(reassignTaskAction.live.descriptor.inputSchema);
+  const input = { assigneeUserId: "person-1" };
   expect(validate(input)).toBe(false);
   const result = toolInputError(validate, input);
-  expect(result).toContain("missing required fields: idempotencyKey, caseType, title, kickoff.");
-  expect(result).toContain("This call included only: workflow_document_text.");
-  expect(result).toContain('Missing fields example: {"idempotencyKey":"<idempotencyKey>","caseType":"<caseType>","title":"<title>","kickoff":{"toAgentId":"<toAgentId>","phase":"<phase>","instructions":"<instructions>"}}');
+  expect(result).toContain("missing required fields: idempotencyKey, taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason.");
+  expect(result).toContain("This call included only: assigneeUserId.");
+  expect(result).toContain('Missing fields example: {"idempotencyKey":"<idempotencyKey>","taskId":"<taskId>","assigneeActorId":"<assigneeActorId>","expectedAssigneeActorId":"<expectedAssigneeActorId>","expectedStatusVersion":0,"reason":"<reason>"}');
   expect(result).not.toContain("must have required property");
 });
 

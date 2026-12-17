@@ -10,6 +10,19 @@ projections, audit and applicable receipt together. `skill-execution-content.ts`
 owns disposable filesystem bindings. Do not write managed installed directories
 or infer missing content from an absent cache. Keep linked-local behavior explicit.
 
+If a referenced skill cannot be prepared, the run records its key, selected
+version and preparation error in `resultJson.configurationIncomplete`. These
+diagnostics pass through run redaction. The task notice names the skill without
+copying raw preparation errors. Its recovery action uses the same next step.
+Recorded storage outages keep their storage failure identity during skill
+preparation and use the existing bounded storage retry policy.
+Unknown configuration failures direct the operator to run details. Secret-binding
+failures name the affected setting and its scope when those fields are available.
+Personal-secret repairs follow the binding's error code: the responsible user
+supplies a missing or inactive value under Secrets → My secrets, a task without
+a responsible user needs one, and definition or declaration failures retain
+their own repair guidance.
+
 The [conversion and qualification guide](skill-ephemeral-web-servers.md) documents
 bounded eligibility/verification commands and the one-time writer maintenance
 boundary. `managed-skill-content.test.ts` covers the focused domain behavior;
@@ -58,7 +71,10 @@ manifest-managed skills. Selecting that environment adds those skills to the
 normal authorized skill selection, including an explicitly empty optional
 selection. Core installs a missing managed skill in the current company's
 library during lifecycle reconciliation or new-run admission and preserves existing
-skill edits and explicit version pins. New managed skills use
+skill edits and explicit version pins. When a person creates a setup draft, Core
+also starts this installation once in the background. The draft does not wait for
+it. A failure is logged, and the next run installs the missing skills. One
+installation checks Core's bundled skills once, for all missing keys. New managed skills use
 `plugin-<short-plugin-id>-<skill-slug>` for both the library slug and SKILL.md name.
 The short ID is the final dot-separated plugin ID component, without a leading
 `plugin-`. An unrelated skill can keep the same slug in a separate canonical

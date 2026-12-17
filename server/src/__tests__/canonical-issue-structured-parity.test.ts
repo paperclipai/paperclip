@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   activityLog,
   agentApiKeys,
@@ -15,6 +15,7 @@ import {
   companyMemberships,
   companySchemas,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueCreateIdempotencyKeys,
@@ -28,6 +29,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessIdentityRoutes } from "../routes/headless-identity.js";
 import { issueRoutes } from "../routes/issues.js";
+import { getTaskDrainStatus, heartbeatService } from "../services/heartbeat.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import {
@@ -62,6 +64,11 @@ describeEmbeddedPostgres(
 
     afterAll(async () => {
       await tempDb?.cleanup();
+    });
+
+    afterEach(async () => {
+      await heartbeatService(db).drainActiveRunExecutions();
+      expect(getTaskDrainStatus()).toMatchObject({ activeRuns: 0, pendingWakes: 0, quiescent: true });
     });
 
     function buildApp() {
@@ -103,6 +110,7 @@ describeEmbeddedPostgres(
       await db.delete(issueRelations);
       await db.delete(issueLabels);
       await db.delete(issueCreateIdempotencyKeys);
+      await db.delete(heartbeatRunEvents);
       await db.delete(heartbeatRuns);
       await db.delete(issues);
       await db.delete(channelAccessMembers);
@@ -438,7 +446,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Staged review task",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
           executionPolicy: {
             stages: [
@@ -470,7 +478,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Direct structured deliverable task",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);
@@ -703,7 +711,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Task whose invalid done transition must not create a channel",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);

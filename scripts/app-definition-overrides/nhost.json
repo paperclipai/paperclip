@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "slug": "nhost",
+  "name": "Nhost",
+  "description": "Inspect Hasura GraphQL schemas and tracked Postgres tables, run governed GraphQL queries and mutations, and reload metadata in Nhost.",
+  "categories": [
+    "developer",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/nhost.svg"
+  },
+  "urlPatterns": [
+    "https://app.nhost.io/*",
+    "https://*.nhost.run/*"
+  ],
+  "docsUrl": "https://docs.nhost.io/products/graphql/overview",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Nhost",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Nhost project using its Hasura Admin Secret, project subdomain, and region.",
+      "defaults": {
+        "serverUrl": "https://nhost.run"
+      },
+      "guidanceMd": "In the Nhost dashboard (https://app.nhost.io), open your project, copy the Subdomain and Region from the project overview, and copy the Hasura Admin Secret from Settings -> Secrets. Paperclip stores the secret in its encrypted vault and scopes all requests to your project origin.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Hasura Admin Secret",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Nhost Hasura Admin Secret",
+          "secret": true,
+          "helperMd": "Copy the Hasura Admin Secret from Project Settings -> Secrets in your Nhost dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "subdomain",
+          "label": "Project subdomain",
+          "type": "text",
+          "required": true,
+          "placeholder": "your-project-subdomain",
+          "helperMd": "Copy your Nhost project subdomain from the project overview.",
+          "validation": {
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+            "maxLength": 63
+          }
+        },
+        {
+          "key": "region",
+          "label": "Project region",
+          "type": "text",
+          "required": true,
+          "placeholder": "eu-central-1",
+          "helperMd": "Copy your Nhost project region (for example eu-central-1 or us-east-1).",
+          "validation": {
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+            "maxLength": 63
+          }
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://app.nhost.io",
+        "docs": "https://docs.nhost.io/products/graphql/overview"
+      }
+    }
+  ],
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "nhost_get_version",
+      "nhost_introspect_schema",
+      "nhost_list_tables",
+      "nhost_query_graphql"
+    ],
+    "write": [
+      "nhost_reload_metadata"
+    ],
+    "destructive": [
+      "nhost_mutate_graphql"
+    ]
+  },
+  "agentInstructions": {
+    "id": "nhost-default-v1",
+    "version": 1,
+    "text": "Use Nhost to inspect Hasura GraphQL schemas, tracked Postgres tables, and server health, or run governed GraphQL queries and mutations against the connected project. Inspect the schema or tracked tables before writing custom GraphQL queries, keep queries narrowly scoped with explicit limits, and avoid returning sensitive auth secrets or raw tokens."
+  }
+}

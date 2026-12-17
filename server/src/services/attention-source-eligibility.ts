@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
 
 export const HUMAN_RECOVERY_OWNER_TYPES = ["user", "board"] as const;
@@ -105,57 +105,134 @@ const FAILED_RUN_PROBE_BATCH_SIZE = 1000;
 
 export async function listFailedRunsWithNewerRun(db: Db, companyId: string, failedRuns: FailedRunProbe[]) {
   const withNewerRun = new Set<string>();
-  const keyed = failedRuns.filter(run => run.issueId !== null);
-  for (let start = 0; start < keyed.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
-    const batch = keyed.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
-    for (const id of await listFailedRunBatchWithNewerRun(db, companyId, batch)) withNewerRun.add(id);
-  }
-  const unkeyed = failedRuns.filter(run => run.issueId === null);
-  if (unkeyed.length === 0) return withNewerRun;
-  const agentIds = [...new Set(unkeyed.map(run => run.agentId))];
-  const oldestCreatedAt = unkeyed.reduce((oldest, run) => run.createdAt < oldest ? run.createdAt : oldest,
-    unkeyed[0]!.createdAt);
-  const latestByAgent = new Map<string, Date>();
-  for (let start = 0; start < agentIds.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
-    const rows = await db.select({
-      agentId: heartbeatRuns.agentId,
-      createdAt: sql<Date>`max(${heartbeatRuns.createdAt})`.mapWith(heartbeatRuns.createdAt),
-    }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId),
-      inArray(heartbeatRuns.agentId, agentIds.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE)),
-      gt(heartbeatRuns.createdAt, oldestCreatedAt),
-      sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId', '') = ''`,
-    )).groupBy(heartbeatRuns.agentId);
-    for (const row of rows) latestByAgent.set(row.agentId, row.createdAt);
-  }
+  const keyed = failedRuns.filter((run): run is FailedRunProbe & { issueId: string } => run.issueId !== null);
+  const unkeyed = failedRuns.filter((run) => run.issueId === null);
+
+  const [keyedIds, unkeyedIds] = await Promise.all([
+    listKeyedFailedRunsWithNewerRun(db, companyId, keyed),
+    listUnkeyedFailedRunsWithNewerRun(db, companyId, unkeyed),
+  ]);
+
+  for (const id of keyedIds) withNewerRun.add(id);
+  for (const id of unkeyedIds) withNewerRun.add(id);
+  return withNewerRun;
+}
+
+async function listUnkeyedFailedRunsWithNewerRun(db: Db, companyId: string, unkeyed: FailedRunProbe[]) {
+  if (unkeyed.length === 0) return [];
+  const oldestByAgent = new Map<string, Date>();
   for (const run of unkeyed) {
-    if ((latestByAgent.get(run.agentId)?.getTime() ?? 0) > run.createdAt.getTime()) withNewerRun.add(run.id);
+    const existing = oldestByAgent.get(run.agentId);
+    if (!existing || run.createdAt < existing) oldestByAgent.set(run.agentId, run.createdAt);
+  }
+  const agentEntries = [...oldestByAgent.entries()];
+  const latestByAgent = new Map<string, Date>();
+  for (let start = 0; start < agentEntries.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
+    const batch = agentEntries.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
+    const agentIds = batch.map(([agentId]) => agentId);
+    const oldestDates = batch.map(([, createdAt]) => createdAt.toISOString());
+    // Probe one newest unkeyed run per unique agent via LATERAL LIMIT 1 so
+    // thousands of failed runs for one agent still execute one query while
+    // stopping at the newest unkeyed run instead of scanning the full window.
+    const rows = await db.execute(sql`
+      select probe.agent_id as "agentId", latest.created_at as "createdAt"
+      from unnest(
+        ${sql.param(agentIds)}::uuid[],
+        ${sql.param(oldestDates)}::text[]
+      ) as probe(agent_id, oldest_created_at)
+      cross join lateral (
+        select ${heartbeatRuns.createdAt} as created_at
+        from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${companyId}
+          and ${heartbeatRuns.agentId} = probe.agent_id
+          and ${heartbeatRuns.createdAt} > probe.oldest_created_at::timestamptz
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId', '') = ''
+        order by ${heartbeatRuns.createdAt} desc
+        limit 1
+      ) latest
+    `) as unknown as Array<{ agentId: string; createdAt: Date | string }>;
+    for (const row of rows) {
+      latestByAgent.set(row.agentId, row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt));
+    }
+  }
+  const withNewerRun: string[] = [];
+  for (const run of unkeyed) {
+    if ((latestByAgent.get(run.agentId)?.getTime() ?? 0) > run.createdAt.getTime()) {
+      withNewerRun.push(run.id);
+    }
   }
   return withNewerRun;
 }
 
-async function listFailedRunBatchWithNewerRun(db: Db, companyId: string, failedRuns: FailedRunProbe[]) {
-  if (failedRuns.length === 0) return [];
-  const failed = sql.join(
-    failedRuns.map((run) => sql`(${run.id}::uuid, ${run.agentId}::uuid, ${run.issueId}::text, ${new Date(run.createdAt.getTime() + 1).toISOString()}::timestamptz)`),
-    sql`, `,
-  );
-  const runIssueId = sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId')`;
-  const runTaskId = sql`(${heartbeatRuns.contextSnapshot} ->> 'taskId')`;
-  const newerRunExists = (match: SQL) => sql`exists (
-    select 1 from ${heartbeatRuns}
-    where ${heartbeatRuns.companyId} = ${companyId}
-      and ${heartbeatRuns.agentId} = failed.agent_id
-      and ${heartbeatRuns.createdAt} >= failed.newer_from
-      and ${match}
-  )`;
-  const rows = await db.execute(sql`
-    select failed.id
-    from (values ${failed}) as failed (id, agent_id, issue_id, newer_from)
-    where ${newerRunExists(sql`${runIssueId} = failed.issue_id`)}
-      or ${newerRunExists(sql`${runTaskId} = failed.issue_id and ${runIssueId} is null`)}
-  `) as unknown as Array<{ id: string }>;
-  return rows.map((row) => row.id);
+async function listKeyedFailedRunsWithNewerRun(
+  db: Db,
+  companyId: string,
+  keyed: Array<FailedRunProbe & { issueId: string }>,
+) {
+  if (keyed.length === 0) return [];
+  const oldestByPair = new Map<string, Map<string, Date>>();
+  for (const run of keyed) {
+    let byIssue = oldestByPair.get(run.agentId);
+    if (!byIssue) {
+      byIssue = new Map<string, Date>();
+      oldestByPair.set(run.agentId, byIssue);
+    }
+    const existing = byIssue.get(run.issueId);
+    if (!existing || run.createdAt < existing) byIssue.set(run.issueId, run.createdAt);
+  }
+  const pairEntries: Array<{ agentId: string; issueId: string; oldestCreatedAt: Date }> = [];
+  for (const [agentId, byIssue] of oldestByPair) {
+    for (const [issueId, oldestCreatedAt] of byIssue) {
+      pairEntries.push({ agentId, issueId, oldestCreatedAt });
+    }
+  }
+  const latestByPair = new Map<string, Map<string, number>>();
+  for (let start = 0; start < pairEntries.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
+    const batch = pairEntries.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
+    const agentIds = batch.map((entry) => entry.agentId);
+    const issueIds = batch.map((entry) => entry.issueId);
+    // Add 1 ms so JS millisecond-truncated timestamps never match sub-millisecond
+    // ties (preserving `created_at >= failed.createdAt + 1ms` semantics).
+    const newerFromDates = batch.map((entry) => new Date(entry.oldestCreatedAt.getTime() + 1).toISOString());
+    // Probe one newest run per unique (agent_id, issue_id) via LATERAL LIMIT 1 aligned
+    // with `heartbeat_runs_company_context_issue_created_idx` so repeated failures for
+    // the same agent/issue execute one indexed lookup without detoasting `context_snapshot`.
+    const rows = await db.execute(sql`
+      select probe.agent_id as "agentId", probe.issue_id as "issueId", latest.created_at as "createdAt"
+      from unnest(
+        ${sql.param(agentIds)}::uuid[],
+        ${sql.param(issueIds)}::text[],
+        ${sql.param(newerFromDates)}::text[]
+      ) as probe(agent_id, issue_id, newer_from)
+      cross join lateral (
+        select ${heartbeatRuns.createdAt} as created_at
+        from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${companyId}
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = probe.issue_id
+          and ${heartbeatRuns.agentId} = probe.agent_id
+          and ${heartbeatRuns.createdAt} >= probe.newer_from::timestamptz
+        order by ${heartbeatRuns.createdAt} desc nulls first, ${heartbeatRuns.id} desc nulls first
+        limit 1
+      ) latest
+    `) as unknown as Array<{ agentId: string; issueId: string; createdAt: Date | string }>;
+    for (const row of rows) {
+      let byIssue = latestByPair.get(row.agentId);
+      if (!byIssue) {
+        byIssue = new Map<string, number>();
+        latestByPair.set(row.agentId, byIssue);
+      }
+      const latestMs = row.createdAt instanceof Date ? row.createdAt.getTime() : Date.parse(row.createdAt);
+      byIssue.set(row.issueId, latestMs);
+    }
+  }
+  const withNewerRun: string[] = [];
+  for (const run of keyed) {
+    const latestMs = latestByPair.get(run.agentId)?.get(run.issueId);
+    if (latestMs !== undefined && latestMs >= run.createdAt.getTime() + 1) {
+      withNewerRun.push(run.id);
+    }
+  }
+  return withNewerRun;
 }
 
 

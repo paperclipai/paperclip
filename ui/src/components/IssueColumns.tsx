@@ -2,7 +2,7 @@ import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentQueueWaitChip } from "./AgentQueueWait";
 import type { IssueWaiting } from "../lib/liveIssueIds";
 import type { AvatarAgent } from "./AgentAvatar";
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { deriveOriginatingActor, type Issue } from "@paperclipai/shared";
 import { Columns3 } from "lucide-react";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
@@ -16,13 +16,14 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { LazyHoverTooltip } from "@/components/ui/tooltip";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import type { InboxIssueColumn } from "../lib/inbox";
 import { cn } from "../lib/utils";
 import { timeAgo } from "../lib/timeAgo";
 import { issueUpdatedTime } from "../lib/issue-filters";
 import { Identity } from "./Identity";
+import { UnifiedRowLabelsCell } from "./UnifiedLabels";
 import { StatusIcon } from "./StatusIcon";
 import { Badge } from "@/components/ui/badge";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
@@ -44,8 +45,8 @@ const issueColumnLabels: Record<InboxIssueColumn, string> = {
 const issueColumnDescriptions: Record<InboxIssueColumn, string> = {
   status: "Task state chip on the left edge.",
   id: "Ticket identifier like PAP-1009.",
-  assignee: "Responsible agent or board user.",
-  kickedOffBy: "Board user or agent who created the task.",
+  assignee: "Responsible agent or user.",
+  kickedOffBy: "User or agent who created the task.",
   project: "Linked project pill with its color.",
   workspace: "Execution or project workspace used for the task.",
   parent: "Parent task identifier and title.",
@@ -274,7 +275,7 @@ export function InboxIssueMetaLeading({
   );
 }
 
-export function InboxIssueTrailingColumns({
+export const InboxIssueTrailingColumns = memo(function InboxIssueTrailingColumns({
   issue,
   columns,
   projectName,
@@ -370,37 +371,31 @@ export function InboxIssueTrailingColumns({
           if (originatingActor?.kind === "agent") {
             const name = creatorAgentName ?? originatingActor.id.slice(0, 8);
             return (
-              <Tooltip key={column}>
-                <TooltipTrigger asChild>
-                  <span className="min-w-0 text-xs text-foreground">
-                    <AgentIdentity
-                      agent={creatorAgent ?? { id: originatingActor.id, name }}
-                      size="sm"
-                      className="min-w-0 max-w-full"
-                    />
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="top" sideOffset={6}>{name}</TooltipContent>
-              </Tooltip>
+              <LazyHoverTooltip key={column} content={name} side="top" sideOffset={6}>
+                <span className="min-w-0 text-xs text-foreground">
+                  <AgentIdentity
+                    agent={creatorAgent ?? { id: originatingActor.id, name }}
+                    size="sm"
+                    className="min-w-0 max-w-full"
+                  />
+                </span>
+              </LazyHoverTooltip>
             );
           }
 
           if (originatingActor?.kind === "user") {
             const tooltipText = viaAgentName ? `${creatorUserLabel} · via ${viaAgentName}` : creatorUserLabel;
             return (
-              <Tooltip key={column}>
-                <TooltipTrigger asChild>
-                  <span className="min-w-0 text-xs text-foreground">
-                    <Identity
-                      name={creatorUserLabel}
-                      avatarUrl={creatorUserAvatarUrl}
-                      size="sm"
-                      className="min-w-0 max-w-full"
-                    />
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="top" sideOffset={6}>{tooltipText}</TooltipContent>
-              </Tooltip>
+              <LazyHoverTooltip key={column} content={tooltipText} side="top" sideOffset={6}>
+                <span className="min-w-0 text-xs text-foreground">
+                  <Identity
+                    name={creatorUserLabel}
+                    avatarUrl={creatorUserAvatarUrl}
+                    size="sm"
+                    className="min-w-0 max-w-full"
+                  />
+                </span>
+              </LazyHoverTooltip>
             );
           }
 
@@ -438,27 +433,13 @@ export function InboxIssueTrailingColumns({
         }
 
         if (column === "labels") {
-          if ((issue.labels ?? []).length > 0) {
+          const hasUnifiedLabels =
+            (issue.labels ?? []).length > 0 ||
+            Object.keys(issue.kvLabels ?? {}).length > 0;
+          if (hasUnifiedLabels) {
             return (
               <span key={column} className="flex min-w-0 items-center gap-1 overflow-hidden">
-                {(issue.labels ?? []).slice(0, 2).map((label) => (
-                  <Badge variant="outline"
-                    key={label.id}
-                    className="min-w-0 max-w-full px-1.5 py-0 text-(length:--text-nano)"
-                    style={{
-                      borderColor: label.color,
-                      color: pickTextColorForPillBg(label.color, 0.12),
-                      backgroundColor: `${label.color}1f`,
-                    }}
-                  >
-                    <span className="truncate">{label.name}</span>
-                  </Badge>
-                ))}
-                {(issue.labels ?? []).length > 2 ? (
-                  <span className="shrink-0 text-(length:--text-nano) font-medium text-muted-foreground">
-                    +{(issue.labels ?? []).length - 2}
-                  </span>
-                ) : null}
+                <UnifiedRowLabelsCell issue={issue} maxVisible={2} />
               </span>
             );
           }
@@ -474,24 +455,19 @@ export function InboxIssueTrailingColumns({
           return (
             <span key={column} className="min-w-0 truncate text-xs text-muted-foreground">
               {workspaceId && onFilterWorkspace ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      className="truncate rounded-sm text-left text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onFilterWorkspace(workspaceId);
-                      }}
-                    >
-                      {workspaceName}
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" sideOffset={6}>
-                    Filter by workspace
-                  </TooltipContent>
-                </Tooltip>
+                <LazyHoverTooltip content="Filter by workspace" side="top" sideOffset={6}>
+                  <button
+                    type="button"
+                    className="truncate rounded-sm text-left text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      onFilterWorkspace(workspaceId);
+                    }}
+                  >
+                    {workspaceName}
+                  </button>
+                </LazyHoverTooltip>
               ) : (
                 workspaceName
               )}
@@ -527,4 +503,4 @@ export function InboxIssueTrailingColumns({
       })}
     </span>
   );
-}
+});

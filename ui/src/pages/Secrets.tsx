@@ -56,7 +56,7 @@ import type {
   UserSecretCoverageSummary,
   UserSecretDefinition,
 } from "@paperclipai/shared";
-import { hidesCompanySection } from "@paperclipai/shared";
+import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -1173,6 +1173,11 @@ export function Secrets() {
     queryFn: () => secretsApi.usage(selectedSecret!.id),
     enabled: Boolean(selectedSecret),
   });
+  const deleteUsageQuery = useQuery({
+    queryKey: deleteConfirm ? queryKeys.secrets.usage(deleteConfirm.id) : ["secrets", "usage", "__disabled__"],
+    queryFn: () => secretsApi.usage(deleteConfirm!.id),
+    enabled: Boolean(deleteConfirm),
+  });
   const eventsQuery = useQuery({
     queryKey: selectedSecret
       ? queryKeys.secrets.accessEvents(selectedSecret.id)
@@ -1430,6 +1435,17 @@ export function Secrets() {
       setDeleteConfirm(null);
       if (selectedSecretId === id) setDetailSelection(null);
       invalidateAll([id]);
+      if (selectedCompanyId) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: ["routines", selectedCompanyId] });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.environments.list(selectedCompanyId) });
+      }
+      for (const { target } of deleteUsageQuery.data?.bindings ?? []) {
+        if (target.type === "agent") void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
+        if (target.type === "project") void queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(target.id) });
+        if (target.type === "routine") void queryClient.invalidateQueries({ queryKey: queryKeys.routines.detail(target.id) });
+      }
     },
     onError: (error) => {
       pushToast({
@@ -3514,15 +3530,22 @@ export function Secrets() {
           <DialogHeader>
             <DialogTitle>Delete secret</DialogTitle>
             <DialogDescription>
-              Permanently removes <strong>{deleteConfirm?.name}</strong>. Agents and projects that use it will fail until you give them another secret.
+              Permanently delete <strong>{deleteConfirm?.name}</strong>? New runs start without the deleted credential.
             </DialogDescription>
           </DialogHeader>
+          {deleteUsageQuery.data && <SecretDeleteUsage bindings={deleteUsageQuery.data.bindings} />}
+          {deleteUsageQuery.error ? (
+            <QueryErrorState error={deleteUsageQuery.error} action="check where this secret is used"
+              onRetry={() => void deleteUsageQuery.refetch()} retrying={deleteUsageQuery.isFetching} />
+          ) : deleteUsageQuery.isFetching || deleteUsageQuery.isPending ? (
+            <p role="status" className="text-sm text-muted-foreground">Checking where this secret is used…</p>
+          ) : null}
           <DialogFooter>
             <Button variant="ghost" className="sm:mr-auto" onClick={() => setDeleteConfirm(null)}>Cancel</Button>
             <Button
               variant="destructive"
               onClick={() => deleteConfirm && deleteMutation.mutate(deleteConfirm.id)}
-              disabled={deleteMutation.isPending}
+              disabled={deleteMutation.isPending || deleteUsageQuery.fetchStatus !== "idle" || !deleteUsageQuery.isSuccess}
             >
               {deleteMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
               Delete secret
@@ -4836,6 +4859,34 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
     <div className="grid grid-cols-(--gtc-55) gap-3 py-1.5">
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0 text-foreground">{children}</dd>
+    </div>
+  );
+}
+
+function SecretDeleteUsage({ bindings }: { bindings: CompanySecretUsageBinding[] }) {
+  if (bindings.length === 0) return <p className="text-sm text-muted-foreground">This secret is not used by any settings.</p>;
+  const runtimeBindings = bindings.filter(({ target, configPath }) =>
+    secretRuntimeBindingPath(target.type, configPath));
+  const runtimeBindingIds = new Set(runtimeBindings.map((binding) => binding.id));
+  const otherBindings = bindings.filter((binding) => !runtimeBindingIds.has(binding.id));
+  return (
+    <div className="max-h-64 space-y-3 overflow-y-auto">
+      {runtimeBindings.length > 0 && (
+        <section>
+          <h3 className="text-sm font-medium">
+            {runtimeBindings.some(({ configPath }) => !configPath.startsWith("env."))
+              ? "Runtime settings that will be cleared"
+              : "Environment variables that will be removed"}
+          </h3>
+          <SecretUsageTab loading={false} bindings={runtimeBindings} />
+        </section>
+      )}
+      {otherBindings.length > 0 && (
+        <section>
+          <h3 className="text-sm font-medium">Other uses of this secret</h3>
+          <SecretUsageTab loading={false} bindings={otherBindings} />
+        </section>
+      )}
     </div>
   );
 }

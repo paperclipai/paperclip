@@ -231,10 +231,10 @@
     {
       "id": "mcp:paperclipCreateApproval",
       "name": "paperclipCreateApproval",
-      "description": "Create a board approval request, optionally linked to one or more issues",
+      "description": "Request approval, optionally linked to one or more issues",
       "sourceKind": "legacy_mcp_alias",
       "sourceAnchor": "packages/mcp-server/src/tools.ts:487",
-      "expectedSemantics": "Create a board approval request, optionally linked to one or more issues",
+      "expectedSemantics": "Request approval, optionally linked to one or more issues",
       "foldedInto": "eval:ap-board-approval-01",
       "evidenceId": "mcp:paperclipCreateApproval"
     },
@@ -331,30 +331,30 @@
     {
       "id": "mcp:paperclipAskUserQuestions",
       "name": "paperclipAskUserQuestions",
-      "description": "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card.",
+      "description": "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card. Always include Markdown links in description, prompt, helpText, or option descriptions to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed ![alt](url) image previews when asking the human to compare or approve visual assets.",
       "sourceKind": "legacy_mcp_alias",
       "sourceAnchor": "packages/mcp-server/src/tools.ts:565",
-      "expectedSemantics": "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card.",
+      "expectedSemantics": "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card. Always include Markdown links in description, prompt, helpText, or option descriptions to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed ![alt](url) image previews when asking the human to compare or approve visual assets.",
       "foldedInto": "eval:ix-questions-01",
       "evidenceId": "mcp:paperclipAskUserQuestions"
     },
     {
       "id": "mcp:paperclipRequestConfirmation",
       "name": "paperclipRequestConfirmation",
-      "description": "Create a request_confirmation interaction on an issue",
+      "description": "Create a request_confirmation interaction on an issue. Include Markdown links in prompt or detailsMarkdown to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs needed to review before deciding, and embed ![alt](url) image previews in detailsMarkdown for visual assets.",
       "sourceKind": "legacy_mcp_alias",
       "sourceAnchor": "packages/mcp-server/src/tools.ts:577",
-      "expectedSemantics": "Create a request_confirmation interaction on an issue",
+      "expectedSemantics": "Create a request_confirmation interaction on an issue. Include Markdown links in prompt or detailsMarkdown to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs needed to review before deciding, and embed ![alt](url) image previews in detailsMarkdown for visual assets.",
       "foldedInto": "eval:ix-confirmation-plan-01",
       "evidenceId": "mcp:paperclipRequestConfirmation"
     },
     {
       "id": "mcp:paperclipRequestCheckboxConfirmation",
       "name": "paperclipRequestCheckboxConfirmation",
-      "description": "Create a request_checkbox_confirmation interaction on an issue",
+      "description": "Create a request_checkbox_confirmation interaction on an issue. Include Markdown links to any Paperclip Records, documents, issues, PRs, or URLs the human needs to inspect before choosing.",
       "sourceKind": "legacy_mcp_alias",
       "sourceAnchor": "packages/mcp-server/src/tools.ts:589",
-      "expectedSemantics": "Create a request_checkbox_confirmation interaction on an issue",
+      "expectedSemantics": "Create a request_checkbox_confirmation interaction on an issue. Include Markdown links to any Paperclip Records, documents, issues, PRs, or URLs the human needs to inspect before choosing.",
       "foldedInto": "eval:ix-checkbox-01",
       "evidenceId": "mcp:paperclipRequestCheckboxConfirmation"
     },

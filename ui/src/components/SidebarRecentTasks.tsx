@@ -5,12 +5,15 @@ import { agentsApi } from "@/api/agents";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
-import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
+import {
+  isTaskFocusedWarmupRoute,
+  useRecentTaskOpenWarmup,
+} from "@/hooks/useRecentTaskOpenWarmup";
 import { useAccountIdentity } from "@/api/companies-query";
 import { useOptionalToastActions } from "@/context/ToastContext";
 import {
-  pruneRecentTasks,
   recordRecentTask,
+  removeRecentTask,
   type RecentTaskEntry,
 } from "@/lib/recent-tasks";
 import { Button } from "@/components/ui/button";
@@ -101,15 +104,23 @@ function RecentTasksList({
   userId: string | null;
   liveIssueIds: ReadonlySet<string>;
 }) {
-  const { entries, storageKey } = useRecentTasks({ companyId, userId });
+  const { entries } = useRecentTasks({ companyId, userId });
   const { pathname } = useLocation();
+  const warmupNavigationKey = pathname.replace(/^(\/[^/]+)?\/chats(?:\/.*)?$/, "$1/chats");
   const queryClient = useQueryClient();
   const toastActions = useOptionalToastActions();
   const [renameEntry, setRenameEntry] = useState<RecentTaskEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [pendingAction, setPendingAction] = useState<"rename" | "archive" | "pause" | null>(null);
   const restartRetryStorageKey = restartWakeRetryStorageKey(companyId, userId);
-  useRecentTaskOpenWarmup({ companyId, userId, tasks: entries, navigationKey: pathname });
+  const isTaskFocusedRoute = isTaskFocusedWarmupRoute(pathname);
+  useRecentTaskOpenWarmup({
+    companyId,
+    userId,
+    tasks: entries,
+    navigationKey: warmupNavigationKey,
+    enabled: isTaskFocusedRoute,
+  });
 
   if (entries.length === 0) return null;
 
@@ -157,12 +168,11 @@ function RecentTasksList({
     setPendingAction("archive");
     try {
       await issuesApi.archiveFromInbox(entry.id);
-      if (storageKey) pruneRecentTasks(storageKey, companyId, new Set([entry.id]));
+      removeRecentTask(companyId, entry.id, userId);
       await refreshIssueQueries(entry.id);
       await queryClient.invalidateQueries({
         queryKey: queryKeys.sidebarBadges(companyId),
       });
-      toastActions?.pushToast({ title: "Task archived from inbox", tone: "success" });
     } catch (error) {
       toastActions?.pushToast({
         title: "Task archive failed",

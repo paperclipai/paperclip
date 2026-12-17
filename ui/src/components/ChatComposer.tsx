@@ -11,6 +11,7 @@ import {
 } from "react";
 import { AlertTriangle, Check, Loader2, Paperclip, Send } from "lucide-react";
 import { cn } from "../lib/utils";
+import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 
 /**
  * Shared chat composer (PAP-95a / PAP-96).
@@ -164,14 +165,44 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
   }
 
   function handleKeyDown(evt: ReactKeyboardEvent<HTMLTextAreaElement>) {
-    if (evt.key !== "Enter") return;
-    const wantsSubmit =
-      submitKey === "mod-enter"
-        ? evt.metaKey || evt.ctrlKey
-        : !evt.shiftKey && !evt.metaKey && !evt.ctrlKey;
-    if (!wantsSubmit) return;
+    if (evt.nativeEvent.isComposing || evt.keyCode === 229) return;
+    if (evt.key === "Enter") {
+      const wantsSubmit =
+        !evt.altKey &&
+        (submitKey === "mod-enter"
+          ? evt.metaKey || evt.ctrlKey
+          : !evt.shiftKey && !evt.metaKey && !evt.ctrlKey);
+      if (wantsSubmit) {
+        evt.preventDefault();
+        if (canSend) onSubmit();
+        return;
+      }
+    }
+    if (disabled || singleLine) return;
+    const textarea = evt.currentTarget;
+    const next = applyTextareaListKeyDown(
+      {
+        value,
+        selectionStart: textarea.selectionStart ?? value.length,
+        selectionEnd: textarea.selectionEnd ?? value.length,
+      },
+      {
+        key: evt.key,
+        shiftKey: evt.shiftKey,
+        metaKey: evt.metaKey,
+        ctrlKey: evt.ctrlKey,
+        altKey: evt.altKey,
+        isComposing: evt.nativeEvent.isComposing,
+        keyCode: evt.keyCode,
+      },
+      { submitKey, singleLine },
+    );
+    if (!next) return;
     evt.preventDefault();
-    if (canSend) onSubmit();
+    onChange(next.value);
+    requestAnimationFrame(() => {
+      textareaRef.current?.setSelectionRange(next.selectionStart, next.selectionEnd);
+    });
   }
 
   function triggerFilePicker() {

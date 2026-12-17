@@ -453,9 +453,34 @@ export interface SandboxTransferProgressOptions {
 }
 
 export const MAX_SANDBOX_SYNC_TIMEOUT_MS = 30 * 60_000;
+export const DEFAULT_SANDBOX_SYNC_TIMEOUT_MS = 300_000;
 
 export interface SandboxSyncOptions {
   minimumTimeoutMs?: number;
+}
+
+/** Scales a sandbox sync timeout from payload size, bounded at {@link MAX_SANDBOX_SYNC_TIMEOUT_MS}. */
+export function sandboxSyncTimeoutMsForBytes(
+  byteSize: number,
+  msPerMiB = 1_000,
+): number {
+  if (!Number.isSafeInteger(byteSize) || byteSize <= 0) return 0;
+  return Math.min(
+    MAX_SANDBOX_SYNC_TIMEOUT_MS,
+    60_000 + Math.ceil(byteSize / 1024 ** 2) * msPerMiB,
+  );
+}
+
+/** Returns {@link SandboxSyncOptions} when byte size requires extending past the 300s default. */
+export function resolveSandboxSyncOptions(
+  byteSize: number | null,
+  msPerMiB = 1_000,
+): SandboxSyncOptions | undefined {
+  if (byteSize === null) return undefined;
+  const timeoutMs = sandboxSyncTimeoutMsForBytes(byteSize, msPerMiB);
+  return timeoutMs > DEFAULT_SANDBOX_SYNC_TIMEOUT_MS
+    ? { minimumTimeoutMs: timeoutMs }
+    : undefined;
 }
 
 /**
