@@ -51,6 +51,8 @@ export interface AdapterConfigFieldsProps {
    * so a stored path never flashes before the policy resolves.
    */
   managedSandboxOnly?: boolean;
+  /** The selected environment runs this harness one turn at a time, whatever lifecycle is saved. */
+  perTurnOnly?: boolean;
   /** Operator-supplied selection policy; absent leaves existing choices intact. */
   availableHarnesses?: readonly string[];
   /** Show Dot for new selections only when its experimental prerequisites are enabled. */

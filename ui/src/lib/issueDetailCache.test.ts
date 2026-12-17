@@ -251,9 +251,9 @@ describe("task navigation prefetch", () => {
         expect(client.getQueryData(recentIssueRunWindowQueryKey(ref))).toEqual({ runs: [run("run-2", "failed")], hasEarlierRuns: true, earlierRun: { runId: "run-1", status: "succeeded" } });
         expect(client.getQueryData(queryKeys.issues.liveRuns(ref))).toEqual([]);
         expect(client.getQueryData([...queryKeys.issues.comments(ref), "recent"])).toEqual(recentComments);
-        // The recent-comments read shares the bootstrap; the header keeps its own read.
+        // Both the core header read and recent-comments share the in-flight bootstrap.
         expect(issuesApi.recentComments).not.toHaveBeenCalled();
-        expect(issuesApi.getCore).toHaveBeenCalledOnce();
+        expect(issuesApi.getCore).not.toHaveBeenCalled();
         for (const read of [activityApi.recentForIssue, activityApi.recentRunsForIssue, issuesApi.listInteractions, heartbeatsApi.liveRunsForIssue]) {
           expect(read).not.toHaveBeenCalled();
         }
@@ -298,7 +298,7 @@ describe("task navigation prefetch", () => {
       seenBefore(client, issue.identifier!);
       try {
         await prefetchIssueDetailForNavigation(client, issue.identifier!, { issue, history: true });
-        expect(heartbeatsApi.activeRunForIssue).toHaveBeenCalledWith(issue.identifier);
+        expect(heartbeatsApi.activeRunForIssue).toHaveBeenCalledWith(issue.identifier, { signal: expect.any(AbortSignal) });
         expect(client.getQueryData(queryKeys.issues.activeRun(issue.identifier!))).toBeNull();
       } finally { client.clear(); }
     });
@@ -336,7 +336,7 @@ describe("task navigation prefetch", () => {
       vi.mocked(activityApi.runsByIdsForIssue).mockResolvedValue([run("run-2", "failed"), run("run-0", "succeeded")] as never);
       try {
         await prefetchIssueDetailForNavigation(client, ref, { issue, history: true });
-        expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith(ref, ["run-0", "run-2", "run-1"]);
+        expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith(ref, ["run-0", "run-2", "run-1"], { signal: expect.any(AbortSignal) });
         expect(activityApi.runsForIssue).not.toHaveBeenCalled();
       } finally { client.clear(); }
     });

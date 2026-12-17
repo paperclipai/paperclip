@@ -1,15 +1,18 @@
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
 import { isGitMountBoundaryMessage } from "./git-mount-boundary-message.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
+import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, replaceFileWithinFolder } from "@paperclipai/adapter-utils/folder-files";
 import { PROJECT_REPOSITORIES_DIR, readGitWorkspaceSnapshot, disposeGitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { describeGitAuthFailure, scrubGitCredentialText, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { classifyGitCloneFailure, GitConnectionFailureError, readGitConnectionFailure } from "./git-connection-failure.js";
 import { isWorkspaceGitScanError, WorkspaceGitScanError } from "./workspace-git-operation-scheduler.js";
+import { logger } from "../middleware/logger.js";
 import { measureRunPhase, recordRepositoryObjectCacheDetail } from "./execution-preparation-timing.js";
 import { resolveRepositoryObjectCache, readRepositoryObjectCache, publishRepositoryObjectCache } from "./repository-object-cache.js";
 
@@ -47,7 +50,7 @@ async function copyManagedGitObjects(cwd: string, repoUrl: string, source: { cwd
   const present = (directory: string, commit: string) => git(directory, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false);
   if (source.commits.some(commit => !/^[a-f0-9]{40}$/.test(commit))) throw new Error("Invalid managed Git object source");
   await git(cwd, ["init", "--quiet"]);
-  await git(cwd, ["remote", "add", "origin", repoUrl]);
+  await git(cwd, ["remote", "add", "--", "origin", repoUrl]);
   for (const commit of new Set(source.commits)) {
     if (await present(cwd, commit) || !await present(source.cwd, commit)) continue;
     await git(cwd, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", source.cwd, commit]);
@@ -78,6 +81,30 @@ async function isMissingRef(cloneCwd: string, ref: string, checkoutError: unknow
   return true;
 }
 
+export async function addRepositoryWhenFolderHasNone(folder: string): Promise<void> {
+  const target = path.join(folder, ".git");
+  const present = () => fs.lstat(target).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  if (await present()) return;
+  const staging = await fs.mkdtemp(path.join(path.dirname(folder), ".new-repository-"));
+  try {
+    const git = (...args: string[]) => execFile("git", ["-c", "core.hooksPath=/dev/null", "-C", staging, ...args], {
+      timeout: 30_000,
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    await git("init", "--quiet", "--template=", "--initial-branch=main");
+    await git("-c", "user.name=Paperclip", "-c", "user.email=noreply@paperclip.ing",
+      "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Start");
+    await fs.rename(path.join(staging, ".git"), target).catch(async (error) => {
+      if (!await present()) throw error;
+    });
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true });
+  }
+}
+
 export async function materializeManagedProjectWorkspace(
   cwd: string,
   input: {
@@ -92,6 +119,8 @@ export async function materializeManagedProjectWorkspace(
     objectCacheCompanyDirectory?: string;
   },
 ): Promise<{ cwd: string; warning: string | null }> {
+  if (input.repoRef?.trim().startsWith("-")) throw new Error("Repository ref must not start with \"-\"");
+  if (input.repoUrl) await assertRepositorySourceAllowed(input.repoUrl);
   await retainCurrentWorkspaceSource(cwd);
   if (input.localSource) await retainCurrentWorkspaceSource(input.localSource);
   if (input.gitObjectSource) await retainCurrentWorkspaceSource(input.gitObjectSource.cwd);
@@ -185,12 +214,14 @@ export async function materializeManagedProjectWorkspace(
       let baseline;
       try {
         baseline = await captureDirectorySnapshot(cloneTmpDir, { exclude: [".git", ".paperclip-runtime", PROJECT_REPOSITORIES_DIR], ignoredPaths: snapshot.ignoredPaths, diskBacked: true });
-        await mergeDirectoryWithBaseline({ baseline, sourceDir: input.localSource, targetDir: cloneTmpDir });
+        await mergeDirectoryWithBaseline({ baseline, sourceDir: input.localSource, targetDir: cloneTmpDir, checkRepositories: true, runDir: input.localSource, publishedDir: path.resolve(cwd),
+          onRepositoryFilesLeftOut: (message) => { logger.warn({ source: input.localSource, checkout: cwd }, message.trim()); },
+          onFilesNotWritten: (message) => { logger.warn({ source: input.localSource, checkout: cwd }, message.trim()); } });
       } finally {
         if (baseline) await disposeDirectorySnapshot(baseline);
         await disposeGitWorkspaceSnapshot(snapshot);
       }
-      await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "origin", input.repoUrl], { timeout: 10_000 });
+      await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "--", "origin", input.repoUrl], { timeout: 10_000 });
     } else if (input.repoRef) {
       const repoRef = input.repoRef;
       try {
@@ -248,7 +279,6 @@ export async function materializeManagedProjectWorkspace(
   return { cwd, warning: null };
 }
 
-
 export async function ensureManagedRepositoriesIgnored(cwd: string, options: { plainTaskDirectory?: boolean } = {}): Promise<void> {
   const gitEntry = await fs.lstat(path.join(cwd, ".git")).catch(() => null);
   if (!gitEntry) return;
@@ -267,9 +297,23 @@ export async function ensureManagedRepositoriesIgnored(cwd: string, options: { p
         !process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_COMMON_DIR) return;
     throw error;
   }
-  const exclude = await fs.readFile(excludePath, "utf8").catch(() => "");
-  if (!exclude.split(/\r?\n/).includes(`/${PROJECT_REPOSITORIES_DIR}/`)) {
-    await fs.mkdir(path.dirname(excludePath), { recursive: true });
-    await fs.appendFile(excludePath, `\n/${PROJECT_REPOSITORIES_DIR}/\n`);
+  const rule = `/${PROJECT_REPOSITORIES_DIR}/`;
+  const gitDirectory = path.dirname(path.dirname(excludePath));
+  const relative = path.relative(gitDirectory, excludePath).split(path.sep).join("/");
+  const isMissing = (error: NodeJS.ErrnoException) => error.code === "ENOENT";
+  try {
+    const target = await findWithinFolder(gitDirectory, relative, "inside").then((found) => found.relative, (error) => {
+      if (isMissing(error)) return relative;
+      throw error;
+    });
+    const exclude = await readFileWithinFolder(gitDirectory, target).catch((error) => {
+      if (isMissing(error)) return { bytes: Buffer.alloc(0), mode: 0o644 };
+      throw error;
+    });
+    if (exclude.bytes.toString("utf8").split(/\r?\n/).includes(rule)) return;
+    await replaceFileWithinFolder(gitDirectory, target, Buffer.concat([exclude.bytes, Buffer.from(`\n${rule}\n`)]), exclude.mode & 0o777);
+  } catch (error) {
+    if (!isOutsideFolderError(error)) throw error;
+    logger.warn({ workspace: cwd }, "The Git exclude file points outside its repository, so Paperclip did not change it");
   }
 }

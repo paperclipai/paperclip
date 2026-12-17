@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { describeError } from "@/api/errors";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -47,6 +49,8 @@ function CommentaryDetail({ companyId, id, onClose, triggerRef }: { companyId: s
     queryKey: queryKeys.agentCommentary.detail(companyId, id),
     queryFn: ({ signal }) => agentCommentaryApi.get(companyId, id!, signal),
     enabled: id !== null,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const entry = detail.data;
   return (
@@ -111,8 +115,18 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
     }, { replace: id === null });
   }
   const filters = { q: q || undefined, agentId: agentId === ALL ? undefined : agentId, kind, offset, limit: PAGE_SIZE };
-  const messages = useQuery({ queryKey: queryKeys.agentCommentary.list(companyId, filters), queryFn: ({ signal }) => agentCommentaryApi.list(companyId, filters, signal) });
-  const agents = useQuery({ queryKey: queryKeys.agents.list(companyId), queryFn: () => agentsApi.list(companyId) });
+  const messages = useQuery({
+    queryKey: queryKeys.agentCommentary.list(companyId, filters),
+    queryFn: ({ signal }) => agentCommentaryApi.list(companyId, filters, signal),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const agents = useQuery({
+    queryKey: queryKeys.agents.list(companyId),
+    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
   const hasFilters = Boolean(q || agentId !== ALL || kind);
   const clearFilters = () => updateFilters({ q: "", agentId: "", kind: "" });
 
@@ -120,7 +134,11 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
     <section className="flex flex-col gap-5" aria-label="Commentary">
       <div className="flex flex-col gap-1"><h2 className="text-lg font-semibold">Commentary</h2><p className="text-sm text-muted-foreground">Suggestions and complaints from your agents.</p></div>
       <div data-canonical-toolbar="audit-commentary" role="toolbar" aria-label="Commentary filters" className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-48 flex-1 sm:max-w-sm"><Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search commentary" placeholder="Search messages…" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} className="pl-9" /></div>
+        {uiRefresh ? (
+          <ToolbarSearch query={search} onQueryChange={setSearch} label="Search commentary" placeholder="Search messages…" maxLength={200} />
+        ) : (
+          <div className="relative min-w-48 flex-1 sm:max-w-sm"><Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search commentary" placeholder="Search messages…" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} className="pl-9" /></div>
+        )}
         <Select value={agentId} onValueChange={(value) => updateFilters({ agentId: value })}><SelectTrigger aria-label="Filter by agent" className="min-w-40"><SelectValue placeholder="All agents" /></SelectTrigger><SelectContent><SelectItem value={ALL}>All agents</SelectItem>{agents.data?.map((agent) => <SelectItem key={agent.id} value={agent.id}><AgentIdentity agent={agent} size="xs" /></SelectItem>)}</SelectContent></Select>
         <Select value={kind ?? ALL} onValueChange={(value) => updateFilters({ kind: value })}><SelectTrigger aria-label="Filter by message type" className="min-w-36"><SelectValue /></SelectTrigger><SelectContent><SelectItem value={ALL}>All types</SelectItem><SelectItem value="suggestion">Suggestions</SelectItem><SelectItem value="complaint">Complaints</SelectItem></SelectContent></Select>
         {hasFilters && <Button variant="ghost" size="sm" onClick={clearFilters}>Clear filters</Button>}

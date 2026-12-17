@@ -15,6 +15,7 @@ import {
   companyMemberships,
   companySchemas,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueCreateIdempotencyKeys,
@@ -109,6 +110,7 @@ describeEmbeddedPostgres(
       await db.delete(issueRelations);
       await db.delete(issueLabels);
       await db.delete(issueCreateIdempotencyKeys);
+      await db.delete(heartbeatRunEvents);
       await db.delete(heartbeatRuns);
       await db.delete(issues);
       await db.delete(channelAccessMembers);
@@ -444,7 +446,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Staged review task",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
           executionPolicy: {
             stages: [
@@ -476,7 +478,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Direct structured deliverable task",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);
@@ -709,7 +711,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Task whose invalid done transition must not create a channel",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);

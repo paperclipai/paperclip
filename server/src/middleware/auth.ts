@@ -815,16 +815,24 @@ async function resolveCloudTenantActorOnce(
     });
 
     const userScope = { companyId, principalType: "user" as const, principalId: userId };
-    effectiveMembership = await measureCloudBootstrapPhase("owner.membership_transaction", () =>
-      withScopedMembershipCacheInvalidation(db, userScope, () => db.transaction(async tx => {
+    const membershipFilter = and(
+      eq(companyMemberships.companyId, companyId),
+      eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId),
+    );
+    effectiveMembership = await measureCloudBootstrapPhase("owner.membership_transaction", async () => {
+      const [current] = await db.select({
+        status: companyMemberships.status,
+        membershipRole: companyMemberships.membershipRole,
+      }).from(companyMemberships).where(membershipFilter).then(rows => rows, () => []);
+      if (current?.status === "active" && current.membershipRole === membershipRole) {
+        return { companyId, membershipRole, status: "active" };
+      }
+      return withScopedMembershipCacheInvalidation(db, userScope, () => db.transaction(async tx => {
         const [existing] = await tx.select({
           status: companyMemberships.status,
           membershipRole: companyMemberships.membershipRole,
-        }).from(companyMemberships).where(and(
-          eq(companyMemberships.companyId, companyId),
-          eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.principalId, userId),
-        )).for("update");
+        }).from(companyMemberships).where(membershipFilter).for("update");
         if (!existing || existing.status !== "active" || existing.membershipRole === "viewer") {
           await notifyChatCompanyAuthorityChange(tx, { companyId });
           await notifyMuseContactVerification(tx, { companyId, operatorId: userId });
@@ -840,7 +848,8 @@ async function resolveCloudTenantActorOnce(
           })
           .returning({ companyId: companyMemberships.companyId, membershipRole: companyMemberships.membershipRole, status: companyMemberships.status })
           .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
-      })));
+      }));
+    });
     invalidateMembershipReadCache(db, userScope);
 
     await measureCloudBootstrapPhase("owner.permission_grants", () =>

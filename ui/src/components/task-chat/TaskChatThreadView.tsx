@@ -1,5 +1,6 @@
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
+import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
 import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
@@ -219,6 +220,10 @@ function renderItem(
       const appViews = item.author === "agent" && item.sourceRunId
         ? <McpAppTurnViews runId={item.sourceRunId} notBeforeMs={item.createdAtIso ? Date.parse(item.createdAtIso) : undefined} />
         : null;
+      // Plugin chat embeds (e.g. Browser / Desktop) render directly below the agent's reply.
+      const pluginEmbeds = item.author === "agent" && item.sourceRunId
+        ? <PluginChatTurnEmbeds runId={item.sourceRunId} />
+        : null;
       const bubble = (
         <TaskChatBubble
           item={item}
@@ -242,7 +247,7 @@ function renderItem(
           attachments={attachments}
         />
       );
-      return <>{item.attachedTurn?.standaloneHeader && turn}{appViews}{bubble}</>;
+      return <>{item.attachedTurn?.standaloneHeader && turn}{appViews}{bubble}{pluginEmbeds}</>;
     }
     case "marker":
       return (

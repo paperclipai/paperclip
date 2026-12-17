@@ -352,4 +352,37 @@ describe("attention read & history timing", () => {
     expect(header).not.toContain("load_issues");
     expect(header).not.toContain("external_waits");
   });
+
+  it("orders Server-Timing phase entries slowest-first after the root metric", async () => {
+    let fakeNow = 1_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+    try {
+      const timing = createAttentionReadTiming();
+      await timing.time("lane_joins", async () => {
+        fakeNow += 12.4;
+      });
+      await timing.time("lane_approvals", async () => {
+        fakeNow += 48.2;
+      });
+      await timing.time("lane_review_liveness", async () => {
+        fakeNow += 1_420.5;
+      });
+      await timing.time("lane_blocker_graph", async () => {
+        fakeNow += 385.1;
+      });
+      fakeNow += 4.0;
+
+      expect(timing.header()).toBe(
+        [
+          "paperclip_attention;dur=1870.2",
+          "attention_lane_review_liveness;dur=1420.5",
+          "attention_lane_blocker_graph;dur=385.1",
+          "attention_lane_approvals;dur=48.2",
+          "attention_lane_joins;dur=12.4",
+        ].join(", "),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

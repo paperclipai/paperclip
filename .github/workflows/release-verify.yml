@@ -492,21 +492,30 @@ jobs:
             checks: check:runner
           - lane: api-authority
             checks: check:api-authority
-          - lane: server-integration (1/5)
+          - lane: server-integration (1/8)
             server_integration_shard_index: 0
-            server_integration_shard_count: 5
-          - lane: server-integration (2/5)
+            server_integration_shard_count: 8
+          - lane: server-integration (2/8)
             server_integration_shard_index: 1
-            server_integration_shard_count: 5
-          - lane: server-integration (3/5)
+            server_integration_shard_count: 8
+          - lane: server-integration (3/8)
             server_integration_shard_index: 2
-            server_integration_shard_count: 5
-          - lane: server-integration (4/5)
+            server_integration_shard_count: 8
+          - lane: server-integration (4/8)
             server_integration_shard_index: 3
-            server_integration_shard_count: 5
-          - lane: server-integration (5/5)
+            server_integration_shard_count: 8
+          - lane: server-integration (5/8)
             server_integration_shard_index: 4
-            server_integration_shard_count: 5
+            server_integration_shard_count: 8
+          - lane: server-integration (6/8)
+            server_integration_shard_index: 5
+            server_integration_shard_count: 8
+          - lane: server-integration (7/8)
+            server_integration_shard_index: 6
+            server_integration_shard_count: 8
+          - lane: server-integration (8/8)
+            server_integration_shard_index: 7
+            server_integration_shard_count: 8
 
     steps:
       - name: Checkout repository

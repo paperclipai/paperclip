@@ -466,6 +466,297 @@ describe("environmentRunOrchestrator deduplication, parallelism, and sub-spans",
     expect(phases).toContain("environment.acquire.activity_log");
     expect(phases).toContain("environment.acquire.resolve_transport");
   });
+
+  it("defers environment.acquire.activity_log when deferActivityLog is true so realizeForRun overlaps it durably", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const agentId = randomUUID();
+    const environment = makePluginEnvironment(companyId);
+    const lease = makeLease(companyId, environment.id, runId, issueId);
+
+    mockGetEnvironment.mockResolvedValue(environment);
+    let activityArrived = false;
+    let realizeArrived = false;
+    let releaseBoth!: () => void;
+    const bothArrived = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    let activityCompleted = false;
+
+    mockLogActivity.mockImplementation(async () => {
+      activityArrived = true;
+      if (activityArrived && realizeArrived) releaseBoth();
+      await bothArrived;
+      activityCompleted = true;
+    });
+    mockUpdateLeaseMetadata.mockImplementation(async (_leaseId: string, metadata: Record<string, unknown>) => {
+      realizeArrived = true;
+      if (activityArrived && realizeArrived) releaseBoth();
+      await bothArrived;
+      return { ...lease, metadata };
+    });
+    const actualTargetModule = await vi.importActual<typeof import("../services/environment-execution-target.js")>(
+      "../services/environment-execution-target.js",
+    );
+    mockResolveEnvironmentExecutionTarget.mockImplementation((args) =>
+      actualTargetModule.resolveEnvironmentExecutionTarget(args),
+    );
+
+    const runtime = {
+      acquireRunLease: vi.fn().mockResolvedValue({
+        environment,
+        lease,
+        leaseContext: { executionWorkspaceId: null },
+      }),
+      supportsTasks: vi.fn().mockResolvedValue(true),
+      realizeWorkspace: vi.fn(),
+      execute: vi.fn(),
+    } as unknown as EnvironmentRuntimeService;
+
+    const orchestrator = environmentRunOrchestrator({} as never, { environmentRuntime: runtime });
+    const acquisition = await orchestrator.acquireForRun({
+      companyId,
+      selectedEnvironmentId: environment.id,
+      localEnvironmentId: randomUUID(),
+      adapterType: "paperclip_runner",
+      issueId,
+      heartbeatRunId: runId,
+      agentId,
+      persistedExecutionWorkspace: null,
+      executionWorkspaceSettings: null,
+      deferActivityLog: true,
+    });
+
+    // acquireForRun returned while activity_log is still in flight.
+    expect(acquisition.activityLogPromise).toBeDefined();
+    expect(activityArrived).toBe(true);
+    expect(activityCompleted).toBe(false);
+
+    // Starting realizeForRun satisfies the barrier proving overlap.
+    const freshWorkspace = {
+      attemptId: randomUUID(),
+      sourceRunId: randomUUID(),
+      previousWorkspaceId: null,
+      recoverySnapshots: [],
+    };
+    const realized = await orchestrator.realizeForRun({
+      environment: acquisition.environment,
+      lease: acquisition.lease,
+      adapterType: "paperclip_runner",
+      companyId,
+      issueId,
+      heartbeatRunId: runId,
+      executionWorkspace: {
+        cwd: "/tmp/workspace",
+        source: "project_primary",
+        projectId: randomUUID(),
+        workspaceId: null,
+        repoUrl: null,
+        repoRef: null,
+        workspaceHints: [],
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        created: false,
+      } as unknown as RealizedExecutionWorkspace,
+      effectiveExecutionWorkspaceMode: "shared_workspace",
+      persistedExecutionWorkspace: {
+        id: randomUUID(),
+        mode: "shared_workspace",
+        metadata: { workspaceProviderFresh: freshWorkspace },
+      } as unknown as ExecutionWorkspace,
+    });
+    await acquisition.activityLogPromise;
+
+    expect(activityCompleted).toBe(true);
+    expect(realized.lease.metadata?.freshWorkspace).toEqual(freshWorkspace);
+
+    // Failure safety: if resolveTransport fails while deferActivityLog is true,
+    // acquireForRun still waits for the in-flight activity_log to settle before throwing.
+    const sandboxEnv = { ...environment, driver: "sandbox", config: { provider: "daytona" } } as unknown as Environment;
+    mockGetEnvironment.mockResolvedValue(sandboxEnv);
+    let releaseFailingActivity!: () => void;
+    let failingActivitySettled = false;
+    mockLogActivity.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseFailingActivity = () => {
+            failingActivitySettled = true;
+            resolve();
+          };
+        }),
+    );
+    mockResolveEnvironmentExecutionTransport.mockRejectedValueOnce(new Error("transport boom"));
+    let acquireSettled = false;
+    const failingAcquire = orchestrator
+      .acquireForRun({
+        companyId,
+        selectedEnvironmentId: sandboxEnv.id,
+        localEnvironmentId: randomUUID(),
+        adapterType: "paperclip_runner",
+        issueId,
+        heartbeatRunId: runId,
+        agentId,
+        persistedExecutionWorkspace: null,
+        executionWorkspaceSettings: null,
+        deferActivityLog: true,
+      })
+      .then(
+        () => ({ ok: true as const, error: null }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+      .finally(() => {
+        acquireSettled = true;
+      });
+    await vi.waitFor(() => expect(releaseFailingActivity).toBeTypeOf("function"));
+    await Promise.resolve();
+    expect(acquireSettled).toBe(false);
+    releaseFailingActivity();
+    const outcome = await failingAcquire;
+    expect(failingActivitySettled).toBe(true);
+    expect(outcome.ok).toBe(false);
+  });
+
+  it("skips redundant environment.realize.lease_metadata_pre when lease metadata already matches", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const environment = makePluginEnvironment(companyId);
+    const providerBinding = {
+      pluginId: "plugin-1",
+      providerKey: "unikraft",
+      workspaceId: "ws-1",
+      handle: { region: "iad", volumeId: "vol-1" },
+    };
+    const freshWorkspace = {
+      attemptId: randomUUID(),
+      sourceRunId: randomUUID(),
+      previousWorkspaceId: null,
+      recoverySnapshots: [],
+    };
+    // Pre-populate lease metadata with identical values in a different key order.
+    const lease = {
+      ...makeLease(companyId, environment.id, runId, issueId),
+      metadata: {
+        pluginId: "plugin-1",
+        remoteCwd: "/workspace",
+        workspaceProvider: {
+          handle: { volumeId: "vol-1", region: "iad" },
+          workspaceId: "ws-1",
+          providerKey: "unikraft",
+          pluginId: "plugin-1",
+        },
+        freshWorkspace: {
+          recoverySnapshots: [],
+          previousWorkspaceId: null,
+          sourceRunId: freshWorkspace.sourceRunId,
+          attemptId: freshWorkspace.attemptId,
+        },
+      },
+    } as unknown as EnvironmentLease;
+
+    const actualTargetModule = await vi.importActual<typeof import("../services/environment-execution-target.js")>(
+      "../services/environment-execution-target.js",
+    );
+    mockResolveEnvironmentExecutionTarget.mockImplementation((args) =>
+      actualTargetModule.resolveEnvironmentExecutionTarget(args),
+    );
+    const runtime = {
+      supportsTasks: vi.fn().mockResolvedValue(true),
+      realizeWorkspace: vi.fn(),
+      execute: vi.fn(),
+    } as unknown as EnvironmentRuntimeService;
+    const orchestrator = environmentRunOrchestrator({} as never, { environmentRuntime: runtime });
+
+    const timePrep = createRunPreparationTiming(runId);
+    const realized = await withRunExecutionTiming(runId, () =>
+      timePrep("workspace_environment_realize", () =>
+        orchestrator.realizeForRun({
+          environment,
+          lease,
+          adapterType: "paperclip_runner",
+          companyId,
+          issueId,
+          heartbeatRunId: runId,
+          executionWorkspace: {
+            cwd: "/tmp/workspace",
+            source: "project_primary",
+            projectId: randomUUID(),
+            workspaceId: null,
+            repoUrl: null,
+            repoRef: null,
+            workspaceHints: [],
+            mode: "shared_workspace",
+            strategyType: "project_primary",
+            created: false,
+            providerBinding,
+          } as unknown as RealizedExecutionWorkspace,
+          effectiveExecutionWorkspaceMode: "shared_workspace",
+          persistedExecutionWorkspace: {
+            id: randomUUID(),
+            mode: "shared_workspace",
+            metadata: { workspaceProviderFresh: freshWorkspace },
+          } as unknown as ExecutionWorkspace,
+        }),
+      ),
+    );
+
+    expect(mockUpdateLeaseMetadata).not.toHaveBeenCalled();
+    expect(realized.executionTarget?.kind).toBe("remote");
+    const phases = drainRunPreparationPhases(runId).map((entry) => entry.name);
+    expect(phases).not.toContain("environment.realize.lease_metadata_pre");
+  });
+
+  it("checks supportsTasks before writing freshWorkspace metadata on plugin runner leases", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const environment = makePluginEnvironment(companyId);
+    const lease = makeLease(companyId, environment.id, runId, issueId);
+    const runtime = {
+      supportsTasks: vi.fn().mockResolvedValue(false),
+      realizeWorkspace: vi.fn(),
+      execute: vi.fn(),
+    } as unknown as EnvironmentRuntimeService;
+    const orchestrator = environmentRunOrchestrator({} as never, { environmentRuntime: runtime });
+
+    await expect(
+      orchestrator.realizeForRun({
+        environment,
+        lease,
+        adapterType: "paperclip_runner",
+        companyId,
+        issueId,
+        heartbeatRunId: runId,
+        executionWorkspace: {
+          cwd: "/tmp/workspace",
+          source: "project_primary",
+          projectId: randomUUID(),
+          workspaceId: null,
+          repoUrl: null,
+          repoRef: null,
+          workspaceHints: [],
+          mode: "shared_workspace",
+          strategyType: "project_primary",
+          created: false,
+        } as unknown as RealizedExecutionWorkspace,
+        effectiveExecutionWorkspaceMode: "shared_workspace",
+        persistedExecutionWorkspace: {
+          id: randomUUID(),
+          mode: "shared_workspace",
+          metadata: {
+            workspaceProviderFresh: {
+              attemptId: randomUUID(),
+              sourceRunId: randomUUID(),
+              previousWorkspaceId: null,
+              recoverySnapshots: [],
+            },
+          },
+        } as unknown as ExecutionWorkspace,
+      }),
+    ).rejects.toThrow("Plugin environment does not provide native Runner task execution");
+    expect(mockUpdateLeaseMetadata).not.toHaveBeenCalled();
+  });
 });
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_WORKSPACE_ACCESS_SPEED_TEST_DATABASE_URL");

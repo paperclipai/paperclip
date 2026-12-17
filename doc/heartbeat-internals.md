@@ -146,6 +146,12 @@ The saved-session fingerprint covers only inputs that can change what the provid
 
 An explicit `reuse_existing` Git workspace keeps its recorded source repository, including after its project-workspace row is deleted or the project primary changes. The server verifies the original company, project, repository origin, and worktree registration before reuse. It does not attach a deleted association to the new primary. A conflicting explicit project-workspace selection, missing source identity, or an unverified legacy local checkout blocks the run. Restore the original source. Before intentionally clearing the existing-workspace binding to choose a new repository, review and preserve its retained work. Missing worktrees may be reconstructed only from the verified original source; current project defaults are not a fallback.
 
+On a GitHub follow-up that requires `read_current_wake_comments`, the
+native Runner can use the task history delta when it verifies the matching
+provider session. The wake still requires the complete bound comment read and
+carries the admitted review configuration and current completion contract.
+A fresh provider session receives the full bounded bootstrap.
+
 ## Heartbeat Service Extractions
 
 Routine and issue-monitor dispatch uses saved future deadlines through

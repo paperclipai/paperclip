@@ -707,6 +707,126 @@ describe("deferred diagnostics", () => {
     ]);
   });
 
+  it("batches 150 non-milestone spans into <10 onEventBatch calls, flushes synchronously on milestones, and preserves identical payloads and order", async () => {
+    const singleEvents: AdapterRuntimeEvent[] = [];
+    const batchEvents: AdapterRuntimeEvent[] = [];
+    let batchWriteCalls = 0;
+    let singleWriteCallsOnBatchTrace = 0;
+
+    const singleTrace = createNativeRunTrace({
+      runId: "batch-150-parity",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => {
+        singleEvents.push(event);
+      },
+    });
+    const batchTrace = createNativeRunTrace({
+      runId: "batch-150-parity",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => {
+        singleWriteCallsOnBatchTrace += 1;
+        batchEvents.push(event);
+      },
+      onEventBatch: async (events) => {
+        batchWriteCalls += 1;
+        batchEvents.push(...events);
+      },
+    });
+
+    for (const trace of [singleTrace, batchTrace]) {
+      for (let i = 0; i < 150; i += 1) {
+        await trace.record({
+          name: "runner.event.persist",
+          parentName: "native.session.execute",
+          startedAtMs: 1_000 + i * 2,
+          endedAtMs: 1_000 + i * 2 + 1,
+          attributes: { eventKind: i % 2 === 0 ? "turn.event" : "tool.call" },
+        });
+        if (i === 49) {
+          await trace.record({
+            name: "task.time_to_first_token",
+            parentName: "task.provider_session",
+            startedAtMs: 1_000,
+            endedAtMs: 1_100,
+            attributes: { anchor: "comment" },
+          });
+          if (trace === batchTrace) {
+            // Milestone must flush all preceding buffered spans + itself before record() resolves.
+            expect(batchEvents.some((e) => (e.payload as Record<string, unknown>)?.span === "task.time_to_first_token")).toBe(true);
+            expect(batchEvents).toHaveLength(51);
+          }
+        }
+      }
+    }
+    await singleTrace.finish("ok");
+    await batchTrace.finish("ok");
+
+    // 150 non-milestone spans + 1 milestone + 1 measured root = 152 events total.
+    expect(singleEvents).toHaveLength(152);
+    expect(batchEvents).toHaveLength(152);
+    // All 151 non-root spans must have identical payloads and order.
+    expect(batchEvents.slice(0, 151)).toEqual(singleEvents.slice(0, 151));
+    // Batched sink writes dramatically fewer than 150 calls (< 10 total writes).
+    const totalBatchTraceWrites = batchWriteCalls + singleWriteCallsOnBatchTrace;
+    expect(totalBatchTraceWrites).toBeLessThan(10);
+    expect(batchWriteCalls).toBeGreaterThanOrEqual(4);
+  });
+
+  it("flushes buffered spans at the 250ms timer deadline without waiting for batch size, milestone, or finish", async () => {
+    vi.useFakeTimers();
+    try {
+      const batchCalls: AdapterRuntimeEvent[][] = [];
+      const trace = createNativeRunTrace({
+        runId: "batch-timer-deadline",
+        startedAtMs: 1_000,
+        traceContext: createRecordingTraceContext().traceContext,
+        onEventBatch: async (events) => {
+          batchCalls.push([...events]);
+        },
+      });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_000, endedAtMs: 1_002 });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_002, endedAtMs: 1_004 });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_004, endedAtMs: 1_006 });
+
+      await vi.advanceTimersByTimeAsync(249);
+      expect(batchCalls).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(batchCalls).toHaveLength(1);
+      expect(batchCalls[0]).toHaveLength(3);
+      expect(batchCalls[0]?.map((e) => (e.payload as Record<string, unknown>)?.wallStartedAtMs)).toEqual([
+        1_000,
+        1_002,
+        1_004,
+      ]);
+
+      await trace.finish("ok");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("flushes buffered spans immediately on flushRestartRecovery without waiting for finish", async () => {
+    const batchCalls: AdapterRuntimeEvent[][] = [];
+    const trace = createNativeRunTrace({
+      runId: "batch-restart-flush",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEventBatch: async (events) => {
+        batchCalls.push([...events]);
+      },
+    });
+    await trace.record({ name: "runner.event.persist", startedAtMs: 1_000, endedAtMs: 1_005 });
+    await trace.record({ name: "runner.event.persist", startedAtMs: 1_005, endedAtMs: 1_010 });
+    expect(batchCalls).toHaveLength(0);
+    trace.flushRestartRecovery();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toHaveLength(2);
+  });
+
   it("ignores a failed deferred diagnostic and work deferred after finish", async () => {
     const trace = createNativeRunTrace({ runId: "deferred-fail", traceContext: createRecordingTraceContext().traceContext });
     trace.defer(async () => { throw new Error("diagnostic failed"); });

@@ -35,7 +35,12 @@ function recentCommentsKey(ref: string): QueryKey {
 
 function isFresh(queryClient: QueryClient, key: QueryKey, now: number) {
   const state = queryClient.getQueryState(key);
-  return state?.data !== undefined && !state.isInvalidated && now - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
+  return (
+    state?.data !== undefined &&
+    !state.isInvalidated &&
+    !isRestoredSavedRead(queryClient, key) &&
+    now - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS
+  );
 }
 
 /**

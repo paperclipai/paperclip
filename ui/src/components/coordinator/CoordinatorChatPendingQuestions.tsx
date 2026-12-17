@@ -1,25 +1,32 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AttentionItem } from "@paperclipai/shared";
 import { ArrowUpRight } from "lucide-react";
-import { api, detachInflightGet } from "@/api/client";
 import { Link } from "@/lib/router";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
 import { Button } from "@/components/ui/button";
+import {
+  COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
+  getViewerScopedChatProjection,
+} from "./CoordinatorChatTaskHandoffs";
 
 const EMPTY_QUESTIONS: AttentionItem[] = [];
 
 /** A read projection of the task's question, never a second conversation form. */
 export function useCoordinatorChatPendingQuestions(issueId: string | null, conversationMode: boolean | undefined) {
+  const queryClient = useQueryClient();
+  const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
-  const active = enabled && !!issueId && !!userId && conversationMode === true;
+  const active = enabled && !!canonicalIssueId && !!userId && conversationMode === true;
   const query = useQuery({
-    queryKey: ["issues", "pending-questions", issueId, userId],
+    queryKey: ["issues", "pending-questions", canonicalIssueId, userId],
     enabled: active,
+    staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     queryFn: ({ signal }) => {
-      const path = `/issues/${issueId}/pending-questions`;
-      detachInflightGet(path);
-      return api.get<AttentionItem[]>(path, { signal, cache: "no-store" });
+      const path = `/issues/${canonicalIssueId}/pending-questions`;
+      return getViewerScopedChatProjection<AttentionItem[]>(path, userId!, signal);
     },
     });
   const accessUnavailable = !!query.error && "status" in query.error && [401, 403, 404].includes(Number(query.error.status));

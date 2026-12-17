@@ -4,6 +4,7 @@ import { Link } from "@/lib/router";
 import { smokeLabApi } from "@/api/smokeLab";
 import { queryKeys } from "@/lib/queryKeys";
 import { useSmokeLabEnabled } from "@/hooks/useSmokeLabEnabled";
+import { usePluginSlots } from "@/plugins/slots";
 import { advancedTabHref } from "@/pages/tools/tool-tabs";
 import { cn } from "@/lib/utils";
 import { failingPaths, runHealth, type SmokeHealth } from "@/pages/tools/smoke-lab-matrix";
@@ -38,11 +39,20 @@ function formatTime(value: string | Date | null | undefined): string {
  */
 export function SmokeLabDashboardCard({ companyId }: { companyId: string }) {
   const { enabled, loaded } = useSmokeLabEnabled();
+  const dashboardSlotsResult = usePluginSlots({
+    slotTypes: ["dashboardWidget"],
+    companyId,
+    enabled: Boolean(companyId),
+  });
+  const replacedByPlugin =
+    !dashboardSlotsResult?.errorMessage &&
+    (dashboardSlotsResult?.slots ?? []).some((slot) => slot.id === "smoke-lab-dashboard-card");
+  const active = enabled && loaded && !replacedByPlugin;
 
   const runsQuery = useQuery({
     queryKey: queryKeys.smokeLab.runs(companyId),
     queryFn: () => smokeLabApi.listRuns(companyId),
-    enabled: enabled && loaded,
+    enabled: active,
   });
 
   const latestRun = runsQuery.data?.runs?.[0];
@@ -50,10 +60,10 @@ export function SmokeLabDashboardCard({ companyId }: { companyId: string }) {
   const detailQuery = useQuery({
     queryKey: queryKeys.smokeLab.run(companyId, latestRun?.id ?? "__none__"),
     queryFn: () => smokeLabApi.getRun(companyId, latestRun!.id),
-    enabled: enabled && loaded && !!latestRun,
+    enabled: active && !!latestRun,
   });
 
-  if (!loaded || !enabled) return null;
+  if (!active) return null;
 
   const steps = detailQuery.data?.steps ?? [];
   const health = runHealth(latestRun, steps);

@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, open, readdir, readFile } from "node:fs/promises";
 import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import {
@@ -39,6 +40,9 @@ type LaunchAssetsInput = {
 
 const SKILLS_TREE_VERIFY_CONCURRENCY = 16;
 const RUNTIME_CONTEXT_STAGE_CONCURRENCY = 8;
+const FILE_COMPARE_CHUNK_BYTES = 64 * 1024;
+const MAX_INLINE_SKILL_MD_BYTES = 16 * 1024;
+const MAX_MIRROR_PAYLOAD_BYTES = 64 * 1024;
 
 function createConcurrencyLimiter(limit: number) {
   const maxActive = Math.max(1, limit);
@@ -132,6 +136,136 @@ async function assertSelectedSkillsTree(root: string, names: string[]): Promise<
   if (found.size !== names.length) reject();
 }
 
+type ApprovedMirrorFile = [relativePath: string, sha256Hex: string, executable: 0 | 1];
+
+type SkillTreeComparison =
+  | { kind: "identical"; files: ApprovedMirrorFile[] }
+  | { kind: "skill_md_only"; files: ApprovedMirrorFile[]; skillMdBase64: string }
+  | { kind: "divergent" };
+
+async function hashFileStreaming(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  const handle = await open(filePath, "r");
+  const chunk = Buffer.allocUnsafe(FILE_COMPARE_CHUNK_BYTES);
+  try {
+    for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+  } finally {
+    await handle.close();
+  }
+  return hash.digest("hex");
+}
+
+async function compareAndHashFilesStreaming(pathA: string, pathB: string): Promise<string | null> {
+  const hash = createHash("sha256");
+  const [handleA, handleB] = await Promise.all([open(pathA, "r"), open(pathB, "r")]);
+  const bufA = Buffer.allocUnsafe(FILE_COMPARE_CHUNK_BYTES);
+  const bufB = Buffer.allocUnsafe(FILE_COMPARE_CHUNK_BYTES);
+  try {
+    let posA = 0;
+    let posB = 0;
+    for (;;) {
+      const [resA, resB] = await Promise.all([
+        handleA.read(bufA, 0, bufA.length, posA),
+        handleB.read(bufB, 0, bufB.length, posB),
+      ]);
+      if (resA.bytesRead !== resB.bytesRead) return null;
+      if (resA.bytesRead === 0) return hash.digest("hex");
+      const sliceA = bufA.subarray(0, resA.bytesRead);
+      const sliceB = bufB.subarray(0, resB.bytesRead);
+      if (!sliceA.equals(sliceB)) return null;
+      hash.update(sliceA);
+      posA += resA.bytesRead;
+      posB += resB.bytesRead;
+    }
+  } finally {
+    await Promise.allSettled([handleA.close(), handleB.close()]);
+  }
+}
+
+async function compareSkillTrees(
+  codexSkillDir: string,
+  contextSkillDir: string,
+  limit: ReturnType<typeof createConcurrencyLimiter>,
+): Promise<SkillTreeComparison> {
+  let alignedSkillMd: Buffer | null = null;
+  const approvedFiles: ApprovedMirrorFile[] = [];
+  async function compare(dirA: string, dirB: string, relPrefix: string): Promise<boolean> {
+    let statA;
+    let statB;
+    try {
+      [statA, statB] = await Promise.all([limit(() => lstat(dirA)), limit(() => lstat(dirB))]);
+    } catch {
+      return false;
+    }
+    if (statA.isSymbolicLink() || statB.isSymbolicLink()) return false;
+    if (statA.isDirectory() !== statB.isDirectory()) return false;
+    if (statA.isDirectory()) {
+      const [entriesA, entriesB] = await Promise.all([limit(() => readdir(dirA)), limit(() => readdir(dirB))]);
+      if (entriesA.length !== entriesB.length) return false;
+      const setB = new Set(entriesB);
+      for (const entry of entriesA) {
+        if (!setB.has(entry)) return false;
+      }
+      const results = await Promise.all(
+        entriesA.map(async entry => {
+          const childA = resolve(dirA, entry);
+          const childB = resolve(dirB, entry);
+          const childRel = relPrefix ? `${relPrefix}/${entry}` : entry;
+          if (!relPrefix && entry === "SKILL.md") {
+            let stA;
+            let stB;
+            try {
+              [stA, stB] = await Promise.all([limit(() => lstat(childA)), limit(() => lstat(childB))]);
+            } catch {
+              return false;
+            }
+            if (stA.isSymbolicLink() || stB.isSymbolicLink() || !stA.isFile() || !stB.isFile()) return false;
+            const execBit: 0 | 1 = (stA.mode & 0o111) !== 0 ? 1 : 0;
+            if ((stA.mode & 0o111) !== (stB.mode & 0o111)) return false;
+            if (stA.size === stB.size && stA.dev === stB.dev && stA.ino === stB.ino) {
+              const digest = await limit(() => hashFileStreaming(childA));
+              approvedFiles.push([childRel, digest, execBit]);
+              return true;
+            }
+            if (stA.size === stB.size) {
+              const digest = await limit(() => compareAndHashFilesStreaming(childA, childB));
+              if (digest !== null) {
+                approvedFiles.push([childRel, digest, execBit]);
+                return true;
+              }
+            }
+            if (stA.size > MAX_INLINE_SKILL_MD_BYTES) return false;
+            alignedSkillMd = await limit(() => readFile(childA));
+            return true;
+          }
+          return compare(childA, childB, childRel);
+        }),
+      );
+      return results.every(Boolean);
+    }
+    if (!statA.isFile() || !statB.isFile()) return false;
+    if (statA.size !== statB.size) return false;
+    const execBit: 0 | 1 = (statA.mode & 0o111) !== 0 ? 1 : 0;
+    if ((statA.mode & 0o111) !== (statB.mode & 0o111)) return false;
+    const digest = statA.dev === statB.dev && statA.ino === statB.ino
+      ? await limit(() => hashFileStreaming(dirA))
+      : await limit(() => compareAndHashFilesStreaming(dirA, dirB));
+    if (digest === null) return false;
+    approvedFiles.push([relPrefix, digest, execBit]);
+    return true;
+  }
+  const ok = await compare(codexSkillDir, contextSkillDir, "");
+  if (!ok) return { kind: "divergent" };
+  if (alignedSkillMd !== null) {
+    return { kind: "skill_md_only", files: approvedFiles, skillMdBase64: (alignedSkillMd as Buffer).toString("base64") };
+  }
+  return { kind: "identical", files: approvedFiles };
+}
+
 // Launch preparation owns this isolated directory and runs only after the old
 // provider has stopped. Never follow a retained symlink while removing stale
 // assignments; auth, config and provider conversation history are not touched.
@@ -183,6 +317,120 @@ const skills = path.join(current, "skills");
 const skillsStat = fs.lstatSync(skills, { throwIfNoEntry: false });
 if (skillsStat && (skillsStat.isSymbolicLink() || !skillsStat.isDirectory())) throw Error("unsafe_skills_root");
 process.stdout.write(skillsStat ? "skills_present\\n" : "skills_absent\\n");
+`;
+
+const mirrorRemoteCodexSkills = `${validateRemoteCodexHome}
+const crypto = require("node:crypto");
+const skills = path.join(current, "skills");
+const skillsStat = fs.lstatSync(skills, { throwIfNoEntry: false });
+if (!skillsStat || skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) throw Error("unsafe_skills_root");
+const ctxRoot = path.resolve(process.argv[4]);
+if (!fs.lstatSync(ctxRoot, { throwIfNoEntry: false })) { process.stdout.write("mirror_unavailable\\n"); process.exit(0); }
+const realCtxRoot = fs.realpathSync(ctxRoot);
+if (!fs.lstatSync(realCtxRoot).isDirectory()) throw Error("unsafe_skill_source");
+const mappings = JSON.parse(process.argv[3]);
+const resolvedSources = [];
+for (const item of mappings) {
+  if (typeof item.runtimeName !== "string" || !item.runtimeName || item.runtimeName.includes("\\0") || path.isAbsolute(item.runtimeName)) throw Error("unsafe_skill_name");
+  const segments = item.runtimeName.split("/");
+  if (segments.some(seg => !seg || seg === "." || seg === "..")) throw Error("unsafe_skill_name");
+  const srcRel = path.relative(ctxRoot, path.resolve(item.sourceRemotePath));
+  if (!srcRel || srcRel === ".." || srcRel.startsWith(".." + path.sep) || path.isAbsolute(srcRel)) throw Error("unsafe_skill_source");
+  let srcCur = realCtxRoot;
+  for (const seg of srcRel.split(path.sep)) {
+    srcCur = path.join(srcCur, seg);
+    const st = fs.lstatSync(srcCur, { throwIfNoEntry: false });
+    if (!st) { process.stdout.write("mirror_unavailable\\n"); process.exit(0); }
+    if (st.isSymbolicLink() || !st.isDirectory()) throw Error("unsafe_skill_source");
+  }
+  resolvedSources.push({ runtimeName: item.runtimeName, sourceDir: srcCur, files: item.files, skillMdBase64: item.skillMdBase64 ?? null });
+}
+function ensureParent(base, segments, createdDirs) {
+  let dir = base;
+  for (const seg of segments) {
+    dir = path.join(dir, seg);
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!st) {
+      fs.mkdirSync(dir, { mode: 0o700 });
+      if (createdDirs) createdDirs.add(dir);
+    } else if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw Error("unsafe_skills_root");
+    }
+  }
+  return dir;
+}
+function verifyAndCopyFile(srcRoot, dstRoot, relPath, expectedSha256, executable, createdDirs) {
+  if (typeof relPath !== "string" || !relPath || relPath.includes("\\0") || path.isAbsolute(relPath)) throw Error("unsafe_skill_source");
+  const segments = relPath.split("/");
+  if (segments.some(seg => !seg || seg === "." || seg === "..")) throw Error("unsafe_skill_source");
+  let src = srcRoot;
+  for (let i = 0; i < segments.length; i += 1) {
+    src = path.join(src, segments[i]);
+    const st = fs.lstatSync(src);
+    if (st.isSymbolicLink()) throw Error("unsafe_skill_source");
+    if (i < segments.length - 1 ? !st.isDirectory() : !st.isFile()) throw Error("unsafe_skill_source");
+  }
+  const dstParent = ensureParent(dstRoot, segments.slice(0, -1), createdDirs);
+  const dst = path.join(dstParent, segments[segments.length - 1]);
+  const hash = crypto.createHash("sha256");
+  const srcFd = fs.openSync(src, "r");
+  const dstFd = fs.openSync(dst, "wx", executable ? 0o555 : 0o444);
+  const buf = Buffer.allocUnsafe(65536);
+  try {
+    for (;;) {
+      const read = fs.readSync(srcFd, buf, 0, buf.length, null);
+      if (read === 0) break;
+      const slice = buf.subarray(0, read);
+      hash.update(slice);
+      let written = 0;
+      while (written < slice.length) written += fs.writeSync(dstFd, slice, written, slice.length - written);
+    }
+  } finally {
+    fs.closeSync(srcFd);
+    fs.closeSync(dstFd);
+  }
+  if (hash.digest("hex") !== expectedSha256) throw Error("unsafe_skill_source");
+  fs.chmodSync(dst, executable ? 0o555 : 0o444);
+}
+for (const item of resolvedSources) {
+  const segments = item.runtimeName.split("/");
+  const parent = ensureParent(skills, segments.slice(0, -1), null);
+  const dstRoot = path.join(parent, segments[segments.length - 1]);
+  fs.mkdirSync(dstRoot, { mode: 0o700 });
+  const createdDirs = new Set([dstRoot]);
+  for (const [relPath, sha256Hex, executable] of item.files) {
+    verifyAndCopyFile(item.sourceDir, dstRoot, relPath, sha256Hex, executable, createdDirs);
+  }
+  if (item.skillMdBase64 !== null) {
+    const skillMdDst = path.join(dstRoot, "SKILL.md");
+    fs.writeFileSync(skillMdDst, Buffer.from(item.skillMdBase64, "base64"), { flag: "wx", mode: 0o444 });
+    fs.chmodSync(skillMdDst, 0o444);
+  }
+  const sortedDirs = [...createdDirs].sort((a, b) => b.length - a.length);
+  for (const dir of sortedDirs) fs.chmodSync(dir, 0o555);
+}
+fs.chmodSync(skills, 0o700);
+process.stdout.write("mirrored\\n");
+`;
+
+const sealRemoteCodexSkillDirs = `${validateRemoteCodexHome}
+const skills = path.join(current, "skills");
+const skillsStat = fs.lstatSync(skills, { throwIfNoEntry: false });
+if (!skillsStat || skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) throw Error("unsafe_skills_root");
+const names = JSON.parse(process.argv[3]);
+for (const runtimeName of names) {
+  if (typeof runtimeName !== "string" || !runtimeName || runtimeName.includes("\\0") || path.isAbsolute(runtimeName)) throw Error("unsafe_skill_name");
+  const segments = runtimeName.split("/");
+  if (segments.some(seg => !seg || seg === "." || seg === "..")) throw Error("unsafe_skill_name");
+  let dir = skills;
+  for (let i = 0; i < segments.length; i += 1) {
+    dir = path.join(dir, segments[i]);
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) throw Error("unsafe_skills_root");
+    fs.chmodSync(dir, i === segments.length - 1 ? 0o555 : 0o700);
+  }
+}
+fs.chmodSync(skills, 0o700);
 `;
 
 export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise<void> {
@@ -334,35 +582,119 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       mode: 0o700,
     });
   };
+  const stageCodexSkillsAfterRuntimeContext = async () => {
+    if (!codexSkillsContext) return;
+    const context = input.runtimeContext;
+    if (!context || context.source.skills.length === 0) {
+      await uploadCodexSkills();
+      return;
+    }
+    const mirrorable: Array<{ runtimeName: string; sourceRemotePath: string; files: ApprovedMirrorFile[]; skillMdBase64?: string }> = [];
+    const divergent: string[] = [];
+    const sharedCompareLimit = createConcurrencyLimiter(SKILLS_TREE_VERIFY_CONCURRENCY);
+    const matchResults = await Promise.all(
+      context.source.skills.map(async (skill, index) => ({
+        runtimeName: skill.runtimeName,
+        sourceRemotePath: context.target.skills[index]!.bundle.rootPath,
+        comparison: await compareSkillTrees(
+          resolve(codexSkillsContext.sourcePath, skill.runtimeName),
+          skill.bundle.rootPath,
+          sharedCompareLimit,
+        ),
+      })),
+    );
+    let payloadBytes = 2;
+    for (const entry of matchResults) {
+      if (entry.comparison.kind === "divergent") {
+        divergent.push(entry.runtimeName);
+        continue;
+      }
+      const mapping = entry.comparison.kind === "skill_md_only"
+        ? { runtimeName: entry.runtimeName, sourceRemotePath: entry.sourceRemotePath, files: entry.comparison.files, skillMdBase64: entry.comparison.skillMdBase64 }
+        : { runtimeName: entry.runtimeName, sourceRemotePath: entry.sourceRemotePath, files: entry.comparison.files };
+      const encodedSize = Buffer.byteLength(JSON.stringify(mapping)) + 1;
+      if (payloadBytes + encodedSize > MAX_MIRROR_PAYLOAD_BYTES) {
+        divergent.push(entry.runtimeName);
+        continue;
+      }
+      payloadBytes += encodedSize;
+      mirrorable.push(mapping);
+    }
+    if (mirrorable.length === 0) {
+      await uploadCodexSkills();
+      return;
+    }
+    const mirrored = await input.runner.execute({
+      command: "node",
+      args: [
+        "-e",
+        mirrorRemoteCodexSkills,
+        codexSkillsContext.targetPath,
+        codexSkillsContext.workspaceRoot,
+        JSON.stringify(mirrorable),
+        context.filesystemRoot,
+      ],
+      bypassSession: true,
+      timeoutMs: 10_000,
+    });
+    if (mirrored.exitCode !== 0 || mirrored.timedOut) {
+      throw new Error("runner_remote_codex_skills_mirror_failed");
+    }
+    if (mirrored.stdout.trim() !== "mirrored") {
+      await uploadCodexSkills();
+      return;
+    }
+    if (divergent.length > 0) {
+      await runWithConcurrency(
+        divergent,
+        allowConcurrent ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1,
+        async runtimeName => {
+          await input.stageDirectory({
+            sourcePath: resolve(codexSkillsContext.sourcePath, runtimeName),
+            targetPath: posix.join(codexSkillsContext.targetPath, "skills", runtimeName),
+            mode: 0o555,
+          });
+        },
+      );
+      const sealed = await input.runner.execute({
+        command: "node",
+        args: [
+          "-e",
+          sealRemoteCodexSkillDirs,
+          codexSkillsContext.targetPath,
+          codexSkillsContext.workspaceRoot,
+          JSON.stringify(divergent),
+        ],
+        bypassSession: true,
+        timeoutMs: 10_000,
+      });
+      if (sealed.exitCode !== 0 || sealed.timedOut) {
+        throw new Error("runner_remote_codex_skills_mirror_failed");
+      }
+    }
+  };
   await verifyCodexSkills();
   if (allowConcurrent) {
-    const stageCodexHome = async () => {
-      if (!codexSkillsContext) {
-        await materializeLaunchState();
-        return;
-      }
-      await clearCodexSkills();
-      const nestedOutcomes = await Promise.allSettled([
-        materializeLaunchState(),
-        measure("stage.asset.codex_skills", () => uploadCodexSkills()),
-      ]);
-      for (const outcome of nestedOutcomes) {
-        if (outcome.status === "rejected") throw outcome.reason;
-      }
+    const prepareCodexHome = async () => {
+      if (codexSkillsContext) await clearCodexSkills();
+      await materializeLaunchState();
     };
-    const outcomes = await Promise.allSettled([stageCodexHome(), stageRuntimeContext()]);
+    const outcomes = await Promise.allSettled([prepareCodexHome(), stageRuntimeContext()]);
     for (const outcome of outcomes) {
       if (outcome.status === "rejected") throw outcome.reason;
     }
+    if (codexSkillsContext) {
+      await measure("stage.asset.codex_skills", () => stageCodexSkillsAfterRuntimeContext());
+    }
   } else {
     if (codexSkillsContext) {
-      await measure("stage.asset.codex_skills", async () => {
-        await clearCodexSkills();
-        await uploadCodexSkills();
-      });
+      await clearCodexSkills();
     }
     await materializeLaunchState();
     await stageRuntimeContext();
+    if (codexSkillsContext) {
+      await measure("stage.asset.codex_skills", () => stageCodexSkillsAfterRuntimeContext());
+    }
   }
   if (input.caBundleMapping) {
     const mapping = input.caBundleMapping;

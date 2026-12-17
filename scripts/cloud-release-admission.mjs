@@ -1,13 +1,14 @@
 import { appendFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createActionsReader } from "./github-actions-reader.mjs";
+import { createActionsReader, listAttemptJobs } from "./github-actions-reader.mjs";
 
 const repository = "paperclipai/paperclip";
 const repositoryId = 1170821064;
 const workflows = new Set(["docker.yml", "release.yml", "cloud-readiness.yml", "cloud-migrator-artifacts.yml"]);
 export const sourceAdmissionJob = "Cloud candidate admission v1";
 export const migratorAdmissionJob = "Cloud image candidate admission v1";
+export const dockerMasterAdmitJob = "Admit master image build";
 
 function assertSha(sha) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error("Admission requires a full source SHA.");
@@ -69,7 +70,27 @@ export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, i
     const { workflow, run } = await producer(file, sha, api, { status: "in_progress", listingAttempts: 3, sleep });
     if (!run) continue;
     const current = await api(`/repos/${repository}/actions/runs/${run.id}`);
-    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") return true;
+    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") {
+      if (file === "docker.yml") {
+        const jobs = await producerJobs(current, api);
+        const currentJobs = jobs.filter(job =>
+          job.run_id === current.id &&
+          job.run_attempt === current.run_attempt &&
+          job.head_sha === sha,
+        );
+        const admitJobs = currentJobs.filter(job => job.name === dockerMasterAdmitJob);
+        if (admitJobs.length > 0) {
+          if (!admitJobs.every(job => job.status === "completed" && job.conclusion === "success")) {
+            continue;
+          }
+        } else if (!currentJobs.some(job => ["in_progress", "completed"].includes(job.status) && job.conclusion !== "skipped")) {
+          // Require positive evidence of legacy build work when no admit job is
+          // present; an empty or queued-only job list fails closed.
+          continue;
+        }
+      }
+      return true;
+    }
   }
   return false;
 }
@@ -97,18 +118,16 @@ export function deferredProducer(jobs, run, admissionJob) {
 }
 
 async function producerJobs(run, api) {
-  const jobs = [];
-  let total;
-  for (let page = 1; page <= 10; page++) {
-    const batch = await api(`/repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
-    if (!Array.isArray(batch.jobs) || !Number.isSafeInteger(batch.total_count) || batch.total_count < 0) throw new Error("Invalid release producer job list.");
-    if ((total !== undefined && total !== batch.total_count) ||
-        batch.jobs.length !== Math.min(100, Math.max(0, batch.total_count - (page - 1) * 100))) throw new Error("Incomplete release producer job list.");
-    total = batch.total_count;
-    jobs.push(...batch.jobs);
-    if (page * 100 >= total) return jobs.filter(job => isWorkflowJob(job, run));
-  }
-  throw new Error("Incomplete release producer job list.");
+  const jobs = await listAttemptJobs({
+    api,
+    repository,
+    runId: run.id,
+    attempt: run.run_attempt,
+    requireTotal: true,
+    malformedMessage: "Invalid release producer job list.",
+    incompleteMessage: "Incomplete release producer job list.",
+  });
+  return jobs.filter(job => isWorkflowJob(job, run));
 }
 
 /** Admission is not publication. The final image gate requires the exact

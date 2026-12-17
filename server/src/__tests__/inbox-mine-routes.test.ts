@@ -14,6 +14,12 @@ import * as heartbeatServices from "../services/heartbeat.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return { ...actual, runsThatUsedGoogleWorkspace: async (_db: unknown, _companyId: string, ids: string[]) => new Set(ids.filter((id) => googleRunIds.has(id))) };
+});
+
 describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
   const ctx = useEmbeddedPostgres("inbox-mine-routes-");
 
@@ -157,6 +163,30 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const legacy = await request(app).get(`/api/companies/${f.companyId}/heartbeat-runs`)
       .query({ summary: true, latestFailuresOnly: true, limit: 200 }).expect(200);
     expect(snapshot.failureRuns).toEqual(legacy.body);
+  });
+
+  it("hides a failed Google run's content from a support session, even while the owner reads the same inbox", async () => {
+    const f = await seed("Support inbox");
+    const agent = await addAgent(f.companyId);
+    const task = await addTask(f.companyId, f.userId, { status: "blocked", assigneeAgentId: agent.id });
+    const [run] = await ctx.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: agent.id, issueId: task.id, status: "failed",
+      responsibleUserId: f.userId, contextSnapshot: { issueId: task.id }, error: "Reply to the bank failed" }).returning();
+    googleRunIds.add(run!.id);
+    const owner = { ...f.actor, source: "cloud_tenant" } as Express.Request["actor"];
+    const app = express();
+    app.use((req, _res, next) => { req.actor = req.header("x-support") ? { ...owner, supportSession: true } : owner; next(); });
+    app.use("/api", issueRoutes(ctx.db, {} as never));
+    app.use(errorHandler);
+    const read = (support: boolean) => {
+      const pending = request(app).get(`/api/companies/${f.companyId}/inbox/mine`);
+      return support ? pending.set("x-support", "1") : pending;
+    };
+    try {
+      const [full, shown] = await Promise.all([read(false), read(true)]);
+      expect(JSON.stringify(full.body.failureRuns)).toContain("Reply to the bank");
+      expect(shown.body.failureRuns).toEqual([expect.objectContaining({ id: run!.id, redacted: true })]);
+      expect(JSON.stringify(shown.body.failureRuns)).not.toContain("Reply to the bank");
+    } finally { googleRunIds.clear(); }
   });
 
   it("limits an agent's Mine read to tasks the agent may open", async () => {
@@ -450,7 +480,8 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const candidateQuery = captured.queries.find((q) => q.query.includes("direct_issue_participants"));
     expect(candidateQuery).toBeDefined();
     expect(candidateQuery!.query).not.toContain("LEFT JOIN eligible _pe");
-    expect(candidateQuery!.query).toContain("array_agg(");
+    expect(candidateQuery!.query).not.toContain("comment_candidate_rows");
+    expect(candidateQuery!.query).toContain("recent_company_comments_scan");
     const liveDescQuery = captured.queries.find((q) => q.query.includes("live_ancestors"));
     expect(liveDescQuery).toBeDefined();
     expect(liveDescQuery!.query).toContain("unnest(");
@@ -609,5 +640,134 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     });
     expect(upperRes.body[0]?.myLastTouchAt).toBeTruthy();
     expect(upperRes.body[0]?.lastExternalCommentAt).toBeTruthy();
+  });
+
+  it("avoids redundant heartbeat_runs redaction re-queries, unreadable failure_context loads, 21-subplan chat_publications on failure rows, and context_snapshot detoasting for modern live descendants", async () => {
+    const f = await seed("Snapshot failure and live descendant fast path");
+    const app = appFor(f.userId);
+    const privateUser = `private-owner-${randomUUID()}`;
+    const [visibleFailedAgent, privateFailedAgent, missingFailedAgent, liveChildAgent] = await Promise.all([
+      addAgent(f.companyId),
+      addAgent(f.companyId),
+      addAgent(f.companyId),
+      addAgent(f.companyId),
+    ]);
+
+    const parentTask = await addTask(f.companyId, f.userId, { title: "Parent with native live child" });
+    const nativeLiveChild = await addTask(f.companyId, otherUserIdForLiveChild(f.userId), {
+      title: "Queued native child without contextSnapshot issueId",
+      parentId: parentTask.id,
+      assigneeAgentId: liveChildAgent.id,
+    });
+    const visibleFailedTask = await addTask(f.companyId, otherUserIdForLiveChild(f.userId), {
+      title: "Visible failed task outside primary touched list",
+      status: "blocked",
+      assigneeAgentId: visibleFailedAgent.id,
+    });
+    const privateTaskId = randomUUID();
+    const missingTaskId = randomUUID();
+    await addTask(f.companyId, privateUser, {
+      id: privateTaskId,
+      title: "Private failed task",
+      visibility: "private",
+      privacyRootIssueId: privateTaskId,
+      responsibleUserId: privateUser,
+      assigneeAgentId: privateFailedAgent.id,
+    });
+
+    await ctx.db.insert(heartbeatRuns).values([
+      {
+        companyId: f.companyId,
+        agentId: visibleFailedAgent.id,
+        issueId: visibleFailedTask.id,
+        nativeIssueId: visibleFailedTask.id,
+        status: "failed",
+        responsibleUserId: f.userId,
+        contextSnapshot: { issueId: visibleFailedTask.id },
+        error: "Visible failure",
+      },
+      {
+        companyId: f.companyId,
+        agentId: privateFailedAgent.id,
+        issueId: privateTaskId,
+        nativeIssueId: privateTaskId,
+        status: "failed",
+        responsibleUserId: privateUser,
+        contextSnapshot: { issueId: privateTaskId },
+        error: "Private failure",
+      },
+      {
+        companyId: f.companyId,
+        agentId: missingFailedAgent.id,
+        status: "failed",
+        contextSnapshot: { issueId: missingTaskId },
+        error: "Missing failure",
+      },
+      {
+        companyId: f.companyId,
+        agentId: liveChildAgent.id,
+        issueId: nativeLiveChild.id,
+        nativeIssueId: nativeLiveChild.id,
+        status: "queued",
+        contextSnapshot: {},
+      },
+    ]);
+
+    function otherUserIdForLiveChild(viewerId: string) {
+      return `other-${viewerId}`;
+    }
+
+    // Warm one request first so lazy one-time checks (such as pg_input_is_valid version probe) settle.
+    await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+
+    const captured = await captureClientQueries(ctx.db, async () =>
+      request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200),
+    );
+    const snapshot = captured.result.body as InboxMineSnapshot;
+
+    expect(snapshot.issues.map((row) => row.id)).toEqual([parentTask.id]);
+    expect(snapshot.issues[0]?.liveDescendantCount).toBe(1);
+    expect(snapshot.issues[0]?.runningDescendantCount).toBe(0);
+    expect(snapshot.failureIssueIds).toEqual([visibleFailedTask.id]);
+    expect(snapshot.contextIssues.map((row) => row.id)).toEqual([visibleFailedTask.id]);
+    expect(snapshot.contextIssues[0]?.interruption).toMatchObject({ state: "failed" });
+
+    // 1. Preloaded secret redactions from heartbeat.list eliminate the standalone
+    //    `SELECT ... paperclipSecretRedactions ... FROM heartbeat_runs WHERE id IN (...)` query.
+    const standaloneHeartbeatRedactionQueries = captured.queries.filter(
+      (q) =>
+        q.query.includes("paperclipSecretRedactions") &&
+        !q.query.includes("latest_failures") &&
+        !q.query.includes("run_usage") &&
+        !q.query.includes("requested_interruption_issues"),
+    );
+    expect(standaloneHeartbeatRedactionQueries).toEqual([]);
+
+    // 2. Unreadable/missing failed-run task IDs must be filtered out before
+    //    launching `failure_context` ("rows") queries; `missingTaskId` never
+    //    even hits the SQL pushdown `issues` read decision check (only `privateTaskId`
+    //    and `visibleFailedTask.id` are checked once in `getHeartbeatRunReadDecisions`).
+    const issueRowQueriesWithMissingId = captured.queries.filter((q) =>
+      JSON.stringify(q.params).includes(missingTaskId),
+    );
+    expect(issueRowQueriesWithMissingId).toEqual([]);
+    const contextEnrichmentQueriesWithPrivateId = captured.queries.filter(
+      (q) =>
+        JSON.stringify(q.params).includes(privateTaskId) &&
+        (q.query.includes("issue_labels") ||
+          q.query.includes("issue_comments") ||
+          q.query.includes("issue_inbox_archives")),
+    );
+    expect(contextEnrichmentQueriesWithPrivateId).toEqual([]);
+
+    // 3. `failure_context` ("rows") uses the fast `hasExternalConversation` EXISTS check,
+    //    so `chat_publications` (from the 21-subplan `externalConversationStateSql()`) is never planned.
+    expect(captured.queries.some((q) => q.query.includes("chat_publications"))).toBe(false);
+
+    // 4. `liveDescendantCountMapForIssues` prefers scalar `COALESCE(native_issue_id, issue_id, ...)`
+    //    before falling back to `context_snapshot ->> 'issueId'`.
+    const liveDescQuery = captured.queries.find((q) => q.query.includes("live_ancestors"));
+    expect(liveDescQuery).toBeDefined();
+    expect(liveDescQuery!.query).toMatch(/COALESCE\(\s*native_issue_id,\s*issue_id,/i);
   });
 });

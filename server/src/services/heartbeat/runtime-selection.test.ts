@@ -151,6 +151,39 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     }
   });
 
+  it.each([
+    ["standard", "isolated_workspace", "git_worktree", "plugin", "create", "switch or rename"],
+    ["standard", "isolated_workspace", "git_worktree", "plugin", "existing", "assigned branch"],
+    ["standard", "isolated_workspace", "git_worktree", "local_fs", null, "assigned branch"],
+    ["standard", "shared_workspace", "git_worktree", "plugin", "create", null],
+    ["standard", "isolated_workspace", "project_primary", "plugin", "create", null],
+    ["ask", "isolated_workspace", "git_worktree", "plugin", "create", null],
+    ["planning", "isolated_workspace", "git_worktree", "plugin", "create", null],
+  ] as const)("renders workspace guidance for %s %s %s (%s, %s)", async (workMode, mode, strategyType, providerType, branchMode, expected) => {
+    const { input, issue, agent } = await fixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: agent.companyId, sourceIssueId: issue.id, name: "Task workspace",
+      mode, strategyType, providerType, branchName: "task-branch",
+      metadata: branchMode ? { workspaceProviderBranchMode: branchMode } : null,
+    }).returning();
+    input.workspace.persistedExecutionWorkspace = workspace!;
+    input.workspace.executionWorkspace.branchName = "task-branch";
+    input.task.issueRef = { ...issue, workMode };
+    input.task.context.paperclipTaskMarkdown = "Fix the failing test.";
+    const selected = await selectHeartbeatRuntime(db, input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    const { prompt } = buildNativeModelEnvelope(selected.nativeExecution).task;
+    expect(prompt).toContain("Fix the failing test.");
+    if (expected === null) {
+      expect(prompt).not.toContain("## Task workspace");
+    } else {
+      expect(prompt).toContain("isolated Git worktree");
+      expect(prompt).toContain("another worktree or clone");
+      expect(prompt).toContain(expected);
+      if (expected === "assigned branch") expect(prompt).not.toContain("switch or rename");
+    }
+  });
+
   it("rejects invalid local Runner configuration before native authority and retains the preparation owner", async () => {
     const f = await fixture();
     await claimPreparation(f);
@@ -350,9 +383,43 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       measure: async (phase, work) => { phases.push(phase); return work(); },
       prepareInstructions: async () => { throw initiating; },
     })).rejects.toBe(initiating);
-    expect(phases).toEqual(["instructions"]);
+    expect(phases).toEqual(["instructions", "runtime_selection"]);
     expect(await coordinators(run.id)).toEqual([]);
+    expect(await db.select().from(completionContracts).where(eq(completionContracts.companyId, run.companyId))).toEqual([]);
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+  });
+
+  it("passes asynchronously prepared runtimeConfig and instructionCopy into buildNativeRuntimeContext after overlap resolves", async () => {
+    const { input } = await fixture();
+    let releaseInstructions!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseInstructions = resolve; });
+    const preparedCopy = {
+      executionRoot: "/tmp/prepared-instructions",
+      entryFile: "AGENTS.md",
+      kind: "agent_files" as const,
+    };
+    const pending = prepareAndSelectHeartbeatRuntime(db, input, {
+      measure: async (_phase, work) => work(),
+      prepareInstructions: async () => {
+        await gate;
+        return {
+          runtimeConfig: { instructionsFilePath: "/tmp/prepared-instructions/AGENTS.md" },
+          instructionCopy: preparedCopy as never,
+        };
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+    releaseInstructions();
+    const selected = await pending;
+    expect(selected.selected).toBe(true);
+    expect(buildNativeRuntimeContext).toHaveBeenCalledWith(expect.objectContaining({
+      runtimeConfig: expect.objectContaining({ instructionsFilePath: "/tmp/prepared-instructions/AGENTS.md" }),
+      instructionWorkingCopy: expect.objectContaining({
+        rootPath: "/tmp/prepared-instructions",
+        entryPath: "AGENTS.md",
+      }),
+    }));
   });
 
   it.each([false, true])("checkpoints the real instruction copy under the selected agent-default warm policy (changed: %s)", async changed => {
@@ -1032,7 +1099,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", credentialProvider: "anthropic" as const, method: "subscription" as const },
     { provider: "acpx", acpxAgent: "grok", model: "grok-4.7", credentialProvider: "xai" as const, method: "subscription" as const },
     { provider: "opencode", model: "openrouter/deepseek/deepseek-v4-flash-0731", credentialProvider: "openrouter" as const, method: "api_key" as const },
-  ])("admits managed $provider/$acpxAgent on an ephemeral server without changing credential lifecycle", async profile => {
+  ])("admits managed $provider/$acpxAgent on an ephemeral server, one turn at a time", async profile => {
     vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
     const { input, run, issue } = await fixture();
     const { credentialProvider, method, ...providerConfig } = profile;
@@ -1190,6 +1257,68 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native", controllerBootId: null, controllerLeaseExpiresAt: null, executionStage: null });
     expect(await coordinators(f.run.id)).toHaveLength(1);
     expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
+  });
+
+  it("overlaps remote codex CLI version probe with runtime context and contract/resume wave", async () => {
+    const f = await fixture();
+    f.agent.adapterConfig = { provider: "codex", model: "gpt-6.1-sol" };
+    let active = 0;
+    let maxConcurrent = 0;
+    let releaseContext!: () => void;
+    const cliProbeStarted = new Promise<void>((resolve) => {
+      releaseContext = resolve;
+    });
+    vi.mocked(buildNativeRuntimeContext).mockImplementationOnce(async () => {
+      active += 1;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          cliProbeStarted,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1_000);
+          }),
+        ]);
+        const context = nativeRuntimeContextFixture();
+        context.instructions.bundle.rootPath = instructionRoot;
+        return { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) };
+      } finally {
+        if (timer) clearTimeout(timer);
+        active -= 1;
+      }
+    });
+    let cliProbeCount = 0;
+    f.input.workspace.executionTarget = {
+      ...sandbox,
+      runner: {
+        execute: async (cmd: { command: string }) => {
+          cliProbeCount += 1;
+          active += 1;
+          maxConcurrent = Math.max(maxConcurrent, active);
+          releaseContext();
+          try {
+            return {
+              exitCode: 0,
+              stdout: cmd.command === "sh" ? "/opt/paperclip-runner/bin/codex\n" : "codex-cli 0.160.0\n",
+              stderr: "",
+              timedOut: false,
+              signal: null,
+              pid: process.pid,
+              startedAt: new Date().toISOString(),
+            };
+          } finally {
+            active -= 1;
+          }
+        },
+      },
+    } as never;
+
+    const selected = await selectHeartbeatRuntime(db, f.input);
+    expect(selected.selected).toBe(true);
+    expect(maxConcurrent).toBe(2);
+    expect(cliProbeCount).toBe(2);
+    expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native" });
+    expect(await coordinators(f.run.id)).toHaveLength(1);
   });
 
 });
