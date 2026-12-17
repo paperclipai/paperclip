@@ -9,8 +9,7 @@ import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { OnboardingWizard } from "./OnboardingWizard";
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const mocks = vi.hoisted(() => ({
   authGetSession: vi.fn(),
@@ -336,8 +335,6 @@ describe("OnboardingWizard active login survives background refetches", () => {
     expect(document.body.textContent).toContain("Waiting for code…");
     const patchCallsBeforeRefetch = mocks.agentsUpdate.mock.calls.length;
 
-    // Simulate returning to the Paperclip tab: LiveUpdatesProvider invalidates
-    // environments.list and adapters.availability so they enter isFetching=true.
     let resolveEnvs!: (value: unknown) => void;
     let resolveAdapters!: (value: unknown) => void;
     mocks.environmentsList.mockImplementationOnce(
@@ -355,9 +352,6 @@ describe("OnboardingWizard active login survives background refetches", () => {
     });
     await flush(6);
 
-    // While both background refetches are in flight, the active Claude login
-    // must NOT be cancelled and must remain in "Waiting for code…" rather than
-    // flipping to "Retry sign in".
     expect(mocks.cancelClaudeSetupTokenLogin).not.toHaveBeenCalled();
     expect(mocks.agentsUpdate).toHaveBeenCalledTimes(patchCallsBeforeRefetch);
     expect(document.body.textContent).toContain("Waiting for code…");

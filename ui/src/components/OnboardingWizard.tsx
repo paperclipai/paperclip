@@ -977,9 +977,6 @@ function OnboardingWizardInner({
     experimentalSettingsForLogin?.enableManagedSandboxOnly,
   ]);
   const resolvedLoginEnvironmentId = loginEnvironmentResolution.environmentId;
-  // Ready once initial reads have resolved; background refetches (for example on
-  // tab focus or live-update reconnects) must not drop readiness back to false,
-  // which would disable ProviderAuthStep and rewrite the draft agent snapshot.
   const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady;
   const runnerDiscovery = useQuery({
     queryKey: queryKeys.adapters.availability(createdCompanyId, resolvedLoginEnvironmentId),

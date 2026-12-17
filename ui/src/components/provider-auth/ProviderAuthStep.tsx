@@ -276,6 +276,10 @@ export function ProviderAuthStep({
 
   const [loginRequested, setLoginRequested] = useState(false);
   const [admittedLoginKey, setAdmittedLoginKey] = useState<string | null>(null);
+  const [pendingRemoteConnection, setPendingRemoteConnection] = useState<{
+    connection: ProviderConnection;
+    run: number;
+  } | null>(null);
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [loginPhase, setLoginPhase] = useState<ProviderAuthPhase>("loading");
   const phaseBeforeSubmit = useRef<ProviderAuthPhase>("ready");
@@ -451,6 +455,7 @@ export function ProviderAuthStep({
     setLoginPhase("loading");
     setLoginRequested(false);
     setAdmittedLoginKey(null);
+    setPendingRemoteConnection(null);
     setStoredApiConnection(null);
     setApiKeyRejected(false);
     setError(null);
@@ -577,6 +582,7 @@ export function ProviderAuthStep({
       setLoginPhase("loading");
       setLoginRequested(false);
       setAdmittedLoginKey(null);
+      setPendingRemoteConnection(null);
       setError(null);
     },
     [
@@ -1091,6 +1097,37 @@ export function ProviderAuthStep({
     };
   }, [onPrimarySubmitRef, primaryAction.disabled, primaryAction.onClick]);
 
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const onConnectedRef = useRef(onConnected);
+  onConnectedRef.current = onConnected;
+
+  const deliverRemoteConnection = useCallback(
+    async (connection: ProviderConnection, run: number) => {
+      try {
+        await onConnectedRef.current(connection);
+      } catch (cause) {
+        if (run !== epoch.current) return;
+        handedOff.current = false;
+        setLoginPhase("ready");
+        setError(
+          cause instanceof Error
+            ? describeError(cause).body
+            : "Could not finish connecting your subscription.",
+        );
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!pendingRemoteConnection || disabled || busy || externalBusy) return;
+    const pending = pendingRemoteConnection;
+    setPendingRemoteConnection(null);
+    if (pending.run !== epoch.current) return;
+    void deliverRemoteConnection(pending.connection, pending.run);
+  }, [pendingRemoteConnection, disabled, busy, externalBusy, deliverRemoteConnection]);
+
   const loginPanelKey = `${adapterType}:${environmentId ?? ""}:${agentId ?? ""}`;
   const loginPanelMounted = Boolean(
     !externalProgressLabel &&
@@ -1101,9 +1138,6 @@ export function ProviderAuthStep({
       !preparingEnvironment &&
       !awaitingLoginRequest,
   );
-  // Once a login panel has been admitted for this target, transient `disabled`
-  // flickers (e.g. a parent background refetch) must not flip `active` to false
-  // and cancel the live server-side sign-in session.
   useEffect(() => {
     if (!loginPanelMounted) {
       setAdmittedLoginKey(null);
@@ -1384,7 +1418,11 @@ export function ProviderAuthStep({
                       },
                     };
                     lastConnectionRef.current = connection;
-                    await onConnected(connection);
+                    if (disabledRef.current) {
+                      setPendingRemoteConnection({ connection, run });
+                      return;
+                    }
+                    await deliverRemoteConnection(connection, run);
                   } catch (cause) {
                     if (run !== epoch.current) return;
                     handedOff.current = false;
