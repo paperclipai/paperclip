@@ -39,10 +39,12 @@ import {
 } from "./capability-control-plane-types.js";
 import { parseFrontmatterMarkdown, validateSkillFrontmatter } from "./skill-frontmatter.generated.js";
 import {
+  dedupeMockSchemaBlocks,
   FinishTaskInputError,
   MAX_FINISH_TASK_SCHEMA_BLOCKS,
   mergeMockSchemaBlocks,
   parseMockSchemaRef,
+  scanMockSchemaFences,
   type CapabilitySchemaBlock,
 } from "../protocol-actions/finish-task-payload.js";
 import { BUILT_IN_ISSUE_SCHEMAS } from "../protocol-actions/built-in-issue-schemas.js";
@@ -1159,7 +1161,19 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
             `schemaBlocks may contain at most ${MAX_FINISH_TASK_SCHEMA_BLOCKS} items.`,
           );
         }
-        const collectedBlocks: CapabilitySchemaBlock[] = clone(command.schemaBlocks ?? []);
+        let summaryFenceBlocks: CapabilitySchemaBlock[];
+        try {
+          summaryFenceBlocks = scanMockSchemaFences(command.summary, { strict: true });
+        } catch (err) {
+          throw new CapabilityMockControlPlaneError(
+            "semantic_rule_violation",
+            err instanceof Error ? err.message : "Invalid fenced schema block in summary.",
+          );
+        }
+        const rawCollectedBlocks: CapabilitySchemaBlock[] = [
+          ...clone(command.schemaBlocks ?? []),
+          ...summaryFenceBlocks,
+        ];
         let parsedRef: ReturnType<typeof parseMockSchemaRef> | null = null;
         if (task.resultSchemaRef) {
           try {
@@ -1178,11 +1192,20 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
               "Structured output requires resultSchemaRef (<name>@<version>) on the task, or pass explicit schemaBlocks: [{ schema, version, data }] instead.",
             );
           }
-          collectedBlocks.push({
+          rawCollectedBlocks.push({
             schema: parsedRef.name,
             version: parsedRef.version,
             data: clone(command.output),
           });
+        }
+        let collectedBlocks: CapabilitySchemaBlock[];
+        try {
+          collectedBlocks = dedupeMockSchemaBlocks(rawCollectedBlocks);
+        } catch (err) {
+          throw new CapabilityMockControlPlaneError(
+            "semantic_rule_violation",
+            err instanceof Error ? err.message : "Too many schemaBlocks.",
+          );
         }
         for (const block of collectedBlocks) {
           const ref = `${block.schema}@${block.version}`;
@@ -1209,12 +1232,16 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
               }
               return null;
             };
-            matchedExistingBlock = matchPool(task.schemaBlocks);
+            matchedExistingBlock =
+              matchPool(task.schemaBlocks) ??
+              matchPool(scanMockSchemaFences(task.description, { strict: false }));
             if (!matchedExistingBlock) {
               for (let i = this.#state.comments.length - 1; i >= 0; i -= 1) {
                 const existingComment = this.#state.comments[i]!;
                 if (existingComment.taskId !== task.id) continue;
-                matchedExistingBlock = matchPool(existingComment.schemaBlocks);
+                matchedExistingBlock =
+                  matchPool(existingComment.schemaBlocks) ??
+                  matchPool(scanMockSchemaFences(existingComment.body, { strict: false }));
                 if (matchedExistingBlock) break;
               }
             }
@@ -1230,18 +1257,18 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
         }
         this.#transitionTask(run, task, "done", command.kind);
         task.completedAt = this.#now();
-        let persistedBlocks: CapabilitySchemaBlock[] = [];
-        if (collectedBlocks.length > 0) {
-          persistedBlocks = mergeMockSchemaBlocks(undefined, collectedBlocks);
-          task.schemaBlocks = mergeMockSchemaBlocks(task.schemaBlocks, persistedBlocks);
-        } else if (matchedExistingBlock) {
-          task.schemaBlocks = mergeMockSchemaBlocks(task.schemaBlocks, [matchedExistingBlock]);
+        const incomingIssueBlocks = [
+          ...(matchedExistingBlock ? [matchedExistingBlock] : []),
+          ...collectedBlocks,
+        ];
+        if (incomingIssueBlocks.length > 0) {
+          task.schemaBlocks = mergeMockSchemaBlocks(task.schemaBlocks, incomingIssueBlocks);
         }
         const comment = this.#appendComment(
           task.id,
           run.actorId,
           command.summary,
-          persistedBlocks.length > 0 ? persistedBlocks : undefined,
+          collectedBlocks.length > 0 ? collectedBlocks : undefined,
         );
         entityRefs.push(`comment:${comment.id}`);
         break;
