@@ -159,6 +159,23 @@ function makeManagedFakeDb(pluginId: string, pluginKey: string) {
       if (table === plugins) return [pluginRow];
       if (table === connectionGrantMembers) return [];
       if (table === toolConnectionInstalls) return [{ id: "install-1" }];
+      if (table === toolConnections) {
+        if (state.connectionDeleted) return [];
+        return [
+          {
+            id: state.connectionId,
+            companyId: "company-1",
+            uid: `ai-plugin-managed:${slug}`,
+            status: state.connectionStatus,
+            enabled: state.connectionEnabled,
+            ownership: "platform_provisioned",
+            config: state.connectionConfig,
+          },
+        ];
+      }
+      if (table === connectionGrants) {
+        return [{ id: state.grantId, status: state.grantStatus }];
+      }
       return [];
     };
 
@@ -192,18 +209,33 @@ function makeManagedFakeDb(pluginId: string, pluginKey: string) {
     select: () => ({
       from: (table: unknown) => makeSelectChain(table),
     }),
-    transaction: vi.fn(async () => {
+    transaction: vi.fn(async (callback?: (tx: unknown) => Promise<unknown>) => {
       state.transactionCalls += 1;
-      if (state.connectionStatus !== "active" || !state.connectionEnabled || state.grantStatus !== "active") {
-        return null;
+      if (state.connectionStatus === "active" && state.connectionEnabled && state.grantStatus === "active") {
+        state.connectionDeleted = false;
+        return {
+          ensured: {
+            connectionId: state.connectionId,
+            grantId: state.grantId,
+            provider: "openai" as const,
+            method: "api_key" as const,
+          },
+          disabledPointer: null,
+        };
       }
-      state.connectionDeleted = false;
-      return {
-        connectionId: state.connectionId,
-        grantId: state.grantId,
-        provider: "openai" as const,
-        method: "api_key" as const,
-      };
+      if (callback) {
+        const tx = {
+          select: () => ({ from: (table: unknown) => makeSelectChain(table) }),
+          update: () => ({ set: () => ({ where: async () => [] }) }),
+          insert: () => ({
+            values: () => ({
+              onConflictDoNothing: () => ({ returning: async () => [] }),
+            }),
+          }),
+        };
+        return callback(tx);
+      }
+      return { ensured: null, disabledPointer: null };
     }),
   } as unknown as Db;
 
@@ -543,12 +575,22 @@ describe("ai-provider-catalog-cache", () => {
     expect(afterRevokeRepeat[0]?.managedConnection).toBeUndefined();
     expect(state.transactionCalls).toBe(2);
 
+    // Even after route-equivalent invalidation (e.g. revokeForConnection), the first read caches the
+    // disabled/revoked pointer so subsequent reads stay flat at zero additional transactions
+    invalidateManagedConnectionCache(db, "company-1", pluginKey);
+    const afterApiRevoke1 = await svc.listProviders({ companyId: "company-1", userId: "user-1" });
+    expect(afterApiRevoke1[0]?.managedConnection).toBeUndefined();
+    expect(state.transactionCalls).toBe(3);
+    const afterApiRevoke2 = await svc.listProviders({ companyId: "company-1", userId: "user-1" });
+    expect(afterApiRevoke2[0]?.managedConnection).toBeUndefined();
+    expect(state.transactionCalls).toBe(3);
+
     // Deleting the row triggers re-provisioning
     state.grantStatus = "active";
     state.connectionDeleted = true;
     invalidateManagedConnectionCache(db, "company-1", pluginKey);
     const afterDelete = await svc.listProviders({ companyId: "company-1", userId: "user-1" });
     expect(afterDelete[0]?.managedConnection?.connectionId).toBe(state.connectionId);
-    expect(state.transactionCalls).toBe(3);
+    expect(state.transactionCalls).toBe(4);
   });
 });

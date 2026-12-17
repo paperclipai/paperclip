@@ -285,7 +285,10 @@ export function aiProviderPluginService(
       const label = managedAiHarnessLabel({ name: descriptor.name, managedHarness: descriptor.managedHarness });
 
       const postCommitPublications: ActivityPublication[] = [];
-      const ensured = await db.transaction(async (tx) => {
+      const { ensured, disabledPointer } = await db.transaction(async (tx): Promise<{
+        ensured: AiProviderPluginManagedConnection | null;
+        disabledPointer: AiProviderPluginManagedConnection | null;
+      }> => {
         const companyConnections = await tx
           .select()
           .from(toolConnections)
@@ -310,10 +313,27 @@ export function aiProviderPluginService(
 
         // Preserve explicit operator disable/archive instead of recreating or re-enabling access.
         if (connection && (connection.status !== "active" || !connection.enabled)) {
-          return null;
+          let pointer: AiProviderPluginManagedConnection | null = null;
+          if (managedConnectionConfigMatches(connection.config, { slug, provider, routing })) {
+            const [disabledGrant] = await tx
+              .select({ id: connectionGrants.id })
+              .from(connectionGrants)
+              .where(
+                and(
+                  eq(connectionGrants.companyId, companyId),
+                  eq(connectionGrants.connectionId, connection.id),
+                  eq(connectionGrants.kind, "organization"),
+                ),
+              )
+              .limit(1);
+            if (disabledGrant) {
+              pointer = { connectionId: connection.id, grantId: disabledGrant.id, provider, method: "api_key" };
+            }
+          }
+          return { ensured: null, disabledPointer: pointer };
         }
         if (!connection && matchingRows.length > 0) {
-          return null;
+          return { ensured: null, disabledPointer: null };
         }
 
         let createdConnection = false;
@@ -349,7 +369,7 @@ export function aiProviderPluginService(
             .limit(1);
           if (!app) {
             logger.warn({ companyId, pluginKey }, "Could not resolve tool application for managed AI provider plugin");
-            return null;
+            return { ensured: null, disabledPointer: null };
           }
 
           const insertedRows = await tx
@@ -390,7 +410,7 @@ export function aiProviderPluginService(
               .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.uid, managedUid)))
               .limit(1);
             if (!existingAfterConflict || existingAfterConflict.status !== "active" || !existingAfterConflict.enabled) {
-              return null;
+              return { ensured: null, disabledPointer: null };
             }
             connection = existingAfterConflict;
           }
@@ -468,7 +488,12 @@ export function aiProviderPluginService(
 
         // Preserve explicit operator revocation of the organization grant.
         if (!grant || grant.status !== "active") {
-          return null;
+          return {
+            ensured: null,
+            disabledPointer: grant
+              ? { connectionId: connection.id, grantId: grant.id, provider, method: "api_key" }
+              : null,
+          };
         }
 
         if (createdConnection || connection.uid === managedUid) {
@@ -511,10 +536,13 @@ export function aiProviderPluginService(
         }
 
         return {
-          connectionId: connection.id,
-          grantId: grant.id,
-          provider,
-          method: "api_key" as const,
+          ensured: {
+            connectionId: connection.id,
+            grantId: grant.id,
+            provider,
+            method: "api_key" as const,
+          },
+          disabledPointer: null,
         };
       });
       for (const publication of postCommitPublications) {
@@ -522,6 +550,8 @@ export function aiProviderPluginService(
       }
       if (ensured) {
         setManagedProvisionedEntry(db, flightKey, { ...ensured, routingKey });
+      } else if (disabledPointer) {
+        setManagedProvisionedEntry(db, flightKey, { ...disabledPointer, routingKey });
       } else {
         deleteManagedProvisionedEntry(db, flightKey);
       }
