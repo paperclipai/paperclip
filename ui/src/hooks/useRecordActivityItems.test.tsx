@@ -720,6 +720,67 @@ describe("useRecordActivityItems", () => {
     expect(latestItems[0]?.presentation.variant).toBe("table");
   });
 
+  it("retries immediately on the second Retry click after two consecutive 5xx batch failures", async () => {
+    const recordId = "rec-double-fail";
+    const event = makeEvent("evt-double-fail", recordId, 100);
+    let attempts = 0;
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async () => {
+      attempts += 1;
+      if (attempts <= 2) {
+        throw new ApiError("Service Unavailable", 503, { error: "Service Unavailable" });
+      }
+      return makeBatchResponse({
+        records: [makeRecord(recordId, "Recovered On Third Attempt")],
+        databases: [DATABASE],
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([event], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    // Initial load failed (attempt 1).
+    expect(attempts).toBe(1);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+
+    // First Retry click fails again (attempt 2, updating batchQuery.errorUpdatedAt).
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.records.detail(COMPANY_ID, recordId),
+      });
+    });
+    await flushMicrotasks(10);
+    expect(attempts).toBe(2);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+
+    // Second Retry click must immediately call batchHydrate (attempt 3) — never swallowed.
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.records.detail(COMPANY_ID, recordId),
+      });
+    });
+    await flushMicrotasks(10);
+    expect(attempts).toBe(3);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+    if (latestItems[0]?.presentation.variant === "single") {
+      expect(latestItems[0].presentation.record.title).toBe("Recovered On Third Attempt");
+    }
+  });
+
   it("keeps earlier run bursts visible as receipt summaries when later runs exceed the 40-record fetch cap", async () => {
     const earlierEvent: ActivityEvent = {
       ...makeEvent("evt-early-1", "rec-early-1", 0),

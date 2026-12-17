@@ -150,7 +150,10 @@ export function useRecordActivityItems(
   if (isRetryableBatchError && retryMountStateRef.current.errorAt !== batchQuery.errorUpdatedAt) {
     const skipMountIds = new Set<string>();
     for (const recordId of recordIds) {
-      if (queryClient.getQueryData(queryKeys.records.detail(companyId!, recordId)) === undefined) {
+      const existing = queryClient.getQueryState(queryKeys.records.detail(companyId!, recordId));
+      // Only genuinely new detail queries (absent or still pending/idle) trigger
+      // an automatic mount fetch; already-errored or data-populated queries do not.
+      if (!existing || (existing.status === "pending" && existing.fetchStatus === "idle")) {
         skipMountIds.add(recordId);
       }
     }
