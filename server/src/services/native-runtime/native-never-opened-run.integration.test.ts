@@ -16,7 +16,7 @@ import { ensureNativeCompletionContract } from "./completion-contracts.js";
 import * as nativeControllerRecovery from "./native-controller-recovery.js";
 import * as harnessStorage from "./native-harness-backup-storage.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { findNativeSessionResumeRun, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { buildNativeHarnessBackupManifest, migrateRunnerdStateRootForExecution, priorLeaseReleaseWait,
   resolveNativeHarnessPersistenceProfile, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -96,7 +96,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     const settled = await controllerState(identity(sourceId), "settled");
     await db.insert(heartbeatRuns).values({ id: sourceId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId,
       runtimeMode: "native", status: "succeeded", createdAt: at(0), finishedAt: at(5), completionContractId: completion.row.id,
-      completionContractSha256: completion.row.canonicalSha256, runnerProfileJson: { nativeExecutionInput: execution(sourceId),
+      completionContractSha256: completion.row.canonicalSha256, runnerProfileJson: { nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local", "codex"), nativeExecutionInput: execution(sourceId),
         sessionCheckpoint: snapshot(sourceId, "2"), nativeControllerRecovery: nativeControllerRecovery.createNativeControllerRecovery(snapshot(sourceId, "2") as never,
           { configDigest: `sha256:${"b".repeat(64)}`, processConfigDigest: null }, { runId: sourceId, runnerInstanceId, normalizedSessionId: sessionId }) } });
     const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: sourceId, completionContractId: completion.row.id,
@@ -109,7 +109,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId,
         runnerInstanceId, runtimeMode: "native", status: "failed", errorCode: failureCode, createdAt: at(minute), finishedAt: at(minute + 5),
         completionContractId: completion.row.id, completionContractSha256: completion.row.canonicalSha256,
-        runnerProfileJson: { nativeExecutionInput: execution(runId), sessionCheckpoint: snapshot(runId, null) } });
+        runnerProfileJson: { nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local", "codex"), nativeExecutionInput: execution(runId), sessionCheckpoint: snapshot(runId, null) } });
       await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure", recoveryState: "blocked", failureCode });
       await db.insert(environmentLeases).values(lease(runId));
       return runId;
@@ -227,9 +227,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
         nativeSessionId: randomUUID(), runtimeMode: "native", status: "succeeded", createdAt: f.at(45), finishedAt: f.at(48), runnerProfileJson: {} });
       if (replaced) await db.update(heartbeatRuns).set({ resultJson: { freshContinuationSupersededAt: f.at(45).toISOString() } }).where(eq(heartbeatRuns.id, f.cutId));
       const selected = await f.selected();
-      const { binding } = f.current;
-      const continued = rebindNativeSessionCheckpoint({ previousRun: selected!, currentExecution: f.current, currentRunId: binding.runId,
-        companyId: binding.companyId, agentId: binding.agentId, issueId: binding.issueId } as Parameters<typeof rebindNativeSessionCheckpoint>[0]);
+      const continued = rebindNativeSessionCheckpoint({ previousRun: selected!, currentExecution: f.current });
       expect(selected?.id).toBe(replaced ? f.cutId : f.sourceId);
       if (replaced) return expect(continued).toBeNull();
       expect(continued).toMatchObject({ providerSessionId: "provider-thread" });
