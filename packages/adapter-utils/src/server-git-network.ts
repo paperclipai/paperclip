@@ -133,7 +133,10 @@ async function applyRefs(directory: string, before: Refs, after: Refs, options: 
     const target = after.get(name)?.target;
     if (current.get(name)?.target !== before.get(name)?.target) continue;
     const args = target ? ["symbolic-ref", name, target] : before.get(name)?.target ? ["symbolic-ref", "--delete", name] : null;
-    if (args) await inRepository(args).catch((error: unknown) => { throw isTakenNow(error) ? new RepositoryBusyError(Date.now() - startedAt) : error; });
+    if (args) await inRepository(args).catch((error: unknown) => {
+      if (isTakenNow(error)) throw new RepositoryBusyError(Date.now() - startedAt);
+      throw error;
+    });
   }
 }
 
