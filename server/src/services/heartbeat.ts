@@ -593,6 +593,8 @@ import { resolveAndRetainRunTrustPreset } from "./run-trust-preset.js";
 
 import { effectiveProjectWorkspacePolicy, sourcelessProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import type { MonitorFingerprintProvider } from "./heartbeat/issue-monitor-change-gate.js";
+import { createForgePullRequestReader } from "./forge-pull-request-reader.js";
 
 import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, subscribeTaskDrainChanges,
   subscribeTaskDrainExpiry } from "./task-admission.js";
@@ -840,6 +842,7 @@ export interface HeartbeatServiceOptions {
   pluginWorkerManager?: PluginWorkerManager;
   environmentRuntime?: HeartbeatEnvironmentRuntime;
   runtimeEnv?: Record<string, string | undefined>;
+  monitorFingerprintProvider?: MonitorFingerprintProvider;
   /**
    * Provider-boundary seam for persisted native-run recovery tests. Keeping
    * the seam here exercises the production reaper, claim, execution, package
@@ -1735,6 +1738,8 @@ export function heartbeatService(
     parseHeartbeatPolicy,
     nextTimerHeartbeatAt,
     claimDueTimerHeartbeat,
+    monitorFingerprintProvider:
+      options.monitorFingerprintProvider ?? createForgePullRequestReader(runtimeEnv),
   });
 
   const {

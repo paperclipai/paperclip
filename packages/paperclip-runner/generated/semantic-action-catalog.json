@@ -4608,6 +4608,37 @@
                 "null"
               ]
             },
+            "targets": {
+              "description": "Optional PRs this check waits on; an unchanged check is skipped.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "forge": {
+                    "enum": [
+                      "forgejo",
+                      "github",
+                      "gitlab"
+                    ],
+                    "type": "string"
+                  },
+                  "pr": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "repo": {
+                    "pattern": "^[\\w.-]+(/[\\w.-]+)+$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "forge",
+                  "repo",
+                  "pr"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
             "timeoutAt": {
               "description": "Optional deadline later than nextCheckAt.",
               "type": [

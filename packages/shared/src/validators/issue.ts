@@ -9,6 +9,7 @@ import {
   ISSUE_EXECUTION_DECISION_OUTCOMES,
   ISSUE_EXECUTION_MONITOR_CLEAR_REASONS,
   ISSUE_EXECUTION_MONITOR_KINDS,
+  ISSUE_EXECUTION_MONITOR_FORGES,
   ISSUE_EXECUTION_MONITOR_RECOVERY_POLICIES,
   ISSUE_EXECUTION_MONITOR_STATE_STATUSES,
   ISSUE_EXECUTION_POLICY_MODES,
@@ -494,6 +495,29 @@ export const issueExecutionStageSchema = z.object({
   participants: z.array(issueExecutionStageParticipantSchema).default([]),
 });
 
+const MONITOR_TARGET_REPO_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+
+export const issueExecutionMonitorTargetSchema = z.object({
+  forge: z.enum(ISSUE_EXECUTION_MONITOR_FORGES),
+  repo: z
+    .string()
+    .max(300)
+    .refine((repo) => {
+      const segments = repo.split("/");
+      return segments.length >= 2
+        && segments.every((segment) => MONITOR_TARGET_REPO_SEGMENT.test(segment) && segment !== "." && segment !== "..");
+    }, "repo must be owner/name (GitLab may nest groups)"),
+  pr: z.number().int().positive(),
+}).strict();
+
+export const monitorTargetFingerprintSchema = z.object({
+  head: z.string().nullable(),
+  state: z.enum(["open", "merged", "closed"]),
+  ci: z.enum(["none", "pending", "success", "failure"]),
+  reviews: z.number().int().nonnegative(),
+  base: z.string().nullable(),
+});
+
 export const issueExecutionMonitorPolicySchema = z.object({
   nextCheckAt: z.string().datetime(),
   notes: z.string().max(500).optional().nullable().default(null),
@@ -536,6 +560,7 @@ export const issueExecutionMonitorPolicySchema = z.object({
     .optional()
     .nullable()
     .default(null),
+  targets: z.array(issueExecutionMonitorTargetSchema).max(20).optional().nullable(),
 });
 
 export const requiredQualityReviewSchema = z.object({
@@ -611,6 +636,9 @@ export const issueExecutionMonitorStateSchema = z.object({
     .default(null),
   clearedAt: z.string().datetime().nullable(),
   clearReason: z.enum(ISSUE_EXECUTION_MONITOR_CLEAR_REASONS).nullable(),
+  changeSnapshot: z.record(z.string(), monitorTargetFingerprintSchema).nullable().optional(),
+  scheduledAt: z.string().datetime().nullable().optional(),
+  skipCount: z.number().int().nonnegative().nullable().optional(),
 });
 
 export const issueReviewRequestSchema = z
