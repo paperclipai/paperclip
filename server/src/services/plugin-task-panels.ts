@@ -19,6 +19,7 @@ interface DeclaredActivity {
 interface DeclaredAgentSlotActivations {
   byActivation: Map<string, TaskPanelActivation[]>;
   declaredPayloads: DeclaredActivity[];
+  signature: string;
 }
 
 interface DeclaredActivationsCacheEntry {
@@ -28,15 +29,30 @@ interface DeclaredActivationsCacheEntry {
   pending?: Promise<DeclaredAgentSlotActivations>;
 }
 
+interface SettledIssueChatEmbedsCacheEntry {
+  generation: number;
+  expiresAt: number;
+  settledRunIds: Set<string>;
+  embeds: IssuePluginChatEmbed[];
+}
+
+const MAX_SETTLED_CHAT_EMBED_ISSUES = 512;
+const MAX_CACHED_SETTLED_RUN_IDS_PER_ISSUE = 512;
+
 let declaredActivationsCacheGeneration = 0;
 const declaredActivationsCache = new WeakMap<
   Db,
   Map<DeclaredSlotKind, DeclaredActivationsCacheEntry>
 >();
+const settledIssueChatEmbedsCache = new WeakMap<
+  Db,
+  Map<string, SettledIssueChatEmbedsCacheEntry>
+>();
 
 export function clearDeclaredAgentSlotActivationsCache(db?: Db): void {
   if (db) {
     declaredActivationsCache.delete(db);
+    settledIssueChatEmbedsCache.delete(db);
     return;
   }
   declaredActivationsCacheGeneration += 1;
@@ -92,7 +108,11 @@ async function queryDeclaredAgentSlotActivations(
       }
     }
   }
-  return { byActivation, declaredPayloads };
+  const signature = [...byActivation.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, entries]) => `${key}=${entries.map((e) => `${e.pluginKey}:${e.slotId}`).sort().join(",")}`)
+    .join(";");
+  return { byActivation, declaredPayloads, signature };
 }
 
 async function loadDeclaredAgentSlotActivations(
@@ -228,59 +248,156 @@ export async function readTaskPanelActivations(
  * task (or agent chat conversation issue), ordered chronologically so the UI
  * can attach embeds to both live and settled turns.
  */
+function readSettledIssueChatEmbedsCache(
+  db: Db,
+  issueCacheKey: string,
+  now: number,
+): SettledIssueChatEmbedsCacheEntry | null {
+  const byIssue = settledIssueChatEmbedsCache.get(db);
+  if (!byIssue) return null;
+  const entry = byIssue.get(issueCacheKey);
+  if (!entry) return null;
+  if (entry.generation !== declaredActivationsCacheGeneration || now >= entry.expiresAt) {
+    byIssue.delete(issueCacheKey);
+    return null;
+  }
+  byIssue.delete(issueCacheKey);
+  byIssue.set(issueCacheKey, entry);
+  return entry;
+}
+
+function writeSettledIssueChatEmbedsCache(
+  db: Db,
+  issueCacheKey: string,
+  entry: SettledIssueChatEmbedsCacheEntry,
+): void {
+  let byIssue = settledIssueChatEmbedsCache.get(db);
+  if (!byIssue) {
+    byIssue = new Map();
+    settledIssueChatEmbedsCache.set(db, byIssue);
+  }
+  byIssue.delete(issueCacheKey);
+  byIssue.set(issueCacheKey, entry);
+  while (byIssue.size > MAX_SETTLED_CHAT_EMBED_ISSUES) {
+    const oldestKey = byIssue.keys().next().value;
+    if (oldestKey === undefined) break;
+    byIssue.delete(oldestKey);
+  }
+}
+
 export async function readIssuePluginChatEmbeds(
   db: Db,
   companyId: string,
   issueId: string,
   options?: ReadDeclaredAgentSlotOptions,
 ): Promise<IssuePluginChatEmbed[]> {
-  const { byActivation, declaredPayloads } = await loadDeclaredAgentSlotActivations(
+  const cacheTtlMs = options?.cacheTtlMs ?? 0;
+  const { byActivation, declaredPayloads, signature } = await loadDeclaredAgentSlotActivations(
     db,
     "chatEmbed",
-    options?.cacheTtlMs ?? 0,
+    cacheTtlMs,
   );
   if (byActivation.size === 0) return [];
 
+  const useCache = cacheTtlMs > 0 && !is(db, PgTransaction);
+  const issueCacheKey = `${companyId}\u0000${issueId}\u0000${signature}`;
+  const cachedSettled = useCache ? readSettledIssueChatEmbedsCache(db, issueCacheKey, Date.now()) : null;
+  const cachedSettledRunIds = cachedSettled && cachedSettled.settledRunIds.size > 0
+    ? [...cachedSettled.settledRunIds]
+    : [];
+  const excludeCachedRunsSql = cachedSettledRunIds.length > 0
+    ? sql`AND NOT ("matching_runs"."id" IN (${sql.join(cachedSettledRunIds.map((runId) => sql`${runId}::uuid`), sql`, `)}))`
+    : sql``;
+
   const activityExpr = sql<Record<string, unknown>>`${heartbeatRunEvents.payload}->'prpEvent'->'payload'`;
+  const isSettledExpr = sql`(${heartbeatRuns.finishedAt} IS NOT NULL AND ${heartbeatRuns.status} IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`;
+  const settledRunsUnionSql = useCache
+    ? sql`
+      UNION ALL
+      SELECT
+        'settled_run'::text AS "rowKind",
+        "matching_runs"."id" AS "runId",
+        "matching_runs"."agent_id" AS "agentId",
+        true AS "isSettled",
+        NULL::jsonb AS "payload",
+        0::double precision AS "lastSeq",
+        NULL::timestamptz AS "recordedAt"
+      FROM "matching_runs"
+      WHERE "matching_runs"."is_settled" ${excludeCachedRunsSql}`
+    : sql``;
+
   const rows = await db.execute<{
+    rowKind: "embed" | "settled_run";
     runId: string;
     agentId: string;
+    isSettled: boolean;
     payload: Record<string, unknown> | null;
     lastSeq: number;
-    recordedAt: Date | string;
+    recordedAt: Date | string | null;
   }>(sql`WITH "matching_runs" AS MATERIALIZED (
-      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id", ${isSettledExpr} AS "is_settled"
       FROM ${heartbeatRuns}
       WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.nativeIssueId} = ${issueId}
       UNION
-      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id", ${isSettledExpr} AS "is_settled"
       FROM ${heartbeatRuns}
       WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.issueId} = ${issueId}
       UNION
-      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+      SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id", ${isSettledExpr} AS "is_settled"
       FROM ${heartbeatRuns}
       WHERE ${heartbeatRuns.companyId} = ${companyId} AND (${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}
+    ),
+    "fresh_embeds" AS (
+      SELECT
+        'embed'::text AS "rowKind",
+        "matching_runs"."id" AS "runId",
+        "matching_runs"."agent_id" AS "agentId",
+        "matching_runs"."is_settled" AS "isSettled",
+        "embed_rows"."payload" AS "payload",
+        "embed_rows"."lastSeq" AS "lastSeq",
+        "embed_rows"."recordedAt" AS "recordedAt"
+      FROM "matching_runs"
+      CROSS JOIN LATERAL (
+        SELECT
+          ${activityExpr} AS "payload",
+          max(${heartbeatRunEvents.seq})::double precision AS "lastSeq",
+          max(${heartbeatRunEvents.createdAt}) AS "recordedAt"
+        FROM ${heartbeatRunEvents}
+        WHERE ${heartbeatRunEvents.companyId} = ${companyId}
+          AND ${heartbeatRunEvents.runId} = "matching_runs"."id"
+          AND ${heartbeatRunEvents.eventType} = ${RUNTIME_ACTIVITY_EVENT}
+          AND ${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'
+          AND ${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}
+          AND ${matchesDeclaredActivitiesSql(activityExpr, declaredPayloads)}
+        GROUP BY ${activityExpr}
+      ) AS "embed_rows"
+      WHERE TRUE ${excludeCachedRunsSql}
+      ORDER BY "embed_rows"."recordedAt" DESC, "embed_rows"."lastSeq" DESC
+      LIMIT 256
     )
-    SELECT
-      ${heartbeatRunEvents.runId} AS "runId",
-      "matching_runs"."agent_id" AS "agentId",
-      ${activityExpr} AS "payload",
-      max(${heartbeatRunEvents.seq})::double precision AS "lastSeq",
-      max(${heartbeatRunEvents.createdAt}) AS "recordedAt"
-    FROM "matching_runs"
-    INNER JOIN ${heartbeatRunEvents}
-      ON ${heartbeatRunEvents.companyId} = ${companyId}
-     AND ${heartbeatRunEvents.runId} = "matching_runs"."id"
-    WHERE ${heartbeatRunEvents.eventType} = ${RUNTIME_ACTIVITY_EVENT}
-      AND ${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'
-      AND ${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}
-      AND ${matchesDeclaredActivitiesSql(activityExpr, declaredPayloads)}
-    GROUP BY ${heartbeatRunEvents.runId}, "matching_runs"."agent_id", ${activityExpr}
-    ORDER BY max(${heartbeatRunEvents.createdAt}) DESC, max(${heartbeatRunEvents.seq}) DESC
-    LIMIT 256`);
+    SELECT * FROM "fresh_embeds"${settledRunsUnionSql}`);
 
   const deduped = new Map<string, IssuePluginChatEmbed>();
-  for (const row of [...rows].reverse()) {
+  const settledDeduped = new Map<string, IssuePluginChatEmbed>();
+  if (cachedSettled) {
+    for (const embed of cachedSettled.embeds) {
+      const key = `${embed.runId}:${embed.pluginKey}:${embed.slotId}`;
+      deduped.set(key, embed);
+      settledDeduped.set(key, embed);
+    }
+  }
+
+  const newlySettledRunIds: string[] = [];
+  const embedRows: Array<(typeof rows)[number]> = [];
+  for (const row of rows) {
+    if (row.rowKind === "settled_run") {
+      newlySettledRunIds.push(row.runId);
+    } else {
+      embedRows.push(row);
+    }
+  }
+
+  for (const row of [...embedRows].reverse()) {
     const activity = runtimeActivity(row.payload);
     if (!activity) continue;
     const matches = byActivation.get(activationLookupKey(activity.namespace, activity.activityKey));
@@ -291,18 +408,47 @@ export async function readIssuePluginChatEmbeds(
       : new Date(String(row.recordedAt)).toISOString();
     for (const match of matches) {
       const key = `${row.runId}:${match.pluginKey}:${match.slotId}`;
+      const nextEmbed: IssuePluginChatEmbed = {
+        runId: row.runId,
+        agentId: row.agentId,
+        pluginKey: match.pluginKey,
+        slotId: match.slotId,
+        lastSeq,
+        recordedAt,
+      };
       const existing = deduped.get(key);
       if (!existing || lastSeq >= existing.lastSeq) {
-        deduped.set(key, {
-          runId: row.runId,
-          agentId: row.agentId,
-          pluginKey: match.pluginKey,
-          slotId: match.slotId,
-          lastSeq,
-          recordedAt,
-        });
+        deduped.set(key, nextEmbed);
+      }
+      if (row.isSettled) {
+        const existingSettled = settledDeduped.get(key);
+        if (!existingSettled || lastSeq >= existingSettled.lastSeq) {
+          settledDeduped.set(key, nextEmbed);
+        }
       }
     }
   }
-  return [...deduped.values()].slice(0, 256);
+
+  if (useCache && embedRows.length < 256 && (newlySettledRunIds.length > 0 || cachedSettled)) {
+    const mergedRunIds = new Set<string>(cachedSettled?.settledRunIds);
+    for (const runId of newlySettledRunIds) {
+      if (mergedRunIds.size >= MAX_CACHED_SETTLED_RUN_IDS_PER_ISSUE) break;
+      mergedRunIds.add(runId);
+    }
+    if (mergedRunIds.size > 0) {
+      writeSettledIssueChatEmbedsCache(db, issueCacheKey, {
+        generation: declaredActivationsCacheGeneration,
+        expiresAt: Date.now() + cacheTtlMs,
+        settledRunIds: mergedRunIds,
+        embeds: [...settledDeduped.values()].filter((embed) => mergedRunIds.has(embed.runId)),
+      });
+    }
+  }
+
+  const ordered = [...deduped.values()].sort((a, b) => {
+    const timeDiff = Date.parse(a.recordedAt) - Date.parse(b.recordedAt);
+    if (timeDiff !== 0) return timeDiff;
+    return a.lastSeq - b.lastSeq;
+  });
+  return ordered.length > 256 ? ordered.slice(-256) : ordered;
 }

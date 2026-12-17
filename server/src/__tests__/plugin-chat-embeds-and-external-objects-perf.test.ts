@@ -14,7 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import * as schema from "@paperclipai/db/schema/index";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import {
   clearDeclaredAgentSlotActivationsCache,
@@ -325,5 +325,196 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     expect(groups[0]?.mentionCount).toBe(1);
     expect(groups[0]?.object?.id).toBe(objectId);
     expect(groups[0]?.object).not.toHaveProperty("refreshToken");
+  });
+
+  it("uses per-run index probing via LATERAL and skips cached settled runs on warm multi-run chat-embed reads with exact parity", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "MultiRun Embeds Co",
+      issuePrefix: "MRE",
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({ companyId, name: "MultiRun Agent", adapterType: "process" })
+      .returning();
+    const issueId = randomUUID();
+    const otherIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Multi-run target" },
+      { id: otherIssueId, companyId, title: "Other task noise" },
+    ]);
+
+    const pluginKey = `example.multi-run-${randomUUID().slice(0, 8)}`;
+    await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        ui: {
+          slots: [
+            {
+              type: "detailTab",
+              id: "desktop",
+              entityTypes: ["agent"],
+              chatEmbed: {
+                availabilityPath: "/agents/:entityId/desktop/availability",
+                activation: { namespace: "example.multirun", activityKey: "desktop.used" },
+                preferInline: true,
+              },
+            },
+          ],
+        },
+      } as never,
+    });
+
+    const settledRuns = await db
+      .insert(heartbeatRuns)
+      .values(
+        Array.from({ length: 16 }, () => ({
+          companyId,
+          agentId: agent.id,
+          scopeKind: "issue" as const,
+          issueId,
+          status: "succeeded",
+          finishedAt: new Date("2026-01-01T00:00:00.000Z"),
+        })),
+      )
+      .returning({ id: heartbeatRuns.id });
+    const [activeRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId: agent.id,
+        scopeKind: "issue",
+        issueId,
+        status: "running",
+      })
+      .returning({ id: heartbeatRuns.id });
+    const noiseRuns = await db
+      .insert(heartbeatRuns)
+      .values(
+        Array.from({ length: 24 }, () => ({
+          companyId,
+          agentId: agent.id,
+          scopeKind: "issue" as const,
+          issueId: otherIssueId,
+          status: "succeeded",
+          finishedAt: new Date("2026-01-01T00:00:00.000Z"),
+        })),
+      )
+      .returning({ id: heartbeatRuns.id });
+
+    const eventRows: Array<typeof heartbeatRunEvents.$inferInsert> = [];
+    for (const [idx, run] of settledRuns.entries()) {
+      for (let seq = 1; seq <= 30; seq++) {
+        eventRows.push({
+          companyId,
+          agentId: agent.id,
+          runId: run.id,
+          seq,
+          eventType: idx < 2 && seq === 30 ? "runtime.activity.recorded" : "item.delta",
+          payload: idx < 2 && seq === 30
+            ? {
+                prpEvent: {
+                  sourceKind: "runner",
+                  eventType: "runtime.activity.recorded",
+                  payload: { namespace: "example.multirun", activityKey: "desktop.used" },
+                },
+              }
+            : { delta: "x".repeat(64) },
+        });
+      }
+    }
+    for (const run of noiseRuns) {
+      for (let seq = 1; seq <= 30; seq++) {
+        eventRows.push({
+          companyId,
+          agentId: agent.id,
+          runId: run.id,
+          seq,
+          eventType: "item.delta",
+          payload: { delta: "n".repeat(64) },
+        });
+      }
+    }
+    for (let i = 0; i < eventRows.length; i += 500) {
+      await db.insert(heartbeatRunEvents).values(eventRows.slice(i, i + 500));
+    }
+    await db.execute(sql`ANALYZE heartbeat_runs`);
+    await db.execute(sql`ANALYZE heartbeat_run_events`);
+
+    const { observed, queries } = createObservedDb();
+    clearDeclaredAgentSlotActivationsCache(observed);
+    const cacheTtlMs = DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS;
+
+    const uncachedBaseline = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs: 0 });
+    expect(uncachedBaseline).toHaveLength(2);
+
+    clearDeclaredAgentSlotActivationsCache(observed);
+    queries.length = 0;
+    const coldCached = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
+    expect(coldCached).toEqual(uncachedBaseline);
+    expect(queries).toHaveLength(2);
+    expect(queries[1]).toMatch(/CROSS JOIN LATERAL/i);
+
+    const explainRows = await db.execute<{ "QUERY PLAN": string }>(sql`
+      EXPLAIN (ANALYZE, BUFFERS)
+      WITH "matching_runs" AS MATERIALIZED (
+        SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+        FROM ${heartbeatRuns}
+        WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.nativeIssueId} = ${issueId}
+        UNION
+        SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+        FROM ${heartbeatRuns}
+        WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.issueId} = ${issueId}
+        UNION
+        SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
+        FROM ${heartbeatRuns}
+        WHERE ${heartbeatRuns.companyId} = ${companyId} AND (${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}
+      )
+      SELECT "matching_runs"."id", "embed_rows"."lastSeq"
+      FROM "matching_runs"
+      CROSS JOIN LATERAL (
+        SELECT max(${heartbeatRunEvents.seq})::double precision AS "lastSeq"
+        FROM ${heartbeatRunEvents}
+        WHERE ${heartbeatRunEvents.companyId} = ${companyId}
+          AND ${heartbeatRunEvents.runId} = "matching_runs"."id"
+          AND ${heartbeatRunEvents.eventType} = 'runtime.activity.recorded'
+      ) AS "embed_rows"
+    `);
+    const planText = explainRows.map((row) => Object.values(row)[0]).join("\n");
+    expect(planText).toMatch(/Index Scan|Bitmap Index Scan/i);
+    expect(planText).not.toMatch(/Seq Scan on heartbeat_run_events/i);
+
+    queries.length = 0;
+    const warmCached = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
+    expect(warmCached).toEqual(uncachedBaseline);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain('NOT ("matching_runs"."id" IN (');
+
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      agentId: agent.id,
+      runId: activeRun.id,
+      seq: 1,
+      eventType: "runtime.activity.recorded",
+      payload: {
+        prpEvent: {
+          sourceKind: "runner",
+          eventType: "runtime.activity.recorded",
+          payload: { namespace: "example.multirun", activityKey: "desktop.used" },
+        },
+      },
+    });
+
+    queries.length = 0;
+    const warmAfterActiveEvent = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
+    const freshAfterActiveEvent = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs: 0 });
+    expect(warmAfterActiveEvent).toEqual(freshAfterActiveEvent);
+    expect(warmAfterActiveEvent.map((e) => e.runId)).toContain(activeRun.id);
+
+    clearDeclaredAgentSlotActivationsCache(observed);
   });
 });

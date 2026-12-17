@@ -14039,21 +14039,26 @@ export function issueRoutes(
 
   router.post("/issues/:id/read", async (req, res) => {
     const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      svc.getById(id),
-      "Issue not found",
-    );
+    const rawId = id.trim();
+    const identifier = normalizeIssueReferenceIdentifier(rawId);
+    const lookup = typeof (db as { select?: unknown })?.select === "function"
+      ? (identifier || isUuidLike(rawId)
+        ? db.select({
+            id: issueRows.id,
+            companyId: issueRows.companyId,
+            originKind: issueRows.originKind,
+            originId: issueRows.originId,
+            responsibleUserId: issueRows.responsibleUserId,
+            assigneeAgentId: issueRows.assigneeAgentId,
+            conversationAgentId: issueRows.conversationAgentId,
+            conversationUserId: issueRows.conversationUserId,
+          }).from(issueRows).where(identifier ? eq(issueRows.identifier, identifier.toUpperCase()) : eq(issueRows.id, rawId)).limit(1).then((rows) => rows[0] ?? null)
+        : Promise.resolve(null))
+      : svc.getById(id);
+    const issue = await getAccessibleResource(req, res, lookup, "Issue not found");
     if (!issue) return;
-    if (req.actor.type !== "board") {
-      res.status(403).json({ error: "User authentication required" });
-      return;
-    }
-    if (!req.actor.userId) {
-      res.status(403).json({ error: "User context required" });
-      return;
-    }
+    if (req.actor.type !== "board") { res.status(403).json({ error: "User authentication required" }); return; }
+    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
     const input = markIssueReadSchema.parse(req.body ?? {});
     let readAt: Date | SQL = new Date();
     if (input.throughCommentId) {
@@ -14065,24 +14070,12 @@ export function issueRoutes(
       if (!comment) throw notFound("Chat message not found");
       readAt = sql`${comment.createdAt}::timestamptz`;
     }
-    const readState = await svc.markRead(
-      issue.companyId,
-      issue.id,
-      req.actor.userId,
-      readAt,
-    );
+    const readState = await svc.markRead(issue.companyId, issue.id, req.actor.userId, readAt);
     const actor = getActorInfo(req);
     await logActivity(db, {
-      companyId: issue.companyId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "issue.read_marked",
-      entityType: "issue",
-      entityId: issue.id,
-      details: { userId: req.actor.userId, lastReadAt: readState.lastReadAt },
+      companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
+      runId: actor.runId, agentApiKeyId: actor.agentApiKeyId, action: "issue.read_marked",
+      entityType: "issue", entityId: issue.id, details: { userId: req.actor.userId, lastReadAt: readState.lastReadAt },
     });
     res.json(readState);
   });
