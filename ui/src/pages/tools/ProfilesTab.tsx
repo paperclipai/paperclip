@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useMemo, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -555,7 +556,7 @@ function SourceBadge({ source }: { source: AllowSource }) {
     return <Badge variant="outline">default allow</Badge>;
   }
   return (
-    <Badge variant="outline" className="gap-1 border-amber-500/50 text-amber-700 dark:text-amber-400">
+    <Badge variant="outline" className={uiStyle("gap-1 border-amber-500/50 text-amber-700 dark:text-amber-400", "gap-1 border-warning/30 text-warning")}>
       <AlertTriangle className="h-3 w-3" />
       <span className="font-mono text-(length:--text-micro)">pattern {source.label}</span>
     </Badge>
@@ -634,7 +635,7 @@ function AllowList({ rows, catalogLoading }: { rows: AllowListRow[]; catalogLoad
       )}
       {patternCount > 0 ? (
         <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-500" />
+          <AlertTriangle className={uiStyle("mt-0.5 h-3 w-3 shrink-0 text-amber-500", "mt-0.5 h-3 w-3 shrink-0 text-warning")} />
           Tools marked <span className="font-medium">pattern</span> were pulled in by a wildcard, application,
           connection, or risk selector rather than named explicitly — review them when the catalog changes.
         </p>

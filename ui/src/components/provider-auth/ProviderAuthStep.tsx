@@ -141,6 +141,7 @@ export interface ProviderAuthStepProps {
   hideFooterOnInlineSubscription?: boolean;
   hideBackButton?: boolean;
   compactFooter?: boolean;
+  footerSecondaryAction?: ReactNode;
   disabled?: boolean;
   externalBusy?: boolean;
   externalProgressLabel?: string | null;
@@ -201,6 +202,7 @@ export function ProviderAuthStep({
   hideFooterOnInlineSubscription = false,
   hideBackButton = false,
   compactFooter = false,
+  footerSecondaryAction,
   disabled = false,
   externalBusy = false,
   externalProgressLabel = null,
@@ -273,6 +275,11 @@ export function ProviderAuthStep({
   const [apiKeyRejected, setApiKeyRejected] = useState(false);
 
   const [loginRequested, setLoginRequested] = useState(false);
+  const [admittedLoginKey, setAdmittedLoginKey] = useState<string | null>(null);
+  const [pendingRemoteConnection, setPendingRemoteConnection] = useState<{
+    connection: ProviderConnection;
+    run: number;
+  } | null>(null);
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [loginPhase, setLoginPhase] = useState<ProviderAuthPhase>("loading");
   const phaseBeforeSubmit = useRef<ProviderAuthPhase>("ready");
@@ -447,6 +454,8 @@ export function ProviderAuthStep({
     setSubmitLoginCode(null);
     setLoginPhase("loading");
     setLoginRequested(false);
+    setAdmittedLoginKey(null);
+    setPendingRemoteConnection(null);
     setStoredApiConnection(null);
     setApiKeyRejected(false);
     setError(null);
@@ -572,6 +581,8 @@ export function ProviderAuthStep({
       setSubmitLoginCode(null);
       setLoginPhase("loading");
       setLoginRequested(false);
+      setAdmittedLoginKey(null);
+      setPendingRemoteConnection(null);
       setError(null);
     },
     [
@@ -1086,6 +1097,58 @@ export function ProviderAuthStep({
     };
   }, [onPrimarySubmitRef, primaryAction.disabled, primaryAction.onClick]);
 
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const onConnectedRef = useRef(onConnected);
+  onConnectedRef.current = onConnected;
+
+  const deliverRemoteConnection = useCallback(
+    async (connection: ProviderConnection, run: number) => {
+      try {
+        await onConnectedRef.current(connection);
+      } catch (cause) {
+        if (run !== epoch.current) return;
+        handedOff.current = false;
+        setLoginPhase("ready");
+        setError(
+          cause instanceof Error
+            ? describeError(cause).body
+            : "Could not finish connecting your subscription.",
+        );
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!pendingRemoteConnection || disabled || busy || externalBusy) return;
+    const pending = pendingRemoteConnection;
+    setPendingRemoteConnection(null);
+    if (pending.run !== epoch.current) return;
+    void deliverRemoteConnection(pending.connection, pending.run);
+  }, [pendingRemoteConnection, disabled, busy, externalBusy, deliverRemoteConnection]);
+
+  const loginPanelKey = `${adapterType}:${environmentId ?? ""}:${agentId ?? ""}`;
+  const loginPanelMounted = Boolean(
+    !externalProgressLabel &&
+      method !== "api" &&
+      needsLogin &&
+      !loginComputerError &&
+      !loginHostPending &&
+      !preparingEnvironment &&
+      !awaitingLoginRequest,
+  );
+  useEffect(() => {
+    if (!loginPanelMounted) {
+      setAdmittedLoginKey(null);
+      return;
+    }
+    if (!disabled) {
+      setAdmittedLoginKey((current) => (current === loginPanelKey ? current : loginPanelKey));
+    }
+  }, [loginPanelMounted, disabled, loginPanelKey]);
+  const loginPanelActive = !disabled || admittedLoginKey === loginPanelKey;
+
   const showFooter =
     !hideFooterOnInlineSubscription ||
     !inlineSubscriptionActive ||
@@ -1263,7 +1326,7 @@ export function ProviderAuthStep({
             </OnboardingLoginCard>
           ) : needsLogin ? (
             <AdapterLoginPanel
-              key={`${adapterType}:${environmentId}:${agentId ?? ""}`}
+              key={loginPanelKey}
               companyId={companyId}
               adapterType={adapterType}
               environmentId={environmentId!}
@@ -1272,7 +1335,7 @@ export function ProviderAuthStep({
               chrome="onboarding"
               aiConnection={subscriptionIntent}
               autoStart
-              active={!disabled}
+              active={loginPanelActive}
               onStored={() => {
                 void queryClient.invalidateQueries({
                   queryKey: queryKeys.agents.authSignal(companyId, adapterType, environmentId),
@@ -1355,7 +1418,11 @@ export function ProviderAuthStep({
                       },
                     };
                     lastConnectionRef.current = connection;
-                    await onConnected(connection);
+                    if (disabledRef.current) {
+                      setPendingRemoteConnection({ connection, run });
+                      return;
+                    }
+                    await deliverRemoteConnection(connection, run);
                   } catch (cause) {
                     if (run !== epoch.current) return;
                     handedOff.current = false;
@@ -1449,9 +1516,10 @@ export function ProviderAuthStep({
       {accessSettings && <div className="mt-6">{accessSettings}</div>}
       {advancedSlot && <div className="mt-3">{advancedSlot}</div>}
 
-      {showFooter && (
+      {showFooter ? (
         <FooterNav
           compact={compactFooter}
+          secondaryAction={footerSecondaryAction}
           onBack={
             hideBackButton || !onBack
               ? undefined
@@ -1466,7 +1534,7 @@ export function ProviderAuthStep({
           loading={false}
           onPrimary={primaryAction.onClick}
         />
-      )}
+      ) : footerSecondaryAction ? <div className="pt-4.5">{footerSecondaryAction}</div> : null}
     </div>
   );
 }

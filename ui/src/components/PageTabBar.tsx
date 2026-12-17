@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { isValidElement, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { TabBar, type TabSize } from "./TabBar";
@@ -62,7 +63,7 @@ export function PageTabBar({
         <select
           value={value}
           onChange={(e) => onValueChange(e.target.value)}
-          className="h-9 w-full max-w-full appearance-none rounded-md border border-border bg-background bg-none pl-3 pr-9 py-1 text-base focus:outline-none focus:ring-1 focus:ring-ring"
+          className={`h-9 w-full max-w-full appearance-none rounded-md border ${uiStyle("border-border bg-background bg-none pl-3 pr-9 py-1 text-base focus:outline-none focus:ring-1 focus:ring-ring", "field-outline bg-background bg-none pl-3 pr-9 py-1 text-base")}`}
           aria-label={ariaLabel}
         >
           {items.map((item) => (

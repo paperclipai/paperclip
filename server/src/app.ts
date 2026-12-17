@@ -54,6 +54,7 @@ import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "./routes/publ
 import { agentAvatarRoutes } from "./routes/agent-avatars.js";
 import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
+import { toolTimingRoutes } from "./routes/tool-timings.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
@@ -82,6 +83,7 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
 import {
@@ -111,6 +113,7 @@ import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
 } from "./services/cloud-trial-inference.js";
+import { createPeerIpcRouter } from "./services/peer-ipc.js";
 import { companyRoutes } from "./routes/companies.js";
 import { companySkillRoutes } from "./routes/company-skills.js";
 import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
@@ -120,6 +123,7 @@ import { folderRoutes } from "./routes/folders.js";
 import { summarySlotRoutes } from "./routes/summary-slots.js";
 import { statusCardRoutes } from "./routes/status-cards.js";
 import { recordRoutes } from "./routes/records.js";
+import { coordinationRoutes } from "./routes/coordination.js";
 import { teamsCatalogRoutes } from "./routes/teams-catalog.js";
 import { agentRoutes } from "./routes/agents.js";
 import {
@@ -524,6 +528,7 @@ export async function createApp(
     chatWebhookPublicBaseUrl?: string;
     authReady: boolean;
     companyDeletionEnabled: boolean;
+    companyDeletionDisabled?: boolean;
     announcements?: { enabled: boolean; feedUrl: string };
     instanceId?: string;
     hostVersion?: string;
@@ -556,6 +561,12 @@ export async function createApp(
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
+  // Authenticated internal peer-to-peer mesh endpoint. Mounted after
+  // idleAdmissionMiddleware (which allows POST /internal/peer/v1/messages
+  // through idle drain as a control request while tracking it for
+  // drainHttpRequestWork shutdown) and before express.json() so HMAC
+  // signatures are verified before reading raw body bytes.
+  app.use(createPeerIpcRouter());
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
@@ -657,6 +668,10 @@ export async function createApp(
   // A signed claim above commits identity before any normal request can seed
   // company data. Unclaimed probes bypass session resolution as well as SQL.
   app.use(cloudWarmStandbyMiddleware(isWarmStandby, health, staticUi));
+  // Deterministic preset artwork carries no tenant or agent state; serve before
+  // actorMiddleware so browser image loads never trigger session SQL lookups.
+  const agentAvatars = agentAvatarRoutes();
+  app.use("/api", agentAvatars.router);
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
@@ -733,6 +748,7 @@ export async function createApp(
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
   app.use(authorizationReadScope);
+  app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));
   app.use(connectionEventWakeRoutes(db));
   app.use(skillAccessRequestContext);
@@ -818,8 +834,6 @@ export async function createApp(
 
   // Mount API routes
   const api = Router();
-  const agentAvatars = agentAvatarRoutes();
-  api.use(agentAvatars.router);
   api.use(boardMutationGuard());
   api.use("/health", health);
   api.use(openApiRoutes());
@@ -836,7 +850,7 @@ export async function createApp(
     deploymentMode: opts.deploymentMode,
     heartbeat: headlessHeartbeat,
   }));
-  api.use("/companies", companyRoutes(db, opts.storageService));
+  api.use("/companies", companyRoutes(db, opts.storageService, { companyDeletionDisabled: opts.companyDeletionDisabled }));
   api.use(llmRoutes(db));
   api.use(folderRoutes(db));
   api.use(companySkillRoutes(db, { pluginWorkerManager: workerManager }));
@@ -848,6 +862,7 @@ export async function createApp(
   api.use(summarySlotRoutes(db));
   api.use(statusCardRoutes(db));
   api.use(recordRoutes(db, opts.storageService));
+  api.use(coordinationRoutes(db));
   api.use(teamsCatalogRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
@@ -1085,6 +1100,7 @@ export async function createApp(
   app.use(mcpGatewayProtocolRoutes(toolGateway));
   api.use(decisionModelRoutes(db));
   api.use(agentObservabilityRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure }));
+  api.use(toolTimingRoutes(db));
   api.use(fastResponseRoutes(db));
   api.use(linkPreviewRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
@@ -1097,6 +1113,7 @@ export async function createApp(
       trustedLocalStdioRuntimeHost,
       toolGateway,
       connectionIntentHeartbeat,
+      pluginWorkerManager: workerManager,
     }),
   );
   api.use(connectionIntentBoardRoutes(db, connectionIntentHeartbeat));
@@ -1610,6 +1627,12 @@ export async function createApp(
   // since a plugin connection is healthy only while its worker runs.
   void bundledPluginsStartup.then(() => completeLegacyPluginToolAccess(db))
     .catch((error) => logger.warn({ err: error }, "Could not keep legacy plugin tool access"));
+  void bundledPluginsStartup
+    .then(async () => {
+      const { aiProviderPluginService } = await import("./services/ai-provider-plugin.js");
+      await aiProviderPluginService(db, workerManager).ensureManagedConnectionsForAllCompanies();
+    })
+    .catch((error) => logger.warn({ err: error }, "Could not auto-enable managed AI provider connections"));
   // The shutdown hook runs at most once. It caches the in-flight promise, so a
   // second caller (for example the `exit` handler) awaits the same completion
   // instead of starting a second teardown.

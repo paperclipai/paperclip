@@ -142,6 +142,12 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
   it("treats provider refusals that arrive as ordinary text as failures", () => {
     expect(classifyAntigravityRefusalText("⚠ agent executor error: Error 402 Your prepayment credits are depleted. Status: RESOURCE_EXHAUSTED"))
       .toMatchObject({ kind: "quota_exhausted", httpStatus: 402 });
+    expect(classifyAntigravityRefusalText("\n⚠ Your AI credits balance is too low to continue.\n"))
+      .toMatchObject({ kind: "quota_exhausted", status: "RESOURCE_EXHAUSTED" });
+    expect(classifyAntigravityRefusalText("Step 1 done.\n⚠ Your AI credits balance is too low to continue.\n"))
+      .toMatchObject({ kind: "quota_exhausted", status: "RESOURCE_EXHAUSTED" });
+    expect(classifyAntigravityRefusalText("User saw:\n⚠ Your AI credits balance is too low to continue.\n\nI updated the parser.\n"))
+      .toBeNull();
     expect(classifyAntigravityRefusalText("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n"))
       .toMatchObject({ kind: "rate_limit", httpStatus: 429 });
     expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 19m41s.\n"))

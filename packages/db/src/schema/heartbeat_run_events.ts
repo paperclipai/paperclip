@@ -74,5 +74,11 @@ export const heartbeatRunEvents = pgTable(
       .on(table.companyId, table.runId, table.id.desc())
       .where(sql`${table.eventType} = 'lifecycle' and ${table.message} like 'Bounded retry exhausted%'`)
       .concurrently(),
+    // Tool timing report: tool.execute spans per company and time. The predicate
+    // must stay textually equal to server/src/services/tool-timing-report.ts.
+    toolExecuteSpanIdx: index("heartbeat_run_events_tool_execute_span_idx")
+      .on(table.companyId, table.createdAt)
+      .where(sql`${table.eventType} = 'run.performance.span' and (${table.payload} ->> 'span') = 'tool.execute'`)
+      .concurrently(),
   }),
 );

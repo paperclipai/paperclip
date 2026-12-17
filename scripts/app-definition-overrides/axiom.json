@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "slug": "axiom",
+  "name": "Axiom",
+  "description": "Query logs, events, datasets, monitors, and dashboards in Axiom through Axiom's hosted MCP server.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/axiom.svg",
+    "darkLogoUrl": "/brands/apps/axiom-dark.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.axiom.co/*"
+  ],
+  "docsUrl": "https://axiom.co/docs/ai-engineering/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "oauthClientRegistration": "dcr",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Sign in to Axiom in your browser for hosted MCP access to datasets, APL queries, monitors, and dashboards.",
+      "defaults": {
+        "serverUrl": "https://mcp.axiom.co/mcp",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in to Axiom in your browser to authorize Paperclip against `https://mcp.axiom.co/mcp`.",
+      "riskTier": "S3",
+      "label": "Sign in with Axiom",
+      "consoleLinks": {
+        "docs": "https://axiom.co/docs/ai-engineering/mcp"
+      },
+      "warnings": [
+        "All read and write actions start Allowed; adjust any tool to Ask first or Blocked on the Permissions screen."
+      ]
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "checkMonitors",
+      "dimensionalAnalysis",
+      "getAnnotations",
+      "getDashboard",
+      "getDatasetFields",
+      "getMetricTagValues",
+      "getMetricsSpec",
+      "getMonitor",
+      "getMonitorHistory",
+      "getSavedQueries",
+      "listCorrelations",
+      "listDashboards",
+      "listDatasets",
+      "listLabels",
+      "listMetricTags",
+      "listMetrics",
+      "listNotifiers",
+      "listOrganizations",
+      "listTokens",
+      "prepareApiToken",
+      "readAxiomDoc",
+      "searchAxiomDocs",
+      "searchMetrics",
+      "services-getChanges",
+      "services-getEdgeHistory",
+      "services-getMap",
+      "showChart",
+      "showMonitor",
+      "showQuery"
+    ],
+    "write": [
+      "createDashboard",
+      "createDataset",
+      "createMonitor",
+      "createNotifier",
+      "queryDataset",
+      "queryMetrics",
+      "sendFeedback"
+    ],
+    "destructive": [
+      "deleteDashboard",
+      "deleteDatasetFields",
+      "deleteMonitor",
+      "deleteNotifier",
+      "manageAnnotations",
+      "manageCorrelations",
+      "manageLabels",
+      "replaceDashboard",
+      "setLabels",
+      "updateDashboardChart",
+      "updateMonitor",
+      "updateNotifier"
+    ]
+  },
+  "agentInstructions": {
+    "id": "axiom-default-v1",
+    "version": 1,
+    "title": "Axiom operational guidance",
+    "text": "## Axiom connector guidance\n\n- **Discover datasets and fields first**: List available datasets and inspect their schema/fields before writing APL queries so column names and time windows are accurate.\n- **Keep APL queries bounded**: Always scope APL queries with an explicit time range (e.g., last 1h or 24h) and `| take` / `| limit` or aggregation so queries stay fast and concise.\n- **Check monitors and dashboards read-only first**: Inspect existing monitors, notifiers, or dashboards before proposing changes, and avoid destructive edits or deletions unless explicitly requested."
+  }
+}

@@ -259,6 +259,7 @@ import {
   respondIssueThreadInteractionSchema,
   skipIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   withdrawIssueThreadInteractionSchema,
   // Auth / profile
   updateCurrentUserProfileSchema,
@@ -325,6 +326,7 @@ import {
   updateToolApplicationSchema,
   createToolConnectionSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   connectionTokenRequestSchema,
   startConnectionAuthorizationSchema,
   createToolStdioCommandTemplateSchema,
@@ -1490,6 +1492,7 @@ const browserUseOperations = [
 // MCP Apps views in the task chat. Board only; reads follow task read access.
 const mcpAppsOperations = [
   ["get", "/api/issues/{issueId}/mcp-app-views", "List a task's MCP Apps views", undefined],
+  ["get", "/api/issues/{issueId}/plugin-chat-embeds", "List a task's plugin chat embeds", undefined],
   ["get", "/api/issues/{issueId}/tool-call-progress", "Read the latest progress of a task's running app tool calls", undefined],
   ["get", "/api/issues/{issueId}/mcp-app-views/{viewId}", "Read an MCP Apps view with its document", undefined],
   ["post", "/api/issues/{issueId}/mcp-app-views/{viewId}/tool-calls", "Call a tool from an MCP Apps view", mcpAppToolCallSchema],
@@ -1564,6 +1567,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/observability",
   "DELETE /api/companies/{companyId}/observability",
   "POST /api/companies/{companyId}/observability/test",
+  "GET /api/companies/{companyId}/telemetry/tool-timings",
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
@@ -4127,6 +4131,31 @@ registry.registerPath({
       publicKeyPem: z.string(),
       createdAt: z.string().datetime(),
     }).nullable()),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/activity-summary",
+  tags: ["agents"],
+  summary: "Get bounded visible activity count for an agent since a timestamp",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      since: z.string().datetime({ offset: true }),
+      cap: z.coerce.number().int().min(1).max(500).optional(),
+      companyId: z.string().uuid().optional(),
+    }),
+  },
+  responses: {
+    200: r.ok(z.object({
+      count: z.number().int().min(0),
+      capped: z.boolean(),
+    })),
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
@@ -9317,6 +9346,24 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/issues/{id}/interactions/{interactionId}/decision",
+  tags: ["issues"],
+  summary: "Submit a structured decision from an interactive decision view interaction",
+  request: {
+    params: z.object({ id: z.string(), interactionId: z.string() }),
+    body: jsonBody(submitIssueThreadInteractionDecisionSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/issues/{id}/interactions/{interactionId}/withdraw",
   tags: ["issues"],
   summary: "Withdraw a pending issue thread interaction. For agents, withdraw is only for the agent's own obsolete card; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
@@ -12798,6 +12845,21 @@ registerCurrentRoute({
   responses: { 200: r.ok(observabilitySettingsEnvelopeSchema), 401: r.unauthorized, 403: r.forbidden },
 });
 registerCurrentRoute({
+  method: "get", path: "/api/companies/{companyId}/telemetry/tool-timings", tags: ["telemetry"],
+  summary: "Report native tool execution timing per operation from the company's run log",
+  description: "Board only. Aggregates `tool.execute` run performance spans recorded in the last `sinceHours` hours (default 24, at most 336). "
+    + "Operations use Paperclip's closed tool vocabulary; app and assigned MCP tools appear as `connector_tool` or `assigned_mcp_tool`. Sorted by total time.",
+  query: z.object({ sinceHours: z.coerce.number().positive().max(336).optional() }),
+  responses: { 200: r.ok(z.object({
+    companyId: z.string().uuid(), sinceHours: z.number(), since: z.string().datetime(), generatedAt: z.string().datetime(),
+    totals: z.object({ calls: z.number().int(), failed: z.number().int(), totalMs: z.number() }).strict(),
+    operations: z.array(z.object({
+      operation: z.string(), calls: z.number().int(), failed: z.number().int(), errorRate: z.number(),
+      p50Ms: z.number(), p95Ms: z.number(), avgMs: z.number(), minMs: z.number(), maxMs: z.number(), totalMs: z.number(),
+    }).strict()),
+  }).strict()), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/observability/status", tags: ["agent-observability"],
   summary: "Read whether the company's agent trace export (observability to an OTLP collector or Braintrust) is configured and enabled",
   description: "Readable by the company's agents and members. Reports whether company agent trace export to an OpenTelemetry (OTLP) collector or Braintrust is configured, enabled, has saved credentials, and the result of its latest delivery test. It never returns the destination or any credential. "
@@ -13129,6 +13191,7 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/grants/installations",
   tags: ["tool-access"],
   summary: "Add an installation grant to a tool connection",
+  body: createConnectionInstallationSchema,
   responses: {
     201: r.ok(),
     400: r.badRequest,

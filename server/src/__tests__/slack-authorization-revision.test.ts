@@ -7,7 +7,13 @@ import {
   companies, connectionGrants, createDb, toolApplications, toolCatalogEntries, toolConnections,
   toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
+import { applyConnectorSkills } from "../services/connector-runtime.js";
 import { slackAuthorizationRevision } from "../services/connectors/slack-revision.js";
+import {
+  attachPaperclipSessionMetadataToSessionParams,
+  buildEffectiveRunSessionConfigMetadata,
+  resolveTaskSessionConfigFreshness,
+} from "../services/heartbeat/workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -133,7 +139,86 @@ describeDatabase("Slack authorization revision", () => {
     await db.insert(chatIdentityLinks).values({ companyId: own.company.id, endpointId: own.endpoint.id, principalId: otherPrincipal.id, paperclipUserId: otherUserId, status: "linked" });
     await db.insert(connectionGrants).values({ companyId: own.company.id, connectionId: own.connection.id, subjectUserId: otherUserId, kind: "user" });
     await db.insert(toolProfileBindings).values({ companyId: own.company.id, profileId: own.profile.id, targetType: "agent", targetId: randomUUID() });
+
+    const [otherAgent] = await db.insert(agents).values({ companyId: own.company.id, name: "Other bot agent" }).returning();
+    const [otherApp] = await db.insert(toolApplications).values({ companyId: own.company.id, name: "GitHub", type: "mcp_http" }).returning();
+    const [otherConnection] = await db.insert(toolConnections).values({ companyId: own.company.id, applicationId: otherApp.id, name: "GitHub", uid: randomUUID(), transport: "mcp_remote" }).returning();
+    const [otherProfile] = await db.insert(toolProfiles).values({ companyId: own.company.id, profileKey: `github-bot:${randomUUID()}`, name: `GitHub bot ${randomUUID()}` }).returning();
+    await db.insert(toolProfileBindings).values({ companyId: own.company.id, profileId: otherProfile.id, targetType: "agent", targetId: otherAgent.id });
+    await db.insert(toolProfileEntries).values({ companyId: own.company.id, profileId: otherProfile.id, selectorType: "connection", connectionId: otherConnection.id, effect: "include" });
+    await db.insert(toolProfileEntries).values({ companyId: own.company.id, profileId: own.profile.id, selectorType: "connection", connectionId: otherConnection.id, effect: "include" });
+    await db.insert(toolPolicies).values({ companyId: own.company.id, name: `Other policy ${randomUUID()}`, policyType: "allow", selectors: { connectionId: otherConnection.id } });
+    await db.insert(toolPolicies).values({ companyId: own.company.id, name: `Other agent policy ${randomUUID()}`, policyType: "allow", selectors: { agentId: otherAgent.id } });
+    await db.update(toolProfiles).set({ metadata: { syncedAt: "2026-12-16T04:44:29.752Z" } }).where(eq(toolProfiles.id, otherProfile.id));
+
     expect(await own.revision()).toBe(before);
+  });
+
+  it("invalidates when a company-wide profile or company-wide policy changes", async () => {
+    const own = await fixture();
+    const [companyProfile] = await db.insert(toolProfiles).values({ companyId: own.company.id, profileKey: `company-default:${randomUUID()}`, name: `Company default ${randomUUID()}` }).returning();
+    await db.insert(toolProfileBindings).values({ companyId: own.company.id, profileId: companyProfile.id, targetType: "company", targetId: own.company.id });
+    const [companyEntry] = await db.insert(toolProfileEntries).values({ companyId: own.company.id, profileId: companyProfile.id, selectorType: "connection", connectionId: own.connection.id, effect: "include" }).returning();
+    const [companyPolicy] = await db.insert(toolPolicies).values({ companyId: own.company.id, name: `Company wildcard ${randomUUID()}`, policyType: "allow", selectors: {} }).returning();
+
+    const beforeProfile = await own.revision();
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.id, companyProfile.id));
+    const afterProfile = await own.revision();
+    expect(afterProfile).not.toBe(beforeProfile);
+
+    await db.update(toolProfileEntries).set({ effect: "exclude" }).where(eq(toolProfileEntries.id, companyEntry.id));
+    const afterEntry = await own.revision();
+    expect(afterEntry).not.toBe(afterProfile);
+
+    await db.update(toolPolicies).set({ enabled: false }).where(eq(toolPolicies.id, companyPolicy.id));
+    expect(await own.revision()).not.toBe(afterEntry);
+  });
+
+  it("invalidates on empty-string or non-string policy selectors and non-connection entries carrying another connectionId", async () => {
+    const own = await fixture();
+    const [otherApp] = await db.insert(toolApplications).values({ companyId: own.company.id, name: "Other", type: "mcp_http" }).returning();
+    const [otherConnection] = await db.insert(toolConnections).values({ companyId: own.company.id, applicationId: otherApp.id, name: "Other", uid: randomUUID(), transport: "mcp_remote" }).returning();
+
+    const beforeEmptyPolicy = await own.revision();
+    const [emptyConnectionPolicy] = await db.insert(toolPolicies).values({
+      companyId: own.company.id,
+      name: `Empty selector ${randomUUID()}`,
+      policyType: "block",
+      selectors: { connectionId: "", agentIds: [own.agent.id] },
+    }).returning();
+    const afterEmptyPolicy = await own.revision();
+    expect(afterEmptyPolicy).not.toBe(beforeEmptyPolicy);
+
+    await db.update(toolPolicies).set({ enabled: false }).where(eq(toolPolicies.id, emptyConnectionPolicy.id));
+    const afterEmptyPolicyToggle = await own.revision();
+    expect(afterEmptyPolicyToggle).not.toBe(afterEmptyPolicy);
+
+    const [nonStringPolicy] = await db.insert(toolPolicies).values({
+      companyId: own.company.id,
+      name: `Array selector ${randomUUID()}`,
+      policyType: "block",
+      selectors: { connectionId: [otherConnection.id], agentId: "" },
+    }).returning();
+    const afterNonStringPolicy = await own.revision();
+    expect(afterNonStringPolicy).not.toBe(afterEmptyPolicyToggle);
+
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, nonStringPolicy.id));
+    const afterNonStringDelete = await own.revision();
+    expect(afterNonStringDelete).not.toBe(afterNonStringPolicy);
+
+    const [toolNameEntry] = await db.insert(toolProfileEntries).values({
+      companyId: own.company.id,
+      profileId: own.profile.id,
+      selectorType: "tool_name",
+      toolName: "slack.post_message",
+      connectionId: otherConnection.id,
+      effect: "include",
+    }).returning();
+    const afterToolNameInsert = await own.revision();
+    expect(afterToolNameInsert).not.toBe(afterNonStringDelete);
+
+    await db.update(toolProfileEntries).set({ effect: "exclude" }).where(eq(toolProfileEntries.id, toolNameEntry.id));
+    expect(await own.revision()).not.toBe(afterToolNameInsert);
   });
 
   it("ignores message activity that cannot change authorization", async () => {
@@ -142,6 +227,43 @@ describeDatabase("Slack authorization revision", () => {
     await db.update(chatEndpoints).set({ lastEventAt: new Date(), lastPublicationAt: new Date() }).where(eq(chatEndpoints.id, f.endpoint.id));
     await db.update(chatEndpointResources).set({ label: "Renamed channel", updatedAt: new Date() }).where(eq(chatEndpointResources.id, f.resource.id));
     expect(await f.revision()).toBe(before);
+  });
+
+  it("ignores non-authorization timestamp and metadata churn on own links, grants, profiles, entries, bindings, and policies", async () => {
+    const f = await fixture();
+    const before = await f.revision();
+    const later = new Date(Date.now() + 60_000);
+    await db.update(chatIdentityLinks).set({ updatedAt: later }).where(eq(chatIdentityLinks.id, f.link.id));
+    await db.update(connectionGrants).set({ updatedAt: later }).where(eq(connectionGrants.id, f.grant.id));
+    await db.update(toolProfiles).set({ updatedAt: later, newToolsReviewedAt: later, metadata: { syncedAt: later.toISOString() }, description: "Refreshed" }).where(eq(toolProfiles.id, f.profile.id));
+    await db.update(toolProfileEntries).set({ updatedAt: later }).where(eq(toolProfileEntries.id, f.entry.id));
+    await db.update(toolProfileBindings).set({ updatedAt: later, metadata: { note: "touched" } }).where(eq(toolProfileBindings.id, f.binding.id));
+    await db.update(toolPolicies).set({ updatedAt: later, description: "Refreshed" }).where(eq(toolPolicies.id, f.policy.id));
+    expect(await f.revision()).toBe(before);
+  });
+
+  it("invalidates when access-controlling toolProfiles.metadata fields change", async () => {
+    const f = await fixture();
+    const [appProfile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: `app:${f.connection.id}`,
+      name: `App profile ${randomUUID()}`,
+      metadata: { source: "app_gallery_finish", connectionId: f.connection.id, syncedAt: "2026-12-16T00:00:00.000Z" },
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: f.company.id,
+      profileId: appProfile.id,
+      targetType: "company",
+      targetId: f.company.id,
+    });
+    const before = await f.revision();
+    await db.update(toolProfiles).set({
+      metadata: { source: "app_gallery_finish", connectionId: f.connection.id, syncedAt: "2026-12-17T00:00:00.000Z" },
+    }).where(eq(toolProfiles.id, appProfile.id));
+    expect(await f.revision()).toBe(before);
+
+    await db.update(toolProfiles).set({ metadata: {} }).where(eq(toolProfiles.id, appProfile.id));
+    expect(await f.revision()).not.toBe(before);
   });
 
   it("is stable across timezone, physical row order, and scan plans", async () => {
@@ -209,5 +331,75 @@ describeDatabase("Slack authorization revision", () => {
     const companyId = randomUUID();
     const empty = () => slackAuthorizationRevision(db, companyId, randomUUID(), randomUUID(), randomUUID(), randomUUID());
     expect(await empty()).toBe(await empty());
+  });
+
+  it("preserves warm session configFreshness across unrelated bot profile churn and resets on own authorization change", async () => {
+    const own = await fixture();
+    const buildMetadata = async () => {
+      const authRev = await own.revision();
+      const connectorConfig = await applyConnectorSkills(
+        { provider: "codex", model: "gpt-5.4", lifecycleMode: "warm", idleTimeoutMs: 300_000 },
+        [],
+        [{
+          key: "slack",
+          label: "Slack",
+          skillKey: "paperclipai/paperclip/slack",
+          tools: [{ name: "slack.post_message", description: "Post message", inputSchema: { type: "object" } }],
+          resources: [{
+            id: own.endpoint.id,
+            connectionId: own.connection.id,
+            label: "Slack",
+            metadata: { authorizationRevision: authRev },
+          }],
+        }],
+      );
+      return buildEffectiveRunSessionConfigMetadata({
+        adapterType: "paperclip_runner",
+        effectiveAdapterConfig: connectorConfig,
+        agentRuntimeConfig: {},
+        issueOverrides: null,
+        workspaceConfig: null,
+        environment: null,
+        environmentEnv: null,
+        projectEnv: null,
+        routineEnv: null,
+        runtimeSkills: connectorConfig.paperclipRuntimeSkills,
+      });
+    };
+
+    const t1 = await buildMetadata();
+    const storedTaskSessionParams = attachPaperclipSessionMetadataToSessionParams(
+      { sessionId: randomUUID() },
+      "gpt-5.4",
+      t1,
+    );
+
+    const [otherAgent] = await db.insert(agents).values({ companyId: own.company.id, name: "GitHub Bot" }).returning();
+    const [otherApp] = await db.insert(toolApplications).values({ companyId: own.company.id, name: "GitHub", type: "mcp_http" }).returning();
+    const [otherConnection] = await db.insert(toolConnections).values({ companyId: own.company.id, applicationId: otherApp.id, name: "GitHub", uid: randomUUID(), transport: "mcp_remote" }).returning();
+    const [otherProfile] = await db.insert(toolProfiles).values({ companyId: own.company.id, profileKey: `github-bot:${randomUUID()}`, name: `GitHub ${randomUUID()}` }).returning();
+    await db.insert(toolProfileBindings).values({ companyId: own.company.id, profileId: otherProfile.id, targetType: "agent", targetId: otherAgent.id });
+    await db.insert(toolProfileEntries).values({ companyId: own.company.id, profileId: otherProfile.id, selectorType: "connection", connectionId: otherConnection.id, effect: "include" });
+
+    const t2 = await buildMetadata();
+    const t2Freshness = resolveTaskSessionConfigFreshness({
+      hasTaskSession: true,
+      configuredModel: "gpt-5.4",
+      taskSessionParams: storedTaskSessionParams,
+      configMetadata: t2,
+    });
+    expect(t2Freshness.reset).toBe(false);
+    expect(t2Freshness.changedCategories).toEqual([]);
+
+    await db.update(toolProfileEntries).set({ effect: "exclude" }).where(eq(toolProfileEntries.id, own.entry.id));
+    const t3 = await buildMetadata();
+    const t3Freshness = resolveTaskSessionConfigFreshness({
+      hasTaskSession: true,
+      configuredModel: "gpt-5.4",
+      taskSessionParams: storedTaskSessionParams,
+      configMetadata: t3,
+    });
+    expect(t3Freshness.reset).toBe(true);
+    expect(t3Freshness.changedCategories).toEqual(["adapterConfig", "runtimeSkills"]);
   });
 });

@@ -1,5 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Database, Kanban, Lock } from "lucide-react";
 import {
   deriveRecordDatabaseFolders,
@@ -13,10 +19,14 @@ import {
   type UpdateRecordDatabaseDto,
   type UpdateRecordViewDto,
 } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { recordsApi } from "@/api/records";
+import {
+  recordAgentsDirectoryQueryOptions,
+  recordDatabaseQueryOptions,
+  recordMembersDirectoryQueryOptions,
+  recordsDatabasesQueryOptions,
+} from "./records/records-queries";
 import { EmptyState } from "@/components/EmptyState";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -28,7 +38,9 @@ import {
   buildMarkdownMentionOptions,
 } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
-import { useNavigate, useSearchParams } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { cn } from "@/lib/utils";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import {
@@ -44,14 +56,35 @@ import {
 import { RecordTableView } from "@/components/records/RecordTableView";
 import { RecordViewSettingsPopover } from "@/components/records/RecordViewSettingsPopover";
 import {
+  RECORD_URL_FILTER_OVERRIDE_PARAM,
+  RECORD_URL_FILTER_PARAM,
   buildRecordBreadcrumbs,
+  getRecordRelationItems,
+  isRecordUuidLike,
+  mergeRecordFilterClauses,
   normalizeRecordViewSettings,
+  parseRecordFiltersFromSearchParams,
   persistLastRecordDatabaseView,
   readLastRecordDatabaseView,
+  recordFilterClauseKey,
   resolveRecordDatabaseView,
   resolveVisibleColumnsForView,
-  type ResolvedRecordDatabaseView,
+  serializeRecordFilterClause,
 } from "@/components/records/record-utils";
+
+const RECORD_SEARCH_DEBOUNCE_MS = 180;
+const EMPTY_FILTERS: RecordFilterClause[] = [];
+const DEFAULT_SORTS: RecordSortClause[] = [{ field: "position", direction: "asc" }];
+
+interface LocalViewOverrides {
+  scopeKey: string;
+  layout?: RecordViewLayout;
+  filters?: RecordFilterClause[];
+  sorts?: RecordSortClause[];
+  boardGroupColOverride?: string;
+  visibleColumnIds?: string[] | null;
+  settings?: RecordViewSettings;
+}
 
 export interface RecordDatabaseDetailProps {
   databasePath: string;
@@ -62,25 +95,19 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const selectedRecordId = searchParams.get("record");
   const urlViewParam = searchParams.get("view");
-  const lastAppliedViewRef = useRef<{ databaseId: string; viewToken: string } | null>(null);
-
-  const [activeViewId, setActiveViewId] = useState<string>("__default__");
-  const [fallbackLayout, setFallbackLayout] = useState<RecordViewLayout>("table");
-  const [boardGroupColOverride, setBoardGroupColOverride] = useState<string>("");
-  const [localVisibleColumnIds, setLocalVisibleColumnIds] = useState<
-    string[] | null | undefined
-  >(undefined);
-  const [localViewSettings, setLocalViewSettings] = useState<RecordViewSettings>({});
+  const [pendingUrlView, setPendingUrlView] = useState<{
+    databaseId: string;
+    viewToken: string;
+  } | null>(null);
+  const [localOverrides, setLocalOverrides] = useState<LocalViewOverrides | null>(null);
 
   const [search, setSearch] = useState("");
-  const [filters, setFilters] = useState<RecordFilterClause[]>([]);
-  const [sorts, setSorts] = useState<RecordSortClause[]>([
-    { field: "position", direction: "asc" },
-  ]);
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [sortPopoverOpen, setSortPopoverOpen] = useState(false);
 
@@ -89,30 +116,36 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const [addViewOpen, setAddViewOpen] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
-  const databaseQuery = useQuery({
-    queryKey: queryKeys.records.database(selectedCompanyId ?? "", databasePath),
-    queryFn: () => recordsApi.getDatabase(selectedCompanyId!, databasePath),
-    enabled: Boolean(selectedCompanyId && databasePath),
-  });
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, RECORD_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const databaseQuery = useQuery(
+    recordDatabaseQueryOptions(selectedCompanyId, databasePath),
+  );
   const dbQueryView = useQueryView(databaseQuery);
 
-  const allDatabasesQuery = useQuery({
-    queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
-    queryFn: () => recordsApi.listDatabases(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const allDatabasesQuery = useQuery(
+    recordsDatabasesQueryOptions(selectedCompanyId, {
+      enabled: editDatabaseOpen,
+    }),
+  );
 
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const agentsQuery = useQuery(
+    recordAgentsDirectoryQueryOptions(selectedCompanyId),
+  );
 
-  const membersQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId ?? "__none__"),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const membersQuery = useQuery(
+    recordMembersDirectoryQueryOptions(selectedCompanyId),
+  );
 
   const agentLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -158,12 +191,17 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const savedViews = database?.views ?? [];
 
   const syncViewInUrl = useCallback(
-    (viewToken: string, replace: boolean) => {
+    (viewToken: string, replace: boolean, clearFilterOverride = false) => {
       setSearchParams(
         (prev) => {
-          if (prev.get("view") === viewToken) return prev;
+          const hasOverrideToClear =
+            clearFilterOverride && prev.has(RECORD_URL_FILTER_OVERRIDE_PARAM);
+          if (prev.get("view") === viewToken && !hasOverrideToClear) return prev;
           const next = new URLSearchParams(prev);
           next.set("view", viewToken);
+          if (clearFilterOverride) {
+            next.delete(RECORD_URL_FILTER_OVERRIDE_PARAM);
+          }
           return next;
         },
         { replace },
@@ -172,77 +210,165 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [setSearchParams],
   );
 
-  const applyResolvedView = useCallback(
+  const selectViewToken = useCallback(
     (
       databaseId: string,
-      resolved: ResolvedRecordDatabaseView,
-      options?: { replaceUrl?: boolean; skipUrlSync?: boolean },
+      viewToken: string,
+      options?: { replaceUrl?: boolean; nextOverrides?: LocalViewOverrides | null },
     ) => {
-      lastAppliedViewRef.current = { databaseId, viewToken: resolved.token };
-      if (resolved.kind === "saved") {
-        const { view } = resolved;
-        setActiveViewId(view.id);
-        setFallbackLayout(view.layout);
-        setFilters(view.filters ?? []);
-        setSorts(
-          view.sorts && view.sorts.length > 0
-            ? view.sorts
-            : [{ field: "position", direction: "asc" }],
-        );
-        setBoardGroupColOverride(view.groupByColumnId ?? "");
-        setLocalVisibleColumnIds(view.visibleColumnIds);
-        setLocalViewSettings(view.settings ?? {});
+      setLocalOverrides(options?.nextOverrides ?? null);
+      if (urlViewParam !== viewToken) {
+        setPendingUrlView({ databaseId, viewToken });
       } else {
-        setActiveViewId(`__${resolved.layout}__`);
-        setFallbackLayout(resolved.layout);
-        setFilters([]);
-        setSorts([{ field: "position", direction: "asc" }]);
-        setBoardGroupColOverride("");
-        setLocalVisibleColumnIds(null);
-        setLocalViewSettings({});
+        setPendingUrlView(null);
       }
-      persistLastRecordDatabaseView(databaseId, resolved.token);
-      if (!options?.skipUrlSync) {
-        syncViewInUrl(resolved.token, options?.replaceUrl ?? true);
-      }
+      persistLastRecordDatabaseView(databaseId, viewToken);
+      syncViewInUrl(viewToken, options?.replaceUrl ?? false, true);
     },
-    [syncViewInUrl],
+    [syncViewInUrl, urlViewParam],
   );
 
-  useEffect(() => {
-    if (!database) return;
-    const resolved = resolveRecordDatabaseView({
-      urlViewParam,
+  const isPendingUrlViewForDatabase = Boolean(
+    database &&
+      pendingUrlView &&
+      pendingUrlView.databaseId === database.id &&
+      urlViewParam !== pendingUrlView.viewToken,
+  );
+  const effectiveUrlViewParam = isPendingUrlViewForDatabase
+    ? pendingUrlView!.viewToken
+    : urlViewParam;
+
+  const resolvedView = useMemo(() => {
+    if (!database) return null;
+    return resolveRecordDatabaseView({
+      urlViewParam: effectiveUrlViewParam,
       storedViewToken: readLastRecordDatabaseView(database.id),
       savedViews,
     });
-    const last = lastAppliedViewRef.current;
-    if (last && last.databaseId === database.id && last.viewToken === resolved.token) {
-      if (urlViewParam !== resolved.token) {
-        syncViewInUrl(resolved.token, true);
+  }, [database, effectiveUrlViewParam, savedViews]);
+
+  useEffect(() => {
+    if (!database) return;
+    if (pendingUrlView) {
+      if (pendingUrlView.databaseId !== database.id || urlViewParam === pendingUrlView.viewToken) {
+        setPendingUrlView(null);
       }
       return;
     }
-    applyResolvedView(database.id, resolved, {
-      replaceUrl: true,
-      skipUrlSync: urlViewParam === resolved.token,
-    });
-  }, [applyResolvedView, database, savedViews, syncViewInUrl, urlViewParam]);
+    if (!resolvedView) return;
+    persistLastRecordDatabaseView(database.id, resolvedView.token);
+    if (urlViewParam !== resolvedView.token) {
+      syncViewInUrl(resolvedView.token, true);
+    }
+  }, [database, pendingUrlView, resolvedView, syncViewInUrl, urlViewParam]);
 
-  const activeSavedView = useMemo(
-    () => savedViews.find((v) => v.id === activeViewId) ?? null,
-    [activeViewId, savedViews],
+  const currentViewScopeKey =
+    database && resolvedView ? `${database.id}:${resolvedView.token}` : null;
+  const activeOverrides =
+    localOverrides && localOverrides.scopeKey === currentViewScopeKey
+      ? localOverrides
+      : null;
+
+  const patchLocalOverrides = useCallback(
+    (patch: Partial<Omit<LocalViewOverrides, "scopeKey">>) => {
+      if (!currentViewScopeKey) return;
+      setLocalOverrides((prev) => {
+        const current = prev && prev.scopeKey === currentViewScopeKey ? prev : null;
+        return {
+          ...(current ?? { scopeKey: currentViewScopeKey }),
+          ...patch,
+          scopeKey: currentViewScopeKey,
+        };
+      });
+    },
+    [currentViewScopeKey],
   );
 
-  const currentLayout: RecordViewLayout = fallbackLayout;
+  const activeSavedView = resolvedView?.kind === "saved" ? resolvedView.view : null;
+
+  const currentLayout: RecordViewLayout =
+    activeOverrides?.layout ??
+    (resolvedView?.kind === "saved"
+      ? resolvedView.view.layout
+      : (resolvedView?.layout ?? "table"));
+
+  const baseFilters = useMemo(
+    () =>
+      activeOverrides?.filters ??
+      (activeSavedView?.filters && activeSavedView.filters.length > 0
+        ? activeSavedView.filters
+        : EMPTY_FILTERS),
+    [activeOverrides?.filters, activeSavedView?.filters],
+  );
+
+  const urlFilterOverride = searchParams.get(RECORD_URL_FILTER_OVERRIDE_PARAM) === "1";
+
+  const urlFilters = useMemo(
+    () =>
+      parseRecordFiltersFromSearchParams(
+        searchParams,
+        database ? activeColumns : undefined,
+      ),
+    [activeColumns, database, searchParams],
+  );
+
+  const filters = useMemo(
+    () =>
+      urlFilterOverride
+        ? urlFilters
+        : mergeRecordFilterClauses(baseFilters, urlFilters, activeColumns),
+    [activeColumns, baseFilters, urlFilterOverride, urlFilters],
+  );
+
+  const syncFiltersInUrl = useCallback(
+    (
+      nextUrlFilters: readonly RecordFilterClause[],
+      options?: { replace?: boolean; overrideBaseFilters?: boolean },
+    ) => {
+      const replace = options?.replace ?? false;
+      const overrideBaseFilters = options?.overrideBaseFilters ?? false;
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete(RECORD_URL_FILTER_PARAM);
+          for (const clause of nextUrlFilters) {
+            next.append(
+              RECORD_URL_FILTER_PARAM,
+              serializeRecordFilterClause(clause),
+            );
+          }
+          if (overrideBaseFilters) {
+            next.set(RECORD_URL_FILTER_OVERRIDE_PARAM, "1");
+          } else {
+            next.delete(RECORD_URL_FILTER_OVERRIDE_PARAM);
+          }
+          return next.toString() === prev.toString() ? prev : next;
+        },
+        { replace },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const sorts = useMemo(
+    () =>
+      activeOverrides?.sorts ??
+      (activeSavedView?.sorts && activeSavedView.sorts.length > 0
+        ? activeSavedView.sorts
+        : DEFAULT_SORTS),
+    [activeOverrides?.sorts, activeSavedView?.sorts],
+  );
+
+  const boardGroupColOverride =
+    activeOverrides?.boardGroupColOverride ?? (activeSavedView?.groupByColumnId ?? "");
 
   const effectiveViewSettings = useMemo(
     () =>
       normalizeRecordViewSettings({
         ...(activeSavedView?.settings ?? {}),
-        ...localViewSettings,
+        ...(activeOverrides?.settings ?? {}),
       }),
-    [activeSavedView?.settings, localViewSettings],
+    [activeOverrides?.settings, activeSavedView?.settings],
   );
 
   const activeBoardGroupColumn = useMemo(() => {
@@ -264,9 +390,9 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   }, [activeSavedView?.groupByColumnId, boardGroupColOverride, groupableColumns]);
 
   const effectiveVisibleColumnIds =
-    localVisibleColumnIds !== undefined
-      ? localVisibleColumnIds
-      : activeSavedView?.visibleColumnIds;
+    activeOverrides?.visibleColumnIds !== undefined
+      ? activeOverrides.visibleColumnIds
+      : (activeSavedView?.visibleColumnIds ?? null);
 
   const visibleColumns = useMemo(
     () =>
@@ -289,14 +415,16 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const queryPayload = useMemo(
     () => ({
-      search: search.trim() || undefined,
+      search: debouncedSearch || undefined,
       filters: [...filters],
       sorts: [...sorts],
       includeBody: includeBodyForPreview || undefined,
       limit: 100,
     }),
-    [filters, includeBodyForPreview, search, sorts],
+    [debouncedSearch, filters, includeBodyForPreview, sorts],
   );
+
+  const isViewReady = Boolean(database && resolvedView);
 
   const recordsQuery = useInfiniteQuery({
     queryKey: queryKeys.records.query(
@@ -305,13 +433,20 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       queryPayload,
     ),
     initialPageParam: null as string | null,
-    queryFn: ({ pageParam }) =>
-      recordsApi.queryRecords(selectedCompanyId!, databasePath, {
-        ...queryPayload,
-        cursor: pageParam,
-      }),
+    queryFn: ({ pageParam, signal }) =>
+      recordsApi.queryRecords(
+        selectedCompanyId!,
+        databasePath,
+        {
+          ...queryPayload,
+          cursor: pageParam,
+        },
+        { signal },
+      ),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    enabled: Boolean(selectedCompanyId && database),
+    enabled: Boolean(selectedCompanyId && isViewReady),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const recordsQueryView = useQueryView(recordsQuery);
 
@@ -330,6 +465,88 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     }
     return out;
   }, [recordsQuery.data?.pages]);
+
+  const routeFilterValueLabels = (
+    location.state as { filterValueLabels?: Record<string, string> } | null
+  )?.filterValueLabels;
+
+  const relationFilterIds = useMemo(() => {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const clause of filters) {
+      const col = activeColumns.find(
+        (c) =>
+          c.id === clause.field ||
+          c.key.toLowerCase() === clause.field.toLowerCase(),
+      );
+      if (col?.kind !== "relation") continue;
+      const values = Array.isArray(clause.value)
+        ? clause.value
+        : clause.value !== undefined && clause.value !== null
+          ? [clause.value]
+          : [];
+      for (const raw of values) {
+        const str = String(raw).trim();
+        if (!str || seen.has(str) || !isRecordUuidLike(str)) continue;
+        seen.add(str);
+        ids.push(str);
+      }
+    }
+    return ids;
+  }, [activeColumns, filters]);
+
+  const hydratedRelationLabels = useMemo(() => {
+    const map = new Map<string, string>();
+    if (routeFilterValueLabels) {
+      for (const [id, label] of Object.entries(routeFilterValueLabels)) {
+        if (label) map.set(id, label);
+      }
+    }
+    if (relationFilterIds.length === 0) return map;
+    const relationCols = activeColumns.filter((c) => c.kind === "relation");
+    for (const rec of combinedRecords) {
+      for (const col of relationCols) {
+        for (const item of getRecordRelationItems(rec, col)) {
+          if (item.id && item.title && !item.redacted && !map.has(item.id)) {
+            map.set(item.id, item.title);
+          }
+        }
+      }
+    }
+    return map;
+  }, [activeColumns, combinedRecords, relationFilterIds.length, routeFilterValueLabels]);
+
+  const unresolvedRelationIds = useMemo(
+    () => relationFilterIds.filter((id) => !hydratedRelationLabels.has(id)),
+    [hydratedRelationLabels, relationFilterIds],
+  );
+
+  const fetchedRelationLabelSignature = useQueries({
+    queries: unresolvedRelationIds.map((id) => ({
+      queryKey: queryKeys.records.detail(selectedCompanyId ?? "", id),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        recordsApi.getRecord(selectedCompanyId!, id, { signal }),
+      enabled: Boolean(selectedCompanyId && isViewReady && !recordsQuery.isLoading),
+      staleTime: 5 * 60_000,
+    })),
+    combine: (results) => {
+      const pairs: [string, string][] = [];
+      for (let i = 0; i < unresolvedRelationIds.length; i += 1) {
+        const title = results[i]?.data?.title;
+        if (title) pairs.push([unresolvedRelationIds[i]!, title]);
+      }
+      return pairs.length === 0 ? "" : JSON.stringify(pairs);
+    },
+  });
+
+  const relationFilterLabels = useMemo(() => {
+    if (!fetchedRelationLabelSignature) return hydratedRelationLabels;
+    const map = new Map(hydratedRelationLabels);
+    for (const [id, title] of JSON.parse(fetchedRelationLabelSignature) as [string, string][]) {
+      map.set(id, title);
+    }
+    return map;
+  }, [fetchedRelationLabelSignature, hydratedRelationLabels]);
 
   const breadcrumbs = useMemo(
     () =>
@@ -394,16 +611,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       setAddViewOpen(false);
       await invalidateDatabaseAndRecords();
       if (database) {
-        applyResolvedView(
-          database.id,
-          { kind: "saved", view, token: view.id },
-          { replaceUrl: true },
-        );
-      } else {
-        setActiveViewId(view.id);
-        setFallbackLayout(view.layout);
-        setLocalVisibleColumnIds(view.visibleColumnIds);
-        setLocalViewSettings(view.settings ?? {});
+        selectViewToken(database.id, view.id, { replaceUrl: true });
       }
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -431,12 +639,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           storedViewToken: null,
           savedViews: remainingViews,
         });
-        applyResolvedView(database.id, fallbackView, { replaceUrl: true });
-      } else {
-        setActiveViewId("__table__");
-        setFallbackLayout("table");
-        setLocalVisibleColumnIds(null);
-        setLocalViewSettings({});
+        selectViewToken(database.id, fallbackView.token, { replaceUrl: true });
       }
       await invalidateDatabaseAndRecords();
     },
@@ -609,7 +812,28 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const handleFiltersChange = useCallback(
     (nextFilters: RecordFilterClause[]) => {
-      setFilters(nextFilters);
+      if (urlFilters.length > 0 || urlFilterOverride) {
+        const nextKeys = new Set(
+          nextFilters.map((clause) => recordFilterClauseKey(clause, activeColumns)),
+        );
+        const allBasePresent = baseFilters.every((clause) =>
+          nextKeys.has(recordFilterClauseKey(clause, activeColumns)),
+        );
+        if (!allBasePresent && baseFilters.length > 0) {
+          syncFiltersInUrl(nextFilters, { overrideBaseFilters: true });
+          return;
+        }
+        const baseKeys = new Set(
+          baseFilters.map((clause) => recordFilterClauseKey(clause, activeColumns)),
+        );
+        const nextUrlFilters = nextFilters.filter(
+          (clause) => !baseKeys.has(recordFilterClauseKey(clause, activeColumns)),
+        );
+        syncFiltersInUrl(nextUrlFilters, { overrideBaseFilters: false });
+        return;
+      }
+
+      patchLocalOverrides({ filters: nextFilters });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -617,12 +841,22 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [
+      activeColumns,
+      activeSavedView,
+      baseFilters,
+      canManageSchema,
+      patchLocalOverrides,
+      syncFiltersInUrl,
+      updateViewMutation,
+      urlFilterOverride,
+      urlFilters.length,
+    ],
   );
 
   const handleSortsChange = useCallback(
     (nextSorts: RecordSortClause[]) => {
-      setSorts(nextSorts);
+      patchLocalOverrides({ sorts: nextSorts });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -630,27 +864,25 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   const handleSortColumn = useCallback(
     (field: string, explicitDirection?: "asc" | "desc") => {
-      setSorts((prev) => {
-        const nextSorts: RecordSortClause[] = explicitDirection
-          ? [{ field, direction: explicitDirection }]
-          : prev[0]?.field === field
-            ? [{ field, direction: prev[0].direction === "asc" ? "desc" : "asc" }]
-            : [{ field, direction: "asc" }];
-        if (activeSavedView && canManageSchema) {
-          updateViewMutation.mutate({
-            viewId: activeSavedView.id,
-            dto: { sorts: nextSorts },
-          });
-        }
-        return nextSorts;
-      });
+      const nextSorts: RecordSortClause[] = explicitDirection
+        ? [{ field, direction: explicitDirection }]
+        : sorts[0]?.field === field
+          ? [{ field, direction: sorts[0].direction === "asc" ? "desc" : "asc" }]
+          : [{ field, direction: "asc" }];
+      patchLocalOverrides({ sorts: nextSorts });
+      if (activeSavedView && canManageSchema) {
+        updateViewMutation.mutate({
+          viewId: activeSavedView.id,
+          dto: { sorts: nextSorts },
+        });
+      }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, sorts, updateViewMutation],
   );
 
   const handleChangeLayout = useCallback(
@@ -660,10 +892,10 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           ? (activeBoardGroupColumn?.id ?? groupableColumns[0]?.id ?? null)
           : null;
       if (activeSavedView) {
-        setFallbackLayout(nextLayout);
-        if (nextLayout === "board" && groupId) {
-          setBoardGroupColOverride(groupId);
-        }
+        patchLocalOverrides({
+          layout: nextLayout,
+          ...(nextLayout === "board" && groupId ? { boardGroupColOverride: groupId } : {}),
+        });
         if (canManageSchema) {
           updateViewMutation.mutate({
             viewId: activeSavedView.id,
@@ -675,31 +907,39 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         }
         return;
       }
-      setActiveViewId(`__${nextLayout}__`);
-      setFallbackLayout(nextLayout);
-      if (nextLayout === "board" && groupId) {
-        setBoardGroupColOverride(groupId);
-      }
       if (database) {
-        lastAppliedViewRef.current = { databaseId: database.id, viewToken: nextLayout };
-        persistLastRecordDatabaseView(database.id, nextLayout);
-        syncViewInUrl(nextLayout, false);
+        const nextScopeKey = `${database.id}:${nextLayout}`;
+        const carriedOverrides: LocalViewOverrides | null =
+          activeOverrides || (nextLayout === "board" && groupId)
+            ? {
+                ...(activeOverrides ?? {}),
+                scopeKey: nextScopeKey,
+                layout: undefined,
+                ...(nextLayout === "board" && groupId ? { boardGroupColOverride: groupId } : {}),
+              }
+            : null;
+        selectViewToken(database.id, nextLayout, {
+          replaceUrl: false,
+          nextOverrides: carriedOverrides,
+        });
       }
     },
     [
       activeBoardGroupColumn?.id,
+      activeOverrides,
       activeSavedView,
       canManageSchema,
       database,
       groupableColumns,
-      syncViewInUrl,
+      patchLocalOverrides,
+      selectViewToken,
       updateViewMutation,
     ],
   );
 
   const handleChangeGroupByColumn = useCallback(
     (columnId: string) => {
-      setBoardGroupColOverride(columnId);
+      patchLocalOverrides({ boardGroupColOverride: columnId });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -707,12 +947,12 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   const handleChangeVisibleColumnIds = useCallback(
     (nextColumnIds: string[]) => {
-      setLocalVisibleColumnIds(nextColumnIds);
+      patchLocalOverrides({ visibleColumnIds: nextColumnIds });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -720,13 +960,17 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   const handleUpdateViewSettings = useCallback(
     (patch: Partial<RecordViewSettings>) => {
-      const merged = { ...(activeSavedView?.settings ?? {}), ...localViewSettings, ...patch };
-      setLocalViewSettings(merged);
+      const merged = {
+        ...(activeSavedView?.settings ?? {}),
+        ...(activeOverrides?.settings ?? {}),
+        ...patch,
+      };
+      patchLocalOverrides({ settings: merged });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -734,7 +978,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, localViewSettings, updateViewMutation],
+    [activeOverrides?.settings, activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   if (databaseQuery.isLoading || dbQueryView.kind === "reconnecting") {
@@ -776,7 +1020,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   );
 
   return (
-    <div className="space-y-2.5 pb-16 md:pb-8">
+    <div className={cn("space-y-2.5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
       {effectiveViewSettings.showDatabaseTitle ? (
         <div className="space-y-1">
           <h1 className="inline-flex items-center gap-2 text-2xl font-semibold tracking-tight text-foreground">
@@ -810,18 +1054,10 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           currentLayout={currentLayout}
           canManageSchema={canManageSchema}
           onSelectSavedView={(view) => {
-            applyResolvedView(
-              database.id,
-              { kind: "saved", view, token: view.id },
-              { replaceUrl: false },
-            );
+            selectViewToken(database.id, view.id, { replaceUrl: false });
           }}
           onSelectFallbackLayout={(layout) => {
-            applyResolvedView(
-              database.id,
-              { kind: "fallback", layout, token: layout },
-              { replaceUrl: false },
-            );
+            selectViewToken(database.id, layout, { replaceUrl: false });
           }}
           onAddView={() => {
             setMutationError(null);
@@ -927,9 +1163,12 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         columns={activeColumns}
         filters={filters}
         onFiltersChange={handleFiltersChange}
+        userLabels={userLabels}
+        agentLabels={agentLabels}
+        relationLabels={relationFilterLabels}
       />
 
-      {recordsQuery.isLoading ? (
+      {!isViewReady || recordsQuery.isLoading ? (
         <Skeleton className="h-64 w-full" />
       ) : recordsQueryView.kind === "error" ? (
         <QueryErrorState
@@ -972,7 +1211,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         )
       ) : combinedRecords.length === 0 ? (
         <div className="rounded-lg border border-border bg-card py-8">
-          {search.trim() || filters.length > 0 ? (
+          {debouncedSearch || filters.length > 0 ? (
             <EmptyState
               icon={Database}
               title="No matching records"

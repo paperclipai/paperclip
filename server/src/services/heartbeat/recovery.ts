@@ -180,6 +180,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   timerClaimWasFirstHeartbeat: HeartbeatRetries["timerClaimWasFirstHeartbeat"];
   executeRun: (runId: string, options?: {
     nativeLeaseOwner?: string;
+    nativeResumeClaim?: { leaseOwner: string; attempt: number };
     nativeRestartRecovery?: NativeRestartRecoveryClaim;
     portablePreparationLeaseId?: string;
     onNativeExecutionLeaseAcquired?: () => Promise<void>;
@@ -2123,7 +2124,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         await (async () => {
           await acknowledgeRemoteStop(lease.heartbeatRunId!, lease.companyId);
           const run = await getRun(lease.heartbeatRunId!);
-          if (run) await resumeRemoteStopComments(run);
+          if (run) {
+            await resumeRemoteStopComments(run);
+            await startNextQueuedRunForAgent(run.agentId);
+          }
         })().catch(() => logger.warn({ leaseId: lease.id }, "could not reconsider messages after cleanup retry"));
       }
     }
@@ -2437,6 +2441,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             dispatch: (claim) => {
               const execution = executeRun(claim.runId, {
                 nativeLeaseOwner: claim.leaseOwner,
+                nativeResumeClaim: { leaseOwner: claim.leaseOwner, attempt: claim.attempt },
               }).catch((error) => {
                 logger.error(
                   { err: error, runId: claim.runId },

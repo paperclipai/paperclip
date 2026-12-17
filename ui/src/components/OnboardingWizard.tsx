@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { ModelSourceMark } from "./onboarding/ModelSourceMark";
 import { selectOnboardingModel } from "../lib/onboarding-model-selection";
 import { useQueryView } from "@/components/QueryView";
@@ -97,6 +98,7 @@ import {
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "../hooks/useCloudHarnessPolicy";
 import {
+  AGENT_ARC_STEP_LABELS,
   AGENT_ARC_WIZARD_STEPS,
   ONBOARDING_STEP_LABELS,
   ONBOARDING_WIZARD_STEPS,
@@ -128,7 +130,15 @@ import {
   useOnboardingAnalytics,
   type OnboardingAnalyticsOutcome,
 } from "@/lib/analytics/onboarding-analytics";
+import { useFeatureFlag } from "@/lib/analytics/use-feature-flag";
 import { ArrowRight, Check, Loader2, Sparkles } from "lucide-react";
+
+/** PostHog Experiment flag key for the onboarding step 2 ("Connect a model") heading copy test. */
+export const ONBOARDING_CONNECT_MODEL_HEADING_FLAG = "onboarding-connect-model-heading";
+
+export function connectModelHeadingForVariant(variant: string): string {
+  return variant === "test" ? "Give your Agent a Brain" : "Connect a model";
+}
 
 // Keep exact step numbers (1, 3, 4, 5) to preserve telemetry WIZARD_STEPS and saved localStorage drafts.
 type Step = 1 | 3 | 4 | 5;
@@ -424,6 +434,29 @@ function OnboardingWizardInner({
   const existingCompanyId = effectiveOnboardingOptions.companyId;
 
   const [step, setStep] = useState<Step>((saved?.step as Step) ?? initialStep);
+  const connectModelHeadingVariant = useFeatureFlag(
+    ONBOARDING_CONNECT_MODEL_HEADING_FLAG,
+    "control",
+    { trackExposure: effectiveOnboardingOpen && step === 4 },
+  );
+  const connectModelHeading = connectModelHeadingForVariant(connectModelHeadingVariant);
+  const onboardingStepLabels = useMemo(
+    () => [
+      ONBOARDING_STEP_LABELS[0],
+      ONBOARDING_STEP_LABELS[1],
+      connectModelHeading,
+      ONBOARDING_STEP_LABELS[3],
+    ] as const,
+    [connectModelHeading],
+  );
+  const agentArcStepLabels = useMemo(
+    () => [
+      AGENT_ARC_STEP_LABELS[0],
+      connectModelHeading,
+      AGENT_ARC_STEP_LABELS[2],
+    ] as const,
+    [connectModelHeading],
+  );
   // The step this run *entered* on, which bounds how far back it can walk.
   // Captured once, when the wizard opens, for the same reason the step itself
   // is: it derives from queries, so a live read would move the floor under a
@@ -944,8 +977,7 @@ function OnboardingWizardInner({
     experimentalSettingsForLogin?.enableManagedSandboxOnly,
   ]);
   const resolvedLoginEnvironmentId = loginEnvironmentResolution.environmentId;
-  const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady
-    && !loginEnvironmentsFetching && !loginSettingsFetching && !loginPolicyFetching;
+  const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady;
   const runnerDiscovery = useQuery({
     queryKey: queryKeys.adapters.availability(createdCompanyId, resolvedLoginEnvironmentId),
     queryFn: () => adaptersApi.list({ companyId: createdCompanyId!, environmentId: resolvedLoginEnvironmentId }),
@@ -961,7 +993,7 @@ function OnboardingWizardInner({
     : runner;
   const runnerDiscoveryReady = !needsRunnerDiscovery
     || (loginEnvironmentSettingsReady
-      && runnerDiscovery.isSuccess && !runnerDiscovery.isFetching && resolvedRunner !== undefined);
+      && runnerDiscovery.isSuccess && resolvedRunner !== undefined);
   const runnerDiscoveryError = needsRunnerDiscovery && (loginEnvironmentsFailed || loginSettingsFailed || loginPolicyFailed)
     ? "Could not load execution environment settings. Retry setup."
     : needsRunnerDiscovery && (runnerDiscoveryView.kind === "error")
@@ -2342,7 +2374,7 @@ function OnboardingWizardInner({
                   labels={
                     isFreeInferenceOnboarding
                       ? (["Name your organization", "Create your first agent"] as const)
-                      : ONBOARDING_STEP_LABELS
+                      : onboardingStepLabels
                   }
                   canJumpToStep={(target) => {
                     const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
@@ -2365,6 +2397,7 @@ function OnboardingWizardInner({
               {showsAgentArcStepper && !isFreeInferenceOnboarding && (
                 <Stepper
                   step={agentArcStepFor(step)!}
+                  labels={agentArcStepLabels}
                   canJumpToStep={(target) =>
                     canJumpToOnboardingStep({
                       targetStep: AGENT_ARC_WIZARD_STEPS[target - 1]!,
@@ -2438,7 +2471,7 @@ function OnboardingWizardInner({
                             : step === 3
                               ? "Create your first agent"
                               : step === 4
-                                ? "Connect a model"
+                                ? connectModelHeading
                                 : "Let's get started..."}
                         </motion.span>
                       }
@@ -2905,8 +2938,8 @@ function OnboardingWizardInner({
                             ) : null}
 
                             {shouldSuggestUnsetAnthropicApiKey && (
-                              <div className="rounded-md border border-amber-300/60 bg-amber-50/40 px-2.5 py-2 space-y-2">
-                                <p className="text-(length:--text-micro) text-amber-900/90 leading-relaxed">
+                              <div className={`rounded-md border ${uiStyle("border-amber-300/60 bg-amber-50/40", "border-warning/30 bg-warning-surface")} px-2.5 py-2 space-y-2`}>
+                                <p className={`text-(length:--text-micro) ${uiStyle("text-amber-900/90", "text-warning")} leading-relaxed`}>
                                   Claude failed while{" "}
                                   <span className="font-mono">ANTHROPIC_API_KEY</span>{" "}
                                   is set. You can clear it in this adapter config and retry the probe.
@@ -3085,10 +3118,10 @@ function AdapterEnvironmentResult({
       : "Failed";
   const statusClass =
     result.status === "pass"
-      ? "text-green-700 dark:text-green-300 border-green-300 dark:border-green-500/40 bg-green-50 dark:bg-green-500/10"
+      ? uiStyle("text-green-700 dark:text-green-300 border-green-300 dark:border-green-500/40 bg-green-50 dark:bg-green-500/10", "text-success border-success/30 bg-success-surface")
       : result.status === "warn"
-      ? "text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10"
-      : "text-red-700 dark:text-red-300 border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10";
+      ? uiStyle("text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10", "text-warning border-warning/30 bg-warning-surface")
+      : uiStyle("text-red-700 dark:text-red-300 border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10", "text-destructive border-destructive/30 bg-danger-surface");
 
   return (
     <div className={`rounded-md border px-2.5 py-2 text-(length:--text-micro) ${statusClass}`}>

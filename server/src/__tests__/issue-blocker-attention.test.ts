@@ -9,11 +9,13 @@ import {
   companies,
   createDb,
   applyPendingMigrations,
+  executionWorkspaces,
   heartbeatRuns,
   issueApprovals,
   issueRelations,
   issueThreadInteractions,
   issues,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1381,5 +1383,265 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.state).toBe("covered");
     expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.paths.some((p) => p.kind === "queued_wake")).toBe(true);
     expect(byId.get(unattendedReviewId)?.reviewAttention?.state).toBe("stalled");
+  });
+
+  it("short-circuits Wave 2/3 when edgeCount === 0, skips workspace_operations when no done workspace blockers exist, and probes issues_active_liveness_recovery_incident_uq under force_generic_plan", async () => {
+    const { companyId, agentId } = await createCompany("BPF");
+    const standaloneBlockedId = await insertIssue({
+      companyId,
+      identifier: "BPF-1",
+      title: "Standalone blocked root",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+
+    const recordedQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const batch = await svc.listBlockerAttentionBatch(companyId, [
+        {
+          id: standaloneBlockedId,
+          companyId,
+          parentId: null,
+          identifier: "BPF-1",
+          title: "Standalone blocked root",
+          status: "blocked",
+          executionRunId: null,
+          assigneeAgentId: agentId,
+          assigneeUserId: null,
+        },
+      ]);
+      expect(batch.edgeCount).toBe(0);
+      expect(batch.attention.get(standaloneBlockedId)?.state).toBe("needs_attention");
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    // With 0 edges and no preloaded facts: resolved in 1 single blocked-root pre-probe query (0 BFS/evidence round-trips, 0 workspace_operations!).
+    expect(recordedQueries.some((q) => q.sql.includes("workspace_operations"))).toBe(false);
+    expect(recordedQueries).toHaveLength(1);
+
+    // Now test with an open blocker and many historical closed liveness escalations:
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "BPF-2",
+      title: "Open blocker",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: standaloneBlockedId,
+      type: "blocks",
+    });
+    await db.insert(issues).values(
+      Array.from({ length: 80 }, (_, idx) => ({
+        companyId,
+        identifier: `BPF-HIST-${idx}`,
+        title: `Closed escalation ${idx}`,
+        status: "done",
+        originKind: "harness_liveness_escalation",
+        originId: `closed-escalation-${idx}`,
+      })),
+    );
+    await db.$client.unsafe("VACUUM ANALYZE issues");
+
+    recordedQueries.length = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      await svc.listBlockerAttentionBatch(companyId, [
+        {
+          id: standaloneBlockedId,
+          companyId,
+          parentId: null,
+          identifier: "BPF-1",
+          title: "Standalone blocked root",
+          status: "blocked",
+          executionRunId: null,
+          assigneeAgentId: agentId,
+          assigneeUserId: null,
+        },
+      ]);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(recordedQueries.some((q) => q.sql.includes("workspace_operations"))).toBe(false);
+    const recoveryQuery = recordedQueries.find((q) => q.sql.includes("harness_liveness_escalation"));
+    expect(recoveryQuery).toBeDefined();
+    const literal = (value: unknown) => `'${String(value).replaceAll("'", "''")}'`;
+    const genericRecoveryPlan = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE blocker_recovery_plan AS ${recoveryQuery!.sql}`);
+      const plan = await tx.unsafe(
+        `EXPLAIN (FORMAT JSON) EXECUTE blocker_recovery_plan(${recoveryQuery!.params.map(literal).join(", ")})`,
+      );
+      await tx.unsafe("DEALLOCATE blocker_recovery_plan");
+      return JSON.stringify(plan);
+    });
+    expect(genericRecoveryPlan).toContain("issues_active_liveness_recovery_incident_uq");
+
+    // Keyset paging over >500 completed workspace blockers finds a trailing unfinalized blocker
+    // and stops early once rowLimit unresolved blockers establish truncation:
+    const [workspace] = await db
+      .insert(executionWorkspaces)
+      .values({
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "bpf-rollup-ws",
+      })
+      .returning();
+    const rollupRootId = await insertIssue({
+      companyId,
+      identifier: "BPF-ROLLUP",
+      title: "Rollup blocked root",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    const insertedDoneBlockers = await db
+      .insert(issues)
+      .values(
+        Array.from({ length: 520 }, (_, idx) => ({
+          companyId,
+          identifier: `BPF-DONE-${idx}`,
+          title: `Completed workspace blocker ${idx}`,
+          status: "done",
+          executionWorkspaceId: workspace!.id,
+        })),
+      )
+      .returning({ id: issues.id });
+    await db.insert(issueRelations).values(
+      insertedDoneBlockers.map((blocker) => ({
+        companyId,
+        issueId: blocker.id,
+        relatedIssueId: rollupRootId,
+        type: "blocks" as const,
+      })),
+    );
+    const sortedDoneIds = insertedDoneBlockers.map((row) => row.id).sort();
+    const trailingDoneId = sortedDoneIds.at(-1)!;
+    const [prepRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId,
+        issueId: trailingDoneId,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "succeeded",
+      })
+      .returning();
+    await db.insert(workspaceOperations).values({
+      companyId,
+      executionWorkspaceId: workspace!.id,
+      heartbeatRunId: prepRun!.id,
+      issueId: trailingDoneId,
+      phase: "workspace_prepare",
+      status: "succeeded",
+    });
+
+    // Finalize the shared workspace first so only explicit unfinalized operations remain pending,
+    // then add a newer unfinalized operation on trailingDoneId.
+    const baseTime = new Date("2026-06-01T00:00:00.000Z");
+    await db.insert(workspaceOperations).values([
+      {
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId: null,
+        phase: "workspace_finalize",
+        status: "succeeded",
+        startedAt: baseTime,
+        createdAt: baseTime,
+      },
+      {
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId: trailingDoneId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+        startedAt: new Date(baseTime.getTime() + 10_000),
+        createdAt: new Date(baseTime.getTime() + 10_000),
+      },
+    ]);
+
+    const fillerRoots = Array.from({ length: 1995 }, (_, idx) => ({
+      id: randomUUID(),
+      companyId,
+      parentId: null,
+      identifier: `BPF-FILL-${idx}`,
+      title: `Filler ${idx}`,
+      status: "blocked",
+      executionRunId: null,
+      assigneeAgentId: null,
+      assigneeUserId: null,
+    }));
+    const rollupInput = [
+      {
+        id: rollupRootId,
+        companyId,
+        parentId: null,
+        identifier: "BPF-ROLLUP",
+        title: "Rollup blocked root",
+        status: "blocked",
+        executionRunId: null,
+        assigneeAgentId: agentId,
+        assigneeUserId: null,
+      },
+      ...fillerRoots,
+    ];
+    const trailingBatch = await svc.listBlockerAttentionBatch(companyId, rollupInput);
+    expect(trailingBatch.deferredRootIds.has(rollupRootId)).toBe(false);
+    expect(trailingBatch.attention.get(rollupRootId)?.pendingFinalizeBlockerIssueIds).toEqual([
+      trailingDoneId,
+    ]);
+
+    // When the first 6 sorted blockers (>= rowLimit = 5) have pending finalize, Stage 1 stops
+    // after the first 250-row finalize chunk without paging through the remaining completed rows.
+    await db.insert(workspaceOperations).values(
+      sortedDoneIds.slice(0, 6).map((issueId, idx) => ({
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+        startedAt: new Date(baseTime.getTime() + 20_000 + idx),
+        createdAt: new Date(baseTime.getTime() + 20_000 + idx),
+      })),
+    );
+    recordedQueries.length = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const earlyStopBatch = await svc.listBlockerAttentionBatch(companyId, rollupInput);
+      expect(earlyStopBatch.deferredRootIds.has(rollupRootId)).toBe(true);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+    const workspaceOpQueries = recordedQueries.filter((q) => q.sql.includes("workspace_operations"));
+    expect(workspaceOpQueries).toHaveLength(1);
   });
 });

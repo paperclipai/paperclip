@@ -106,7 +106,12 @@ export function interactionHistoryAction(row: { kind: string; status: string; re
   if (row.status === "accepted") return { outcome: "approved", detail: null };
   if (row.status === "rejected") return { outcome: "changes_requested", detail: null };
   if (row.status === "answered") {
-    return { outcome: "answered", detail: row.kind === "request_item_verdicts" ? itemVerdictsHistoryLabel(row.result) : null };
+    const detail = row.kind === "request_item_verdicts"
+      ? itemVerdictsHistoryLabel(row.result)
+      : row.kind === "request_decision_view"
+        ? (typeof readRecordValue(row.result, "summary") === "string" ? (readRecordValue(row.result, "summary") as string) : null)
+        : null;
+    return { outcome: "answered", detail };
   }
   return null;
 }
@@ -124,6 +129,7 @@ export function interactionHistoryLabel(row: { kind: string; status: string; res
   const outcome = typeof resultOutcome === "string" ? resultOutcome : row.status;
   const key = outcome === "withdrawn" && row.resolvedByUserId ? "withdrawn_by_user" : outcome;
   return (row.kind === "request_item_verdicts" ? itemVerdictsHistoryLabel(row.result) : null)
+    ?? (row.kind === "request_decision_view" && typeof readRecordValue(row.result, "summary") === "string" ? (readRecordValue(row.result, "summary") as string) : null)
     ?? HISTORY_OUTCOME_LABELS[key] ?? HISTORY_OUTCOME_LABELS[row.status] ?? "Decision recorded";
 }
 

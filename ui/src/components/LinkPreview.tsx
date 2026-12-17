@@ -5,6 +5,7 @@ import { GitMerge, GitPullRequest, GitPullRequestArrow, GitPullRequestClosed, Gi
 import type { LinkPreview as Preview, LinkPreviewResult, LinkPreviewState, LinkPreviewTarget } from "@paperclipai/shared";
 import { useLinkPreviewContext, type LinkPreviewContextValue } from "@/context/LinkPreviewContext";
 import { timeAgo } from "@/lib/timeAgo";
+import { observeLinkPreviewNearViewport } from "@/lib/link-preview-page-loader";
 import { linkPreviewQueryOptions } from "@/lib/link-preview-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -38,8 +39,8 @@ function PreviewCardContents({ target, preview, loading }: { target: LinkPreview
   </div>;
 }
 
-function ConnectedLinkPreview({ context, target, children }: {
-  context: LinkPreviewContextValue; target: LinkPreviewTarget;
+function ConnectedLinkPreview({ context, target, knownState, children }: {
+  context: LinkPreviewContextValue; target: LinkPreviewTarget; knownState?: LinkPreviewState;
   children: (preview: Preview | null, describedBy?: string) => ReactElement;
 }) {
   const [open, setOpen] = useState(false);
@@ -51,7 +52,12 @@ function ConnectedLinkPreview({ context, target, children }: {
     getBoundingClientRect: () => triggerRef.current?.getClientRects()[0] ?? new DOMRect(),
     get contextElement() { return triggerRef.current ?? undefined; },
   }), []);
-  useEffect(() => context.register?.(target), [context, target.canonicalUrl]);
+  useEffect(() => {
+    const register = context.register;
+    if (!register) return;
+    const registrationTarget = knownState ? { ...target, knownState } : target;
+    return observeLinkPreviewNearViewport(triggerRef.current, () => register(registrationTarget));
+  }, [context, target.canonicalUrl, knownState]);
   const query = useQuery({ ...linkPreviewQueryOptions(context, target), enabled: open });
   return <PreviewCard.Root open={open} onOpenChange={setOpen}>
     <PreviewCard.Trigger ref={triggerRef} delay={350} closeDelay={150}
@@ -68,10 +74,11 @@ function ConnectedLinkPreview({ context, target, children }: {
 }
 
 /** Shared by link renderers; without the app provider links stay entirely static. */
-export function LinkPreview({ target, children }: {
+export function LinkPreview({ target, knownState, children }: {
   target: LinkPreviewTarget;
+  knownState?: LinkPreviewState;
   children: (preview: Preview | null, describedBy?: string) => ReactElement;
 }) {
   const context = useLinkPreviewContext();
-  return context ? <ConnectedLinkPreview key={`${context.companyId}:${context.userId}:${target.canonicalUrl}`} context={context} target={target}>{children}</ConnectedLinkPreview> : children(null);
+  return context ? <ConnectedLinkPreview key={`${context.companyId}:${context.userId}:${target.canonicalUrl}`} context={context} target={target} knownState={knownState}>{children}</ConnectedLinkPreview> : children(null);
 }

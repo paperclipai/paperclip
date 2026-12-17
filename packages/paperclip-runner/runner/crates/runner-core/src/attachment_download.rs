@@ -26,30 +26,17 @@ fn download_directory(state_dir: &Path) -> PathBuf {
     state_dir.join("attachment-downloads")
 }
 
-pub(crate) fn codex_attachment_read_args(args: &[String], state_dir: &Path) -> Vec<String> {
+pub(crate) fn merge_codex_attachment_read_args(args: &mut [String], state_dir: &Path) {
     let directory = download_directory(state_dir);
     let Some(directory) = directory.to_str() else {
-        return Vec::new();
+        return;
     };
-    let mut extra = Vec::new();
     for profile in [
         "paperclip-runner-workspace-only",
         "paperclip-runner-workspace-read-only",
     ] {
-        let prefix = format!("permissions.{profile}.filesystem=");
-        let Some(value) = args.iter().rev().find_map(|arg| arg.strip_prefix(&prefix)) else {
-            continue;
-        };
-        let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
-            continue;
-        };
-        let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
-            continue;
-        };
-        filesystem.insert(directory, "read".into());
-        extra.extend(["-c".to_owned(), format!("{prefix}{filesystem}")]);
+        crate::codex_provider::merge_codex_filesystem_grants(args, profile, &[(directory, "read")]);
     }
-    extra
 }
 
 #[derive(Deserialize)]
@@ -483,7 +470,7 @@ mod tests {
             .unwrap();
         let profile = "paperclip-runner-workspace-read-only";
         let mut args = vec!["-c".to_owned(), format!("permissions.{profile}.filesystem={{\":root\"=\"none\",\":minimal\"=\"read\",\":tmpdir\"=\"none\",\"{}\"=\"read\"}}", workspace.display())];
-        args.extend(codex_attachment_read_args(&args, &state));
+        merge_codex_attachment_read_args(&mut args, &state);
         let output = Command::new(codex)
             .args(args)
             .args(["sandbox", "-P", profile, "-C"])

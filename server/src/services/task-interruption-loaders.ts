@@ -1,3 +1,4 @@
+import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
 import {
@@ -18,6 +19,10 @@ import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import {
+  NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN,
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+} from "./native-runtime/native-run-payload-too-large.js";
 import {
   exhaustedNativeFinalizationJoinedSql,
   savedResultRetryPendingJoinedSql,
@@ -160,7 +165,8 @@ export async function loadLatestInterruptionRuns(
     "providerFailure" jsonb,
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
-    "workspaceRestoreRecovery" jsonb
+    "workspaceRestoreRecovery" jsonb,
+    "failureCause" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -231,6 +237,11 @@ export async function loadLatestInterruptionRuns(
         when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
           and ${heartbeatRuns.error} like ${`%${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}%`}
           then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
+        when ${heartbeatRuns.errorCode} = ${NATIVE_RUN_PAYLOAD_TOO_LARGE}
+          or (${heartbeatRuns.status} = 'failed'
+            and ${heartbeatRuns.errorCode} in ('native_session_interrupted', 'provider_session_open_rejected', 'native_provider_terminal_failed')
+            and ${heartbeatRuns.error} ~* ${NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN})
+          then left(${heartbeatRuns.error}, 1000)
         else null end`,
       errorCode: heartbeatRuns.errorCode,
       claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
@@ -310,7 +321,8 @@ export async function loadLatestInterruptionRuns(
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
-        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")}
+        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},
+        'savedCommitsNotRestored', coalesce(${rjCol("failureCause")} = to_jsonb(${GIT_CACHE_RESTORATION_FAILED_CODE}::text), false)
       ) else '{}'::jsonb end`.as("result_json"),
     })
     .from(requested)

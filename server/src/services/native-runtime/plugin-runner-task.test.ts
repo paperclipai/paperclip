@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
-import { runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
+import { QUALIFIED_ACPX_PROFILES, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
 import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from "./plugin-runner-task.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
@@ -1277,6 +1277,59 @@ it.each([
   await nextRegistration.release(); await nextRegistration.checkpoint("settled"); await handle.completion;
 });
 
+it("prefetchEndpoint overlaps connection RPC with physical proof and falls back cleanly on transient failure", async () => {
+  const {task} = provider();
+  ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
+  const input = {taskId:"task",task,projectIds:[],harness:"codex",projectAuthCheckVersion:1 as const,warmTaskVersion:1 as const,
+    accountIdentity:"account",credentialIdentity:"revision",pollMs:1};
+  const owner = createPluginRunnerTaskOwner(input);
+  await prepare(owner, launchRequirements("codex"));
+  const registration = await owner.registration({} as never,"run");
+  const spec = launchSpec(); spec.nativeRunner!.lifecyclePolicy = {mode:"warm",idleTimeoutMs:300000};
+  const handle = owner.launcher(spec); registration.activate(); await registration.ready();
+
+  // Warm attach with prefetchEndpoint: connection is fetched once before activate() and reused.
+  let connectionCalls = 0;
+  const originalTask = task.getMockImplementation()!;
+  const countedTask = vi.fn(async op => {
+    if (op.kind === "connection") connectionCalls += 1;
+    return originalTask(op);
+  });
+  owner.rebind({...input, task: countedTask});
+  const nextRegistration = await owner.registration({} as never, "next-run");
+  nextRegistration.prefetchEndpoint?.();
+  await vi.waitFor(() => expect(connectionCalls).toBe(1));
+  await registration.release();
+  nextRegistration.activate();
+  await nextRegistration.ready();
+  expect(connectionCalls).toBe(1);
+  await nextRegistration.release();
+
+  // Transient prefetch failure falls back to a fresh connection call in activate().
+  let failOnce = true;
+  let retryConnectionCalls = 0;
+  const flakyTask = vi.fn(async op => {
+    if (op.kind === "connection") {
+      retryConnectionCalls += 1;
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient_launcher_connection_error");
+      }
+    }
+    return originalTask(op);
+  });
+  owner.rebind({...input, task: flakyTask});
+  const thirdRegistration = await owner.registration({} as never, "third-run");
+  thirdRegistration.prefetchEndpoint?.();
+  await vi.waitFor(() => expect(retryConnectionCalls).toBe(1));
+  thirdRegistration.activate();
+  await thirdRegistration.ready();
+  expect(retryConnectionCalls).toBe(2);
+  await thirdRegistration.release();
+  await thirdRegistration.checkpoint("settled");
+  await handle.completion;
+});
+
 it.each(["codex", "claude"])("adopts a verified retained %s task without submitting a replacement", async harness => {
   const {task}=provider();
   ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
@@ -1306,7 +1359,7 @@ it.each(["codex", "claude"])("denies retained %s process adoption when current p
   expect(task.mock.calls.map(([op])=>op.kind)).toEqual(["check_project_auth"]);
 });
 
-it.each(["codex", "claude"])("refuses warm %s account, harness, project, or credential generation changes", async harness=>{
+it.each(["codex", "claude", "antigravity"])("refuses warm %s account, harness, project, or credential generation changes", async harness=>{
   const {task}=provider();
   const input={taskId:"task",task,projectIds:[],harness,projectAuthCheckVersion:1 as const,warmTaskVersion:1 as const,
     accountIdentity:"account",credentialIdentity:"revision",pollMs:1};
@@ -1433,6 +1486,56 @@ describe("plugin task configured environment", () => {
       ...(configuredEnvironmentVersion === 1 ? { configuredEnvironment } : {}),
     }, { expectedTaskId: "task" });
     expect(owner.configuredEnvironmentDelivered()).toBeUndefined();
+  });
+
+  it("exposes releaseResume only for harnesses whose native Runner supports host parking", async () => {
+    const task = vi.fn(async (_operation: any): Promise<unknown> => ({ kind: "released", taskId: "task" }));
+    for (const harness of ["codex", "claude", "opencode"]) {
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectIds: [],
+        harness,
+        task,
+        warmTaskVersion: 1,
+        releaseResumeVersion: 1,
+        accountIdentity: "selected-account",
+        adoptIdentity: requirements.identity,
+      });
+      expect(owner.driver.releaseResume, harness).toBeDefined();
+    }
+    const driftedClaudeProfile = {
+      ...QUALIFIED_ACPX_PROFILES.claude,
+      commandDigest: `sha256:${"0".repeat(64)}`,
+    };
+    const driftedOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "claude",
+      acpxProfile: driftedClaudeProfile,
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(driftedOwner.driver.releaseResume).toBeUndefined();
+    await expect(driftedOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
+    for (const harness of ["antigravity", "copilot", "grok", "cursor", "kimi", "pi"]) {
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectIds: [],
+        harness,
+        task,
+        warmTaskVersion: 1,
+        releaseResumeVersion: 1,
+        accountIdentity: "selected-account",
+        adoptIdentity: requirements.identity,
+      });
+      expect(owner.driver.releaseResume, harness).toBeUndefined();
+      await expect(owner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
+      await expect(owner.resume(requirements.identity, "transient-ticket")).rejects.toThrow("Plugin Runner release/resume unavailable");
+    }
+    expect(task).not.toHaveBeenCalled();
   });
 });
 

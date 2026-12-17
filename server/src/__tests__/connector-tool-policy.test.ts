@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { companies, companyMemberships, createDb, toolPolicies } from "@paperclipai/db";
+import { companies, companyMemberships, createDb, toolConnections, toolPolicies } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connectorToolPolicy } from "../services/connectors/tool-policy.js";
 import { DAYTONA_API_URL, DAYTONA_METHOD } from "../services/daytona.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { classifyRisk, toolAccessService, type McpToolDescriptor } from "../services/tool-access.js";
 import { RAILWAY_MCP_URL } from "../services/railway.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -14,6 +15,7 @@ describe("reviewed connector risk dispatch", () => {
       ["railway", "list-projects"], ["daytona", "daytona_api_list_sandboxes"],
       ["enterpret", "run_graph_query"], ["braintrust", "sql_query"],
       ["spreadjam", "get_me"], ["okara", "get_audit_report"],
+      ["dreamdata", "list_saved_reports"],
     ]) {
       for (const annotations of [{ destructiveHint: true }, { destructive: true }]) {
         expect(classifyRisk({ name, annotations }, source)).toBe("destructive");
@@ -38,14 +40,14 @@ describe("reviewed connector risk dispatch", () => {
   it("classifies Circleback's sharing and feedback tools as writes the generic verbs miss", () => {
     // Red without the reviewed policy: "share" and "submit" are not generic write verbs.
     expect(classifyRisk({ name: "ShareMeeting" }, "custom")).toBe("read");
-    for (const name of ["ShareMeeting", "ShareFolder", "SubmitFeedback", "UpdateMeeting", "UpdateCalendarEvent",
-      "CreateActionItem", "UpdateActionItem", "CreateTag", "UpdateTag", "CreateFolder", "UpdateFolder"]) {
+    for (const name of ["CreateActionItem", "CreateTag", "CreateFolder", "SetCalendarEventRecording", "SubmitFeedback"]) {
       expect(classifyRisk({ name }, "circleback")).toBe("write");
     }
-    for (const name of ["DeleteActionItem", "DeleteTag", "DeleteFolder"]) {
+    for (const name of ["DeleteActionItem", "DeleteTag", "DeleteFolder", "ShareMeeting", "ShareFolder",
+      "UpdateActionItem", "UpdateCalendarEvent", "UpdateFolder", "UpdateMeeting", "UpdateTag"]) {
       expect(classifyRisk({ name }, "circleback")).toBe("destructive");
     }
-    for (const name of ["SearchMeetings", "ReadMeetings", "GetTranscriptsForMeetings", "SearchTranscripts",
+    for (const name of ["SearchMeetings", "ReadMeetings", "GetMeetingTranscript", "ListAssigneeOptions",
       "SearchActionItems", "SearchCalendarEvents", "SearchEmails", "FindProfiles", "FindCompanies", "ListTags",
       "ListFolders", "ReadFolders", "ListTeams", "SearchSupportArticles",
       "DisplayMeetings", "DisplayActionItems", "DisplayCalendarEvents"]) {
@@ -55,7 +57,7 @@ describe("reviewed connector risk dispatch", () => {
     expect(classifyRisk({ name: "ExportMeetings", annotations: { readOnlyHint: true } }, "circleback")).toBe("write");
     expect(classifyRisk({ name: "SearchMeetings", annotations: { readOnlyHint: false } }, "circleback")).toBe("write");
     expect(classifyRisk({ name: "SearchMeetings", annotations: { destructiveHint: true } }, "circleback")).toBe("destructive");
-    expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(false);
+    expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(true);
   });
 
   it("classifies SpreadJam reviewed read, write, and destructive tools conservatively", () => {
@@ -177,6 +179,42 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(refreshed.connection.config?.quarantineNewEntries).toBe(true);
     expect(refreshed.connection.config?.sourceTemplateKey).toBe("custom");
     expect(request).toHaveBeenCalled();
+  });
+
+  it("quarantines newly discovered tools on first refresh when an existing Honcho connection had quarantineNewEntries: false", async () => {
+    const [company] = await db.insert(companies).values({ name: "Honcho upgrade fixture", issuePrefix: `HU${randomUUID().slice(0, 6)}` }).returning();
+    let tools: McpToolDescriptor[] = [{ name: "inspect_workspace", annotations: { readOnlyHint: true } }];
+    const request = vi.fn(async (_url: string, init: RequestInit) => {
+      const rpc = JSON.parse(String(init.body));
+      if (rpc.method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpc.id,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Honcho fixture", version: "3.4.0" } } });
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+    });
+    const service = toolAccessService(db, { remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }] });
+    const actor = { actorType: "user" as const, actorId: "policy-reviewer" };
+    // Simulate a pre-upgrade Honcho connection whose persisted config had quarantineNewEntries: false.
+    const connection = await service.createConnection(company.id, {
+      name: "Legacy Honcho", connectionPurpose: "tool", transport: "mcp_remote", authKind: "none", ownership: "customer", connectionKind: "managed",
+      transportConfig: { quarantineNewEntries: false }, credentialSecretRefs: [], enabled: true, status: "active",
+      config: { sourceTemplateKey: "honcho", url: "https://mcp.honcho.dev", quarantineNewEntries: false },
+    }, actor);
+    const initial = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(initial.catalog).toEqual([expect.objectContaining({ toolName: "inspect_workspace", riskLevel: "read", status: "active" })]);
+    // Reset saved flag to false directly in DB to simulate a pre-upgrade connection before its first post-upgrade refresh.
+    await db.update(toolConnections).set({
+      config: { sourceTemplateKey: "honcho", url: "https://mcp.honcho.dev", quarantineNewEntries: false },
+      transportConfig: { quarantineNewEntries: false },
+    }).where(eq(toolConnections.id, connection.id));
+    tools = [...tools, { name: "provider_added_honcho_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find(tool => tool.toolName === "provider_added_honcho_tool")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(refreshed.connection.config?.quarantineNewEntries).toBe(true);
   });
 
   it.each([
@@ -430,6 +468,172 @@ const support = await getEmbeddedPostgresTestSupport();
     tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
     expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+  });
+
+  it("completes Dreamdata managed Cloud OAuth (dreamdata.mcp) with reviewed tools, agent instructions, refresh enforcement, and quarantine", async () => {
+    const [company] = await db.insert(companies).values({
+      name: "Dreamdata managed OAuth fixture",
+      issuePrefix: `DD${randomUUID().slice(0, 6)}`,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: "dreamdata-operator",
+      status: "active",
+      membershipRole: "admin",
+    });
+
+    const canaryAccess = `dd_access_${randomUUID().replaceAll("-", "")}`;
+    const canaryRefresh = `dd_refresh_${randomUUID().replaceAll("-", "")}`;
+    let seenAuthHeader: string | null = null;
+    let tools: McpToolDescriptor[] = [
+      { name: "list_my_accounts", annotations: { readOnlyHint: true } },
+      { name: "get_account_currency", annotations: { readOnlyHint: true } },
+      { name: "run_saved_report", annotations: { readOnlyHint: true } },
+      { name: "save_audience" },
+      { name: "report_builder_save_report" },
+      { name: "create_dashboard" },
+    ];
+
+    let returnRefreshToken: string | null = canaryRefresh;
+    const cloudConnector = {
+      getCapabilities: vi.fn(async () => ["dreamdata.mcp" as const]),
+      startAuthorization: vi.fn(async ({ returnState }: { returnState: string }) => ({
+        confirmationUrl: "https://my.paperclip.app/connections/confirm?session=dd-test",
+        authorizationUrl: `https://authenticate.dreamdata.io/oauth/2.1/authorize?state=${encodeURIComponent(returnState)}`,
+        expiresAt: "2099-01-01T00:00:00Z",
+      })),
+      claim: vi.fn(async () => ({
+        v: 1 as const,
+        accessToken: canaryAccess,
+        refreshToken: returnRefreshToken,
+        tokenType: "Bearer",
+        accessTokenExpiresAt: "2099-01-01T00:00:00Z",
+        refreshTokenExpiresAt: null,
+        scopes: ["read", "reports:write", "audiences:write", "dashboards:write"],
+        subject: "dreamdata-operator",
+        companyId: company!.id,
+        instanceId: "inst-dd-1",
+        environment: "test" as const,
+        provider: "dreamdata" as const,
+        profile: "dreamdata.mcp" as const,
+      })),
+      refresh: vi.fn(),
+      revoke: vi.fn(),
+    };
+
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "https://mcp.dreamdata.io/mcp") {
+        const headers = new Headers(init?.headers);
+        seenAuthHeader = headers.get("authorization");
+        if (seenAuthHeader !== `Bearer ${canaryAccess}`) {
+          return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+        }
+        const rpc = JSON.parse(String(init?.body ?? "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "dreamdata-mcp", version: "1" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const service = toolAccessService(db, {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      paperclipCloudConnector: cloudConnector as never,
+    });
+    const actor = { actorType: "user" as const, actorId: "dreamdata-operator" };
+    await expect(
+      service.connectGalleryApp(
+        company!.id,
+        {
+          galleryKey: "dreamdata",
+          connectionMethodKey: "managed",
+          grantKind: "user",
+        },
+        actor,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await instanceSettingsService(db).updateExperimental({ enableDreamdataConnector: true });
+    const connected = await service.connectGalleryApp(
+      company!.id,
+      {
+        galleryKey: "dreamdata",
+        connectionMethodKey: "managed",
+        grantKind: "user",
+      },
+      actor,
+    );
+    const started = await service.startOAuth(
+      company!.id,
+      connected.connectionId,
+      { redirectUri: "https://tenant.example/api/tools/oauth/cloud-connector/callback", actor },
+    );
+    const state = new URL(started.authorizationUrl).searchParams.get("state")!;
+
+    // Reject callbacks missing a refresh token before consuming state.
+    returnRefreshToken = null;
+    await expect(
+      service.completePaperclipCloudConnectorCallback({
+        state,
+        claimId: "dd-claim-no-refresh",
+        actor,
+      }),
+    ).rejects.toMatchObject({ status: 422, details: { code: "oauth_refresh_missing" } });
+
+    returnRefreshToken = canaryRefresh;
+    const completed = await service.completePaperclipCloudConnectorCallback({
+      state,
+      claimId: "dd-claim-ok",
+      actor,
+    });
+
+    expect(seenAuthHeader).toBe(`Bearer ${canaryAccess}`);
+    expect(JSON.stringify(completed)).not.toContain(canaryAccess);
+    expect(JSON.stringify(completed)).not.toContain(canaryRefresh);
+    expect(completed.connection.config).toMatchObject({
+      sourceTemplateKey: "dreamdata",
+      quarantineNewEntries: true,
+    });
+    expect(completed.connection.agentInstructions).toMatchObject({
+      enabled: true,
+      template: { id: "dreamdata-default-v1", version: 1 },
+    });
+    expect(completed.suggestedDefaults).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+
+    const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
+    expect(byName.get("list_my_accounts")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("get_account_currency")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("run_saved_report")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("save_audience")).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get("report_builder_save_report")).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get("create_dashboard")).toMatchObject({ riskLevel: "write", status: "active" });
+
+    tools = [...tools, { name: "unlisted_dreamdata_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find((entry) => entry.toolName === "unlisted_dreamdata_tool")).toMatchObject({
+      riskLevel: "write",
       status: "quarantined",
       quarantineReason: "pending_review",
     });

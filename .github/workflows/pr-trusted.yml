@@ -683,6 +683,7 @@ jobs:
 
     env:
       PAPERCLIP_CI_FULL: ${{ (contains(github.event.pull_request.labels.*.name, 'full-ci') || vars.CI_INCREMENTAL_MODE == 'full') && '1' || '' }}
+      PAPERCLIP_CI_CHANGED_FILES_JSON: ${{ needs.gate.outputs.plan != '' && toJSON(fromJSON(needs.gate.outputs.plan).changed) || '' }}
       PAPERCLIP_CI_TEST_SELECTION: ${{ matrix.selection && '.ci-test-selection/manifest.json' || '' }}
       PAPERCLIP_CI_SELECTION_HASH: ${{ matrix.selection && fromJSON(needs.test_selection.outputs.plan).testSelection.hash || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
@@ -1070,6 +1071,7 @@ jobs:
 
     env:
       PAPERCLIP_CI_FULL: ${{ (contains(github.event.pull_request.labels.*.name, 'full-ci') || vars.CI_INCREMENTAL_MODE == 'full') && '1' || '' }}
+      PAPERCLIP_CI_CHANGED_FILES_JSON: ${{ needs.gate.outputs.plan != '' && toJSON(fromJSON(needs.gate.outputs.plan).changed) || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
       PAPERCLIP_CI_PROFILE_JOB: Verify Paperclip Runner (${{ matrix.lane_label }})
 
@@ -1560,6 +1562,7 @@ jobs:
 
     env:
       PAPERCLIP_CI_FULL: ${{ (contains(github.event.pull_request.labels.*.name, 'full-ci') || vars.CI_INCREMENTAL_MODE == 'full') && '1' || '' }}
+      PAPERCLIP_CI_CHANGED_FILES_JSON: ${{ needs.gate.outputs.plan != '' && toJSON(fromJSON(needs.gate.outputs.plan).changed) || '' }}
       PAPERCLIP_CI_TEST_SELECTION: ${{ matrix.selection && '.ci-test-selection/manifest.json' || '' }}
       PAPERCLIP_CI_SELECTION_HASH: ${{ matrix.selection && fromJSON(needs.test_selection.outputs.plan).testSelection.hash || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}

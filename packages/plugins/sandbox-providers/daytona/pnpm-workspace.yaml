@@ -6,8 +6,10 @@ allowBuilds:
   protobufjs: false
 
 # @daytonaio/sdk accepts tar ^7.5.23 || ^8.0.0. Published installs resolve the
-# newest tar 8; this keeps the source lockfile on tar 8 as well, where an older
-# 7.x resolution would otherwise be kept. pnpm 9 reads package.json#pnpm.overrides;
+# newest tar 8. This pin makes the lockfile refresh resolve the SDK's tar to
+# 8.1.7, a tar 8 release past the refresh's 3-day release-age gate. Without it,
+# the refresh keeps an existing 7.x entry or picks a release too new to merge.
+# Only the SDK's tar is pinned. pnpm 9 reads package.json#pnpm.overrides;
 # scripts/__tests__/pnpm-overrides-sync.test.mjs keeps the two equal.
 overrides:
-  "tar@<8.0.2": "^8.0.2"
+  "@daytonaio/sdk>tar": "8.1.7"
