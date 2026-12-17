@@ -4,10 +4,9 @@ import type { InstanceExperimentalSettings, InstanceGeneralSettings, Issue, Issu
 import { issuesApi } from "@/api/issues";
 import { getIssueRecentCommentsQueryOptions } from "./issue-comment-window-query";
 import {
+  chatHistoryReadKeys,
   prefetchIssueChatHistory,
   prefetchIssueCommentInputFacts,
-  recentIssueActivityQueryKey,
-  recentIssueRunWindowQueryKey,
 } from "./issue-chat-history-queries";
 import { readFromIssueChatBootstrap, startIssueChatBootstrap } from "./issue-chat-bootstrap";
 import { isRestoredSavedRead } from "./persisted-query-cache";
@@ -265,6 +264,24 @@ export function prefetchIssueComments(queryClient: QueryClient, issueRef: string
 }
 
 /**
+ * True unless all five required chat-history reads hold verified in-session
+ * data under at least one of `refs` (entries restored from localStorage count
+ * as unverified). A partially cached task (for example after classic-history
+ * mode) still uses `chat-bootstrap` to fill its missing keys in one round-trip,
+ * while a fully warm-but-stale revisit refreshes only its stale per-task reads.
+ */
+export function isColdIssueChat(
+  queryClient: QueryClient,
+  refs: readonly (string | null | undefined)[],
+): boolean {
+  const validRefs = refs.filter((ref): ref is string => Boolean(ref));
+  if (validRefs.length === 0) return false;
+  const isVerifiedInSession = (key: readonly unknown[]) =>
+    queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key);
+  return !validRefs.some((ref) => chatHistoryReadKeys(ref).every(isVerifiedInSession));
+}
+
+/**
  * Warm what a task's first frame needs before the person opens it.
  *
  * `history: true` also warms every other read that gates the compact chat's
@@ -291,19 +308,15 @@ export function prefetchIssueDetailForNavigation(
   if (isCompleteIssueSnapshot(options?.issue)) {
     seedIssueDetailCache(queryClient, options.issue, { issueRef });
   }
-  // A task with none of its verified in-session chat history cached (including
-  // keys restored from localStorage saved reads) warms it in one bootstrap
-  // request; the core and recent-comments reads below share it. A task seen
-  // earlier in this session refreshes and reconciles its cached reads one by one.
-  const isUnverifiedOrMissing = (key: readonly unknown[]) =>
-    queryClient.getQueryData(key) === undefined || isRestoredSavedRead(queryClient, key);
-  const coldChat = !!options?.history && [
-    recentIssueActivityQueryKey(issueRef),
-    recentIssueRunWindowQueryKey(issueRef),
-    queryKeys.issues.interactions(issueRef),
-    queryKeys.issues.attachments(issueRef),
-    queryKeys.issues.liveRuns(issueRef),
-  ].every(isUnverifiedOrMissing);
+  // A task missing any verified in-session chat history read (including keys
+  // restored from localStorage saved reads) warms it in one bootstrap request;
+  // the core and recent-comments reads below share it. A task with all five
+  // history reads already cached in-session refreshes and reconciles them one by one.
+  const coldChat = !!options?.history && isColdIssueChat(queryClient, [
+    issueRef,
+    options?.issue?.id,
+    options?.issue?.identifier,
+  ]);
   const bootstrap = coldChat
     ? startIssueChatBootstrap(queryClient, options?.issue?.companyId, issueRef, [
         options?.issue?.id,
