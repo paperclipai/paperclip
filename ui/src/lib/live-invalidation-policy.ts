@@ -449,21 +449,55 @@ export function isVisibleRowDetailDirectAction(action: string | null): boolean {
   );
 }
 
+type VisibleRowDetailInvalidationListener = (companyId: string, issueId?: string | null) => void;
+const visibleRowDetailListeners = new WeakMap<QueryClient, Set<VisibleRowDetailInvalidationListener>>();
+let dispatchingVisibleRowDetailInvalidation = 0;
+
+export function subscribeVisibleRowDetailInvalidations(
+  queryClient: QueryClient,
+  listener: VisibleRowDetailInvalidationListener,
+): () => void {
+  let listeners = visibleRowDetailListeners.get(queryClient);
+  if (!listeners) {
+    listeners = new Set();
+    visibleRowDetailListeners.set(queryClient, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners?.delete(listener);
+  };
+}
+
+export function isDispatchingVisibleRowDetailInvalidation(): boolean {
+  return dispatchingVisibleRowDetailInvalidation > 0;
+}
+
 export function invalidateVisibleRowDetails(
   queryClient: QueryClient,
   companyId: string,
   issueId?: string | null,
 ) {
   const prefix = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
-  if (!issueId) {
-    queryClient.invalidateQueries({ queryKey: prefix });
-    return;
+  dispatchingVisibleRowDetailInvalidation += 1;
+  try {
+    if (!issueId) {
+      queryClient.invalidateQueries({ queryKey: prefix });
+    } else {
+      const matches = queryClient.getQueryCache().findAll({ queryKey: prefix });
+      for (const query of matches) {
+        const visibleIds = query.queryKey[3];
+        if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
+          queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+        }
+      }
+    }
+  } finally {
+    dispatchingVisibleRowDetailInvalidation -= 1;
   }
-  const matches = queryClient.getQueryCache().findAll({ queryKey: prefix });
-  for (const query of matches) {
-    const visibleIds = query.queryKey[3];
-    if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
-      queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  const listeners = visibleRowDetailListeners.get(queryClient);
+  if (listeners) {
+    for (const listener of listeners) {
+      listener(companyId, issueId);
     }
   }
 }

@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
+import { invalidateVisibleRowDetails } from "../lib/live-invalidation-policy";
 import { mergeIssueRowDetails, selectStaleIssueRowDetailIds, useIssueRowDetails } from "./useIssueRowDetails";
 
 const listCompactMock = vi.hoisted(() => vi.fn());
@@ -358,5 +359,67 @@ describe("useIssueRowDetails delta hydration", () => {
     });
     expect(listCompactMock).toHaveBeenCalledTimes(1);
     expect(lastEnrich(initialIssues[1]!).activeRecoveryAction).toEqual({ id: "rec-task-2" });
+  });
+
+  it("refreshes targeted visible rows on invalidateVisibleRowDetails even after old fetch batches expire past gcTime", async () => {
+    const recoveryById = new Map<string, string | null>([
+      ["task-1", "rec-1"],
+      ["task-2", "rec-2"],
+    ]);
+    const initialIssues = [
+      makeIssue("task-1", "2026-10-26T10:00:00Z"),
+      makeIssue("task-2", "2026-10-26T10:00:00Z"),
+    ];
+    listCompactMock.mockImplementation(async (_companyId: string, filters: { ids: string[] }) =>
+      filters.ids.map((id) => ({
+        ...(initialIssues.find((issue) => issue.id === id) ?? makeIssue(id, "2026-10-26T10:00:00Z")),
+        listProjection: "rows",
+        activeRecoveryAction: recoveryById.get(id) ? { id: recoveryById.get(id)! } : null,
+      })),
+    );
+
+    let lastEnrich!: (issue: Issue) => Issue;
+    function Harness({ issues }: { issues: Issue[] }) {
+      const ref = useRef<HTMLDivElement>(null);
+      const { enrichIssueRow } = useIssueRowDetails("company-1", ref, "task-1,task-2", true, issues);
+      lastEnrich = enrichIssueRow;
+      return createElement(
+        "div",
+        { ref },
+        issues.map((issue) => createElement("div", { key: issue.id, "data-issue-row-details": issue.id })),
+      );
+    }
+
+    await act(async () => {
+      root.render(createElement(QueryClientProvider, { client: queryClient }, createElement(Harness, { issues: initialIssues })));
+    });
+    await act(async () => {
+      observerCallback?.([...observedNodes].map((target) => ({ target, isIntersecting: true })));
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(listCompactMock).toHaveBeenCalledTimes(1);
+    expect(lastEnrich(initialIssues[1]!).activeRecoveryAction).toEqual({ id: "rec-2" });
+
+    // Advance past TanStack Query's default 5-minute gcTime so the completed batch query is garbage-collected.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6 * 60_000);
+    });
+    expect(
+      queryClient.getQueryCache().find({
+        queryKey: [...queryKeys.issues.list("company-1"), "visible-row-details", ["task-1", "task-2"]],
+        exact: true,
+      }),
+    ).toBeUndefined();
+
+    // Targeted recovery event (without updatedAt bump) still reaches task-2 and refreshes only task-2.
+    recoveryById.set("task-2", null);
+    await act(async () => {
+      invalidateVisibleRowDetails(queryClient, "company-1", "task-2");
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(listCompactMock).toHaveBeenCalledTimes(2);
+    expect(listCompactMock.mock.calls[1]![1].ids).toEqual(["task-2"]);
+    expect(lastEnrich(initialIssues[1]!).activeRecoveryAction).toBeNull();
+    expect(lastEnrich(initialIssues[0]!).activeRecoveryAction).toEqual({ id: "rec-1" });
   });
 });

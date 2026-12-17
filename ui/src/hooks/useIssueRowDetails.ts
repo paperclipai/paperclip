@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
+import {
+  isDispatchingVisibleRowDetailInvalidation,
+  subscribeVisibleRowDetailInvalidations,
+} from "../lib/live-invalidation-policy";
 import { queryKeys } from "../lib/queryKeys";
 
 /** Enrich visible rows without replacing the index that owns membership and order. */
@@ -205,20 +209,12 @@ export function useIssueRowDetails(
 
   // Listen for explicit invalidations (e.g. LiveUpdatesProvider diagnostic/recovery
   // events or reconnects) so already-cached visible rows still refresh even while
-  // the fetch query is idle (`fetchIds.length === 0`).
+  // the fetch query is idle (`fetchIds.length === 0`) or after prior batch queries
+  // have been garbage-collected past `gcTime`.
   useEffect(() => {
     if (!enabled || !companyId) return;
     const prefix = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
-    return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== "updated" || event.action.type !== "invalidate") return;
-      const key = event.query.queryKey;
-      if (key.length < 4 || key[0] !== prefix[0] || key[1] !== prefix[1] || key[2] !== prefix[2]) return;
-      const currentVisible = visibleIdsRef.current;
-      if (currentVisible.length === 0) return;
-      const keyIds = Array.isArray(key[3]) ? (key[3] as readonly string[]) : null;
-      const affected = keyIds && keyIds.length > 0
-        ? currentVisible.filter((id) => keyIds.includes(id))
-        : currentVisible;
+    const queueForcedRefresh = (affected: readonly string[]) => {
       if (affected.length === 0) return;
       setForcedRefreshIds((previous) => {
         const merged = new Set(previous);
@@ -231,7 +227,34 @@ export function useIssueRowDetails(
         }
         return changed ? [...merged].sort() : previous;
       });
+    };
+    const unsubscribeDirect = subscribeVisibleRowDetailInvalidations(queryClient, (targetCompanyId, issueId) => {
+      if (targetCompanyId !== companyId) return;
+      const currentVisible = visibleIdsRef.current;
+      if (currentVisible.length === 0) return;
+      if (issueId) {
+        if (currentVisible.includes(issueId)) queueForcedRefresh([issueId]);
+        return;
+      }
+      queueForcedRefresh(currentVisible);
     });
+    const unsubscribeCache = queryClient.getQueryCache().subscribe((event) => {
+      if (isDispatchingVisibleRowDetailInvalidation()) return;
+      if (event.type !== "updated" || event.action.type !== "invalidate") return;
+      const key = event.query.queryKey;
+      if (key.length < 4 || key[0] !== prefix[0] || key[1] !== prefix[1] || key[2] !== prefix[2]) return;
+      const currentVisible = visibleIdsRef.current;
+      if (currentVisible.length === 0) return;
+      const keyIds = Array.isArray(key[3]) ? (key[3] as readonly string[]) : null;
+      const affected = keyIds && keyIds.length > 0
+        ? currentVisible.filter((id) => keyIds.includes(id))
+        : currentVisible;
+      queueForcedRefresh(affected);
+    });
+    return () => {
+      unsubscribeDirect();
+      unsubscribeCache();
+    };
   }, [companyId, enabled, queryClient]);
 
   const versions = useMemo(() => {
