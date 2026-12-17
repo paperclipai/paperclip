@@ -1873,6 +1873,17 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
     if (subagent && !settlesSeparateDelegation) {
       return [acpxSubagentDelegationEvent(event, subagent, status, itemId)];
     }
+    const settledSubagents = (event as AcpxSubagentAnnotations).paperclipSettledSubagents;
+    const settledEvents = settledSubagents?.length
+      ? settledSubagents.map((settled) =>
+          acpxSubagentDelegationEvent(
+            { ...event, tag: "tool_call_update", toolCallId: settled.toolCallId },
+            settled.subagent,
+            canonicalStatus(settled.subagent.state, "completed"),
+            safeId(settled.toolCallId, "acpx-item"),
+          ),
+        )
+      : [];
     const parentToolCallId = (event as AcpxSubagentAnnotations).paperclipParentToolCallId;
     const output =
       typeof event.rawOutput === "string"
@@ -1943,9 +1954,10 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
       return [
         toolExecutionEvent,
         acpxSubagentDelegationEvent(event, subagent, status, itemId),
+        ...settledEvents,
       ];
     }
-    return [toolExecutionEvent];
+    return [toolExecutionEvent, ...settledEvents];
   }
   const claudeHook = claudeHookCanonicalEvent(event);
   if (claudeHook) return [claudeHook];

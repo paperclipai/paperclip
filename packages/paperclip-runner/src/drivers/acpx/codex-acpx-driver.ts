@@ -64,6 +64,7 @@ import {
 } from "../../provider-events.js";
 import { createClaudeSubagentLineageTracker } from "../../claude-subagent-lineage.js";
 import { createAntigravitySubagentLineageTracker } from "./antigravity-subagent-lineage.js";
+import { createGrokSubagentLineageTracker } from "../../grok-subagent-lineage.js";
 import {
   canonicalRunnerToolName,
   type RunnerToolCall,
@@ -1560,7 +1561,9 @@ class CodexAcpxSession implements HarnessSession {
         : null;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
-        : antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
+        : this.#agent === "grok"
+          ? createGrokSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
+          : antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
       const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
       for await (const raw of turn.events) {
         toolEvidence?.tool(raw);

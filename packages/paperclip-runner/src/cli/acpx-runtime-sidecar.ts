@@ -37,6 +37,7 @@ import type { PaperclipQuestionSet } from "../contracts/question-set.js";
 import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
 import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
+import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
 import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
@@ -788,7 +789,9 @@ function createRuntimeEventStep(
     : null;
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
-    : antigravitySubagents;
+    : initializedAgent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
+      : antigravitySubagents;
   const emitDelegationRichEvents = (
     lineageEvent: AcpRuntimeEventShape & { paperclipSubagent?: { delegationId?: string } },
     fallbackToolCallId: string,
@@ -844,6 +847,30 @@ function createRuntimeEventStep(
     emit("runtime.event", sanitized, currentTurnId);
     if (lineage?.paperclipSubagent) {
       emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
+    }
+    if (lineage?.paperclipSettledSubagents?.length) {
+      for (const settled of lineage.paperclipSettledSubagents) {
+        const delegationId = acpxOpaqueToolItemId(settled.toolCallId);
+        for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(
+          {
+            type: "tool_call",
+            tag: "tool_call_update",
+            toolCallId: settled.toolCallId,
+            status: settled.subagent.state ?? "completed",
+            paperclipSubagent: settled.subagent,
+          },
+          `${currentTurnId}:subagent`,
+          currentTurnId,
+        )) {
+          const rich = withDelegationIdentity(mapped, delegationId);
+          try {
+            validateAcpxRichEvent(rich);
+            emit("runtime.rich_event", { ...rich }, currentTurnId);
+          } catch {
+            // Display-only lineage must never fail the provider turn.
+          }
+        }
+      }
     }
   };
   return {

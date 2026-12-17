@@ -44,9 +44,15 @@ export interface AcpxSubagentIdentity {
   async: boolean;
 }
 
+export interface AcpxSettledSubagent {
+  toolCallId: string;
+  subagent: AcpxSubagentIdentity;
+}
+
 export interface AcpxSubagentAnnotations {
   paperclipSubagent?: AcpxSubagentIdentity;
   paperclipParentToolCallId?: string;
+  paperclipSettledSubagents?: readonly AcpxSettledSubagent[];
 }
 
 const SUBAGENT_TOOL_NAMES = new Set(["agent", "task"]);
