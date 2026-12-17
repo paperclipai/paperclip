@@ -178,6 +178,8 @@ describe("RecordDetailContent page content readiness", () => {
     };
 
     renderWith(null, true);
+    flushFrame();
+    flushFrame();
     expect(readPageContentGates()).toEqual({
       blockingCount: 0,
       contentCount: 1,

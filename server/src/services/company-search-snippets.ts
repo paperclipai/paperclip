@@ -1,15 +1,7 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { documents, issueComments, type Db } from "@paperclipai/db";
+import type { CompanySearchSnippet } from "@paperclipai/shared";
 import {
-  ISSUE_PRIORITIES,
-  type CompanyArtifact,
-  type CompanySearchArtifactSummary,
-  type CompanySearchIssueSummary,
-  type CompanySearchResult,
-  type CompanySearchSnippet,
-} from "@paperclipai/shared";
-import {
-  parseTaskSearch,
   taskSearchFieldMatch,
   taskSearchTermMatch,
   type TaskSearch,
@@ -48,15 +40,6 @@ export type IssueSearchRow = {
   documentPreviewImageUrl?: string | null;
 };
 
-export type SimpleSearchRow = {
-  id: string;
-  title: string;
-  description: string | null;
-  role?: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-};
-
 function sqlUuidArray(values: string[]) {
   if (values.length === 0) return sql`ARRAY[]::uuid[]`;
   return sql`ARRAY[${sql.join(values.map((value) => sql`${value}`), sql`, `)}]::uuid[]`;
@@ -78,7 +61,7 @@ export function extractFirstImageUrl(value: string | null | undefined): string |
   return match ? match[1] : null;
 }
 
-function findFirstMatchIndex(value: string, terms: string[]) {
+export function findFirstMatchIndex(value: string, terms: string[]) {
   const lower = value.toLowerCase();
   let best = -1;
   for (const term of terms) {
@@ -135,26 +118,8 @@ export function createSnippet(
   };
 }
 
-export function iso(value: Date | string | null | undefined) {
-  if (!value) return null;
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
-export function routePrefix(issuePrefix: string | null | undefined) {
-  return issuePrefix?.trim() || "company";
-}
-
-export function issueHref(prefix: string, issue: { id: string; identifier: string | null }, suffix = "") {
-  return `/${prefix}/issues/${encodeURIComponent(issue.identifier ?? issue.id)}${suffix}`;
-}
-
 export function matchTerms(normalizedQuery: string, tokens: string[]) {
   return [normalizedQuery, ...tokens].filter((term, index, terms) => term.length > 0 && terms.indexOf(term) === index);
-}
-
-export function priorityRank(priority: string | null | undefined) {
-  const index = (ISSUE_PRIORITIES as readonly string[]).indexOf(priority ?? "");
-  return index >= 0 ? index : ISSUE_PRIORITIES.length;
 }
 
 function snippetTermsForSearch(normalizedQuery: string, tokens: string[], identifierQuery: string) {
@@ -218,6 +183,52 @@ function sqlSubstringCoverageExpr(textExpr: SQL, tokens: string[]): SQL {
   )})::int`;
 }
 
+function sqlRankCoverageExpr(
+  taskSearch: TaskSearch,
+  termPredicate: (index: number) => SQL,
+): SQL {
+  if (taskSearch.tokens.length <= 1) return sql`1::int`;
+  return sql`(${sql.join(
+    taskSearch.tokens.map((_, index) => sql`CASE WHEN ${termPredicate(index)} THEN 1 ELSE 0 END`),
+    sql` + `,
+  )})::int`;
+}
+
+function buildSnippetWinnerQuery(spec: {
+  distinctOn: SQL;
+  winnerColumns: SQL;
+  fromClause: SQL;
+  whereClause: SQL;
+  orderByClause: SQL;
+  outerColumns: SQL;
+  bodyCol: SQL;
+  coverageTextExpr: SQL;
+  snippetAlias: string;
+  truncatedAlias: string;
+  coverageAlias: string;
+  previewImageAlias: string;
+  tokens: string[];
+  lowerTerms: string[];
+  titleMatchExpr?: SQL;
+}): SQL {
+  return sql`
+    WITH winner AS (
+      SELECT DISTINCT ON (${spec.distinctOn})
+        ${spec.winnerColumns}
+      FROM ${spec.fromClause}
+      WHERE ${spec.whereClause}
+      ORDER BY ${spec.orderByClause}
+    )
+    SELECT
+      ${spec.outerColumns},
+      ${sqlBoundedSnippetExpr(spec.bodyCol, spec.lowerTerms, spec.titleMatchExpr)} AS ${sql.identifier(spec.snippetAlias)},
+      (${spec.bodyCol} IS NOT NULL AND char_length(${spec.bodyCol}) > ${SNIPPET_SQL_RAW_LIMIT}) AS ${sql.identifier(spec.truncatedAlias)},
+      ${sqlSubstringCoverageExpr(spec.coverageTextExpr, spec.tokens)} AS ${sql.identifier(spec.coverageAlias)},
+      ${sqlPreviewImageUrlExpr(spec.bodyCol)} AS ${sql.identifier(spec.previewImageAlias)}
+    FROM winner
+  `;
+}
+
 export function buildCommentSnippetQuery(
   companyId: string,
   issueIds: string[],
@@ -225,12 +236,10 @@ export function buildCommentSnippetQuery(
   lowerTerms: string[],
 ): SQL {
   const singleToken = taskSearch.tokens.length <= 1;
-  const rankCoverageExpr = singleToken
-    ? sql`1::int`
-    : sql`(${sql.join(
-      taskSearch.tokens.map((_, index) => sql`CASE WHEN ${taskSearchTermMatch(sql`search_comments.body`, taskSearch, index)} THEN 1 ELSE 0 END`),
-      sql` + `,
-    )})::int`;
+  const rankCoverageExpr = sqlRankCoverageExpr(
+    taskSearch,
+    (index) => taskSearchTermMatch(sql`search_comments.body`, taskSearch, index),
+  );
   const orderByClause = singleToken
     ? sql`
         search_comments.issue_id,
@@ -244,30 +253,33 @@ export function buildCommentSnippetQuery(
         search_comments.updated_at DESC,
         search_comments.id DESC
       `;
-  const substringCoverageExpr = sqlSubstringCoverageExpr(sql`coalesce(winner.body, '')`, taskSearch.tokens);
-  return sql`
-    WITH winner AS (
-      SELECT DISTINCT ON (search_comments.issue_id)
-        search_comments.issue_id AS "issueId",
-        search_comments.id AS "commentId",
-        search_comments.body,
-        ${rankCoverageExpr} AS "commentRankCoverage"
-      FROM issue_comments search_comments
-      WHERE search_comments.company_id = ${companyId}
-        AND search_comments.issue_id = ANY(${sqlUuidArray(issueIds)})
-        AND search_comments.deleted_at IS NULL
-        AND ${taskSearchFieldMatch(sql`search_comments.body`, taskSearch)}
-      ORDER BY ${orderByClause}
-    )
-    SELECT
-      winner."issueId",
-      winner."commentId",
-      ${sqlBoundedSnippetExpr(sql`winner.body`, lowerTerms)} AS "commentSnippet",
-      (winner.body IS NOT NULL AND char_length(winner.body) > ${SNIPPET_SQL_RAW_LIMIT}) AS "commentSnippetTruncated",
-      ${substringCoverageExpr} AS "commentTokenCoverage",
-      ${sqlPreviewImageUrlExpr(sql`winner.body`)} AS "commentPreviewImageUrl"
-    FROM winner
-  `;
+
+  return buildSnippetWinnerQuery({
+    distinctOn: sql`search_comments.issue_id`,
+    winnerColumns: sql`
+      search_comments.issue_id AS "issueId",
+      search_comments.id AS "commentId",
+      search_comments.body,
+      ${rankCoverageExpr} AS "commentRankCoverage"
+    `,
+    fromClause: sql`issue_comments search_comments`,
+    whereClause: sql`
+      search_comments.company_id = ${companyId}
+      AND search_comments.issue_id = ANY(${sqlUuidArray(issueIds)})
+      AND search_comments.deleted_at IS NULL
+      AND ${taskSearchFieldMatch(sql`search_comments.body`, taskSearch)}
+    `,
+    orderByClause,
+    outerColumns: sql`winner."issueId", winner."commentId"`,
+    bodyCol: sql`winner.body`,
+    coverageTextExpr: sql`coalesce(winner.body, '')`,
+    snippetAlias: "commentSnippet",
+    truncatedAlias: "commentSnippetTruncated",
+    coverageAlias: "commentTokenCoverage",
+    previewImageAlias: "commentPreviewImageUrl",
+    tokens: taskSearch.tokens,
+    lowerTerms,
+  });
 }
 
 export function buildDocumentSnippetQuery(
@@ -277,12 +289,10 @@ export function buildDocumentSnippetQuery(
   lowerTerms: string[],
 ): SQL {
   const singleToken = taskSearch.tokens.length <= 1;
-  const rankCoverageExpr = singleToken
-    ? sql`1::int`
-    : sql`(${sql.join(
-      taskSearch.tokens.map((_, index) => sql`CASE WHEN ${taskSearchTermMatch(sql`search_documents.title`, taskSearch, index)} OR ${taskSearchTermMatch(sql`search_documents.latest_body`, taskSearch, index)} THEN 1 ELSE 0 END`),
-      sql` + `,
-    )})::int`;
+  const rankCoverageExpr = sqlRankCoverageExpr(
+    taskSearch,
+    (index) => sql`${taskSearchTermMatch(sql`search_documents.title`, taskSearch, index)} OR ${taskSearchTermMatch(sql`search_documents.latest_body`, taskSearch, index)}`,
+  );
   const orderByClause = singleToken
     ? sql`
         search_issue_documents.issue_id,
@@ -304,44 +314,44 @@ export function buildDocumentSnippetQuery(
   const titleMatchExpr = lowerTerms.length === 0
     ? sql`false`
     : sql`(${sql.join(lowerTerms.map((term) => sql`strpos(lower(coalesce(winner.title, '')), ${term}) > 0`), sql` OR `)})`;
-  const substringCoverageExpr = sqlSubstringCoverageExpr(
-    sql`coalesce(winner.title, '') || ' ' || coalesce(winner.latest_body, '')`,
-    taskSearch.tokens,
-  );
 
-  return sql`
-    WITH winner AS (
-      SELECT DISTINCT ON (search_issue_documents.issue_id)
-        search_issue_documents.issue_id AS "issueId",
-        search_issue_documents.key AS "documentKey",
-        search_documents.id AS "documentId",
-        search_documents.title AS "documentTitle",
-        search_documents.title,
-        search_documents.latest_body,
-        ${rankCoverageExpr} AS "documentRankCoverage"
-      FROM issue_documents search_issue_documents
+  return buildSnippetWinnerQuery({
+    distinctOn: sql`search_issue_documents.issue_id`,
+    winnerColumns: sql`
+      search_issue_documents.issue_id AS "issueId",
+      search_issue_documents.key AS "documentKey",
+      search_documents.id AS "documentId",
+      search_documents.title AS "documentTitle",
+      search_documents.title,
+      search_documents.latest_body,
+      ${rankCoverageExpr} AS "documentRankCoverage"
+    `,
+    fromClause: sql`
+      issue_documents search_issue_documents
       INNER JOIN documents search_documents
         ON search_documents.id = search_issue_documents.document_id
         AND search_documents.company_id = search_issue_documents.company_id
-      WHERE search_issue_documents.company_id = ${companyId}
-        AND search_issue_documents.issue_id = ANY(${sqlUuidArray(issueIds)})
-        AND (
-          ${taskSearchFieldMatch(sql`search_documents.title`, taskSearch)}
-          OR ${taskSearchFieldMatch(sql`search_documents.latest_body`, taskSearch)}
-        )
-      ORDER BY ${orderByClause}
-    )
-    SELECT
-      winner."issueId",
-      winner."documentId",
-      winner."documentKey",
-      winner."documentTitle",
-      ${sqlBoundedSnippetExpr(sql`winner.latest_body`, lowerTerms, titleMatchExpr)} AS "documentSnippet",
-      (winner.latest_body IS NOT NULL AND char_length(winner.latest_body) > ${SNIPPET_SQL_RAW_LIMIT}) AS "documentSnippetTruncated",
-      ${substringCoverageExpr} AS "documentTokenCoverage",
-      ${sqlPreviewImageUrlExpr(sql`winner.latest_body`)} AS "documentPreviewImageUrl"
-    FROM winner
-  `;
+    `,
+    whereClause: sql`
+      search_issue_documents.company_id = ${companyId}
+      AND search_issue_documents.issue_id = ANY(${sqlUuidArray(issueIds)})
+      AND (
+        ${taskSearchFieldMatch(sql`search_documents.title`, taskSearch)}
+        OR ${taskSearchFieldMatch(sql`search_documents.latest_body`, taskSearch)}
+      )
+    `,
+    orderByClause,
+    outerColumns: sql`winner."issueId", winner."documentId", winner."documentKey", winner."documentTitle"`,
+    bodyCol: sql`winner.latest_body`,
+    coverageTextExpr: sql`coalesce(winner.title, '') || ' ' || coalesce(winner.latest_body, '')`,
+    snippetAlias: "documentSnippet",
+    truncatedAlias: "documentSnippetTruncated",
+    coverageAlias: "documentTokenCoverage",
+    previewImageAlias: "documentPreviewImageUrl",
+    tokens: taskSearch.tokens,
+    lowerTerms,
+    titleMatchExpr,
+  });
 }
 
 export async function enrichIssueSnippets(
@@ -446,150 +456,4 @@ export async function enrichIssueSnippets(
       documentPreviewImageUrl: document?.documentPreviewImageUrl ?? row.documentPreviewImageUrl,
     };
   });
-}
-
-export function selectPrimarySnippets(row: IssueSearchRow, normalizedQuery: string, tokens: string[]) {
-  const terms = matchTerms(normalizedQuery, tokens);
-  const identifierQuery = parseTaskSearch(normalizedQuery).identifierQuery;
-  if (!terms.includes(identifierQuery)) terms.push(identifierQuery);
-  const matchedFields = new Set(row.matchedFields ?? []);
-  const candidates: Array<CompanySearchSnippet | null> = [];
-  if (matchedFields.has("identifier")) {
-    candidates.push(createSnippet("identifier", "Identifier", row.identifier, terms));
-  }
-  if (matchedFields.has("title")) {
-    candidates.push(createSnippet("title", "Title", row.title, terms));
-  }
-  const description = matchedFields.has("description")
-    ? createSnippet("description", "Description", row.description, terms) : null;
-  const directMatch = Number(row.score) >= 3000 || Number(row.score) < 2000;
-  if (directMatch) candidates.push(description);
-  const context = [
-    {
-      field: "comment",
-      label: "Comment",
-      text: row.commentSnippet,
-      tokenCoverage: row.commentTokenCoverage,
-    },
-    {
-      field: "document",
-      label: row.documentTitle || "Document",
-      text: [row.documentTitle, row.documentSnippet].filter(Boolean).join(" "),
-      tokenCoverage: row.documentTokenCoverage,
-    },
-  ].filter((source) => matchedFields.has(source.field));
-  const coverage = (source: { text: string | null; tokenCoverage?: number | null }) =>
-    source.tokenCoverage ?? tokens.filter((term) => (source.text ?? "").toLowerCase().includes(term)).length;
-  context.sort((left, right) => coverage(right) - coverage(left));
-  const contextSnippets = context.map((source) => createSnippet(source.field, source.label, source.text, terms));
-  if (directMatch) candidates.push(...contextSnippets);
-  else candidates.unshift(...contextSnippets);
-  if (!directMatch) candidates.push(description);
-  return candidates.filter((snippet): snippet is CompanySearchSnippet => Boolean(snippet)).slice(0, 2);
-}
-
-export function issueResult(
-  row: IssueSearchRow,
-  prefix: string,
-  normalizedQuery: string,
-  tokens: string[],
-): CompanySearchResult {
-  const snippets = selectPrimarySnippets(row, normalizedQuery, tokens);
-  const sourceLabel = snippets[0]?.label ?? null;
-  const documentSuffix = row.documentKey ? `#document-${encodeURIComponent(row.documentKey)}` : "";
-  const commentSuffix = row.commentId ? `#comment-${encodeURIComponent(row.commentId)}` : "";
-  const directMatch = Number(row.score) >= 3000 || Number(row.score) < 2000;
-  const evidence = snippets.find((snippet) => snippet.field === "comment" || snippet.field === "document");
-  const suffix = directMatch ? "" : evidence?.field === "comment" ? commentSuffix
-    : evidence?.field === "document" ? documentSuffix : "";
-  const issue: CompanySearchIssueSummary = {
-    id: row.id,
-    identifier: row.identifier,
-    title: row.title,
-    status: row.status as CompanySearchIssueSummary["status"],
-    displayStatus: row.displayStatus as CompanySearchIssueSummary["displayStatus"],
-    priority: row.priority as CompanySearchIssueSummary["priority"],
-    assigneeAgentId: row.assigneeAgentId,
-    assigneeUserId: row.assigneeUserId,
-    projectId: row.projectId,
-    updatedAt: iso(row.updatedAt)!,
-  };
-  const previewImageUrl =
-    extractFirstImageUrl(row.description) ??
-    row.commentPreviewImageUrl ??
-    extractFirstImageUrl(row.commentSnippet) ??
-    row.documentPreviewImageUrl ??
-    extractFirstImageUrl(row.documentSnippet);
-  return {
-    id: row.id,
-    type: "issue",
-    score: Number(row.score),
-    title: row.identifier ? `${row.identifier} ${row.title}` : row.title,
-    href: issueHref(prefix, row, suffix),
-    matchedFields: row.matchedFields ?? [],
-    sourceLabel,
-    snippet: snippets[0]?.text ?? null,
-    snippets,
-    issue,
-    updatedAt: issue.updatedAt,
-    previewImageUrl,
-  };
-}
-
-export function scoreSimpleRow(row: SimpleSearchRow, normalizedQuery: string, tokens: string[]) {
-  const haystack = [row.title, row.description, row.role].filter(Boolean).join(" ").toLowerCase();
-  let score = haystack.includes(normalizedQuery) ? 90 : 0;
-  for (const token of tokens) {
-    if (haystack.includes(token)) score += 20;
-  }
-  if (row.title.toLowerCase().startsWith(normalizedQuery)) score += 80;
-  return score * 10;
-}
-
-export function artifactResult(
-  artifact: CompanyArtifact,
-  normalizedQuery: string,
-  tokens: string[],
-): CompanySearchResult {
-  const terms = matchTerms(normalizedQuery, tokens);
-  const snippet = createSnippet(
-    "artifact",
-    "Artifact",
-    artifact.previewText ?? artifact.title,
-    terms,
-  );
-  const summary: CompanySearchArtifactSummary = {
-    id: artifact.id,
-    source: artifact.source,
-    mediaKind: artifact.mediaKind,
-    issueId: artifact.issue.id,
-    issueIdentifier: artifact.issue.identifier,
-    issueTitle: artifact.issue.title,
-    projectId: artifact.project?.id ?? null,
-    projectName: artifact.project?.name ?? null,
-    updatedAt: artifact.updatedAt,
-  };
-  const score = scoreSimpleRow({
-    id: artifact.id,
-    title: artifact.title,
-    description: [artifact.previewText, artifact.issue.identifier, artifact.issue.title, artifact.project?.name]
-      .filter(Boolean)
-      .join(" "),
-    createdAt: new Date(artifact.updatedAt),
-    updatedAt: new Date(artifact.updatedAt),
-  }, normalizedQuery, tokens);
-  return {
-    id: artifact.id,
-    type: "artifact",
-    score,
-    title: artifact.title,
-    href: artifact.href,
-    matchedFields: ["artifact"],
-    sourceLabel: snippet?.label ?? "Artifact",
-    snippet: snippet?.text ?? artifact.previewText,
-    snippets: snippet ? [snippet] : [],
-    artifact: summary,
-    updatedAt: artifact.updatedAt,
-    previewImageUrl: artifact.mediaKind === "image" ? artifact.contentPath : null,
-  };
 }

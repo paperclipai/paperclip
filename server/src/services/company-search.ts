@@ -46,16 +46,18 @@ import {
 import { companySearchExtractService } from "./company-search-extract.js";
 import {
   artifactResult,
-  createSnippet,
-  enrichIssueSnippets,
   iso,
   issueResult,
-  matchTerms,
   priorityRank,
   routePrefix,
   scoreSimpleRow,
-  type IssueSearchRow,
   type SimpleSearchRow,
+} from "./company-search-results.js";
+import {
+  createSnippet,
+  enrichIssueSnippets,
+  matchTerms,
+  type IssueSearchRow,
 } from "./company-search-snippets.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchFieldMatch, taskSearchScore } from "./task-search.js";
