@@ -110,13 +110,12 @@ export function Artifacts() {
 
   const updateParams = useCallback(
     (mutate: (next: URLSearchParams) => void) => {
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev);
-        mutate(next);
-        return next;
-      });
+      const next = new URLSearchParams(searchParams);
+      mutate(next);
+      if (next.toString() === searchParams.toString()) return;
+      setSearchParams(next);
     },
-    [setSearchParams],
+    [searchParams, setSearchParams],
   );
 
   const selectKind = useCallback(
@@ -196,18 +195,24 @@ export function Artifacts() {
 
   const artifactsQuery = useInfiniteQuery({
     queryKey: queryKeys.artifacts.list(selectedCompanyId!, kind, query, groupBy, groupIssueId),
-    queryFn: ({ pageParam }) =>
-      artifactsApi.list(selectedCompanyId!, {
-        kind,
-        q: query || undefined,
-        groupBy,
-        groupIssueId,
-        limit: ARTIFACTS_PAGE_SIZE,
-        cursor: pageParam,
-      }),
+    queryFn: ({ pageParam, signal }) =>
+      artifactsApi.list(
+        selectedCompanyId!,
+        {
+          kind,
+          q: query || undefined,
+          groupBy,
+          groupIssueId,
+          limit: ARTIFACTS_PAGE_SIZE,
+          cursor: pageParam,
+        },
+        { signal },
+      ),
     enabled: !!selectedCompanyId,
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const {
     data,
@@ -220,15 +225,16 @@ export function Artifacts() {
 
   useEffect(() => {
     const target = loadMoreRef.current;
-    if (!target || !hasNextPage || isFetchingNextPage) return;
+    if (!target || !hasNextPage || isFetching || isFetchingNextPage) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
         void fetchNextPage();
       }
     }, { rootMargin: "320px 0px" });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
+  }, [fetchNextPage, hasNextPage, isFetching, isFetchingNextPage]);
 
   const artifacts = useMemo(() => data?.pages.flatMap((page) => page.artifacts) ?? [], [data]);
   const groups = useMemo(

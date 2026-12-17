@@ -1,4 +1,4 @@
-import { APP_STORE_DEFINITIONS, aiConnectionRouterAppDefinition, appSupportsCatalogSetup, pluginAppSlug } from "@paperclipai/shared";
+import { APP_STORE_DEFINITIONS, aiConnectionRouterAppDefinition, aiProviderPluginAppDefinition, appSupportsCatalogSetup, pluginAppSlug } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
 import {
   MCP_DIRECT_OAUTH_CONNECT_SLUGS,
@@ -86,6 +86,18 @@ describe("app connect policy", () => {
     expect(canEnterAppsConnect(params)).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=ai-router-invalid"))).toBe(false);
     expect(canEnterAppsConnect(new URLSearchParams("source=ai-router-1"))).toBe(false);
+  });
+
+  it("lets installed AI provider plugins reach host catalog validation", () => {
+    const provider = aiProviderPluginAppDefinition("example.ai-provider", {
+      name: "Example AI",
+      description: "Managed AI provider",
+      protocol: "chat",
+    });
+    const params = new URL(appSourceConnectHref(provider.slug), "http://paperclip.test").searchParams;
+    expect(canEnterAppsConnect(params)).toBe(true);
+    expect(canEnterAppsConnect(new URLSearchParams("source=ai-provider-invalid"))).toBe(false);
+    expect(canEnterAppsConnect(new URLSearchParams("source=ai-provider-1"))).toBe(false);
   });
 
   it("lets plugin-provided connectors reach host catalog validation", () => {

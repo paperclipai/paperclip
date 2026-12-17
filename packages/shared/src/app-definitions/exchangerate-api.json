@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "slug": "exchangerate-api",
+  "name": "ExchangeRate-API",
+  "description": "Retrieve live ISO 4217 currency exchange rates, convert currency pairs, list supported currencies, and check API quota via ExchangeRate-API v6.",
+  "categories": [
+    "commerce",
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/exchangerate-api.svg"
+  },
+  "urlPatterns": [
+    "https://v6.exchangerate-api.com/*"
+  ],
+  "docsUrl": "https://www.exchangerate-api.com/docs/overview",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "exchangerate_get_latest_rates",
+      "exchangerate_convert_pair",
+      "exchangerate_list_supported_codes",
+      "exchangerate_get_quota"
+    ],
+    "write": []
+  },
+  "agentInstructions": {
+    "id": "exchangerate-api-default-v1",
+    "version": 1,
+    "text": "When working with ExchangeRate-API: use read-only calls to fetch latest FX rates, convert currency pairs, list supported ISO 4217 codes, or check monthly request quota, passing specific target symbols when only a few currencies are needed; no write actions are supported. Send only public 3-letter ISO currency codes and numeric amounts—never private user data, credentials, or internal secrets. If a call returns quota-reached, unsupported-code, or fails, report the error cleanly and verify the currency code rather than retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "ExchangeRate-API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect ExchangeRate-API using your v6 API key from the ExchangeRate-API dashboard.",
+      "defaults": {
+        "serverUrl": "https://v6.exchangerate-api.com"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Enter ExchangeRate-API key",
+          "helperMd": "Copy your v6 API key from your ExchangeRate-API dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Fetch live FX rates, convert currency pairs, list supported ISO 4217 currency codes, and check monthly quota via read-only REST calls.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://www.exchangerate-api.com/docs/overview",
+        "keys": "https://app.exchangerate-api.com/dashboard"
+      }
+    }
+  ]
+}

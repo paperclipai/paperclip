@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   chatEndpointResources,
   chatIdentityLinks,
@@ -20,6 +20,21 @@ export async function slackAuthorizationRevision(
   agentId: string,
   userId: string,
 ) {
+  const bindingAppliesToAgent = sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`;
+  const profileBoundToAgent = (profileId: typeof toolProfiles.id | typeof toolProfileEntries.profileId) => sql`exists (
+    select 1 from ${toolProfileBindings}
+    where ${toolProfileBindings.companyId} = ${companyId}
+      and ${toolProfileBindings.profileId} = ${profileId}
+      and ${bindingAppliesToAgent}
+  )`;
+  const selectorAppliesTo = (key: "connectionId" | "agentId", expected: string) => {
+    const field = sql.raw(`'${key}'`);
+    return sql`(
+      coalesce(jsonb_typeof(${toolPolicies.selectors}->${field}), '') <> 'string'
+      or ${toolPolicies.selectors}->>${field} = ''
+      or ${toolPolicies.selectors}->>${field} = ${expected}
+    )`;
+  };
   const queries = [
     db
       .select({
@@ -39,7 +54,6 @@ export async function slackAuthorizationRevision(
         id: chatIdentityLinks.id,
         status: chatIdentityLinks.status,
         user: chatIdentityLinks.paperclipUserId,
-        updatedAt: chatIdentityLinks.updatedAt,
       })
       .from(chatIdentityLinks)
       .where(
@@ -53,7 +67,7 @@ export async function slackAuthorizationRevision(
       .select({
         id: connectionGrants.id,
         status: connectionGrants.status,
-        updatedAt: connectionGrants.updatedAt,
+        kind: connectionGrants.kind,
       })
       .from(connectionGrants)
       .where(
@@ -78,24 +92,74 @@ export async function slackAuthorizationRevision(
         ),
       ),
     db
-      .select(getTableColumns(toolPolicies))
+      .select({
+        id: toolPolicies.id,
+        policyType: toolPolicies.policyType,
+        priority: toolPolicies.priority,
+        enabled: toolPolicies.enabled,
+        selectors: toolPolicies.selectors,
+        conditions: toolPolicies.conditions,
+        config: toolPolicies.config,
+      })
       .from(toolPolicies)
-      .where(eq(toolPolicies.companyId, companyId)),
+      .where(
+        and(
+          eq(toolPolicies.companyId, companyId),
+          selectorAppliesTo("connectionId", connectionId),
+          selectorAppliesTo("agentId", agentId),
+        ),
+      ),
     db
-      .select(getTableColumns(toolProfiles))
+      .select({
+        id: toolProfiles.id,
+        profileKey: toolProfiles.profileKey,
+        status: toolProfiles.status,
+        defaultAction: toolProfiles.defaultAction,
+        metadataSource: sql<unknown>`${toolProfiles.metadata}->'source'`,
+        metadataConnectionId: sql<unknown>`${toolProfiles.metadata}->'connectionId'`,
+        metadataAgentId: sql<unknown>`${toolProfiles.metadata}->'agentId'`,
+      })
       .from(toolProfiles)
-      .where(eq(toolProfiles.companyId, companyId)),
+      .where(
+        and(
+          eq(toolProfiles.companyId, companyId),
+          profileBoundToAgent(toolProfiles.id),
+        ),
+      ),
     db
-      .select(getTableColumns(toolProfileEntries))
+      .select({
+        id: toolProfileEntries.id,
+        profileId: toolProfileEntries.profileId,
+        selectorType: toolProfileEntries.selectorType,
+        effect: toolProfileEntries.effect,
+        applicationId: toolProfileEntries.applicationId,
+        connectionId: toolProfileEntries.connectionId,
+        catalogEntryId: toolProfileEntries.catalogEntryId,
+        toolName: toolProfileEntries.toolName,
+        riskLevel: toolProfileEntries.riskLevel,
+        conditions: toolProfileEntries.conditions,
+      })
       .from(toolProfileEntries)
-      .where(eq(toolProfileEntries.companyId, companyId)),
+      .where(
+        and(
+          eq(toolProfileEntries.companyId, companyId),
+          sql`(${toolProfileEntries.selectorType} <> 'connection' or ${toolProfileEntries.connectionId} is null or ${toolProfileEntries.connectionId} = ${connectionId})`,
+          profileBoundToAgent(toolProfileEntries.profileId),
+        ),
+      ),
     db
-      .select(getTableColumns(toolProfileBindings))
+      .select({
+        id: toolProfileBindings.id,
+        profileId: toolProfileBindings.profileId,
+        targetType: toolProfileBindings.targetType,
+        targetId: toolProfileBindings.targetId,
+        priority: toolProfileBindings.priority,
+      })
       .from(toolProfileBindings)
       .where(
         and(
           eq(toolProfileBindings.companyId, companyId),
-          eq(toolProfileBindings.targetId, agentId),
+          bindingAppliesToAgent,
         ),
       ),
   ];

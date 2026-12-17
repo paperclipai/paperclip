@@ -1,3 +1,4 @@
+import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
@@ -35,8 +36,17 @@ export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretR
   const managedGoogleAccess = createManagedGoogleAccessRemoval(db, { currentCloudConnector });
   const antigravitySignIn = createAntigravitySignInRemoval(db, { secrets });
   return {
-    listConnectionGrants: async (idOrUid: string, companyId?: string) => {
-      const connection = await getConnectionRow(idOrUid, companyId);
+    listConnectionGrants: async (
+      idOrUid: string,
+      companyId?: string,
+      existingConnection?: typeof toolConnections.$inferSelect,
+    ) => {
+      const connection =
+        existingConnection
+        && (existingConnection.id === idOrUid || existingConnection.uid === idOrUid)
+        && (companyId === undefined || existingConnection.companyId === companyId)
+          ? existingConnection
+          : await getConnectionRow(idOrUid, companyId);
       const grants = await db
         .select()
         .from(connectionGrants)
@@ -453,33 +463,39 @@ replaceConnectionGrantMembers: async (
         connection.companyId,
         input.credentialSecretRefs ?? [],
       );
-      if (input.isDefault) {
-        await db
-          .update(connectionGrants)
-          .set({ isDefault: false, updatedAt: new Date() })
-          .where(
-            and(
-              eq(connectionGrants.connectionId, connection.id),
-              eq(connectionGrants.kind, "organization"),
-            ),
-          );
-      }
       const binding = actorBinding(actor);
-      const [grant] = await db
-        .insert(connectionGrants)
-        .values({
-          companyId: connection.companyId,
-          connectionId: connection.id,
-          kind: "organization",
-          providerTenant: input.providerTenant,
-          credentialSecretRefs: input.credentialSecretRefs ?? [],
-          status: "active",
-          isDefault: input.isDefault ?? false,
-          createdByAgentId:
-            binding.actorType === "agent" ? binding.actorId : null,
-          createdByUserId: connectionActorUserId(actor),
-        })
-        .returning();
+      const grant = await db.transaction(async (tx) => {
+        const { connection: locked } = await lockGrantsThenConnection(tx, connection, "organization");
+        if (!locked) throw notFound("Tool connection not found");
+        await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
+        if (input.isDefault) {
+          await tx
+            .update(connectionGrants)
+            .set({ isDefault: false, updatedAt: new Date() })
+            .where(
+              and(
+                eq(connectionGrants.connectionId, connection.id),
+                eq(connectionGrants.kind, "organization"),
+              ),
+            );
+        }
+        const [created] = await tx
+          .insert(connectionGrants)
+          .values({
+            companyId: connection.companyId,
+            connectionId: connection.id,
+            kind: "organization",
+            providerTenant: input.providerTenant,
+            credentialSecretRefs: input.credentialSecretRefs ?? [],
+            status: "active",
+            isDefault: input.isDefault ?? false,
+            createdByAgentId:
+              binding.actorType === "agent" ? binding.actorId : null,
+            createdByUserId: connectionActorUserId(actor),
+          })
+          .returning();
+        return created;
+      });
       if (!grant) throw new Error("Failed to create connection installation");
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,

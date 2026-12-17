@@ -126,4 +126,54 @@ describe("onboarding first-task gating in AnnouncementWell and GitHubStarPrompt"
     });
     expect(issuesApiMock.listCompact).not.toHaveBeenCalled();
   });
+
+  it("keeps settled onboardingFirstTask fresh indefinitely across remounts while active onboarding still refetches when stale", async () => {
+    vi.useFakeTimers();
+    try {
+      issuesApiMock.listCompact.mockResolvedValueOnce([
+        { id: "t-1", originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, status: "done" },
+      ]);
+      function Probe() {
+        useOnboardingInProgress("company-1");
+        return null;
+      }
+
+      await act(async () => {
+        root.render(<QueryClientProvider client={queryClient}><Probe /></QueryClientProvider>);
+      });
+      expect(issuesApiMock.listCompact).toHaveBeenCalledTimes(1);
+
+      // Unmount, advance 10 minutes (past the previous 5-minute staleTime), remount -> 0 refetches.
+      await act(async () => root.unmount());
+      vi.advanceTimersByTime(10 * 60_000);
+      root = createRoot(container);
+      await act(async () => {
+        root.render(<QueryClientProvider client={queryClient}><Probe /></QueryClientProvider>);
+      });
+      expect(issuesApiMock.listCompact).toHaveBeenCalledTimes(1);
+
+      // Active unfinished onboarding task still uses finite staleTime and refetches after 2 minutes.
+      queryClient.clear();
+      issuesApiMock.listCompact.mockClear();
+      issuesApiMock.listCompact.mockResolvedValue([
+        { id: "t-2", originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, status: "in_progress" },
+      ]);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      await act(async () => {
+        root.render(<QueryClientProvider client={queryClient}><Probe /></QueryClientProvider>);
+      });
+      expect(issuesApiMock.listCompact).toHaveBeenCalledTimes(1);
+
+      await act(async () => root.unmount());
+      vi.advanceTimersByTime(2 * 60_000);
+      root = createRoot(container);
+      await act(async () => {
+        root.render(<QueryClientProvider client={queryClient}><Probe /></QueryClientProvider>);
+      });
+      expect(issuesApiMock.listCompact).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

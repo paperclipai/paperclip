@@ -14,6 +14,51 @@ const handoffSchema = z.object({
 const key = "runnerTaskCredentialHandoff";
 type Scope = { companyId: string; leaseId: string; expectedTaskId?: string };
 
+export const PLUGIN_TASK_CREDENTIAL_HANDOFF_FAILURE_REASONS = [
+  "credential_export_failed",
+  "credential_provider_mismatch",
+  "credential_snapshot_invalid",
+  "credential_authority_unavailable",
+  "credential_authority_changed",
+  "credential_handoff_changed",
+  "credential_termination_unconfirmed",
+  "credential_writeback_failed",
+] as const;
+
+export type PluginTaskCredentialHandoffFailureReason =
+  (typeof PLUGIN_TASK_CREDENTIAL_HANDOFF_FAILURE_REASONS)[number];
+
+const PLUGIN_TASK_CREDENTIAL_HANDOFF_FAILURE_REASON_SET: ReadonlySet<string> = new Set(
+  PLUGIN_TASK_CREDENTIAL_HANDOFF_FAILURE_REASONS,
+);
+
+function credentialHandoffError(
+  message: string,
+  reason: PluginTaskCredentialHandoffFailureReason,
+  cause?: unknown,
+): Error {
+  return Object.assign(
+    cause === undefined ? new Error(message) : new Error(message, { cause }),
+    { credentialHandoffReason: reason },
+  );
+}
+
+/** Reads only a closed-enum credential handoff failure reason; never forwards raw error text. */
+export function readPluginTaskCredentialHandoffFailureReason(
+  error: unknown,
+): PluginTaskCredentialHandoffFailureReason | null {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    const reason = typeof current === "object"
+      ? (current as { credentialHandoffReason?: unknown }).credentialHandoffReason
+      : undefined;
+    if (typeof reason === "string" && PLUGIN_TASK_CREDENTIAL_HANDOFF_FAILURE_REASON_SET.has(reason)) {
+      return reason as PluginTaskCredentialHandoffFailureReason;
+    }
+    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return null;
+}
+
 export function canReadStoppedPluginTaskCredential(metadata: Record<string, unknown>, accountIdentity: string): boolean {
   const handoff = handoffSchema.safeParse(metadata[key]);
   return metadata.runnerTaskExecutionStopped === true && handoff.success &&
@@ -80,14 +125,33 @@ async function writeBackCredentials(
 ) {
   const { companyId } = scope;
   const provider = handoff.provider ?? "codex";
+  const exportCredential = async (accountIdentity: string) => {
+    try {
+      return await fetchCredential(accountIdentity);
+    } catch (error) {
+      if (readPluginTaskCredentialHandoffFailureReason(error)) throw error;
+      if (error instanceof Error) {
+        try {
+          Object.assign(error, { credentialHandoffReason: "credential_export_failed" as const });
+          throw error;
+        } catch (assignError) {
+          if (assignError === error) throw error;
+          throw credentialHandoffError(error.message, "credential_export_failed", error);
+        }
+      }
+      throw credentialHandoffError("Plugin task credential export failed", "credential_export_failed", error);
+    }
+  };
   if (provider === "antigravity") {
     const base = handoff.binding.google?.credentialSha256;
-    if (!base) throw new Error("Plugin task Google credential authority unavailable");
+    if (!base) throw credentialHandoffError("Plugin task Google credential authority unavailable", "credential_authority_unavailable");
     const previous = metadata.runnerTaskGoogleCredentialHash;
     return syncManagedAntigravityCredential(db, companyId, handoff.binding, async () => {
-      const credential = await fetchCredential(handoff.accountIdentity);
+      const credential = await exportCredential(handoff.accountIdentity);
       if (credential === null) return null;
-      if (credential.type !== "auth-file" || credential.provider !== provider) throw new Error("Plugin task credential provider mismatch");
+      if (credential.type !== "auth-file" || credential.provider !== provider) {
+        throw credentialHandoffError("Plugin task credential provider mismatch", "credential_provider_mismatch");
+      }
       return credential.content;
     }, {
       expectedHash: typeof previous === "string" ? previous : base,
@@ -100,22 +164,26 @@ async function writeBackCredentials(
           sql`coalesce(${environmentLeases.metadata}->>'runnerTaskExecutionStopped', 'false') = ${metadata.runnerTaskExecutionStopped === true ? "true" : "false"}`,
           sql`${environmentLeases.metadata}->>'runnerTaskGoogleCredentialHash' is not distinct from ${previous ?? null}`,
         )).returning({ id: environmentLeases.id });
-        if (!updated.length) throw new Error("Plugin task Google credential authority changed");
+        if (!updated.length) {
+          throw credentialHandoffError("Plugin task Google credential authority changed", "credential_authority_changed");
+        }
       },
     });
   }
   if (handoff.binding.google) return syncManagedAntigravityCredential(db, companyId, handoff.binding, async () => {
-    const credential = await fetchCredential(handoff.accountIdentity);
+    const credential = await exportCredential(handoff.accountIdentity);
     if (credential === null) return null;
     const value = credential.type === "provider-env" && credential.provider === "antigravity"
       ? credential.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET : undefined;
-    if (!value) throw new Error("Plugin task credential provider mismatch");
+    if (!value) throw credentialHandoffError("Plugin task credential provider mismatch", "credential_provider_mismatch");
     return value;
   });
   return syncManagedAiCredentials(db, companyId, handoff.binding, provider, async () => {
-    const credential = await fetchCredential(handoff.accountIdentity);
+    const credential = await exportCredential(handoff.accountIdentity);
     if (credential === null) return null;
-    if (credential.type !== "auth-file" || credential.provider !== provider) throw new Error("Plugin task credential provider mismatch");
+    if (credential.type !== "auth-file" || credential.provider !== provider) {
+      throw credentialHandoffError("Plugin task credential provider mismatch", "credential_provider_mismatch");
+    }
     return credential.content;
   });
 }
@@ -132,11 +200,17 @@ export async function settlePluginTaskCredentialHandoff(
   if (handoff.state === "complete") return;
   const dispatched = metadata.runnerTaskDispatched === true || !!metadata.runnerTaskIdentity;
   if (dispatched && metadata.runnerTaskExecutionStopped !== true) {
-    throw new Error("Plugin task credential process termination is unconfirmed");
+    throw credentialHandoffError("Plugin task credential process termination is unconfirmed", "credential_termination_unconfirmed");
   }
-  const outcome = dispatched
-    ? await writeBackCredentials(db, scope, metadata, handoff, fetchCredential)
-    : "not_dispatched";
+  let outcome: Awaited<ReturnType<typeof writeBackCredentials>> | "not_dispatched";
+  try {
+    outcome = dispatched
+      ? await writeBackCredentials(db, scope, metadata, handoff, fetchCredential)
+      : "not_dispatched";
+  } catch (error) {
+    if (readPluginTaskCredentialHandoffFailureReason(error)) throw error;
+    throw credentialHandoffError("Plugin task credential writeback failed", "credential_writeback_failed", error);
+  }
   const settled = { ...handoff, state: "complete" as const, outcome };
   const completed = await db.update(environmentLeases).set({
     metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [key]: settled })}::jsonb`,
@@ -152,7 +226,7 @@ export async function settlePluginTaskCredentialHandoff(
     const saved = handoffSchema.safeParse(current?.metadata?.[key]);
     if (scope.expectedTaskId !== undefined && current?.taskId !== scope.expectedTaskId ||
         !saved.success || !isDeepStrictEqual({ ...saved.data, outcome: settled.outcome }, settled)) {
-      throw new Error("Plugin task credential handoff changed");
+      throw credentialHandoffError("Plugin task credential handoff changed", "credential_handoff_changed");
     }
   }
 }

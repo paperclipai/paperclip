@@ -31,7 +31,8 @@ describe("native Studio test authorization", () => {
     const wakes = await server.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, fixture.companyId));
     const create = call("create_task", { title: "Must not escape Studio", idempotencyKey: "denied-create", assigneeActorId: fixture.agentId });
     for (const denied of [create, call("search_tasks"), call("list_agents"), call("list_people"), call("list_approvals"),
-      call("get_agent", { actorId: fixture.agentId }), call("connection_request", { service: "notion" })]) {
+      call("get_agent", { actorId: fixture.agentId }), call("connection_request", { service: "notion" }),
+      call("run_paperclip_script", { code: "return 1;", readOnly: true })]) {
       await expect(authority.execute(denied)).rejects.toMatchObject({ status: 403 });
       await expect(authority.recover(denied)).rejects.toMatchObject({ status: 403 });
     }

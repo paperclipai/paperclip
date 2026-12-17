@@ -107,7 +107,9 @@ describe("the Runner image an application image build copies in docker.yml", () 
   };
 
   it("runs only when the repository variable has the enabling value, in the canonical repository, and not otherwise", () => {
-    expect(condition(resolver, 4)).toBe(`vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && ${canonical}`);
+    expect(condition(resolver, 4)).toBe(
+      `\${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && ${canonical} }}`,
+    );
     expect(workflow.match(/RUNNER_IMAGE_CONSUME_ENABLED/g)).toHaveLength(1);
     expect(Object.keys(jobs).filter((name) => jobs[name].includes("runner-image-resolve.mjs"))).toEqual(["runner_image"]);
     expect(read("docker-app-check.yml")).not.toMatch(/runner-image-resolve|RUNNER_IMAGE_CONSUME_ENABLED|build-contexts|--build-context|io\.paperclip\.runner|runner_image/);
@@ -196,6 +198,8 @@ describe("the Runner image an application image build copies in docker.yml", () 
     expect(permissions(resolver)).toEqual(["contents: read", "actions: read", "attestations: read"]);
     expect(resolver.slice(0, resolver.indexOf("\n    steps:\n"))).not.toMatch(credential);
     expect(steps(resolver).filter((step) => credential.test(step)).map((step) => /- name: (.+)/.exec(step)![1])).toEqual([
+      "Check release CI reader app credentials",
+      "Create read-only GitHub App token for Runner image wait",
       "Find the published Runner image of these inputs",
       "Verify the attestation of the Runner image",
     ]);

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql as sqlTag } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
   activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
@@ -11,6 +11,7 @@ import {
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE, STALLED_REPLACEMENT_ACTIVITY_ACTION } from "../services/recovery/assigned-work-sweep.js";
+import { automaticFollowUpPacing, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { activityRoutes } from "../routes/activity.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { OLDEST_DISPATCH_SHARE } from "../services/heartbeat/queued-run-dispatch-order.js";
@@ -36,6 +37,8 @@ describePostgres("assigned-work invariant sweep", () => {
     temporary = await startRecoveryPostgres("assigned-work-invariant-");
     db = createDb(temporary.connectionString);
   }, 240_000);
+
+  beforeEach(() => automaticFollowUpPacing(db).clear());
 
   afterAll(async () => {
     await db?.$client.end({ timeout: 0 });
@@ -548,6 +551,25 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(await sweep.checkIssue({ companyId: f.companyId, issueId: governed }))
       .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "question" } });
     expect(queue.calls.map(call => call.issueId)).toEqual([ordinary]);
+  }, 60_000);
+
+  it("repairs checked at the same moment share the last free start, and a repair that does not start gives it back", async () => {
+    const f = await seedCompany();
+    const [first, second, held] = [await f.issue(), await f.issue(), await f.issue()];
+    for (const issueId of [first, second, held]) await f.run(issueId);
+    const queue = wakeQueue();
+    const at = new Date();
+    const pacing = createAutomaticFollowUpPacing();
+    for (let used = 1; used < ASSIGNED_WORK_REPAIRS_PER_MINUTE; used += 1) pacing.record(at);
+    const sweep = assignedWorkSweep(db, { pacing, now: () => at, enqueueWakeup: queue.enqueueWakeup });
+    const failing = vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("Claim unavailable"));
+    await expect(sweep.checkIssue({ companyId: f.companyId, issueId: held })).rejects.toThrow("Claim unavailable");
+    failing.mockRestore();
+    expect(pacing.heldUntil(at)).toBeNull();
+
+    const outcomes = await Promise.all([first, second].map(issueId => sweep.checkIssue({ companyId: f.companyId, issueId })));
+    expect(outcomes.map(result => result?.outcome).sort()).toEqual(["deferred_rate_limit", "repaired"]);
+    expect(queue.calls).toHaveLength(1);
   }, 60_000);
 
   it("two servers sweeping the same violation at once create one wake", async () => {

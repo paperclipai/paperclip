@@ -180,7 +180,7 @@ describe("AgentMail durable email pipeline", () => {
     const extra = await second.service.setup(first.companyId, {
       assignedAgentId: first.agentId, apiKey: "test-key", inboxId: second.address,
       receiveMode: "websocket", idempotencyKey: randomUUID(),
-    }, { userId: "email-board" });
+    }, { userId: "email-board", requester: null });
     const assignments = await resolveConnectorAssignments(db, binding);
     expect(assignments).toHaveLength(1);
     expect(assignments[0].resources).toHaveLength(2);
@@ -343,7 +343,7 @@ describe("AgentMail durable email pipeline", () => {
         receiveMode: mode,
         idempotencyKey: endpointId,
       },
-      { userId: "email-board" },
+      { userId: "email-board", requester: null },
     );
     function message(
       id: string = randomUUID(),
@@ -1011,7 +1011,7 @@ describe("AgentMail durable email pipeline", () => {
       await expect(f.service.setup(f.companyId, {
         assignedAgentId: f.agentId, apiKey: "test-key", inboxId: f.address,
         receiveMode: "webhook", idempotencyKey: f.endpointId,
-      }, { userId: "email-board" })).rejects.toThrow();
+      }, { userId: "email-board", requester: null })).rejects.toThrow();
       expect(vi.mocked(f.fetcher).mock.calls.some(([url, init]) =>
         String(url).endsWith("/webhooks/owned-webhook") && init?.method === "DELETE",
       )).toBe(true);
@@ -1158,7 +1158,7 @@ describe("AgentMail durable email pipeline", () => {
       f.endpointId,
       "replacement-test-key",
       "websocket",
-      { userId: "email-board" },
+      { userId: "email-board", requester: null },
     );
     expect(reconnected.address).toBe(f.address);
     expect(reconnected.receiveMode).toBe("websocket");
@@ -1170,10 +1170,41 @@ describe("AgentMail durable email pipeline", () => {
     ).toEqual(before);
   });
 
+  it("refuses a support session that connects or reconnects an inbox key", async () => {
+    const f = await fixture();
+    const support = { userId: "email-board", requester: { type: "board", source: "cloud_tenant", supportSession: true } };
+    const refused = { status: 403, details: { code: "support_session_credentials_restricted" } };
+    const inbox = { assignedAgentId: f.agentId, apiKey: "support-key", receiveMode: "websocket" as const, idempotencyKey: randomUUID() };
+    const fetcher = vi.fn((...args: Parameters<typeof f.fetcher>) => f.fetcher(...args));
+    const service = emailChannelService(db, { heartbeat: { wakeup: f.wakeup }, fetch: fetcher });
+    await expect(service.setup(f.companyId, inbox, support)).rejects.toMatchObject(refused);
+    await expect(service.reconnect(f.endpointId, "support-key", "websocket", support)).rejects.toMatchObject(refused);
+    await expect(emailConnectionService(db, fetcher).connect(f.companyId, {
+      apiKey: "support-key", grantKind: "organization", allAgents: true, agentIds: [], idempotencyKey: randomUUID(),
+    }, support)).rejects.toMatchObject(refused);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(await f.service.getEndpoint(f.endpointId)).toMatchObject({ status: "active" });
+
+    const reconnect = (supportSession: boolean) => {
+      const server = express();
+      server.use(express.json());
+      server.use((req, _res, next) => {
+        req.actor = { type: "board", source: "cloud_tenant", userId: "email-board", companyIds: [f.companyId], isInstanceAdmin: true,
+          memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }], ...(supportSession ? { supportSession } : {}) };
+        next();
+      });
+      server.use("/api", emailRoutes(db, f.service));
+      server.use(errorHandler);
+      return request(server).post(`/api/email/inboxes/${f.endpointId}/reconnect`).send({ apiKey: "replacement-test-key", receiveMode: "websocket" });
+    };
+    expect((await reconnect(true)).status).toBe(403);
+    expect((await reconnect(false)).body).toMatchObject({ address: f.address, receiveMode: "websocket" });
+  });
+
   it("keeps live receiving active when the key cannot register a webhook", async () => {
     const f = await fixture("websocket");
     f.setWebhookError(403);
-    await expect(f.service.reconnect(f.endpointId, "replacement-test-key", "webhook", { userId: "email-board" }))
+    await expect(f.service.reconnect(f.endpointId, "replacement-test-key", "webhook", { userId: "email-board", requester: null }))
       .rejects.toThrow("Enable webhook create/read/delete permissions");
     expect(await f.service.getEndpoint(f.endpointId)).toMatchObject({ status: "active" });
     await f.receive(f.message());
@@ -1183,13 +1214,13 @@ describe("AgentMail durable email pipeline", () => {
   it("suggests only same-provider active credentials authorized for this user", async () => {
     const f = await fixture();
     const svc = emailConnectionService(db, f.fetcher);
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     const own = await svc.connect(f.companyId, { apiKey: "private-key", grantKind: "user", allAgents: false,
       agentIds: [], idempotencyKey: randomUUID() }, actor);
     const shared = await svc.connect(f.companyId, { apiKey: "shared-key", grantKind: "organization", allAgents: false,
       agentIds: [], idempotencyKey: randomUUID() }, actor);
     const other = await svc.connect(f.companyId, { apiKey: "other-user-key", grantKind: "user", allAgents: false,
-      agentIds: [], idempotencyKey: randomUUID() }, { userId: "different-user" });
+      agentIds: [], idempotencyKey: randomUUID() }, { userId: "different-user", requester: null });
     const choices = await svc.listCredentials(f.companyId, actor);
     expect(choices.map(option => option.id).sort()).toEqual([own.id, shared.id].sort());
     expect(JSON.stringify(choices)).not.toMatch(/private-key|shared-key|other-user-key|secretId|api_key_hash/);
@@ -1203,7 +1234,7 @@ describe("AgentMail durable email pipeline", () => {
 
   it("bounds legacy saved-key discovery and checks slow keys concurrently", async () => {
     const f = await fixture();
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     const svc = emailConnectionService(db, f.fetcher);
     const ids = [];
     for (let i = 0; i < 2; i++) {
@@ -1234,7 +1265,7 @@ describe("AgentMail durable email pipeline", () => {
   it("saves a scoped credential before inbox setup, preserves personal ownership, and adds the chosen agent", async () => {
     const f = await fixture();
     const svc = emailConnectionService(db, f.fetcher);
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     const input = {
       apiKey: "private-scoped-credential",
       grantKind: "user" as const,
@@ -1312,7 +1343,7 @@ describe("AgentMail durable email pipeline", () => {
 
   it.each(["new", "reused"] as const)("finishes a %s account for the final agent with only connection-management permission", async kind => {
     const f = await fixture("websocket");
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     await f.service.control(f.endpointId, "remove", actor);
     const selectedAgentId = randomUUID();
     await db.insert(agents).values({ id: selectedAgentId, companyId: f.companyId, name: "Final email agent",
@@ -1359,7 +1390,7 @@ describe("AgentMail durable email pipeline", () => {
     ["after a failed setup", "company"], ["after a failed setup", "agents"],
   ] as const)("preserves permissions edited %s to include %s access", async (when, scope) => {
     const f = await fixture("websocket");
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     await f.service.control(f.endpointId, "remove", actor);
     const selectedAgentId = randomUUID(), otherAgentId = randomUUID();
     await db.insert(agents).values([selectedAgentId, otherAgentId].map(id => ({ id, companyId: f.companyId,
@@ -1420,7 +1451,7 @@ describe("AgentMail durable email pipeline", () => {
     const account = await emailConnectionService(db, f.fetcher).connect(f.companyId, {
       apiKey: "organization-test-key", grantKind: "organization", allAgents: false,
       agentIds: [f.agentId], idempotencyKey: randomUUID(),
-    }, { userId: "email-board" });
+    }, { userId: "email-board", requester: null });
     const server = express();
     server.use(express.json());
     server.use((req, _res, next) => {
@@ -1454,7 +1485,7 @@ describe("AgentMail durable email pipeline", () => {
 
   it.each(["inbox", "organization"] as const)("completes an AgentMail card with a %s key only after its assigned inbox is usable", async (scope) => {
     const f = await fixture("websocket");
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     await f.service.control(f.endpointId, "remove", actor);
     const provider = vi.mocked(f.fetcher).getMockImplementation()!;
     const createdInboxes: unknown[] = [];
@@ -1523,7 +1554,7 @@ describe("AgentMail durable email pipeline", () => {
     const connection = await emailConnectionService(db, f.fetcher).connect(f.companyId, {
       apiKey: "private-scoped-credential", grantKind: "user", allAgents: false,
       agentIds: [f.agentId], idempotencyKey: randomUUID(),
-    }, { userId: "email-board" });
+    }, { userId: "email-board", requester: null });
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(f.fetcher);
     const tools = toolAccessService(db);
     const endpoint = await f.service.getEndpoint(f.endpointId);
@@ -1603,7 +1634,7 @@ describe("AgentMail durable email pipeline", () => {
           receiveMode: "websocket",
           idempotencyKey: randomUUID(),
         },
-        { userId: "email-board" },
+        { userId: "email-board", requester: null },
       ),
     ).rejects.toThrow(/boundary/);
     const [project] = await db
@@ -1635,7 +1666,7 @@ describe("AgentMail durable email pipeline", () => {
           receiveMode: "websocket",
           idempotencyKey: randomUUID(),
         },
-        { userId: "email-board" },
+        { userId: "email-board", requester: null },
       ),
     ).rejects.toThrow(/sandbox environment/);
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
