@@ -39,6 +39,7 @@ fn opencode_test_profile(directory: &std::path::Path, proxy_source: &str) -> Ope
     let executable = directory.join("opencode-bin");
     fs::write(&proxy, proxy_source).unwrap();
     fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&proxy, fs::Permissions::from_mode(0o644)).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     OpenCodeLaunchProfile {
         command: qualified_artifact(&node_binary()),
