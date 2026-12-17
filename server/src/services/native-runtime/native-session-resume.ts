@@ -326,7 +326,8 @@ async function isUnstartedInheritedFollowUp(
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) || run.processPid !== null ||
       run.processGroupId !== null || run.processStartedAt !== null || run.runnerProfileJson.nativeControllerRecovery != null ||
       identity.runId !== run.id || identity.sessionId !== input.normalizedSessionId || checkpoint.cursor !== null) return false;
-  if (run.status === "failed" && checkpoint.activeTurnId == null && checkpoint.terminal == null
+  const noOpenRequests = !Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0;
+  if (run.status === "failed" && checkpoint.activeTurnId == null && checkpoint.terminal == null && noOpenRequests
     && await nativeRunNeverOpened(db, { ...input, runId: run.id })) return true;
   const [evidence] = await db.select({
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
@@ -353,7 +354,7 @@ async function isUnstartedInheritedFollowUp(
     evidence?.sessionIdAfter === null &&
     checkpoint.activeTurnId == null &&
     checkpoint.terminal == null &&
-    (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
+    noOpenRequests &&
     PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence?.failureCode ?? "") &&
     !(await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: run.id }));
   const unstarted = run.status === "cancelled"

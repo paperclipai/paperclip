@@ -117,6 +117,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     const cut = await controllerState(identity(cutId), "never opened", opened);
     if (failures > 0) {
       await refused(cutId, 10, "runner_harness_state_mismatch");
+      await db.insert(heartbeatRunEvents).values({ companyId, runId: cutId, agentId, seq: 0, eventType: PROCESS_START_REQUESTED, stream: "system", level: "info" });
       await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: cutId }, cut.checkpoint));
     }
     let lastRefusedId: string = cutId;
@@ -234,6 +235,13 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       await f.follow();
       expect(await f.owner()).toBe(f.sourceId);
     });
+
+  it("does not skip an interrupted start that holds an open request", async () => {
+    const f = await history(1);
+    await db.update(heartbeatRuns).set({ runnerProfileJson:
+      sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,pendingRuntimeRequests}', '[{"requestId":"request"}]')` }).where(eq(heartbeatRuns.id, f.cutId));
+    expect((await f.selected())?.id).toBe(f.cutId);
+  });
 
   it("moves the refused state aside once when two starts run at the same time", async () => {
     const f = await history(1);
