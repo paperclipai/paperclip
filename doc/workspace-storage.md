@@ -509,7 +509,10 @@ environment on unchanged. With it, the helper does three things:
   After 20 seconds the caller gets `workspace_repository_busy`, and the run
   starts again automatically. A full disk or a missing permission gives
   `workspace_repository_not_writable` instead. Use `ifGitFails` for a fallback
-  value, so that a repository in use never looks like an empty one.
+  value. It accepts only an answer from Git: Git ran and ended with an exit code,
+  or the folder does not exist. A repository in use, a file error, a timeout, a
+  stopped Git, or a Git that cannot start is an error. Use `ifGitGivesNoResult`
+  only where the value means "not known". A save has no fallback for the history.
 - **Company.** The company comes from the folder where the command starts. Each
   repository that the command reaches from there must belong to the same company.
   This also applies to submodules, worktrees, borrowed files, linked folders, and
@@ -525,14 +528,18 @@ When Git cannot use a repository, the caller gets
 
 Before a run, `prepareTaskRepository` makes a new Git folder for a repository in
 that state (`server-git-replace.ts`). It copies branches, commits, stashes, the
-index, worktrees, and the known settings. It copies the files of linked folders
-of the same company. It leaves out links that lead outside the company or that it
-followed before, unknown settings, and borrowed files from outside the company.
-Git then checks the copy. If
-something is missing, the server takes it from a new clone of the project and
-from the last save of the same task. If something is still missing, the server
-changes nothing, and the run log says why. The new folder takes the place of the
-old one only after the check. Branches keep their names.
+index, worktrees, and the known settings. It follows a link only inside the same
+Git folder. It leaves out all other links, unknown settings, and borrowed files
+from outside the company. Git then checks the copy. If something is missing, the
+server takes it from a new clone of the project. If it cannot read a branch, the
+branch starts from the last commit in its history. If something is still missing,
+the server changes nothing, and the run log says why. The new folder takes the
+place of the old one only after the check. Branches keep their names.
+
+The save of a task goes only into a repository that belongs to this task alone:
+`ownTaskRepository`, and no other worktree uses it. A repository that tasks share
+gets nothing from a save, because a save also has files that the task did not
+commit. The save does not change its branch either.
 
 The old Git folder stays in `replaced-repositories/<company>` for 30 days. If the
 server stops during a replacement, the next start of the server or of any run
@@ -540,7 +547,8 @@ completes it. Code that makes a repository in a folder calls
 `finishServerReplacements` first. There is a limit
 for the size of one copy, for everything that the server keeps, and for the time
 of a replacement. The server does not change a submodule that Git cannot use. The
-run log names it.
+run log names it. The check of submodules has a time limit. After that, the task
+continues, and the run log says that not all submodules were checked.
 
 A fetch runs from a separate folder in `repository-fetches`. It holds the lock
 only while it writes the result.

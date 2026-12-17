@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -9,7 +10,7 @@ import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { addRepositoryWhenFolderHasNone, materializeManagedProjectWorkspace } from "../services/managed-repository-checkout.js";
-import { collectRepositoryNotices, prepareTaskRepository } from "../services/task-repository-preparation.js";
+import { collectRepositoryNotices, ownTaskRepository, prepareTaskRepository } from "../services/task-repository-preparation.js";
 import { ensurePersistedExecutionWorkspaceAvailable } from "../services/workspace-runtime.js";
 import { db, describeEmbeddedPostgres, fixture, git, useGitWorkspaceExpirationHarness } from "./helpers/git-workspace-expiration-harness.js";
 
@@ -51,6 +52,80 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     git(f.baseCwd, "config", "core.repositoryformatversion", "1");
     git(f.baseCwd, "config", "extensions.madeUpFormat", "true");
   };
+
+  const save = async (f: Fixture) => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+    expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } }))
+      .toMatchObject({ expired: true, restorePoint: true });
+  };
+  const makeStandalone = async (f: Fixture, missing: string) => {
+    const [branch, url] = [git(f.cwd, "branch", "--show-current"), (await f.row()).repoUrl!];
+    const clone = `${f.cwd}-clone`;
+    git(f.baseCwd, "clone", "--no-local", "--branch", branch, f.baseCwd, clone);
+    git(clone, "remote", "set-url", "origin", url);
+    git(clone, "fetch", "origin");
+    git(f.baseCwd, "worktree", "remove", "--force", f.cwd);
+    await fs.rename(clone, f.cwd);
+    const packs = path.join(f.cwd, ".git/objects/pack");
+    const moved = `${f.cwd}-packs`;
+    await fs.rename(packs, moved);
+    for (const name of (await fs.readdir(moved)).filter((entry) => entry.endsWith(".pack"))) {
+      execFileSync("git", ["-C", f.cwd, "unpack-objects", "-q"], { input: await fs.readFile(path.join(moved, name)) });
+    }
+    await fs.rm(path.join(f.cwd, ".git/objects", missing.slice(0, 2), missing.slice(2)));
+    git(f.cwd, "config", "core.repositoryformatversion", "1");
+    git(f.cwd, "config", "extensions.madeUpFormat", "true");
+  };
+  const prepareOwn = async (f: Fixture, cwd: string, executionWorkspaceId = f.workspaceId) => {
+    const row = await f.row();
+    isRestricted = true;
+    await prepareTaskRepository({ companyId: f.companyId, cwd, repoUrl: row.repoUrl, own: await ownTaskRepository(row, f.cwd, [f.baseCwd], { db, executionWorkspaceId }) })
+      .finally(() => { isRestricted = false; });
+  };
+  const loseBranches = async (f: Fixture) => {
+    for (const name of ["HEAD", "refs/heads/main"]) await fs.rm(path.join(f.baseCwd, ".git/logs", name), { force: true });
+    await fs.rm(path.join(f.baseCwd, ".git/packed-refs"), { force: true });
+    await fs.rm(path.join(f.baseCwd, ".git/refs"), { recursive: true });
+    await fs.symlink("/made-up/place", path.join(f.baseCwd, ".git/refs"));
+  };
+
+  it.each(["the project's repository", "the task's worktree"])("unsaved and ignored files of a task never reach the repository that tasks share, starting from %s", async (start) => {
+    const f = await fixture(false, true);
+    await commitLocally(f, "local.txt");
+    const files = { "private-notes/ignored.txt": "ignored by Git\n", "marker.txt": "not committed\n", "untracked.txt": "not added\n" };
+    await fs.mkdir(path.join(f.cwd, "private-notes"), { recursive: true });
+    for (const [name, text] of Object.entries(files)) await fs.writeFile(path.join(f.cwd, name), text);
+    const blobs = Object.keys(files).map((name) => git(f.cwd, "hash-object", name));
+    const head = git(f.baseCwd, "symbolic-ref", "HEAD");
+    await save(f);
+    if (start.includes("worktree")) {
+      expect(await f.reopen()).toMatchObject({ ok: true });
+      git(f.baseCwd, "repack", "-adq");
+      for (const blob of blobs) expect(() => git(f.baseCwd, "cat-file", "-e", blob)).toThrow();
+    }
+    await loseBranches(f);
+    const seen: string[][] = [];
+    vi.mocked(console.warn).mockImplementation((text: unknown) => {
+      if (String(text).startsWith("Replaced ")) seen.push([git(f.baseCwd, "symbolic-ref", "HEAD"), git(f.baseCwd, "cat-file", "--batch-check", "--batch-all-objects")]);
+    });
+    if (start.includes("worktree")) await prepareOwn(f, f.cwd);
+    else {
+      isRestricted = true;
+      expect(await f.reopen()).toMatchObject({ ok: true });
+      isRestricted = false;
+    }
+    expect(seen).toHaveLength(1);
+    expect(seen[0]![0]).toBe(head);
+    for (const blob of blobs) expect(seen[0]![1]).not.toContain(blob);
+    for (const [name, text] of Object.entries(files)) expect(await fs.readFile(path.join(f.cwd, name), "utf8")).toBe(text);
+    vi.unstubAllEnvs();
+  });
+
+  it.each([["shared_workspace", "git_worktree"], ["isolated_workspace", "project_primary"]])("a %s task with %s has no repository of its own", async (mode, strategyType) => {
+    expect(await ownTaskRepository({ mode, strategyType }, "/made-up/task", ["/made-up/project"])).toBeNull();
+    expect(await ownTaskRepository({ mode: "isolated_workspace", strategyType: "git_worktree" }, "/made-up/project", [null, "/made-up/project"])).toBeNull();
+    expect(await ownTaskRepository({ mode: "isolated_workspace", strategyType: "git_worktree" }, "/made-up/task", ["/made-up/project"])).not.toBeNull();
+  });
 
   it("leaves a usable repository and its record as they are", async () => {
     const f = await fixture(false, true);
@@ -97,27 +172,31 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     expect(git(f.baseCwd, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", `refs/heads/${before.branchName}`)).toBe(local);
   });
 
-  it("takes a commit that is missing from the last save", async () => {
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+  it("the task's own repository takes a commit that is missing from the last save of this task only", async () => {
     const f = await fixture(false, true);
     const local = await commitLocally(f, "local.txt");
-    expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } }))
-      .toMatchObject({ expired: true, restorePoint: true });
+    await save(f);
     expect(await f.reopen()).toMatchObject({ ok: true });
-    const branch = (await f.row()).branchName;
-    await removeObject(f, local);
-    useNewFormat(f);
-    const { realized, notices } = await prepare(f);
-    expect(notices).not.toContain("Not readable");
-    expect(realized.branchName).toBe(branch);
+    const another = randomUUID();
+    await db.insert(executionWorkspaces).values({ ...await f.row(), id: another, metadata: {} });
+    await makeStandalone(f, local);
+    const getObject = vi.spyOn(getStorageService(), "getObject");
+    await expect(prepareOwn(f, f.cwd, another)).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+    expect(getObject).not.toHaveBeenCalled();
+    await prepareOwn(f, f.cwd);
     expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
     expect(git(f.cwd, "show", "HEAD:local.txt")).toBe("local.txt");
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
-  it("changes nothing, and says so, when a commit is in no save", async () => {
+  it.each([false, true])("changes nothing, and says so, when the repository that tasks share lost a commit (in a save: %s)", async (isSaved) => {
     const f = await fixture(false, true);
     const lost = await commitLocally(f, "later.txt");
+    if (isSaved) {
+      await save(f);
+      expect(await f.reopen()).toMatchObject({ ok: true });
+    }
     await removeObject(f, lost);
     useNewFormat(f);
     const before = await f.row();
@@ -128,27 +207,6 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     expect(await fs.readFile(path.join(f.baseCwd, ".git/config"), "utf8")).toContain("madeUpFormat");
     expect(await fs.readFile(path.join(f.cwd, "later.txt"), "utf8")).toBe("later.txt\n");
     expect(await f.row()).toEqual(before);
-  });
-
-  it("does not read the save of another workspace with the same repository", async () => {
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
-    const f = await fixture(false, true);
-    const local = await commitLocally(f, "local.txt");
-    expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } })).toMatchObject({ expired: true });
-    expect(await f.reopen()).toMatchObject({ ok: true });
-    const row = (await f.row());
-    const another = randomUUID();
-    await db.insert(executionWorkspaces).values({ ...row, id: another, metadata: {} });
-    await removeObject(f, local);
-    useNewFormat(f);
-    isRestricted = true;
-    const getObject = vi.spyOn(getStorageService(), "getObject");
-    await expect(prepareTaskRepository({ companyId: f.companyId, cwd: f.baseCwd, repoUrl: row.repoUrl, saved: { db, executionWorkspaceId: another } })).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
-    expect(getObject).not.toHaveBeenCalled();
-    await prepareTaskRepository({ companyId: f.companyId, cwd: f.baseCwd, repoUrl: row.repoUrl, saved: { db, executionWorkspaceId: f.workspaceId } });
-    isRestricted = false;
-    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
-    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
@@ -194,23 +252,22 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
   });
 
   it("changes nothing while the storage of the save is not available", async () => {
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
     const f = await fixture(false, true);
     const local = await commitLocally(f, "local.txt");
     const storage = getStorageService();
-    expect(await f.expire({ expireBase: false, restorePoint: { storage, notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } })).toMatchObject({ expired: true });
+    await save(f);
     expect(await f.reopen()).toMatchObject({ ok: true });
-    await removeObject(f, local);
-    useNewFormat(f);
+    await makeStandalone(f, local);
     const before = await f.row();
     const down = new Error("down");
     recordStorageFailure(down, { provider: "s3", operation: "read_object_body", errorCode: "SlowDown", httpStatus: 503, requestId: null, attempts: 3 });
     vi.spyOn(storage, "getObject").mockRejectedValue(down);
-    await expect(prepare(f)).rejects.toThrow("down");
-    expect(git(f.baseCwd, "config", "--file", path.join(f.baseCwd, ".git/config"), "extensions.madeUpFormat")).toBe("true");
+    await expect(prepareOwn(f, f.cwd)).rejects.toThrow("down");
+    expect(await fs.readFile(path.join(f.cwd, ".git/config"), "utf8")).toContain("madeUpFormat");
     expect(await f.row()).toEqual(before);
     vi.restoreAllMocks();
-    expect((await prepare(f)).realized.branchName).toBe(before.branchName);
+    await prepareOwn(f, f.cwd);
+    expect(git(f.cwd, "branch", "--show-current")).toBe(before.branchName);
     expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
     vi.unstubAllEnvs();
   });

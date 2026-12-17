@@ -262,10 +262,10 @@ async function planRefs(clone: { checkout: string; head: string; branch: string 
 }
 
 async function assertNoBranchOnlyReflogHistory(clone: { checkout: string; admin: string; head: string }, signal?: AbortSignal) {
-  const local = (await git(clone.checkout, ["reflog", "show", "--all", "--format=%H %gD"], { signal }).catch(ifGitFails(() => "")))
+  const local = (await git(clone.checkout, ["reflog", "show", "--all", "--format=%H %gD"], { signal }))
     .split("\n").map(line => line.trim().split(" ")).filter(([sha, selector]) => SHA.test(sha ?? "") && /^refs\/(heads|tags)\//.test(selector ?? "")).map(([sha]) => sha!);
   if (local.length === 0) return;
-  const covered = [clone.head, ...shas(await git(clone.checkout, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(ifGitFails(() => ""))),
+  const covered = [clone.head, ...shas(await git(clone.checkout, ["reflog", "show", "--format=%H", "HEAD"], { signal })),
     ...shas((await fs.readFile(path.join(clone.admin, "ORIG_HEAD"), "utf8").catch(() => ""))),
     ...shas(await git(clone.checkout, ["for-each-ref", "--format=%(objectname)", "refs/heads"], { signal })),
     ...shas(await git(clone.checkout, ["for-each-ref", "--format=%(*objectname)", "refs/tags"], { signal })),
@@ -466,8 +466,11 @@ export async function migrateNestedRepositoryClone(db: Db, snapshot: Workspace, 
           const captured = await captureRestorePoint({ cwd: inspected.checkout, upstreamCommits: boundary, signal,
             preserveCommits: await preservedCandidates(inspected.checkout, inspected.head, boundary, planned, signal) });
           const manifest = captured ? await importRestorePoint({ repositoryCwd: base, payload: captured.payload, signal }) : null;
-          const reflog = shas(await git(inspected.checkout, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(ifGitFails(() => "")));
-          const original = (await fs.readFile(path.join(inspected.admin, "ORIG_HEAD"), "utf8").catch(() => "")).trim();
+          const reflog = shas(await git(inspected.checkout, ["reflog", "show", "--format=%H", "HEAD"], { signal }));
+          const original = (await fs.readFile(path.join(inspected.admin, "ORIG_HEAD"), "utf8").catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return "";
+            throw error;
+          })).trim();
           const history = [inspected.head, ...reflog, ...(SHA.test(original) ? [original] : []), ...planned.map(ref => ref.commit)];
           const present = await presentCommits(base, history, signal);
           if (history.some(sha => !present.has(sha))) throw new Error("history_not_transferred");

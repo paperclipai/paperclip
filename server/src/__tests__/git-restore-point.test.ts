@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { RepositoryBusyError } from "@paperclipai/adapter-utils/repository-lock";
 import {
   applyRestorePoint,
@@ -218,6 +219,54 @@ describe("git restore points", () => {
     }
     await expect(captureRestorePoint({ cwd: work, upstreamCommits: upstream() }))
       .rejects.toMatchObject({ reason: "restore_point_history_too_large" });
+  });
+
+  it("is complete or fails, at whatever moment one file cannot be read for a short time", async () => {
+    vi.stubEnv("PAPERCLIP_HOME", await fs.realpath(root));
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
+    const cwd = path.join(await fs.realpath(root), "instances/default/projects/company-1/project/repo");
+    await fs.mkdir(path.dirname(cwd), { recursive: true });
+    await fs.rename(work, cwd);
+    await write(cwd, "dropped.txt", "only in the history\n");
+    git(cwd, "add", "-A");
+    git(cwd, "commit", "-q", "-m", "dropped");
+    const lost = git(cwd, "rev-parse", "HEAD");
+    git(cwd, "reset", "-q", "--hard", "HEAD~1");
+    await write(cwd, "README.md", "changed\n");
+    const upstreamCommits = [git(cwd, "rev-parse", "origin/master")];
+    const endRestriction = setHostProcessRestriction(() => true);
+    const lstat = fs.lstat;
+    let [calls, failAt] = [0, 0];
+    vi.spyOn(fs, "lstat").mockImplementation((async (file: string, ...rest: never[]) => {
+      if (String(file).endsWith("/.git/logs") && (calls += 1) === failAt) throw Object.assign(new Error("EMFILE: made up"), { code: "EMFILE", syscall: "lstat" });
+      return await lstat(file, ...rest);
+    }) as never);
+    const capture = async () => {
+      calls = 0;
+      return await captureRestorePoint({ cwd, upstreamCommits }).then((captured) => captured!.manifest.preserved, (error: Error) => error.name);
+    };
+    try {
+      expect(await capture()).toEqual([lost]);
+      const total = calls;
+      expect(total).toBeGreaterThan(5);
+      const outcomes = new Map<number, unknown>();
+      for (failAt = 1; failAt <= total; failAt += 1) outcomes.set(failAt, await capture());
+      expect([...outcomes].filter(([, outcome]) => JSON.stringify(outcome) !== JSON.stringify([lost]) && outcome !== "RepositoryBusyError")).toEqual([]);
+    } finally {
+      endRestriction();
+      vi.mocked(fs.lstat).mockRestore();
+    }
+  }, 120_000);
+
+  it.each(["reflog", "ORIG_HEAD^{commit}", "cat-file"])("fails when Git is stopped while it runs %s", async (command) => {
+    const bin = path.join(root, "bin");
+    const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    await write(bin, "git", `#!/bin/sh\nfor each in "$@"; do [ "$each" = '${command}' ] && kill -KILL $$; done\nexec '${real}' "$@"\n`, 0o755);
+    const head = git(work, "rev-parse", "HEAD");
+    await write(work, "README.md", "changed\n");
+    const upstreamCommits = upstream();
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+    await expect(captureRestorePoint({ cwd: work, upstreamCommits, preserveCommits: [head] })).rejects.toThrow();
   });
 
   it("refuses more preserved commits than the limit before checking each one", async () => {

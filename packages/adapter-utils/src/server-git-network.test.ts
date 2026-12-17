@@ -127,6 +127,7 @@ describe("network commands of the server", { timeout: 60_000 }, () => {
 
   it.each([
     ["the main checkout", "true", true], ["a worktree", "true", true], ["the main checkout", "false", false],
+    ...["-1", "+1", "01", "0x1", "1k"].map((value): [string, string, boolean] => ["a worktree", value, true]), ["a worktree", "00", false],
   ])("use the remote that only %s names, with extensions.worktreeConfig=%s", async (where, isOn, isUsed) => {
     await prepare();
     let folder = repository;
@@ -136,7 +137,7 @@ describe("network commands of the server", { timeout: 60_000 }, () => {
     }
     await git(repository, "config", "extensions.worktreeConfig", "true");
     await git(folder, "config", "--worktree", "remote.own.url", url);
-    await git(repository, "config", "extensions.worktreeConfig", isOn);
+    await git(repository, "config", "--", "extensions.worktreeConfig", isOn);
     await commit(origin, "later");
     const head = await git(origin, "rev-parse", "HEAD");
     if (isUsed) {

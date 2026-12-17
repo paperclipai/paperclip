@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
 import { withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
-import { LEFT_SETTINGS_LOCK_MS, findServerRepository, setAgentCompanyLookup, tidyServerRepositories, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
+import { LEFT_SETTINGS_LOCK_MS, findServerRepository, ifGitFails, setAgentCompanyLookup, tidyServerRepositories, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { withServerGitNetwork } from "./server-git-network.js";
 
 const run = promisify(execFile);
@@ -561,6 +561,70 @@ describe("a repository that a command reaches from a task", () => {
     ["an included file in a setting", () => git(repository, "config", "include.path", path.join(other, ".git/config")).then(() => {}), "leaves it out"],
     ["the address in a setting", () => git(repository, "config", "remote.origin.url", other).then(() => {}), "leaves it out"],
   ];
+
+  it("work when the list of borrowed object folders names a file, and then borrow nothing", async () => {
+    const file = path.join(company, "project/file");
+    await fs.writeFile(file, "made up\n");
+    await fs.writeFile(path.join(repository, ".git/objects/info/alternates"), `${file}\n${file}/inner\n`);
+    expect(await server(repository, "rev-parse", "HEAD")).toBe(`${await git(repository, "rev-parse", "HEAD")}\n`);
+    expect(messages).toEqual([]);
+  });
+
+  it.each([
+    ["ENOENT", "opendir", null], ["EMFILE", "opendir", "workspace_repository_busy"], ["EACCES", "opendir", "workspace_repository_not_writable"], ["EIO", "lstat", "workspace_repository_not_writable"],
+  ] as const)("a file error during the checks (%s from %s) never looks like a Git command that failed", async (code, name, expected) => {
+    const original = fs[name] as (...args: unknown[]) => Promise<unknown>;
+    let isRaised = false;
+    vi.spyOn(fs, name).mockImplementation((async (file: string, ...rest: unknown[]) => {
+      if (isRaised || !String(file).endsWith(".git/logs")) return await original(file, ...rest);
+      isRaised = true;
+      throw Object.assign(new Error(`${code}: made up`), { code, syscall: name });
+    }) as never);
+    const outcome = await server(repository, "rev-parse", "HEAD").then(() => null, ifGitFails(() => "the fallback value")).catch((error: { code: string }) => error.code);
+    vi.restoreAllMocks();
+    expect(isRaised).toBe(true);
+    expect(outcome).toBe(expected);
+  });
+
+  describe.each([true, false])("a fallback value (restricted: %s)", (isRestricted) => {
+    const start = (command: string, args: string[], options: object = {}) => withServerGit({ args: ["-C", repository, ...args], cwd: repository, ...options },
+      async (prepared, env) => (await run(command, prepared, { env, cwd: repository, ...options })).stdout);
+    const raise = (code: string) => withServerGit({ args: ["-C", repository, "rev-parse", "HEAD"], cwd: repository },
+      async () => { throw Object.assign(new Error(`spawn git ${code}`), { code, syscall: "spawn git" }); });
+    const slow = ["-c", "alias.wait=!sleep 20", "wait"];
+    const stopped = async (signal: NodeJS.Signals) => await withServerGit({ args: ["-C", repository, "status"], cwd: repository }, async () => await run("sh", ["-c", `kill -${signal.slice(3)} $$`]));
+    const cases: Array<[string, () => Promise<unknown>, string]> = [
+      ["a branch that does not exist", () => start("git", ["rev-parse", "--verify", "-q", "refs/heads/none"]), "fallback"],
+      ["a folder that does not exist", () => start("git", ["status"], { cwd: path.join(home, "none") }), "fallback"],
+      ["a timeout", () => start("git", slow, { timeout: 300, killSignal: "SIGKILL" }), "workspace_repository_busy"],
+      ["SIGKILL", () => stopped("SIGKILL"), "workspace_repository_busy"],
+      ["SIGTERM", () => stopped("SIGTERM"), "workspace_repository_busy"],
+      ["too many open files at the start", () => raise("EMFILE"), "workspace_repository_busy"],
+      ["no free process at the start", () => raise("EAGAIN"), "workspace_repository_busy"],
+      ["a server without Git", () => raise("ENOENT"), isRestricted ? "workspace_repository_busy" : "fallback"],
+      ["too much output", () => start("git", ["rev-parse", "HEAD"], { maxBuffer: 5 }), "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"],
+      ["a cancelled command", () => start("git", slow, { signal: AbortSignal.timeout(300) }), "ABORT_ERR"],
+    ];
+
+    it.each(cases)("%s", async (_name, work, expected) => {
+      endRestriction();
+      endRestriction = setHostProcessRestriction(() => isRestricted);
+      expect(await work().then(() => "done", ifGitFails(() => "fallback")).catch((error: { code: string }) => error.code)).toBe(expected);
+    });
+  });
+
+  it("a file error while reading the .git file of a worktree stops the command", async () => {
+    const worktree = path.join(repository, "worktree");
+    await git(repository, "worktree", "add", "-q", "-b", "task", worktree);
+    const open = fs.open;
+    vi.spyOn(fs, "open").mockImplementation((async (file: string, ...rest: never[]) => {
+      if (String(file) === path.join(worktree, ".git")) throw Object.assign(new Error("EMFILE: made up"), { code: "EMFILE", syscall: "open" });
+      return await open(file, ...rest);
+    }) as never);
+    const outcome = await server(worktree, "rev-parse", "HEAD").then(() => "done", (error: { code: string }) => error.code);
+    vi.restoreAllMocks();
+    expect(outcome).toBe("workspace_repository_busy");
+  });
 
   it.each(ways.flatMap(([way, reach, atOther]) => [["the same company", "company-a"], ["another company", "company-b"]].map(([whose, owner]) => ({ way, reach, atOther, whose: whose!, owner: owner! }))))(
     "through $way is used for $whose only if it belongs to the company of the task", async ({ way, reach, atOther, owner }) => {

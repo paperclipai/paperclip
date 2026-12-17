@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
 import { SUBMODULE_CHECK_LIMITS, withRepositoryNotices, withServerGit } from "./server-git.js";
 import { withRepositoryToItself } from "./repository-lock.js";
-import { REPLACED_REPOSITORY_DAYS, REPLACEMENT_LIMITS, finishServerReplacements, prepareServerRepository, type ServerRepositorySource } from "./server-git-replace.js";
+import { REPLACED_REPOSITORY_DAYS, REPLACEMENT_LIMITS, finishServerReplacements, prepareServerRepository, type OwnRepository, type ServerRepositorySource } from "./server-git-replace.js";
 
 const run = promisify(execFile);
 let home: string;
@@ -24,8 +24,9 @@ const instance = () => path.join(home, "instances/default");
 const replaced = () => path.join(instance(), "replaced-repositories/company-a");
 const clone = (folder: string) => run("git", ["clone", "-q", "--no-checkout", origin, folder], { env: plainEnv }).then(() => {});
 const noClone = async () => { throw new Error("a new clone was not expected"); };
-const prepare = (cwd: string, create: (folder: string) => Promise<void> = clone, more: Partial<ServerRepositorySource> = {}) =>
-  withRepositoryNotices((message) => { messages.push(message); }, () => prepareServerRepository({ cwd, repoUrl: origin, create, ...more }));
+const prepare = (cwd: string, create: (folder: string) => Promise<void> = clone, { branchName = null, addSaved, ...more }: Partial<ServerRepositorySource & OwnRepository> = {}) =>
+  withRepositoryNotices((message) => { messages.push(message); }, () => prepareServerRepository({
+    cwd, repoUrl: origin, create, own: branchName || addSaved ? { folder: cwd, branchName, addSaved } : null, ...more }));
 const commit = async (cwd: string, name: string, text = `${name}\n`) => {
   await fs.writeFile(path.join(cwd, name), text);
   await git(cwd, "add", name);
@@ -490,6 +491,26 @@ describe("a repository that Git cannot use", () => {
     expect(messages.join("")).toContain("some of its files or commits are missing");
   });
 
+  it("a check of submodules that does not answer stops after its time, and the task continues", async () => {
+    await fs.writeFile(path.join(project, ".gitmodules"), "");
+    await git(project, "update-index", "--add", "--cacheinfo", `160000,${await git(project, "rev-parse", "HEAD")},sub`);
+    await fs.mkdir(path.join(project, "sub"));
+    const usual = SUBMODULE_CHECK_LIMITS.timeMs;
+    SUBMODULE_CHECK_LIMITS.timeMs = 300;
+    const realpath = fs.realpath;
+    let isAsked = false;
+    vi.spyOn(fs, "realpath").mockImplementation((async (name: string) => {
+      if (!String(name).endsWith("/sub")) return await realpath(name);
+      isAsked = true;
+      return await new Promise(() => {});
+    }) as never);
+    const startedAt = Date.now();
+    await prepare(project, noClone).finally(() => { SUBMODULE_CHECK_LIMITS.timeMs = usual; });
+    expect(isAsked).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    expect(messages.join("")).toContain("did not check all submodules");
+  });
+
   it.each(["500 submodules", "its number of files", "its time"])("a check of submodules stops at %s, and the task continues", async (limit) => {
     const head = await git(project, "rev-parse", "HEAD");
     await fs.writeFile(path.join(project, ".gitmodules"), "");
@@ -523,16 +544,38 @@ describe("a repository that Git cannot use", () => {
     expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/task");
   });
 
-  it("has the files of a folder of the same company that its Git folder links to", async () => {
+  it("copies only files of its own Git folder when that has links", async () => {
     const head = await commit(project, "b.txt");
-    const place = path.join(path.dirname(project), "refs");
-    await fs.rename(path.join(project, ".git/refs"), place);
-    await fs.symlink(place, path.join(project, ".git/refs"));
+    await fs.rename(path.join(project, ".git/refs"), path.join(project, ".git/other-refs"));
+    await fs.symlink("other-refs", path.join(project, ".git/refs"));
     await fs.symlink(path.join(project, ".git"), path.join(project, ".git/again"));
+    const task = path.join(project, ".paperclip/worktrees/another-task");
+    await fs.mkdir(task, { recursive: true });
+    await fs.writeFile(path.join(task, ".env"), "another task\n");
+    await fs.symlink(task, path.join(project, ".git/linked-folder"));
+    await fs.symlink(path.join(task, ".env"), path.join(project, ".git/linked-file"));
     await useNewFormat();
     await prepare(project, noClone);
     expect(await server(project, "rev-parse", "main")).toBe(head);
-    expect(messages.join("")).toContain("Links that are not in the new one: again.");
+    expect(messages.join("")).toContain("Links that are not in the new one: again, linked-file, linked-folder.");
+    expect(await fs.readdir(path.join(project, ".git"))).not.toEqual(expect.arrayContaining([expect.stringMatching(/^linked/)]));
+  });
+
+  it.each(["the project's folder", "the task's worktree", "the task's own folder, when it has worktrees"])("a repository that other tasks use gets nothing from a save, and keeps its branch, when the server starts in %s", async (start) => {
+    const worktree = path.join(path.dirname(project), "worktree");
+    await git(project, "worktree", "add", "-q", "-b", "task", worktree);
+    const theirs = await commit(worktree, "w.txt");
+    const pushed = await git(project, "rev-parse", "main");
+    for (const name of ["HEAD", "refs/heads/main"]) await fs.rm(path.join(project, ".git/logs", name));
+    await fs.rm(path.join(project, ".git/refs"), { recursive: true });
+    await fs.symlink("/made-up/place", path.join(project, ".git/refs"));
+    const addSaved = vi.fn(async () => theirs);
+    const folder = start.includes("own folder") ? project : worktree;
+    await prepare(start.includes("worktree") && folder === worktree ? worktree : project, clone, { own: { folder, branchName: "task", addSaved } });
+    expect(addSaved).not.toHaveBeenCalled();
+    expect(await server(project, "symbolic-ref", "HEAD")).toBe("refs/heads/main");
+    expect(await server(project, "rev-parse", "HEAD", "task")).toBe(`${pushed}\n${theirs}`);
+    expect(await server(worktree, "status", "--porcelain")).toBe("");
   });
 
   it("shares only object files with the old one", async () => {

@@ -18,10 +18,19 @@ export type TaskRepositoryInput = {
   companyId: string;
   cwd: string;
   repoUrl: string | null;
-  branchName?: string | null;
   resolveGitAuth?: GitRemoteAuthProvider | null;
-  saved?: { db: Db; executionWorkspaceId: string; storage?: StorageService };
+  own?: OwnTaskRepository | null;
 };
+export type OwnTaskRepository = { folder: string; branchName: string | null; saved?: { db: Db; executionWorkspaceId: string; storage?: StorageService } };
+
+export async function ownTaskRepository(workspace: { mode?: string | null; strategyType?: string | null; branchName?: string | null }, folder: string,
+  bases: readonly (string | null | undefined)[], saved?: OwnTaskRepository["saved"]): Promise<OwnTaskRepository | null> {
+  if (workspace.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree") return null;
+  const place = async (name: string) => await fs.realpath(name).catch(() => name);
+  const own = await place(folder);
+  for (const base of bases) if (base && await place(base) === own) return null;
+  return { folder, branchName: workspace.branchName ?? null, saved };
+}
 
 async function createRepository(folder: string, signal: AbortSignal, input: TaskRepositoryInput): Promise<void> {
   if (!input.repoUrl) {
@@ -35,7 +44,8 @@ async function createRepository(folder: string, signal: AbortSignal, input: Task
   });
 }
 
-async function addOwnSave(folder: string, signal: AbortSignal, { companyId, repoUrl, saved }: TaskRepositoryInput): Promise<string | null> {
+async function addOwnSave(folder: string, signal: AbortSignal, { companyId, repoUrl, own }: TaskRepositoryInput): Promise<string | null> {
+  const saved = own!.saved;
   const [row] = await saved!.db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId, metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
     .where(and(eq(executionWorkspaces.id, saved!.executionWorkspaceId), eq(executionWorkspaces.companyId, companyId)));
   const recipe = row?.metadata?.gitCacheRestoration as { repoUrl?: string; restorePoint?: GitRestorePointRef } | undefined;
@@ -55,9 +65,9 @@ export async function prepareTaskRepository(input: TaskRepositoryInput): Promise
   if (!await hostCommandsRestricted()) return;
   if (!(await fs.stat(input.cwd).catch(() => null))?.isDirectory()) return;
   await prepareServerRepository({
-    cwd: input.cwd, repoUrl: input.repoUrl, branchName: input.branchName,
+    cwd: input.cwd, repoUrl: input.repoUrl,
     create: (folder, signal) => createRepository(folder, signal, input),
-    ...(input.saved ? { addSaved: (folder: string, signal: AbortSignal) => addOwnSave(folder, signal, input) } : {}),
+    own: input.own ? { ...input.own, ...(input.own.saved ? { addSaved: (folder: string, signal: AbortSignal) => addOwnSave(folder, signal, input) } : {}) } : null,
   });
 }
 

@@ -24,11 +24,11 @@ const KEPT_EXTENSIONS = new Set(["extensions.objectformat", "extensions.partialc
 export type ServerRepositorySource = {
   cwd: string;
   repoUrl: string | null;
-  branchName?: string | null;
   create: (folder: string, signal: AbortSignal) => Promise<void>;
-  addSaved?: (folder: string, signal: AbortSignal) => Promise<string | null>;
+  own?: OwnRepository | null;
 };
-type Work = { source: ServerRepositorySource; company: string; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean; hasLostBranches: boolean };
+export type OwnRepository = { folder: string; branchName: string | null; addSaved?: (folder: string, signal: AbortSignal) => Promise<string | null> };
+type Work = { source: ServerRepositorySource; own: OwnRepository | null; hasLostHead: boolean; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean; hasLostBranches: boolean };
 
 class CannotReplaceError extends Error {}
 
@@ -55,7 +55,8 @@ async function identify(file: string): Promise<string | null> {
 
 async function copyFolder(from: string, to: string, work: Work, start = ""): Promise<void> {
   const folders = [start];
-  const followed = new Set([await fs.realpath(from)]);
+  const root = await fs.realpath(from);
+  const followed = new Set([root]);
   for (const folder of folders) {
     await fs.mkdir(path.join(to, folder), { recursive: true });
     for await (const entry of await fs.opendir(path.join(from, folder), { bufferSize: 1024 })) {
@@ -65,7 +66,7 @@ async function copyFolder(from: string, to: string, work: Work, start = ""): Pro
       if ((work.copied.files += 1) > REPLACEMENT_LIMITS.files) throw new CannotReplaceError("it has too many files");
       const [link, target] = [path.join(from, name), path.join(to, name)];
       const source = entry.isSymbolicLink() ? await fs.realpath(link).catch(() => null) : link;
-      const stats = source && (source === link || await isOwn(source, work.company)) ? await lstat(source) : null;
+      const stats = source && (source === link || source.startsWith(`${root}${path.sep}`)) ? await lstat(source) : null;
       const isKnown = source !== link && stats?.isDirectory() && (followed.size === followed.add(source!).size);
       if (!source || !stats || isKnown) work.leftOut.push(name);
       else if (stats.isDirectory()) folders.push(name);
@@ -127,7 +128,9 @@ async function writeSettings(old: string, next: string, work: Work): Promise<voi
 }
 
 async function pointHead(folder: string, saved: string | null, work: Work, isCopy: boolean): Promise<void> {
-  const branch = work.source.branchName ?? (await ask(work, folder, ["symbolic-ref", "--short", "HEAD"]) || "main");
+  const named = await ask(work, folder, ["symbolic-ref", "--short", "HEAD"]);
+  const usual = work.hasLostHead ? (await ask(work, folder, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]))?.replace(/^origin\//, "") : null;
+  const branch = work.own?.branchName ?? (usual || named || "main");
   const isKept = isCopy && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
   if (!isKept) for (const start of [saved, `refs/remotes/origin/${branch}`, "refs/remotes/origin/HEAD", "HEAD"]) {
     const commit = start && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `${start}^{commit}`]);
@@ -189,8 +192,9 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   const next = path.join(folder, "new", ".git");
   await copyFolder(old, next, work);
   for (const name of ["objects", "refs"]) await fs.mkdir(path.join(next, name), { recursive: true });
-  work.hasLostBranches = !await lstat(path.join(next, "HEAD")) || work.leftOut.some((name) => /^(HEAD|packed-refs|refs|reftable)(\/|$)/.test(name));
-  if (!await lstat(path.join(next, "HEAD"))) await fs.writeFile(path.join(next, "HEAD"), `ref: refs/heads/${work.source.branchName ?? "main"}\n`);
+  work.hasLostHead = !await lstat(path.join(next, "HEAD"));
+  work.hasLostBranches = work.hasLostHead || work.leftOut.some((name) => /^(HEAD|packed-refs|refs|reftable)(\/|$)/.test(name));
+  if (work.hasLostHead) await fs.writeFile(path.join(next, "HEAD"), `ref: refs/heads/${work.own?.branchName ?? "main"}\n`);
   const { stores, outside } = await findStores(repository);
   const borrowsFromOutside = outside.length > 0;
   if (stores.length > 1) {
@@ -210,7 +214,7 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   if (work.source.repoUrl) {
     const clone = path.join(folder, "clone");
     await work.source.create(clone, work.signal);
-    saved = await work.source.addSaved?.(clone, work.signal) ?? null;
+    saved = await work.own?.addSaved?.(clone, work.signal) ?? null;
     await copyFolder(path.join(clone, ".git"), next, work, "objects");
     await takeRemoteBranches(clone, next, work);
   }
@@ -259,17 +263,29 @@ async function sizeOf(root: string, signal: AbortSignal): Promise<number> {
   return bytes;
 }
 
+async function isOnlyForTask({ own }: ServerRepositorySource, top: string): Promise<boolean> {
+  if (!own || await fs.realpath(own.folder).catch(() => null) !== top) return false;
+  for await (const _worktree of listSome(path.join(top, ".git", "worktrees"), 1)) return false;
+  return true;
+}
+
 async function replaceRepository(error: RepositoryUnreadableError, source: ServerRepositorySource): Promise<void> {
   const { repository, problem } = error;
   const { top, company } = repository;
   if (!REPLACEABLE.has(problem) || !top || !company || !await isOwn(top, company)) throw error;
   const target = path.join(top, ".git");
   const isFolder = (await lstat(target))?.isDirectory() ?? false;
-  if (!isFolder && await isOwn(repository.gitFolder, company) && await isOwn(repository.commonFolder, company)) throw error;
+  if (!isFolder && await isOwn(repository.gitFolder, company) && await isOwn(repository.commonFolder, company)) {
+    const main = await findServerRepository(path.dirname(repository.commonFolder), company);
+    if (path.basename(repository.commonFolder) !== ".git" || main?.gitFolder !== repository.commonFolder) throw error;
+    await replaceRepository(new RepositoryUnreadableError(main, problem), source);
+    return;
+  }
+  const own = await isOnlyForTask(source, top) ? source.own! : null;
   const before = await identify(target);
   await withRepositoryToItself(target, async () => {
     if (await identify(target) !== before) return;
-    const work: Work = { source, company, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false, hasLostBranches: false };
+    const work: Work = { source, own, hasLostHead: false, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false, hasLostBranches: false };
     const folder = path.join(repositoryStateFolder("replaced-repositories"), company, `${Date.now()}-${createHash("sha256").update(target).digest("hex").slice(0, 16)}`);
     const next = path.join(folder, "new", ".git");
     try {
@@ -277,7 +293,7 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
       if (isFolder) await makeCopy(repository, target, folder, work);
       else {
         await source.create(path.dirname(next), work.signal);
-        await pointHead(next, await source.addSaved?.(path.dirname(next), work.signal) ?? null, work, false);
+        await pointHead(next, await own?.addSaved?.(path.dirname(next), work.signal) ?? null, work, false);
         await ask(work, path.dirname(next), ["read-tree", "HEAD"]);
       }
       work.signal.throwIfAborted();
