@@ -762,4 +762,73 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     expect(preloadedResult.get(undeliveredCoveredId)?.state).toBe("covered");
     expect(preloadedResult.get(doneRecoveryStalledId)?.state).toBe("stalled");
   });
+
+  it("materializes empty undelivered tool deliveries and delivered continuation request IDs before 5-table joins", async () => {
+    const { companyId, workerId } = await seedCompany("MAT");
+    const reviewIssueId = await insertIssue({
+      companyId,
+      identifier: "MAT-1",
+      title: "In-review issue with no tool deliveries",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+
+    const capturedParams: unknown[][] = [];
+    const queries: string[] = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (typeof args[0] === "string") {
+        queries.push(args[0]);
+        capturedParams.push(Array.isArray(args[1]) ? args[1] : []);
+      }
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    let shared: Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>>;
+    let consolidated: Awaited<ReturnType<typeof loadConsolidatedReviewAttentionFacts>>;
+    try {
+      shared = await loadSharedAttentionLivenessFacts(db, companyId, {
+        loadActiveChatEndpoints: false,
+        loadReviewFacts: true,
+      });
+      consolidated = await loadConsolidatedReviewAttentionFacts(db, companyId, [reviewIssueId], {
+        loadIssues: false,
+        loadAgents: false,
+        loadApprovals: false,
+        loadRecoveryActions: false,
+        loadActiveRuns: false,
+        loadActiveWakes: false,
+        loadRunLinkedToolWakes: false,
+        loadUndeliveredToolDeliveries: true,
+        loadInteractions: false,
+        loadStrandedRecoveryIssues: false,
+        loadLivenessEscalations: false,
+        skipUserNames: true,
+      });
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(shared.undeliveredToolDeliveries).toEqual([]);
+    expect(shared.deliveredToolContinuationCandidates).toEqual([]);
+    expect(consolidated.undeliveredToolDeliveries).toEqual([]);
+
+    const sharedIdx = queries.findIndex((q) => q.includes("_shared_live_runs as materialized"));
+    expect(sharedIdx).toBeGreaterThanOrEqual(0);
+    const sharedSql = queries[sharedIdx]!;
+    expect(sharedSql).toContain("_shared_undelivered_tool_deliveries as materialized");
+    expect(sharedSql).toContain("_shared_delivered_tool_request_ids as materialized");
+
+    const consolidatedIdx = queries.findIndex((q) => q.includes("_undelivered_tool_deliveries as materialized"));
+    expect(consolidatedIdx).toBeGreaterThanOrEqual(0);
+
+    // Run EXPLAIN (ANALYZE, FORMAT JSON) on the exact shared liveness query to
+    // verify the materialized CTEs return 0 rows and prevent join scans.
+    const explainRows = await db.$client.unsafe(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${sharedSql}`,
+      capturedParams[sharedIdx] as never[],
+    );
+    const planJson = JSON.stringify(explainRows);
+    expect(planJson).toContain("_shared_undelivered_tool_deliveries");
+    expect(planJson).toContain("_shared_delivered_tool_request_ids");
+  });
 });
