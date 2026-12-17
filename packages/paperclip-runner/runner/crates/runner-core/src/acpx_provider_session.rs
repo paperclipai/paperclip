@@ -599,6 +599,14 @@ impl AcpxProviderSession {
     pub fn verify_live_request_snapshot(
         &mut self,
     ) -> Result<std::collections::BTreeMap<String, String>, LocalRunnerError> {
+        self.read_live_request_snapshot()?.ok_or_else(|| {
+            LocalRunnerError::invalid("ACPX request snapshot changed session or turn")
+        })
+    }
+
+    pub(crate) fn read_live_request_snapshot(
+        &mut self,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, LocalRunnerError> {
         self.ensure_open()?;
         if self.runtime_retired || self.transport_terminated {
             return Err(LocalRunnerError::invalid(
@@ -614,13 +622,15 @@ impl AcpxProviderSession {
             })?;
         if identity != self.identity
             || snapshot["runId"].as_str() != Some(self.config.run_id.as_str())
-            || snapshot["turnId"].as_str() != self.state.active_turn_id()
         {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot changed session or turn",
             ));
         }
-        live_snapshot_requests(&snapshot, self.state.active_turn_id())
+        if snapshot["turnId"].as_str() != self.state.active_turn_id() {
+            return Ok(None);
+        }
+        live_snapshot_requests(&snapshot, self.state.active_turn_id()).map(Some)
     }
 
     pub fn catalog_revision(&self) -> u64 {

@@ -527,3 +527,75 @@ fn a_turn_end_restart_waits_until_an_abandoned_park_observation_tail_is_delivere
     assert_eq!(starts(), 2);
     executor.shutdown().unwrap();
 }
+
+#[test]
+fn a_live_request_snapshot_follows_a_turn_that_ended_before_the_runner_read_its_end() {
+    let (_fixture, _config, mut executor, opened) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete."}),
+        ))
+        .unwrap();
+    let snapshot = executor
+        .execute(&command(
+            4,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ))
+        .unwrap();
+    assert_eq!(snapshot.result["activeProviderTurnId"], Value::Null);
+    assert_eq!(snapshot.result["runtimeRequestsLive"], true);
+    assert_eq!(snapshot.result["pendingRuntimeRequests"], json!([]));
+    assert_eq!(
+        snapshot.result["providerSessionId"],
+        opened["providerSessionId"]
+    );
+    let events = settle(&mut executor);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "turn.completed")
+            .count(),
+        1
+    );
+    executor.shutdown().unwrap();
+}
+
+#[test]
+fn a_live_request_snapshot_still_rejects_another_session_or_turn() {
+    for fault in ["active", "foreign-snapshot"] {
+        for end_already_read in [true, false] {
+            let (fixture, _config, mut executor, _opened) = fixture("claude");
+            executor
+                .execute(&command(
+                    3,
+                    "turn.start",
+                    json!({"turnId":"first", "text":"Complete."}),
+                ))
+                .unwrap();
+            if end_already_read {
+                settle(&mut executor);
+            }
+            fs::write(fixture.0.join("fault"), fault).unwrap();
+            let error = executor
+                .execute(&command(
+                    4,
+                    "session.snapshot",
+                    json!({"includePendingRuntimeRequests":true}),
+                ))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("changed session or turn"),
+                "{fault}, end already read: {end_already_read}: {error}"
+            );
+            if !end_already_read {
+                assert!(settle(&mut executor)
+                    .iter()
+                    .any(|event| event["type"] == "turn.completed"));
+            }
+            executor.shutdown().unwrap();
+        }
+    }
+}
