@@ -9,14 +9,23 @@ describe("readProbeShutdownFacts", () => {
     expect(suspend({ commandStatus: "pending", runnerLifecycle: "ready", connections: 0, runnerExitCode: 1,
       failureCode: "native_runner_process_exited", runnerNotes: ["disconnected provider ingestion failed: provider output exceeded its limit"], timings: {} }))
       .toMatchObject({ step: "suspend", runnerExitCode: 1, failureCode: "native_runner_process_exited",
-        runnerNotes: ["disconnected provider ingestion failed: provider output exceeded its limit"] });
+        runnerNotes: ["disconnected provider ingestion failed provider output exceeded its limit"] });
   });
 
-  it("keeps no value from a note that could be a key, path, address or provider text with one", () => {
-    const [note] = suspend({ timings: {}, runnerNotes: [
-      'transport reconnect scheduled: Bearer sk-or-v1-abcdef at https://host.example/v1 for /state/home/me user@example.com {"key":"value"} AbCdEfGhIjKlMnOpQrStUvWxYz',
+  it("keeps only known words of a note, whatever a provider put into it", () => {
+    const notes = suspend({ timings: {}, runnerNotes: [
+      'transport reconnect scheduled: Bearer sk-or-v1-abcdef at https://host.example/v1 for /state/home/me user@example.com {"key":"value"}',
+      "authentication failed for token supersecretvalue",
+      "provider error: Bearer correct-horse-battery",
+      `${"failed ".repeat(58)}abcdefghijklmnopqrstuvwxyzabcdefgh`,
     ] })!.runnerNotes as string[];
-    expect(note).toBe("transport reconnect scheduled: Bearer * at * for *");
+    expect(notes.slice(0, 3)).toEqual(["transport reconnect scheduled * at * host * for state *", "authentication failed for *", "provider error *"]);
+    expect(notes[3]).toBe(`${"failed ".repeat(58)}*`);
+  });
+
+  it("says which signal ended the Runner", () => {
+    expect(suspend({ runnerExited: true, runnerExitCode: null, runnerSignal: "SIGKILL", timings: {} }))
+      .toMatchObject({ runnerExited: true, runnerSignal: "SIGKILL" });
   });
 
   it("ignores every other Runner message", () => {
