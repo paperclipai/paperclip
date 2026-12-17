@@ -1,4 +1,4 @@
-import { expect } from "@playwright/test";
+import { expect, type Locator } from "@playwright/test";
 import { isolationAgentRunIds, isolationAgentRunSnapshot, isolationEntryMatches, isolationTaskMatches, restrictedCreateAllowed, restrictedForeignDenied, restrictedPositiveControl, workspacePairMatches, type CreatedIsolationTask, type IsolationTask, type IsolationWorkspace } from "./company-access-contract.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
 
@@ -51,21 +51,31 @@ export async function companyAccessIsolation(context: JourneyContext, session: T
       await expect(switcher).toBeVisible({ timeout: 30_000 });
       await switcher.click();
     });
+    let entryStage = "entry";
     const entries = async () => {
+      entryStage = "entry";
       const matches = [];
+      let visibleLinks = 0;
       for (const item of await page.locator('a[role="menuitem"]').all()) {
-        if (await item.isVisible() && isolationEntryMatches(await item.getAttribute("href"), fixture.portalOrigin, to)) matches.push(item);
+        if (!(await item.isVisible())) continue;
+        visibleLinks++;
+        if (isolationEntryMatches(await item.getAttribute("href"), fixture.portalOrigin, to)) matches.push(item);
       }
+      entryStage = matches.length > 1 ? "entry_duplicate"
+        : matches.length === 1 ? "entry"
+          : visibleLinks > 0 ? "entry_missing" : "entry_no_links";
       return matches;
     };
-    const entry = await step("entry", async () => {
+    let entry: Locator;
+    try {
       await expect.poll(async () => (await entries()).length, { timeout: 30_000 }).toBe(1);
       const matches = await entries();
       if (matches.length !== 1) throw new JourneyError("failed", "isolation_workspace_entry_unverified");
-      const match = matches[0]!;
-      await expect(match).toContainText(to.displayName);
-      return match;
-    });
+      entry = matches[0]!;
+    } catch {
+      throw new JourneyError("failed", `isolation_${destination}_switch_${entryStage}_failed`);
+    }
+    await step("entry_label", () => expect(entry).toContainText(to.displayName));
     await step("click", () => entry.click());
     await step("arrival", () => page.waitForURL(url => url.origin === to.origin && !url.pathname.startsWith("/cloud/")));
     const heading = page.getByRole("heading", { name: task.title, exact: true });

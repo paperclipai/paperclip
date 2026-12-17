@@ -12,7 +12,9 @@ company and exact owned read sentinel after reload.
 
 Browser switch failures record the destination and the failed operation
 (opening the switcher, finding the entry, clicking it, arriving, opening the
-sentinel, or reloading). The codes contain no browser messages or URLs.
+sentinel, or reloading). Entry diagnostics identify when there are no visible
+menu links, no link for the registered destination, multiple matching links,
+or a mismatched label. The codes contain no browser messages or URLs.
 
 A real company-scoped agent credential in each workspace reads its own sentinel
 and creates one new task through `POST /api/companies/:companyId/issues`. The
