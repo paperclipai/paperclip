@@ -316,6 +316,13 @@ function filterWantedTargets(
   });
 }
 
+export function hasBackgroundChatBootstrapWork(
+  queryClient: QueryClient,
+  targets: readonly ChatBootstrapTarget[],
+): boolean {
+  return filterWantedTargets(queryClient, targets, { background: true }).length > 0;
+}
+
 async function executeWantedChunks(
   queryClient: QueryClient,
   companyId: string,
