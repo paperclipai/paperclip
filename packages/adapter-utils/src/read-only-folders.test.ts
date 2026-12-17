@@ -182,6 +182,21 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
       expect(await read("x/HEAD")).toBe("ENOENT");
     });
 
+    it("stops when a deletion that fails would complete the shared folder of a new repository", async () => {
+      await setUp({ "x/commondir": "../shared\n", "shared/config": marked, "shared/objects/info/packs": "", "shared/refs/heads/main": "" }, { "x/HEAD": head });
+      await fs.rm(path.join(incoming, "shared/refs"), { recursive: true });
+      refuse("rm", ["shared/refs/heads/main"]);
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(await read("x/HEAD")).toBe("ENOENT");
+    });
+
+    it("keeps the other files when the folder has an ordinary file named HEAD", async () => {
+      await setUp({ "docs/HEAD": "Some text", "docs/one": "before" }, { "docs/one": "after" });
+      refuse("rename", ["docs/one"]);
+      await restore();
+      expect(await Promise.all(["docs/one", "z"].map(read))).toEqual(["before", "after"]);
+    });
+
     it.each(["config/app.json", "src/hooks/use.ts", "objects/one", "config"])("keeps the other files when %s is an ordinary file", async (name) => {
       await setUp({ [name]: "before", ".git/config": plain, ".git/HEAD": head, ".git/objects/info/packs": "", ".git/refs/heads/main": "" },
         { [name]: "after", ".git/refs/heads/main": "after" });

@@ -59,7 +59,7 @@ type Kind = "file" | "dir" | "symlink" | "other";
 type Entry = { kind: Kind; file: string; isLocal: boolean; size: number; version: string };
 type Place = { inside: string | null; outside: string; links: string[] };
 type Input = { paths: string[]; links?: string[]; same: string | null; settings?: Entry; line?: { file: string; text: string }; effects: () => Promise<string[]> };
-type Inputs = { byOwner: Map<string, Input[]>; repositories: Set<string>; hasUnknownIncludes: boolean };
+type Inputs = { byOwner: Map<string, Input[]>; repositories: Set<string>; gitFolders: Set<string>; gitPaths: Set<string>; hasUnknownIncludes: boolean };
 type SettingsText = { hash: string; hasInclude: boolean; hasWorktree: boolean };
 type Settings = { effects: string[]; worktrees: string[]; includes: string[]; ordinary: string | null };
 
@@ -507,6 +507,8 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
 
   const uncheckedFolders = new Set<string>();
   const collectInputs = async (view: WorkspaceView, earlier: Iterable<string> = []): Promise<Inputs> => {
+    const gitFolders = new Set<string>();
+    const gitPaths = new Set<string>();
     let hasUnknownIncludes = false;
     const inputs = new Map<string, Input[]>();
     const repositories = new Set<string>();
@@ -705,6 +707,8 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
         const place = target === null ? null : await view.locate(directory, target);
         if (place?.inside) rewritten.set(relative, `${path.join(input.publishedDir ?? root, place.inside)}\n`);
       }
+      for (const folder of [directory, common]) if (folder !== null) gitFolders.add(folder);
+      for (const { paths, links: passed = [] } of found) for (const relative of [...paths, ...passed]) gitPaths.add(relative);
       if (common !== null && ((await named(common, "objects")).length === 0 || (await named(common, "refs")).length === 0)) return;
       const roots: Array<{ directory: string; name: string }> = [];
       for (const folder of new Set([directory, common ?? directory])) {
@@ -723,7 +727,7 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
       const place = await view.locate(parentOf(relative), baseName(relative));
       if (place.inside === null) inputs.set(`link ${idOf(relative)}`, [{ paths: [relative], links: place.links, same: null, effects: async () => [`link ${place.outside}`] }]);
     });
-    return { byOwner: inputs, repositories, hasUnknownIncludes };
+    return { byOwner: inputs, repositories, gitFolders, gitPaths, hasUnknownIncludes };
   };
 
   const before = new BeforeView(root);
@@ -906,9 +910,9 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
       const names = id.split("/");
       const isOrHolds = (name: string) => idOf(name) === id || holds(id, idOf(name));
       return hasUnknownIncludes || names.includes(".git")
-        || [...folders].some(([folder, found]) => [...found].some((name) => isNamed(name, "HEAD"))
-          && (folder ? isOrHolds(folder) || holds(folder, id) : repositoryNames.has(names[0]!)))
-        || [inputsBefore, inputsLatest].some(({ byOwner }) => [...byOwner.values()].flat().some(({ paths, links: passed = [] }) => paths.some(isOrHolds) || passed.some(isOrHolds)));
+        || [inputsBefore, inputsLatest].some(({ byOwner, gitFolders, gitPaths }) => [...gitPaths].some(isOrHolds)
+          || [...gitFolders].some((folder) => folder ? isOrHolds(folder) || holds(idOf(folder), id) : repositoryNames.has(names[0]!))
+          || [...byOwner.values()].flat().some(({ paths, links: passed = [] }) => paths.some(isOrHolds) || passed.some(isOrHolds)));
     },
   };
 }
