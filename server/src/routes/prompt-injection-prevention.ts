@@ -1,14 +1,14 @@
 import { Router } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
-import { updatePromptInjectionPreventionSchema } from "@paperclipai/shared";
+import { decisionProviderForConnection, updatePromptInjectionPreventionSchema } from "@paperclipai/shared";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { canManageAiConnections } from "./ai-connections.js";
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { promptInjectionPreventionService } from "../services/prompt-injection-prevention.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { listOpenRouterModels } from "../services/openrouter-models.js";
+import { listOpenRouterModels, warmOpenRouterModelsCache } from "../services/openrouter-models.js";
 
 export function promptInjectionPreventionRoutes(db: Db) {
   const router = Router();
@@ -24,6 +24,9 @@ export function promptInjectionPreventionRoutes(db: Db) {
     ]);
     if (choicesResult.status === "rejected") throw choicesResult.reason;
     if (settingsResult.status === "rejected") throw settingsResult.reason;
+    if (choicesResult.value.some((choice) => decisionProviderForConnection(choice) === "openrouter")) {
+      warmOpenRouterModelsCache();
+    }
     res.json({ canManage, settings: settingsResult.value, choices: choicesResult.value });
   });
   router.put("/companies/:companyId/prompt-injection-prevention", validate(updatePromptInjectionPreventionSchema), async (req, res) => {

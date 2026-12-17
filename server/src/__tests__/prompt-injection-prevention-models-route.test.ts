@@ -7,8 +7,11 @@ const CONNECTION_ID = "00000000-0000-4000-8000-000000000003";
 
 const mocks = vi.hoisted(() => ({
   canManageAiConnections: vi.fn(),
+  settings: vi.fn(),
+  choices: vi.fn(),
   resolveModelsConnection: vi.fn(),
   listOpenRouterModels: vi.fn(),
+  warmOpenRouterModelsCache: vi.fn(),
 }));
 
 vi.mock("../routes/ai-connections.js", () => ({
@@ -17,6 +20,8 @@ vi.mock("../routes/ai-connections.js", () => ({
 
 vi.mock("../services/prompt-injection-prevention.js", () => ({
   promptInjectionPreventionService: () => ({
+    settings: (...args: unknown[]) => mocks.settings(...args),
+    choices: (...args: unknown[]) => mocks.choices(...args),
     resolveModelsConnection: (...args: unknown[]) => mocks.resolveModelsConnection(...args),
   }),
 }));
@@ -29,6 +34,7 @@ vi.mock("../services/heartbeat.js", () => ({
 
 vi.mock("../services/openrouter-models.js", () => ({
   listOpenRouterModels: (...args: unknown[]) => mocks.listOpenRouterModels(...args),
+  warmOpenRouterModelsCache: (...args: unknown[]) => mocks.warmOpenRouterModelsCache(...args),
 }));
 
 import { promptInjectionPreventionRoutes } from "../routes/prompt-injection-prevention.js";
@@ -43,8 +49,17 @@ function deferred<T>() {
 describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
   beforeEach(() => {
     mocks.canManageAiConnections.mockReset().mockResolvedValue(true);
+    mocks.settings.mockReset().mockResolvedValue({
+      companyId: "company-1",
+      enabled: false,
+      connectionId: null,
+      grantId: null,
+      model: "openai/gpt-4.1-mini",
+    });
+    mocks.choices.mockReset().mockResolvedValue([]);
     mocks.resolveModelsConnection.mockReset();
     mocks.listOpenRouterModels.mockReset();
+    mocks.warmOpenRouterModelsCache.mockReset();
   });
 
   it("runs resolveModelsConnection and listOpenRouterModels concurrently", async () => {
@@ -89,5 +104,62 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
     const response = await pendingRequest;
     expect(response.status).toBe(200);
     expect(response.body).toEqual([{ id: "anthropic/claude-sonnet-4.5", label: "Claude Sonnet" }]);
+  });
+
+  it("warms the OpenRouter catalog on GET /prompt-injection-prevention when choices include an OpenRouter connection", async () => {
+    mocks.choices.mockResolvedValue([
+      { id: CONNECTION_ID, provider: "openrouter", method: "api_key", ownership: "shared" },
+    ]);
+
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: "user-1",
+        companyIds: ["company-1"],
+        source: "session",
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    app.use("/api", promptInjectionPreventionRoutes({} as Db));
+    app.use(errorHandler);
+
+    const response = await request(app).get("/api/companies/company-1/prompt-injection-prevention");
+    expect(response.status).toBe(200);
+    expect(mocks.warmOpenRouterModelsCache).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not warm the OpenRouter catalog when choices have no OpenRouter connection or actor cannot manage", async () => {
+    mocks.choices.mockResolvedValue([
+      { id: CONNECTION_ID, provider: "openai", method: "api_key", ownership: "shared" },
+    ]);
+
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: "user-1",
+        companyIds: ["company-1"],
+        source: "session",
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    app.use("/api", promptInjectionPreventionRoutes({} as Db));
+    app.use(errorHandler);
+
+    const noOpenRouter = await request(app).get("/api/companies/company-1/prompt-injection-prevention");
+    expect(noOpenRouter.status).toBe(200);
+    expect(mocks.warmOpenRouterModelsCache).not.toHaveBeenCalled();
+
+    mocks.canManageAiConnections.mockResolvedValue(false);
+    mocks.choices.mockResolvedValue([
+      { id: CONNECTION_ID, provider: "openrouter", method: "api_key", ownership: "shared" },
+    ]);
+    const unauthorized = await request(app).get("/api/companies/company-1/prompt-injection-prevention");
+    expect(unauthorized.status).toBe(200);
+    expect(unauthorized.body).toEqual({ canManage: false, settings: null, choices: [] });
+    expect(mocks.warmOpenRouterModelsCache).not.toHaveBeenCalled();
   });
 });
