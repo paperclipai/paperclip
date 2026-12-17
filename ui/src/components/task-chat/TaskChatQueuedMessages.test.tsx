@@ -363,4 +363,38 @@ describe("TaskChatQueuedMessages sender avatar", () => {
     expect(steerButton).not.toBeNull();
     expect(sender!.nextElementSibling).toBe(steerButton);
   });
+
+  it("renders queued image previews with ?size=64 thumbnails and async decoding", async () => {
+    const imgEntry = makeEntry({
+      id: "q-img",
+      body: "Look at these:\n![shot.png](/api/attachments/att-1/content)\n![asset.png](/api/assets/asset-2/content)",
+      authorUserId: "user-me",
+    });
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+          <TooltipProvider>
+            <TaskChatQueuedMessages
+              queue={makeQueue([imgEntry])}
+              currentUserId="user-me"
+              onEdit={vi.fn()}
+              onReorder={vi.fn(async () => {})}
+              onSteer={vi.fn(async () => {})}
+              onInterrupt={vi.fn(async () => {})}
+              onDiscard={vi.fn(async () => {})}
+            />
+          </TooltipProvider>
+        </ThemeProvider>,
+      );
+    });
+
+    const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('[aria-label="Queued images"] img'));
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]!.getAttribute("src")).toBe("/api/attachments/att-1/content?size=64");
+    expect(imgs[0]!.getAttribute("decoding")).toBe("async");
+    expect(imgs[0]!.getAttribute("loading")).toBe("lazy");
+    expect(imgs[1]!.getAttribute("src")).toBe("/api/assets/asset-2/content?size=64");
+    expect(imgs[1]!.getAttribute("decoding")).toBe("async");
+  });
 });

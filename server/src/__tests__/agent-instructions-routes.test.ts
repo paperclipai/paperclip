@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { boardActor, makeAgent, makeReflectionCoachAgent, requestApp } from "./helpers/agent-instructions-route-fixtures.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import { unprocessable } from "../errors.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
@@ -40,7 +41,7 @@ vi.mock("../services/agent-file-store.js", async (importOriginal) => {
   return { ...actual, agentFileStore: (...args: Parameters<typeof actual.agentFileStore>) => ({ ...actual.agentFileStore(...args), download: mockDownloadAgentFile, rename: mockRenameAgentFile }) };
 });
 
-const mockInstructionRevisions = vi.hoisted(() => ({ readCurrent: vi.fn(), commit: vi.fn(), restore: vi.fn(), history: vi.fn(), readRevision: vi.fn(), diff: vi.fn(), materializeCurrent: vi.fn() }));
+const mockInstructionRevisions = vi.hoisted(() => ({ readCurrent: vi.fn(), readCurrentAuthorized: vi.fn(), commit: vi.fn(), restore: vi.fn(), history: vi.fn(), readRevision: vi.fn(), diff: vi.fn(), materializeCurrent: vi.fn() }));
 vi.mock("../services/agent-instruction-revisions.js", () => ({ agentInstructionRevisionService: () => mockInstructionRevisions }));
 
 const mockAuthorizeInstructionRead = vi.hoisted(() => vi.fn());
@@ -96,16 +97,6 @@ vi.mock("../adapters/index.js", () => ({
   listAdapterModels: vi.fn(),
 }));
 
-function boardActor() {
-  return {
-    type: "board",
-    userId: "local-board",
-    companyIds: ["company-1"],
-    source: "local_implicit",
-    isInstanceAdmin: false,
-  };
-}
-
 const routeModules = hoistModuleGraph(() => {
   vi.doUnmock("../routes/agents.js");
   vi.doUnmock("../routes/authz.js");
@@ -130,73 +121,13 @@ async function createApp(actor: Record<string, unknown> = boardActor(), db: Reco
   return app;
 }
 
-async function requestApp(
-  app: express.Express,
-  buildRequest: (baseUrl: string) => request.Test,
-) {
-  const { createServer } = await vi.importActual<typeof import("node:http")>("node:http");
-  const server = createServer(app);
-  try {
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("Expected HTTP server to listen on a TCP port");
-    }
-    return await buildRequest(`http://127.0.0.1:${address.port}`);
-  } finally {
-    if (server.listening) {
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
-    }
-  }
-}
-
-function makeAgent() {
-  return {
-    id: "11111111-1111-4111-8111-111111111111",
-    companyId: "company-1",
-    name: "Agent",
-    role: "engineer",
-    title: "Engineer",
-    status: "active",
-    reportsTo: null,
-    capabilities: null,
-    adapterType: "codex_local",
-    adapterConfig: {},
-    runtimeConfig: {},
-    defaultEnvironmentId: null,
-    permissions: null,
-    updatedAt: new Date(),
-  };
-}
-
-function makeReflectionCoachAgent(overrides: Record<string, unknown> = {}) {
-  return {
-    ...makeAgent(),
-    id: "22222222-2222-4222-8222-222222222222",
-    name: "Reflection Coach",
-    metadata: {
-      paperclipBuiltInAgent: {
-        key: "reflection-coach",
-        featureKeys: ["reflection-coach"],
-      },
-    },
-    ...overrides,
-  };
-}
-
 describe("agent instructions bundle routes", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mockSecretService.normalizeAdapterConfigForPersistence.mockImplementation(async (_companyId: string, config: Record<string, unknown>) => config);
     mockAuthorizeInstructionRead.mockImplementation(async (_db, actor) => actor);
     mockInstructionRevisions.readCurrent.mockResolvedValue(null);
+    mockInstructionRevisions.readCurrentAuthorized.mockResolvedValue(null);
     mockInstructionRevisions.commit.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 18 }, content: "# Updated Agent\n", changed: true, materialization: "current" });
     mockBuiltInAgentService.ensureCompanyDefaultAgentGrants.mockResolvedValue(0);
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
@@ -283,6 +214,8 @@ describe("agent instructions bundle routes", () => {
       entryFile: "AGENTS.md",
     });
     expect(mockAgentInstructionsService.getBundle).toHaveBeenCalled();
+    expect(mockInstructionRevisions.readCurrent).not.toHaveBeenCalled();
+    expect(mockInstructionRevisions.materializeCurrent).not.toHaveBeenCalled();
     expect(mockAuthorizeInstructionRead).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "board" }),
       expect.objectContaining({ companyId: "company-1", id: "11111111-1111-4111-8111-111111111111" }));
   });
@@ -751,13 +684,17 @@ describe("agent instructions bundle routes", () => {
   });
 
   it("returns committed entry content independently of its disk copy", async () => {
-    mockInstructionRevisions.readCurrent.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 9 }, content: "committed" });
+    mockInstructionRevisions.readCurrentAuthorized.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 9 }, content: "committed" });
     const res = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
       .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file?path=AGENTS.md"));
     expect(res.status).toBe(200);
     expect(res.body.content).toBe("committed");
     expect(res.body.updatedAt).toBe("2026-11-05T12:00:00.000Z");
     expect(res.body.revision.id).toBe("33333333-3333-4333-8333-333333333333");
+    expect(mockInstructionRevisions.readCurrentAuthorized).toHaveBeenCalledWith(
+      { companyId: "company-1", agentId: "11111111-1111-4111-8111-111111111111" },
+      expect.objectContaining({ type: "board" }),
+    );
     expect(mockAgentInstructionsService.readFile).not.toHaveBeenCalled();
   });
 
@@ -773,6 +710,68 @@ describe("agent instructions bundle routes", () => {
     expect(res.headers["content-disposition"]).toContain('filename="data.bin"');
     expect(mockDownloadAgentFile).toHaveBeenCalledWith("company-1", "11111111-1111-4111-8111-111111111111", "notes/data.bin", expect.objectContaining({ type: "board" }));
     expect(mockAgentInstructionsService.readFile).not.toHaveBeenCalled();
+  });
+
+  it("streams inline image and sandboxed SVG assets when raw=true is requested", async () => {
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterConfig: { instructionsBundleMode: "managed" } });
+    const pngBytes = Buffer.from([137, 80, 78, 71]);
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const pngRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/diagram.png", raw: "true" }));
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers["content-type"]).toContain("image/png");
+    expect(pngRes.headers["content-disposition"]).toContain('inline; filename="diagram.png"');
+    expect(pngRes.headers["x-content-type-options"]).toBe("nosniff");
+
+    const svgBytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>", "utf8");
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: svgBytes.length, stream: Readable.from([svgBytes]) });
+    const svgRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/logo.svg", raw: "true" }));
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers["content-type"]).toContain("image/svg+xml");
+    expect(svgRes.headers["content-security-policy"]).toBe("default-src 'none'; sandbox");
+    expect(svgRes.headers["content-disposition"]).toContain('inline; filename="logo.svg"');
+    expect(svgRes.headers["cache-control"]).toBe("private, no-store");
+
+    const svgV2Bytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><rect width='8' height='8'/></svg>", "utf8");
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: svgV2Bytes.length, stream: Readable.from([svgV2Bytes]) });
+    const versionedSvgRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/logo.svg", raw: "true", v: "hash-v2" }));
+    expect(versionedSvgRes.status).toBe(200);
+    expect(versionedSvgRes.headers["content-type"]).toContain("image/svg+xml");
+    expect(versionedSvgRes.headers["cache-control"]).toBe("private, max-age=60");
+    expect(versionedSvgRes.body.toString("utf8")).toBe(svgV2Bytes.toString("utf8"));
+
+    const binBytes = Buffer.from([0, 1, 2]);
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: binBytes.length, stream: Readable.from([binBytes]) });
+    const binRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "notes/data.bin", raw: "true" }));
+    expect(binRes.status).toBe(200);
+    expect(binRes.headers["content-type"]).toContain("application/octet-stream");
+    expect(binRes.headers["content-disposition"]).toContain("attachment");
+
+    // Non-Latin-1 / Unicode filenames are RFC 5987 encoded in inline Content-Disposition.
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const unicodeRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/图.png", raw: "true" }));
+    expect(unicodeRes.status).toBe(200);
+    expect(unicodeRes.headers["content-type"]).toContain("image/png");
+    expect(unicodeRes.headers["content-disposition"]).toMatch(/^inline;/);
+    expect(unicodeRes.headers["content-disposition"]).toContain("filename*=UTF-8''%E5%9B%BE.png");
+
+    // download=true takes precedence over raw=true.
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const dlRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/diagram.png", raw: "true", download: "true" }));
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers["content-type"]).toContain("application/octet-stream");
+    expect(dlRes.headers["content-disposition"]).toMatch(/^attachment;/);
   });
 
   it("lists and resolves preserved edits with server scope, actor, and explicit revision", async () => {

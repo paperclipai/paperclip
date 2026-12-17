@@ -29,9 +29,11 @@ import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.j
 import { logger } from "../middleware/logger.js";
 import { preparedStatement } from "./prepared-statements.js";
 import {
+  isDatabaseTransaction,
   readCachedActiveUserCompanyMemberships,
   readCachedInstanceAdmin,
 } from "./membership-read-cache.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const CLI_AUTH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
@@ -243,7 +245,7 @@ export function boardAuthService(db: Db) {
     authorityDb: Pick<Db, "select"> = db,
     options?: { isInstanceAdmin?: boolean },
   ) {
-    const [user, memberships, isInstanceAdmin, grantRows] = await Promise.all([
+    const readAccessRows = () => Promise.all([
       authorityDb
         .select({
           id: authUsers.id,
@@ -304,6 +306,9 @@ export function boardAuthService(db: Db) {
           ),
         ),
     ]);
+    const [user, memberships, isInstanceAdmin, grantRows] = isDatabaseTransaction(authorityDb)
+      ? await readAccessRows()
+      : await retryIdempotentDatabaseOperation(readAccessRows);
 
     const grantsByCompany = new Map<string, Map<string, Record<string, unknown> | null>>();
     for (const grant of grantRows) {

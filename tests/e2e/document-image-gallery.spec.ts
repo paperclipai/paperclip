@@ -67,7 +67,7 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
       await expect(gallery).toBeVisible();
       await page.keyboard.press("ArrowRight");
       await expect(gallery).toContainText("2 / 3");
-      await expect(gallery.getByRole("img")).toHaveAttribute("src", paths[1]!);
+      await expect(gallery.getByRole("img")).toHaveAttribute("src", `${paths[1]!}?size=1600`);
       await expect(page).toHaveURL(/image=2/);
       await page.screenshot({ path: testInfo.outputPath("document-gallery.png"), fullPage: true });
       const sharedUrl = page.url();
@@ -99,7 +99,7 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
       expect(revised.latestRevisionId).not.toBe(saved.latestRevisionId);
       await page.goto(`${taskPath}#document-design&viewer=full&revision=${saved.latestRevisionId}&interaction=current-task-review&documentIssue=${issue.id}&image=3`);
       await expect(gallery).toContainText("3 / 3");
-      await expect(gallery.getByRole("img")).toHaveAttribute("src", paths[2]!);
+      await expect(gallery.getByRole("img")).toHaveAttribute("src", `${paths[2]!}?size=1600`);
       await page.screenshot({ path: testInfo.outputPath("document-gallery-revision.png"), fullPage: true });
       await gallery.click({ position: { x: 5, y: 180 } });
       await expect(gallery).toBeHidden();

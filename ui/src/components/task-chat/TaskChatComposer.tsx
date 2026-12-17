@@ -68,6 +68,7 @@ import {
   MarkdownEditor,
   type MarkdownEditorRef,
 } from "@/components/MarkdownEditor";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
@@ -113,6 +114,7 @@ export interface TaskChatComposerTakeover {
   onDismiss: () => void;
   onSkip: () => Promise<void> | void;
   onShowNext?: () => void;
+  isQuestion?: boolean;
   /** Places Skip inside a structured question form's action row. */
   inlineSkip?: boolean;
   hideLabel?: boolean;
@@ -425,6 +427,7 @@ export function TaskChatComposer({
   const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
   useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
+  const attachmentDescriptionId = useId();
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
     () =>
       draftKey
@@ -910,6 +913,7 @@ export function TaskChatComposer({
     active: takeoverVisible,
     mobile,
     reducedMotion,
+    resizeOnScroll: !(uiRefresh && takeover?.isQuestion),
     manualCollapsed: takeoverCollapsed,
     takeoverKey: takeover?.id ?? null,
     takeoverRef: takeoverElement,
@@ -1382,6 +1386,7 @@ export function TaskChatComposer({
         <section
           id={takeover.anchoredInteractionId ? `interaction-${takeover.anchoredInteractionId}` : undefined}
           data-interaction-id={takeover.anchoredInteractionId}
+          data-decision-card
           data-testid="task-chat-composer-takeover"
           data-scrubbed-compact={scrubbedCompact ? "true" : undefined}
           className={cn(
@@ -1634,13 +1639,15 @@ export function TaskChatComposer({
 
           {visibleAttachments.length > 0 ? (
             <AttachmentGroup
-              className="mb-1 px-1"
+              className={cn("mb-1 px-1", visibleAttachments.some((item) => item.status === "error") && "flex-wrap")}
               data-testid="task-chat-composer-attachments"
             >
-              {visibleAttachments.map((attachment) => {
+              {visibleAttachments.map((attachment, index) => {
                 const kind = fileKindForName(attachment.name);
                 const KindIcon = kind.icon;
                 const sizeLabel = formatFileSize(attachment.size);
+                const failed = attachment.status === "error";
+                const errorId = failed ? `${attachmentDescriptionId}-${index}` : undefined;
                 return (
                   <Attachment
                     key={attachment.id}
@@ -1664,10 +1671,14 @@ export function TaskChatComposer({
                       <AttachmentTitle className="max-w-48">
                         {attachment.name}
                       </AttachmentTitle>
-                      <AttachmentDescription className="max-w-48">
+                      <AttachmentDescription
+                        id={errorId}
+                        role={failed ? "alert" : undefined}
+                        className={failed ? "overflow-visible text-clip whitespace-normal wrap-anywhere" : "max-w-48"}
+                      >
                         {attachment.status === "uploading"
                           ? "Uploading…"
-                          : attachment.status === "error"
+                          : failed
                             ? (attachment.error ?? "Upload failed")
                             : [kind.label, sizeLabel]
                                 .filter(Boolean)
@@ -1675,9 +1686,10 @@ export function TaskChatComposer({
                       </AttachmentDescription>
                     </AttachmentContent>
                     <AttachmentActions>
-                      {attachment.status === "error" && attachment.file ? (
+                      {failed && attachment.file ? (
                         <AttachmentAction
                           aria-label={`Retry ${attachment.name}`}
+                          aria-describedby={errorId}
                           disabled={!!uncertainSubmission}
                           onClick={() => retryUpload(attachment)}
                         >
@@ -1686,6 +1698,7 @@ export function TaskChatComposer({
                       ) : null}
                       <AttachmentAction
                         aria-label={`Remove ${attachment.name}`}
+                        aria-describedby={errorId}
                         disabled={!!uncertainSubmission}
                         onClick={() =>
                           setAttachments((prev) =>

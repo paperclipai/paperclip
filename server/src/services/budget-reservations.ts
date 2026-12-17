@@ -54,12 +54,18 @@ export async function recheckRunBudgetReservationInTransaction(
     { companyId: run.companyId, runId: run.id, leaseOwner: recoveryLeaseOwner })
     ? null : "Native recovery no longer owns provider dispatch";
   if (stopRecovery) return keepRecoveryClaim();
-  const { block, policies, observations } = await budgetServiceInTransaction(tx, publications)
-    .evaluateAdmission(run.companyId, run.agentId, { projectId: reservation.projectId, runId: run.id,
-      admittedRecovery: Boolean(recoveryLeaseOwner) });
+  const [{ block, policies, observations }, [agent]] = await Promise.all([
+    budgetServiceInTransaction(tx, publications).evaluateAdmission(run.companyId, run.agentId, {
+      projectId: reservation.projectId,
+      runId: run.id,
+      admittedRecovery: Boolean(recoveryLeaseOwner),
+    }),
+    tx
+      .select({ status: agents.status, lifecycleState: agents.lifecycleState })
+      .from(agents)
+      .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))),
+  ]);
   if (block) return block.reason;
-  const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
-    .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId)));
   if (!agent || agent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(agent.status))
     return "Agent is paused or its lifecycle is not ready for new work";
   // An owned recovery reuses the hold reserveRunBudget already admitted;
@@ -174,10 +180,12 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
     // A zero-valued row also fences duplicate dispatch when estimates are off.
     const [reservation] = await tx.insert(budgetReservations).values({ companyId, runId, agentId: run.agentId, projectId,
       amountCents: unitsToCents(amount), providerStartedAt: new Date() }).returning();
-    await tx.update(heartbeatRuns).set({ costAccountingPending: true,
-      usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ accountingReceiptReady: false, ledgerScope: { ...(run.usageJson?.ledgerScope as object ?? {}), ...ledgerScope, projectId } })}::jsonb`,
-    }).where(eq(heartbeatRuns.id, runId));
-    await queueBudgetEvaluation(tx, { companyId, agentId: run.agentId, projectId });
+    await Promise.all([
+      tx.update(heartbeatRuns).set({ costAccountingPending: true,
+        usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ accountingReceiptReady: false, ledgerScope: { ...(run.usageJson?.ledgerScope as object ?? {}), ...ledgerScope, projectId } })}::jsonb`,
+      }).where(eq(heartbeatRuns.id, runId)),
+      queueBudgetEvaluation(tx, { companyId, agentId: run.agentId, projectId }),
+    ]);
     if (recoveryLeaseOwner && !await extendOwnNativeRecoveryClaimInTransaction(tx, { companyId, runId, leaseOwner: recoveryLeaseOwner }))
       throw conflict("Native recovery no longer owns provider dispatch");
     return { ...reservation, reused: false };

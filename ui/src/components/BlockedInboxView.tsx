@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -162,7 +163,7 @@ export function BlockedInboxView({
       <div
         data-testid="blocked-inbox-error"
         role="alert"
-        className="flex flex-col gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 p-4 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
+        className={`flex flex-col gap-2 rounded-md border ${uiStyle("border-amber-300/70 bg-amber-50/90 p-4 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200", "border-warning/50 bg-warning-surface p-4 text-warning")}`}
       >
         <div className="flex items-start gap-2">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -176,7 +177,7 @@ export function BlockedInboxView({
             type="button"
             variant="outline"
             size="sm"
-            className="h-7 shrink-0 border-amber-400/70 bg-white/40 text-amber-900 hover:bg-white/70 dark:bg-amber-500/20 dark:text-amber-100"
+            className={uiStyle("h-7 shrink-0 border-amber-400/70 bg-white/40 text-amber-900 hover:bg-white/70 dark:bg-amber-500/20 dark:text-amber-100", "h-7 shrink-0 border-warning/50 bg-background text-warning hover:bg-warning/10")}
             onClick={blockedView.retry}
             disabled={blockedView.isFetching}
           >
@@ -193,7 +194,7 @@ export function BlockedInboxView({
         data-testid="blocked-inbox-empty"
         className="items-center gap-3 border-border/70 bg-card/40 px-6 py-10 text-center"
       >
-        <span className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+        <span className={`inline-flex h-10 w-10 items-center justify-center rounded-full ${uiStyle("bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300", "bg-success-surface text-success")}`}>
           <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
         </span>
         <div className="space-y-1">
