@@ -223,4 +223,46 @@ describeDatabase("concurrent runtime skill preparation", () => {
       transaction.mockRestore();
     }
   }, 30_000);
+
+  it("materializes multiple versioned skills concurrently during runtime preparation", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Parallel skill materialization", issuePrefix: `PM${companyId.slice(0, 6)}` });
+    const svc = companySkillService(db);
+    const skillA = await svc.createLocalSkill(companyId, { name: "Parallel skill A" });
+    const skillB = await svc.createLocalSkill(companyId, { name: "Parallel skill B" });
+    // Clear any pre-materialized version directories so both skills must materialize.
+    await fs.rm(path.join(home, "instances", "default", "skills", companyId, "__versions__"), { recursive: true, force: true });
+
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    const bothStarted = Promise.withResolvers<void>();
+    const originalMkdir = fs.mkdir.bind(fs);
+    const mkdirSpy = vi.spyOn(fs, "mkdir").mockImplementation(async (target, options) => {
+      const targetStr = String(target);
+      if (targetStr.includes(`__versions__${path.sep}`) && (targetStr.includes(skillA.id) || targetStr.includes(skillB.id))) {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        if (inFlight >= 2) bothStarted.resolve();
+        // Yield briefly to allow the sibling skill to enter materialization concurrently.
+        await Promise.race([bothStarted.promise, new Promise<void>(resolve => setTimeout(resolve, 150))]);
+        try {
+          return await originalMkdir(target, options);
+        } finally {
+          inFlight -= 1;
+        }
+      }
+      return originalMkdir(target, options);
+    });
+    try {
+      const entries = await svc.listRuntimeSkillEntries(companyId, {
+        onlyKeys: new Set([skillA.key, skillB.key]),
+        snapshotLatest: true,
+      });
+      expect(entries.map(entry => entry.key)).toEqual([skillA.key, skillB.key].sort());
+      expect(entries.every(entry => entry.sourceStatus === "available")).toBe(true);
+      expect(peakConcurrency).toBeGreaterThanOrEqual(2);
+    } finally {
+      mkdirSpy.mockRestore();
+    }
+  }, 30_000);
 });

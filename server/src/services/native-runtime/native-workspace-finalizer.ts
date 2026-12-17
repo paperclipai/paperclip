@@ -30,6 +30,7 @@ import {
   readNativeWorkspaceSyncReference,
   resumeNativeWorkspaceSync,
 } from "./native-workspace-sync.js";
+import { readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -71,6 +72,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     runtimeMode: heartbeatRuns.runtimeMode,
     driverKind: heartbeatRuns.driverKind,
     nativeIssueId: heartbeatRuns.nativeIssueId,
+    contextSnapshot: heartbeatRuns.contextSnapshot,
     runnerProfileJson: heartbeatRuns.runnerProfileJson,
     issueId: nativeRunFinalizations.issueId,
     resultId: nativeRunFinalizations.resultId,
@@ -152,9 +154,14 @@ export async function attemptNativeWorkspaceFinalization(input: {
   );
   const hasNoWorkspace = Boolean(nativeWorkspaceSync && nativeRunHasNoWorkspaceAccess({ ...bound, id: input.runId }));
   const binding = record(persistedInput.binding);
-  const workspaceId = hasNoWorkspace ? null : previous?.executionWorkspaceId
-    ?? bound.issueWorkspaceId
-    ?? readString(binding.executionWorkspaceId);
+  const isNativeCompletionReview = readNativeReviewAssignmentContext(bound.contextSnapshot) !== null;
+  const workspaceId = hasNoWorkspace
+    ? null
+    : isNativeCompletionReview
+      ? previous?.executionWorkspaceId ?? readString(binding.executionWorkspaceId)
+      : previous?.executionWorkspaceId
+        ?? bound.issueWorkspaceId
+        ?? readString(binding.executionWorkspaceId);
   const workspace = workspaceId
     ? await input.db.select().from(executionWorkspaces).where(and(
         eq(executionWorkspaces.id, workspaceId),

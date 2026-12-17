@@ -88,7 +88,7 @@ export async function runUsedConversationAdapter(db: Db, run: typeof heartbeatRu
  */
 export function conversationRecoveryActionPredicate() {
   return and(
-    eq(issueRecoveryActions.cause, "legacy_execution_requires_reconciliation"),
+    sql`${issueRecoveryActions.cause} = 'legacy_execution_requires_reconciliation'`,
     sql`exists (
       select 1 from ${heartbeatRuns}
       where ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}

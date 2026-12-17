@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "./cloud-support-session.js";
 import { createHash, randomBytes } from "node:crypto";
 import type { Request } from "express";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
@@ -286,6 +287,7 @@ export function headlessIdentityService(
     if (!req.actor || req.actor.type === "none") {
       throw unauthorized("Authentication required");
     }
+    assertSupportSessionMayMintCredentials(req.actor);
     if (req.actor.type !== "board") {
       throw boardAccessRequired(req);
     }

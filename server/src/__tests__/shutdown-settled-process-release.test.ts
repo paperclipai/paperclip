@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, applyPendingMigrations, authUsers, closeCheckpointDb, closeLivenessDb, companies, companyMemberships,
   createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
@@ -15,6 +16,7 @@ import {
   discoverSettledNativeRunProcesses,
   hasNativeLocalProcessStop,
   releaseOwnedSettledNativeRunProcessesAtShutdown,
+  settledNativeProcessCandidates,
   withReleasedNativeRunProcess,
 } from "../services/native-local-process-stop.js";
 
@@ -217,5 +219,71 @@ describe("graceful shutdown releases the process identity of settled native runs
     }
     expect(await processFields(runId)).toMatchObject({ pid: replacement, group: replacement });
     expect(await stopReceipts(runId)).toHaveLength(0);
+  });
+
+  it("uses heartbeat_runs_settled_process_identity_idx under force_generic_plan with exact candidate parity", async () => {
+    const f = await fixture();
+    const exited = await exitedPid();
+    const expectedIds = [
+      await seed(f, { pid: exited, status: "failed" }),
+      await seed(f, { pid: exited, status: "cancelled" }),
+      await seed(f, { pid: exited, status: "timed_out" }),
+      await seed(f, { pid: exited, status: "interrupted" }),
+    ].sort();
+
+    const now = new Date();
+    const noiseRows = Array.from({ length: 2000 }, (_, i) => ({
+      id: randomUUID(),
+      companyId: f.companyId,
+      agentId: f.agentId,
+      runtimeMode: i % 2 === 0 ? "native" : "legacy",
+      status: i % 5 === 0 ? "failed" : "succeeded",
+      finishedAt: now,
+      updatedAt: now,
+    }));
+    await db.insert(heartbeatRuns).values(noiseRows);
+    await db.$client.unsafe("VACUUM ANALYZE");
+
+    const unscopedRows = await settledNativeProcessCandidates(db, { limit: 100 });
+    expect(unscopedRows.map((row) => row.id)).toEqual(expectedIds);
+    const scopedRows = await settledNativeProcessCandidates(db, { companyId: f.companyId, limit: 100 });
+    expect(scopedRows.map((row) => row.id)).toEqual(expectedIds);
+
+    const dialect = new PgDialect();
+    const captureQuery = async (input: { companyId?: string; limit: number }) => {
+      let captured: { sql: string; params: unknown[] } | null = null;
+      await settledNativeProcessCandidates(
+        {
+          execute: async (query: Parameters<typeof dialect.sqlToQuery>[0]) => {
+            captured = dialect.sqlToQuery(query);
+            return [];
+          },
+        } as unknown as typeof db,
+        input,
+      );
+      return captured!;
+    };
+    const explainGenericPlan = async (query: { sql: string; params: unknown[] }) => {
+      const stmt = `plan_${randomUUID().replaceAll("-", "")}`;
+      const args = query.params
+        .map((p) => (typeof p === "number" || typeof p === "boolean" ? String(p) : `'${String(p).replaceAll("'", "''")}'`))
+        .join(", ");
+      const rows = await db.$client.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+        await tx.unsafe(`PREPARE ${stmt} AS ${query.sql}`);
+        const plan = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${stmt}(${args})`);
+        await tx.unsafe(`DEALLOCATE ${stmt}`);
+        return plan;
+      });
+      return rows.map((r: Record<string, unknown>) => String(r["QUERY PLAN"])).join("\n");
+    };
+
+    const unscopedPlan = await explainGenericPlan(await captureQuery({ limit: 100 }));
+    expect(unscopedPlan).not.toMatch(/Seq Scan on heartbeat_runs/);
+    expect(unscopedPlan).toContain("heartbeat_runs_settled_process_identity_idx");
+
+    const scopedPlan = await explainGenericPlan(await captureQuery({ companyId: f.companyId, limit: 100 }));
+    expect(scopedPlan).not.toMatch(/Seq Scan on heartbeat_runs/);
+    expect(scopedPlan).toContain("heartbeat_runs_settled_process_identity_idx");
   });
 });

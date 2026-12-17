@@ -75,7 +75,9 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("Inspect the available task description, plan, conversation, prior answers, and relevant references before asking");
     expect(markdown).toContain("ask one focused question at a time in this task");
     expect(markdown).toContain('interactionKind: "questions", payload.questions');
-    expect(markdown).toContain('resolverPolicy: "human_only", continuationPolicy: "wake_assignee"');
+    expect(markdown).toContain('continuationPolicy: "wake_assignee"');
+    expect(markdown).toContain("omit resolverPolicy");
+    expect(markdown).not.toContain('resolverPolicy: "human_only"');
     expect(markdown).toContain("stable idempotencyKey");
     expect(markdown).toContain("do not send the user to a separate chat or create a replacement task");
     expect(markdown).toContain("Reuse an existing relevant pending question");

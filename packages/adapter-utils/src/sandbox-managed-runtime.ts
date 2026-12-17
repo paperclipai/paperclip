@@ -1,4 +1,5 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
+import { pointWorktreesToRun } from "./worktree-run-paths.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
 import { execFile as execFileCallback } from "node:child_process";
@@ -453,9 +454,34 @@ export interface SandboxTransferProgressOptions {
 }
 
 export const MAX_SANDBOX_SYNC_TIMEOUT_MS = 30 * 60_000;
+export const DEFAULT_SANDBOX_SYNC_TIMEOUT_MS = 300_000;
 
 export interface SandboxSyncOptions {
   minimumTimeoutMs?: number;
+}
+
+/** Scales a sandbox sync timeout from payload size, bounded at {@link MAX_SANDBOX_SYNC_TIMEOUT_MS}. */
+export function sandboxSyncTimeoutMsForBytes(
+  byteSize: number,
+  msPerMiB = 1_000,
+): number {
+  if (!Number.isSafeInteger(byteSize) || byteSize <= 0) return 0;
+  return Math.min(
+    MAX_SANDBOX_SYNC_TIMEOUT_MS,
+    60_000 + Math.ceil(byteSize / 1024 ** 2) * msPerMiB,
+  );
+}
+
+/** Returns {@link SandboxSyncOptions} when byte size requires extending past the 300s default. */
+export function resolveSandboxSyncOptions(
+  byteSize: number | null,
+  msPerMiB = 1_000,
+): SandboxSyncOptions | undefined {
+  if (byteSize === null) return undefined;
+  const timeoutMs = sandboxSyncTimeoutMsForBytes(byteSize, msPerMiB);
+  return timeoutMs > DEFAULT_SANDBOX_SYNC_TIMEOUT_MS
+    ? { minimumTimeoutMs: timeoutMs }
+    : undefined;
 }
 
 /**
@@ -1307,6 +1333,7 @@ export async function prepareSandboxManagedRuntime(input: {
   // Upload progress sink. Threaded for the byte-counting transport rewrite; the
   // child task wires it into writeFile/readFile.
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   onRuntimeProgress?: RuntimeStatusSink;
   // Optional host span runner for the workspace tarball build. When present, the
   // host builds both workspace tarballs inside one span named `pack`, so the
@@ -1984,6 +2011,10 @@ export async function prepareSandboxManagedRuntime(input: {
         throw result.reason;
       }
     }
+    if (input.workspaceFileMode === "all" && stageWorkspace && baselineSnapshot && !gitSnapshot) {
+      await pointWorktreesToRun({ localDir: input.workspaceLocalDir, runDir: workspaceRemoteDir, entries: baselineSnapshot.entries, onNotice: input.onNotice ?? input.onProgress,
+        run: (command) => input.client.run(command, { timeoutMs: 15_000 }) });
+    }
   });
 
   const assetDirs = Object.fromEntries(
@@ -2321,6 +2352,10 @@ export async function prepareSandboxManagedRuntime(input: {
                       sourceDir: extractedDir,
                       ...(checkpointSnapshot ? { snapshots: { source: checkpointSnapshot } } : {}),
                       targetDir: input.workspaceLocalDir,
+                      checkRepositories: true,
+                      runDir: workspaceRemoteDir,
+                      onRepositoryFilesLeftOut: (message) => (input.onNotice ?? restoreSink)?.(message),
+                      onFilesNotWritten: (message) => (input.onNotice ?? restoreSink)?.(message),
                       // Runs under the merge lock, before the first host write.
                       beforeApply: async () => {
                         markHostWriteStarted();

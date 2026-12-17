@@ -11,7 +11,13 @@ export function TaskVoiceLauncher({ companyId, issueId, agentId, boundEndpointId
   const launcher = useRef<HTMLButtonElement>(null), restoreFocus = useRef(false);
   const host = useContext(VoiceCallContext), previouslyActive = useRef(false);
   const [open, setOpen] = useState(false), [selected, setSelected] = useState("");
-  const connections = useQuery({ queryKey: queryKeys.chatEndpoints.list(companyId), queryFn: () => chatEndpointsApi.list(companyId), enabled: Boolean(agentId || boundEndpointId) });
+  const connections = useQuery({
+    queryKey: queryKeys.chatEndpoints.list(companyId),
+    queryFn: () => chatEndpointsApi.list(companyId),
+    enabled: Boolean(agentId || boundEndpointId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
   const connectionsView = useQueryView(connections);
   useEffect(() => {
     if (previouslyActive.current && !host?.active && open) { setOpen(false); restoreFocus.current = true; }

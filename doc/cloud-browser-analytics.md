@@ -198,6 +198,27 @@ This value is used only for location, never for limits.
 - API requests to our own host carry PostHog tracing headers, so server events
   link to the browser session.
 
+## Feature flags and A/B experiments
+
+Code-based PostHog feature flags and Experiments are available in the board UI
+through `useFeatureFlag` and `useFeatureFlagPayload`
+(`ui/src/lib/analytics/use-feature-flag.ts`) and imperative helpers
+(`getFeatureFlag`, `getFeatureFlagPayload`) in
+`ui/src/lib/analytics/product-analytics.ts`.
+
+- On self-hosted installs (where `posthog-js` never loads), while flags are
+  still loading, or when opted out, `useFeatureFlag` returns the caller's
+  `fallback` (`false` for boolean flags, or the default variant string such as
+  `"control"` for multivariate experiments).
+- Reads are pure during render (`send_event: false`) and emit PostHog's
+  `$feature_flag_called` exposure event in an effect once flags are loaded for
+  the current identity.
+- Because `posthog-js` loads only after the page settles on Cloud workspaces,
+  use `useFeatureFlag` for experiments that tolerate updating after first paint.
+  PostHog's no-code visual Web Experiments editor remains disabled
+  (`disable_web_experiments: true`); code-based Experiments use `/flags/`, which
+  the same-origin `/_ph` proxy already forwards.
+
 ## Onboarding events
 
 The in-workspace onboarding wizard (`ui/src/components/OnboardingWizard.tsx`)

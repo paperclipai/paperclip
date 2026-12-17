@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { and, desc, eq, inArray, isNull, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1054,7 +1055,21 @@ export type RemoveSecretOptions = {
   protectConnectionSignIn?: boolean;
 };
 
+const RUNTIME_TARGETS_CHANGED = new Error("Secret runtime targets changed during removal");
+const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
+
 export function secretService(db: Db | DbTransaction) {
+  if (db && typeof db === "object") {
+    const cached = secretServiceCache.get(db);
+    if (cached) return cached;
+    const created = createSecretService(db);
+    secretServiceCache.set(db, created);
+    return created;
+  }
+  return createSecretService(db);
+}
+
+function createSecretService(db: Db | DbTransaction) {
   const authorization = authorizationService(db);
 
   type NormalizeEnvOptions = {
@@ -1626,19 +1641,6 @@ export function secretService(db: Db | DbTransaction) {
         guidance: guidance.length > 0 ? guidance : undefined,
       },
     };
-  }
-
-  /** Newest successful resolution per secret, read backwards on (secret_id, created_at). */
-  async function lastSuccessfulResolutions(secretIds: string[]): Promise<Map<string, Date>> {
-    if (secretIds.length === 0) return new Map();
-    const rows = await db.execute<{ secret_id: string; used_at: string | Date | null }>(sql`
-      select ids.secret_id, (
-        select e.created_at from ${secretAccessEvents} e
-        where e.secret_id = ids.secret_id and e.outcome = 'success'
-        order by e.created_at desc limit 1
-      ) as used_at
-      from unnest(array[${sql.join(secretIds.map((id) => sql`${id}`), sql`, `)}]::uuid[]) as ids(secret_id)`);
-    return new Map(rows.flatMap((row) => row.used_at ? [[row.secret_id, new Date(row.used_at)] as const] : []));
   }
 
   async function resolveSecretValueInternal(
@@ -3806,8 +3808,6 @@ export function secretService(db: Db | DbTransaction) {
     return { ...claimed.secret, removedRuntimeBindings: claimed.removedRuntimeBindings };
   }
 
-  const runtimeTargetsChanged = new Error("Secret runtime targets changed during removal");
-
   async function withSecretRemovalRetry<T>(apply: () => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -3815,15 +3815,14 @@ export function secretService(db: Db | DbTransaction) {
       } catch (error) {
         const failure = error as { code?: string; cause?: { code?: string } };
         const code = failure?.cause?.code ?? failure?.code;
-        if (error !== runtimeTargetsChanged && code !== "55P03" && code !== "40P01") throw error;
+        if (error !== RUNTIME_TARGETS_CHANGED && code !== "55P03" && code !== "40P01") throw error;
         if (attempt >= 2) throw conflict("Secret changed during removal. Retry removal.", { retryable: true });
       }
     }
   }
 
   function lockSecretRemovalAgents(tx: DbTransaction, companyId: string) {
-    return tx.select({ id: agents.id }).from(agents)
-      .where(eq(agents.companyId, companyId)).orderBy(agents.id).for("no key update");
+    return lockAgentRuntimeEvents(tx, companyId, { includeAllStatuses: true });
   }
 
   async function claimSecretRemoval(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions) {
@@ -3846,7 +3845,7 @@ export function secretService(db: Db | DbTransaction) {
       const bindings = scope === "company" ? await listSecretRuntimeBindings(tx, companyId, secretId) : [];
       if (bindings.length) {
         if (!options.authorizeRuntimeRemoval) return null;
-        if (bindings.some((binding) => !knownTargets.has(secretRuntimeTargetKey(binding)))) throw runtimeTargetsChanged;
+        if (bindings.some((binding) => !knownTargets.has(secretRuntimeTargetKey(binding)))) throw RUNTIME_TARGETS_CHANGED;
         await options.authorizeRuntimeRemoval(tx, bindings.map(({ id: _id, ...binding }) => binding));
       }
       const removedRuntimeBindings = await removeSecretRuntimeBindings(tx, companyId, secretId, bindings);
@@ -4834,9 +4833,17 @@ export function secretService(db: Db | DbTransaction) {
     },
 
     list: async (companyId: string) => {
-      const [secrets, referenceCounts] = await Promise.all([
+      const [secretRows, referenceCounts] = await Promise.all([
         db
-          .select()
+          .select({
+            secret: companySecrets,
+            lastSuccessfulResolutionAt: sql<Date | string | null>`(
+              select e.created_at from ${secretAccessEvents} e
+              where e.secret_id = ${companySecrets}."id" and e.outcome = 'success'
+              order by e.created_at desc
+              limit 1
+            )`,
+          })
           .from(companySecrets)
           .where(and(
             eq(companySecrets.companyId, companyId),
@@ -4855,13 +4862,32 @@ export function secretService(db: Db | DbTransaction) {
           .groupBy(companySecretBindings.secretId),
       ]);
       const countsBySecretId = new Map(referenceCounts.map((row) => [row.secretId, row.count]));
-      const lastUsedBySecretId = await lastSuccessfulResolutions(secrets.map((secret) => secret.id));
-      return secrets.map((secret) => ({
+      return secretRows.map(({ secret, lastSuccessfulResolutionAt }) => ({
         ...secret,
-        lastResolvedAt: latestDate(secret.lastResolvedAt, lastUsedBySecretId.get(secret.id) ?? null),
+        lastResolvedAt: latestDate(
+          secret.lastResolvedAt,
+          lastSuccessfulResolutionAt ? new Date(lastSuccessfulResolutionAt) : null,
+        ),
         referenceCount: countsBySecretId.get(secret.id) ?? 0,
       }));
     },
+
+    listCatalog: async (companyId: string) =>
+      db
+        .select({
+          id: companySecrets.id,
+          name: companySecrets.name,
+          key: companySecrets.key,
+          status: companySecrets.status,
+        })
+        .from(companySecrets)
+        .where(and(
+          eq(companySecrets.companyId, companyId),
+          eq(companySecrets.scope, "company"),
+          isNull(companySecrets.systemPurpose),
+          ne(companySecrets.status, "deleted"),
+        ))
+        .orderBy(desc(companySecrets.createdAt)),
 
     listBindings: (companyId: string, secretId?: string) =>
       db
@@ -5059,20 +5085,22 @@ export function secretService(db: Db | DbTransaction) {
     },
 
     listCurrentUserSecretValues: async (companyId: string, ownerUserId: string) => {
-      const definitions = await db
-        .select()
-        .from(userSecretDefinitions)
-        .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
-        .orderBy(desc(userSecretDefinitions.createdAt));
-      const values = await db
-        .select()
-        .from(companySecrets)
-        .where(and(
-          eq(companySecrets.companyId, companyId),
-          eq(companySecrets.scope, "user"),
-          eq(companySecrets.ownerUserId, ownerUserId),
-          ne(companySecrets.status, "deleted"),
-        ));
+      const [definitions, values] = await Promise.all([
+        db
+          .select()
+          .from(userSecretDefinitions)
+          .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
+          .orderBy(desc(userSecretDefinitions.createdAt)),
+        db
+          .select()
+          .from(companySecrets)
+          .where(and(
+            eq(companySecrets.companyId, companyId),
+            eq(companySecrets.scope, "user"),
+            eq(companySecrets.ownerUserId, ownerUserId),
+            ne(companySecrets.status, "deleted"),
+          )),
+      ]);
       const valuesByDefinitionId = new Map(values.map((value) => [value.userSecretDefinitionId, value]));
       return definitions.map((definition) => ({
         definition,

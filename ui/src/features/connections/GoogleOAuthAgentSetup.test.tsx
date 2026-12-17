@@ -83,6 +83,11 @@ describe("buildGoogleOAuthAgentSetupPrompt", () => {
     expect(prompt).toContain("Enable the Drive, Sheets, and Sheets MCP APIs");
     expect(prompt).toContain("https://www.googleapis.com/auth/spreadsheets");
     expect(prompt).toContain("Client ID and Client secret");
+    expect(prompt).toContain("non-technical user");
+    expect(prompt).toContain("Do not install `gcloud` CLI");
+    expect(prompt).toContain("Always end every turn by telling me the exact one next step");
+    expect(prompt).toContain("USE YOUR BROWSER");
+    expect(prompt).toContain("only sign in to Google");
   });
 
   it("covers all self-hosted Google connectors", () => {
@@ -184,6 +189,8 @@ describe("GoogleOAuthAgentSetup", () => {
     expect(prompt).toContain("Gmail MCP API");
     expect(prompt).toContain("Google Developer Preview access required");
     expect(prompt).toContain("https://www.googleapis.com/auth/gmail.readonly");
+    expect(prompt).toContain('Name the project, app, and OAuth client "Paperclip Beta"');
+    expect(prompt).toContain("just for the Paperclip Beta and that the live version will be much easier");
     expect(prompt).not.toContain("Google Calendar API");
     expect(prompt).not.toContain("https://www.googleapis.com/auth/spreadsheets");
 

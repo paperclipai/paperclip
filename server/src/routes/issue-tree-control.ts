@@ -87,6 +87,13 @@ export function issueTreeControlRoutes(
     return false;
   }
 
+  async function loadIssueReadAccess(issueId: string) {
+    if (typeof issuesSvc.getReadAccessContextById === "function") {
+      return issuesSvc.getReadAccessContextById(issueId);
+    }
+    return issuesSvc.getById(issueId);
+  }
+
   async function resolveRootIssue(req: Request) {
     const rootIssueId = req.params.id as string;
     const root = await issuesSvc.getById(rootIssueId);
@@ -400,7 +407,7 @@ export function issueTreeControlRoutes(
   router.get("/issues/:id/tree-control/state", async (req, res) => {
     assertBoard(req);
     const issueId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, issuesSvc.getById(issueId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, loadIssueReadAccess(issueId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const activePauseHold = await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);

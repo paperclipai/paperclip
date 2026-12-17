@@ -899,6 +899,33 @@ export async function carriesSettledPredecessorSession(
   return predecessor !== undefined;
 }
 
+export async function carriesSettledPredecessorSessionLineage(
+  tx: Pick<Db, "select">,
+  run: { companyId: string; id: string; nativeSessionId: string | null; createdAt: Date },
+  providerSessionId: unknown,
+  sessionIdBefore: string | null,
+): Promise<boolean> {
+  if (typeof providerSessionId !== "string" || !providerSessionId || !sessionIdBefore || !run.nativeSessionId) return false;
+  const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
+    sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
+    or(eq(heartbeatRuns.sessionIdBefore, sessionIdBefore), eq(heartbeatRuns.sessionIdAfter, sessionIdBefore)),
+  )).limit(1);
+  return predecessor !== undefined;
+}
+
+async function carriesInheritedContinuedSession(
+  tx: Pick<Db, "select">,
+  run: { companyId: string; id: string; nativeSessionId: string | null; createdAt: Date; sessionIdBefore: string | null },
+  providerSessionId: unknown,
+): Promise<boolean> {
+  return providerSessionId === run.sessionIdBefore
+    ? carriesSettledPredecessorSession(tx, run, providerSessionId)
+    : carriesSettledPredecessorSessionLineage(tx, run, providerSessionId, run.sessionIdBefore);
+}
+
 async function hasNativeRunEvent(
   tx: Pick<Db, "select">, run: { companyId: string; id: string }, eventType: string,
 ): Promise<boolean> {
@@ -1833,7 +1860,7 @@ export async function claimNativeRestartRecoveries(input: {
       // to this run. Before any executor claims the run, both are inherited,
       // not this run's provider work.
       const unclaimedContinuedSessionCandidate = Boolean(row.run.sessionIdBefore) && continuedSessionOnly
-        && inheritedCheckpointOnly && checkpointRecord.providerSessionId === row.run.sessionIdBefore;
+        && inheritedCheckpointOnly && typeof checkpointRecord.providerSessionId === "string";
       let unclaimedBootstrap =
         remoteWorkspace?.state === "prepared" &&
         row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION &&
@@ -1857,7 +1884,7 @@ export async function claimNativeRestartRecoveries(input: {
       // Only a session that a settled earlier run of this session saved is
       // inherited; any other carried session keeps its existing recovery decision.
       if (unclaimedBootstrap && row.run.sessionIdBefore) {
-        unclaimedBootstrap = await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
+        unclaimedBootstrap = await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId);
       }
       if (unclaimedBootstrap) {
         if (activeNativeExecutionRunIds.has(row.run.id) &&
@@ -1880,7 +1907,7 @@ export async function claimNativeRestartRecoveries(input: {
         !(await hasNativeExecutionStartEvidence(tx, row.run));
       const unlaunchedContinuedSession = row.coordinator.attempt === 0
         && unclaimedContinuedSessionCandidate
-        && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
+        && await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId);
       const remoteRunnerNeverLaunched = !unclaimedBootstrap && remoteWorkspace?.state === "prepared" && !pluginTask
         && !durableAuthority && stagedAttachment === null
         && row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION

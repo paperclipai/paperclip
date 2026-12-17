@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
 import { releaseProviderRecoveryTransfers } from "./provider-fresh-workspace.js";
-import { retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
+import { disambiguatePluginWorkspaceBranchName, replaceCollidingPluginWorkspaceReservation, retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
 import { randomUUID, createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import {
@@ -66,13 +66,6 @@ export async function pluginWorkspaceSupportsMergeAncestry(db: Db, workers: Work
   return selected.manifestJson.workspaceProvider?.supportsMergeAncestry !== false;
 }
 
-function disambiguatePluginWorkspaceBranchName(base: string, workspaceId: string): string {
-  const suffix = `-${workspaceId.slice(0, 8)}`;
-  const maxBaseLength = Math.max(1, 120 - suffix.length);
-  const trimmed = base.slice(0, maxBaseLength).replace(/[-/.]+$/, "") || "paperclip-work";
-  return `${trimmed}${suffix}`;
-}
-
 export async function preparePluginWorkspace(
   db: Db,
   workers: WorkspaceWorkers | undefined,
@@ -92,6 +85,8 @@ export async function preparePluginWorkspace(
     branchMode?: "create" | "existing";
     branchName?: string | null;
     baseRef?: string | null;
+    /** Leave issues.executionWorkspaceId untouched for detached review runs. */
+    bindIssueWorkspace?: boolean;
     fresh?: PluginFreshWorkspace;
     expectedBindingRevision?: number;
     verifyExisting?: true;
@@ -116,7 +111,7 @@ export async function preparePluginWorkspace(
     eq(executionWorkspaces.sourceIssueId, input.issueId!),
     sql`${executionWorkspaces.metadata}#>>'{workspaceProviderFresh,attemptId}' = ${input.fresh.attemptId}`,
   )).limit(1) : [];
-  const existing = input.fresh ? reservation : previous;
+  let existing = input.fresh ? reservation : previous;
   if (input.verifyExisting && (!existing || existing.metadata?.workspaceProviderRemoved === true ||
     existing.metadata?.workspaceProviderRestoration)) return null;
   const prior = existing ?? previous;
@@ -247,6 +242,12 @@ export async function preparePluginWorkspace(
       ),
     );
   if (!source) throw conflict("Workspace repository source is unavailable");
+  if (existing && !input.fresh && !input.verifyExisting && input.bindIssueWorkspace !== false
+    && existing.projectId === project.id && existing.projectWorkspaceId === source.id) {
+    existing = await replaceCollidingPluginWorkspaceReservation(db, existing, {
+      issueId: input.issueId, runId: input.runId, agentId: input.agentId, assertOwned: input.assertOwned,
+    });
+  }
   const sourceInput = (prior?.metadata?.workspaceProviderSource as
     | Extract<PluginWorkspaceOperation, { kind: "prepare" }>["source"]
     | undefined) ?? {
@@ -271,6 +272,7 @@ export async function preparePluginWorkspace(
     ? existing.branchName
     : (input.branchName ??
       (strategy === "git_worktree" ? `workspace-${randomUUID()}` : null));
+  const bindIssueWorkspace = input.bindIssueWorkspace !== false;
   // Reserve and bind before calling the provider. A crash must not orphan a created checkout.
   const workspace =
     existing ??
@@ -308,7 +310,9 @@ export async function preparePluginWorkspace(
           ),
         )
         .for("update");
-      if (!task || (input.fresh ? task.executionWorkspaceId !== input.fresh.previousWorkspaceId || task.workspaceBindingRevision !== input.expectedBindingRevision : Boolean(task.executionWorkspaceId)))
+      if (!task || (input.fresh
+        ? task.executionWorkspaceId !== input.fresh.previousWorkspaceId || task.workspaceBindingRevision !== input.expectedBindingRevision
+        : (bindIssueWorkspace && Boolean(task.executionWorkspaceId))))
         throw conflict("Task workspace binding changed; retry preparation");
       const id = randomUUID();
       const branchMode = input.fresh ? "create" : input.branchMode ?? "create";
@@ -358,23 +362,25 @@ export async function preparePluginWorkspace(
         })
         .returning();
       await notifyStatusCardIssueChange(tx, task.companyId);
-      await tx
-        .update(issues)
-        .set({
-          executionWorkspaceId: id,
-          executionWorkspacePreference: "reuse_existing",
-          workspaceBindingRevision: task.workspaceBindingRevision + 1,
-          workspacePendingSelection:
-            task.workspacePendingSelection?.expectedBindingRevision ===
-            task.workspaceBindingRevision
-              ? {
-                  ...task.workspacePendingSelection,
-                  expectedBindingRevision: task.workspaceBindingRevision + 1,
-                }
-              : task.workspacePendingSelection,
-          updatedAt: new Date(),
-        })
-        .where(eq(issues.id, task.id));
+      if (bindIssueWorkspace) {
+        await tx
+          .update(issues)
+          .set({
+            executionWorkspaceId: id,
+            executionWorkspacePreference: "reuse_existing",
+            workspaceBindingRevision: task.workspaceBindingRevision + 1,
+            workspacePendingSelection:
+              task.workspacePendingSelection?.expectedBindingRevision ===
+              task.workspaceBindingRevision
+                ? {
+                    ...task.workspacePendingSelection,
+                    expectedBindingRevision: task.workspaceBindingRevision + 1,
+                  }
+                : task.workspacePendingSelection,
+            updatedAt: new Date(),
+          })
+          .where(eq(issues.id, task.id));
+      }
       return row!;
     }));
   const driverKey = input.environment?.driver === "plugin" ? input.environment.config?.driverKey : undefined;
@@ -479,7 +485,7 @@ export async function preparePluginWorkspace(
       .select()
       .from(issues)
       .where(eq(issues.id, input.issueId!));
-    if (task?.executionWorkspaceId !== workspace.id)
+    if (!task || (bindIssueWorkspace && task.executionWorkspaceId !== workspace.id))
       throw conflict("Task workspace binding changed during preparation");
     if (replacementScope) {
       const [currentLease] = await tx.update(environmentLeases).set({

@@ -752,6 +752,23 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
   });
 
+  it.each([true, false])("uses configured and saved folders only when the managed sandbox is not required (required: %s)", async (required) => {
+    const f = await fixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-folder-selection-"));
+    vi.stubEnv("PAPERCLIP_HOME", root);
+    if (required) vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const other = path.join(root, "other-folder");
+      await fs.mkdir(other);
+      const [agent] = await db.insert(agents).values({ companyId: f.companyId, name: "Worker", adapterType: "process",
+        adapterConfig: { cwd: other } }).returning();
+      const resolver = createHeartbeatWorkspaceResolver(db);
+      const configured = await resolver.resolveWorkspaceForRun(agent!, { issueId: f.issueId }, null);
+      const saved = await resolver.resolveWorkspaceForRun({ ...agent!, adapterConfig: {} }, {}, { cwd: other });
+      for (const resolved of [configured, saved]) expect(resolved.cwd === other).toBe(!required);
+    } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+
   it.each(["missing_path", "clone_failure", "deleted_source"] as const)("refuses sibling and session fallbacks for an explicit configured source: %s", async (failure) => {
     const f = await fixture();
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-source-selection-"));

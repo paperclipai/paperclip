@@ -82,57 +82,66 @@ export async function enrichColumnRows(
   tx: DbOrTx,
   companyId: string,
   rows: readonly RecordColumnRow[],
+  preloaded?: {
+    targetDbById?: ReadonlyMap<string, { path: string; name: string }>;
+    columnKeyById?: ReadonlyMap<string, string>;
+  },
 ): Promise<RecordColumn[]> {
   if (rows.length === 0) return [];
 
-  const targetDbIds = [
+  const targetDbById = new Map<string, { path: string; name: string }>(preloaded?.targetDbById);
+  const missingTargetDbIds = [
     ...new Set(
       rows
         .map((r) => r.relationTargetDatabaseId)
-        .filter((id): id is string => Boolean(id)),
-    ),
-  ];
-  const pairedColIds = [
-    ...new Set(
-      rows.map((r) => r.pairedColumnId).filter((id): id is string => Boolean(id)),
+        .filter((id): id is string => id !== null && id !== "" && !targetDbById.has(id)),
     ),
   ];
 
-  const targetDbById = new Map<string, { path: string; name: string }>();
-  if (targetDbIds.length > 0) {
-    const targetDbs = await tx
-      .select({
-        id: recordDatabases.id,
-        path: recordDatabases.path,
-        name: recordDatabases.name,
-      })
-      .from(recordDatabases)
-      .where(
-        and(
-          eq(recordDatabases.companyId, companyId),
-          inArray(recordDatabases.id, targetDbIds),
-        ),
-      );
-    for (const dbRow of targetDbs) {
-      targetDbById.set(dbRow.id, { path: dbRow.path, name: dbRow.name });
-    }
-  }
-
-  const columnKeyById = new Map<string, string>();
+  const columnKeyById = new Map<string, string>(preloaded?.columnKeyById);
   for (const row of rows) {
     columnKeyById.set(row.id, row.key);
   }
-  const missingPairedIds = pairedColIds.filter((id) => !columnKeyById.has(id));
-  if (missingPairedIds.length > 0) {
-    const pairedCols = await tx
-      .select({ id: recordColumns.id, key: recordColumns.key })
-      .from(recordColumns)
-      .where(
-        and(
-          eq(recordColumns.companyId, companyId),
-          inArray(recordColumns.id, missingPairedIds),
-        ),
-      );
+  const missingPairedIds = [
+    ...new Set(
+      rows
+        .map((r) => r.pairedColumnId)
+        .filter((id): id is string => id !== null && id !== "" && !columnKeyById.has(id)),
+    ),
+  ];
+
+  if (missingTargetDbIds.length > 0 || missingPairedIds.length > 0) {
+    const [targetDbs, pairedCols] = await Promise.all([
+      missingTargetDbIds.length > 0
+        ? tx
+            .select({
+              id: recordDatabases.id,
+              path: recordDatabases.path,
+              name: recordDatabases.name,
+            })
+            .from(recordDatabases)
+            .where(
+              and(
+                eq(recordDatabases.companyId, companyId),
+                inArray(recordDatabases.id, missingTargetDbIds),
+              ),
+            )
+        : Promise.resolve([]),
+      missingPairedIds.length > 0
+        ? tx
+            .select({ id: recordColumns.id, key: recordColumns.key })
+            .from(recordColumns)
+            .where(
+              and(
+                eq(recordColumns.companyId, companyId),
+                inArray(recordColumns.id, missingPairedIds),
+              ),
+            )
+        : Promise.resolve([]),
+    ]);
+    for (const dbRow of targetDbs) {
+      targetDbById.set(dbRow.id, { path: dbRow.path, name: dbRow.name });
+    }
     for (const col of pairedCols) {
       columnKeyById.set(col.id, col.key);
     }

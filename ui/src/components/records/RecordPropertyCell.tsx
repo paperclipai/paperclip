@@ -666,7 +666,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             href={href}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex max-w-64 items-center gap-1 truncate text-xs text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground"
+            className="inline-flex min-w-0 max-w-full items-center gap-1 truncate text-xs text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground"
           >
             <span className="truncate">{rawValue as string}</span>
             <ExternalLink className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -693,7 +693,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
       <div className="group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5">
         <a
           href={`mailto:${rawValue.trim()}`}
-          className="inline-flex max-w-64 items-center gap-1 truncate text-xs text-foreground underline decoration-border underline-offset-4"
+          className="inline-flex min-w-0 max-w-full items-center gap-1 truncate text-xs text-foreground underline decoration-border underline-offset-4"
         >
           <Mail className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="truncate">{rawValue}</span>

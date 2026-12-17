@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "@/lib/file-drop-target";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { isTextAttachment } from "@/lib/issue-attachments";
@@ -317,7 +318,7 @@ export function IssueAttachmentsSection({
                   <div className="flex gap-1.5">
                     <button
                       type="button"
-                      className="rounded bg-destructive px-2 py-0.5 text-xs text-white hover:bg-destructive/80"
+                      className={`rounded bg-destructive px-2 py-0.5 text-xs ${uiStyle("text-white", "text-destructive-foreground")} hover:bg-destructive/80`}
                       onClick={(event) => {
                         event.stopPropagation();
                         confirmDelete(attachment.id);

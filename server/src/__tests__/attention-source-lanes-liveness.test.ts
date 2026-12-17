@@ -1,0 +1,471 @@
+import { sql } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createAttentionReadTiming } from "../services/attention-read-timing.js";
+
+const mocks = vi.hoisted(() => ({
+  loadSharedAttentionLivenessFacts: vi.fn(),
+  loadIdleExternalChatIssueIds: vi.fn(),
+  loadBlockedAttentionRootsFast: vi.fn(),
+  issueSummaryMap: vi.fn(),
+  listAttentionExhaustedRuns: vi.fn(),
+  listFailedRunsWithNewerRun: vi.fn(),
+  loadNewestSettledConfirmationAt: vi.fn(),
+  providerHoldRuns: vi.fn(),
+  scheduledProviderWaits: vi.fn(),
+  listOpenIncidents: vi.fn(),
+  listReviewAttention: vi.fn(),
+  listBlockerAttentionBatch: vi.fn(),
+}));
+
+vi.mock("../services/issue-review-attention-queries.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/issue-review-attention-queries.js")>(
+    "../services/issue-review-attention-queries.js",
+  );
+  return {
+    ...actual,
+    loadSharedAttentionLivenessFacts: mocks.loadSharedAttentionLivenessFacts,
+  };
+});
+
+vi.mock("../services/attention-feed-presentation.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/attention-feed-presentation.js")>(
+    "../services/attention-feed-presentation.js",
+  );
+  return {
+    ...actual,
+    loadIdleExternalChatIssueIds: mocks.loadIdleExternalChatIssueIds,
+    loadBlockedAttentionRootsFast: mocks.loadBlockedAttentionRootsFast,
+    issueSummaryMap: mocks.issueSummaryMap,
+  };
+});
+
+vi.mock("../services/attention-exhausted-runs.js", () => ({
+  listAttentionExhaustedRuns: mocks.listAttentionExhaustedRuns,
+}));
+
+vi.mock("../services/attention-provider-limits.js", () => ({
+  providerHoldRuns: mocks.providerHoldRuns,
+  scheduledProviderWaits: mocks.scheduledProviderWaits,
+}));
+
+vi.mock("../services/attention-source-eligibility.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/attention-source-eligibility.js")>(
+    "../services/attention-source-eligibility.js",
+  );
+  return {
+    ...actual,
+    listFailedRunsWithNewerRun: mocks.listFailedRunsWithNewerRun,
+    loadNewestSettledConfirmationAt: mocks.loadNewestSettledConfirmationAt,
+  };
+});
+
+vi.mock("../services/budgets.js", () => ({
+  budgetService: () => ({
+    listOpenIncidents: mocks.listOpenIncidents,
+  }),
+}));
+
+vi.mock("../services/issues.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/issues.js")>("../services/issues.js");
+  return {
+    ...actual,
+    issueService: () => ({
+      listReviewAttention: mocks.listReviewAttention,
+      listBlockerAttentionBatch: mocks.listBlockerAttentionBatch,
+    }),
+  };
+});
+
+import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
+
+function createFakeReadDb(rowsByCall: unknown[][] = []) {
+  let index = 0;
+  const makeBuilder = () => {
+    const rows = rowsByCall[index++] ?? [];
+    const promise = Promise.resolve(rows);
+    const builder: Record<string, unknown> = {
+      from: () => builder,
+      innerJoin: () => builder,
+      leftJoin: () => builder,
+      where: () => builder,
+      orderBy: () => builder,
+      limit: () => builder,
+      then: promise.then.bind(promise),
+      catch: promise.catch.bind(promise),
+      finally: promise.finally.bind(promise),
+    };
+    return builder;
+  };
+  return {
+    select: () => makeBuilder(),
+    selectDistinct: () => makeBuilder(),
+  } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("loadAttentionSourceLanes shared liveness overlap and rejection safety", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.loadIdleExternalChatIssueIds.mockResolvedValue([]);
+    mocks.loadBlockedAttentionRootsFast.mockResolvedValue([]);
+    mocks.issueSummaryMap.mockResolvedValue(new Map());
+    mocks.listAttentionExhaustedRuns.mockResolvedValue([]);
+    mocks.listFailedRunsWithNewerRun.mockResolvedValue(new Set());
+    mocks.loadNewestSettledConfirmationAt.mockResolvedValue(new Map());
+    mocks.providerHoldRuns.mockResolvedValue(new Map());
+    mocks.scheduledProviderWaits.mockResolvedValue([]);
+    mocks.listOpenIncidents.mockResolvedValue([]);
+    mocks.listReviewAttention.mockResolvedValue(new Map());
+    mocks.listBlockerAttentionBatch.mockResolvedValue({
+      attention: new Map(),
+      deferredRootIds: new Set(),
+      nodeCount: 0,
+      edgeCount: 0,
+    });
+    mocks.loadSharedAttentionLivenessFacts.mockResolvedValue({
+      activeRuns: [],
+      activeWakes: [],
+      livenessEscalationIssues: [],
+      activeChatEndpoints: [],
+    });
+  });
+
+  it("starts loadSharedAttentionLivenessFacts as soon as blocked roots arrive without waiting on reviewAndInteractionPrePromise", async () => {
+    const idleChatGate = deferred<readonly string[]>();
+    const livenessGate = deferred<{
+      activeRuns: [];
+      activeWakes: [];
+      livenessEscalationIssues: [];
+      activeChatEndpoints: [];
+    }>();
+
+    mocks.loadIdleExternalChatIssueIds.mockReturnValue(idleChatGate.promise);
+    mocks.loadBlockedAttentionRootsFast.mockResolvedValue([
+      {
+        id: "issue-blocked-1",
+        companyId: "company-1",
+        identifier: "DEMO-1",
+        title: "Blocked task",
+        status: "blocked",
+        priority: "medium",
+        parentId: null,
+        reviewPolicy: null,
+        assigneeAgentId: null,
+        assigneeUserId: null,
+        createdByAgentId: null,
+        createdAt: new Date("2026-12-01T00:00:00Z"),
+        updatedAt: new Date("2026-12-01T00:00:00Z"),
+      },
+    ]);
+    mocks.loadSharedAttentionLivenessFacts.mockReturnValue(livenessGate.promise);
+
+    const runPromise = loadAttentionSourceLanes({
+      readDb: createFakeReadDb(),
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: false,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    // Yield microtasks so fastBlockedRoots resolves while idleChatGate (and thus reviews & pre-lane) is still pending.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mocks.loadSharedAttentionLivenessFacts).toHaveBeenCalledTimes(1);
+
+    idleChatGate.resolve([]);
+    livenessGate.resolve({
+      activeRuns: [],
+      activeWakes: [],
+      livenessEscalationIssues: [],
+      activeChatEndpoints: [],
+    });
+    await runPromise;
+  });
+
+  it("skips loadSharedAttentionLivenessFacts when both reviews and blocked roots are empty", async () => {
+    const result = await loadAttentionSourceLanes({
+      readDb: createFakeReadDb(),
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: false,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    expect(result.blockedIssues).toEqual([]);
+    expect(mocks.loadSharedAttentionLivenessFacts).not.toHaveBeenCalled();
+  });
+
+  it("skips loadSharedAttentionLivenessFacts when in_review rows are all non-suspect and there are no blocked roots", async () => {
+    const nonSuspectReview = {
+      id: "issue-review-1",
+      companyId: "company-1",
+      identifier: "DEMO-2",
+      title: "Active human review",
+      status: "in_review",
+      priority: "medium",
+      reviewPolicy: null,
+      assigneeAgentId: null,
+      assigneeUserId: "user-1",
+      createdByAgentId: null,
+      lastStatusDecisionId: null,
+      executionState: null,
+      executionPolicy: null,
+      monitorNextCheckAt: null,
+      monitorAttemptCount: 0,
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const readDb = {
+      select: (fields?: Record<string, unknown>) => {
+        const rows = fields && "reviewPolicy" in fields ? [nonSuspectReview] : [];
+        const promise = Promise.resolve(rows);
+        const builder: Record<string, unknown> = {
+          from: () => builder,
+          innerJoin: () => builder,
+          leftJoin: () => builder,
+          where: () => builder,
+          orderBy: () => builder,
+          limit: () => builder,
+          then: promise.then.bind(promise),
+          catch: promise.catch.bind(promise),
+          finally: promise.finally.bind(promise),
+        };
+        return builder;
+      },
+      selectDistinct: () => createFakeReadDb().selectDistinct(),
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    const result = await loadAttentionSourceLanes({
+      readDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: false,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    expect(result.pre.reviewRows).toHaveLength(1);
+    expect(result.pre.suspectReviewRows).toHaveLength(0);
+    expect(mocks.loadSharedAttentionLivenessFacts).not.toHaveBeenCalled();
+  });
+
+  it("does not emit unhandledRejection if loadSharedAttentionLivenessFacts rejects while another lane rejects", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      mocks.loadBlockedAttentionRootsFast.mockResolvedValue([
+        {
+          id: "issue-blocked-1",
+          companyId: "company-1",
+          identifier: "DEMO-1",
+          title: "Blocked task",
+          status: "blocked",
+          priority: "medium",
+          parentId: null,
+          reviewPolicy: null,
+          assigneeAgentId: null,
+          assigneeUserId: null,
+          createdByAgentId: null,
+          createdAt: new Date("2026-12-01T00:00:00Z"),
+          updatedAt: new Date("2026-12-01T00:00:00Z"),
+        },
+      ]);
+      mocks.loadIdleExternalChatIssueIds.mockRejectedValue(new Error("idle chat lane failed"));
+      mocks.loadSharedAttentionLivenessFacts.mockRejectedValue(new Error("liveness query boom"));
+
+      await expect(
+        loadAttentionSourceLanes({
+          readDb: createFakeReadDb(),
+          companyId: "company-1",
+          readCondition: sql`true`,
+          dismissals: new Map(),
+          timing: createAttentionReadTiming(),
+          summaryOnly: false,
+          countsOnly: false,
+          includeQueues: false,
+          includeApprovals: true,
+          includeAllSources: true,
+          includeJoins: true,
+          openDecisionLimit: 50,
+        }),
+      ).rejects.toThrow("idle chat lane failed");
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("propagates loadSharedAttentionLivenessFacts rejection when blocked roots require it", async () => {
+    mocks.loadBlockedAttentionRootsFast.mockResolvedValue([
+      {
+        id: "issue-blocked-1",
+        companyId: "company-1",
+        identifier: "DEMO-1",
+        title: "Blocked task",
+        status: "blocked",
+        priority: "medium",
+        parentId: null,
+        reviewPolicy: null,
+        assigneeAgentId: null,
+        assigneeUserId: null,
+        createdByAgentId: null,
+        createdAt: new Date("2026-12-01T00:00:00Z"),
+        updatedAt: new Date("2026-12-01T00:00:00Z"),
+      },
+    ]);
+    mocks.loadSharedAttentionLivenessFacts.mockRejectedValue(new Error("liveness query boom"));
+
+    await expect(
+      loadAttentionSourceLanes({
+        readDb: createFakeReadDb(),
+        companyId: "company-1",
+        readCondition: sql`true`,
+        dismissals: new Map(),
+        timing: createAttentionReadTiming(),
+        summaryOnly: false,
+        countsOnly: false,
+        includeQueues: false,
+        includeApprovals: true,
+        includeAllSources: true,
+        includeJoins: true,
+        openDecisionLimit: 50,
+      }),
+    ).rejects.toThrow("liveness query boom");
+  });
+
+  it("skips loadSharedAttentionLivenessFacts when includeAllSources is false", async () => {
+    await loadAttentionSourceLanes({
+      readDb: createFakeReadDb(),
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: false,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: false,
+      includeJoins: false,
+      openDecisionLimit: 50,
+    });
+
+    expect(mocks.loadSharedAttentionLivenessFacts).not.toHaveBeenCalled();
+  });
+
+  it("overlaps loadNewestSettledConfirmationAt with companyAgentRows for agent-addressed confirmations", async () => {
+    const agentsGate = deferred<Array<Record<string, unknown>>>();
+    const agentAddressedConfirmation = {
+      id: "interaction-1",
+      issueId: "issue-confirm-1",
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: "blocking",
+      sourceRunId: null,
+      title: "Confirm",
+      summary: "Confirm action",
+      changeContent: "",
+      payload: { version: 1, prompt: "Approve?" },
+      addresseeAgentId: "agent-paused-1",
+      addresseeUserId: null,
+      createdByAgentId: null,
+      createdByUserId: null,
+      requestedResolverPolicy: null,
+      effectiveResolverPolicy: null,
+      resolverPolicyProvenance: null,
+      effectiveResolverPolicySource: null,
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
+      active: true,
+      required: true,
+      isDashboardIssue: false,
+    };
+
+    const readDb = {
+      select: (fields?: Record<string, unknown>) => {
+        const promise = fields && "isDashboardIssue" in fields
+          ? Promise.resolve([agentAddressedConfirmation])
+          : fields && "reportsTo" in fields
+            ? agentsGate.promise
+            : Promise.resolve([]);
+        const builder: Record<string, unknown> = {
+          from: () => builder,
+          innerJoin: () => builder,
+          leftJoin: () => builder,
+          where: () => builder,
+          orderBy: () => builder,
+          limit: () => builder,
+          then: promise.then.bind(promise),
+          catch: promise.catch.bind(promise),
+          finally: promise.finally.bind(promise),
+        };
+        return builder;
+      },
+      selectDistinct: () => createFakeReadDb().selectDistinct(),
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    const runPromise = loadAttentionSourceLanes({
+      readDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: false,
+      includeAllSources: false,
+      includeJoins: false,
+      openDecisionLimit: 50,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Must start in parallel with companyAgentRows rather than waiting for agents to resolve.
+    expect(mocks.loadNewestSettledConfirmationAt).toHaveBeenCalledTimes(1);
+    expect(mocks.loadNewestSettledConfirmationAt).toHaveBeenCalledWith(
+      readDb,
+      "company-1",
+      ["issue-confirm-1"],
+    );
+
+    agentsGate.resolve([
+      { id: "agent-paused-1", companyId: "company-1", name: "Paused", role: "engineer", reportsTo: null, status: "paused" },
+    ]);
+    await runPromise;
+    expect(mocks.loadNewestSettledConfirmationAt).toHaveBeenCalledTimes(1);
+  });
+});

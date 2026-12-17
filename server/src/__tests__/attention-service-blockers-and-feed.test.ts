@@ -2,16 +2,18 @@ import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   approvals,
   assets,
   budgetIncidents,
   budgetPolicies,
   companies,
+  companyMemberships,
   createDb,
   decisionQueueItems,
   decisionQueues,
@@ -33,6 +35,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { attentionService } from "../services/attention.js";
@@ -924,5 +927,362 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       expect(byKey.get(key)).toMatchObject({ shelf: true, retentionDays: 30, archivedAt: null });
     }
     expect(byKey.get(`approval:${queueApprovalId}`)).toMatchObject({ shelf: true, retentionDays: 10 });
+  });
+
+  it("coalesces concurrent summary reads, serves warm summary within 5s with strict actor isolation, and invalidates immediately on live events or mutations", async () => {
+    const { publishLiveEvent } = await import("../services/live-events.js");
+    const { companyId, workerId } = await seedCompany("ASC");
+    const other = await seedCompany("ASO");
+    const ownerUserId = `owner-${randomUUID()}`;
+    const peerUserId = `peer-${randomUUID()}`;
+
+    // Open interaction visible to both actors, plus a private review visible only to `ownerUserId`.
+    const sharedIssueId = await insertIssue({
+      companyId,
+      identifier: "ASC-1",
+      title: "Shared question task",
+      status: "in_progress",
+      assigneeAgentId: workerId,
+    });
+    const sharedInteractionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: sharedInteractionId,
+      companyId,
+      issueId: sharedIssueId,
+      kind: "request_confirmation",
+      status: "pending",
+      createdByAgentId: workerId,
+      payload: { version: 1, prompt: "Confirm shared rollout?" },
+    });
+
+    const privateIssueId = randomUUID();
+    await insertIssue({
+      id: privateIssueId,
+      companyId,
+      identifier: "ASC-2",
+      title: "Owner private review",
+      status: "in_review",
+      assigneeUserId: ownerUserId,
+      executionState: pendingUserExecutionState(ownerUserId),
+      visibility: "private",
+      privacyRootIssueId: privateIssueId,
+      responsibleUserId: ownerUserId,
+    });
+
+    const ownerActor = {
+      type: "board" as const,
+      source: "session" as const,
+      userId: ownerUserId,
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    };
+    const peerActor = {
+      type: "board" as const,
+      source: "session" as const,
+      userId: peerUserId,
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    };
+    const supportOwnerActor = {
+      type: "board" as const,
+      source: "cloud_tenant" as const,
+      userId: ownerUserId,
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+      supportSession: true,
+    };
+
+    let currentNow = Date.parse("2026-09-01T12:00:00.000Z");
+    const svc = attentionService(db, { now: () => currentNow });
+
+    let sqlCount = 0;
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      sqlCount += 1;
+      return Reflect.apply(origUnsafe, this, args);
+    };
+
+    try {
+      // 1. Concurrent summary calls for the same actor coalesce onto 1 execution.
+      sqlCount = 0;
+      const concurrentResults = await Promise.all(
+        Array.from({ length: 5 }, () => svc.summary(companyId, { userId: ownerUserId, actor: ownerActor })),
+      );
+      const coalescedStatementCount = sqlCount;
+      expect(coalescedStatementCount).toBeGreaterThan(0);
+      expect(coalescedStatementCount).toBeLessThanOrEqual(25);
+      for (const res of concurrentResults) {
+        expect(res.countsBySourceKind.review).toBe(1);
+        expect(res.countsBySourceKind.issue_thread_interaction).toBe(1);
+      }
+
+      // Caller mutation of a returned summary must never corrupt sibling or cached state.
+      concurrentResults[0]!.viewCounts.mine = 9999;
+      expect(concurrentResults[1]!.viewCounts.mine).not.toBe(9999);
+
+      // 2. Warm summary within 5s executes 0 SQL statements!
+      currentNow += 2_000;
+      sqlCount = 0;
+      const warmOwner = await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBe(0);
+      expect(warmOwner.countsBySourceKind.review).toBe(1);
+      expect(warmOwner.viewCounts.mine).toBe(concurrentResults[1]!.viewCounts.mine);
+
+      // 3. Different actor with distinct private-task visibility NEVER shares summary counts!
+      sqlCount = 0;
+      const peerSummary = await svc.summary(companyId, { userId: peerUserId, actor: peerActor });
+      expect(sqlCount).toBeGreaterThan(0);
+      expect(peerSummary.countsBySourceKind.review).toBe(0);
+      expect(peerSummary.totalCount).toBe(warmOwner.totalCount - 1);
+
+      // Support-session actor identity does not collide with ordinary session identity.
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: supportOwnerActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // Unusual/custom actor properties bypass warm TTL cache rather than risking cross-scope sharing.
+      const customScopeActor = { ...ownerActor, customReadFence: "restricted" } as unknown as typeof ownerActor;
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: customScopeActor });
+      expect(sqlCount).toBeGreaterThan(0);
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: customScopeActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // High-frequency run streaming telemetry events must NOT wipe the warm cache.
+      publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId: "run-stream-1", chunk: "stdout" } });
+      publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: { runId: "run-stream-1", seq: 1 } });
+      publishLiveEvent({ companyId, type: "heartbeat.run.progress", payload: { runId: "run-stream-1", phase: "running" } });
+      publishLiveEvent({ companyId, type: "heartbeat.run.tool_progress", payload: { runId: "run-stream-1" } });
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBe(0);
+
+      // Streaming telemetry arriving mid-flight must NOT discard the freshly computed warm cache entry.
+      publishLiveEvent({ companyId, type: "activity.logged", payload: { entityType: "issue" } });
+      let firedMidFlightStreamTelemetry = false;
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        sqlCount += 1;
+        if (!firedMidFlightStreamTelemetry) {
+          firedMidFlightStreamTelemetry = true;
+          publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId: "run-stream-1", chunk: "mid" } });
+          publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: { runId: "run-stream-1", seq: 2 } });
+        }
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(firedMidFlightStreamTelemetry).toBe(true);
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        sqlCount += 1;
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBe(0);
+
+      // Pre-mutation in-flight read must NOT populate warm cache if a live event fires mid-read!
+      publishLiveEvent({ companyId, type: "activity.logged", payload: { entityType: "issue" } });
+      let firedMidFlightInvalidation = false;
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        sqlCount += 1;
+        if (!firedMidFlightInvalidation) {
+          firedMidFlightInvalidation = true;
+          publishLiveEvent({ companyId, type: "heartbeat.run.status", payload: {} });
+        }
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(firedMidFlightInvalidation).toBe(true);
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        sqlCount += 1;
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      // Next call must miss because the mid-flight live event invalidated that generation!
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // Other company does not collide or evict `companyId`.
+      await svc.summary(other.companyId, {
+        userId: ownerUserId,
+        actor: { ...ownerActor, companyIds: [other.companyId] },
+      });
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBe(0);
+
+      // 4. Company live event invalidates `companyId` summary cache in 0ms (without evicting `other.companyId`)!
+      publishLiveEvent({ companyId, type: "activity.logged", payload: { entityType: "issue" } });
+      sqlCount = 0;
+      await svc.summary(other.companyId, {
+        userId: ownerUserId,
+        actor: { ...ownerActor, companyIds: [other.companyId] },
+      });
+      expect(sqlCount).toBe(0);
+
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // 5. Attention mutation (`hideForUser` archive) invalidates immediately (`0ms` stale window)!
+      await svc.hideForUser(companyId, {
+        sourceKind: "issue_thread_interaction",
+        sourceId: sharedInteractionId,
+        userId: ownerUserId,
+        actor: ownerActor,
+        mode: "archive",
+      });
+      sqlCount = 0;
+      const afterArchive = await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBeGreaterThan(0);
+      expect(afterArchive.countsBySourceKind.issue_thread_interaction).toBe(0);
+      expect(afterArchive.viewCounts.archived).toBe(warmOwner.viewCounts.archived + 1);
+
+      // 6. Advancing past 5s TTL expires warm entry cleanly.
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBe(0);
+      currentNow += 5_001;
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // 7. Real `actorMiddleware` session, local_trusted, cloud_tenant, and board_key actors
+      // (carrying `userName`, `userEmail`, `canManageExperimentalSettings`, `keyCompanyId`, etc.)
+      // hit the warm summary cache on `/attention/summary`, and company-scoped updates/transactions
+      // in `companyId` never evict `other.companyId`!
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: ownerUserId,
+        status: "active",
+        membershipRole: "owner",
+      });
+      const sessionApp = express();
+      sessionApp.use(express.json());
+      sessionApp.use(
+        actorMiddleware(db, {
+          deploymentMode: "authenticated",
+          resolveSession: async () => ({
+            user: { id: ownerUserId, name: "Owner User", email: "owner@example.com" },
+            session: { id: "sess-1", userId: ownerUserId },
+          }),
+        }),
+      );
+      sessionApp.use("/api", attentionRoutes(db));
+      sessionApp.use(errorHandler);
+
+      await request(sessionApp).get(`/api/companies/${companyId}/attention/summary`).expect(200);
+      // After initial auth membership cache warm-up, warm `/attention/summary` executes 0 attention SQL queries.
+      sqlCount = 0;
+      await request(sessionApp).get(`/api/companies/${companyId}/attention/summary`).expect(200);
+      expect(sqlCount).toBe(0);
+
+      const cloudTenantActor = {
+        type: "board" as const,
+        source: "cloud_tenant" as const,
+        userId: ownerUserId,
+        userName: "Cloud Owner",
+        userEmail: "owner@example.com",
+        companyIds: [other.companyId],
+        memberships: [{ companyId: other.companyId, membershipRole: "owner", status: "active" }],
+        isInstanceAdmin: false,
+        canManageExperimentalSettings: true,
+      };
+      const boardKeyActor = {
+        type: "board" as const,
+        source: "board_key" as const,
+        userId: ownerUserId,
+        userName: "Board Key Owner",
+        userEmail: "owner@example.com",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+        isInstanceAdmin: false,
+        ignoreInstanceAdmin: true,
+        keyId: "key-1",
+        keyCompanyId: companyId,
+        keyLockedProfile: null,
+        keyScopes: null,
+      };
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      sqlCount = 0;
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      expect(sqlCount).toBe(0);
+
+      // Seed a run in `companyId`, re-warm both companies, then run company-scoped `.set().where()`,
+      // `.returning()` by-id update, transaction update, and non-summary `activityLog` insert.
+      const scopedRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: scopedRunId,
+        companyId,
+        agentId: workerId,
+        invocationSource: "on_demand",
+        status: "queued",
+      });
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+
+      // Non-summary table write evicts neither company.
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "user",
+        actorId: ownerUserId,
+        action: "issue.viewed",
+        entityType: "issue",
+        entityId: sharedIssueId,
+      });
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+
+      // Ordinary `.set(...)` without `companyId` in payload, scoped in `.where(...)`, evicts ONLY `companyId`.
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "running", startedAt: new Date(currentNow) })
+        .where(and(eq(heartbeatRuns.id, scopedRunId), eq(heartbeatRuns.companyId, companyId)));
+      sqlCount = 0;
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // Transaction touching `companyId` evicts ONLY `companyId`, leaving `other.companyId` warm.
+      await db.transaction(async (tx) => {
+        await tx
+          .update(heartbeatRuns)
+          .set({ status: "succeeded", finishedAt: new Date(currentNow) })
+          .where(and(eq(heartbeatRuns.id, scopedRunId), eq(heartbeatRuns.companyId, companyId)));
+      });
+      sqlCount = 0;
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // By-id `.update(...).where(eq(issues.id, ...)).returning()` extracts `companyId` from returned row.
+      await db
+        .update(issues)
+        .set({ title: "Shared question updated" })
+        .where(eq(issues.id, sharedIssueId))
+        .returning();
+      sqlCount = 0;
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      expect(sqlCount).toBeGreaterThan(0);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
   });
 });
