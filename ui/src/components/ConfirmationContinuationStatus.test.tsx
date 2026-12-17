@@ -92,3 +92,20 @@ it.each(["queued", "process started", "run completed"])("shows a verified tool a
   expect(render(new Map([["other-card", notice]]))).not.toContain(notice);
   expect(render(matched, { ...interaction, status: "pending", result: null })).not.toContain(notice);
 });
+
+it("shows status for confirmations that wake the assignee on acceptance", () => {
+  const onAccept = { ...card, continuationPolicy: "wake_assignee_on_accept" };
+  expect(confirmationContinuation({ ...input, cards: [onAccept] }).get(card.id)).toBe("Response received · queued");
+  expect(confirmationContinuation({ ...input, cards: [{ ...card, continuationPolicy: "none" }] })).toEqual(new Map());
+  const interaction = { ...runningToolActionInteraction, continuationPolicy: "wake_assignee_on_accept" as const };
+  const notice = "Response received · queued";
+  expect(renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <ThemeProvider>
+        <ConfirmationContinuationContext.Provider value={new Map([[interaction.id, notice]])}>
+          <TaskChatInteractionCard item={{ id: interaction.id, kind: "interaction", interaction }} />
+        </ConfirmationContinuationContext.Provider>
+      </ThemeProvider>
+    </QueryClientProvider>,
+  )).toContain(notice);
+});

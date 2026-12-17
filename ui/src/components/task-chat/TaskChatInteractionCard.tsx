@@ -17,7 +17,7 @@ import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import type { TaskChatInteractionItem } from "./task-chat-model";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { ConfirmationContinuationStatus } from "@/components/ConfirmationContinuationStatus";
+import { ConfirmationContinuationStatus, hasConfirmationContinuation } from "@/components/ConfirmationContinuationStatus";
 
 const welcomeChoicePayload = onboardingWelcomeQuestionPayload();
 
@@ -65,8 +65,7 @@ export function TaskChatInteractionCard({
   // shows the same interaction at the same time, so it carries only the data
   // attribute: a DOM id must stay unique.
   const anchorId = presentation === "takeover" ? undefined : `interaction-${interaction.id}`;
-  const continuationStatus = interaction.kind === "request_confirmation" &&
-    interaction.status === "accepted" && interaction.continuationPolicy === "wake_assignee"
+  const continuationStatus = hasConfirmationContinuation(interaction)
     ? <ConfirmationContinuationStatus cardId={interaction.id} />
     : null;
   // A routine offer follows the agent's completion message in the timeline;

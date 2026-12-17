@@ -5543,4 +5543,59 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       await hb.drainActiveRunExecutions();
     }
   }, 90000);
+
+  it("links the accepted continuation run for both wake-on-accept policies", async () => {
+    const actors = new Map<string, Express.Request["actor"]>();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = actors.get(req.get("x-fixture-actor")!)!;
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    const http = request(app);
+    const hb = heartbeatService(db);
+    const companyId = randomUUID(), viewer = "policy-viewer", aid = randomUUID();
+    try {
+      await db.insert(authUsers).values({ id: viewer, name: viewer, email: viewer + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+      actors.set(viewer, { type: "board", userId: viewer, source: "session", companyIds: [companyId], isInstanceAdmin: false });
+      await db.insert(companies).values({ id: companyId, name: "MPP", issuePrefix: "MPP", defaultResponsibleUserId: viewer });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: viewer, status: "active", membershipRole: "operator" });
+      await db.insert(agents).values({
+        id: aid, companyId, name: "MPP", role: "engineer", status: "idle", adapterType: "process",
+        adapterConfig: { command: process.execPath, args: ["-e", ""] },
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      });
+      for (const [n, continuationPolicy] of (["wake_assignee", "wake_assignee_on_accept"] as const).entries()) {
+        const iid = randomUUID(), sourceRunId = randomUUID();
+        await db.insert(issues).values({
+          id: iid, companyId, identifier: "MPP-" + (n + 1), issueNumber: n + 1, title: continuationPolicy,
+          status: "todo", assigneeAgentId: aid, responsibleUserId: viewer,
+        });
+        // A running source run keeps the continuation queued, so no process starts.
+        await db.insert(heartbeatRuns).values({
+          id: sourceRunId, companyId, agentId: aid, issueId: iid, nativeIssueId: iid, status: "running", contextSnapshot: { issueId: iid },
+        });
+        actors.set(aid, {
+          type: "agent", companyId, agentId: aid, runId: sourceRunId, source: "agent_jwt", onBehalfOfUserId: null, onBehalfOfMemberships: [],
+        } as Express.Request["actor"]);
+        const path = "/api/issues/" + iid;
+        const created = await http.post(path + "/interactions").set("x-fixture-actor", aid).send({
+          kind: "request_confirmation", addresseeUserId: viewer, continuationPolicy, payload: { version: 1, prompt: "Synthetic " + continuationPolicy },
+        });
+        expect(created.status, JSON.stringify(created.body)).toBe(201);
+        expect(created.body.continuationPolicy).toBe(continuationPolicy);
+        const accepted = await http.post(path + "/interactions/" + created.body.id + "/accept").set("x-fixture-actor", viewer).send({});
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        await expect.poll(async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, iid))).length).toBeGreaterThan(1);
+        const continuation = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, iid))).find(run => run.id !== sourceRunId);
+        expect(continuation?.contextSnapshot?.interactionId).toBe(created.body.id);
+        const projected = await activityService(db).runsForIssue(companyId, iid, viewer, undefined, undefined, { skipLivenessBackfill: true });
+        expect(projected.find(run => run.runId === continuation!.id)?.confirmationInteractionId, continuationPolicy).toBe(created.body.id);
+      }
+    } finally {
+      await hb.drainActiveRunExecutions();
+    }
+  }, 90000);
 });

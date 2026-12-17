@@ -7,6 +7,12 @@ type StatusByCard = ReadonlyMap<string, string>;
 const EMPTY_STATUS: StatusByCard = new Map();
 export const ConfirmationContinuationContext = createContext<StatusByCard>(EMPTY_STATUS);
 
+// Both policies wake the assignee when a confirmation is accepted.
+const WAKE_ON_ACCEPT = new Set<string>(["wake_assignee", "wake_assignee_on_accept"]);
+export function hasConfirmationContinuation(card: Pick<IssueThreadInteraction, "kind" | "status" | "continuationPolicy">) {
+  return card.kind === "request_confirmation" && card.status === "accepted" && WAKE_ON_ACCEPT.has(card.continuationPolicy);
+}
+
 export function confirmationContinuation(input: {
   issueId: string; companyId: string; allowed: boolean;
   cards: IssueThreadInteraction[]; runs?: RunForIssue[]; liveRuns?: LiveRunForIssue[];
@@ -20,8 +26,7 @@ export function confirmationContinuation(input: {
   const liveById = new Map(input.liveRuns.map(run => [run.id, run]));
   const status = new Map<string, string>();
   for (const card of input.cards) {
-    if (card.issueId !== input.issueId || card.companyId !== input.companyId ||
-        card.kind !== "request_confirmation" || card.status !== "accepted" || card.continuationPolicy !== "wake_assignee") continue;
+    if (card.issueId !== input.issueId || card.companyId !== input.companyId || !hasConfirmationContinuation(card)) continue;
     const run = runByCard.get(card.id);
     if (!run) continue;
     const live = liveById.get(run.runId);

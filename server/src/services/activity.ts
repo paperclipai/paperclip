@@ -448,7 +448,7 @@ export function activityService(db: Db) {
        where ci.company_id = ${companyId} and ci.issue_id = ${targetIssueId}
          and ci.id::text = ${heartbeatRuns.contextSnapshot} ->> 'interactionId'
          and ci.kind = 'request_confirmation' and ci.status = 'accepted'
-         and ci.continuation_policy = 'wake_assignee')
+         and ci.continuation_policy in ('wake_assignee', 'wake_assignee_on_accept'))
      and not exists (select 1 from ${heartbeatRuns} other
        where other.company_id = ${companyId} and other.issue_id = ${targetIssueId}
          and other.id <> ${heartbeatRuns.id}
