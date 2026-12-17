@@ -43,8 +43,16 @@ fn opencode_test_profile(directory: &std::path::Path, proxy_source: &str) -> Ope
     // pin the proxy's mode so the suite does not depend on the runner umask.
     fs::set_permissions(&proxy, fs::Permissions::from_mode(0o644)).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    // The launch path verifies the node interpreter itself as the "proxy
+    // command" with the same mode rule, so a host node binary installed
+    // group-writable (some CI runners) fails qualification through no fault
+    // of the suite. Run against a per-suite copy pinned to 0755; the file is
+    // named `node` so is_node_interpreter keeps the CommonJS argv contract.
+    let node = directory.join("node");
+    fs::copy(node_binary(), &node).unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
     OpenCodeLaunchProfile {
-        command: qualified_artifact(&node_binary()),
+        command: qualified_artifact(&node),
         proxy_script: qualified_artifact(&proxy),
         executable: qualified_artifact(&executable),
     }
