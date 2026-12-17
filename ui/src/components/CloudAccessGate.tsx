@@ -144,10 +144,6 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     ...(isAuthenticatedMode && !isBootstrapPending && sessionQuery.data ? [boardAccessQuery] : []),
   ];
   const isServerStarting = healthQuery.data?.status === "starting";
-  // A background outage must not unmount editors and discard drafts. Cached
-  // access is kept for transport failures, and for a 500 on the session
-  // refresh of the account that already opened the board. 401/403/404 and
-  // any other failure still fail closed.
   const userId = sessionQuery.data?.user.id ?? null;
   const blockingError = activeQueries.find((query) => {
     if (!query.error || isTemporaryApiError(query.error)) return false;
