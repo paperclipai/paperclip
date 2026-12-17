@@ -161,7 +161,7 @@ describe("useFeatureFlag", () => {
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(1);
   });
 
-  it("never coerces mismatched flag types", async () => {
+  it("never coerces or records exposure for mismatched flag types", async () => {
     const fake = createFlagClient();
 
     function Demo() {
@@ -187,6 +187,8 @@ describe("useFeatureFlag", () => {
     });
 
     expect(view.host.textContent).toBe("false:control");
+    expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(0);
+    expect(exposureCalls(fake.getFeatureFlag, "excluded-exp")).toHaveLength(0);
   });
 
   it("defers re-exposure on identify until the user's flags load and clears on sign-out", async () => {

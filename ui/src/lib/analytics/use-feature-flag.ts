@@ -55,16 +55,14 @@ export function useFeatureFlag(
     [key, version],
   );
   const identityVersion = getFeatureFlagIdentityVersion();
+  const typeMatches = rawValue !== undefined && typeof rawValue === typeof fallback;
 
   useEffect(() => {
-    if (!trackExposure || rawValue === undefined || identityVersion < 0) return;
+    if (!trackExposure || !typeMatches || identityVersion < 0) return;
     getFeatureFlag(key, { sendEvent: true });
-  }, [key, rawValue, identityVersion, trackExposure]);
+  }, [key, rawValue, typeMatches, identityVersion, trackExposure]);
 
-  if (typeof fallback === "boolean") {
-    return typeof rawValue === "boolean" ? rawValue : fallback;
-  }
-  return typeof rawValue === "string" ? rawValue : fallback;
+  return typeMatches ? rawValue : fallback;
 }
 
 /**
