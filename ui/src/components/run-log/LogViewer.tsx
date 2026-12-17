@@ -16,7 +16,7 @@ import {
   isTerminalRunStatus,
   markRunObservedLive,
   runEventsQueryKey,
-} from "../../lib/agent-detail-query";
+} from "../../lib/heartbeat-run-cache";
 import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { ApiError } from "../../api/api-error";

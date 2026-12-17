@@ -10,7 +10,8 @@ import type { Agent, HeartbeatRun, HeartbeatRunEvent } from "@paperclipai/shared
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { ToastProvider } from "@/context/ToastContext";
 import { PanelProvider } from "@/context/PanelContext";
-import { agentDetailQueryKey, fetchAgentDetailWithAliases, isTerminalRunStatus } from "@/lib/agent-detail-query";
+import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
+import { isTerminalRunStatus } from "@/lib/heartbeat-run-cache";
 import { useAgentLifecycleStatus } from "@/components/AgentLifecycleStatus";
 import { LogViewer } from "@/components/run-log/LogViewer";
 import { RunDetail } from "@/pages/AgentDetail";
@@ -331,7 +332,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     mockHeartbeatsApi.get.mockResolvedValueOnce(runningRun);
     mockHeartbeatsApi.providerTraceMetadata
       .mockResolvedValueOnce([{ runId: "run-live-to-done", status: "capturing", frameCount: 1 }])
-      .mockResolvedValueOnce([{ runId: "run-live-to-done", status: "ready", frameCount: 4 }]);
+      .mockResolvedValueOnce([{ runId: "run-live-to-done", status: "complete", frameCount: 4 }]);
 
     await renderTree(
       <RunDetail key={runningRun.id} run={runningRun} agentRouteId="run-agent" adapterType="process" adapterConfig={{}} />,
@@ -379,6 +380,63 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
 
     expect(mockHeartbeatsApi.workspaceOperations.mock.calls.filter(([id]) => id === "run-leave-revisit")).toHaveLength(2);
     expect(mockToolsApi.getRunDecisionLookup.mock.calls.filter(([, id]) => id === "run-leave-revisit")).toHaveLength(2);
+  });
+
+  it("caps terminal capturing provider trace polling after 15s", async () => {
+    vi.useFakeTimers();
+    try {
+      const stuckTraceRun = makeRun({ id: "run-stuck-trace", status: "succeeded" });
+      mockHeartbeatsApi.get.mockResolvedValue(stuckTraceRun);
+      mockHeartbeatsApi.providerTraceMetadata.mockResolvedValue([
+        { runId: "run-stuck-trace", status: "capturing", frameCount: 1 },
+      ]);
+
+      await act(async () => {
+        root.render(
+          <MemoryRouter>
+            <PanelProvider>
+              <ToastProvider>
+                <ConnectivityProvider store={store}>
+                  <QueryClientProvider client={queryClient}>
+                    <RunDetail
+                      key={stuckTraceRun.id}
+                      run={stuckTraceRun}
+                      agentRouteId="run-agent"
+                      adapterType="process"
+                      adapterConfig={{}}
+                    />
+                  </QueryClientProvider>
+                </ConnectivityProvider>
+              </ToastProvider>
+            </PanelProvider>
+          </MemoryRouter>,
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(mockHeartbeatsApi.providerTraceMetadata).toHaveBeenCalledTimes(1);
+
+      // Polls at 3s while within the 15s terminal capturing window
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(mockHeartbeatsApi.providerTraceMetadata).toHaveBeenCalledTimes(2);
+
+      // Stops polling after the 15s cap
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      const countAfterCap = mockHeartbeatsApi.providerTraceMetadata.mock.calls.length;
+      expect(countAfterCap).toBeLessThanOrEqual(6);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(mockHeartbeatsApi.providerTraceMetadata).toHaveBeenCalledTimes(countAfterCap);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("forwards AbortSignal options on heartbeatsApi.get, workspaceOperations, and providerTraceMetadata", async () => {

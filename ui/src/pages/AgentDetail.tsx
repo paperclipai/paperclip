@@ -41,11 +41,13 @@ import { queryKeys } from "../lib/queryKeys";
 import {
   AGENT_DETAIL_STALE_TIME_MS,
   agentDetailQueryKey,
-  consumeRunObservedLive,
   fetchAgentDetailWithAliases,
+} from "../lib/agent-detail-query";
+import {
+  consumeRunObservedLive,
   isTerminalRunStatus,
   markRunObservedLive,
-} from "../lib/agent-detail-query";
+} from "../lib/heartbeat-run-cache";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
