@@ -680,7 +680,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       assertCompanyAccess(req, companyId);
       const rawView = req.query.view;
       const view = rawView === undefined ? undefined : firstQueryString(rawView);
-      if (rawView !== undefined && (Array.isArray(rawView) || view !== "autocomplete")) {
+      if (rawView !== undefined && (Array.isArray(rawView) || (view !== "autocomplete" && view !== "list"))) {
         throw badRequest("Unsupported skills view");
       }
       if (view === "autocomplete") {
@@ -781,7 +781,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
       const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
-        svc.list(companyId, parsedQuery),
+        svc.list(companyId, parsedQuery, { slim: view === "list" }),
       );
       if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
         emitSkillSearched({

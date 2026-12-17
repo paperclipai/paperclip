@@ -28,6 +28,7 @@ import type {
   CompanySkillUpdateStatus,
   CompanySkillVersionSummary,
 } from "@paperclipai/shared";
+import { api } from "../api/client";
 import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
 import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
@@ -2412,7 +2413,7 @@ function SkillList({
     <div>
       {filteredSkills.map((skill) => {
         const expanded = expandedSkillId === skill.id;
-        const tree = buildTree(skill.fileInventory);
+        const tree = expanded ? buildTree(skill.fileInventory) : [];
         const source = sourceMeta(skill.sourceBadge, skill.sourceLabel);
         const SourceIcon = source.icon;
 
@@ -4219,9 +4220,15 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   }, [streamlinedUiEnabled]);
 
   const skillsQuery = useQuery({
-    queryKey: queryKeys.companySkills.list(selectedCompanyId ?? ""),
-    queryFn: () => companySkillsApi.list(selectedCompanyId!),
+    queryKey: [...queryKeys.companySkills.list(selectedCompanyId ?? ""), "list"],
+    queryFn: ({ signal }) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=list`,
+        { signal },
+      ),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const skillFoldersQuery = useQuery({
     queryKey: queryKeys.folders.list(selectedCompanyId ?? "", "skill"),
@@ -4540,6 +4547,10 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       );
       queryClient.setQueryData<CompanySkillListItem[] | undefined>(
         queryKeys.companySkills.list(selectedCompanyId!),
+        (current) => current?.map((entry) => entry.id === skill.id ? { ...entry, ...skill } : entry),
+      );
+      queryClient.setQueryData<CompanySkillListItem[] | undefined>(
+        [...queryKeys.companySkills.list(selectedCompanyId!), "list"],
         (current) => current?.map((entry) => entry.id === skill.id ? { ...entry, ...skill } : entry),
       );
       await Promise.all([
