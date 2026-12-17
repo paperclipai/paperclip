@@ -770,6 +770,37 @@ describe("a source whose restart recovery was blocked", () => {
   });
 });
 
+describe("a source that a fresh continuation replaced", () => {
+  it("continues the task in a fresh provider session with the same workspace", () => {
+    const current = execution(currentRunId);
+    const source = { ...previousRun(), errorCode: "native_session_interrupted", supersededByFreshContinuation: true };
+    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
+    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+      const built = execution(currentRunId);
+      built.session.normalizedSessionId = sessionId;
+      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+      return built;
+    });
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+    expect(result.checkpoint).toBeNull();
+    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+    expect(result.execution.task.prompt).toContain("complete handoff");
+    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+    expect(result.execution.workspace).toEqual(current.workspace);
+  });
+
+  it("still resumes an interrupted source that no fresh continuation replaced", () => {
+    const current = execution(currentRunId);
+    for (const supersededByFreshContinuation of [false, undefined]) {
+      expect(rebindNativeSessionCheckpoint({
+        previousRun: { ...previousRun(), errorCode: "native_session_interrupted", supersededByFreshContinuation },
+        currentExecution: current,
+      })).toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId, sessionId: normalizedSessionId } });
+    }
+  });
+});
+
 describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
   // Earlier releases bundled Agent SDK 0.3.286 and Codex 0.160.0 or 0.170.0 behind
   // the same bridge command digests. The saved provider records that runtime, so the
@@ -2291,6 +2322,57 @@ const recoveryFakeCodex = resolve(
         await db.update(heartbeatRuns).set({ nativeSessionId: admission.normalizedSessionId }).where(eq(heartbeatRuns.id, currentRunId));
         await expect(resolveNativeControllerRecovery(db, { companyId, agentId, issueId,
           normalizedSessionId: admission.normalizedSessionId, currentRunId })).resolves.toEqual({ kind: "no_prior_execution" });
+      } finally {
+        await database.cleanup();
+      }
+    }, 60_000);
+
+    it("starts a chat follow-up in a fresh session when a fresh continuation replaced its source", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-superseded-source-");
+      const db = createDb(database.connectionString);
+      try {
+        await db.insert(companies).values({ id: companyId, name: "Superseded source", issuePrefix: "NSS" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner" });
+        await db.insert(issues).values({ id: issueId, companyId, title: "Keep answering the chat" });
+        const at = (second: number) => new Date(Date.UTC(2026, 11, 17, 11, 30, second));
+        const interrupted = previousRun();
+        const interruptedCheckpoint = { ...interrupted.runnerProfileJson.sessionCheckpoint, semanticResult: null, activeTurnId: null,
+          terminal: null, terminalTurns: [] };
+        const source = { ...interrupted, runnerProfileJson: { ...interrupted.runnerProfileJson, sessionCheckpoint: interruptedCheckpoint } };
+        await db.insert(heartbeatRuns).values({ ...source, status: "failed", errorCode: "native_session_interrupted",
+          error: "runner_ingress_unavailable: runnerd process failed: runner_harness_state_mismatch: resumed_unavailable",
+          runtimeMode: "native", nativeIssueId: issueId, runnerInstanceId: randomUUID(), createdAt: at(0),
+          resultJson: { workspaceRestoreFailure: "restore_failed", freshContinuationSupersededAt: at(20).toISOString() } });
+        await db.insert(nativeRunFinalizations).values({ runId: previousRunId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_session_interrupted", resultId: null });
+        await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, status: "succeeded", runtimeMode: "native",
+          nativeIssueId: issueId, nativeSessionId: randomUUID(), retryOfRunId: previousRunId, createdAt: at(21), runnerProfileJson: {} });
+        await db.insert(heartbeatRuns).values({ id: currentRunId, companyId, agentId, status: "running", runtimeMode: "native",
+          nativeIssueId: issueId, nativeSessionId: normalizedSessionId, createdAt: at(50), runnerProfileJson: {} });
+        const buildExecution = ({ normalizedSessionId: sessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+          const built = execution(currentRunId);
+          built.session.normalizedSessionId = sessionId;
+          built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+          return built;
+        };
+
+        const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId,
+          currentRunId, beforeCreatedAt: at(50) });
+        expect(selected).toMatchObject({ id: previousRunId, errorCode: "native_session_interrupted", supersededByFreshContinuation: true });
+        const admission = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId, buildExecution });
+        expect(admission.checkpoint).toBeNull();
+        expect(admission.normalizedSessionId).not.toBe(normalizedSessionId);
+        expect(admission.execution.session.normalizedSessionId).toBe(admission.normalizedSessionId);
+        expect(admission.execution.task.prompt).toContain("complete handoff");
+        expect(admission.execution.binding.executionWorkspaceId).toBe(execution(currentRunId).binding.executionWorkspaceId);
+
+        await db.update(heartbeatRuns).set({ resultJson: { workspaceRestoreFailure: "restore_failed" } })
+          .where(eq(heartbeatRuns.id, previousRunId));
+        const unreplaced = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId,
+          currentRunId, beforeCreatedAt: at(50) });
+        expect(unreplaced).toMatchObject({ id: previousRunId, supersededByFreshContinuation: false });
+        expect(buildNativeExecutionWithCheckpoint({ previousRun: unreplaced, normalizedSessionId, buildExecution }).checkpoint)
+          .not.toBeNull();
       } finally {
         await database.cleanup();
       }

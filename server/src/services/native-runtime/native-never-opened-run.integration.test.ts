@@ -21,7 +21,7 @@ import { buildNativeHarnessBackupManifest, migrateRunnerdStateRootForExecution, 
   resolveNativeHarnessPersistenceProfile, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
-type Opened = "connected" | "command delivered" | "ticket used" | "session opened" | "third command";
+type Opened = "connected" | "command delivered" | "ticket used" | "session opened" | "third command" | "replayed";
 
 describeEmbeddedPostgres("follow-ups after a run that never opened its session", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: ReturnType<typeof createDb>;
@@ -54,6 +54,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     await control.stop();
     if (opened === "connected") state.connectionCount = 1;
     if (opened === "command delivered") state.commandDeliveryCounts = { [state.commands[0].commandId]: 1 };
+    if (opened === "replayed") state.replayDeliveries = 1;
     if (opened === "ticket used") (Object.values(state.tickets)[0] as { usedAt: unknown }).usedAt = Date.now();
     if (opened === "session opened") Object.assign(state.commands[1], { status: "completed", result: { status: "completed" } });
     if (opened === "third command") state.commands.push({ ...state.commands[1], commandId: randomUUID(), type: "turn.start",
@@ -118,7 +119,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       await refused(cutId, 10, "runner_harness_state_mismatch");
       await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: cutId }, cut.checkpoint));
     }
-    let lastRefusedId = cutId;
+    let lastRefusedId: string = cutId;
     for (let index = 1; index < failures; index++) lastRefusedId = await refused(randomUUID(), 10 + index * 10, "native_continuation_requires_reconciliation");
     await db.insert(heartbeatRuns).values({ id: currentId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId,
       runtimeMode: "native", status: "running", createdAt: at(50), runnerProfileJson: {}, runnerInstanceId });
@@ -220,6 +221,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     const f = await history(1);
     await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId,
       nativeSessionId: randomUUID(), runtimeMode: "native", status: "succeeded", createdAt: f.at(40), finishedAt: f.at(45), runnerProfileJson: {} });
+    await db.update(heartbeatRuns).set({ resultJson: { freshContinuationSupersededAt: f.at(40).toISOString() } }).where(eq(heartbeatRuns.id, f.cutId));
     expect((await f.selected())?.id).toBe(f.sourceId);
     await f.follow();
     expect(await f.owner()).toBe(f.sourceId);
@@ -232,7 +234,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     expect(await f.owner()).toBe(f.sourceId);
   });
 
-  it.each(["connected", "command delivered", "ticket used", "session opened", "third command"] as const)(
+  it.each(["connected", "command delivered", "ticket used", "session opened", "third command", "replayed"] as const)(
     "keeps the refusal when the Runner may have received work: %s", async opened => {
       const f = await history(1, opened);
       expect((await f.selected())?.id).toBe(f.cutId);
@@ -292,7 +294,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       expect((await f.selected())?.id).toBe(runId);
     });
 
-  it.each(["connected", "command delivered", "ticket used", "session opened", "third command"] as const)(
+  it.each(["connected", "command delivered", "ticket used", "session opened", "third command", "replayed"] as const)(
     "starts no second copy of the saved session when the run's own start may have reached its Runner: %s", async opened => {
       const f = await history(0, undefined, opened);
       await f.follow(true);
@@ -305,6 +307,14 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     await expect(f.follow(true)).rejects.toThrow("runner_harness_state_mismatch: resumed_unavailable");
     expect(f.download).toHaveBeenCalledWith(expect.objectContaining({ downloadIdleTimeoutMs: 60_000, restoreMaxMs: 13 * 60_000 }));
   });
+
+  it.each(["connected", "session opened"] as const)(
+    "loads no backup before the sandbox check when the run's own Runner may hold a session: %s", async opened => {
+      const f = await history(0, undefined, opened);
+      f.download.mockRejectedValue(new Error("native_harness_storage_download_stalled"));
+      await f.follow(true);
+      expect(f.download).not.toHaveBeenCalled();
+    });
 
   it("ends the restarted run when the controller record of the saved session is gone", async () => {
     const f = await history(2);
@@ -320,7 +330,19 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     await expect(f.follow(true)).resolves.toMatchObject({ priorOwnerRetired: false });
   });
 
-  it("never continues the session of another task or agent", async () => {
+  it.each(["task", "agent"] as const)("never continues the same session of another %s in the company", async other => {
+    const f = await history(1);
+    const agentId = other === "agent" ? randomUUID() : f.agentId, issueId = other === "task" ? randomUUID() : f.issueId;
+    if (other === "agent") await db.insert(agents).values({ id: agentId, companyId: f.companyId, name: "Other agent" });
+    else await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Other task" });
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceId));
+    await db.insert(heartbeatRuns).values({ ...source!, id: randomUUID(), agentId, nativeIssueId: issueId, createdAt: f.at(45), finishedAt: f.at(48) });
+    expect((await f.selected())?.id).toBe(f.sourceId);
+    await f.follow();
+    expect(await f.owner()).toBe(f.sourceId);
+  });
+
+  it("never continues the session of another company", async () => {
     const f = await history(1);
     const other = await history(1);
     await db.update(heartbeatRuns).set({ nativeSessionId: f.sessionId }).where(eq(heartbeatRuns.id, other.sourceId));

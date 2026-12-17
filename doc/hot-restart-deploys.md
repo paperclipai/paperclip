@@ -149,6 +149,9 @@ start, the same run starts again and gets its own sandbox back.
   move aside and stay in the sandbox.
 - Files that differ from the backup can belong to a newer session. They stay in
   place and the run log says so.
+- If the Runner state there names this run, the run keeps it and loads no backup.
+  Any other Runner state can be a copy that was cut off. Without a backup to compare
+  it with, the run ends and a new run continues the task.
 - The Runner folder is restored last, and an old Runner state moves aside first. A
   restore that was cut off thus has no Runner state and never looks complete.
 - The run also restores the controller record of the saved session, as each ordinary

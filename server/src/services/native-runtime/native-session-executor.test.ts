@@ -29536,6 +29536,13 @@ describe("runnerd provider runtime wiring", () => {
     { left: "nothing", claimed: true, backup: "missing", restores: false },
     { left: "nothing", claimed: true, backup: "stalled download", restores: false },
     { left: "a launch marker", claimed: true, backup: "stored remotely", restores: false },
+    { left: "the session of this run", claimed: true, backup: "matching", restores: false },
+    { left: "the session of this run", claimed: true, backup: "missing", restores: false },
+    { left: "the session of this run", claimed: true, backup: "stalled download", restores: false },
+    { left: "only the Runner directory", claimed: true, backup: "missing", restores: false },
+    { left: "only the Runner directory", claimed: true, backup: "stalled download", restores: false },
+    { left: "half the provider directory", claimed: true, backup: "missing", restores: false },
+    { left: "half the provider directory", claimed: true, backup: "stalled download", restores: false },
     { left: "a linked launch marker", claimed: true, backup: "matching", restores: false },
     { left: "a newer provider state", claimed: true, backup: "matching", restores: false },
     { left: "a newer provider state, with the saved Runner state", claimed: true, backup: "matching", restores: false },
@@ -29665,9 +29672,10 @@ describe("runnerd provider runtime wiring", () => {
       await writeFile(join(providerHome, "sessions/first.jsonl"), "fi");
     }
     if (left === "a started launcher") await mkdir(join(remoteSession, "diagnostics"));
-    if (left === "a newer session" || left === "a newer cut-off session") {
+    if (left === "a newer session" || left === "a newer cut-off session" || left === "the session of this run") {
       await cp(join(backupRoot, "runner"), join(remoteSession, "runner"), { recursive: true });
-      await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify({ ...runnerState, runId: "newer-turn-run" }));
+      await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify({ ...runnerState,
+        runId: left === "the session of this run" ? current.binding.runId : "newer-turn-run" }));
       await mkdir(join(providerHome, "sessions"), { recursive: true });
       await writeFile(join(providerHome, "sessions/first.jsonl"), "first and newer");
       if (left === "a newer cut-off session") await rm(join(remoteSession, "runner/codex-provider-state.json"));
@@ -29689,6 +29697,17 @@ describe("runnerd provider runtime wiring", () => {
       expect(updates.filter(update => update.table === environmentLeases)).toEqual([expect.objectContaining({
         values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
           sourceProviderLeaseId: "sandbox-previous", authorizedProviderLeaseId: "sandbox-own" }) } }) })]);
+    } else if (left === "the session of this run") {
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(durableRestore).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8")).runId).toBe(current.binding.runId);
+      expect(await readFile(join(providerHome, "sessions/first.jsonl"), "utf8")).toBe("first and newer");
+    } else if (left === "only the Runner directory" || left === "half the provider directory") {
+      await expect(options.prepareExternalRunnerState()).rejects.toThrow("runner_harness_state_mismatch: resumed_unavailable");
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(durableRestore).toHaveBeenCalledTimes(1);
+      expect(existsSync(join(remoteSession, "runner/runner-state.json"))).toBe(true);
     } else if (left.startsWith("a newer provider state")) {
       await expect(options.prepareExternalRunnerState()).rejects.toThrow("runner_harness_state_mismatch");
       expect(syncIn).not.toHaveBeenCalled();
