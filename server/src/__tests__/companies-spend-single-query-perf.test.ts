@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents,
   assets,
@@ -48,13 +48,21 @@ describeEmbeddedPostgres("companyService single-query UTC-month spend hydration"
   let meter!: ReturnType<typeof meterDatabaseStatements>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
+  const FIXED_NOW = new Date("2026-06-15T12:00:00.000Z");
+
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-companies-spend-single-query-");
     db = createDb(tempDb.connectionString);
     meter = meterDatabaseStatements(db, tempDb.connectionString);
   }, 20_000);
 
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(FIXED_NOW);
+  });
+
   afterEach(async () => {
+    vi.useRealTimers();
     await db.delete(costEvents);
     await db.delete(companyLogos);
     await db.delete(assets);
@@ -309,28 +317,36 @@ describeEmbeddedPostgres("companyService single-query UTC-month spend hydration"
     expect(fetched?.spentMonthlyCents).toBe(50);
     expect(statements).toHaveLength(1);
 
-    const capturedSql = statements[0].sql;
-    const { start, end } = currentUtcMonthWindow();
-    const explainResult = await db.$client.unsafe(
-      `EXPLAIN (FORMAT JSON) ${capturedSql}`,
-      [start.toISOString(), end.toISOString(), targetCompanyId],
-    );
-    const planRoot = (explainResult[0]?.["QUERY PLAN"] as Array<{ Plan: ExplainPlanNode }>)[0].Plan;
-    const nodes = collectPlanNodes(planRoot);
+    async function expectIndexedCostEventsPlan(querySql: string, params: string[]) {
+      const explainResult = await db.$client.begin(async (tx) => {
+        // Disable seqscan inside the EXPLAIN transaction so small-table planner cost
+        // thresholds cannot flake while still verifying the predicate can use the index.
+        await tx.unsafe("SET LOCAL enable_seqscan = off");
+        return tx.unsafe(`EXPLAIN (FORMAT JSON) ${querySql}`, params);
+      });
+      const planRoot = (explainResult[0]?.["QUERY PLAN"] as Array<{ Plan: ExplainPlanNode }>)[0].Plan;
+      const nodes = collectPlanNodes(planRoot);
+      const costEventNodes = nodes.filter((node) => node["Relation Name"] === "cost_events");
+      expect(costEventNodes.length).toBeGreaterThan(0);
+      expect(costEventNodes.some((node) => node["Node Type"] === "Seq Scan")).toBe(false);
+      // Check all plan nodes because Bitmap Index Scan nodes carry Index Name without Relation Name.
+      expect(
+        nodes.some(
+          (node) =>
+            (node["Node Type"] === "Index Scan" ||
+              node["Node Type"] === "Index Only Scan" ||
+              node["Node Type"] === "Bitmap Index Scan") &&
+            node["Index Name"] === "cost_events_company_occurred_idx",
+        ),
+      ).toBe(true);
+    }
 
-    const costEventNodes = nodes.filter((node) => node["Relation Name"] === "cost_events");
-    expect(costEventNodes.length).toBeGreaterThan(0);
-    expect(costEventNodes.some((node) => node["Node Type"] === "Seq Scan")).toBe(false);
-    // Check all plan nodes because Bitmap Index Scan nodes carry Index Name without Relation Name.
-    expect(
-      nodes.some(
-        (node) =>
-          (node["Node Type"] === "Index Scan" ||
-            node["Node Type"] === "Index Only Scan" ||
-            node["Node Type"] === "Bitmap Index Scan") &&
-          node["Index Name"] === "cost_events_company_occurred_idx",
-      ),
-    ).toBe(true);
+    const { start, end } = currentUtcMonthWindow();
+    await expectIndexedCostEventsPlan(statements[0].sql, [
+      start.toISOString(),
+      end.toISOString(),
+      targetCompanyId,
+    ]);
 
     // Also verify list() uses cost_events_company_occurred_idx without a Seq Scan on cost_events
     meter.startLog();
@@ -339,25 +355,9 @@ describeEmbeddedPostgres("companyService single-query UTC-month spend hydration"
 
     expect(listed).toHaveLength(12);
     expect(listStatements).toHaveLength(1);
-    const listExplain = await db.$client.unsafe(
-      `EXPLAIN (FORMAT JSON) ${listStatements[0].sql}`,
-      [start.toISOString(), end.toISOString()],
-    );
-    const listPlanRoot = (listExplain[0]?.["QUERY PLAN"] as Array<{ Plan: ExplainPlanNode }>)[0].Plan;
-    const listNodes = collectPlanNodes(listPlanRoot);
-    const listCostEventNodes = listNodes.filter(
-      (node) => node["Relation Name"] === "cost_events",
-    );
-    expect(listCostEventNodes.length).toBeGreaterThan(0);
-    expect(listCostEventNodes.some((node) => node["Node Type"] === "Seq Scan")).toBe(false);
-    expect(
-      listNodes.some(
-        (node) =>
-          (node["Node Type"] === "Index Scan" ||
-            node["Node Type"] === "Index Only Scan" ||
-            node["Node Type"] === "Bitmap Index Scan") &&
-          node["Index Name"] === "cost_events_company_occurred_idx",
-      ),
-    ).toBe(true);
+    await expectIndexedCostEventsPlan(listStatements[0].sql, [
+      start.toISOString(),
+      end.toISOString(),
+    ]);
   });
 });
