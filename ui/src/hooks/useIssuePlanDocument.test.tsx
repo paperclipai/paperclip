@@ -6,11 +6,17 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Issue, IssueDocument } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import {
+  resetIssueChatBootstrapsForTest,
+  startIssueChatBootstrap,
+} from "@/lib/issue-chat-bootstrap";
 import { fetchIssueDetail, seedIssueDetailCache } from "@/lib/issueDetailCache";
 import { queryKeys } from "@/lib/queryKeys";
 import { useIssuePlanDocument } from "./useIssuePlanDocument";
 
-vi.mock("@/api/issues", () => ({ issuesApi: { get: vi.fn(), getDocument: vi.fn() } }));
+vi.mock("@/api/issues", () => ({
+  issuesApi: { get: vi.fn(), getDocument: vi.fn(), chatBootstrap: vi.fn() },
+}));
 const issue = {
   id: "task-id", identifier: "TASK-1", companyId: "company-id", title: "Saved task",
   status: "todo", workMode: "standard", priority: "medium", projectId: null,
@@ -34,14 +40,17 @@ async function fetchDetail(value: IssueDocument | null | undefined) {
   await fetchIssueDetail(client, issue.identifier!);
 }
 beforeEach(() => {
+  resetIssueChatBootstrapsForTest();
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
   vi.mocked(issuesApi.get).mockReset();
   vi.mocked(issuesApi.getDocument).mockReset().mockResolvedValue(plan);
+  vi.mocked(issuesApi.chatBootstrap).mockReset();
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  resetIssueChatBootstrapsForTest();
   client.clear();
   host.remove();
 });
@@ -428,4 +437,110 @@ it("bounds cache scans to O(1) after initial alias discovery across many cached 
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
   expect(scanCount).toBeLessThanOrEqual(maxAllowedScans);
   findAllSpy.mockRestore();
+});
+
+it("canonicalizes identifier via agent-chats cache and skips 404 plan fetch when detail/core has empty documentSummaries or seeded null plan", async () => {
+  const uuid = "11111111-1111-4111-8111-111111111111";
+  const chatIssue = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-42",
+    planDocument: null,
+    documentSummaries: [],
+  } as Issue;
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [chatIssue]);
+  client.setQueryData([...queryKeys.issues.detail(uuid), "core"], chatIssue);
+
+  await mount("CHAT-42");
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(client.getQueryState([...queryKeys.issues.documents(uuid), "plan"])?.data).toBeNull();
+  expect(client.getQueryState([...queryKeys.issues.documents("CHAT-42"), "plan"])).toBeUndefined();
+});
+
+it("waits for an in-flight agent-chat query and skips 404 plan fetch when it resolves with planDocument null", async () => {
+  const uuid = "22222222-2222-4222-8222-222222222222";
+  const chatKey = queryKeys.agentChats.detail("company-id", "user-1", "agent-1");
+  const initialChat = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-43",
+    conversationAgentId: "agent-1",
+  } as Issue;
+  // Seed initial list snapshot so agent-chat starts with id/identifier while refreshing.
+  client.setQueryData(chatKey, initialChat);
+
+  let resolveChat!: (value: Issue) => void;
+  const chatPromise = client.fetchQuery({
+    queryKey: chatKey,
+    queryFn: () => new Promise<Issue>((resolve) => {
+      resolveChat = resolve;
+    }),
+  });
+
+  await mount("CHAT-43");
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
+
+  await act(async () => {
+    resolveChat({ ...initialChat, planDocument: null } as Issue);
+    await chatPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-loading")).toBe("false");
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
+
+it("shares an in-flight chat-bootstrap across agent-chats identifier and UUID aliases with zero /documents/plan fetches", async () => {
+  const uuid = "33333333-3333-4333-8333-333333333333";
+  const chatIssue = {
+    ...issue,
+    id: uuid,
+    identifier: "CHAT-44",
+    planDocument: null,
+  } as Issue;
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [chatIssue]);
+
+  let resolveBootstrap!: (value: { items: Array<{ ref: string; issue: Issue }> }) => void;
+  vi.mocked(issuesApi.chatBootstrap).mockReturnValue(
+    new Promise((resolve) => {
+      resolveBootstrap = resolve as typeof resolveBootstrap;
+    }) as ReturnType<typeof issuesApi.chatBootstrap>,
+  );
+
+  const bootstrapPromise = startIssueChatBootstrap(client, "company-id", uuid, [uuid, "CHAT-44"]);
+  await mount("CHAT-44");
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+
+  await act(async () => {
+    resolveBootstrap({ items: [{ ref: uuid, issue: chatIssue }] });
+    await bootstrapPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
+
+it("disables refetchOnWindowFocus so window focus does not fire 404 /documents/plan refetches", async () => {
+  const uuid = "44444444-4444-4444-8444-444444444444";
+  vi.mocked(issuesApi.getDocument).mockRejectedValue(new ApiError("Not found", 404, null));
+
+  await mount(uuid);
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).toHaveBeenCalledTimes(1);
+
+  const query = client.getQueryCache().find({
+    queryKey: [...queryKeys.issues.documents(uuid), "plan"],
+    exact: true,
+  });
+  expect(query?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
 });

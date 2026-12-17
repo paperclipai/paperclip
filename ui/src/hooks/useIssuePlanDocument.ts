@@ -1,17 +1,103 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { Issue, IssueDocument, IssueDocumentSummary } from "@paperclipai/shared";
+import { useQuery, useQueryClient, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { isUuidLike, type Issue, type IssueDocument, type IssueDocumentSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import {
+  collectKnownBootstrapAliases,
+  refKey,
+  resolveCanonicalIssueId,
+} from "@/lib/issue-alias-cache";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
 const PLAN_DOCUMENT_STALE_TIME_MS = 30_000;
 const MAX_CACHED_ISSUE_ALIASES = 512;
-const ISSUE_DETAIL_QUERY_PREFIX = queryKeys.issues.detail("").slice(0, -1);
 
 const knownIssueAliasesByClient = new WeakMap<QueryClient, Map<string, string>>();
+
+type AgentChatIndexState = {
+  byRef: Map<string, Map<string, Query>>;
+  queryRefs: Map<string, Set<string>>;
+};
+
+const agentChatIndexes = new WeakMap<QueryClient, AgentChatIndexState>();
+
+function isAgentChatKey(queryKey: QueryKey): boolean {
+  return queryKey.length >= 1 && queryKey[0] === "agent-chat";
+}
+
+function removeAgentChatQuery(state: AgentChatIndexState, queryHash: string): void {
+  const ownedRefs = state.queryRefs.get(queryHash);
+  if (!ownedRefs) return;
+  state.queryRefs.delete(queryHash);
+  for (const normalizedKey of ownedRefs) {
+    const queries = state.byRef.get(normalizedKey);
+    if (!queries) continue;
+    queries.delete(queryHash);
+    if (queries.size === 0) state.byRef.delete(normalizedKey);
+  }
+}
+
+function indexAgentChatQuery(state: AgentChatIndexState, query: Query): void {
+  if (!isAgentChatKey(query.queryKey)) return;
+  removeAgentChatQuery(state, query.queryHash);
+  const parsed = readIssueRefs(query.state.data);
+  if (!parsed) return;
+  const ownedRefs = new Set<string>();
+  for (const rawRef of [parsed.id, parsed.identifier]) {
+    if (!rawRef) continue;
+    const normalized = refKey(rawRef);
+    ownedRefs.add(normalized);
+    let queries = state.byRef.get(normalized);
+    if (!queries) {
+      queries = new Map();
+      state.byRef.set(normalized, queries);
+    }
+    queries.set(query.queryHash, query);
+  }
+  if (ownedRefs.size > 0) state.queryRefs.set(query.queryHash, ownedRefs);
+}
+
+function getAgentChatIndex(queryClient: QueryClient): AgentChatIndexState {
+  const existing = agentChatIndexes.get(queryClient);
+  if (existing) return existing;
+
+  const state: AgentChatIndexState = {
+    byRef: new Map(),
+    queryRefs: new Map(),
+  };
+  agentChatIndexes.set(queryClient, state);
+
+  const cache = queryClient.getQueryCache();
+  for (const query of cache.getAll()) {
+    indexAgentChatQuery(state, query);
+  }
+
+  cache.subscribe((event) => {
+    if (event.type === "removed") {
+      removeAgentChatQuery(state, event.query.queryHash);
+      return;
+    }
+    if (event.type === "added" || event.type === "updated") {
+      indexAgentChatQuery(state, event.query);
+    }
+  });
+
+  return state;
+}
+
+function getAgentChatQueriesForRefs(queryClient: QueryClient, refs: Iterable<string>): Query[] {
+  const index = getAgentChatIndex(queryClient);
+  const matched = new Map<string, Query>();
+  for (const ref of refs) {
+    const queries = index.byRef.get(refKey(ref));
+    if (!queries) continue;
+    for (const [hash, query] of queries) matched.set(hash, query);
+  }
+  return Array.from(matched.values());
+}
 
 function getAliasMap(queryClient: QueryClient): Map<string, string> {
   let map = knownIssueAliasesByClient.get(queryClient);
@@ -45,18 +131,59 @@ function readIssueRefs(value: unknown): { id?: string; identifier?: string } | n
 }
 
 /**
+ * Resolve `issueId` to its canonical UUID when known in cache (`issues.detail`,
+ * `agent-chat`, or `agent-chats`) while avoiding any cache scan when a direct
+ * `issues.detail` entry is already cached or in flight.
+ */
+function resolvePlanIssueId(
+  queryClient: QueryClient,
+  issueId: string | null | undefined,
+): string | null {
+  if (!issueId) return null;
+  const trimmed = issueId.trim();
+  if (!trimmed) return null;
+  if (isUuidLike(trimmed) || trimmed.startsWith("chat:")) return trimmed;
+
+  const cachedAlias = knownIssueAliasesByClient.get(queryClient)?.get(trimmed);
+  if (cachedAlias && isUuidLike(cachedAlias)) return cachedAlias;
+
+  let hasDirectInFlight = false;
+  for (const key of [
+    queryKeys.issues.detail(trimmed),
+    [...queryKeys.issues.detail(trimmed), "core"],
+  ]) {
+    const state = queryClient.getQueryState(key);
+    if (!state) continue;
+    const parsed = readIssueRefs(state.data);
+    if (parsed?.id && isUuidLike(parsed.id)) {
+      recordIssueAlias(queryClient, parsed.id, parsed.identifier);
+      return parsed.id;
+    }
+    if (state.fetchStatus === "fetching") hasDirectInFlight = true;
+  }
+  if (hasDirectInFlight) return trimmed;
+
+  const resolved = resolveCanonicalIssueId(queryClient, trimmed);
+  if (resolved && resolved !== trimmed) {
+    recordIssueAlias(queryClient, resolved, trimmed);
+  }
+  return resolved;
+}
+
+/**
  * Collect the issue's known refs (id and identifier). Direct O(1) cache key
  * and per-client alias lookups run first so hot renders and cache notifications
  * with many cached issues never repeat full-cache scans. When a caller passes a
- * UUID while detail is cached only under the issue identifier (or vice versa),
- * a one-time fallback scans cached detail entries and memoizes the alias pair.
+ * UUID while detail is cached only under the issue identifier (or via
+ * `agent-chat` / `agent-chats`), the shared O(1) alias index resolves the pair.
  */
-function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string> {
+function collectIssueRefs(queryClient: QueryClient, issueId: string): { refs: Set<string>; hasDirectDetail: boolean } {
   const refs = new Set<string>([issueId]);
   const cachedAlias = knownIssueAliasesByClient.get(queryClient)?.get(issueId);
   if (cachedAlias) refs.add(cachedAlias);
 
   let hasDirectMatch = Boolean(cachedAlias);
+  let hasDirectDetail = false;
   for (const ref of Array.from(refs)) {
     for (const key of [
       queryKeys.issues.detail(ref),
@@ -64,6 +191,7 @@ function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string
     ]) {
       const state = queryClient.getQueryState(key);
       if (!state) continue;
+      hasDirectDetail = true;
       if (state.fetchStatus === "fetching") hasDirectMatch = true;
       const parsed = readIssueRefs(state.data);
       if (!parsed) continue;
@@ -79,22 +207,21 @@ function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string
     }
   }
   if (!hasDirectMatch) {
-    for (const query of queryClient.getQueryCache().findAll({ queryKey: ISSUE_DETAIL_QUERY_PREFIX })) {
-      const parsed = readIssueRefs(query.state.data);
-      if (!parsed || (parsed.id !== issueId && parsed.identifier !== issueId)) continue;
-      if (parsed.id) refs.add(parsed.id);
-      if (parsed.identifier) refs.add(parsed.identifier);
-      recordIssueAlias(queryClient, parsed.id, parsed.identifier);
+    const aliases = collectKnownBootstrapAliases(queryClient, issueId, []);
+    for (const alias of aliases) {
+      refs.add(alias);
+      if (alias !== issueId) recordIssueAlias(queryClient, issueId, alias);
     }
   }
-  return refs;
+  return { refs, hasDirectDetail };
 }
 
 function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): boolean {
   const isFetching = (key: readonly unknown[]) =>
     queryClient.getQueryState(key)?.fetchStatus === "fetching";
 
-  for (const ref of collectIssueRefs(queryClient, issueId)) {
+  const { refs, hasDirectDetail } = collectIssueRefs(queryClient, issueId);
+  for (const ref of refs) {
     if (
       isFetching(queryKeys.issues.detail(ref)) ||
       isFetching([...queryKeys.issues.detail(ref), "core"]) ||
@@ -104,7 +231,26 @@ function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): bo
       return true;
     }
   }
+
+  if (!hasDirectDetail || agentChatIndexes.has(queryClient)) {
+    for (const query of getAgentChatQueriesForRefs(queryClient, refs)) {
+      if (query.state.fetchStatus === "fetching") return true;
+    }
+  }
   return false;
+}
+
+function checkCachedIssuePlanAbsence(
+  cached: Pick<Issue, "documentSummaries" | "planDocument"> | undefined,
+  allowNullPlanDocument: boolean,
+): "has_plan" | "known_absent" | "unknown" {
+  if (!cached) return "unknown";
+  if (cached.planDocument != null) return "has_plan";
+  if (Array.isArray(cached.documentSummaries)) {
+    return cached.documentSummaries.some((doc) => doc.key === "plan") ? "has_plan" : "known_absent";
+  }
+  if (allowNullPlanDocument && cached.planDocument === null) return "known_absent";
+  return "unknown";
 }
 
 /**
@@ -135,7 +281,7 @@ function hasLiveKnownMissingPlan(
   };
 
   let sawFreshAbsence = false;
-  const refs = collectIssueRefs(queryClient, issueId);
+  const { refs, hasDirectDetail } = collectIssueRefs(queryClient, issueId);
 
   for (const ref of refs) {
     for (const docsKey of [
@@ -154,13 +300,24 @@ function hasLiveKnownMissingPlan(
       [...queryKeys.issues.detail(ref), "core"],
     ]) {
       if (!isFreshLiveRead(detailKey)) continue;
-      const cached = queryClient.getQueryData<
-        Pick<Issue, "documentSummaries" | "planDocument">
-      >(detailKey);
-      if (cached?.planDocument != null) return false;
-      if (!Array.isArray(cached?.documentSummaries)) continue;
-      if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
-      sawFreshAbsence = true;
+      const status = checkCachedIssuePlanAbsence(
+        queryClient.getQueryData<Pick<Issue, "documentSummaries" | "planDocument">>(detailKey),
+        false,
+      );
+      if (status === "has_plan") return false;
+      if (status === "known_absent") sawFreshAbsence = true;
+    }
+  }
+
+  if (!hasDirectDetail || agentChatIndexes.has(queryClient)) {
+    for (const query of getAgentChatQueriesForRefs(queryClient, refs)) {
+      if (!isFreshLiveRead(query.queryKey)) continue;
+      const status = checkCachedIssuePlanAbsence(
+        query.state.data as Pick<Issue, "documentSummaries" | "planDocument"> | undefined,
+        true,
+      );
+      if (status === "has_plan") return false;
+      if (status === "known_absent") sawFreshAbsence = true;
     }
   }
 
@@ -177,8 +334,9 @@ function hasLiveKnownMissingPlan(
  */
 export function useIssuePlanDocument(issueId: string | null | undefined) {
   const queryClient = useQueryClient();
-  const queryKey = [...queryKeys.issues.documents(issueId ?? ""), "plan"];
-  const baseEnabled = Boolean(issueId) && !issueId?.startsWith("chat:");
+  const canonicalIssueId = resolvePlanIssueId(queryClient, issueId);
+  const queryKey = [...queryKeys.issues.documents(canonicalIssueId ?? ""), "plan"];
+  const baseEnabled = Boolean(canonicalIssueId) && !canonicalIssueId?.startsWith("chat:");
   const planState = baseEnabled ? queryClient.getQueryState(queryKey) : undefined;
   const shouldDeferWhileMetadataFetching =
     baseEnabled &&
@@ -194,7 +352,10 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
   );
   const isWaitingForMetadata = useSyncExternalStore(
     subscribe,
-    () => (shouldDeferWhileMetadataFetching && issueId ? hasFetchingIssueMetadata(queryClient, issueId) : false),
+    () =>
+      shouldDeferWhileMetadataFetching && canonicalIssueId
+        ? hasFetchingIssueMetadata(queryClient, canonicalIssueId)
+        : false,
     () => false,
   );
 
@@ -202,11 +363,12 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
     queryKey,
     enabled: baseEnabled && !isWaitingForMetadata,
     staleTime: PLAN_DOCUMENT_STALE_TIME_MS,
-    queryFn: () =>
+    refetchOnWindowFocus: false,
+    queryFn: ({ signal }) =>
       readFromIssueChatBootstrap(
         queryClient,
         queryKey,
-        issueId!,
+        canonicalIssueId!,
         (item) => {
           if (item.issue.planDocument !== undefined) return item.issue.planDocument;
           if (
@@ -218,14 +380,15 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
           return undefined;
         },
         async () => {
-          if (hasLiveKnownMissingPlan(queryClient, issueId!, queryKey)) return null;
+          if (hasLiveKnownMissingPlan(queryClient, canonicalIssueId!, queryKey)) return null;
           try {
-            return await issuesApi.getDocument(issueId!, "plan");
+            return await issuesApi.getDocument(canonicalIssueId!, "plan");
           } catch (error) {
             if (error instanceof ApiError && error.status === 404) return null;
             throw error;
           }
         },
+        { signal },
       ),
   });
 
