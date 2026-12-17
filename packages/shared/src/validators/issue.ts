@@ -2564,6 +2564,7 @@ export const upsertIssueDocumentSchema = z.object({
 });
 
 export const issueDocumentAttachmentCreationSchema = upsertIssueDocumentSchema.extend({
+  body: z.string().max(524288),
   sourceAttachmentId: z.string().uuid(),
   baseRevisionId: z.null(),
   format: z.literal("markdown"),

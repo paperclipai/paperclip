@@ -203,6 +203,14 @@ describe("issue attachment document creation route", () => {
     }));
   });
 
+  it("saves an attachment's literal escape sequences unchanged", async () => {
+    const body = String.raw`Use \n for a newline and \r\n on Windows.`;
+    const res = await putDocument(attachmentKey, { attachmentCreation: attachmentCreation({ body }) });
+
+    expect(res.status).toBe(201);
+    expect(mockDocumentService.upsertIssueDocument).toHaveBeenCalledWith(expect.objectContaining({ body }));
+  });
+
   it("returns 422 when the document key does not match the source attachment", async () => {
     const res = await putDocument("attachment-77777777-7777-4777-8777-777777777777", {
       attachmentCreation: attachmentCreation(),
