@@ -11,9 +11,12 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
 import { NATIVE_PROBE_CLEANUP_PENDING, isNativeProbeCleanupPending } from "./ai-connection-runtime.js";
+import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-failure.js";
 import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
+
+const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
 
 export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
   const { verify } = agentHarnessVerificationService(db, manager);
@@ -73,12 +76,17 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
       if (agent.lifecycleState === "verifying") {
         try { return await verify(agent); }
         catch (error) {
-          if (!isNativeProbeCleanupPending(error)) throw error;
-          // The test ended before its Runner was seen to stop. That says nothing
-          // about the configuration, so setup continues with growing pauses.
-          logger.warn({ agentId: agent.id, companyId: agent.companyId, attempts: agent.lifecycleOperation?.attempts },
-            "agent verification continues because its last test has not shut down");
-          return { pending: NATIVE_PROBE_CLEANUP_PENDING };
+          // The test's Runner ended early, or was not seen to stop. Neither says
+          // anything about the configuration, so setup continues with growing pauses.
+          const pending = isNativeProbeCleanupPending(error) ? NATIVE_PROBE_CLEANUP_PENDING
+            : (error as { code?: unknown } | null)?.code === RUNNER_PROBE_INTERRUPTED_CODE ? RUNNER_PROBE_INTERRUPTED_CODE : null;
+          if (!pending) throw error;
+          logger.warn({ agentId: agent.id, companyId: agent.companyId, attempts: agent.lifecycleOperation?.attempts, reason: pending },
+            "agent verification continues because its last test did not finish");
+          const passes = (agent.lifecycleOperation as { pendingPasses?: unknown } | null)?.pendingPasses;
+          // One early end is a hiccup. A Runner that never gets through a test is something to show.
+          return pending === RUNNER_PROBE_INTERRUPTED_CODE && typeof passes === "number" && passes >= INTERRUPTED_TESTS_BEFORE_NOTICE - 1
+            ? { pending, problem: "harness_test_interrupted" } : { pending };
         }
       }
       if (["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)) {
