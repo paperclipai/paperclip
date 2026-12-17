@@ -979,7 +979,6 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(batch10.statements.filter((s) => /issue\.queued_comment_steered/i.test(s) || /select distinct on.*commentId/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /project\.created/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /Bounded retry exhausted/i.test(s))).toHaveLength(1);
-    // Count loads only. A run row may check for a lease or a finalization in a correlated "not exists" subquery.
     expect(batch10.statements.filter((s) => /(?<!exists \(select 1 )from "environment_leases"/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /(?<!exists \(select 1 )from "native_run_finalizations"/i.test(s)).length).toBeLessThanOrEqual(2);
 
