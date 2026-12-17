@@ -472,4 +472,70 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
     await flushReact();
     expect(container.querySelector("[data-name]")?.getAttribute("data-name")).toBe("Codie Fresh");
   });
+
+  it("does not overwrite a new agent reusing an old slug when the previous owner is invalidated, and surfaces refresh errors", async () => {
+    const agentA = makeAgent({ id: AGENT_ID, name: "Codie A", urlKey: "codie" });
+    const agentBId = "00000000-0000-4000-8000-000000000002";
+    const agentB = makeAgent({ id: agentBId, name: "Codie B", urlKey: "codie" });
+
+    mockAgentsApi.get
+      .mockResolvedValueOnce(agentA)
+      .mockResolvedValueOnce(agentB)
+      .mockRejectedValueOnce(new Error("Upstream failure"));
+    mockEnvironmentsApi.list.mockResolvedValue([
+      {
+        id: "env-1",
+        driver: "plugin",
+        config: {},
+        pluginDriver: { pluginKey: "example.env", driverKey: "tasks" },
+      },
+    ]);
+    mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // 1. Load agent A by slug first so alias map learns A -> "codie"
+    await fetchAgentDetailWithAliases(queryClient, "codie", COMPANY_ID);
+    queryClient.removeQueries({ queryKey: ["agents", "detail", "codie"] });
+
+    // 2. Agent B now owns "codie" and user opens B's plugin page
+    queryClient.setQueryData(["agents", COMPANY_ID], [agentB]);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={["/ACME/agents/codie/plugin:example.env:console"]}>
+          <QueryClientProvider client={queryClient}>
+            <Routes>
+              <Route path="/:companyPrefix/agents/:agentId/:tab" element={<AgentDetailPage />} />
+            </Routes>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Codie B");
+
+    // 3. A live event invalidates agent A's UUID -> must NOT refetch or overwrite B's page
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["agents", "detail", AGENT_ID] });
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Codie B");
+
+    // 4. A live event invalidates agent B's UUID and the refresh fails -> error surfaces on the page
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["agents", "detail", agentBId] });
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(3);
+    expect(container.textContent).toContain("Agent unavailable");
+  });
 });

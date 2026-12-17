@@ -18,6 +18,12 @@ type AgentAliasEntry = {
   slugs: Set<string>;
 };
 
+type PendingSlugInvalidation = {
+  generation: number;
+  uuid: string;
+  companyId: string | null;
+};
+
 const inFlightAgentDetailFetches = new WeakMap<QueryClient, Map<string, Promise<AgentDetail>>>();
 const inFlightLifecycleFetches = new WeakMap<
   QueryClient,
@@ -25,7 +31,7 @@ const inFlightLifecycleFetches = new WeakMap<
 >();
 const uuidInvalidationGen = new WeakMap<QueryClient, Map<string, number>>();
 const pendingUuidInvalidations = new WeakMap<QueryClient, Set<string>>();
-const pendingSlugInvalidationGen = new WeakMap<QueryClient, Map<string, number>>();
+const pendingSlugInvalidationGen = new WeakMap<QueryClient, Map<string, PendingSlugInvalidation>>();
 const agentSlugAliases = new WeakMap<QueryClient, Map<string, AgentAliasEntry>>();
 const subscribedAliasClients = new WeakSet<QueryClient>();
 
@@ -83,12 +89,20 @@ function registerAgentSlugAlias(
     aliasMap = new Map();
     agentSlugAliases.set(queryClient, aliasMap);
   }
+  // If another agent in the same company previously held this slug, detach it so
+  // live invalidations for the previous owner never target the new owner's query.
+  const normalizedCompanyId = companyId ?? null;
+  for (const [otherId, otherEntry] of aliasMap.entries()) {
+    if (otherId === agentId) continue;
+    if (normalizedCompanyId && otherEntry.companyId && otherEntry.companyId !== normalizedCompanyId) continue;
+    otherEntry.slugs.delete(urlKey);
+  }
   let entry = aliasMap.get(agentId);
   if (!entry) {
-    entry = { companyId: companyId ?? null, slugs: new Set() };
+    entry = { companyId: normalizedCompanyId, slugs: new Set() };
     aliasMap.set(agentId, entry);
-  } else if (companyId && !entry.companyId) {
-    entry.companyId = companyId;
+  } else if (normalizedCompanyId && !entry.companyId) {
+    entry.companyId = normalizedCompanyId;
   }
   entry.slugs.add(urlKey);
 
@@ -139,14 +153,13 @@ function registerAgentSlugAlias(
     }
     // Defer active slug refresh to a microtask so paired UUID+slug invalidations
     // (which start a new slug fetch synchronously) are not duplicated, while
-    // UUID-only live-event invalidations refresh active slug-keyed views by UUID
-    // (avoiding 404s when an agent rename changes its slug) even if a slower
-    // pre-invalidation slug fetch was already in flight.
+    // UUID-only live-event invalidations refresh matching active slug-keyed
+    // queries through React Query's fetch path (preserving retries and errors)
+    // using the agent's canonical UUID (avoiding 404s on rename).
     queueMicrotask(() => {
       pendingUuidInvalidations.get(queryClient)?.delete(invalidatedRef);
       const pendingMap = getPendingSlugInvalidationMap(queryClient);
       const currentMap = inFlightAgentDetailFetches.get(queryClient);
-      const activeQueriesToSeed: Array<{ queryKey: readonly unknown[]; companyId: string | null }> = [];
       for (const slug of slugsToRefresh) {
         const preExisting = preExistingBySlug.get(slug);
         let hasNewFetch = false;
@@ -164,9 +177,18 @@ function registerAgentSlugAlias(
           queryKey: queryKeys.agents.detail(slug),
           type: "active",
         });
-        const invalidatedActive = matching.filter((query) => query.state.isInvalidated);
-        if (invalidatedActive.length === 0) continue;
-        void queryClient.cancelQueries({ queryKey: queryKeys.agents.detail(slug), type: "active" });
+        const targetQueries = new Set(
+          matching.filter((query) => {
+            if (!query.state.isInvalidated) return false;
+            const keyCompanyId = typeof query.queryKey[3] === "string" ? query.queryKey[3] : null;
+            if (known.companyId && keyCompanyId && keyCompanyId !== known.companyId) return false;
+            const cached = query.state.data as AgentDetail | undefined;
+            if (cached?.companyId && known.companyId && cached.companyId !== known.companyId) return false;
+            if (cached?.id && cached.id !== invalidatedRef) return false;
+            return Boolean(cached?.id === invalidatedRef);
+          }),
+        );
+        if (targetQueries.size === 0) continue;
         // Evict stale pre-invalidation slug promises from inFlightMap so the fresh UUID
         // refresh does not coalesce onto them and their late resolution cannot overwrite cache.
         if (currentMap && preExisting) {
@@ -174,32 +196,23 @@ function registerAgentSlugAlias(
             if (preExisting.has(promise)) currentMap.delete(k);
           }
         }
-        for (const query of invalidatedActive) {
-          const keyCompanyId = typeof query.queryKey[3] === "string" ? query.queryKey[3] : known.companyId;
-          activeQueriesToSeed.push({ queryKey: query.queryKey, companyId: keyCompanyId ?? null });
-        }
-      }
-      if (activeQueriesToSeed.length === 0) return;
-      const targetCompanyId = activeQueriesToSeed[0]!.companyId ?? known.companyId;
-      pendingMap.set(invalidatedRef, generation);
-      let refreshPromise: Promise<AgentDetail>;
-      try {
-        refreshPromise = fetchAgentDetailWithAliases(queryClient, invalidatedRef, targetCompanyId);
-      } finally {
-        if (pendingMap.get(invalidatedRef) === generation) {
-          pendingMap.delete(invalidatedRef);
-        }
-      }
-      void refreshPromise.then(
-        (data) => {
-          for (const entry of activeQueriesToSeed) {
-            queryClient.setQueryData(entry.queryKey, data);
+        const pendingEntry: PendingSlugInvalidation = {
+          generation,
+          uuid: invalidatedRef,
+          companyId: known.companyId,
+        };
+        pendingMap.set(slug, pendingEntry);
+        try {
+          void queryClient.refetchQueries(
+            { predicate: (query) => targetQueries.has(query) },
+            { cancelRefetch: true },
+          );
+        } finally {
+          if (pendingMap.get(slug) === pendingEntry) {
+            pendingMap.delete(slug);
           }
-        },
-        () => {
-          // Swallow unhandled rejection; active observers handle errors if they refetch directly.
-        },
-      );
+        }
+      }
     });
   });
 }
@@ -393,14 +406,19 @@ export function fetchAgentDetailWithAliases(
     return trackedLifecycle;
   }
 
-  const pendingGen = pendingSlugInvalidationGen.get(queryClient)?.get(agentRef);
-  const sharedLifecyclePromise =
-    pendingGen !== undefined
-      ? findSameGenerationLifecycleFetch(queryClient, agentRef, companyId, pendingGen)
+  const pendingInvalidation = pendingSlugInvalidationGen.get(queryClient)?.get(agentRef);
+  const matchedPending =
+    pendingInvalidation
+    && (!companyId || !pendingInvalidation.companyId || companyId === pendingInvalidation.companyId)
+      ? pendingInvalidation
       : undefined;
+  const fetchRef = matchedPending ? matchedPending.uuid : agentRef;
+  const sharedLifecyclePromise = matchedPending
+    ? findSameGenerationLifecycleFetch(queryClient, matchedPending.uuid, companyId, matchedPending.generation)
+    : undefined;
 
   let tracked!: Promise<AgentDetail>;
-  const baseRequest = sharedLifecyclePromise ?? agentsApi.get(agentRef, companyId ?? undefined);
+  const baseRequest = sharedLifecyclePromise ?? agentsApi.get(fetchRef, companyId ?? undefined);
   const request = baseRequest.then((data) => {
     const isLatest = inFlightMap.get(key) === tracked;
     if (data.id && data.urlKey) {
