@@ -14,6 +14,7 @@ import {
   type IssueThreadInteraction,
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
+  type RequestDecisionViewInteraction,
   type RequestItemVerdictsInteraction,
   type RequestItemVerdictValue,
   type SuggestTasksInteraction,
@@ -250,6 +251,20 @@ export function AttentionInteractionResolver({
     onSuccess: invalidate,
   });
 
+  const decisionMutation = useMutation({
+    mutationFn: (input: {
+      interactionId: string;
+      decision: { value: unknown; summary: string };
+    }) => issuesApi.submitInteractionDecision(issueId, input.interactionId, input.decision),
+    onSuccess: invalidate,
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: (input: { interactionId: string }) =>
+      issuesApi.cancelInteraction(issueId, input.interactionId),
+    onSuccess: invalidate,
+  });
+
   if (!interaction && isLoading) {
     return (
       <div className="space-y-3 py-3">
@@ -300,6 +315,14 @@ export function AttentionInteractionResolver({
       onSubmitInteractionVerdicts={async (target: RequestItemVerdictsInteraction, verdicts) => {
         await confirmAction();
         await verdictsMutation.mutateAsync({ interactionId: target.id, verdicts });
+      }}
+      onSubmitInteractionDecision={async (target: RequestDecisionViewInteraction, decision) => {
+        await confirmAction();
+        await decisionMutation.mutateAsync({ interactionId: target.id, decision });
+      }}
+      onCancelInteraction={async (target) => {
+        await confirmAction();
+        await cancelMutation.mutateAsync({ interactionId: target.id });
       }}
     />
   );

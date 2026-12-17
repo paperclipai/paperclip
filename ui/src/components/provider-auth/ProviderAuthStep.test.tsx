@@ -727,4 +727,75 @@ describe("ProviderAuthStep cancellation, retry CTA, and draft invalidation", () 
     });
     expect(onDraftChanged).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps an admitted remote login active when disabled flickers back to true", () => {
+    const client = makeClient();
+    const render = (disabled: boolean) => {
+      flushSync(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <ProviderAuthStep
+              companyId="company-1"
+              adapterType="claude_local"
+              environmentId="sandbox-1"
+              canLogin
+              disabled={disabled}
+              onConnected={() => {}}
+            />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    render(true);
+    expect(mocks.loginPanel.mock.calls.at(-1)?.[0]).toMatchObject({ active: false });
+
+    render(false);
+    expect(mocks.loginPanel.mock.calls.at(-1)?.[0]).toMatchObject({ active: true });
+
+    render(true);
+    expect(mocks.loginPanel.mock.calls.at(-1)?.[0]).toMatchObject({ active: true });
+  });
+
+  it("holds a completed remote login until disabled clears before delivering onConnected", async () => {
+    const client = makeClient();
+    const onConnected = vi.fn().mockResolvedValue(undefined);
+    const render = (disabled: boolean) => {
+      flushSync(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <ProviderAuthStep
+              companyId="company-1"
+              adapterType="claude_local"
+              environmentId="sandbox-1"
+              canLogin
+              disabled={disabled}
+              onConnected={onConnected}
+            />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    render(false);
+    render(true);
+
+    const panelProps = mocks.loginPanel.mock.calls.at(-1)?.[0] as {
+      active?: boolean;
+      onConnected?: (sessionId?: string) => void;
+    };
+    expect(panelProps.active).toBe(true);
+
+    flushSync(() => panelProps.onConnected?.("session-held-1"));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(onConnected).not.toHaveBeenCalled();
+
+    render(false);
+    await vi.waitFor(() => expect(onConnected).toHaveBeenCalledTimes(1));
+    expect(onConnected).toHaveBeenCalledWith(
+      expect.objectContaining({
+        storedSessionId: "session-held-1",
+      }),
+    );
+  });
 });

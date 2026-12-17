@@ -68,6 +68,8 @@ const manifest: PaperclipPluginManifestV1 = {
     name: "Managed AI",
     description: "Managed AI models without bringing your own API key.",
     protocol: "chat",
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
     harnesses: ["opencode_local"],
   },
   entrypoints: { worker: "worker.js" },
@@ -188,8 +190,32 @@ describe("plugin AI provider shared contracts", () => {
     const entry = aiProviderPluginAppDefinition(pluginKey, manifest.aiProvider!);
     expect(entry.slug).toBe(aiProviderPluginSlug(pluginKey));
     expect(entry.slug.startsWith("ai-provider-")).toBe(true);
+    expect(entry.branding).toEqual({
+      logoUrl: "/brands/apps/paperclip.svg",
+      darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+    });
     expect(appDefinitionSchema.safeParse(entry).success).toBe(true);
     expect(appDefinitionSchema.safeParse({ ...entry, aiProvider: undefined }).success).toBe(false);
+
+    // Rejects darkLogoUrl without logoUrl and path traversal in logo URLs
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...manifest,
+        aiProvider: { ...manifest.aiProvider, logoUrl: undefined, darkLogoUrl: "/brands/apps/paperclip-dark.svg" },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...manifest,
+        aiProvider: { ...manifest.aiProvider, logoUrl: "/brands/../secret.svg", darkLogoUrl: undefined },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...manifest,
+        aiProvider: { ...manifest.aiProvider, logoUrl: "//evil.example/logo.svg", darkLogoUrl: undefined },
+      }).success,
+    ).toBe(false);
   });
 
   it("validates plugin routing, harness allowlists, and credential-free creation", () => {
@@ -250,6 +276,8 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
         slug: aiProviderPluginSlug(pluginKey),
         name: "Managed AI",
         protocol: "chat",
+        logoUrl: "/brands/apps/paperclip.svg",
+        darkLogoUrl: "/brands/apps/paperclip-dark.svg",
         harnesses: ["opencode_local"],
         available: true,
         defaultModel: "default",
@@ -265,6 +293,10 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     const appEntry = galleryRes.body.apps.find((a: { slug: string }) => a.slug === aiProviderPluginSlug(pluginKey));
     expect(appEntry).toMatchObject({
       name: "Managed AI",
+      branding: {
+        logoUrl: "/brands/apps/paperclip.svg",
+        darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+      },
       aiProvider: { pluginKey, protocol: "chat" },
       availability: { available: true },
     });

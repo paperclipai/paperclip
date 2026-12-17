@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
-  activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
+  activityLog, agentWakeupRequests, agents, approvals, authUsers, chatActions, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
 } from "@paperclipai/db";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
@@ -20,6 +20,8 @@ import {
   continueFreshInTransaction, expediteFreshContinuationChecks, freshContinuationNote, heldExecutionsAwaitingFreshContinuation, runsAwaitingSystemContinuation, nextFreshContinuationCheckAt, recordFreshContinuationCheck, FRESH_CONTINUATION_PENDING_BOUND_MS, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS,
 } from "./fresh-continuation-fallback.js";
 import { heartbeatService } from "./heartbeat.js";
+import { logger } from "../middleware/logger.js";
+import { seedGitHubReviewWait } from "../__tests__/helpers/github-review-wait.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { currentProcessSpaceHash, observedProcessStartedAt } from "./controller-process-identity.js";
 import { executionControlSchedule } from "./execution-control-work.js";
@@ -184,6 +186,28 @@ suite("fresh-continuation fallback", () => {
   // task's next run then ended in a restart, and Paperclip recorded its fresh
   // continuation, but the older run's lost-files hold withheld that
   // continuation: no run and no Retry for days.
+  it.each(["issued", "failed"] as const)("names the reason while saved chat input (%s) holds a continuation", async status => {
+    const chat = await seedGitHubReviewWait(db, { companyId, agentId });
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted" });
+    await settleUnrecoverableExecutions(db);
+    const id = randomUUID();
+    await db.insert(chatActions).values({ id, companyId, endpointId: chat.endpointId, conversationId: chat.conversationId, kind: "inbound_wakeup",
+      providerActionId: id, status, payload: { issueId: f.issueId, agentId, sessionGeneration: 1, text: "private message" } });
+    const warn = vi.spyOn(logger, "warn");
+    onTestFinished(() => warn.mockRestore());
+    await occupySlot();
+    await deliver();
+    expect(await successors(f.runId)).toHaveLength(0);
+    const refusals = warn.mock.calls.filter(([, message]) => message === "Reconciled execution continuation remains pending for retry");
+    expect(refusals[0]?.[0]).toEqual({ recoveryActionId: expect.any(String), issueId: f.issueId, refusalType: "HttpError",
+      refusalCode: "chat_inbound_wakeup_unadmitted" });
+    expect(JSON.stringify(refusals)).not.toContain("private message");
+    await db.update(chatActions).set({ status: "processed" }).where(eq(chatActions.id, id));
+    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt'` });
+    await deliver();
+    expect(await successors(f.runId)).toHaveLength(1);
+  });
+
   it("delivers a newer run's continuation past an older run's lost-files hold", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked",
       error: "native_interruption_deadline_exceeded" });
