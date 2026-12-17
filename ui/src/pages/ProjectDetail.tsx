@@ -521,6 +521,11 @@ export function ProjectDetail() {
   });
   // A failed load keeps the tab so its Retry stays reachable.
   const showWorkspacesTab = workspaceTabRoute === "show" || workspaceTabRoute === "error";
+  // The tab bar keeps the tab while requests load once the project already proves it
+  // belongs (primary workspace or loaded summaries), so the selected tab does not vanish.
+  const showWorkspacesTabInBar =
+    showWorkspacesTab ||
+    (workspaceTabRoute === "pending" && isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0));
 
   useEffect(() => {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
@@ -958,7 +963,7 @@ export function ProjectDetail() {
           items={[
             { value: "list", label: "Tasks" },
             ...(project.managedByPlugin ? [{ value: "plugin-operations", label: "Plugin operations" }] : []),
-            ...(showWorkspacesTab ? [{ value: "workspaces", label: "Workspaces" }] : []),
+            ...(showWorkspacesTabInBar ? [{ value: "workspaces", label: "Workspaces" }] : []),
             { value: "configuration", label: "Configuration" },
             { value: "budget", label: "Budget" },
             ...pluginTabItems.map((item) => ({ value: item.value, label: item.label })),

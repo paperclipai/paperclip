@@ -941,4 +941,172 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(3);
     });
   });
+
+  it("keeps the selected Workspaces tab in the tab bar while its requests load on a project with a primary workspace", async () => {
+    const project = makeProject();
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(project);
+    api.listExecutionWorkspaceSummaries.mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    });
+    const tabLabels = Array.from(container.querySelectorAll("button, [role='tab']")).map((el) => el.textContent?.trim());
+    expect(tabLabels).toContain("Workspaces");
+    expect(container.querySelector("[data-navigate]")).toBeNull();
+    expect(container.querySelector("[data-project-workspaces]")).toBeNull();
+  });
+
+  it("selects full-record ids from thousands of skipped summaries and linked tasks in O(N), without repeating selection on an unchanged render", async () => {
+    const project = makeProject();
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(project);
+
+    const SHARED_COUNT = 5_000;
+    // Each summary's mode is read at most once per pass (linked tasks, then unlinked).
+    const MODE_READ_LIMIT = 2 * (SHARED_COUNT + 2);
+    let modeReads = 0;
+    const track = <T extends object>(summary: T): T =>
+      new Proxy(summary, {
+        get(target, prop, receiver) {
+          if (prop === "mode") {
+            modeReads += 1;
+            if (modeReads > MODE_READ_LIMIT) throw new Error(`selection read mode ${modeReads} times`);
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    const lastUsedAt = new Date("2026-04-02T00:00:00.000Z");
+    const summaries = [
+      ...Array.from({ length: SHARED_COUNT }, (_, index) => ({
+        id: `exec-shared-${index}`,
+        projectWorkspaceId: "workspace-primary",
+        mode: "shared_workspace" as const,
+        name: `shared-${index}`,
+        status: "active" as const,
+        cwd: "/tmp/platform-core",
+        branchName: null,
+        lastUsedAt,
+      })),
+      {
+        id: "exec-isolated-linked",
+        projectWorkspaceId: "workspace-primary",
+        mode: "isolated_workspace" as const,
+        name: "isolated-linked",
+        status: "active" as const,
+        cwd: "/workspace/wt-linked",
+        branchName: "feat/linked",
+        lastUsedAt,
+      },
+      {
+        id: "exec-isolated-unlinked",
+        projectWorkspaceId: null,
+        mode: "isolated_workspace" as const,
+        name: "isolated-unlinked",
+        status: "active" as const,
+        cwd: "/workspace/wt-unlinked",
+        branchName: "feat/unlinked",
+        lastUsedAt,
+      },
+    ].map(track);
+    const issues = [
+      ...Array.from({ length: SHARED_COUNT }, (_, index) =>
+        createIssue({
+          id: `issue-shared-${index}`,
+          companyId: COMPANY_ID,
+          projectId: PROJECT_ID,
+          projectWorkspaceId: "workspace-primary",
+          executionWorkspaceId: `exec-shared-${index}`,
+        }),
+      ),
+      createIssue({
+        id: "issue-isolated-linked",
+        companyId: COMPANY_ID,
+        projectId: PROJECT_ID,
+        projectWorkspaceId: "workspace-primary",
+        executionWorkspaceId: "exec-isolated-linked",
+      }),
+    ];
+    const fullRecord = (id: string, mode: ExecutionWorkspace["mode"], projectWorkspaceId: string | null): ExecutionWorkspace => ({
+      id,
+      companyId: COMPANY_ID,
+      projectId: PROJECT_ID,
+      projectWorkspaceId,
+      mode,
+      strategyType: "git_worktree",
+      name: id,
+      status: "active",
+      deliveryState: "unknown",
+      cwd: `/workspace/${id}`,
+      repoUrl: null,
+      baseRef: null,
+      branchName: `feat/${id}`,
+      providerType: "local_fs",
+      providerRef: null,
+      sourceIssueId: null,
+      derivedFromExecutionWorkspaceId: null,
+      lastUsedAt,
+      openedAt: lastUsedAt,
+      closedAt: null,
+      cleanupEligibleAt: null,
+      cleanupReason: null,
+      config: null,
+      metadata: null,
+      runtimeServices: [],
+      createdAt: lastUsedAt,
+      updatedAt: lastUsedAt,
+    });
+    api.listExecutionWorkspaceSummaries.mockResolvedValue(summaries);
+    api.listAllIssues.mockResolvedValue(issues);
+    api.listExecutionWorkspacesByIds.mockResolvedValue([
+      fullRecord("exec-isolated-linked", "isolated_workspace", "workspace-primary"),
+      fullRecord("exec-isolated-unlinked", "isolated_workspace", null),
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("exec-isolated-unlinked");
+    });
+
+    // Only the two shown ids are fetched in full; the 5,000 shared records are skipped.
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledWith(
+      COMPANY_ID,
+      ["exec-isolated-linked", "exec-isolated-unlinked"],
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    const readsAfterSelection = modeReads;
+    expect(readsAfterSelection).toBeGreaterThanOrEqual(SHARED_COUNT);
+    expect(readsAfterSelection).toBeLessThanOrEqual(MODE_READ_LIMIT);
+
+    // An unchanged render hits the memo and does not repeat the selection.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    expect(modeReads).toBe(readsAfterSelection);
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
+  });
 });
