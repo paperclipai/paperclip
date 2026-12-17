@@ -184,6 +184,12 @@ export interface InstanceExperimentalSettings {
    */
   enableWorktreeRunExecution: boolean;
   /**
+   * Allow agents to attach sandboxed interactive HTML/JS review and decision
+   * surfaces (`request_decision_view`) to task decisions. Agents only receive
+   * the decision view tool when enabled.
+   */
+  enableInteractiveDecisionViews: boolean;
+  /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.
    */

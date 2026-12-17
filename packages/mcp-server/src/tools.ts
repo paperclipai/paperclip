@@ -279,8 +279,20 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
   };
 }
 
-export function createToolDefinitions(client: PaperclipApiClient): ToolDefinition[] {
-  return [
+export interface CreateToolDefinitionsOptions {
+  /**
+   * When true, exposes the experimental `paperclipRequestDecisionView` tool.
+   * Defaults to false so agents do not receive the tool unless the instance's
+   * `enableInteractiveDecisionViews` experimental flag is turned on.
+   */
+  enableInteractiveDecisionViews?: boolean;
+}
+
+export function createToolDefinitions(
+  client: PaperclipApiClient,
+  options: CreateToolDefinitionsOptions = {},
+): ToolDefinition[] {
+  const allTools: ToolDefinition[] = [
     makeTool(
       "connections_search",
       CONNECTIONS_SEARCH_TOOL_DESCRIPTION,
@@ -712,4 +724,7 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
       },
     ),
   ];
+  return options.enableInteractiveDecisionViews === true
+    ? allTools
+    : allTools.filter((tool) => tool.name !== "paperclipRequestDecisionView");
 }

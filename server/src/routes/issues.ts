@@ -19745,6 +19745,12 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      if (req.body.kind === "request_decision_view") {
+        const experimental = await instanceSettings.getExperimental();
+        if (experimental.enableInteractiveDecisionViews !== true) {
+          throw notFound("Interactive decision views are not enabled");
+        }
+      }
       if (req.actor.type === "agent") {
         if (
           !(await assertAgentIssueMutationAllowed(req, res, issue, {
