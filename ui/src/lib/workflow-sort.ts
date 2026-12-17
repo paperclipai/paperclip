@@ -8,7 +8,7 @@ export type WorkflowSortIssue = {
 
 // Orders siblings so that blocker chains stay contiguous (predecessor emitted
 // immediately before its successor) when the graph is linear enough to allow
-// it. Branches and successors with pending blockers stop the chain walk and send
+// it. Branches, merges, and cross-parent blockers stop the chain walk and send
 // control back to the ready queue, where creation order (then id) breaks ties.
 //
 // Blockers whose id is absent from the input are treated as absent for
@@ -81,7 +81,6 @@ export function workflowSort<T extends WorkflowSortIssue>(issues: T[]): T[] {
       inDegree.set(succId, remaining);
       if (remaining === 0) {
         const succ = byId.get(succId);
-        // A sole successor continues the chain immediately. Keep it out of the ready queue.
         if (ids.length === 1) return succ;
         if (succ) insertReady(succ);
       }

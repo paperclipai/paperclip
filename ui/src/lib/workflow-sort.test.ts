@@ -90,7 +90,6 @@ describe("workflowSort", () => {
 
     reads = 0;
     const out = workflowSort([...roots, ...children]);
-    // Allow sorting and graph bookkeeping, but not a triangular scan of the roots.
     expect(reads).toBeLessThan(count * 50);
     expect(orderedIds(out)).toEqual(expected);
   });
