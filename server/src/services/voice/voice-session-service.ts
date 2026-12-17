@@ -65,7 +65,7 @@ export function voiceSessionService(db: Db, options: {
       return session;
     });
   }
-  async function start(input: { companyId: string; endpointId: string; issueId?: string; newConversation?: boolean; caller: VoiceCaller; idempotencyKey: string; maxDurationSeconds: number; mode?: "outbound_phone" | "inbound_phone"; phoneNumber?: string; openingMessage?: string; providerSessionId?: string; toolToken?: string }): Promise<{ session: VoiceSession; media?: VoiceSessionMedia }> {
+  async function start(input: { companyId: string; endpointId: string; issueId?: string; newConversation?: boolean; caller: VoiceCaller; idempotencyKey: string; maxDurationSeconds: number; mode?: "outbound_phone" | "inbound_phone"; phoneNumber?: string; openingMessage?: string; providerSessionId?: string; toolToken?: string; webhookBounded?: boolean }): Promise<{ session: VoiceSession; media?: VoiceSessionMedia }> {
     const safeOpeningMessage = safeOutboundOpeningMessage(input.openingMessage);
     const endpoint = await endpointFor(input.companyId, input.endpointId);
     const requestFingerprint = createHash("sha256").update(JSON.stringify({ endpointId: input.endpointId, issueId: input.issueId ?? null, maxDurationSeconds: input.maxDurationSeconds, ...(input.mode ? { mode: input.mode, phoneNumber: input.phoneNumber, providerSessionId: input.providerSessionId } : {}), ...(safeOpeningMessage ? { openingMessage: safeOpeningMessage } : {}), ...(input.newConversation ? { newConversation: true } : {}) })).digest("hex");

@@ -36,7 +36,7 @@ export function voiceInboundService(db: Db, options: {
   allowLocalBoard: boolean;
   credentials(endpoint: Endpoint, expectedFingerprint?: string): Promise<Record<string, string>>;
   provider?: typeof createSpekoProvider;
-  start(input: { companyId: string; endpointId: string; issueId?: string; caller: VoiceCaller; idempotencyKey: string; maxDurationSeconds: number; mode: "inbound_phone"; providerSessionId: string; toolToken: string }): Promise<{session: VoiceSession}>;
+  start(input: { companyId: string; endpointId: string; issueId?: string; caller: VoiceCaller; idempotencyKey: string; maxDurationSeconds: number; mode: "inbound_phone"; providerSessionId: string; toolToken: string; webhookBounded?: boolean }): Promise<{session: VoiceSession}>;
   voicePrompt: string;
   lowTrustVoicePrompt: string;
 }) {
@@ -276,6 +276,7 @@ export function voiceInboundService(db: Db, options: {
         return {
           kind: "materialize_allowlisted" as const,
           admissionId: call.id,
+          approvalCode: call.approvalCode,
           caller: {
             id: call.approvedByUserId,
             authority: call.callerAuthority as VoiceCaller["authority"],
@@ -308,7 +309,17 @@ export function voiceInboundService(db: Db, options: {
         return { kind: "response" as const, body: {sessionId: bound.sessionId} };
       }
       // No instructions, question answers, tasks or comments are accepted here.
-      return { kind: "response" as const, body: {authorization: call.state, status: "unavailable", updates: [], cursor: 0, requestAccepted: false} };
+      return {
+        kind: "response" as const,
+        body: {
+          authorization: call.state,
+          status: "unavailable",
+          updates: [],
+          cursor: 0,
+          requestAccepted: false,
+          ...(call.state === "awaiting_approval" ? { approvalCode: call.approvalCode } : {}),
+        },
+      };
     });
     if (decision.kind === "response") return decision.body;
     try {
@@ -322,6 +333,7 @@ export function voiceInboundService(db: Db, options: {
         mode: "inbound_phone",
         providerSessionId: decision.providerSessionId,
         toolToken: capability,
+        webhookBounded: true,
       });
       void db.insert(activityLog).values({
         companyId: row.companyId,
@@ -334,6 +346,12 @@ export function voiceInboundService(db: Db, options: {
       }).catch(err => logger.warn({ err, admissionId: decision.admissionId }, "Failed to log allowlist approval activity"));
       return { sessionId: result.session.id };
     } catch (error) {
+      const pgCode =
+        (error as { code?: string; cause?: { code?: string } } | null)?.code ??
+        (error as { cause?: { code?: string } } | null)?.cause?.code;
+      if (pgCode === "55P03" || pgCode === "57014") {
+        throw new HttpError(503, "Voice call is temporarily busy; please retry");
+      }
       logger.warn({ err: error, companyId: row.companyId, endpointId: row.id, admissionId: decision.admissionId }, "Allowlisted incoming call could not materialize session; falling back to standard admission");
       const [line] = await db.select({ guestIntake: chatVoicePhoneLines.guestIntake }).from(chatVoicePhoneLines).where(and(eq(chatVoicePhoneLines.companyId, row.companyId), eq(chatVoicePhoneLines.endpointId, row.id), eq(chatVoicePhoneLines.enabled, true)));
       const guestIntake = Boolean(line?.guestIntake);
@@ -348,7 +366,19 @@ export function voiceInboundService(db: Db, options: {
           updatedAt: new Date(),
         }).where(and(eq(chatVoiceInboundCalls.id, decision.admissionId), eq(chatVoiceInboundCalls.state, "approving")));
       });
-      return { authorization: fallbackState, status: "unavailable", updates: [], cursor: 0, requestAccepted: false };
+      return {
+        authorization: fallbackState,
+        status: "unavailable",
+        updates: [],
+        cursor: 0,
+        requestAccepted: false,
+        ...(fallbackState === "awaiting_approval"
+          ? {
+              approvalCode: decision.approvalCode,
+              message: `Automatic approval is unavailable. Ask the caller to open this Speko connection in Paperclip and approve this live call with code ${decision.approvalCode.split("").join(" ")}, then repeat their request after approval.`,
+            }
+          : {}),
+      };
     }
   }
   async function list(companyId: string, endpointId: string, caller: VoiceCaller) {
