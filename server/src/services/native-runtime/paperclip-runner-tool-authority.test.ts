@@ -253,8 +253,29 @@ describe("PaperclipRunnerToolAuthority", () => {
       issueId,
       runId,
     });
-    expect(authority.definitions()).toHaveLength(71);
-    expect(authority.definitions().map(tool => tool.name)).toContain("run_paperclip_script");
+    expect(authority.definitions()).toHaveLength(70);
+    expect(authority.definitions().map(tool => tool.name)).not.toContain("run_paperclip_script");
+    await expect(
+      authority.execute({
+        tool: "run_paperclip_script",
+        callId: randomUUID(),
+        arguments: { code: "return 1;", readOnly: true },
+      }),
+    ).rejects.toMatchObject({
+      status: 403,
+      message:
+        "Code Mode is not enabled on this instance. Enable Code Mode in Experimental settings to use run_paperclip_script.",
+    });
+
+    const codeModeOn = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+      codeModeEnabled: true,
+    });
+    expect(codeModeOn.definitions()).toHaveLength(71);
+    expect(codeModeOn.definitions().map(tool => tool.name)).toContain("run_paperclip_script");
     expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
       "get_workspace", "list_workspaces", "select_workspace", "prepare_repository",
       "search_skills", "load_skill", "list_routines", "update_routine", "update_skill_details",
@@ -1016,6 +1037,7 @@ describe("PaperclipRunnerToolAuthority", () => {
 
   it("advertises context paging to reviewers without adding task or API access", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId,
+      codeModeEnabled: true,
       nativeReview: { nativeReviewInteractionId: randomUUID(), nativeReviewDecisionId: randomUUID() } });
     const definitions = authority.definitions();
     expect(definitions.find(tool => tool.name === "get_task_context")).toMatchObject({
@@ -3383,6 +3405,7 @@ describe("PaperclipRunnerToolAuthority", () => {
         agentId: scriptAgentId,
         issueId: scriptIssueId,
         runId: scriptRunId,
+        codeModeEnabled: true,
         apiUrl: `http://127.0.0.1:${address.port}`,
         assignedMcpTools,
         connectorAssignments,
@@ -3390,10 +3413,35 @@ describe("PaperclipRunnerToolAuthority", () => {
 
       for (const workMode of ["standard", "planning", "ask"] as const) {
         expect(
+          new PaperclipRunnerToolAuthority(db, { ...baseBinding, codeModeEnabled: false, workMode })
+            .definitions()
+            .some((tool) => tool.name === "run_paperclip_script"),
+        ).toBe(false);
+        expect(
           new PaperclipRunnerToolAuthority(db, { ...baseBinding, workMode })
             .definitions()
             .some((tool) => tool.name === "run_paperclip_script"),
         ).toBe(true);
+      }
+      const codeModeOffAuthority = new PaperclipRunnerToolAuthority(db, {
+        ...baseBinding,
+        codeModeEnabled: false,
+      });
+      for (const badOrReadCall of [
+        { tool: "run_paperclip_script", callId: "code-mode-off-ro", arguments: { code: "return 1;", readOnly: true } },
+        { tool: "run_paperclip_script", callId: "code-mode-off-write", arguments: { code: "return 1;" } },
+        { tool: "run_paperclip_script", callId: "code-mode-off-invalid", arguments: {} },
+      ]) {
+        await expect(codeModeOffAuthority.execute(badOrReadCall)).rejects.toMatchObject({
+          status: 403,
+          message:
+            "Code Mode is not enabled on this instance. Enable Code Mode in Experimental settings to use run_paperclip_script.",
+        });
+        await expect(codeModeOffAuthority.recover(badOrReadCall)).rejects.toMatchObject({
+          status: 403,
+          message:
+            "Code Mode is not enabled on this instance. Enable Code Mode in Experimental settings to use run_paperclip_script.",
+        });
       }
       const museAuthority = new PaperclipRunnerToolAuthority(db, { ...baseBinding, museRuntime: true });
       expect(museAuthority.definitions().some((tool) => tool.name === "run_paperclip_script")).toBe(false);
@@ -3471,6 +3519,26 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(replayExecute).toEqual(firstResult);
       expect(await authority.recover(happyCall)).toEqual({ result: firstResult });
       expect(await authority.recover({ ...happyCall, callId: "other-retry-call-id" })).toEqual({ result: firstResult });
+      // When Code Mode is later turned off, recover() still settles already-completed receipts
+      // from an earlier enabled turn, while refusing unstarted calls with 403 Forbidden.
+      expect(await codeModeOffAuthority.execute(happyCall)).toEqual(firstResult);
+      expect(await codeModeOffAuthority.execute({ ...happyCall, callId: "other-retry-call-id" })).toEqual(firstResult);
+      await expect(
+        codeModeOffAuthority.execute({
+          tool: "run_paperclip_script",
+          callId: "code-mode-off-unstarted-execute",
+          arguments: { code: "return 1;", readOnly: true },
+        }),
+      ).rejects.toMatchObject({ status: 403 });
+      expect(await codeModeOffAuthority.recover(happyCall)).toEqual({ result: firstResult });
+      expect(await codeModeOffAuthority.recover({ ...happyCall, callId: "other-retry-call-id" })).toEqual({ result: firstResult });
+      await expect(
+        codeModeOffAuthority.recover({
+          tool: "run_paperclip_script",
+          callId: "code-mode-off-unstarted-recovery",
+          arguments: { code: "return 1;", readOnly: true },
+        }),
+      ).rejects.toMatchObject({ status: 403 });
       await expect(
         authority.execute({
           ...happyCall,
