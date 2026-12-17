@@ -4546,6 +4546,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   } | null = null;
   #checkpointProviderIdentityConfirmed = false;
   #turnId = "";
+  #openProviderTurn: { turnId: string; sourceSeq: number } | null = null;
+  #sessionResumedSourceSeq = 0;
+  #restoredControllerSeq = 0;
   readonly #deliveredProviderTurnStarts = new Set<string>();
   #turnStartResponsePending = false;
   #turnStartResponseSettled: Promise<void> = Promise.resolve();
@@ -7652,6 +7655,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         : {}),
       connectionLeaseTtlMs: 60 * 60 * 1_000,
     });
+    this.#restoredControllerSeq = core.store.state.commands.at(-1)?.controllerSeq ?? 0;
     this.#core = core;
     this.#followCommittedEvents(core);
     if (this.options.adoptExistingRunner) {
@@ -8377,6 +8381,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#turnId = start.turnId;
     if (this.#deliveredProviderTurnStarts.has(start.turnId)) return;
     this.#deliveredProviderTurnStarts.add(start.turnId);
+    this.#openProviderTurn = { turnId: start.turnId, sourceSeq };
     this.#queue.push({ method: "turn/started", params: rehydrateRunnerdTurnNotification(start.payload, this.#threadId, start.turnId, "turn/started") });
   }
 
@@ -8944,7 +8949,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         firstCommittedEventAfter(events, this.#eventSourceSeq);
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
-        return this.#deferredTurnStartEvents.length > 0 ? "held" : "none";
+        if (this.#deferredTurnStartEvents.length > 0) return "held";
+        this.#settleStoppedProviderTurn(core);
+        return "none";
       }
       const fromDeferredQueue = deferredEvent !== undefined;
       if (!fromDeferredQueue && event.sourceSeq > this.#eventSourceSeq + 1) {
@@ -9274,11 +9281,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (typeof providerTurnId === "string" && providerTurnId.length > 0) {
             this.#turnId = providerTurnId;
             this.#deliveredProviderTurnStarts.add(providerTurnId);
+            this.#openProviderTurn = { turnId: providerTurnId, sourceSeq: event.sourceSeq };
             if (this.#turnStartResponsePending) {
               this.#observedTurnStartEpoch = this.#turnStartResponseEpoch;
             }
           }
         }
+        if (method === "turn/completed") this.#openProviderTurn = null;
         this.#queue.push({
           method,
           params,
@@ -9334,6 +9343,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
+  #settleStoppedProviderTurn(core: DurablePrpControlPlane): void {
+    const open = this.#openProviderTurn;
+    if (open === null || open.turnId !== this.#turnId || this.#turnStartResponsePending
+      || this.#sessionResumedSourceSeq <= open.sourceSeq) return;
+    const { commands, committedEvents, identity } = core.store.state;
+    const terminal = runnerdStoppedTurnTerminal(
+      commands.filter(command => command.controllerSeq <= this.#restoredControllerSeq), open.turnId, committedEvents, identity.runId);
+    if (terminal === null) return;
+    this.#openProviderTurn = null;
+    this.#queue.push({ method: "turn/completed", params: {
+      threadId: this.#threadId, turnId: open.turnId, turn: { id: open.turnId, items: [], ...terminal },
+    } });
+  }
+
   #applyProviderIdentityEvent(event: DurableRecoveryCommittedEvent): void {
     if (
       event.eventType !== "harness.ready" &&
@@ -9343,6 +9366,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return;
     }
     this.#providerIdentityEventType = event.eventType;
+    if (event.eventType === "session.resumed") this.#sessionResumedSourceSeq = event.sourceSeq;
     const started = record(record(event.envelope.payload).payload);
     const runtimeIdentity = record(started.runtimeIdentity);
     const descriptor = record(started.providerDescriptor);
