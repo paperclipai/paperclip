@@ -136,19 +136,27 @@ export function useRecordActivityItems(
   // Only when the batch request fails with a retryable server error (e.g. 503),
   // expose active per-record query entries so TaskChatRecordActivityCard's
   // per-record Retry (`refetchQueries(detail(companyId, recordId))`) re-runs
-  // the single coalesced batch request. On initial mount for a given failure
-  // timestamp, they replay the existing error with 0 network calls.
+  // the single coalesced batch request immediately. Entries whose detail cache
+  // is empty skip only their automatic initial-mount fetch; entries with a
+  // prefilled detail cache do not auto-fetch on mount (`staleTime: Infinity` +
+  // `refetchOnMount: false`), so their first explicit Retry calls `batchQuery.refetch()`.
   const isRetryableBatchError = Boolean(
     companyId && batchQuery.error && !isRedactedError(batchQuery.error),
   );
-  const retryMountStateRef = useRef<{ errorAt: number; seen: Set<string> }>({
+  const retryMountStateRef = useRef<{ errorAt: number; skipMountIds: Set<string> }>({
     errorAt: 0,
-    seen: new Set(),
+    skipMountIds: new Set(),
   });
   if (isRetryableBatchError && retryMountStateRef.current.errorAt !== batchQuery.errorUpdatedAt) {
+    const skipMountIds = new Set<string>();
+    for (const recordId of recordIds) {
+      if (queryClient.getQueryData(queryKeys.records.detail(companyId!, recordId)) === undefined) {
+        skipMountIds.add(recordId);
+      }
+    }
     retryMountStateRef.current = {
       errorAt: batchQuery.errorUpdatedAt,
-      seen: new Set(),
+      skipMountIds,
     };
   }
 
@@ -159,8 +167,7 @@ export function useRecordActivityItems(
             queryKey: queryKeys.records.detail(companyId!, recordId),
             queryFn: async () => {
               const state = retryMountStateRef.current;
-              if (!state.seen.has(recordId)) {
-                state.seen.add(recordId);
+              if (state.skipMountIds.delete(recordId)) {
                 throw batchQuery.error;
               }
               const refetched = await batchQuery.refetch();
@@ -171,6 +178,7 @@ export function useRecordActivityItems(
               }
               return match;
             },
+            staleTime: Infinity,
             refetchOnMount: false,
             refetchOnWindowFocus: false,
             refetchOnReconnect: false,

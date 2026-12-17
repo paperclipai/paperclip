@@ -764,9 +764,10 @@ describeEmbeddedPostgres("records-query SQL fast path", () => {
     ]);
 
     // Ensure records & databases were queried in bulk, not N+1 per record.
-    const recordSelectQueries = ownerQueries.filter((q) =>
-      /\bfrom\s+"records"\b/i.test(q.query) && !/\bcount\(\*\)/i.test(q.query),
+    const recordSelectQueries = ownerQueries.filter(
+      (q) => /\bfrom\s+"records"(?=\s|$)/i.test(q.query) && !/\bcount\(\*\)/i.test(q.query),
     );
+    expect(recordSelectQueries.length).toBeGreaterThan(0);
     expect(recordSelectQueries.length).toBeLessThanOrEqual(2);
 
     // 2) includeArchived: false omits archived records as missing (matching GET /records/:id 404).
@@ -821,6 +822,58 @@ describeEmbeddedPostgres("records-query SQL fast path", () => {
     );
     expect(restrictedExplicitDb.databases).toEqual([]);
     expect(restrictedExplicitDb.redactedDatabaseIds).toEqual([targetsDatabaseId]);
+
+    // 4) Archived database parity: active records in an archived database are
+    //    missing when includeArchived=false, returned when includeArchived=true,
+    //    and archived database details are never returned (matching getDatabase).
+    const [archivedDb] = await db
+      .insert(recordDatabases)
+      .values({
+        companyId,
+        path: `archived-batch-db-${randomUUID().slice(0, 6)}`,
+        name: "Archived Batch DB",
+        accessMode: "company_open",
+        archivedAt: new Date(),
+      })
+      .returning();
+    const [recordInArchivedDb] = await db
+      .insert(records)
+      .values({
+        companyId,
+        databaseId: archivedDb!.id,
+        title: "Active Row In Archived DB",
+        values: {},
+      })
+      .returning();
+
+    const archivedDbExcluded = await batchHydrateRecords(
+      db,
+      companyId,
+      {
+        recordIds: [recordInArchivedDb!.id],
+        databaseIds: [archivedDb!.id],
+        includeArchived: false,
+      },
+      actor,
+    );
+    expect(archivedDbExcluded.records).toEqual([]);
+    expect(archivedDbExcluded.missingRecordIds).toEqual([recordInArchivedDb!.id]);
+    expect(archivedDbExcluded.databases).toEqual([]);
+    expect(archivedDbExcluded.missingDatabaseIds).toEqual([archivedDb!.id]);
+
+    const archivedDbIncluded = await batchHydrateRecords(
+      db,
+      companyId,
+      {
+        recordIds: [recordInArchivedDb!.id],
+        databaseIds: [archivedDb!.id],
+        includeArchived: true,
+      },
+      actor,
+    );
+    expect(archivedDbIncluded.records.map((r) => r.id)).toEqual([recordInArchivedDb!.id]);
+    expect(archivedDbIncluded.databases).toEqual([]);
+    expect(archivedDbIncluded.missingDatabaseIds).toEqual([archivedDb!.id]);
   });
 
   it("POST /companies/:companyId/records/batch-hydrate enforces company access, validation bounds, and returns batched payload", async () => {

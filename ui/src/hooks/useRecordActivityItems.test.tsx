@@ -603,6 +603,63 @@ describe("useRecordActivityItems", () => {
     }
   });
 
+  it("retries the batch immediately on the first click even when the detail cache was prefilled", async () => {
+    const recordId = "rec-prefilled-err";
+    const event = makeEvent("evt-prefilled-err", recordId, 100);
+    let failTemp = true;
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async () => {
+      if (failTemp) {
+        throw new ApiError("Service Unavailable", 503, { error: "Service Unavailable" });
+      }
+      return makeBatchResponse({
+        records: [makeRecord(recordId, "Fresh After Retry")],
+        databases: [DATABASE],
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Pre-populate the individual detail cache before the batch request fails.
+    queryClient.setQueryData(
+      queryKeys.records.detail(COMPANY_ID, recordId),
+      makeRecord(recordId, "Stale Prefilled Record"),
+    );
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([event], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(1);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+
+    failTemp = false;
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.records.detail(COMPANY_ID, recordId),
+      });
+    });
+    await flushMicrotasks(10);
+
+    // Recovered on the very first Retry click with 1 additional batchHydrate call.
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(2);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+    if (latestItems[0]?.presentation.variant === "single") {
+      expect(latestItems[0].presentation.record.title).toBe("Fresh After Retry");
+    }
+  });
+
   it("keeps earlier run bursts visible as receipt summaries when later runs exceed the 40-record fetch cap", async () => {
     const earlierEvent: ActivityEvent = {
       ...makeEvent("evt-early-1", "rec-early-1", 0),

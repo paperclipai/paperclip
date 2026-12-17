@@ -72,7 +72,9 @@ export async function batchHydrateRecords(
   const recordWhere = [
     eq(records.companyId, companyId),
     inArray(records.id, uniqueRecordIds),
-    ...(input.includeArchived ? [] : [isNull(records.archivedAt)]),
+    ...(input.includeArchived
+      ? []
+      : [isNull(records.archivedAt), isNull(recordDatabases.archivedAt)]),
   ];
 
   const [foundRecordEntries, explicitDbRows] = await Promise.all([
@@ -94,6 +96,7 @@ export async function batchHydrateRecords(
             and(
               eq(recordDatabases.companyId, companyId),
               inArray(recordDatabases.id, uniqueDatabaseIds),
+              isNull(recordDatabases.archivedAt),
             ),
           )
       : Promise.resolve([]),
@@ -141,7 +144,8 @@ export async function batchHydrateRecords(
   const readableRecordRows: CompanyRecordRow[] = [];
   const redactedRecordIds: string[] = [];
   const missingRecordIds: string[] = [];
-  const readableDbIdSet = new Set<string>();
+  const hydrationDbIdSet = new Set<string>();
+  const returnedDbIdSet = new Set<string>();
 
   for (const recordId of uniqueRecordIds) {
     const row = recordById.get(recordId);
@@ -155,13 +159,18 @@ export async function batchHydrateRecords(
       continue;
     }
     readableRecordRows.push(row);
-    readableDbIdSet.add(row.databaseId);
+    hydrationDbIdSet.add(row.databaseId);
+    // Match getDatabase: never return archived database details in `databases`.
+    if (dbRowById.get(row.databaseId)?.archivedAt === null) {
+      returnedDbIdSet.add(row.databaseId);
+    }
   }
 
   const redactedDatabaseIds: string[] = [];
   const missingDatabaseIds: string[] = [];
   for (const dbId of uniqueDatabaseIds) {
-    if (!dbRowById.has(dbId)) {
+    const dbRow = dbRowById.get(dbId);
+    if (!dbRow || dbRow.archivedAt !== null) {
       missingDatabaseIds.push(dbId);
       continue;
     }
@@ -170,11 +179,13 @@ export async function batchHydrateRecords(
       redactedDatabaseIds.push(dbId);
       continue;
     }
-    readableDbIdSet.add(dbId);
+    hydrationDbIdSet.add(dbId);
+    returnedDbIdSet.add(dbId);
   }
 
-  const readableDbIds = Array.from(readableDbIdSet);
-  if (readableDbIds.length === 0) {
+  const hydrationDbIds = Array.from(hydrationDbIdSet);
+  const returnedDbIds = Array.from(returnedDbIdSet);
+  if (hydrationDbIds.length === 0) {
     return {
       records: [],
       redactedRecordIds,
@@ -201,35 +212,39 @@ export async function batchHydrateRecords(
       .where(
         and(
           eq(recordColumns.companyId, companyId),
-          inArray(recordColumns.databaseId, readableDbIds),
+          inArray(recordColumns.databaseId, hydrationDbIds),
           isNull(recordColumns.archivedAt),
         ),
       )
       .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt)),
-    db
-      .select()
-      .from(recordViews)
-      .where(
-        and(
-          eq(recordViews.companyId, companyId),
-          inArray(recordViews.databaseId, readableDbIds),
-        ),
-      )
-      .orderBy(asc(recordViews.position), asc(recordViews.createdAt)),
-    db
-      .select({
-        databaseId: records.databaseId,
-        cnt: sql<number>`count(*)::int`,
-      })
-      .from(records)
-      .where(
-        and(
-          eq(records.companyId, companyId),
-          inArray(records.databaseId, readableDbIds),
-          isNull(records.archivedAt),
-        ),
-      )
-      .groupBy(records.databaseId),
+    returnedDbIds.length > 0
+      ? db
+          .select()
+          .from(recordViews)
+          .where(
+            and(
+              eq(recordViews.companyId, companyId),
+              inArray(recordViews.databaseId, returnedDbIds),
+            ),
+          )
+          .orderBy(asc(recordViews.position), asc(recordViews.createdAt))
+      : Promise.resolve([]),
+    returnedDbIds.length > 0
+      ? db
+          .select({
+            databaseId: records.databaseId,
+            cnt: sql<number>`count(*)::int`,
+          })
+          .from(records)
+          .where(
+            and(
+              eq(records.companyId, companyId),
+              inArray(records.databaseId, returnedDbIds),
+              isNull(records.archivedAt),
+            ),
+          )
+          .groupBy(records.databaseId)
+      : Promise.resolve([]),
     documentIds.length > 0
       ? db
           .select({
@@ -395,7 +410,7 @@ export async function batchHydrateRecords(
     if (detail) hydratedRecords.push(detail);
   }
 
-  const hydratedDatabases: RecordDatabaseDetail[] = readableDbIds.map((dbId) => {
+  const hydratedDatabases: RecordDatabaseDetail[] = returnedDbIds.map((dbId) => {
     const databaseRow = dbRowById.get(dbId)!;
     const activeColRows = rawColsByDbId.get(dbId) ?? [];
     const enrichedActive = enrichedColsByDbId.get(dbId) ?? [];
