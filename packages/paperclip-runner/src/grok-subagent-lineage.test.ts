@@ -451,6 +451,96 @@ describe("Grok subagent lineage", () => {
     expect(valid(final[1]!).ok).toBe(true);
   });
 
+  it("settles a background subagent across separate turns when the tracker is session-scoped", () => {
+    const track = createGrokSubagentLineageTracker<AcpRuntimeEventShape>();
+    const mapTurn = (turnId: string) => {
+      const normalize = createAcpxToolEventNormalizer<AcpRuntimeEventShape>();
+      return (event: AcpRuntimeEventShape) =>
+        canonicalProviderEventsFromAcpxRuntimeEvent(track(normalize(event)), "fallback", turnId);
+    };
+
+    // Turn 1 spawns a background subagent and finishes while it is still running.
+    const turn1 = mapTurn("turn-1");
+    turn1({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-bg-cross-turn",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: { subagent_type: "explore", description: "Cross-turn task", background: true },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
+    });
+    const launched = turn1({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-bg-cross-turn",
+      status: "completed",
+      rawOutput: {
+        type: "Text",
+        text: "Subagent started in background.\nsubagent_id: sub-cross-turn\ntype: explore",
+      },
+    });
+    expect(launched[0]).toMatchObject({ eventType: "delegation.updated", payload: { status: "running" } });
+
+    // Turn 2 (with a fresh tool normalizer, same session tracker) waits and settles it.
+    const turn2 = mapTurn("turn-2");
+    turn2({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-wait-turn2",
+      title: "get_command_or_subagent_output",
+      status: "pending",
+      rawInput: { task_ids: ["sub-cross-turn"], timeout_ms: 60000 },
+      _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
+    });
+    const settled = turn2({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-wait-turn2",
+      status: "completed",
+      rawOutput: {
+        type: "TaskOutput",
+        Result: { task_id: "sub-cross-turn", status: "completed", output: "Done on turn 2." },
+      },
+    });
+    expect(settled).toHaveLength(2);
+    expect(settled[1]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call-bg-cross-turn",
+      payload: {
+        status: "completed",
+        children: [{ childId: "call-bg-cross-turn", status: "completed", result: "Done on turn 2." }],
+      },
+    });
+    expect(valid(settled[1]!).ok).toBe(true);
+  });
+
+  it("strips trailers linearly without backtracking on huge whitespace or unclosed tags", () => {
+    const map = pipeline();
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-adversarial",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: { subagent_type: "explore", description: "Adversarial output" },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" } },
+    });
+    const adversarial = `${" ".repeat(20_000)}<subagent_meta>${" ".repeat(20_000)}unclosed${"<subagent_result>".repeat(500)}`;
+    const startMs = Date.now();
+    const done = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-adversarial",
+      status: "completed",
+      rawOutput: { type: "SubagentCompleted", output: adversarial },
+    });
+    expect(Date.now() - startMs).toBeLessThan(200);
+    const result = (done[0]!.payload.children as Array<{ result: string }>)[0]!.result;
+    expect(result.length).toBeLessThanOrEqual(4_000);
+    expect(valid(done[0]!).ok).toBe(true);
+  });
+
   it("leaves top-level non-subagent tools unchanged", () => {
     const events = pipeline()({
       type: "tool_call",

@@ -217,6 +217,7 @@ let bootstrapFailure: Error | null = null;
 let initializedAgent: QualifiedAcpxAgent | null = null;
 let initializedModel: string | null = null;
 let initializedCandidateAdmission: AcpxCandidateStartupAdmission | undefined;
+let grokSubagents: ReturnType<typeof createGrokSubagentLineageTracker<AcpRuntimeEventShape>> | null = null;
 let inputClosed = false;
 const tools = new Map<string, PendingTool>();
 const abortedTools = new Map<string, string>();
@@ -351,6 +352,9 @@ async function dispatch(
     }
     if (!initializedModel) throw new Error("initialize the ACPX sidecar first");
     const params = sidecarRequestContract(() => parseOpenParams(request.params));
+    grokSubagents = params.agent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
+      : null;
     if (
       params.agent !== initializedAgent ||
       params.model !== initializedModel
@@ -790,7 +794,7 @@ function createRuntimeEventStep(
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
     : initializedAgent === "grok"
-      ? createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
+      ? (grokSubagents ??= createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool")))
       : antigravitySubagents;
   const emitDelegationRichEvents = (
     lineageEvent: AcpRuntimeEventShape & { paperclipSubagent?: { delegationId?: string } },

@@ -29,12 +29,15 @@ import type { AcpRuntimeEventShape } from "./provider-events.js";
 
 const MAX_TRACKED = 256;
 const MAX_ID_BYTES = 240;
+const MAX_RAW_OUTPUT_CHARS = 64_000;
 const MAX_RESULT_CHARS = 4_000;
 const TRUNCATED_RESULT_MARKER = "\n\n[Result truncated]";
 const BACKGROUND_LAUNCH_PATTERN = /^Subagent started in background\./i;
 const SUBAGENT_ID_PATTERN = /^subagent_id:\s*(\S+)/m;
-const SUBAGENT_TRAILER_PATTERN =
-  /\s*<subagent_meta>[\s\S]*?<\/subagent_meta>\s*|\s*<subagent_result>[\s\S]*?<\/subagent_result>\s*/g;
+const SUBAGENT_TRAILER_TAGS: ReadonlyArray<readonly [string, string]> = [
+  ["<subagent_meta>", "</subagent_meta>"],
+  ["<subagent_result>", "</subagent_result>"],
+];
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -55,10 +58,36 @@ function boundedResult(value: string | null): string | null {
     : value;
 }
 
+function stripTagBlock(value: string, openTag: string, closeTag: string): string {
+  let out = "";
+  let cursor = 0;
+  while (cursor < value.length) {
+    const start = value.indexOf(openTag, cursor);
+    if (start === -1) {
+      out += value.slice(cursor);
+      break;
+    }
+    const end = value.indexOf(closeTag, start + openTag.length);
+    if (end === -1) {
+      out += value.slice(cursor);
+      break;
+    }
+    const before = value.slice(cursor, start).trimEnd();
+    if (before) out += (out ? "\n" : "") + before;
+    cursor = end + closeTag.length;
+    while (cursor < value.length && /\s/.test(value[cursor]!)) cursor += 1;
+  }
+  return out;
+}
+
 function stripSubagentTrailers(value: string | null): string | null {
   if (!value) return null;
-  const cleaned = value.replace(SUBAGENT_TRAILER_PATTERN, "\n").trim();
-  return cleaned || null;
+  let cleaned = value.length > MAX_RAW_OUTPUT_CHARS ? value.slice(0, MAX_RAW_OUTPUT_CHARS) : value;
+  for (const [openTag, closeTag] of SUBAGENT_TRAILER_TAGS) {
+    cleaned = stripTagBlock(cleaned, openTag, closeTag);
+  }
+  const trimmed = cleaned.trim();
+  return trimmed || null;
 }
 
 function boundedId(value: unknown): string | null {
@@ -84,18 +113,27 @@ function subagentTerminalState(value: unknown): AcpxSubagentState | null {
 
 function grokRawOutputText(rawOutput: unknown, content: unknown): string | null {
   const output = record(rawOutput);
-  if (typeof output.output === "string" && output.output.trim()) return output.output.trim();
-  if (typeof output.text === "string" && output.text.trim()) return output.text.trim();
-  const direct = acpToolResultText(rawOutput);
+  if (typeof output.output === "string") {
+    const capped = output.output.slice(0, MAX_RAW_OUTPUT_CHARS).trim();
+    if (capped) return capped;
+  }
+  if (typeof output.text === "string") {
+    const capped = output.text.slice(0, MAX_RAW_OUTPUT_CHARS).trim();
+    if (capped) return capped;
+  }
+  const direct = acpToolResultText(rawOutput, MAX_RAW_OUTPUT_CHARS);
   if (direct) return direct;
   if (Array.isArray(content)) {
     const chunks = content
       .flatMap((entry) => {
         const item = record(entry);
         const nested = item.type === "content" ? record(item.content) : item;
-        return nested.type === "text" && typeof nested.text === "string" ? [nested.text] : [];
+        return nested.type === "text" && typeof nested.text === "string"
+          ? [nested.text.slice(0, MAX_RAW_OUTPUT_CHARS)]
+          : [];
       })
       .join("\n\n")
+      .slice(0, MAX_RAW_OUTPUT_CHARS)
       .trim();
     if (chunks) return chunks;
   }

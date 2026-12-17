@@ -842,6 +842,7 @@ class CodexAcpxSession implements HarnessSession {
   } | null = null;
   #runtimeRequestSequence = 0;
   readonly #turnControls = new AcpxTurnControlLedger();
+  readonly #grokSubagents: ReturnType<typeof createGrokSubagentLineageTracker<AcpRuntimeEvent>> | null;
 
   constructor(input: {
     host: CodexAcpxHost;
@@ -864,6 +865,10 @@ class CodexAcpxSession implements HarnessSession {
     }
     this.#host = input.host;
     this.#agent = input.agent;
+    const grokActivity = acpxProfileActivity(input.agent);
+    this.#grokSubagents = input.agent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEvent>(grokActivity.toolExecutionId ?? ((id) => id))
+      : null;
     this.#input = structuredClone(input.input);
     this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#dynamicToolHandler = input.dynamicToolHandler;
@@ -1561,9 +1566,7 @@ class CodexAcpxSession implements HarnessSession {
         : null;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
-        : this.#agent === "grok"
-          ? createGrokSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
-          : antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
+        : this.#grokSubagents ?? antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
       const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
       for await (const raw of turn.events) {
         toolEvidence?.tool(raw);
