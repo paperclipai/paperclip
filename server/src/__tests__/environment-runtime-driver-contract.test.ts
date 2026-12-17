@@ -28,6 +28,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
+import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
 import { environmentService } from "../services/environments.js";
 import { hasPendingRunCleanup } from "../services/execution-blocker.js";
 import { secretService } from "../services/secrets.js";
@@ -205,8 +206,8 @@ describeEmbeddedPostgres("environment runtime driver contract", () => {
     expect(await hasPendingRunCleanup(db, companyId, runId)).toBe(false);
   });
 
-  it("reattaches a saved SSH lease through the real runtime without sandbox resume support", async () => {
-    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath: "/workspace" };
+  it.each(["/workspace/", "/workspace/./", "/workspace-link"])("reattaches the saved SSH lease for configured path %s through the real runtime", async remoteWorkspacePath => {
+    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath };
     const { companyId, agentId, environment, runId } = await seedEnvironment({ driver: "ssh", config });
     const lease = await environmentService(db).acquireLease({
       companyId, environmentId: environment.id, heartbeatRunId: runId, provider: "ssh",
@@ -221,6 +222,9 @@ describeEmbeddedPostgres("environment runtime driver contract", () => {
     });
     expect(result.lease.id).toBe(lease.id);
     expect(result.executionTransport).toMatchObject({ host: config.host, port: config.port, username: config.username, remoteCwd: "/workspace/task" });
+    const target = await resolveEnvironmentExecutionTarget({ db, companyId, adapterType: "paperclip_runner",
+      environment: result.environment, lease: result.lease, leaseId: result.lease.id, leaseMetadata: result.lease.metadata });
+    expect(target).toMatchObject({ sshLeaseBinding: { providerLeaseId: lease.providerLeaseId, ...config } });
     expect(result.sandboxLeaseAcquisition).toBeUndefined();
     expect(await db.select().from(environmentLeases)).toHaveLength(1);
   });

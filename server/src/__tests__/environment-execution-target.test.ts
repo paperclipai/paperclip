@@ -408,6 +408,34 @@ describe("resolveEnvironmentExecutionTarget", () => {
     });
   });
 
+  it.each(["/workspace/", "/workspace/./", "/workspace-link"])("preserves the acquired SSH identity for configured path %s", async remoteWorkspacePath => {
+    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath,
+      privateKey: null, knownHosts: null, strictHostKeyChecking: true };
+    const providerLeaseId = "ssh://worker@worker.example.test:22/workspace";
+    const metadata = { ...config, driver: "ssh", remoteCwd: "/workspace/task" };
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({ driver: "ssh", config });
+    const target = await resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company",
+      adapterType: "paperclip_runner", environment: { id: "environment", driver: "ssh", config },
+      leaseId: "lease", leaseMetadata: metadata,
+      lease: { id: "lease", companyId: "company", environmentId: "environment", provider: "ssh", providerLeaseId, metadata } as never });
+    expect(target).toMatchObject({ transport: "ssh", remoteCwd: "/workspace/task", sshLeaseBinding: {
+      providerLeaseId, host: config.host, port: config.port, username: config.username, remoteWorkspacePath,
+    } });
+  });
+
+  it.each(["id", "companyId", "environmentId", "provider"])("omits an SSH lease binding with a mismatched %s", async field => {
+    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath: "/workspace/",
+      privateKey: null, knownHosts: null, strictHostKeyChecking: true };
+    const metadata = { ...config, driver: "ssh", remoteCwd: "/workspace/task" };
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({ driver: "ssh", config });
+    const lease = { id: "lease", companyId: "company", environmentId: "environment", provider: "ssh",
+      providerLeaseId: "ssh://worker@worker.example.test:22/workspace", metadata, [field]: "different" };
+    const target = await resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company",
+      adapterType: "paperclip_runner", environment: { id: "environment", driver: "ssh", config },
+      leaseId: "lease", leaseMetadata: metadata, lease: lease as never });
+    expect(target).not.toHaveProperty("sshLeaseBinding");
+  });
+
   it("resolves SSH execution targets in bridge mode", async () => {
     mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
       driver: "ssh",

@@ -18312,6 +18312,11 @@ function remoteRunnerStateDirectory(remoteCwd: string, normalizedSessionId: stri
 
 function remoteRunnerRecoveryTarget(target: AdapterExecutionTarget | null | undefined) {
   if (target?.kind !== "remote") return null;
+  if (target.transport === "ssh") {
+    const binding = target.sshLeaseBinding;
+    if (!binding || (["host", "port", "username", "remoteWorkspacePath"] as const)
+      .some(field => target.spec[field] !== binding[field])) return null;
+  }
   const runner = target.transport === "ssh"
     ? createNativeSshCommandRunner({ spec: target.spec, defaultCwd: target.remoteCwd })
     : target.runner;
@@ -18320,7 +18325,7 @@ function remoteRunnerRecoveryTarget(target: AdapterExecutionTarget | null | unde
     runner,
     remoteCwd: target.remoteCwd,
     providerLeaseId: target.transport === "ssh"
-      ? `ssh://${target.spec.username}@${target.spec.host}:${target.spec.port}${target.spec.remoteWorkspacePath}`
+      ? target.sshLeaseBinding!.providerLeaseId
       : target.sandboxLeaseAcquisition?.providerLeaseId,
     replacement: target.transport === "sandbox" && target.sandboxLeaseAcquisition?.outcome === "replacement",
   };

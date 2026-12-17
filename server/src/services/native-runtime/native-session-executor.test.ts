@@ -700,6 +700,8 @@ describe("remote controller restart adoption", () => {
     const { execute } = fixture(overrides);
     const target = {
       kind: "remote" as const, transport: "ssh" as const, leaseId: "lease", remoteCwd: "/workspace/task",
+      sshLeaseBinding: { providerLeaseId: sshClaim.remote.providerLeaseId, host: "worker.example.test", port: 22,
+        username: "worker", remoteWorkspacePath: "/workspace" },
       spec: { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath: "/workspace",
         remoteCwd: "/workspace/task", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
     };
@@ -716,12 +718,27 @@ describe("remote controller restart adoption", () => {
     expect(await adopted?.isAlive()).toBe(true);
     expect(execute.mock.calls.every(([request]) => !request.args.join(" ").match(/nohup|mkdir|rm -|mv -/))).toBe(true);
   });
+  it.each(["/workspace/", "/workspace/./", "/workspace-link"])("adopts the original SSH lease when the configured path %s resolves to another spelling", async remoteWorkspacePath => {
+    const { target, claim: sshClaim } = sshFixture();
+    target.spec.remoteWorkspacePath = remoteWorkspacePath;
+    target.sshLeaseBinding.remoteWorkspacePath = remoteWorkspacePath;
+    const adopted = await verifyRemoteRunnerReattachment({ claim: sshClaim, target, identity, runId: "run", normalizedSessionId: "session" });
+    expect(adopted.pid).toBe(123);
+  });
+  it.each(["missing", "different"])("rejects an SSH target with a %s saved lease binding before probing", async binding => {
+    const { execute, target, claim: sshClaim } = sshFixture();
+    const next = { ...target, sshLeaseBinding: binding === "missing" ? undefined
+      : { ...target.sshLeaseBinding, providerLeaseId: "ssh://worker@worker.example.test:22/another-workspace" } };
+    await expect(verifyRemoteRunnerReattachment({ claim: sshClaim, target: next, identity, runId: "run", normalizedSessionId: "session" }))
+      .rejects.toThrow("native_remote_recovery_lease_mismatch");
+    expect(execute).not.toHaveBeenCalled();
+  });
   it.each(["host", "username", "port", "remoteWorkspacePath"] as const)("rejects a changed SSH %s before probing the remote runner", async field => {
     const { execute, target, claim: sshClaim } = sshFixture();
     if (field === "port") target.spec.port = 2222;
     else target.spec[field] = "different";
     await expect(verifyRemoteRunnerReattachment({ claim: sshClaim, target, identity, runId: "run", normalizedSessionId: "session" }))
-      .rejects.toThrow("native_remote_recovery_lease_mismatch: stage=runner_verification field=provider_lease_id");
+      .rejects.toThrow("native_remote_recovery_lease_mismatch: stage=runner_verification field=target");
     expect(execute).not.toHaveBeenCalled();
   });
   it.each(["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"])(
