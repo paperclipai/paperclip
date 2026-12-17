@@ -590,9 +590,7 @@ describe("useRecordActivityItems", () => {
 
     failTemp = false;
     await act(async () => {
-      await queryClient.refetchQueries({
-        queryKey: queryKeys.records.detail(COMPANY_ID, "rec-server-err"),
-      });
+      await latestItems[0]?.onRetry?.();
     });
     await flushMicrotasks(10);
 
@@ -645,9 +643,7 @@ describe("useRecordActivityItems", () => {
 
     failTemp = false;
     await act(async () => {
-      await queryClient.refetchQueries({
-        queryKey: queryKeys.records.detail(COMPANY_ID, recordId),
-      });
+      await latestItems[0]?.onRetry?.();
     });
     await flushMicrotasks(10);
 
@@ -709,9 +705,7 @@ describe("useRecordActivityItems", () => {
 
     failTemp = false;
     await act(async () => {
-      await queryClient.refetchQueries({
-        queryKey: queryKeys.records.detail(COMPANY_ID, "rec-retry-1"),
-      });
+      await latestItems[0]?.onRetry?.();
     });
     await flushMicrotasks(10);
 
@@ -758,9 +752,7 @@ describe("useRecordActivityItems", () => {
 
     // First Retry click fails again (attempt 2, updating batchQuery.errorUpdatedAt).
     await act(async () => {
-      await queryClient.refetchQueries({
-        queryKey: queryKeys.records.detail(COMPANY_ID, recordId),
-      });
+      await latestItems[0]?.onRetry?.();
     });
     await flushMicrotasks(10);
     expect(attempts).toBe(2);
@@ -768,9 +760,7 @@ describe("useRecordActivityItems", () => {
 
     // Second Retry click must immediately call batchHydrate (attempt 3) — never swallowed.
     await act(async () => {
-      await queryClient.refetchQueries({
-        queryKey: queryKeys.records.detail(COMPANY_ID, recordId),
-      });
+      await latestItems[0]?.onRetry?.();
     });
     await flushMicrotasks(10);
     expect(attempts).toBe(3);

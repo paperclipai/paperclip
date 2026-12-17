@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef } from "react";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   ActivityEvent,
   CompanyRecordDetail,
@@ -133,65 +133,9 @@ export function useRecordActivityItems(
     });
   }, [batchQueryKey, companyId, databaseIds, hasTargets, queryClient, recordIds]);
 
-  // Only when the batch request fails with a retryable server error (e.g. 503),
-  // expose active per-record query entries so TaskChatRecordActivityCard's
-  // per-record Retry (`refetchQueries(detail(companyId, recordId))`) re-runs
-  // the single coalesced batch request immediately. Entries whose detail cache
-  // is empty skip only their automatic initial-mount fetch; entries with a
-  // prefilled detail cache do not auto-fetch on mount (`staleTime: Infinity` +
-  // `refetchOnMount: false`), so their first explicit Retry calls `batchQuery.refetch()`.
-  const isRetryableBatchError = Boolean(
-    companyId && batchQuery.error && !isRedactedError(batchQuery.error),
-  );
-  const retryMountStateRef = useRef<{ errorAt: number; skipMountIds: Set<string> }>({
-    errorAt: 0,
-    skipMountIds: new Set(),
-  });
-  if (isRetryableBatchError && retryMountStateRef.current.errorAt !== batchQuery.errorUpdatedAt) {
-    const skipMountIds = new Set<string>();
-    for (const recordId of recordIds) {
-      const existing = queryClient.getQueryState(queryKeys.records.detail(companyId!, recordId));
-      // Only genuinely new detail queries (absent or still pending/idle) trigger
-      // an automatic mount fetch; already-errored or data-populated queries do not.
-      if (!existing || (existing.status === "pending" && existing.fetchStatus === "idle")) {
-        skipMountIds.add(recordId);
-      }
-    }
-    retryMountStateRef.current = {
-      errorAt: batchQuery.errorUpdatedAt,
-      skipMountIds,
-    };
-  }
-
-  const retryQueries = useMemo(
-    () =>
-      isRetryableBatchError
-        ? recordIds.map((recordId) => ({
-            queryKey: queryKeys.records.detail(companyId!, recordId),
-            queryFn: async () => {
-              const state = retryMountStateRef.current;
-              if (state.skipMountIds.delete(recordId)) {
-                throw batchQuery.error;
-              }
-              const refetched = await batchQuery.refetch();
-              if (refetched.error) throw refetched.error;
-              const match = refetched.data?.records.find((r) => r.id === recordId);
-              if (!match) {
-                throw new ApiError("Record unavailable", 404, null);
-              }
-              return match;
-            },
-            retry: false, // query-error-ok: synthetic per-record retry bridge; batchQuery handles retries via QueryClient defaults
-            staleTime: Infinity,
-            refetchOnMount: false,
-            refetchOnWindowFocus: false,
-            refetchOnReconnect: false,
-          }))
-        : [],
-    [batchQuery, companyId, isRetryableBatchError, recordIds],
-  );
-
-  useQueries({ queries: retryQueries });
+  const handleRetryBatch = useCallback(async () => {
+    await batchQuery.refetch();
+  }, [batchQuery.refetch]);
 
   const hydrated = useMemo(() => {
     const records = new Map<string, CompanyRecordDetail>();
@@ -253,6 +197,7 @@ export function useRecordActivityItems(
         {
           failedRecordErrors: hydrated.failed,
           omittedRecordIds,
+          onRetry: handleRetryBatch,
         },
       ),
     [
@@ -263,6 +208,7 @@ export function useRecordActivityItems(
       hydrated.redactedDatabases,
       hydrated.failed,
       omittedRecordIds,
+      handleRetryBatch,
     ],
   );
 }

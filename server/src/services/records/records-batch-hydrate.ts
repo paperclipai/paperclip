@@ -16,7 +16,6 @@ import {
   type RecordViewRow,
 } from "@paperclipai/db";
 import {
-  deriveRecordDatabaseJsonSchema,
   type BatchHydrateCompanyRecordsInput,
   type BatchHydrateCompanyRecordsResponse,
   type CompanyRecordDetail,
@@ -31,18 +30,18 @@ import {
 import { enrichColumnRows } from "./columns.js";
 import {
   evaluateEffectivePermissions,
-  mapDatabaseRow,
   mapDocumentSummary,
-  mapPermissionRow,
-  mapViewRow,
   type RecordServiceActor,
 } from "./common.js";
+import { assembleRecordDatabaseDetail } from "./databases.js";
 import { loadHydratedAttachmentsForRecordsInTx } from "./records-attachments.js";
 import {
+  assembleCompanyRecordDetail,
   buildVisibleLinkedIssueJoinCondition,
   loadHydratedRelationsForRecords,
-  projectHydratedCompanyRecord,
 } from "./records-hydrate.js";
+
+const MAX_DB_HYDRATION_CONCURRENCY = 4;
 
 /**
  * Batch-hydrates up to 50 company records and their databases in a single
@@ -347,7 +346,8 @@ export async function batchHydrateRecords(
     linkedIssuesByRecordId.set(row.recordId, list);
   }
 
-  // Group readable records by databaseId so relations & attachments hydrate in batched queries per database.
+  // Group readable records by databaseId so relations & attachments hydrate in
+  // batched queries per database, bounded to MAX_DB_HYDRATION_CONCURRENCY.
   const recordsByDbId = new Map<string, CompanyRecordRow[]>();
   for (const row of readableRecordRows) {
     const list = recordsByDbId.get(row.databaseId) ?? [];
@@ -356,55 +356,52 @@ export async function batchHydrateRecords(
   }
 
   const hydratedRecordById = new Map<string, CompanyRecordDetail>();
+  const dbGroups = Array.from(recordsByDbId.entries());
+  let nextGroupIndex = 0;
+  const workerCount = Math.min(MAX_DB_HYDRATION_CONCURRENCY, dbGroups.length);
   await Promise.all(
-    Array.from(recordsByDbId.entries()).map(async ([dbId, dbRecords]) => {
-      const databaseRow = dbRowById.get(dbId)!;
-      const activeColumns = rawColsByDbId.get(dbId) ?? [];
-      const effectivePermissions = effectivePermsByDbId.get(dbId)!;
-      const [relationsByRecordId, attachmentsResult] = await Promise.all([
-        loadHydratedRelationsForRecords({
-          tx: db,
-          companyId,
-          recordIds: dbRecords.map((r) => r.id),
-          activeColumns,
-          actor,
-        }),
-        loadHydratedAttachmentsForRecordsInTx({
-          tx: db,
-          companyId,
-          recordRows: dbRecords,
-          activeColumns,
-        }),
-      ]);
+    Array.from({ length: workerCount }, async () => {
+      while (nextGroupIndex < dbGroups.length) {
+        const [dbId, dbRecords] = dbGroups[nextGroupIndex++]!;
+        const databaseRow = dbRowById.get(dbId)!;
+        const activeColumns = rawColsByDbId.get(dbId) ?? [];
+        const effectivePermissions = effectivePermsByDbId.get(dbId)!;
+        const [relationsByRecordId, attachmentsResult] = await Promise.all([
+          loadHydratedRelationsForRecords({
+            tx: db,
+            companyId,
+            recordIds: dbRecords.map((r) => r.id),
+            activeColumns,
+            actor,
+          }),
+          loadHydratedAttachmentsForRecordsInTx({
+            tx: db,
+            companyId,
+            recordRows: dbRecords,
+            activeColumns,
+          }),
+        ]);
 
-      for (const recordRow of dbRecords) {
-        const documentSummary = recordRow.documentId
-          ? (docSummaryById.get(recordRow.documentId) ?? null)
-          : null;
-        const linkedIssues = linkedIssuesByRecordId.get(recordRow.id) ?? [];
-        const hydratedBase = projectHydratedCompanyRecord({
-          row: recordRow,
-          databasePath: databaseRow.path,
-          activeColumns,
-          relationsByColumnId: relationsByRecordId.get(recordRow.id) ?? {},
-          attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(recordRow.id) ?? {},
-          docMeta: {
-            hasBody: Boolean(documentSummary && documentSummary.body.length > 0),
-            body: documentSummary?.body ?? null,
-          },
-          includeBody: true,
-          linkedIssueCount: linkedIssues.length,
-        });
-
-        hydratedRecordById.set(recordRow.id, {
-          ...hydratedBase,
-          body: documentSummary?.body ?? null,
-          document: documentSummary,
-          linkedIssues,
-          attachments: attachmentsResult.allAttachmentsByRecordId.get(recordRow.id) ?? [],
-          databaseAccessMode: databaseRow.accessMode,
-          effectivePermissions,
-        });
+        for (const recordRow of dbRecords) {
+          const documentSummary = recordRow.documentId
+            ? (docSummaryById.get(recordRow.documentId) ?? null)
+            : null;
+          const linkedIssues = linkedIssuesByRecordId.get(recordRow.id) ?? [];
+          hydratedRecordById.set(
+            recordRow.id,
+            assembleCompanyRecordDetail({
+              row: recordRow,
+              database: databaseRow,
+              activeColumns,
+              relationsByColumnId: relationsByRecordId.get(recordRow.id) ?? {},
+              attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(recordRow.id) ?? {},
+              attachments: attachmentsResult.allAttachmentsByRecordId.get(recordRow.id) ?? [],
+              documentSummary,
+              linkedIssues,
+              effectivePermissions,
+            }),
+          );
+        }
       }
     }),
   );
@@ -415,34 +412,17 @@ export async function batchHydrateRecords(
     if (detail) hydratedRecords.push(detail);
   }
 
-  const hydratedDatabases: RecordDatabaseDetail[] = returnedDbIds.map((dbId) => {
-    const databaseRow = dbRowById.get(dbId)!;
-    const activeColRows = rawColsByDbId.get(dbId) ?? [];
-    const enrichedActive = enrichedColsByDbId.get(dbId) ?? [];
-    const viewRows = viewsByDbId.get(dbId) ?? [];
-    const views = viewRows.map((row) => mapViewRow(row, activeColRows));
-    const defaultViewId = views.find((v) => v.isDefault)?.id ?? views[0]?.id ?? null;
-    const recordCount = countByDbId.get(dbId) ?? 0;
-    const derivedJsonSchema = deriveRecordDatabaseJsonSchema(databaseRow, activeColRows);
-    const dbPerms = permsByDbId.get(dbId) ?? [];
-    const effectivePermissions = effectivePermsByDbId.get(dbId)!;
-    const base = mapDatabaseRow(databaseRow, {
-      columns: enrichedActive,
-      views,
-      defaultViewId,
-      recordCount,
-      columnCount: enrichedActive.length,
-    });
-    return {
-      ...base,
-      columns: enrichedActive,
-      views,
-      derivedJsonSchema,
-      recordCount,
-      permissions: dbPerms.map(mapPermissionRow),
-      effectivePermissions,
-    };
-  });
+  const hydratedDatabases: RecordDatabaseDetail[] = returnedDbIds.map((dbId) =>
+    assembleRecordDatabaseDetail({
+      databaseRow: dbRowById.get(dbId)!,
+      activeColRows: rawColsByDbId.get(dbId) ?? [],
+      enrichedActive: enrichedColsByDbId.get(dbId) ?? [],
+      viewRows: viewsByDbId.get(dbId) ?? [],
+      recordCount: countByDbId.get(dbId) ?? 0,
+      permRows: permsByDbId.get(dbId) ?? [],
+      effectivePermissions: effectivePermsByDbId.get(dbId)!,
+    }),
+  );
 
   return {
     records: hydratedRecords,
