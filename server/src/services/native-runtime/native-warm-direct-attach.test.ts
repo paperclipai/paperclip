@@ -328,6 +328,20 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
         warmAttachState: { ...fixture.input.warmAttachState, isNativeReview: true },
       }),
     ).toBe(false);
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...fixture.input,
+        currentCodeModeEnabled: true,
+        warmAttachState: { ...fixture.input.warmAttachState, codeModeEnabled: false },
+      }),
+    ).toBe("code_mode_mismatch");
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...fixture.input,
+        currentCodeModeEnabled: false,
+        warmAttachState: { ...fixture.input.warmAttachState, codeModeEnabled: true },
+      }),
+    ).toBe("code_mode_mismatch");
     fixture.release();
     expect(canFastPathWarmSessionAttach(fixture.input)).toBe(false);
   });
@@ -992,5 +1006,171 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
       }),
     ).rejects.toMatchObject({ status: 401 });
     expect(listToolsForNamedGateway).toHaveBeenCalledTimes(2);
+  });
+
+  it("retires retained warm sessions when enableCodeMode toggles between turns so dynamic tools refresh immediately", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-direct-attach-codemode-"));
+    tempDirs.push(root);
+    await mkdir(join(root, "state"), { recursive: true });
+    await mkdir(join(root, "instructions"), { recursive: true });
+    await writeFile(join(root, "instructions", "AGENTS.md"), "# instructions\n", "utf8");
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
+    vi.spyOn(antigravityRelease, "antigravityReleasePending").mockReturnValue(false);
+    vi.spyOn(antigravityConnectionPolicy, "antigravityConnectionRefusal").mockReturnValue(null);
+    vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+    vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://127.0.0.1:3100");
+    vi.spyOn(assignedMcpModule, "getAssignedMcpGateway").mockReturnValue({} as never);
+    const createMcpSpy = vi.spyOn(assignedMcpModule, "createAssignedMcpTools").mockResolvedValue({
+      definitions: () => [],
+      has: () => false,
+      execute: async () => ({}),
+      close: vi.fn(),
+    } as unknown as Awaited<ReturnType<typeof assignedMcpModule.createAssignedMcpTools>>);
+
+    const suffix = "code-mode-warm-toggle";
+    const turn1 = createWarmExecution(root, suffix, `run-${suffix}-1`);
+    const turn2 = createWarmExecution(root, suffix, `run-${suffix}-2`);
+    const turn3 = createWarmExecution(root, suffix, `run-${suffix}-3`);
+    const turn4 = createWarmExecution(root, suffix, `run-${suffix}-4`);
+    const closeWarm = vi.fn(async () => undefined);
+    const warmSession = { close: closeWarm };
+    const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
+    vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation((ownerInput) => ({
+      ...createOwner(ownerInput),
+      rebind: vi.fn(),
+    }));
+
+    const observedExistingSessions: unknown[] = [];
+    mockRunnerState.execute.mockReset().mockImplementation(async (options: {
+      input: NativeExecutionInput;
+      existingSession?: unknown;
+      onSession?: (session: unknown) => Promise<void>;
+    }) => {
+      observedExistingSessions.push(options.existingSession);
+      const stateRoot = scopedRunnerdStateRoot(options.input);
+      await mkdir(join(stateRoot, "control-plane"), { recursive: true });
+      const identity = {
+        companyId: options.input.binding.companyId,
+        agentId: options.input.binding.agentId,
+        issueId: options.input.binding.issueId,
+        runId: options.input.binding.runId,
+        sessionId: options.input.session.normalizedSessionId,
+        normalizedSessionId: options.input.session.normalizedSessionId,
+        executionWorkspaceId: options.input.binding.executionWorkspaceId,
+        runnerInstanceId: `runner-${suffix}`,
+        environmentLeaseId: "lease-direct-1",
+      };
+      await writeFile(
+        join(stateRoot, "control-plane", "control-plane-state.json"),
+        JSON.stringify({
+          schema: "paperclip.runner.durable.control-plane-state.v1",
+          identity,
+          commands: [{ status: "completed" }],
+          committedEvents: [{ eventType: "run.terminal", envelope: identity }],
+        }),
+        "utf8",
+      );
+      await options.onSession?.(warmSession);
+      return {
+        result: { summary: "done" },
+        terminal: { runTerminalState: "succeeded" },
+        turnId: `turn-${options.input.binding.runId}`,
+        normalizedSessionId: options.input.session.normalizedSessionId,
+        providerSessionId: "provider-session-1",
+        driverKind: "acpx_runtime",
+        driverVersion: "1",
+        nativeEventCount: 1,
+        highestContiguousSourceSeq: 1,
+        usage: null,
+      };
+    });
+
+    const runnerTask = vi.fn(async (op: { kind: string }) =>
+      op.kind === "describe"
+        ? {
+            kind: "description",
+            taskId: "task-direct-1",
+            warmTaskVersion: 1,
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            releaseResumeVersion: 1,
+            executionContextVersion: 1,
+            githubCredentialBrokerVersion: 1,
+            runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+          }
+        : { kind: "accepted", taskId: "task-direct-1" },
+    );
+    const makeTarget = (outcome: "created" | "resumed") => ({
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      environmentId: "env-unikraft",
+      remoteCwd: "/workspace",
+      leaseId: "lease-direct-1",
+      sandboxLeaseAcquisition: { outcome, providerLeaseId: "task-direct-1" },
+      runnerTask: runnerTask as never,
+    });
+    const baseEnv = {
+      GEMINI_API_KEY: "fixture-gemini-key",
+      PAPERCLIP_NATIVE_MCP_URL: "https://control.paperclip.test/mcp/gateways/gw_123",
+      PAPERCLIP_NATIVE_MCP_NAME: "paperclip",
+      PAPERCLIP_NATIVE_MCP_TOKEN: "tok_v1",
+      PAPERCLIP_GITHUB_BROKER_URL: "https://control.paperclip.test/github",
+    };
+    const sharedOptions = {
+      runnerInstanceId: `runner-${suffix}`,
+      useRunnerd: true,
+      runnerIngressAuthorized: true,
+      managedGitHub: true,
+      toolRefreshOnResume: true,
+      managedAiAccountIdentity: "grant-google:user-1:secret-1:0",
+      managedAiCredentialIdentity: "grant-google:user-1:gen-1",
+    };
+
+    // Turn 1: Code Mode disabled (cold)
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      codeModeEnabled: false,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-1" },
+      runnerExecutionTarget: makeTarget("created") as never,
+      db: createLeaseDb(turn1),
+      execution: turn1,
+    });
+    // Turn 2: Code Mode disabled again (warm reuse allowed)
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      codeModeEnabled: false,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-2" },
+      runnerExecutionTarget: makeTarget("resumed") as never,
+      db: createLeaseDb(turn2, turn1),
+      execution: turn2,
+    });
+    expect(observedExistingSessions[1]).toBe(warmSession);
+    expect(createMcpSpy).toHaveBeenCalledTimes(1);
+
+    // Turn 3: Code Mode toggled true -> warm session MUST be retired so tools re-register
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      codeModeEnabled: true,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-3" },
+      runnerExecutionTarget: makeTarget("created") as never,
+      db: createLeaseDb(turn3, turn2),
+      execution: turn3,
+    });
+    expect(observedExistingSessions[2]).toBeUndefined();
+    expect(closeWarm).toHaveBeenCalledTimes(1);
+    expect(createMcpSpy).toHaveBeenCalledTimes(2);
+
+    // Turn 4: Code Mode toggled back false -> warm session MUST be retired again
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      codeModeEnabled: false,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-4" },
+      runnerExecutionTarget: makeTarget("created") as never,
+      db: createLeaseDb(turn4, turn3),
+      execution: turn4,
+    });
+    expect(observedExistingSessions[3]).toBeUndefined();
+    expect(closeWarm).toHaveBeenCalledTimes(2);
+    expect(createMcpSpy).toHaveBeenCalledTimes(3);
   });
 });

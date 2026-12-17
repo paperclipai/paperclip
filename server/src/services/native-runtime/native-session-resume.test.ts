@@ -45,6 +45,7 @@ import {
   defaultCapabilityRunnerdBinary,
   executeNativeSession,
   parseNativeExecutionInput,
+  recoverToolCallback,
   type NativeExecutionInput,
   type NativeSession,
 } from "../../vendor/paperclip-runner/index.js";
@@ -55,10 +56,12 @@ import {
 import {
   appendRetainedNativeCleanupEvent,
   createRunnerdBackend,
+  nativeControllerMigrationDescriptor,
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
   retainedNativeCleanupJournalMatches,
 } from "./native-session-executor.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import {
@@ -78,6 +81,9 @@ import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } fro
 import {
   buildNativeExecutionWithCheckpoint,
   findNativeSessionResumeRun,
+  LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  legacyV21CodexToolContractFingerprintForTarget,
   NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
   NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   NATIVE_PROVIDER_STATE_UNSAVED_KEY,
@@ -88,6 +94,7 @@ import {
   nativeSessionProviderEvidence,
   prepareNativeSessionBootstrapPersistence,
   rebindNativeSessionCheckpoint,
+  resolveValidLockedToolContractFingerprint,
   selectNativeSessionResumeRun,
 } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -2369,7 +2376,7 @@ const recoveryFakeCodex = resolve(
         await db.update(heartbeatRuns).set({ resultJson: { workspaceRestoreFailure: "restore_failed" } })
           .where(eq(heartbeatRuns.id, previousRunId));
         const unreplaced = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId,
-          currentRunId, beforeCreatedAt: at(50) });
+          currentRunId, beforeCreatedAt: at(10) });
         expect(unreplaced).toMatchObject({ id: previousRunId, supersededByFreshContinuation: false });
         expect(buildNativeExecutionWithCheckpoint({ previousRun: unreplaced, normalizedSessionId, buildExecution }).checkpoint)
           .not.toBeNull();
@@ -2377,10 +2384,240 @@ const recoveryFakeCodex = resolve(
         await database.cleanup();
       }
     }, 60_000);
+
+    it("upgrades an interrupted in-flight v21 run without repeating completed scriptToolReceipts across v22 restart", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-v21-in-flight-cutover-");
+      const db = createDb(database.connectionString);
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "v21-in-flight-cutover-secret");
+      try {
+        const deployedV21Fingerprint = "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445";
+        const inFlightRunId = randomUUID();
+        const followUpId = randomUUID();
+        await db.insert(companies).values({ id: companyId, name: "v21 in-flight cutover", issuePrefix: "V21" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner", status: "running", adapterType: "paperclip_runner" });
+        await db.insert(issues).values({
+          id: issueId,
+          companyId,
+          title: "Preserve in-flight v21 run",
+          assigneeAgentId: agentId,
+          status: "in_progress",
+        });
+        const inFlightExecution = execution(inFlightRunId);
+        const inFlightCheckpoint = {
+          ...(previousRun().runnerProfileJson.sessionCheckpoint as Record<string, unknown>),
+          sessionId: "provider-thread-v21",
+          providerSessionId: "provider-thread-v21",
+          identity: { companyId, agentId, issueId, runId: inFlightRunId, sessionId: normalizedSessionId },
+          activeTurnId: "turn-v21-active",
+          pendingRuntimeRequests: [],
+        };
+        await db.insert(heartbeatRuns).values({
+          id: inFlightRunId,
+          companyId,
+          agentId,
+          status: "running",
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          runnerInstanceId: randomUUID(),
+          createdAt: new Date(Date.UTC(2026, 11, 16, 12, 0, 0)),
+          runnerProfileJson: {
+            nativeExecutionInput: inFlightExecution,
+            nativeToolContractFingerprint: deployedV21Fingerprint,
+            sessionCheckpoint: inFlightCheckpoint,
+          },
+        });
+        await db.update(issues).set({ executionRunId: inFlightRunId }).where(eq(issues.id, issueId));
+
+        // Pre-deploy v21 executes run_paperclip_script and commits a task + encrypted receipt.
+        const v21Authority = new PaperclipRunnerToolAuthority(db, {
+          companyId,
+          agentId,
+          issueId,
+          runId: inFlightRunId,
+          codeModeEnabled: true,
+        });
+        const scriptArgs = {
+          idempotencyKey: "v21-in-flight-cutover-key",
+          code: `
+            const child = await paperclip.create_task({
+              title: "Created before v22 restart",
+              idempotencyKey: "v21-child-task-1",
+            });
+            return { childTitle: child.title ?? "Created before v22 restart" };
+          `,
+        };
+        const firstResult = await v21Authority.execute({
+          tool: "run_paperclip_script",
+          callId: "v21-call-1",
+          arguments: scriptArgs,
+        });
+        expect(firstResult).toMatchObject({ result: { childTitle: "Created before v22 restart" } });
+        expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(2);
+
+        // Server restarts onto v22 (enableCodeMode defaults to false). Recovery preserves
+        // the saved v21 session descriptor and replays completed scriptToolReceipts without repeating work.
+        const [savedInFlight] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, inFlightRunId));
+        const profile = savedInFlight!.runnerProfileJson as Record<string, unknown>;
+        expect(profile.nativeToolContractFingerprint).toBe(deployedV21Fingerprint);
+        expect(() =>
+          nativeControllerMigrationDescriptor(inFlightExecution, profile.nativeToolContractFingerprint),
+        ).not.toThrow();
+
+        const restartedAuthority = new PaperclipRunnerToolAuthority(db, {
+          companyId,
+          agentId,
+          issueId,
+          runId: inFlightRunId,
+          codeModeEnabled: false,
+        });
+        await expect(
+          recoverToolCallback({
+            runId: inFlightRunId,
+            call: { tool: "run_paperclip_script", callId: "restarted-retry-call", arguments: scriptArgs },
+            admission: "earlier_controller",
+            recover: () =>
+              restartedAuthority.recover({
+                tool: "run_paperclip_script",
+                callId: "restarted-retry-call",
+                arguments: scriptArgs,
+              }),
+          }),
+        ).resolves.toEqual({ result: firstResult });
+        expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(2);
+
+        // Once the upgraded run completes cleanly, the next follow-up turn rotates to v22.
+        await db
+          .update(heartbeatRuns)
+          .set({ status: "succeeded", finishedAt: new Date(Date.UTC(2026, 11, 16, 12, 1, 0)) })
+          .where(eq(heartbeatRuns.id, inFlightRunId));
+        await db.insert(heartbeatRuns).values({
+          id: followUpId,
+          companyId,
+          agentId,
+          status: "running",
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          createdAt: new Date(Date.UTC(2026, 11, 16, 12, 2, 0)),
+          runnerProfileJson: {},
+        });
+        const selected = await findNativeSessionResumeRun(db, {
+          companyId,
+          agentId,
+          issueId,
+          normalizedSessionId,
+          currentRunId: followUpId,
+          beforeCreatedAt: new Date(Date.UTC(2026, 11, 16, 12, 2, 0)),
+        });
+        expect(selected?.id).toBe(inFlightRunId);
+        const nextTurn = buildNativeExecutionWithCheckpoint({
+          previousRun: selected,
+          normalizedSessionId,
+          codeModeEnabled: false,
+          buildExecution: ({ normalizedSessionId: nextSessionId }) => {
+            const nextExecution = execution(followUpId);
+            return { ...nextExecution, session: { ...nextExecution.session, normalizedSessionId: nextSessionId } };
+          },
+        });
+        expect(nextTurn.checkpoint).toBeNull();
+        expect(nextTurn.normalizedSessionId).not.toBe(normalizedSessionId);
+      } finally {
+        vi.unstubAllEnvs();
+        await database.cleanup();
+      }
+    }, 60_000);
   },
 );
 
 describe("rebindNativeSessionCheckpoint", () => {
+  it("preserves legacy v21 Codex contract compatibility only when the target run already locked v21 for that target", () => {
+    expect(legacyV21CodexToolContractFingerprintForTarget("local")).toBe(
+      LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    );
+    expect(LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT).toBe(
+      "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445",
+    );
+    expect(LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT).toBe(
+      legacyV21CodexToolContractFingerprintForTarget("remote"),
+    );
+    expect(LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT).not.toBe(
+      LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    );
+
+    const priorRemoteV21 = previousRun({
+      nativeToolContractFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    });
+    const current = execution(currentRunId);
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      }),
+    ).not.toBeNull();
+    // Unlocked or v22 current runs must continue rotating legacy v21 sources.
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+      }),
+    ).toBeNull();
+    // Target mismatch (local fingerprint locked against remote source) fails closed.
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      }),
+    ).toBeNull();
+
+    // Locked v22 runs retain their admitted v22 contract across mid-run enableCodeMode toggles,
+    // while unrecognized or foreign-provider fingerprints are rejected.
+    const remoteV22True = nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true });
+    const remoteV22False = nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false });
+    const remoteOpenCodeTrue = nativeToolContractFingerprintForTarget("remote", "opencode", { codeModeEnabled: true });
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: remoteV22True }),
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: remoteV22True,
+      }),
+    ).not.toBeNull();
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: remoteV22False }),
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: true,
+        lockedCurrentToolContractFingerprint: remoteV22False,
+      }),
+    ).not.toBeNull();
+    expect(
+      resolveValidLockedToolContractFingerprint({
+        executionTargetKind: "remote",
+        providerKind: "codex",
+        lockedFingerprint: remoteOpenCodeTrue,
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveValidLockedToolContractFingerprint({
+        executionTargetKind: "remote",
+        providerKind: "codex",
+        lockedFingerprint: "sha256:" + "0".repeat(64),
+      }),
+    ).toBeUndefined();
+  });
+
   it("rotates a carried session id when no checkpoint source exists", () => {
     const calls: boolean[] = [];
     const result = buildNativeExecutionWithCheckpoint({
@@ -2792,6 +3029,12 @@ describe("rebindNativeSessionCheckpoint", () => {
       retainedFingerprint:
         "sha256:1ab8753aa806daf932b5058ee79046f024966566c5253f97bc9e31f11abae160",
     },
+    {
+      contract: "Code Mode experimental enableCodeMode gate",
+      // Deployed v21 threads unconditionally advertised run_paperclip_script.
+      retainedFingerprint:
+        "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445",
+    },
   ])(
     "refreshes retained $contract without changing the Paperclip task or prior history",
     ({ contract, retainedFingerprint }) => {
@@ -2924,6 +3167,50 @@ describe("rebindNativeSessionCheckpoint", () => {
         executionTargetKind: "remote",
       }),
     ).toBeNull();
+  });
+
+  it("rotates checkpoints when enableCodeMode toggles in either direction", () => {
+    for (const [prevEnabled, nextEnabled] of [
+      [false, true],
+      [true, false],
+    ] as const) {
+      const priorFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+        codeModeEnabled: prevEnabled,
+      });
+      const currentFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+        codeModeEnabled: nextEnabled,
+      });
+      expect(currentFingerprint).not.toBe(priorFingerprint);
+      const prior = previousRun({ nativeToolContractFingerprint: priorFingerprint });
+      const modes: boolean[] = [];
+      const rotated = buildNativeExecutionWithCheckpoint({
+        previousRun: prior,
+        normalizedSessionId,
+        codeModeEnabled: nextEnabled,
+        buildExecution: (options) => {
+          modes.push(options.resumedSession);
+          const current = execution(currentRunId);
+          return {
+            ...current,
+            session: { ...current.session, normalizedSessionId: options.normalizedSessionId },
+          };
+        },
+      });
+      expect(modes).toEqual([true, false]);
+      expect(rotated.checkpoint).toBeNull();
+      expect(rotated.normalizedSessionId).not.toBe(normalizedSessionId);
+    }
+
+    const enabledFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+      codeModeEnabled: true,
+    });
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: enabledFingerprint }),
+        currentExecution: execution(currentRunId),
+        codeModeEnabled: true,
+      }),
+    ).not.toBeNull();
   });
 
 
