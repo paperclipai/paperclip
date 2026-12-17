@@ -246,10 +246,11 @@ async function executePluginGuardedFetch(
     };
   } catch (error) {
     controller.abort();
+    throw error;
+  } finally {
     for (const socket of openedSockets) {
       socket.destroy();
     }
-    throw error;
   }
 }
 
