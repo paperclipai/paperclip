@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import sharp from "sharp";
 import type { AgentAppearance, AgentAvatarSize, AgentAvatarBackground, AgentAvatarView, CharacterState } from "@paperclipai/shared";
 import type { StorageProvider } from "../storage/types.js";
 import { createInviteRateLimiter } from "./invite-rate-limit.js";
@@ -27,6 +28,40 @@ export interface AgentAvatarServiceOptions {
 
 export const DEFAULT_AGENT_AVATAR_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_AGENT_AVATAR_OBJECT_BYTES = 8 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function isPngBuffer(bytes: Buffer): boolean {
+  return bytes.length >= PNG_SIGNATURE.length && bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE);
+}
+
+/**
+ * Maps a cap-v1 display size to its exact ClipLab vector-geometry equivalence class.
+ * Verified against `packages/shared/src/cliplab/renderer.ts` (`faceForSize`, `compactMouthOffset`,
+ * `squareBottom`, camera `padding`/`safeHalf`/`zoom`): sizes in the same group emit identical
+ * normalized SVG geometry and can be downscaled cleanly via Lanczos3 without re-rendering SVG.
+ */
+export function avatarGeometryGroup(size: AgentAvatarSize): string {
+  if (size === 40 || size === 48) return "40-48";
+  if (size === 64 || size === 96 || size === 128) return "64-128";
+  if (size === 256 || size === 512) return "256-512";
+  return String(size);
+}
+
+export function avatarGeometryKey(request: AgentAvatarRequest): string {
+  const { appearance, size, pose, muted, background, view } = request;
+  return `${appearance.characterVersion}/${muted ? "muted-dream" : appearance.paletteId}/${pose}/${background === "paperclip-dark" ? "paperclip-dark" : "transparent"}/${view === "portrait" ? "portrait" : "front"}/${avatarGeometryGroup(size)}`;
+}
+
+export function avatarPixelSize(request: Pick<AgentAvatarRequest, "size" | "scale">): number {
+  return request.size * request.scale;
+}
+
+async function downscaleAvatarPng(sourceBytes: Buffer, targetPixelSize: number): Promise<Buffer> {
+  return await sharp(sourceBytes)
+    .resize(targetPixelSize, targetPixelSize, { kernel: "lanczos3" })
+    .png({ compressionLevel: 2, adaptiveFiltering: false })
+    .toBuffer();
+}
 
 export function avatarCacheKey(request: AgentAvatarRequest) {
   const { appearance, size, scale, pose, muted, background, view } = request;
@@ -101,8 +136,11 @@ export function createAgentAvatarService(
   const pool = render ? undefined : createAgentAvatarPool({ prewarmOnCreate: shouldPrewarm });
   const maxCacheBytes = Math.max(0, options?.maxCacheBytes ?? DEFAULT_AGENT_AVATAR_CACHE_BYTES);
   const memoryCache = new Map<string, AgentAvatarResult>();
+  const cacheMeta = new Map<string, { geometryKey: string; pixelSize: number }>();
+  const cachedByGeometry = new Map<string, Map<string, number>>();
   let cachedBytes = 0;
   const pending = new Map<string, Promise<AgentAvatarResult>>();
+  const pendingByGeometry = new Map<string, Map<string, { pixelSize: number; promise: Promise<AgentAvatarResult> }>>();
   // Only cold keys consume admission; warm images and single-flight joiners
   // remain available. Leave at least half the pool queue for other clients.
   const activeByClient = new Map<string, number>();
@@ -116,11 +154,23 @@ export function createAgentAvatarService(
     return hit;
   }
 
-  function writeMemoryCache(key: string, entry: AgentAvatarResult): void {
+  function removeGeometryIndex(key: string): void {
+    const meta = cacheMeta.get(key);
+    if (!meta) return;
+    cacheMeta.delete(key);
+    const group = cachedByGeometry.get(meta.geometryKey);
+    if (group) {
+      group.delete(key);
+      if (group.size === 0) cachedByGeometry.delete(meta.geometryKey);
+    }
+  }
+
+  function writeMemoryCache(key: string, entry: AgentAvatarResult, request: AgentAvatarRequest): void {
     const existing = memoryCache.get(key);
     if (existing) {
       cachedBytes -= existing.byteSize;
       memoryCache.delete(key);
+      removeGeometryIndex(key);
     }
     if (maxCacheBytes <= 0 || entry.byteSize > maxCacheBytes) return;
     while (cachedBytes + entry.byteSize > maxCacheBytes && memoryCache.size > 0) {
@@ -128,10 +178,88 @@ export function createAgentAvatarService(
       if (oldestKey === undefined) break;
       const oldest = memoryCache.get(oldestKey);
       memoryCache.delete(oldestKey);
+      removeGeometryIndex(oldestKey);
       if (oldest) cachedBytes -= oldest.byteSize;
     }
     memoryCache.set(key, entry);
     cachedBytes += entry.byteSize;
+    const geometryKey = avatarGeometryKey(request);
+    const pixelSize = avatarPixelSize(request);
+    cacheMeta.set(key, { geometryKey, pixelSize });
+    let group = cachedByGeometry.get(geometryKey);
+    if (!group) {
+      group = new Map<string, number>();
+      cachedByGeometry.set(geometryKey, group);
+    }
+    group.set(key, pixelSize);
+  }
+
+  function findWarmSameGeometrySource(
+    geometryKey: string,
+    targetPixelSize: number,
+  ): { bytes: Buffer; pixelSize: number } | undefined {
+    const group = cachedByGeometry.get(geometryKey);
+    if (!group || group.size === 0) return undefined;
+    let best: { bytes: Buffer; pixelSize: number } | undefined;
+    for (const [candidateKey, candidatePixelSize] of group) {
+      if (candidatePixelSize < targetPixelSize) continue;
+      if (best && candidatePixelSize >= best.pixelSize) continue;
+      const candidate = memoryCache.get(candidateKey);
+      if (!candidate || !isPngBuffer(candidate.bytes)) continue;
+      best = { bytes: candidate.bytes, pixelSize: candidatePixelSize };
+      if (candidatePixelSize === targetPixelSize) break;
+    }
+    return best;
+  }
+
+  function findInflightSameGeometrySource(
+    geometryKey: string,
+    targetPixelSize: number,
+  ): { pixelSize: number; promise: Promise<AgentAvatarResult> } | undefined {
+    const group = pendingByGeometry.get(geometryKey);
+    if (!group || group.size === 0) return undefined;
+    let best: { pixelSize: number; promise: Promise<AgentAvatarResult> } | undefined;
+    for (const entry of group.values()) {
+      if (entry.pixelSize < targetPixelSize) continue;
+      if (best && entry.pixelSize >= best.pixelSize) continue;
+      best = entry;
+      if (entry.pixelSize === targetPixelSize) break;
+    }
+    return best;
+  }
+
+  async function storeAndCacheAvatar(
+    request: AgentAvatarRequest,
+    key: string,
+    bytes: Buffer,
+  ): Promise<AgentAvatarResult> {
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (storage) {
+      await storage.putObject({ objectKey: key, body: bytes, contentLength: bytes.length, contentType: "image/png" });
+    }
+    const entry: AgentAvatarResult = { bytes, byteSize: bytes.length, etag: `"${sha256}"` };
+    writeMemoryCache(key, entry, request);
+    return entry;
+  }
+
+  async function tryDeriveFromPng(
+    request: AgentAvatarRequest,
+    key: string,
+    sourceBytes: Buffer,
+    sourcePixelSize: number,
+  ): Promise<AgentAvatarResult | null> {
+    if (!isPngBuffer(sourceBytes)) return null;
+    const targetPixelSize = avatarPixelSize(request);
+    if (sourcePixelSize < targetPixelSize) return null;
+    try {
+      const bytes =
+        sourcePixelSize === targetPixelSize
+          ? sourceBytes
+          : await downscaleAvatarPng(sourceBytes, targetPixelSize);
+      return await storeAndCacheAvatar(request, key, bytes);
+    } catch {
+      return null;
+    }
   }
 
   async function loadOrRender(request: AgentAvatarRequest, key: string, client: string): Promise<AgentAvatarResult> {
@@ -141,7 +269,7 @@ export function createAgentAvatarService(
     if (storage) {
       const stored = await readCachedObjectFromStorage(storage, key);
       if (stored) {
-        writeMemoryCache(key, stored);
+        writeMemoryCache(key, stored, request);
         return stored;
       }
     }
@@ -153,13 +281,7 @@ export function createAgentAvatarService(
     activeByClient.set(client, active + 1);
     try {
       const bytes = await (render ?? pool!.render)(request);
-      const sha256 = createHash("sha256").update(bytes).digest("hex");
-      if (storage) {
-        await storage.putObject({ objectKey: key, body: bytes, contentLength: bytes.length, contentType: "image/png" });
-      }
-      const entry: AgentAvatarResult = { bytes, byteSize: bytes.length, etag: `"${sha256}"` };
-      writeMemoryCache(key, entry);
-      return entry;
+      return await storeAndCacheAvatar(request, key, bytes);
     } finally {
       const remaining = (activeByClient.get(client) ?? 1) - 1;
       if (remaining) activeByClient.set(client, remaining);
@@ -174,8 +296,48 @@ export function createAgentAvatarService(
       if (hit) return hit;
       let inflight = pending.get(key);
       if (!inflight) {
-        inflight = loadOrRender(request, key, client).finally(() => pending.delete(key));
-        pending.set(key, inflight);
+        const geometryKey = avatarGeometryKey(request);
+        const targetPixelSize = avatarPixelSize(request);
+        const warmSource = findWarmSameGeometrySource(geometryKey, targetPixelSize);
+        if (warmSource) {
+          inflight = (async () => {
+            const derived = await tryDeriveFromPng(request, key, warmSource.bytes, warmSource.pixelSize);
+            if (derived) return derived;
+            return await loadOrRender(request, key, client);
+          })().finally(() => pending.delete(key));
+          pending.set(key, inflight);
+        } else {
+          const inflightSource = findInflightSameGeometrySource(geometryKey, targetPixelSize);
+          if (inflightSource) {
+            inflight = (async () => {
+              try {
+                const sourceResult = await inflightSource.promise;
+                const derived = await tryDeriveFromPng(request, key, sourceResult.bytes, inflightSource.pixelSize);
+                if (derived) return derived;
+              } catch {
+                // Fall back to an independent render if the larger in-flight render failed.
+              }
+              return await loadOrRender(request, key, client);
+            })().finally(() => pending.delete(key));
+            pending.set(key, inflight);
+          } else {
+            inflight = loadOrRender(request, key, client).finally(() => {
+              pending.delete(key);
+              const group = pendingByGeometry.get(geometryKey);
+              if (group) {
+                group.delete(key);
+                if (group.size === 0) pendingByGeometry.delete(geometryKey);
+              }
+            });
+            pending.set(key, inflight);
+            let group = pendingByGeometry.get(geometryKey);
+            if (!group) {
+              group = new Map();
+              pendingByGeometry.set(geometryKey, group);
+            }
+            group.set(key, { pixelSize: targetPixelSize, promise: inflight });
+          }
+        }
       }
       return await inflight;
     },
