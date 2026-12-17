@@ -117,7 +117,12 @@ describe("record tools", () => {
     );
     expect(recordOps.length).toBeGreaterThanOrEqual(20);
     for (const op of recordOps) {
-      if (op.method === "POST" && /\/record-databases\/\{[^}]+\}\/records$/.test(op.path)) {
+      const isApiOnlyRecordOp =
+        (op.method === "POST" && /\/record-databases\/\{[^}]+\}\/records$/.test(op.path)) ||
+        /\/records\/\{[^}]+\}\/(?:history|document\/revisions(?:\/\{[^}]+\}(?:\/restore)?)?)$/.test(
+          op.path,
+        );
+      if (isApiOnlyRecordOp) {
         expect(op.dedicatedTools, `${op.method} ${op.path}`).toEqual([]);
       } else {
         expect(op.dedicatedTools.length, `${op.method} ${op.path}`).toBeGreaterThan(0);

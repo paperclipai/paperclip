@@ -344,6 +344,10 @@ export const queryKeys = {
       ["records", companyId, "query", dbRef, query] as const,
     detail: (companyId: string, recordId: string) =>
       ["records", companyId, "detail", recordId] as const,
+    documentRevisions: (companyId: string, recordId: string, includeBody = false) =>
+      ["records", companyId, "document-revisions", recordId, includeBody] as const,
+    history: (companyId: string, recordId: string, filters?: object) =>
+      ["records", companyId, "history", recordId, filters ?? {}] as const,
     forIssue: (issueId: string) => ["records", "for-issue", issueId] as const,
   },
   mcpApps: {

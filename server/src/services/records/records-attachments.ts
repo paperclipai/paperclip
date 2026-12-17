@@ -39,6 +39,7 @@ import {
   flushCoordinationUnblocksAfterRecordTx,
   onRecordPatchedInTx,
 } from "../coordination/index.js";
+import { appendRecordChangeInTx } from "./records-history.js";
 
 type AssetSelectRow = typeof assets.$inferSelect;
 
@@ -591,6 +592,32 @@ export async function attachUploadedAssetToRecord(params: {
         throw new RecordGenerationConflictError(currentDetail);
       }
 
+      await appendRecordChangeInTx({
+        tx,
+        companyId,
+        databaseId: databaseRow.id,
+        recordId: updatedInlineRow.id,
+        generation: updatedInlineRow.generation,
+        eventKind: "attachments_changed",
+        changes: [
+          {
+            field: "attachments",
+            colId: null,
+            colKey: null,
+            colName: null,
+            added: [
+              {
+                assetId: assetRow.id,
+                filename: assetRow.originalFilename ?? "attachment",
+              },
+            ],
+            removed: [],
+          },
+        ],
+        actor,
+        createdAt: now,
+      });
+
       const inlineCoord = await onRecordPatchedInTx({
         tx,
         companyId,
@@ -721,6 +748,32 @@ export async function attachUploadedAssetToRecord(params: {
     const matchedBinding =
       insertedBindings.find((b) => b.assetId === assetRow.id) ??
       insertedBindings[insertedBindings.length - 1]!;
+
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: databaseRow.id,
+      recordId: updatedRow.id,
+      generation: updatedRow.generation,
+      eventKind: "attachments_changed",
+      changes: [
+        {
+          field: "attachments",
+          colId: col.id,
+          colKey: col.key,
+          colName: col.name,
+          added: [
+            {
+              assetId: assetRow.id,
+              filename: assetRow.originalFilename ?? "attachment",
+            },
+          ],
+          removed: [],
+        },
+      ],
+      actor,
+      createdAt: now,
+    });
 
     const colCoord = await onRecordPatchedInTx({
       tx,
@@ -913,6 +966,37 @@ export async function removeAttachmentFromRecord(params: {
         throw new RecordGenerationConflictError(currentDetail);
       }
       finalRow = saved;
+      const [removedAsset] = await tx
+        .select({ originalFilename: assets.originalFilename })
+        .from(assets)
+        .where(and(eq(assets.companyId, companyId), eq(assets.id, decodedAssetId)))
+        .limit(1);
+      const removedCol = trimmedColRef ? targetFileCols[0] ?? null : null;
+      await appendRecordChangeInTx({
+        tx,
+        companyId,
+        databaseId: databaseRow.id,
+        recordId: finalRow.id,
+        generation: finalRow.generation,
+        eventKind: "attachments_changed",
+        changes: [
+          {
+            field: "attachments",
+            colId: removedCol?.id ?? null,
+            colKey: removedCol?.key ?? null,
+            colName: removedCol?.name ?? null,
+            added: [],
+            removed: [
+              {
+                assetId: decodedAssetId,
+                filename: removedAsset?.originalFilename ?? "attachment",
+              },
+            ],
+          },
+        ],
+        actor,
+        createdAt: now,
+      });
       const removeCoord = await onRecordPatchedInTx({
         tx,
         companyId,
