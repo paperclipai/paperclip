@@ -571,11 +571,13 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   }
   // SpreadJam OAuth and workspace API keys inherit the signed-in user's full
   // workspace role (including publishing, credit-spending, billing allocation,
-  // and delete actions), and Okara's mcp:write scope allows mutations across
-  // all accessible projects, and Kitful's write_article spends account credits
-  // while publish_article puts a post live. Start write and destructive actions
-  // on Ask first on new connections while keeping read actions immediately usable.
-  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful") {
+  // and delete actions), Okara's mcp:write scope allows mutations across all
+  // accessible projects, Kitful's write_article spends account credits while
+  // publish_article puts a post live, and Lovable's MCP server can spend build
+  // credits, publish live apps, and execute arbitrary SQL against Lovable Cloud
+  // databases. Start write and destructive actions on Ask first on new
+  // connections while keeping read actions immediately usable.
+  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful" || app.slug === "lovable") {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
