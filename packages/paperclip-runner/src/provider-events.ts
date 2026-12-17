@@ -1681,6 +1681,9 @@ export function canonicalProviderEventsFromOpenCodePart(
       text(part.tool, text(part.name, type)),
       text(part.callID, text(part.callId)),
     );
+    if (["tool", "tool-call", "tool_call"].includes(type) && tool.toLowerCase() === "task") {
+      return [openCodeTaskDelegationEvent(part, state, itemId, nativeStatus, status)];
+    }
     // OpenCode places terminal tool failures in `state.error`, not `output`.
     // Preserve the bounded provider message so a failed row is actionable.
     const outputOwner: [Record<string, unknown>, string] | null =
@@ -1748,20 +1751,7 @@ export function canonicalProviderEventsFromOpenCodePart(
     ];
   }
   if (["subtask", "task"].includes(type)) {
-    return [
-      {
-        eventType:
-          status === "running" ? "delegation.updated" : "delegation.completed",
-        payload: {
-          schema: "paperclip.delegation.v1",
-          delegationId: itemId,
-          action: "spawn",
-          status: status === "cancelled" ? "interrupted" : status,
-          children: [],
-        },
-        itemId,
-      },
-    ];
+    return [openCodeTaskDelegationEvent(part, state, itemId, nativeStatus, status)];
   }
   if (["compaction", "context-compaction"].includes(type)) {
     return [
@@ -1780,6 +1770,76 @@ export function canonicalProviderEventsFromOpenCodePart(
     ];
   }
   return [];
+}
+
+function openCodeTaskResultText(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = /<task_result>\s*([\s\S]*?)\s*<\/task_result>/i.exec(trimmed);
+  const extracted = (match?.[1] ?? trimmed).trim();
+  return extracted ? extracted.slice(0, 4000) : null;
+}
+
+/** Normalizes OpenCode's builtin `task` tool call and `subtask` parts into `paperclip.delegation.v1`. */
+function openCodeTaskDelegationEvent(
+  part: Record<string, unknown>,
+  state: Record<string, unknown>,
+  itemId: string,
+  nativeStatus: string,
+  status: ReturnType<typeof canonicalStatus>,
+): CanonicalProviderEvent {
+  const input = record(state.input);
+  const metadata = record(state.metadata);
+  const childStatus =
+    status === "failed" && metadata.interrupted === true
+      ? "interrupted"
+      : status === "cancelled"
+        ? "interrupted"
+        : status;
+  const rawOutput =
+    typeof state.output === "string"
+      ? state.output
+      : typeof part.output === "string"
+        ? part.output
+        : typeof state.error === "string"
+          ? state.error
+          : "";
+  const role = text(input.subagent_type, text(input.subagentType, text(part.agent))).slice(0, 160) || null;
+  const model = text(input.model, text(metadata.model)).slice(0, 160) || null;
+  const summary = text(input.description, text(state.title, text(part.description))).slice(0, 4000) || null;
+  const prompt = text(input.prompt, text(part.prompt)).slice(0, 4000) || null;
+  const titleProgress = text(state.title).slice(0, 4000) || null;
+  const activitySummary =
+    childStatus === "running" && titleProgress && titleProgress !== summary
+      ? titleProgress
+      : null;
+  return {
+    eventType:
+      nativeStatus === "pending"
+        ? "delegation.started"
+        : childStatus === "running"
+          ? "delegation.updated"
+          : "delegation.completed",
+    payload: {
+      schema: "paperclip.delegation.v1",
+      delegationId: itemId,
+      action: "spawn",
+      status: childStatus,
+      children: [
+        {
+          childId: itemId,
+          role,
+          model,
+          status: childStatus,
+          summary,
+          activitySummary,
+          prompt,
+          result: childStatus === "running" ? null : openCodeTaskResultText(rawOutput),
+        },
+      ],
+    },
+    itemId,
+  };
 }
 
 /** Maps ACPX's bounded public runtime events; raw ACP JSON-RPC never enters PRP. */

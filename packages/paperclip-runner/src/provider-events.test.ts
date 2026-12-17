@@ -1217,6 +1217,188 @@ describe("provider-neutral events", () => {
     });
   });
 
+  it("maps OpenCode builtin task tool calls to paperclip.delegation.v1 with populated children", () => {
+    const started = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_2863b253a001BUxxbyqCUnew8t",
+      type: "tool",
+      tool: "task",
+      callID: "call_task_1",
+      state: {
+        status: "pending",
+        input: {
+          description: "Read alpha.txt secret",
+          prompt: "Read alpha.txt and report its secret code word and line count.",
+          subagent_type: "general",
+        },
+      },
+    })[0]!;
+    expect(started).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "prt_2863b253a001BUxxbyqCUnew8t",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "prt_2863b253a001BUxxbyqCUnew8t",
+        action: "spawn",
+        status: "running",
+        children: [
+          {
+            childId: "prt_2863b253a001BUxxbyqCUnew8t",
+            role: "general",
+            model: null,
+            status: "running",
+            summary: "Read alpha.txt secret",
+            activitySummary: null,
+            prompt: "Read alpha.txt and report its secret code word and line count.",
+            result: null,
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(started))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const running = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_2863b253a001BUxxbyqCUnew8t",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "running",
+        title: "Inspecting alpha.txt",
+        input: {
+          description: "Read alpha.txt secret",
+          prompt: "Read alpha.txt and report its secret code word and line count.",
+          subagent_type: "general",
+        },
+      },
+    })[0]!;
+    expect(running).toMatchObject({
+      eventType: "delegation.updated",
+      payload: {
+        status: "running",
+        children: [
+          {
+            childId: "prt_2863b253a001BUxxbyqCUnew8t",
+            summary: "Read alpha.txt secret",
+            activitySummary: "Inspecting alpha.txt",
+            result: null,
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(running))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const completed = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_2863b253a001BUxxbyqCUnew8t",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "completed",
+        title: "Read alpha.txt secret",
+        input: {
+          description: "Read alpha.txt secret",
+          prompt: "Read alpha.txt and report its secret code word and line count.",
+          subagent_type: "general",
+        },
+        output: '<task id="ses_d79c4d84dffeOX7AmMxHSRgsWx" state="completed">\n<task_result>\n1. Secret code word: `COBALT-FALCON-42` (line 3)\n2. Line count: 5 lines\n</task_result>\n</task>',
+      },
+    })[0]!;
+    expect(completed).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "prt_2863b253a001BUxxbyqCUnew8t",
+        action: "spawn",
+        status: "completed",
+        children: [
+          {
+            childId: "prt_2863b253a001BUxxbyqCUnew8t",
+            role: "general",
+            status: "completed",
+            summary: "Read alpha.txt secret",
+            activitySummary: null,
+            result: "1. Secret code word: `COBALT-FALCON-42` (line 3)\n2. Line count: 5 lines",
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(completed))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+  });
+
+  it("maps OpenCode task failure, interruption, and subtask parts to delegation.completed with child details", () => {
+    const failed = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_fail",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "error",
+        error: "Subagent timed out",
+        input: { description: "Audit logs", subagent_type: "explore" },
+      },
+    })[0]!;
+    expect(failed).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        status: "failed",
+        children: [
+          {
+            childId: "prt_task_fail",
+            role: "explore",
+            status: "failed",
+            summary: "Audit logs",
+            result: "Subagent timed out",
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(failed))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const interrupted = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_abort",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "error",
+        error: "Tool execution aborted",
+        metadata: { interrupted: true },
+        input: { description: "Interrupted helper" },
+      },
+    })[0]!;
+    expect(interrupted).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        status: "interrupted",
+        children: [{ childId: "prt_task_abort", status: "interrupted" }],
+      },
+    });
+    expect(validatePrpEvent(envelope(interrupted))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const subtask = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_subtask_1",
+      type: "subtask",
+      agent: "explore",
+      description: "Scan repository",
+      prompt: "Find all routes",
+      state: { status: "running" },
+    })[0]!;
+    expect(subtask).toMatchObject({
+      eventType: "delegation.updated",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "prt_subtask_1",
+        status: "running",
+        children: [
+          {
+            childId: "prt_subtask_1",
+            role: "explore",
+            summary: "Scan repository",
+            prompt: "Find all routes",
+            status: "running",
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(subtask))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+  });
+
   it("rejects a canonical event whose payload belongs to another family", () => {
     const plan = canonicalProviderEventsFromCodex("item/completed", {
       item: { id: "plan-1", type: "plan", text: "Ship it" },
