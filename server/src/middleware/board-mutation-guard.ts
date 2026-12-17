@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import express, { type Request, type RequestHandler } from "express";
 import { readConfigFile } from "../config-file.js";
@@ -115,35 +116,49 @@ function resolveTrustProxyFn(
 }
 
 function parseAllowedHostnamesEnv(raw: string | undefined): string[] | null {
-  if (raw === undefined) return null;
-  return raw
+  if (!raw) return null;
+  const parsed = raw
     .split(",")
     .map((entry) => entry.trim().toLowerCase())
     .filter((entry) => entry.length > 0);
+  return parsed.length > 0 ? parsed : null;
 }
 
-let cachedAllowedHostnamesKey: string | undefined;
-let cachedAllowedHostnames: string[] = [];
+type ResolvedOriginConfig = {
+  allowedHostnames: string[];
+  publicOrigins: string[];
+};
 
-function resolveConfiguredAllowedHostnames(): string[] {
+let cachedOriginConfigKey: string | undefined;
+let cachedOriginConfig: ResolvedOriginConfig = { allowedHostnames: [], publicOrigins: [] };
+
+function resolveConfiguredOriginPolicy(): ResolvedOriginConfig {
   let configPath = "";
+  let configMtime = "";
   try {
     configPath = resolvePaperclipConfigPath();
+    if (configPath && fs.existsSync(configPath)) {
+      configMtime = String(fs.statSync(configPath).mtimeMs);
+    }
   } catch {
     configPath = "";
+    configMtime = "";
   }
-  const cacheKey = [
-    configPath,
-    process.env.PAPERCLIP_DEPLOYMENT_MODE ?? "",
-    process.env.PAPERCLIP_CLOUD_MANAGED ?? "",
-    process.env.PAPERCLIP_ALLOWED_HOSTNAMES ?? "\0",
-    process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL ?? "",
-    process.env.BETTER_AUTH_URL ?? "",
-    process.env.BETTER_AUTH_BASE_URL ?? "",
-    process.env.PAPERCLIP_PUBLIC_URL ?? "",
-    process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL ?? "",
-  ].join("|");
-  if (cacheKey === cachedAllowedHostnamesKey) return cachedAllowedHostnames;
+  const cloudManaged = process.env.PAPERCLIP_CLOUD_MANAGED === "true";
+  const cacheKey = cloudManaged
+    ? ""
+    : [
+        configPath,
+        configMtime,
+        process.env.PAPERCLIP_DEPLOYMENT_MODE ?? "",
+        process.env.PAPERCLIP_ALLOWED_HOSTNAMES ?? "\0",
+        process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL ?? "",
+        process.env.BETTER_AUTH_URL ?? "",
+        process.env.BETTER_AUTH_BASE_URL ?? "",
+        process.env.PAPERCLIP_PUBLIC_URL ?? "",
+        process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL ?? "",
+      ].join("|");
+  if (cacheKey && cacheKey === cachedOriginConfigKey) return cachedOriginConfig;
 
   let fileConfig: ReturnType<typeof readConfigFile> = null;
   try {
@@ -152,35 +167,41 @@ function resolveConfiguredAllowedHostnames(): string[] {
     fileConfig = null;
   }
   const fromEnv = parseAllowedHostnamesEnv(process.env.PAPERCLIP_ALLOWED_HOSTNAMES);
-  const authPublicBaseUrl = [
+  const allowedHostnames = Array.from(
+    new Set(
+      (fromEnv ?? fileConfig?.server?.allowedHostnames ?? [])
+        .map((entry) => entry.trim().toLowerCase())
+        .filter((entry) => entry.length > 0),
+    ),
+  );
+
+  // Keep URL-derived origins exact (`scheme://host[:port]`) rather than
+  // widening them into port-wildcard `allowedHostnames`: cookies are shared
+  // across ports on the same host, so `https://board.example:8443` must not
+  // authorize `https://board.example` on port 443.
+  const configuredAuthPublicBaseUrl = [
     process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL,
     process.env.BETTER_AUTH_URL,
     process.env.BETTER_AUTH_BASE_URL,
     process.env.PAPERCLIP_PUBLIC_URL,
     fileConfig?.auth?.publicBaseUrl,
-    process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL,
-  ].find((value): value is string => typeof value === "string" && value.trim().length > 0);
-  let publicUrlHostname: string | null = null;
-  if (authPublicBaseUrl) {
-    try {
-      publicUrlHostname = new URL(authPublicBaseUrl.trim()).hostname.trim().toLowerCase() || null;
-    } catch {
-      publicUrlHostname = null;
-    }
-  }
-
-  cachedAllowedHostnamesKey = cacheKey;
-  cachedAllowedHostnames = Array.from(
+  ].find((value): value is string => typeof value === "string" && value.trim().length > 0)
+    ?? process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL;
+  const publicOrigins = Array.from(
     new Set(
       [
-        ...(fromEnv ?? fileConfig?.server?.allowedHostnames ?? []),
-        ...(publicUrlHostname ? [publicUrlHostname] : []),
-      ]
-        .map((entry) => entry.trim().toLowerCase())
-        .filter((entry) => entry.length > 0),
+        parseOrigin(process.env.PAPERCLIP_PUBLIC_URL?.trim()),
+        parseOrigin(configuredAuthPublicBaseUrl?.trim()),
+      ].filter((origin): origin is string => Boolean(origin)),
     ),
   );
-  return cachedAllowedHostnames;
+
+  const resolved: ResolvedOriginConfig = { allowedHostnames, publicOrigins };
+  if (cacheKey) {
+    cachedOriginConfigKey = cacheKey;
+    cachedOriginConfig = resolved;
+  }
+  return resolved;
 }
 
 function isTrustedProxyPeer(
@@ -212,10 +233,10 @@ function requestHost(req: OriginCheckRequestLike, explicitPolicy?: TrustProxyPol
 
 function isHttpsRequestOrDeployment(
   req: OriginCheckRequestLike,
-  publicUrlOrigin: string | null,
+  publicOrigins: readonly string[],
   explicitPolicy?: TrustProxyPolicy,
 ): boolean {
-  if (publicUrlOrigin?.startsWith("https://")) return true;
+  if (publicOrigins.some((origin) => origin.startsWith("https://"))) return true;
   if (req.secure === true || req.socket?.encrypted === true) return true;
   if (isTrustedProxyPeer(req, explicitPolicy)) {
     const forwardedProto = readHeader(req, "x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
@@ -231,9 +252,9 @@ function trustedOriginsForRequest(
     trustProxy?: TrustProxyPolicy;
   },
 ) {
-  const publicUrl = parseOrigin(process.env.PAPERCLIP_PUBLIC_URL?.trim());
+  const configured = resolveConfiguredOriginPolicy();
   const host = requestHost(req, opts?.trustProxy);
-  const httpsRequired = isHttpsRequestOrDeployment(req, publicUrl, opts?.trustProxy);
+  const httpsRequired = isHttpsRequestOrDeployment(req, configured.publicOrigins, opts?.trustProxy);
   const origins = new Set<string>();
 
   if (!httpsRequired && (!host || isLoopbackHostHeader(host))) {
@@ -252,14 +273,15 @@ function trustedOriginsForRequest(
   // Behind some reverse proxies the Host / X-Forwarded-Host header may
   // not match the public URL (for example when TLS terminates at the
   // edge and the inbound Host is an internal service name). Trust the
-  // explicitly-configured PAPERCLIP_PUBLIC_URL when it's set, without
-  // accepting a cleartext `http://` origin when the deployment is HTTPS.
-  if (publicUrl && (!httpsRequired || publicUrl.startsWith("https://"))) {
-    origins.add(publicUrl);
+  // explicitly-configured public/auth base URL origins without widening
+  // ports or accepting cleartext `http://` when HTTPS is configured.
+  for (const publicOrigin of configured.publicOrigins) {
+    if (!httpsRequired || publicOrigin.startsWith("https://")) {
+      origins.add(publicOrigin);
+    }
   }
 
-  const allowedHostnames =
-    opts?.allowedHostnames ?? resolveConfiguredAllowedHostnames();
+  const allowedHostnames = opts?.allowedHostnames ?? configured.allowedHostnames;
   if (allowedHostnames.length > 0) {
     const parsedHost = parseHostHeader(host);
     const portSuffix =

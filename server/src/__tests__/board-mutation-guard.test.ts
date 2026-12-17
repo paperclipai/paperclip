@@ -285,12 +285,87 @@ describe("boardMutationGuard", () => {
     ).toBe("https://allowed.paperclip.example");
 
     vi.unstubAllEnvs();
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://board.paperclip.example:8443");
+    expect(
+      checkWsOrigin!({
+        headers: { host: "internal:80", origin: "https://board.paperclip.example:8443" },
+      }),
+    ).toBe("https://board.paperclip.example:8443");
+    expect(
+      checkWsOrigin!({
+        headers: { host: "internal:80", origin: "https://board.paperclip.example" },
+      }),
+    ).toBeNull();
+    expect(
+      checkWsOrigin!({
+        headers: { host: "internal:80", origin: "https://board.paperclip.example:9443" },
+      }),
+    ).toBeNull();
+
+    vi.unstubAllEnvs();
     vi.stubEnv("BETTER_AUTH_URL", "https://auth-configured.paperclip.example");
     expect(
       checkWsOrigin!({
         headers: { host: "internal:80", origin: "https://auth-configured.paperclip.example" },
       }),
     ).toBe("https://auth-configured.paperclip.example");
+    expect(
+      checkWsOrigin!({
+        headers: { host: "internal:80", origin: "http://auth-configured.paperclip.example" },
+      }),
+    ).toBeNull();
+    expect(
+      checkWsOrigin!({
+        headers: { host: "internal:80", origin: "http://internal:80" },
+      }),
+    ).toBeNull();
+
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-guard-cfg-"));
+    try {
+      const cfgPath = path.join(tempDir, "config.json");
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          $meta: { version: 1, updatedAt: "2026-01-01T00:00:00.000Z", source: "configure" },
+          database: { mode: "embedded-postgres", embeddedPostgresDataDir: tempDir, embeddedPostgresPort: 54329, backup: { enabled: false, intervalMinutes: 60, retentionDays: 7, dir: tempDir } },
+          logging: { mode: "file", logDir: tempDir },
+          server: {
+            deploymentMode: "authenticated",
+            exposure: "private",
+            host: "0.0.0.0",
+            port: 3100,
+            allowedHostnames: ["from-config.paperclip.example"],
+            serveUi: true,
+          },
+          auth: { baseUrlMode: "explicit", publicBaseUrl: "https://public-from-config.paperclip.example:8443", disableSignUp: false },
+          storage: { provider: "local_disk", localDisk: { baseDir: tempDir }, s3: { bucket: "b", region: "us-east-1", prefix: "", forcePathStyle: false } },
+          secrets: { provider: "local_encrypted", strictMode: false, localEncrypted: { keyFilePath: path.join(tempDir, "master.key") } },
+        }),
+      );
+      vi.unstubAllEnvs();
+      vi.stubEnv("PAPERCLIP_CONFIG", cfgPath);
+      vi.stubEnv("PAPERCLIP_ALLOWED_HOSTNAMES", "   ");
+      expect(
+        checkWsOrigin!({
+          headers: { host: "internal:80", origin: "https://from-config.paperclip.example" },
+        }),
+      ).toBe("https://from-config.paperclip.example");
+      expect(
+        checkWsOrigin!({
+          headers: { host: "internal:80", origin: "https://public-from-config.paperclip.example:8443" },
+        }),
+      ).toBe("https://public-from-config.paperclip.example:8443");
+      expect(
+        checkWsOrigin!({
+          headers: { host: "internal:80", origin: "https://public-from-config.paperclip.example" },
+        }),
+      ).toBeNull();
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
 
     vi.unstubAllEnvs();
     const explicitApp = express();
