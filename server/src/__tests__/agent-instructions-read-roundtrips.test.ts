@@ -17,7 +17,7 @@ import {
   principalPermissionGrants,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { agentFileStore } from "../services/agent-file-store.js";
+import { agentFileStore, fileHash } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 
@@ -254,5 +254,51 @@ describe("agent instructions read DB roundtrips", () => {
     expect(staleBundle).toEqual(warmBundle);
     expect(staleQueries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(true);
     expect(staleQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
+  });
+
+  it("cold durable reads observe an entry rename committed after the caller preloaded the agent row", async () => {
+    const store = agentFileStore(db);
+    const instructions = agentInstructionsService(db);
+    const revisions = agentInstructionRevisionService(db);
+
+    const [stalePreloadedAgent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(stalePreloadedAgent).toBeDefined();
+
+    // Another request/server renames the entry file after this request preloaded `stalePreloadedAgent`.
+    await store.rename(
+      {
+        companyId,
+        agentId,
+        path: entryFile,
+        renameTo: "ROOT.md",
+        bytes: Buffer.from("# Renamed Policy\n"),
+        baseHash: fileHash(Buffer.from("# Policy\n")),
+      },
+      board(),
+    );
+    await loseLocalProjection();
+    objects.downloads.length = 0;
+
+    // Cold getBundle with the stale preloaded agent must still see ROOT.md as the entry file in one joined query.
+    const { result: bundle, queries: bundleQueries } = await captureQueries(() =>
+      instructions.getBundle(stalePreloadedAgent!),
+    );
+    expect(bundle.entryFile).toBe("ROOT.md");
+    expect(bundle.files.some((f) => f.path === "ROOT.md" && f.isEntryFile)).toBe(true);
+    expect(bundle.files.some((f) => f.path === entryFile)).toBe(false);
+    expect(bundleQueries).toHaveLength(1);
+    expect(bundleQueries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(false);
+
+    // Cold readCurrent with the stale preloaded agent must return the renamed ROOT.md snapshot, not null.
+    const { result: current, queries: currentQueries } = await captureQueries(() =>
+      revisions.readCurrent(target(), board(), {
+        agent: stalePreloadedAgent!,
+        alreadyAuthorized: true,
+      }),
+    );
+    expect(current?.revision.entryFile).toBe("ROOT.md");
+    expect(current?.content).toBe("# Renamed Policy\n");
+    expect(currentQueries).toHaveLength(2); // 1x joined agents+agent_file_roots + 1x activity_log
+    expect(currentQueries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(false);
   });
 });

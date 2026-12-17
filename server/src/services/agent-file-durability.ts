@@ -167,10 +167,11 @@ async function hasLocalProjectionOnDisk(root: string): Promise<boolean> {
  * writers (`FOR UPDATE`) remain mutually exclusive so reads never observe
  * half-written trees or removed files. When the local projection does not exist
  * on disk (e.g. cold ephemeral Cloud disk) and both `durableRead` and a
- * pre-loaded `options.agent` are supplied, the read queries `agent_file_roots`
- * once without opening a `FOR SHARE` transaction because the durable head and
- * its content-addressed objects form an immutable committed snapshot. When a
- * local projection exists on disk or `options.agent` is omitted, `FOR SHARE` is
+ * pre-loaded `options.agent` are supplied, the read fetches `agents` and
+ * `agent_file_roots` together in one joined MVCC snapshot query without opening
+ * a `FOR SHARE` transaction so agent settings and committed file entries stay
+ * atomically consistent (e.g. across concurrent entry renames). When a local
+ * projection exists on disk or `options.agent` is omitted, `FOR SHARE` is
  * acquired and `agent_file_roots` is still queried at most once.
  */
 export async function withSharedAgentFileProjectionRead<
@@ -184,7 +185,7 @@ export async function withSharedAgentFileProjectionRead<
   fallback: () => Promise<T>,
   durableRead?: (
     connection: SharedAgentFileProjectionReadConnection,
-    agent: A | typeof agents.$inferSelect,
+    agent: typeof agents.$inferSelect,
     root: string,
     head: Head,
   ) => Promise<(() => Promise<T>) | null>,
@@ -200,12 +201,24 @@ export async function withSharedAgentFileProjectionRead<
   ) {
     const candidateRoot = resolveRoot(options.agent);
     if (candidateRoot && !(await hasLocalProjectionOnDisk(candidateRoot))) {
-      const [head] = await db.select().from(agentFileRoots).where(where(owner));
-      if (head) {
-        const finalize = await durableRead(db, options.agent, candidateRoot, head);
-        if (finalize !== null) return finalize();
+      const [row] = await db
+        .select({ agent: agents, head: agentFileRoots })
+        .from(agents)
+        .leftJoin(
+          agentFileRoots,
+          and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)),
+        )
+        .where(and(eq(agents.id, owner.id), eq(agents.companyId, owner.companyId)));
+      if (!row) throw notFound("Agent not found");
+      const freshRoot = resolveRoot(row.agent);
+      if (!freshRoot) return fallback();
+      if (freshRoot === candidateRoot || !(await hasLocalProjectionOnDisk(freshRoot))) {
+        if (row.head) {
+          const finalize = await durableRead(db, row.agent, freshRoot, row.head);
+          if (finalize !== null) return finalize();
+        }
+        return fallback();
       }
-      return fallback();
     }
   }
   const outcome: SharedProjectionReadOutcome<T> = await db.transaction(async (tx) => {
