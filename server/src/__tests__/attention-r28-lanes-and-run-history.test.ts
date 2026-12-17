@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -150,17 +150,30 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       },
     ]);
 
-    await db.insert(issueRecoveryActions).values({
-      companyId,
-      sourceIssueId: resolvedHoldIssueId,
-      kind: "execution_recovery",
-      status: "resolved",
-      ownerType: "board",
-      cause: "native_provider_usage_limit",
-      fingerprint: `hold:${resolvedHoldRunId}`,
-      nextAction: "Resolved hold",
-      evidence: { runId: resolvedHoldRunId },
-    });
+    await db.insert(issueRecoveryActions).values([
+      {
+        companyId,
+        sourceIssueId: resolvedHoldIssueId,
+        kind: "execution_recovery",
+        status: "cancelled",
+        ownerType: "board",
+        cause: "native_provider_usage_limit",
+        fingerprint: `hold-cancelled:${resolvedHoldRunId}`,
+        nextAction: "Cancelled earlier hold",
+        evidence: { runId: resolvedHoldRunId },
+      },
+      {
+        companyId,
+        sourceIssueId: resolvedHoldIssueId,
+        kind: "execution_recovery",
+        status: "resolved",
+        ownerType: "board",
+        cause: "native_provider_usage_limit",
+        fingerprint: `hold:${resolvedHoldRunId}`,
+        nextAction: "Resolved hold",
+        evidence: { runId: resolvedHoldRunId },
+      },
+    ]);
 
     const readCondition = sql`${issues.id} <> ${deniedIssueId}::uuid`;
     const query = attentionRunHistoryQuery(db, companyId, readCondition);
@@ -442,60 +455,91 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
   });
 
   it("materializeAndReadQueueAndTriage preserves PR seed lookup across multiple work-product chunks", async () => {
-    const prIssueId = randomUUID();
-    await db.insert(issues).values({
-      id: prIssueId,
-      companyId,
-      title: "PR Seeded Issue",
-      identifier: "R28-40",
-      status: "in_review",
-    });
-    await db.insert(issueWorkProducts).values({
-      companyId,
-      issueId: prIssueId,
-      type: "pull_request",
-      provider: "github",
-      externalId: `pr-${prIssueId}`,
-      title: "Test PR",
-      status: "open",
-      url: "https://example.com/pr/1",
-    });
-
-    const items: AttentionItem[] = [
+    const firstChunkIssueId = randomUUID();
+    const secondChunkIssueId = randomUUID();
+    await db.insert(issues).values([
       {
-        id: `issue_review:${prIssueId}`,
+        id: firstChunkIssueId,
         companyId,
-        sourceKind: "issue_review",
-        dedupKey: `issue_review:${prIssueId}`,
-        dismissalKey: `attention:issue_review:${prIssueId}`,
-        subject: {
-          kind: "issue",
-          id: prIssueId,
-          companyId,
-          title: "PR Seeded Issue",
-          identifier: "R28-40",
-          status: "in_review",
-          href: null,
-          metadata: {},
-        },
-        relatedIssue: null,
-        audience: { kind: "company", userId: null },
-        severity: "medium",
-        whyNow: "Review requested",
-        decisionVerbs: [],
-        inlineResolvable: false,
-        entryRule: "review",
-        exitRule: "approved",
-        activityAt: "2025-01-12T00:00:00.000Z",
-        createdAt: "2025-01-12T00:00:00.000Z",
-        updatedAt: "2025-01-12T00:00:00.000Z",
-        stale: false,
-        detail: { kind: "generic", summary: "", lines: [] },
-      } as unknown as AttentionItem,
+        title: "PR Seeded Issue Chunk 1",
+        identifier: "R28-40",
+        status: "in_review",
+      },
+      {
+        id: secondChunkIssueId,
+        companyId,
+        title: "PR Seeded Issue Chunk 2",
+        identifier: "R28-41",
+        status: "in_review",
+      },
+    ]);
+    await db.insert(issueWorkProducts).values([
+      {
+        companyId,
+        issueId: firstChunkIssueId,
+        type: "pull_request",
+        provider: "github",
+        externalId: `pr-${firstChunkIssueId}`,
+        title: "Test PR 1",
+        status: "open",
+        url: "https://example.com/pr/1",
+      },
+      {
+        companyId,
+        issueId: secondChunkIssueId,
+        type: "pull_request",
+        provider: "github",
+        externalId: `pr-${secondChunkIssueId}`,
+        title: "Test PR 2",
+        status: "open",
+        url: "https://example.com/pr/2",
+      },
+    ]);
+
+    const makeReviewItem = (issueId: string, identifier: string): AttentionItem => ({
+      id: `issue_review:${issueId}`,
+      companyId,
+      sourceKind: "issue_review",
+      dedupKey: `issue_review:${issueId}`,
+      dismissalKey: `attention:issue_review:${issueId}`,
+      subject: {
+        kind: "issue",
+        id: issueId,
+        companyId,
+        title: `Issue ${identifier}`,
+        identifier,
+        status: "in_review",
+        href: null,
+        metadata: {},
+      },
+      relatedIssue: null,
+      audience: { kind: "company", userId: null },
+      severity: "medium",
+      whyNow: "Review requested",
+      decisionVerbs: [],
+      inlineResolvable: false,
+      entryRule: "review",
+      exitRule: "approved",
+      activityAt: "2025-01-12T00:00:00.000Z",
+      createdAt: "2025-01-12T00:00:00.000Z",
+      updatedAt: "2025-01-12T00:00:00.000Z",
+      stale: false,
+      detail: { kind: "generic", summary: "", lines: [] },
+    } as unknown as AttentionItem);
+
+    // Exceed WORK_PRODUCT_ISSUE_CHUNK_SIZE (1,000) so at least 2 chunks run concurrently
+    const items: AttentionItem[] = [
+      makeReviewItem(firstChunkIssueId, "R28-40"),
+      ...Array.from({ length: 1_003 }, (_, idx) => makeReviewItem(randomUUID(), `R28-PAD-${idx}`)),
+      makeReviewItem(secondChunkIssueId, "R28-41"),
     ];
 
-    const res = await materializeAndReadQueueAndTriage(db, db, companyId, items);
-    expect(res.queueRows.some((row) => row.key === "prs" && row.sourceId === prIssueId)).toBe(true);
-    expect(eq(issueWorkProducts.companyId, companyId)).toBeDefined();
+    const { result: res, queries } = await captureClientQueries(db, () =>
+      materializeAndReadQueueAndTriage(db, db, companyId, items),
+    );
+    const workProductQueries = queries.filter((q) => q.query.includes('"issue_work_products"'));
+    expect(workProductQueries.length).toBeGreaterThanOrEqual(2);
+    expect(res.queueRows.some((row) => row.key === "prs" && row.sourceId === firstChunkIssueId)).toBe(true);
+    expect(res.queueRows.some((row) => row.key === "prs" && row.sourceId === secondChunkIssueId)).toBe(true);
   });
 });

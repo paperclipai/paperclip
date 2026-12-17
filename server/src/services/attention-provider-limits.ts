@@ -213,7 +213,13 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
     taskTitle: topRuns.taskTitle,
     identifier: topRuns.identifier,
     status: topRuns.status,
-    holdStatus: issueRecoveryActions.status,
+    holdStatus: sql<string | null>`(select hold.status from ${issueRecoveryActions} hold
+      where hold.company_id = ${companyId}
+        and hold.source_issue_id = ${topRuns.taskId}
+        and hold.evidence->>'runId' = ${topRuns.runId}::text
+        and hold.cause = 'native_provider_usage_limit'
+      order by (hold.status = 'resolved') desc, hold.updated_at desc, hold.id desc
+      limit 1)`,
     recordedAt: sql<string>`to_char(${topRuns.runCreatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
     code: topRuns.code,
     resumed: sql<boolean>`exists(select 1 from heartbeat_runs later where later.company_id = ${topRuns.runCompanyId}
@@ -222,12 +228,6 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
   })
     .from(topRuns)
     .innerJoin(agents, and(eq(agents.id, topRuns.runAgentId), eq(agents.companyId, companyId)))
-    .leftJoin(issueRecoveryActions, and(
-      eq(issueRecoveryActions.companyId, companyId),
-      eq(issueRecoveryActions.sourceIssueId, topRuns.taskId),
-      sql`${issueRecoveryActions.evidence}->>'runId' = ${topRuns.runId}::text`,
-      eq(issueRecoveryActions.cause, "native_provider_usage_limit"),
-    ))
     .orderBy(sql`${topRuns.runCreatedAt} desc nulls last`, sql`${topRuns.runId} desc nulls last`);
 }
 
