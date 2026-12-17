@@ -164,9 +164,11 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const annotationTarget = { kind: "routine" as const, routineId, documentKey: "description" as const };
   const annotationsQuery = useQuery({
     queryKey: queryKeys.routines.documentAnnotations(routineId, "description", "all"),
-    queryFn: () => documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }),
+    queryFn: ({ signal }) =>
+      documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }, { signal }),
     enabled: Boolean(routine?.descriptionDocument),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const openCommentCount = (annotationsQuery.data ?? []).filter(
     (thread) => thread.status === "open" && thread.anchorState !== "orphaned",
