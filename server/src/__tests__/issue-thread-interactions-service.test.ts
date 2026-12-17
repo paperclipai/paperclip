@@ -48,6 +48,7 @@ import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { captureClientQueries, type CapturedQuery } from "./helpers/query-plan.js";
 import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   type IssueThreadInteractionPayload,
@@ -5667,4 +5668,77 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       await hb.drainActiveRunExecutions();
     }
   }, 90000);
+
+  it("reads continuation links in one pass over the issue runs, not once per continuation run", async () => {
+    const companyId = randomUUID(), viewer = "link-plan-viewer", aid = randomUUID(), iid = randomUUID(), otherIid = randomUUID();
+    await db.insert(authUsers).values({ id: viewer, name: viewer, email: viewer + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "LPV", issuePrefix: "LPV", defaultResponsibleUserId: viewer });
+    await db.insert(agents).values({ id: aid, companyId, name: "LPV", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {} });
+    await db.insert(issues).values([iid, otherIid].map((id, n) => ({
+      id, companyId, identifier: "LPV-" + (n + 1), issueNumber: n + 1, title: "Synthetic run history", status: "todo", assigneeAgentId: aid, responsibleUserId: viewer,
+    })));
+    const totalRuns = 200, base = Date.now() - totalRuns * 60_000;
+    const runs: (typeof heartbeatRuns.$inferInsert)[] = [], cards: (typeof issueThreadInteractions.$inferInsert)[] = [];
+    const expected = new Map<string, string | null>();
+    const continuationContext = (cardId: string) => ({
+      issueId: iid, source: "issue.interaction.accept", interactionId: cardId, interactionKind: "request_confirmation", interactionStatus: "accepted",
+    });
+    for (let i = 0; i < totalRuns; i++) {
+      const runId = randomUUID(), createdAt = new Date(base + i * 60_000);
+      if (i % 2 === 1) {
+        expected.set(runId, null);
+        runs.push({ id: runId, companyId, agentId: aid, issueId: iid, nativeIssueId: iid, status: "succeeded", createdAt, contextSnapshot: { issueId: iid } });
+        continue;
+      }
+      const cardId = randomUUID();
+      // One card stays pending and one card has two continuation runs: neither links.
+      const status = i === 0 ? "pending" : "accepted";
+      cards.push({
+        id: cardId, companyId, issueId: iid, kind: "request_confirmation", status, createdAt,
+        continuationPolicy: i % 4 === 0 ? "wake_assignee" : "wake_assignee_on_accept", payload: { version: 1, prompt: "Synthetic" } as never,
+      });
+      runs.push({ id: runId, companyId, agentId: aid, issueId: iid, nativeIssueId: iid, status: "succeeded", createdAt, contextSnapshot: continuationContext(cardId) });
+      if (i === 2) {
+        const copyId = randomUUID();
+        runs.push({ id: copyId, companyId, agentId: aid, issueId: iid, nativeIssueId: iid, status: "succeeded", createdAt, contextSnapshot: continuationContext(cardId) });
+        expected.set(copyId, null);
+      }
+      expected.set(runId, i === 0 || i === 2 ? null : cardId);
+    }
+    await db.insert(heartbeatRuns).values(runs);
+    await db.insert(issueThreadInteractions).values(cards);
+    await db.execute(sql`analyze heartbeat_runs`);
+    await db.execute(sql`analyze issue_thread_interactions`);
+    const svc = activityService(db);
+    const readOptions = { skipLivenessBackfill: true };
+
+    // Rows read from the run and card tables, over every loop of every plan node.
+    const rowsRead = async (query: CapturedQuery) => {
+      const [explained] = await db.$client.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${query.query}`, query.params as never[]);
+      let total = 0;
+      const walk = (node: Record<string, unknown>) => {
+        if (node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "issue_thread_interactions") {
+          total += (Number(node["Actual Rows"] ?? 0) + Number(node["Rows Removed by Filter"] ?? 0)) * Number(node["Actual Loops"] ?? 1);
+        }
+        for (const child of (node.Plans as Record<string, unknown>[] | undefined) ?? []) walk(child);
+      };
+      walk((explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
+      return total;
+    };
+
+    const single = await captureClientQueries(db, () => svc.runsForIssue(companyId, iid, viewer, undefined, undefined, readOptions));
+    expect(single.result).toHaveLength(expected.size);
+    expect(new Map(single.result.map(run => [run.runId, run.confirmationInteractionId]))).toEqual(expected);
+    const singleQuery = single.queries.find(query => query.query.includes("matched_runs"));
+    expect(singleQuery).toBeDefined();
+    // A per-row lookup over the sibling runs reads about 100 x 200 rows here.
+    expect(await rowsRead(singleQuery!)).toBeLessThan(6 * expected.size);
+
+    const batch = await captureClientQueries(db, () => svc.runsForIssues(companyId, [iid, otherIid], viewer, totalRuns * 2, readOptions));
+    expect(new Map(batch.result.get(iid)!.map(run => [run.runId, run.confirmationInteractionId]))).toEqual(expected);
+    expect(batch.result.get(otherIid)).toEqual([]);
+    const batchQuery = batch.queries.find(query => query.query.includes("matched_runs"));
+    expect(batchQuery).toBeDefined();
+    expect(await rowsRead(batchQuery!)).toBeLessThan(6 * expected.size);
+  });
 });

@@ -437,27 +437,38 @@ export function activityService(db: Db) {
     ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>
   >;
 
-  const confirmationInteractionIdForIssue = (companyId: string, targetIssueId: SQL) => sql<string | null>`case
-    when ${heartbeatRuns.companyId} = ${companyId}
-     and ${heartbeatRuns.issueId} = ${targetIssueId}
-     and ${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${targetIssueId}::text
-     and ${heartbeatRuns.contextSnapshot} ->> 'source' = 'issue.interaction.accept'
-     and ${heartbeatRuns.contextSnapshot} ->> 'interactionKind' = 'request_confirmation'
-     and ${heartbeatRuns.contextSnapshot} ->> 'interactionStatus' = 'accepted'
-     and exists (select 1 from ${issueThreadInteractions} ci
-       where ci.company_id = ${companyId} and ci.issue_id = ${targetIssueId}
-         and ci.id::text = ${heartbeatRuns.contextSnapshot} ->> 'interactionId'
-         and ci.kind = 'request_confirmation' and ci.status = 'accepted'
-         and ci.continuation_policy in ('wake_assignee', 'wake_assignee_on_accept'))
-     and not exists (select 1 from ${heartbeatRuns} other
-       where other.company_id = ${companyId} and other.issue_id = ${targetIssueId}
-         and other.id <> ${heartbeatRuns.id}
-         and other.context_snapshot ->> 'issueId' = ${targetIssueId}::text
-         and other.context_snapshot ->> 'source' = 'issue.interaction.accept'
-         and other.context_snapshot ->> 'interactionKind' = 'request_confirmation'
-         and other.context_snapshot ->> 'interactionStatus' = 'accepted'
-         and other.context_snapshot ->> 'interactionId' = ${heartbeatRuns.contextSnapshot} ->> 'interactionId')
-    then ${heartbeatRuns.contextSnapshot} ->> 'interactionId' else null end`;
+  // Links each accepted-confirmation continuation run to its card. A run is
+  // linked only when it is the single continuation run for a still accepted
+  // card on the same issue; duplicates anywhere in the issue history leave
+  // every copy unlinked. The links are computed once per read, for all the
+  // issues read, in one uncorrelated subquery (an InitPlan) that the run rows
+  // look up by id, so the cost grows with the runs read and not with the runs
+  // times the continuation runs of the issue.
+  const confirmationInteractionIdForIssues = (companyId: string, issueIds: readonly string[], targetIssueId: SQL) =>
+    sql<string | null>`case when ${heartbeatRuns.issueId} = ${targetIssueId} then (
+      select coalesce(jsonb_object_agg(linked.run_id::text, linked.interaction_id), '{}'::jsonb)
+      from (
+        select candidate.run_id, candidate.interaction_id
+        from (
+          select hr.id as run_id, hr.issue_id, hr.context_snapshot ->> 'interactionId' as interaction_id,
+            count(*) over (partition by hr.issue_id, hr.context_snapshot ->> 'interactionId') as copies
+          from ${heartbeatRuns} hr
+          where hr.company_id = ${companyId}::uuid
+            and ${issueIds.length === 1 ? sql`hr.issue_id = ${issueIds[0]}::uuid` : sql`hr.issue_id = any(${sql.param([...issueIds])}::uuid[])`}
+            and hr.context_snapshot ->> 'issueId' = hr.issue_id::text
+            and hr.context_snapshot ->> 'source' = 'issue.interaction.accept'
+            and hr.context_snapshot ->> 'interactionKind' = 'request_confirmation'
+            and hr.context_snapshot ->> 'interactionStatus' = 'accepted'
+        ) candidate
+        inner join ${issueThreadInteractions} ci
+          on ci.id = case when candidate.interaction_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              then candidate.interaction_id::uuid end
+            and ci.company_id = ${companyId}::uuid and ci.issue_id = candidate.issue_id
+            and ci.kind = 'request_confirmation' and ci.status = 'accepted'
+            and ci.continuation_policy in ('wake_assignee', 'wake_assignee_on_accept')
+        where candidate.copies = 1
+      ) linked
+    ) ->> ${heartbeatRuns.id}::text end`;
 
   const runProjectionRestColumns = (viewerUserId: string | null) => ({
     workPreview: runWorkPreview, runtimeMode: heartbeatRuns.runtimeMode,
@@ -820,7 +831,7 @@ export function activityService(db: Db) {
         .select({
           runId: heartbeatRuns.id,
           ...runProjectionRestColumns(viewerUserId),
-          confirmationInteractionId: confirmationInteractionIdForIssue(companyId, sql`${issueId}::uuid`),
+          confirmationInteractionId: confirmationInteractionIdForIssues(companyId, [issueId], sql`${issueId}::uuid`),
         })
         .from(heartbeatRuns)
         .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
@@ -860,7 +871,7 @@ export function activityService(db: Db) {
         .select({
           runId: heartbeatRuns.id,
           ...runProjectionRestColumns(viewerUserId),
-          confirmationInteractionId: confirmationInteractionIdForIssue(companyId, sql`matched_runs.target_issue_id::uuid`),
+          confirmationInteractionId: confirmationInteractionIdForIssues(companyId, validIssueIds, sql`matched_runs.target_issue_id::uuid`),
           targetIssueId: sql<string>`matched_runs.target_issue_id`.as("target_issue_id"),
         })
         .from(heartbeatRuns)
