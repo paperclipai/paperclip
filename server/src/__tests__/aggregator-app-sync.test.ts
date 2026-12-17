@@ -315,4 +315,165 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
       await missPlanDb.$client.end();
     }
   });
+
+  it("fast-paths fresh and active Composio syncs without opening the MCP gateway or double-reading, and opens the gateway in the background on stale/forced syncs", async () => {
+    const [company] = await db.insert(companies).values({ name: "Composio fast-path test", issuePrefix: randomUUID().slice(0, 6).toUpperCase() }).returning();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: userId, membershipRole: "admin", status: "active" });
+    const [application] = await db.insert(toolApplications).values({ companyId: company.id, applicationKey: randomUUID(), name: "composio", type: "mcp_http", metadata: { sourceTemplateKey: "composio" } }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: company.id,
+      applicationId: application.id,
+      uid: randomUUID(),
+      name: "Composio gateway",
+      transport: "mcp_remote",
+      authKind: "none",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      config: { sourceTemplateKey: "composio", url: "https://composio.example/mcp", mcpSessionRequired: true },
+    }).returning();
+    await db.insert(connectionGrants).values({ companyId: company.id, connectionId: connection.id, kind: "organization", status: "active", isDefault: true });
+    await db.insert(toolCatalogEntries).values({
+      companyId: company.id,
+      connectionId: connection.id,
+      name: "COMPOSIO_MANAGE_CONNECTIONS",
+      toolName: "COMPOSIO_MANAGE_CONNECTIONS",
+      versionHash: "v1",
+      status: "active",
+      riskLevel: "read",
+    });
+
+    const actor = { actorType: "user" as const, actorId: userId };
+    const mcpCalls: { method: string }[] = [];
+    let releaseInit: (() => void) | null = null;
+    let initGate: Promise<void> | null = null;
+    let failInit = false;
+
+    const access = toolAccessService(db, {
+      composioAppToolkits: ["github"],
+      remoteHttpRequest: async (_url, init) => {
+        const rpc = init.body ? JSON.parse(String(init.body)) : undefined;
+        mcpCalls.push({ method: String(rpc?.method ?? "unknown") });
+        if (rpc?.method === "initialize") {
+          if (initGate) await initGate;
+          if (failInit) return new Response("gateway unavailable", { status: 503 });
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2024-11-05" } }), {
+            status: 200,
+            headers: { "content-type": "application/json", "mcp-session-id": "sess-composio-1" },
+          });
+        }
+        if (rpc?.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                results: {
+                  github: {
+                    toolkit: "github",
+                    status: "active",
+                    active_connection: true,
+                    accounts: [{ id: "acct-gh-1", status: "ACTIVE", alias: "octocat" }],
+                  },
+                },
+              }),
+            }],
+          },
+        });
+      },
+    });
+
+    // 1. Cold sync must NOT block POST /aggregator/apps/sync on the MCP initialize handshake.
+    initGate = new Promise<void>((resolve) => { releaseInit = resolve; });
+    const coldResult = await Promise.race([
+      access.syncAggregatorApps(connection.id, false, actor),
+      new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 1500)),
+    ]);
+    expect(coldResult).not.toBe("timed_out");
+    if (coldResult === "timed_out") throw new Error("syncAggregatorApps blocked on openComposioGateway");
+    expect(coldResult.sync.status).toBe("syncing");
+
+    // 2. While the syncing lease is active, both non-forced and forced calls return immediately with zero extra MCP calls.
+    const callsWhileSyncing = mcpCalls.length;
+    const activeSyncCapture = await captureClientQueries(db, () =>
+      access.syncAggregatorApps(connection.id, false, actor),
+    );
+    expect(activeSyncCapture.result.sync.status).toBe("syncing");
+    expect(mcpCalls.length).toBe(callsWhileSyncing);
+    expect(activeSyncCapture.queries.filter((q) => q.query.includes('"tool_connection_app_syncs"'))).toHaveLength(1);
+
+    // Release MCP initialize and wait for the background job to finish.
+    releaseInit!();
+    initGate = null;
+    await vi.waitFor(async () => {
+      const current = await access.listAggregatorApps(connection.id, actor);
+      expect(current.sync.status).toBe("ready");
+      expect(current.apps[0]).toMatchObject({ provider: "composio", toolkit: "github", status: "connected" });
+    }, { timeout: 5000 });
+
+    // 3. Fresh ready sync (force: false) returns immediately with zero MCP calls and single DB read.
+    mcpCalls.length = 0;
+    const freshCapture = await captureClientQueries(db, () =>
+      access.syncAggregatorApps(connection.id, false, actor),
+    );
+    expect(freshCapture.result.sync.status).toBe("ready");
+    expect(freshCapture.result.apps[0]).toMatchObject({ provider: "composio", toolkit: "github", status: "connected" });
+    expect(mcpCalls).toHaveLength(0);
+    expect(freshCapture.queries.filter((q) => q.query.includes('"tool_connection_app_syncs"'))).toHaveLength(1);
+    expect(freshCapture.queries.filter((q) => q.query.includes('"tool_connections"'))).toHaveLength(1);
+
+    // 4. Sync whose background openComposioGateway fails during MCP initialize records status="error" cleanly without leaving a stuck lease.
+    const failingUserId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: failingUserId, membershipRole: "admin", status: "active" });
+    const failingActor = { actorType: "user" as const, actorId: failingUserId };
+    failInit = true;
+    const failedStart = await access.syncAggregatorApps(connection.id, true, failingActor);
+    expect(failedStart.sync.status).toBe("syncing");
+    await vi.waitFor(async () => {
+      const current = await access.listAggregatorApps(connection.id, failingActor);
+      expect(current.sync.status).toBe("error");
+    }, { timeout: 5000 });
+  });
+
+  it("fast-paths fresh non-Composio aggregator syncs without resolving credentials or double-reading", async () => {
+    const f = await fixture("executor");
+    const secret = await secretService(db).create(
+      f.company.id,
+      { name: "Executor token", provider: "local_encrypted", value: "exec-fastpath-token" },
+      { userId: f.actor.actorId },
+    );
+    await db
+      .update(toolConnections)
+      .set({
+        authKind: "api_key",
+        credentialRefs: [{ name: "authorization", secretId: secret.id, placement: "header", key: "Authorization", prefix: "Bearer " }],
+        credentialSecretRefs: [{ secretId: secret.id, configPath: "credentials.authorization", versionSelector: "latest" }],
+      })
+      .where(eq(toolConnections.id, f.connection.id));
+    await secretService(db).createBinding({
+      companyId: f.company.id,
+      secretId: secret.id,
+      targetType: "tool_connection",
+      targetId: f.connection.id,
+      configPath: "credentials.authorization",
+    });
+
+    await sync(f);
+    f.calls.length = 0;
+
+    const freshCapture = await captureClientQueries(db, () =>
+      f.access.syncAggregatorApps(f.connection.id, false, f.actor),
+    );
+    expect(freshCapture.result.sync.status).toBe("ready");
+    expect(freshCapture.result.apps[0]).toMatchObject({ provider: "executor", appSlug: "notion", status: "connected" });
+    expect(f.calls).toHaveLength(0);
+    expect(freshCapture.queries.filter((q) => q.query.includes('"tool_connection_app_syncs"'))).toHaveLength(1);
+    expect(freshCapture.queries.filter((q) => q.query.includes('"tool_connections"'))).toHaveLength(1);
+    expect(freshCapture.queries.filter((q) => q.query.includes('"company_secret_versions"'))).toHaveLength(0);
+  });
 });

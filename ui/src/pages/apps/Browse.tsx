@@ -232,6 +232,13 @@ function isAggregatorGatewayRelevantToPlugin(
   );
 }
 
+function shouldAutoSyncAggregatorForPlugin(pluginKey: string | undefined): boolean {
+  if (!pluginKey) return true;
+  if (pluginKey.startsWith("aggregator:")) return true;
+  const gallerySlug = pluginKey.match(/^gallery:(.+)$/)?.[1];
+  return gallerySlug !== undefined && isAppAggregator(gallerySlug);
+}
+
 function aggregatorAccountsRefetchInterval(query: { state: { data?: AggregatorAppsResponse } }): number {
   return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_ACCOUNTS_POLL_MS;
 }
@@ -671,7 +678,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       const accountQuery = aggregatorAccountsQueries[index];
       const data = accountQuery?.data;
       const enabled =
-        isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
+        shouldAutoSyncAggregatorForPlugin(pluginKey)
+        && isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
         && identitySettled
         && accountQuery?.isSuccess === true
         && data?.discovery.availability === "available"
