@@ -3,9 +3,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ANTIGRAVITY_API_KEY_DEFAULT_MODEL } from "@paperclipai/shared";
+import { AI_CONNECTION_CAPABILITIES, AI_PROVIDERS, ANTIGRAVITY_API_KEY_DEFAULT_MODEL } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { AgentBasicsDialog } from "./AgentBasicsDialog";
+import { AgentBasicsDialog, isCoreProviderAdapter } from "./AgentBasicsDialog";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -111,6 +111,7 @@ function findButton(label: string) {
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listAdapters.mockResolvedValue([
+    { type: "grok_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     { type: "codex_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     { type: "claude_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     { type: "opencode_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
@@ -327,12 +328,18 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
     );
   });
 
-  it.each([
-    { provider: "openai", adapterType: "codex_local" },
-    { provider: "anthropic", adapterType: "claude_local" },
-  ] as const)("reuses the default $provider subscription during setup", async ({ provider, adapterType }) => {
-    const draft = await mocks.getAgent("draft-saved");
-    mocks.getAgent.mockResolvedValue({ ...draft, adapterType, lifecycleState: "preparing" });
+  const subscriptionCases = AI_PROVIDERS.flatMap((provider) =>
+    (AI_CONNECTION_CAPABILITIES[provider].methods.subscription?.adapters ?? [])
+      .filter(isCoreProviderAdapter)
+      .map((adapterType) => ({ provider, adapterType })),
+  );
+
+  it.each(subscriptionCases)("reuses the default $provider subscription during setup", async ({ provider, adapterType }) => {
+    const draft = {
+      ...await mocks.getAgent("draft-saved"),
+      adapterType: adapterType === "antigravity_runtime" ? "paperclip_runner" : adapterType,
+    };
+    mocks.getAgent.mockResolvedValue({ ...draft, lifecycleState: "preparing" });
     mocks.listAiConnections.mockResolvedValue({
       currentUserId: "u1",
       canManageConnections: true,
@@ -363,11 +370,11 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
 
     await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(false));
     expect(document.querySelector("[data-login-card]")).toBeNull();
-    mocks.getAgent.mockResolvedValue({ ...draft, adapterType, lifecycleState: "pausing" });
+    mocks.getAgent.mockResolvedValue({ ...draft, lifecycleState: "pausing" });
     await client.refetchQueries({ queryKey: queryKeys.agents.detail(draft.id) });
     await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(true));
 
-    mocks.getAgent.mockResolvedValue({ ...draft, adapterType, lifecycleState: "preparing" });
+    mocks.getAgent.mockResolvedValue({ ...draft, lifecycleState: "preparing" });
     await client.refetchQueries({ queryKey: queryKeys.agents.detail(draft.id) });
     await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(false));
     flushSync(() => findButton("Use saved subscription")!.click());
