@@ -110,10 +110,11 @@ export function useConnectionModelsState(
   companyId: string | null | undefined,
   binding: AiConnectionBinding | undefined,
   harness: string,
+  agentId?: string,
 ) {
   const accounts = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
+    queryKey: agentId ? ["ai-connections", companyId, agentId] : ["ai-connections", companyId],
+    queryFn: () => aiConnectionsApi.list(companyId!, agentId),
     enabled: Boolean(companyId && binding),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -186,6 +187,7 @@ export function useConnectionModels(
   companyId: string | null | undefined,
   binding: AiConnectionBinding | undefined,
   harness: string,
+  agentId?: string,
 ) {
-  return useConnectionModelsState(companyId, binding, harness).connectionModels;
+  return useConnectionModelsState(companyId, binding, harness, agentId).connectionModels;
 }

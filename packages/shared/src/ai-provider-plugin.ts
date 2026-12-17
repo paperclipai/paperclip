@@ -21,6 +21,24 @@ const aiProviderPluginLogoUrlSchema = z
     message: "Logo URL must be a root-relative path without traversal.",
   });
 
+export const aiProviderPluginManagedHarnessSchema = z.object({
+  baseHarness: z.enum(AI_PROVIDER_PLUGIN_HARNESSES),
+  label: z.string().trim().min(1).max(100).optional(),
+  hideFromPlugins: z.boolean().default(true),
+  hideModelSelector: z.boolean().default(true),
+  autoEnable: z.boolean().default(true),
+}).strict();
+export type AiProviderPluginManagedHarness = z.infer<typeof aiProviderPluginManagedHarnessSchema>;
+
+function isManagedHarnessProtocolCompatible(
+  protocol: AiProviderPluginProtocol,
+  baseHarness: AiProviderPluginHarness,
+): boolean {
+  if (protocol === "responses") return baseHarness === "codex_local";
+  if (protocol === "messages") return baseHarness === "claude_local";
+  return baseHarness === "opencode_local" || baseHarness === "hermes_local";
+}
+
 export const aiProviderPluginDescriptorSchema = z.object({
   name: z.string().trim().min(1).max(100),
   description: z.string().trim().min(1).max(500),
@@ -28,9 +46,31 @@ export const aiProviderPluginDescriptorSchema = z.object({
   logoUrl: aiProviderPluginLogoUrlSchema.optional(),
   darkLogoUrl: aiProviderPluginLogoUrlSchema.optional(),
   harnesses: z.array(z.enum(AI_PROVIDER_PLUGIN_HARNESSES)).min(1).max(8).optional(),
-}).strict().refine((value) => !value.darkLogoUrl || Boolean(value.logoUrl), {
-  message: "logoUrl is required when darkLogoUrl is set.",
-  path: ["darkLogoUrl"],
+  managedHarness: aiProviderPluginManagedHarnessSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.darkLogoUrl && !value.logoUrl) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "logoUrl is required when darkLogoUrl is set.",
+      path: ["darkLogoUrl"],
+    });
+  }
+  if (value.managedHarness) {
+    if (!isManagedHarnessProtocolCompatible(value.protocol, value.managedHarness.baseHarness)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "managedHarness.baseHarness is incompatible with protocol.",
+        path: ["managedHarness", "baseHarness"],
+      });
+    }
+    if (value.harnesses?.length && !value.harnesses.includes(value.managedHarness.baseHarness)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "managedHarness.baseHarness must be included in harnesses.",
+        path: ["managedHarness", "baseHarness"],
+      });
+    }
+  }
 });
 export type AiProviderPluginDescriptor = z.infer<typeof aiProviderPluginDescriptorSchema>;
 
@@ -77,6 +117,13 @@ export const aiProviderRevokeRequestSchema = z.object({
 }).strict();
 export type AiProviderRevokeRequest = z.infer<typeof aiProviderRevokeRequestSchema>;
 
+export interface AiProviderPluginManagedConnection {
+  connectionId: string;
+  grantId: string;
+  provider: "openai" | "anthropic";
+  method: "api_key";
+}
+
 export interface AiProviderPluginSummary {
   pluginKey: string;
   slug: string;
@@ -86,10 +133,30 @@ export interface AiProviderPluginSummary {
   logoUrl?: string;
   darkLogoUrl?: string;
   harnesses?: AiProviderPluginHarness[];
+  managedHarness?: AiProviderPluginManagedHarness;
+  managedConnection?: AiProviderPluginManagedConnection;
   available: boolean;
   reason?: string;
   defaultModel?: string;
   models: AiProviderCatalogModel[];
+}
+
+export const MANAGED_AI_HARNESS_CHOICE_PREFIX = "ai_plugin:";
+
+export function managedAiHarnessChoiceId(pluginKey: string): string {
+  return `${MANAGED_AI_HARNESS_CHOICE_PREFIX}${pluginKey}`;
+}
+
+export function parseManagedAiHarnessChoiceId(choice: string): string | null {
+  if (!choice.startsWith(MANAGED_AI_HARNESS_CHOICE_PREFIX)) return null;
+  const pluginKey = choice.slice(MANAGED_AI_HARNESS_CHOICE_PREFIX.length).trim();
+  return pluginKey.length > 0 ? pluginKey : null;
+}
+
+export function managedAiHarnessLabel(
+  provider: Pick<AiProviderPluginSummary, "name" | "managedHarness">,
+): string {
+  return provider.managedHarness?.label ?? provider.name;
 }
 
 /** Stable, collision-free catalog identity across plugin reinstallations. */

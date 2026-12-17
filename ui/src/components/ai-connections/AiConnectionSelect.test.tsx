@@ -179,3 +179,48 @@ it("passes plugin provider logoUrl and darkLogoUrl to AppLogo for plugin-backed 
     darkLogoUrl: "/brands/apps/paperclip-dark.svg",
   }));
 });
+
+it("hides managed-harness connections with hideFromPlugins from manual connection selection", async () => {
+  const pluginKey = "fixture.hidden-managed-ai";
+  const connections = [{
+    id: "hidden-plugin-conn",
+    grantId: "hidden-plugin-grant",
+    companyId: "company",
+    provider: "openai" as const,
+    method: "api_key" as const,
+    name: "Managed AI",
+    ownership: "shared" as const,
+    status: "connected" as const,
+    routing: {
+      kind: "plugin" as const,
+      pluginKey,
+      protocol: "chat" as const,
+      auth: "bearer" as const,
+      harnesses: ["opencode_local" as const],
+      models: [{ id: "default", label: "Default" }],
+    },
+  }];
+  const pluginProviders = [{
+    pluginKey,
+    slug: "ai-provider-hidden",
+    name: "Managed AI",
+    description: "Managed AI models",
+    protocol: "chat" as const,
+    harnesses: ["opencode_local" as const],
+    managedHarness: {
+      baseHarness: "opencode_local" as const,
+      label: "Managed AI",
+      hideFromPlugins: true,
+      hideModelSelector: true,
+      autoEnable: true,
+    },
+    available: true,
+    models: [{ id: "default", label: "Default" }],
+  }];
+  const options = await openConnections({
+    adapterType: "opencode_local",
+    connections,
+    pluginProviders,
+  });
+  expect(options.some((option) => option.textContent?.includes("Managed AI"))).toBe(false);
+});
