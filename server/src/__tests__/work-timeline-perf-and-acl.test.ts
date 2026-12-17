@@ -727,7 +727,8 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         (node) => node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "activity_log",
       );
       const totalScannedRows = runScans.reduce(
-        (sum, node) => sum + (node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0),
+        (sum, node) =>
+          sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
         0,
       );
       expect(totalScannedRows).toBeLessThan(100);

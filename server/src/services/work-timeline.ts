@@ -255,7 +255,10 @@ function runOverlapsWindow(from: Date, to: Date) {
  * 1. Finished runs (uses heartbeat_runs_company_finished_idx, stopping at finished_at < from)
  * 2. Live unfinished runs (literal status list matches heartbeat_runs_company_live_ctx_issue_idx
  *    even under generic prepared plans)
- * 3. Other unfinished runs created inside [from, to] (uses heartbeat_runs_company_created_at_desc_idx)
+ * 3. Other unfinished runs created inside [from, to] (uses heartbeat_runs_company_created_at_desc_idx).
+ *    shortcut: intentionally bounds anomalous non-live runs with finished_at IS NULL to
+ *    created_at BETWEEN from AND to so Postgres stays on the created_at index (matching
+ *    collectIssueIds) instead of scanning historical rows for started_at.
  */
 function overlappingRunArmConditions(companyId: string, from: Date, to: Date): [SQL, SQL, SQL] {
   const toIso = to.toISOString();

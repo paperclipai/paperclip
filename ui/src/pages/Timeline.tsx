@@ -41,6 +41,12 @@ interface DateRangeState {
   toDate: string;
 }
 
+interface TimelinePageParam {
+  offset: number;
+  from?: string;
+  to?: string;
+}
+
 function timelineEventKey(event: WorkTimelineResult["events"][number]) {
   return `${event.actorId}\0${event.kind}\0${event.issueId}\0${event.at}`;
 }
@@ -368,21 +374,29 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
       dateRange.toDate,
       scopedProjectId ?? null,
     ],
-    initialPageParam: 0,
+    initialPageParam: { offset: 0 } as TimelinePageParam,
     queryFn: ({ pageParam, signal }) =>
       workTimelineApi.get(
         selectedCompanyId!,
         {
           ...params!,
+          ...(pageParam.from ? { from: pageParam.from } : {}),
+          ...(pageParam.to ? { to: pageParam.to } : {}),
           limit: TIMELINE_INITIAL_PAGE_LIMIT,
-          offset: pageParam,
+          offset: pageParam.offset,
         },
         { signal },
       ),
-    getNextPageParam: (lastPage) => {
+    getNextPageParam: (lastPage, allPages) => {
       if (!lastPage.pagination.hasMore) return undefined;
       const nextOffset = lastPage.pagination.offset + lastPage.pagination.limit;
-      return nextOffset > lastPage.pagination.offset ? nextOffset : undefined;
+      if (nextOffset <= lastPage.pagination.offset) return undefined;
+      const pinnedWindow = allPages[0]?.window ?? lastPage.window;
+      return {
+        offset: nextOffset,
+        from: pinnedWindow.from,
+        to: pinnedWindow.to,
+      };
     },
     enabled: !!selectedCompanyId && !!params,
     staleTime: 30_000,

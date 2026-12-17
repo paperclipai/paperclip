@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkTimelineResult } from "@paperclipai/shared";
-import { Timeline } from "./Timeline";
+import { mergeTimelinePages, Timeline } from "./Timeline";
 
 const timelineApi = vi.hoisted(() => ({
   get: vi.fn(),
@@ -207,7 +207,12 @@ describe("Timeline progressive loading and abort handling", () => {
     expect(timelineApi.get).toHaveBeenNthCalledWith(
       2,
       "company-1",
-      expect.objectContaining({ limit: 200, offset: 200 }),
+      expect.objectContaining({
+        from: "2026-03-01T00:00:00.000Z",
+        to: "2026-03-07T23:59:59.999Z",
+        limit: 200,
+        offset: 200,
+      }),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(
@@ -219,53 +224,26 @@ describe("Timeline progressive loading and abort handling", () => {
     expect(buttonAfter).toBeUndefined();
   });
 
-  it("aborts in-flight workTimelineApi.get requests on range change and unmount", async () => {
-    const capturedSignals: AbortSignal[] = [];
-    timelineApi.get.mockImplementation(
-      (_companyId, _params, options?: { signal?: AbortSignal }) =>
-        new Promise<WorkTimelineResult>((_resolve, reject) => {
-          if (options?.signal) {
-            capturedSignals.push(options.signal);
-            options.signal.addEventListener("abort", () => {
-              reject(new DOMException("Aborted", "AbortError"));
-            });
-          }
-        }),
-    );
-
-    await render(<Timeline />);
-
-    await vi.waitFor(() => {
-      expect(capturedSignals).toHaveLength(1);
-    });
-    expect(capturedSignals[0]!.aborted).toBe(false);
-
-    // Trigger a date range change by clicking "30 days"
-    // Range controls are only shown when not in skeleton or when error/data is present;
-    // test unmount abort directly on the first in-flight request, and range-change abort
-    // after page 1 settles.
-    await act(async () => {
-      root.unmount();
-    });
-    expect(capturedSignals[0]!.aborted).toBe(true);
-
-    // Now re-mount, let page 1 resolve, then switch to "30 days" and verify abort on next switch.
-    capturedSignals.length = 0;
+  it("aborts an in-flight Load older request when the range changes", async () => {
+    let page2Signal: AbortSignal | undefined;
     let callIndex = 0;
+
     timelineApi.get.mockImplementation(
-      (_companyId, _params, options?: { signal?: AbortSignal }) => {
+      (_companyId, params, options?: { signal?: AbortSignal }) => {
         callIndex += 1;
-        if (options?.signal) capturedSignals.push(options.signal);
         if (callIndex === 1) {
           return Promise.resolve(
             makePage({
               offset: 0,
               limit: 200,
-              totalIssues: 1,
-              hasMore: false,
+              totalIssues: 450,
+              hasMore: true,
               spans: [makeSpan("run-1", "issue-1")],
             }),
           );
+        }
+        if ((params.offset ?? 0) === 200) {
+          page2Signal = options?.signal;
         }
         return new Promise<WorkTimelineResult>((_resolve, reject) => {
           options?.signal?.addEventListener("abort", () => {
@@ -275,12 +253,25 @@ describe("Timeline progressive loading and abort handling", () => {
       },
     );
 
-    root = createRoot(container);
     await render(<Timeline />);
     await vi.waitFor(() => {
       expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
     });
 
+    const loadOlderButton = [...container.querySelectorAll("button")].find((btn) =>
+      /Load older/i.test(btn.textContent ?? ""),
+    );
+    expect(loadOlderButton).toBeDefined();
+
+    await act(async () => {
+      loadOlderButton!.click();
+    });
+    await vi.waitFor(() => {
+      expect(page2Signal).toBeDefined();
+    });
+    expect(page2Signal!.aborted).toBe(false);
+
+    // Page 1 remains visible while page 2 is in flight, so range controls stay mounted.
     const thirtyDayBtn = [...container.querySelectorAll("button")].find(
       (btn) => btn.textContent?.trim() === "30 days",
     );
@@ -290,24 +281,121 @@ describe("Timeline progressive loading and abort handling", () => {
       thirtyDayBtn!.click();
     });
 
-    await vi.waitFor(() => {
-      expect(capturedSignals).toHaveLength(2);
-    });
-    expect(capturedSignals[1]!.aborted).toBe(false);
+    expect(page2Signal!.aborted).toBe(true);
+    expect(timelineApi.get).toHaveBeenCalledTimes(3);
+  });
 
-    const todayBtn = [...container.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "Today",
+  it("aborts an in-flight workTimelineApi.get request on unmount", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    timelineApi.get.mockImplementation(
+      (_companyId, _params, options?: { signal?: AbortSignal }) =>
+        new Promise<WorkTimelineResult>((_resolve, reject) => {
+          capturedSignal = options?.signal;
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
     );
-    // While 30d is loading, page is in skeleton; unmount cancels the in-flight 30d request.
-    if (todayBtn) {
-      await act(async () => {
-        todayBtn.click();
+
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(capturedSignal).toBeDefined();
+    });
+    expect(capturedSignal!.aborted).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+    expect(capturedSignal!.aborted).toBe(true);
+  });
+
+  it("merges multiple large timeline pages in linear work with deterministic bounds", () => {
+    const pageCount = 5;
+    const actorsPerPage = 40;
+    const spansPerPage = 200;
+    const eventsPerPage = 200;
+    const edgesPerPage = 100;
+    const totalInputItems = pageCount * (actorsPerPage + spansPerPage + eventsPerPage + edgesPerPage);
+    const maxAllowedReads = totalInputItems * 2;
+    let keyReads = 0;
+
+    const trackKey = <T extends object, K extends keyof T>(obj: T, key: K, value: T[K]): T => {
+      Object.defineProperty(obj, key, {
+        enumerable: true,
+        get() {
+          keyReads += 1;
+          if (keyReads > maxAllowedReads) {
+            throw new Error(`mergeTimelinePages exceeded linear read budget (${keyReads} > ${maxAllowedReads})`);
+          }
+          return value;
+        },
       });
-    } else {
-      await act(async () => {
-        root.unmount();
+      return obj;
+    };
+
+    const pages: WorkTimelineResult[] = Array.from({ length: pageCount }, (_, pageIdx) => {
+      const actors: WorkTimelineResult["actors"] = Array.from({ length: actorsPerPage }, (_, i) => {
+        // 50% overlap across consecutive pages
+        const idNum = pageIdx * (actorsPerPage / 2) + i;
+        return trackKey(
+          { id: "", type: "agent" as const, name: `Agent ${idNum}`, avatar: null, appearance: null },
+          "id",
+          `agent:a-${idNum}`,
+        );
       });
-    }
-    expect(capturedSignals[1]!.aborted).toBe(true);
+      const spans: WorkTimelineResult["spans"] = Array.from({ length: spansPerPage }, (_, i) => {
+        const idNum = pageIdx * (spansPerPage / 2) + i;
+        return trackKey(
+          makeSpan(`run-${idNum}`, `issue-${idNum}`),
+          "runId",
+          `run-${idNum}`,
+        );
+      });
+      const events: WorkTimelineResult["events"] = Array.from({ length: eventsPerPage }, (_, i) => {
+        const idNum = pageIdx * (eventsPerPage / 2) + i;
+        return trackKey(
+          {
+            actorId: "",
+            kind: "created" as const,
+            issueId: `issue-${idNum}`,
+            at: "2026-03-04T10:00:00.000Z",
+          },
+          "actorId",
+          `agent:a-${idNum % 60}`,
+        );
+      });
+      const edges: WorkTimelineResult["edges"] = Array.from({ length: edgesPerPage }, (_, i) => {
+        const idNum = pageIdx * (edgesPerPage / 2) + i;
+        return trackKey(
+          {
+            fromActorId: "",
+            toActorId: `agent:a-${(idNum + 1) % 60}`,
+            issueId: `issue-${idNum}`,
+            at: "2026-03-04T10:05:00.000Z",
+            kind: "delegation" as const,
+          },
+          "fromActorId",
+          `agent:a-${idNum % 60}`,
+        );
+      });
+      return makePage({
+        offset: pageIdx * 200,
+        limit: 200,
+        totalIssues: pageCount * 200,
+        hasMore: pageIdx < pageCount - 1,
+        actors,
+        spans,
+        events,
+        edges,
+      });
+    });
+
+    const merged = mergeTimelinePages(pages);
+    expect(merged).toBeDefined();
+    expect(merged!.actors).toHaveLength((pageCount - 1) * (actorsPerPage / 2) + actorsPerPage);
+    expect(merged!.spans).toHaveLength((pageCount - 1) * (spansPerPage / 2) + spansPerPage);
+    expect(merged!.events).toHaveLength((pageCount - 1) * (eventsPerPage / 2) + eventsPerPage);
+    expect(merged!.edges).toHaveLength((pageCount - 1) * (edgesPerPage / 2) + edgesPerPage);
+    expect(keyReads).toBe(totalInputItems);
   });
 });
