@@ -901,8 +901,20 @@ export function activityService(db: Db) {
       return enrichRunsForIssues(companyId, runsByIssue, options.precomputedExecutionProjections);
     },
 
-    issuesForRun: (runId: string, readCondition: SQL<boolean>, knownRun?: KnownRunForIssues) =>
-      queryIssuesForRun(db, runId, readCondition, knownRun),
+    issuesForRun: async (runId: string, readCondition: SQL<boolean>, knownRun?: KnownRunForIssues) => {
+      const run = knownRun
+        ? knownRun
+        : await db
+            .select({
+              companyId: heartbeatRuns.companyId,
+              issueId: heartbeatRuns.issueId,
+            })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, runId))
+            .then((rows) => rows[0] ?? null);
+      if (!run) return [];
+      return queryIssuesForRun(db, runId, readCondition, run);
+    },
 
     create: (data: typeof activityLog.$inferInsert) => db.transaction(async tx => {
       if (data.entityType === "issue") await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${data.entityId}`);

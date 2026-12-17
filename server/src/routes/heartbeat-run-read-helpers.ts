@@ -10,10 +10,11 @@ import {
   isCloudSupportSession,
   withoutGoogleOperationsForSupportSession,
 } from "../services/cloud-support-session.js";
+import { isHeartbeatRunTerminalStatus } from "../services/heartbeat/run-lifecycle.js";
 import type { accessService, heartbeatService, workspaceOperationService } from "../services/index.js";
 
 export type RunRedactionClient = {
-  redactorForRun?: (
+  redactorForRun: (
     companyId: string,
     runId: string,
     viewerUserId?: string | null,
@@ -30,36 +31,6 @@ export type CurrentUserRedactionOptions = {
   enabled: boolean;
 };
 
-const TERMINAL_HEARTBEAT_RUN_STATUSES = new Set([
-  "succeeded",
-  "failed",
-  "cancelled",
-  "timed_out",
-  "interrupted",
-]);
-
-function isTerminalHeartbeatRunStatus(status: string | null | undefined): boolean {
-  return typeof status === "string" && TERMINAL_HEARTBEAT_RUN_STATUSES.has(status);
-}
-
-export function prepareRunRedactor(
-  runRedactions: RunRedactionClient,
-  companyId: string,
-  runId: string,
-  viewerUserId?: string | null,
-): Promise<<T>(value: T) => Promise<T> | T> {
-  if (typeof runRedactions.redactorForRun === "function") {
-    return viewerUserId === undefined
-      ? runRedactions.redactorForRun(companyId, runId)
-      : runRedactions.redactorForRun(companyId, runId, viewerUserId);
-  }
-  return Promise.resolve(<T>(value: T) =>
-    viewerUserId === undefined
-      ? runRedactions.redactForRun(companyId, runId, value)
-      : runRedactions.redactForRun(companyId, runId, value, viewerUserId),
-  );
-}
-
 export async function hydrateAndRedactHeartbeatRun<
   TRun extends NonNullable<Awaited<ReturnType<ReturnType<typeof heartbeatService>["getRun"]>>>,
 >(input: {
@@ -72,7 +43,7 @@ export async function hydrateAndRedactHeartbeatRun<
   viewerUserId: string | null;
 }) {
   const decoratedRun = input.heartbeat.decorateActiveRunStatus(input.run);
-  if (isTerminalHeartbeatRunStatus(input.run.status)) {
+  if (isHeartbeatRunTerminalStatus(input.run.status)) {
     const [
       retryExhaustedReason,
       execution,
@@ -86,7 +57,7 @@ export async function hydrateAndRedactHeartbeatRun<
       listRunIdentityContexts(input.db, input.run.companyId, input.run.id),
       input.heartbeat.buildRunOutputSilence(input.run),
       input.getCurrentUserRedactionOptions(),
-      prepareRunRedactor(input.runRedactions, input.run.companyId, input.run.id, input.viewerUserId),
+      input.runRedactions.redactorForRun(input.run.companyId, input.run.id, input.viewerUserId),
     ]);
     return applyRunRedaction(
       redactCurrentUserValue(
@@ -130,13 +101,13 @@ export async function readAndRedactHeartbeatRunEvents(input: {
   afterSeq: unknown;
   limit: unknown;
 }) {
-  const canOverlapRedactor = isTerminalHeartbeatRunStatus(input.run.status);
+  const canOverlapRedactor = isHeartbeatRunTerminalStatus(input.run.status);
   if (input.view === "plugin-panels") {
     if (canOverlapRedactor) {
       const [rawPanels, options, applyRunRedaction] = await Promise.all([
         readTaskPanelActivations(input.db, input.run.companyId, input.run.id),
         input.getCurrentUserRedactionOptions(),
-        prepareRunRedactor(input.runRedactions, input.run.companyId, input.run.id),
+        input.runRedactions.redactorForRun(input.run.companyId, input.run.id),
       ]);
       const panels = redactCurrentUserValue(rawPanels, options);
       return applyRunRedaction(panels.map((panel) => redactEventPayload({ ...panel })));
@@ -166,7 +137,7 @@ export async function readAndRedactHeartbeatRunEvents(input: {
     const [events, currentUserRedactionOptions, applyRunRedaction] = await Promise.all([
       listEventsPromise,
       input.getCurrentUserRedactionOptions(),
-      prepareRunRedactor(input.runRedactions, input.run.companyId, input.run.id),
+      input.runRedactions.redactorForRun(input.run.companyId, input.run.id),
     ]);
     const redactedEvents = events.map((event) =>
       redactCurrentUserValue(
@@ -212,10 +183,10 @@ export async function readAndRedactHeartbeatRunLog(input: {
     ...(input.alignStartToRecord ? { alignStartToRecord: true } : {}),
     signal: input.signal,
   };
-  if (isTerminalHeartbeatRunStatus(input.run.status)) {
+  if (isHeartbeatRunTerminalStatus(input.run.status)) {
     const [result, applyRunRedaction] = await Promise.all([
       input.heartbeat.readLog(input.run, logOptions),
-      prepareRunRedactor(input.runRedactions, input.run.companyId, input.run.id),
+      input.runRedactions.redactorForRun(input.run.companyId, input.run.id),
     ]);
     return applyRunRedaction(result);
   }

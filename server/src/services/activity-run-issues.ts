@@ -1,6 +1,6 @@
 import { and, eq, inArray, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, issues } from "@paperclipai/db";
 import { visibleIssueCondition } from "./issue-visibility.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -14,19 +14,8 @@ export async function queryIssuesForRun(
   db: Db,
   runId: string,
   readCondition: SQL<boolean>,
-  knownRun?: KnownRunForIssues,
+  run: KnownRunForIssues,
 ) {
-  const run = knownRun
-    ? knownRun
-    : await db
-        .select({
-          companyId: heartbeatRuns.companyId,
-          issueId: heartbeatRuns.issueId,
-        })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, runId))
-        .then((rows) => rows[0] ?? null);
-  if (!run) return [];
 
   const activityIssueRows = await db
     .selectDistinct({ entityId: activityLog.entityId })
