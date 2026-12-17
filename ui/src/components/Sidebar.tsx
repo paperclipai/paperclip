@@ -40,10 +40,12 @@ import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { SidebarRecentTasks } from "./SidebarRecentTasks";
 import { useDialogActions } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
-import { heartbeatsApi } from "../api/heartbeats";
-import { instanceSettingsApi } from "../api/instanceSettings";
+import {
+  experimentalSettingsQueryOptions,
+  liveRunsQueryOptions,
+} from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
-import { useAttentionBadge } from "../hooks/useAttentionViews";
+import { useCoordinatorAttentionCount } from "../hooks/useCoordinatorAttentionCount";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useInboxMinePrefetchHandlers } from "../hooks/useInboxMineIssues";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
@@ -71,10 +73,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const inboxBadge = useInboxBadge(selectedCompanyId);
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions);
   const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
   const sharedLiveRuns = useSharedPollingQuery({
     companyId: selectedCompanyId,
@@ -88,8 +87,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
     leaderOnly: true,
   });
   const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+    ...liveRunsQueryOptions(selectedCompanyId!),
     enabled: sharedLiveRuns.enabled,
     refetchInterval: sharedLiveRuns.refetchInterval,
   });
@@ -111,10 +109,9 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   // item is hidden entirely until the flag is enabled (same no-flash pattern as
   // showWorkspacesLink — it defaults hidden, so no placeholder is needed).
   const showDecisions = experimentalSettings?.enableDecisions === true;
-  // The shared "For you" badge (PAP-749 Rule 5): same query as the Decisions
-  // page and the coordinator navigation, with no midnight reset.
-  const { count: attentionCount } = useAttentionBadge(selectedCompanyId, {
-    enabled: showDecisions,
+  // The shared "For you" badge: reuses cached feed counts on Decisions /
+  // Needs Attention and uses the lightweight summary endpoint off-surface.
+  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, showDecisions, {
     refetchInterval: 60_000,
   });
   // Conference Room Chat flag (PAP-136/PAP-137): the Conference Room nav item

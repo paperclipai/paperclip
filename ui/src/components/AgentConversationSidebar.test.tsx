@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
+import * as refresh from "@/lib/ui-refresh";
+import * as character from "./AgentCharacter";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -54,6 +56,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
     root = null;
     container.remove();
     document.body.innerHTML = "";
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
@@ -101,6 +104,42 @@ describe("AgentConversationSidebar row kebab menu", () => {
     });
     return trigger!;
   }
+
+  it.each(["Escape", "button"])("clears the shared search with %s and keeps focus in the chat list", (action) => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    renderSidebar({ initialSearch: "Former" });
+    const input = container.querySelector<HTMLInputElement>('[data-toolbar-search] input[aria-label="Search chats"]')!;
+    expect(input.value).toBe("Former");
+    expect(container.querySelectorAll("nav a")).toHaveLength(1);
+    act(() => {
+      if (action === "button") {
+        container.querySelector<HTMLButtonElement>("[data-toolbar-clear]")!.click();
+      } else {
+        input.focus();
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      }
+    });
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
+    expect(container.querySelectorAll("nav a")).toHaveLength(2);
+  });
+
+  it("tracks the page pointer only for the current chat with UI Refresh enabled", () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    const live = vi.spyOn(character, "AgentCharacter");
+    renderSidebar();
+    expect(live).toHaveBeenCalledTimes(1);
+    expect(live.mock.calls[0]?.[0]).toMatchObject({
+      agent: { id: "agent-1" }, trackingScope: "page", followCursor: true, size: 40,
+    });
+  });
+
+  it("keeps the selected portrait static with UI Refresh off", () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(false);
+    const live = vi.spyOn(character, "AgentCharacter");
+    renderSidebar();
+    expect(live).not.toHaveBeenCalled();
+  });
 
   it("places the kebab menu to the left of the pin and shows only 'Configure <Agent name>'", () => {
     const onSelect = vi.fn();

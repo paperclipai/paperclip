@@ -1,4 +1,5 @@
-import type { QueryFunctionContext } from "@tanstack/react-query";
+import type { QueryClient, QueryFunctionContext } from "@tanstack/react-query";
+import type { RecordDatabaseDetail } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -8,6 +9,37 @@ import { queryKeys } from "@/lib/queryKeys";
 export const RECORDS_METADATA_STALE_TIME_MS = 60_000;
 export const RECORD_DETAIL_STALE_TIME_MS = 30_000;
 export const EXPERIMENTAL_SETTINGS_STALE_TIME_MS = 60_000;
+
+export function canonicalizeRecordDatabaseRef(dbRef: string): string {
+  const trimmed = dbRef.trim();
+  if (!trimmed) return "";
+  let decoded = trimmed;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
+    decoded = trimmed;
+  }
+  return decoded.replace(/^\/+|\/+$/g, "").trim().toLowerCase();
+}
+
+export function seedRecordDatabaseCacheAliases(
+  queryClient: QueryClient,
+  companyId: string,
+  database: RecordDatabaseDetail,
+  fetchedRef?: string,
+): void {
+  const canonicalFetchedRef = fetchedRef ? canonicalizeRecordDatabaseRef(fetchedRef) : "";
+  const aliases = new Set<string>();
+  const canonicalId = canonicalizeRecordDatabaseRef(database.id);
+  const canonicalPath = canonicalizeRecordDatabaseRef(database.path);
+  if (canonicalId) aliases.add(canonicalId);
+  if (canonicalPath) aliases.add(canonicalPath);
+
+  for (const alias of aliases) {
+    if (alias === canonicalFetchedRef) continue;
+    queryClient.setQueryData(queryKeys.records.database(companyId, alias), database);
+  }
+}
 
 export function recordsDatabasesQueryOptions(
   companyId: string | null | undefined,
@@ -28,11 +60,17 @@ export function recordDatabaseQueryOptions(
   dbRef: string,
   options?: { enabled?: boolean; staleTime?: number },
 ) {
+  const canonicalRef = canonicalizeRecordDatabaseRef(dbRef);
   return {
-    queryKey: queryKeys.records.database(companyId ?? "", dbRef),
-    queryFn: ({ signal }: Pick<QueryFunctionContext, "signal">) =>
-      recordsApi.getDatabase(companyId!, dbRef, { signal }),
-    enabled: Boolean(companyId && dbRef) && (options?.enabled ?? true),
+    queryKey: queryKeys.records.database(companyId ?? "", canonicalRef),
+    queryFn: async ({ signal, client }: Pick<QueryFunctionContext, "signal" | "client">) => {
+      const database = await recordsApi.getDatabase(companyId!, canonicalRef, { signal });
+      if (companyId && database) {
+        seedRecordDatabaseCacheAliases(client, companyId, database, canonicalRef);
+      }
+      return database;
+    },
+    enabled: Boolean(companyId && canonicalRef) && (options?.enabled ?? true),
     staleTime: options?.staleTime ?? RECORDS_METADATA_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
   };

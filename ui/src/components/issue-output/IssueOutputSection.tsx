@@ -126,7 +126,7 @@ export function IssueOutputSection({ workProducts, resolveCreatorName, onMediaCl
       <div className="flex items-center gap-2">
         <Play className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
         <h3 className="text-sm font-medium text-muted-foreground">Output</h3>
-        <span className="text-xs text-muted-foreground">{count}</span>
+        <span className="count-badge text-xs text-muted-foreground">{count}</span>
       </div>
 
       {/* Stable anchor target so company Artifacts cards can deep-link to a

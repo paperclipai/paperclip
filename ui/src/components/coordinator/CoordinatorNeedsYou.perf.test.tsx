@@ -776,4 +776,77 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       dateNowSpy.mockRestore();
     }
   });
+
+  it("avoids /attention/summary refetches when switching Decisions -> History within 60s and on window focus while keeping invalidation immediate", async () => {
+    let nowMs = Date.parse("2026-12-04T15:00:00.000Z");
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const mineCard = buildAttentionCard(1, false);
+    mocks.attentionList.mockResolvedValue({
+      companyId: "company-1",
+      generatedAt: "2026-12-04T15:00:00.000Z",
+      totalCount: 1,
+      deskBadgeCount: 1,
+      waitingCount: 2,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 1 },
+      countsBySourceKind: {},
+      items: [mineCard],
+      receipts: [],
+    });
+
+    let navigateTo!: ReturnType<typeof useNavigate>;
+    function NavCapture() {
+      navigateTo = useNavigate();
+      return null;
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/decisions"]}>
+                <NavCapture />
+                <CoordinatorNeedsYou />
+              </MemoryRouter>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+
+      // Advance 50s (past the old 45s OFF_SURFACE_ATTENTION_SPACING_MS, within 60s staleTime)
+      // and switch to History -> reuses seeded summary with 0x /attention/summary calls.
+      nowMs += 50_000;
+      await act(async () => {
+        navigateTo("/decisions?folder=history");
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+
+      // Advance past 60s staleTime and trigger a window focus transition on History ->
+      // refetchOnWindowFocus: false keeps /attention/summary at 0x.
+      nowMs += 15_000;
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      await flush();
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+
+      // Explicit invalidation on History still fetches /attention/summary immediately.
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: queryKeys.attention("company-1") });
+      });
+      await flush();
+      expect(mocks.attentionSummary).toHaveBeenCalledTimes(1);
+    } finally {
+      focusManager.setFocused(undefined);
+      dateNowSpy.mockRestore();
+    }
+  });
 });

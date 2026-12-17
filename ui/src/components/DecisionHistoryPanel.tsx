@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { Agent, DecisionHistoryScope } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
-import { projectsApi } from "@/api/projects";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useNavigate } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { DECISION_HISTORY_OUTCOME_OPTIONS, DECISION_HISTORY_SCOPE_OPTIONS, DEFAULT_DECISION_HISTORY_SCOPE } from "@/lib/coordinator-attention";
@@ -56,7 +56,7 @@ export function DecisionHistoryPanel({
     const timer = setTimeout(() => setDebouncedSearch(search), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [search]);
-  const projects = useQuery({ queryKey: queryKeys.projects.list(companyId), queryFn: () => projectsApi.list(companyId) });
+  const projects = useQuery(companyProjectsQuery(companyId));
   const history = useInfiniteQuery({
     queryKey: [...queryKeys.attention(companyId), "history", { search: debouncedSearch, outcome, agentId, projectId, sort, scope }],
     queryFn: ({ pageParam, signal }) => attentionApi.history(

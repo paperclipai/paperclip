@@ -3,6 +3,7 @@ import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
 import {
   workspaceProviderFailureMessage,
   type WorkspaceProviderFailureSummary,
@@ -386,6 +387,14 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       body: "The agent did not start because this task's saved workspace is kept in remote workspace storage, "
         + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue this workspace.",
       nextAction: REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === SSH_WORKSPACE_PATH_UNAVAILABLE) {
+    return {
+      title: "SSH workspace folder unavailable",
+      body: "The agent did not start because the SSH user cannot create or open the remote workspace path set for this agent's SSH environment.",
+      nextAction: SSH_WORKSPACE_PATH_NEXT_ACTION,
       tone: "danger",
     };
   }

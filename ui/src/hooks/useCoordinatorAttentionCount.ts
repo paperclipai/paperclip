@@ -3,10 +3,9 @@ import { queryKeys } from "@/lib/queryKeys";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { attentionApi } from "@/api/attention";
 import { isAttentionFeedLocation, isAttentionTasksLocation } from "@/lib/live-invalidation-policy";
-import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batcher";
 import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled";
-import type { SharedAttentionSummaryCounts } from "./useAttentionViews";
-import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
+import { attentionSummaryQueryOptions, seedSharedAttentionSummaryCache } from "./useAttentionViews";
+import { coordinatorAttentionQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
 
 const MAX_TRACKED_FIRED_SNOOZES = 64;
@@ -30,21 +29,31 @@ function markSnoozeFired(queryClient: QueryClient, snoozeKey: string): void {
   set.add(snoozeKey);
 }
 
+export interface CoordinatorAttentionCountOptions {
+  /** Optional off-surface polling interval (foreground tabs only); on Decisions and
+   * coordinator Needs Attention, the active surface owns refreshes via live updates. */
+  refetchInterval?: number | false;
+}
+
 /** Navigation never starts a full-feed read. Reuse it on pages that own one;
  * elsewhere (including `/decisions/queues/:key`, which uses a queue-specific
  * query) desktop and mobile navigation share the same count-only summary read. */
-export function useCoordinatorAttentionCount(companyId: string | null | undefined, enabled = true) {
-  const { userId } = useCoordinatorWorkspaceEnabled();
+export function useCoordinatorAttentionCount(
+  companyId: string | null | undefined,
+  enabled = true,
+  options: CoordinatorAttentionCountOptions = {},
+) {
+  const { enabled: coordinatorWorkspaceEnabled, userId } = useCoordinatorWorkspaceEnabled();
   const location = useLocation();
   const canRead = enabled && !!companyId && !!userId;
   const feedPage = isAttentionFeedLocation(location.pathname, location.search ?? "");
-  const taskPage = isAttentionTasksLocation(location.pathname, location.search ?? "");
+  const taskPage = coordinatorWorkspaceEnabled !== false && isAttentionTasksLocation(location.pathname, location.search ?? "");
   const attention = useQuery({ queryKey: coordinatorAttentionQueryKey(companyId!, userId, "mine"),
     queryFn: () => attentionApi.list(companyId!, { all: true, view: "mine" }), enabled: false });
-  const summary = useQuery<SharedAttentionSummaryCounts>({ queryKey: coordinatorAttentionSummaryQueryKey(companyId!, userId),
-    queryFn: () => attentionApi.summary(companyId!), enabled: canRead && !feedPage && !taskPage,
-    staleTime: OFF_SURFACE_ATTENTION_SPACING_MS,
-    refetchOnWindowFocus: false });
+  const summary = useQuery(attentionSummaryQueryOptions(companyId, userId, {
+    enabled: canRead && !feedPage && !taskPage,
+    refetchInterval: options.refetchInterval,
+  }));
   const tasks = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
     queryFn: () => attentionApi.taskIndex(companyId!), enabled: false });
   // These are three projections of the same company/person count. Keep the
@@ -53,17 +62,8 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
   const queryClient = useQueryClient();
   useEffect(() => {
     if (!canRead || !companyId || !userId || !tasks.data) return;
-    const summaryKey = coordinatorAttentionSummaryQueryKey(companyId, userId);
-    const existing = queryClient.getQueryData<SharedAttentionSummaryCounts>(summaryKey);
-    const incomingTime = Date.parse(tasks.data.generatedAt ?? "") || 0;
-    const existingTime = Date.parse(existing?.generatedAt ?? "") || 0;
-    if (existing && incomingTime <= existingTime) return;
     const { taskIds: _taskIds, ...sharedSummary } = tasks.data;
-    queryClient.setQueryData<SharedAttentionSummaryCounts>(
-      summaryKey,
-      sharedSummary,
-      { updatedAt: tasks.dataUpdatedAt || Date.now() },
-    );
+    seedSharedAttentionSummaryCache(queryClient, companyId, userId, sharedSummary, tasks.dataUpdatedAt || Date.now());
   }, [canRead, companyId, userId, tasks.data, tasks.dataUpdatedAt, queryClient]);
 
   const snapshots = feedPage ? [attention, tasks, summary] : taskPage ? [tasks, attention, summary] : [summary, attention, tasks];

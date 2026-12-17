@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Database, Kanban, Lock } from "lucide-react";
 import {
@@ -54,10 +54,21 @@ import {
   readLastRecordDatabaseView,
   resolveRecordDatabaseView,
   resolveVisibleColumnsForView,
-  type ResolvedRecordDatabaseView,
 } from "@/components/records/record-utils";
 
 const RECORD_SEARCH_DEBOUNCE_MS = 180;
+const EMPTY_FILTERS: RecordFilterClause[] = [];
+const DEFAULT_SORTS: RecordSortClause[] = [{ field: "position", direction: "asc" }];
+
+interface LocalViewOverrides {
+  scopeKey: string;
+  layout?: RecordViewLayout;
+  filters?: RecordFilterClause[];
+  sorts?: RecordSortClause[];
+  boardGroupColOverride?: string;
+  visibleColumnIds?: string[] | null;
+  settings?: RecordViewSettings;
+}
 
 export interface RecordDatabaseDetailProps {
   databasePath: string;
@@ -72,25 +83,14 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const selectedRecordId = searchParams.get("record");
   const urlViewParam = searchParams.get("view");
-  const lastAppliedViewRef = useRef<{ databaseId: string; viewToken: string } | null>(null);
-  const [appliedView, setAppliedView] = useState<{ databaseId: string; viewToken: string } | null>(
-    null,
-  );
-
-  const [activeViewId, setActiveViewId] = useState<string>("__default__");
-  const [fallbackLayout, setFallbackLayout] = useState<RecordViewLayout>("table");
-  const [boardGroupColOverride, setBoardGroupColOverride] = useState<string>("");
-  const [localVisibleColumnIds, setLocalVisibleColumnIds] = useState<
-    string[] | null | undefined
-  >(undefined);
-  const [localViewSettings, setLocalViewSettings] = useState<RecordViewSettings>({});
+  const [pendingUrlView, setPendingUrlView] = useState<{
+    databaseId: string;
+    viewToken: string;
+  } | null>(null);
+  const [localOverrides, setLocalOverrides] = useState<LocalViewOverrides | null>(null);
 
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [filters, setFilters] = useState<RecordFilterClause[]>([]);
-  const [sorts, setSorts] = useState<RecordSortClause[]>([
-    { field: "position", direction: "asc" },
-  ]);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [sortPopoverOpen, setSortPopoverOpen] = useState(false);
 
@@ -188,87 +188,116 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [setSearchParams],
   );
 
-  const commitAppliedView = useCallback((databaseId: string, viewToken: string) => {
-    const nextAppliedView = { databaseId, viewToken };
-    lastAppliedViewRef.current = nextAppliedView;
-    setAppliedView(nextAppliedView);
-  }, []);
-
-  const applyResolvedView = useCallback(
+  const selectViewToken = useCallback(
     (
       databaseId: string,
-      resolved: ResolvedRecordDatabaseView,
-      options?: { replaceUrl?: boolean; skipUrlSync?: boolean },
+      viewToken: string,
+      options?: { replaceUrl?: boolean; nextOverrides?: LocalViewOverrides | null },
     ) => {
-      commitAppliedView(databaseId, resolved.token);
-      if (resolved.kind === "saved") {
-        const { view } = resolved;
-        setActiveViewId(view.id);
-        setFallbackLayout(view.layout);
-        setFilters(view.filters ?? []);
-        setSorts(
-          view.sorts && view.sorts.length > 0
-            ? view.sorts
-            : [{ field: "position", direction: "asc" }],
-        );
-        setBoardGroupColOverride(view.groupByColumnId ?? "");
-        setLocalVisibleColumnIds(view.visibleColumnIds);
-        setLocalViewSettings(view.settings ?? {});
+      setLocalOverrides(options?.nextOverrides ?? null);
+      if (urlViewParam !== viewToken) {
+        setPendingUrlView({ databaseId, viewToken });
       } else {
-        setActiveViewId(`__${resolved.layout}__`);
-        setFallbackLayout(resolved.layout);
-        setFilters([]);
-        setSorts([{ field: "position", direction: "asc" }]);
-        setBoardGroupColOverride("");
-        setLocalVisibleColumnIds(null);
-        setLocalViewSettings({});
+        setPendingUrlView(null);
       }
-      persistLastRecordDatabaseView(databaseId, resolved.token);
-      if (!options?.skipUrlSync) {
-        syncViewInUrl(resolved.token, options?.replaceUrl ?? true);
-      }
+      persistLastRecordDatabaseView(databaseId, viewToken);
+      syncViewInUrl(viewToken, options?.replaceUrl ?? false);
     },
-    [commitAppliedView, syncViewInUrl],
+    [syncViewInUrl, urlViewParam],
   );
+
+  const isPendingUrlViewForDatabase = Boolean(
+    database &&
+      pendingUrlView &&
+      pendingUrlView.databaseId === database.id &&
+      urlViewParam !== pendingUrlView.viewToken,
+  );
+  const effectiveUrlViewParam = isPendingUrlViewForDatabase
+    ? pendingUrlView!.viewToken
+    : urlViewParam;
 
   const resolvedView = useMemo(() => {
     if (!database) return null;
     return resolveRecordDatabaseView({
-      urlViewParam,
+      urlViewParam: effectiveUrlViewParam,
       storedViewToken: readLastRecordDatabaseView(database.id),
       savedViews,
     });
-  }, [database, savedViews, urlViewParam]);
+  }, [database, effectiveUrlViewParam, savedViews]);
 
   useEffect(() => {
-    if (!database || !resolvedView) return;
-    const last = lastAppliedViewRef.current;
-    if (last && last.databaseId === database.id && last.viewToken === resolvedView.token) {
-      if (urlViewParam !== resolvedView.token) {
-        syncViewInUrl(resolvedView.token, true);
+    if (!database) return;
+    if (pendingUrlView) {
+      if (pendingUrlView.databaseId !== database.id || urlViewParam === pendingUrlView.viewToken) {
+        setPendingUrlView(null);
       }
       return;
     }
-    applyResolvedView(database.id, resolvedView, {
-      replaceUrl: true,
-      skipUrlSync: urlViewParam === resolvedView.token,
-    });
-  }, [applyResolvedView, database, resolvedView, syncViewInUrl, urlViewParam]);
+    if (!resolvedView) return;
+    persistLastRecordDatabaseView(database.id, resolvedView.token);
+    if (urlViewParam !== resolvedView.token) {
+      syncViewInUrl(resolvedView.token, true);
+    }
+  }, [database, pendingUrlView, resolvedView, syncViewInUrl, urlViewParam]);
 
-  const activeSavedView = useMemo(
-    () => savedViews.find((v) => v.id === activeViewId) ?? null,
-    [activeViewId, savedViews],
+  const currentViewScopeKey =
+    database && resolvedView ? `${database.id}:${resolvedView.token}` : null;
+  const activeOverrides =
+    localOverrides && localOverrides.scopeKey === currentViewScopeKey
+      ? localOverrides
+      : null;
+
+  const patchLocalOverrides = useCallback(
+    (patch: Partial<Omit<LocalViewOverrides, "scopeKey">>) => {
+      if (!currentViewScopeKey) return;
+      setLocalOverrides((prev) => {
+        const current = prev && prev.scopeKey === currentViewScopeKey ? prev : null;
+        return {
+          ...(current ?? { scopeKey: currentViewScopeKey }),
+          ...patch,
+          scopeKey: currentViewScopeKey,
+        };
+      });
+    },
+    [currentViewScopeKey],
   );
 
-  const currentLayout: RecordViewLayout = fallbackLayout;
+  const activeSavedView = resolvedView?.kind === "saved" ? resolvedView.view : null;
+
+  const currentLayout: RecordViewLayout =
+    activeOverrides?.layout ??
+    (resolvedView?.kind === "saved"
+      ? resolvedView.view.layout
+      : (resolvedView?.layout ?? "table"));
+
+  const filters = useMemo(
+    () =>
+      activeOverrides?.filters ??
+      (activeSavedView?.filters && activeSavedView.filters.length > 0
+        ? activeSavedView.filters
+        : EMPTY_FILTERS),
+    [activeOverrides?.filters, activeSavedView?.filters],
+  );
+
+  const sorts = useMemo(
+    () =>
+      activeOverrides?.sorts ??
+      (activeSavedView?.sorts && activeSavedView.sorts.length > 0
+        ? activeSavedView.sorts
+        : DEFAULT_SORTS),
+    [activeOverrides?.sorts, activeSavedView?.sorts],
+  );
+
+  const boardGroupColOverride =
+    activeOverrides?.boardGroupColOverride ?? (activeSavedView?.groupByColumnId ?? "");
 
   const effectiveViewSettings = useMemo(
     () =>
       normalizeRecordViewSettings({
         ...(activeSavedView?.settings ?? {}),
-        ...localViewSettings,
+        ...(activeOverrides?.settings ?? {}),
       }),
-    [activeSavedView?.settings, localViewSettings],
+    [activeOverrides?.settings, activeSavedView?.settings],
   );
 
   const activeBoardGroupColumn = useMemo(() => {
@@ -290,9 +319,9 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   }, [activeSavedView?.groupByColumnId, boardGroupColOverride, groupableColumns]);
 
   const effectiveVisibleColumnIds =
-    localVisibleColumnIds !== undefined
-      ? localVisibleColumnIds
-      : activeSavedView?.visibleColumnIds;
+    activeOverrides?.visibleColumnIds !== undefined
+      ? activeOverrides.visibleColumnIds
+      : (activeSavedView?.visibleColumnIds ?? null);
 
   const visibleColumns = useMemo(
     () =>
@@ -324,13 +353,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [debouncedSearch, filters, includeBodyForPreview, sorts],
   );
 
-  const isViewReady = Boolean(
-    database &&
-      resolvedView &&
-      appliedView !== null &&
-      appliedView.databaseId === database.id &&
-      appliedView.viewToken === resolvedView.token,
-  );
+  const isViewReady = Boolean(database && resolvedView);
 
   const recordsQuery = useInfiniteQuery({
     queryKey: queryKeys.records.query(
@@ -435,16 +458,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       setAddViewOpen(false);
       await invalidateDatabaseAndRecords();
       if (database) {
-        applyResolvedView(
-          database.id,
-          { kind: "saved", view, token: view.id },
-          { replaceUrl: true },
-        );
-      } else {
-        setActiveViewId(view.id);
-        setFallbackLayout(view.layout);
-        setLocalVisibleColumnIds(view.visibleColumnIds);
-        setLocalViewSettings(view.settings ?? {});
+        selectViewToken(database.id, view.id, { replaceUrl: true });
       }
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -472,12 +486,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           storedViewToken: null,
           savedViews: remainingViews,
         });
-        applyResolvedView(database.id, fallbackView, { replaceUrl: true });
-      } else {
-        setActiveViewId("__table__");
-        setFallbackLayout("table");
-        setLocalVisibleColumnIds(null);
-        setLocalViewSettings({});
+        selectViewToken(database.id, fallbackView.token, { replaceUrl: true });
       }
       await invalidateDatabaseAndRecords();
     },
@@ -650,7 +659,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const handleFiltersChange = useCallback(
     (nextFilters: RecordFilterClause[]) => {
-      setFilters(nextFilters);
+      patchLocalOverrides({ filters: nextFilters });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -658,12 +667,12 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   const handleSortsChange = useCallback(
     (nextSorts: RecordSortClause[]) => {
-      setSorts(nextSorts);
+      patchLocalOverrides({ sorts: nextSorts });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -671,27 +680,25 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   const handleSortColumn = useCallback(
     (field: string, explicitDirection?: "asc" | "desc") => {
-      setSorts((prev) => {
-        const nextSorts: RecordSortClause[] = explicitDirection
-          ? [{ field, direction: explicitDirection }]
-          : prev[0]?.field === field
-            ? [{ field, direction: prev[0].direction === "asc" ? "desc" : "asc" }]
-            : [{ field, direction: "asc" }];
-        if (activeSavedView && canManageSchema) {
-          updateViewMutation.mutate({
-            viewId: activeSavedView.id,
-            dto: { sorts: nextSorts },
-          });
-        }
-        return nextSorts;
-      });
+      const nextSorts: RecordSortClause[] = explicitDirection
+        ? [{ field, direction: explicitDirection }]
+        : sorts[0]?.field === field
+          ? [{ field, direction: sorts[0].direction === "asc" ? "desc" : "asc" }]
+          : [{ field, direction: "asc" }];
+      patchLocalOverrides({ sorts: nextSorts });
+      if (activeSavedView && canManageSchema) {
+        updateViewMutation.mutate({
+          viewId: activeSavedView.id,
+          dto: { sorts: nextSorts },
+        });
+      }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, sorts, updateViewMutation],
   );
 
   const handleChangeLayout = useCallback(
@@ -701,10 +708,10 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           ? (activeBoardGroupColumn?.id ?? groupableColumns[0]?.id ?? null)
           : null;
       if (activeSavedView) {
-        setFallbackLayout(nextLayout);
-        if (nextLayout === "board" && groupId) {
-          setBoardGroupColOverride(groupId);
-        }
+        patchLocalOverrides({
+          layout: nextLayout,
+          ...(nextLayout === "board" && groupId ? { boardGroupColOverride: groupId } : {}),
+        });
         if (canManageSchema) {
           updateViewMutation.mutate({
             viewId: activeSavedView.id,
@@ -716,32 +723,39 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         }
         return;
       }
-      setActiveViewId(`__${nextLayout}__`);
-      setFallbackLayout(nextLayout);
-      if (nextLayout === "board" && groupId) {
-        setBoardGroupColOverride(groupId);
-      }
       if (database) {
-        commitAppliedView(database.id, nextLayout);
-        persistLastRecordDatabaseView(database.id, nextLayout);
-        syncViewInUrl(nextLayout, false);
+        const nextScopeKey = `${database.id}:${nextLayout}`;
+        const carriedOverrides: LocalViewOverrides | null =
+          activeOverrides || (nextLayout === "board" && groupId)
+            ? {
+                ...(activeOverrides ?? {}),
+                scopeKey: nextScopeKey,
+                layout: undefined,
+                ...(nextLayout === "board" && groupId ? { boardGroupColOverride: groupId } : {}),
+              }
+            : null;
+        selectViewToken(database.id, nextLayout, {
+          replaceUrl: false,
+          nextOverrides: carriedOverrides,
+        });
       }
     },
     [
       activeBoardGroupColumn?.id,
+      activeOverrides,
       activeSavedView,
       canManageSchema,
-      commitAppliedView,
       database,
       groupableColumns,
-      syncViewInUrl,
+      patchLocalOverrides,
+      selectViewToken,
       updateViewMutation,
     ],
   );
 
   const handleChangeGroupByColumn = useCallback(
     (columnId: string) => {
-      setBoardGroupColOverride(columnId);
+      patchLocalOverrides({ boardGroupColOverride: columnId });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -749,12 +763,12 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   const handleChangeVisibleColumnIds = useCallback(
     (nextColumnIds: string[]) => {
-      setLocalVisibleColumnIds(nextColumnIds);
+      patchLocalOverrides({ visibleColumnIds: nextColumnIds });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -762,13 +776,17 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   const handleUpdateViewSettings = useCallback(
     (patch: Partial<RecordViewSettings>) => {
-      const merged = { ...(activeSavedView?.settings ?? {}), ...localViewSettings, ...patch };
-      setLocalViewSettings(merged);
+      const merged = {
+        ...(activeSavedView?.settings ?? {}),
+        ...(activeOverrides?.settings ?? {}),
+        ...patch,
+      };
+      patchLocalOverrides({ settings: merged });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
@@ -776,7 +794,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, localViewSettings, updateViewMutation],
+    [activeOverrides?.settings, activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
   );
 
   if (databaseQuery.isLoading || dbQueryView.kind === "reconnecting") {
@@ -852,18 +870,10 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           currentLayout={currentLayout}
           canManageSchema={canManageSchema}
           onSelectSavedView={(view) => {
-            applyResolvedView(
-              database.id,
-              { kind: "saved", view, token: view.id },
-              { replaceUrl: false },
-            );
+            selectViewToken(database.id, view.id, { replaceUrl: false });
           }}
           onSelectFallbackLayout={(layout) => {
-            applyResolvedView(
-              database.id,
-              { kind: "fallback", layout, token: layout },
-              { replaceUrl: false },
-            );
+            selectViewToken(database.id, layout, { replaceUrl: false });
           }}
           onAddView={() => {
             setMutationError(null);

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/lib/router";
@@ -75,7 +76,7 @@ function CopyableInline({ value, label, mono }: { value: string; label?: string;
         title={copied ? "Copied!" : "Copy"}
         aria-label={copied ? "Copied to clipboard" : `Copy ${label ?? "value"}`}
       >
-        {copied ? <Check className="h-3 w-3 text-green-500" /> : <Copy className="h-3 w-3" />}
+        {copied ? <Check className={uiStyle("h-3 w-3 text-green-500", "h-3 w-3 text-success")} /> : <Copy className="h-3 w-3" />}
       </button>
     </span>
   );
@@ -132,9 +133,9 @@ function workspaceDetailLink(input: {
 
 function statusBadge(status: string) {
   const colors: Record<string, string> = {
-    active: "bg-green-500/15 text-green-700 dark:text-green-400",
+    active: uiStyle("bg-green-500/15 text-green-700 dark:text-green-400", "bg-success-surface text-success"),
     idle: "bg-muted text-muted-foreground",
-    in_review: "bg-blue-500/15 text-blue-700 dark:text-blue-400",
+    in_review: uiStyle("bg-blue-500/15 text-blue-700 dark:text-blue-400", "bg-info-surface text-info"),
     archived: "bg-muted text-muted-foreground",
   };
   return (
@@ -451,7 +452,7 @@ export function IssueWorkspaceCard({
       {editing && workspaceIsolationControlsVisible && (
         <div className="space-y-2 pt-1">
           <select
-            className="w-full rounded border border-border bg-transparent px-2 py-1.5 text-xs outline-none"
+            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1.5 text-xs outline-none", "field-outline bg-transparent px-2 py-1.5 text-xs")}`}
             value={draftSelection}
             onChange={(e) => {
               const nextMode = e.target.value as typeof draftSelection;

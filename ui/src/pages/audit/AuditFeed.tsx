@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
@@ -261,7 +262,7 @@ function AuditRow({
                 View run
               </Link>
             ) : null}
-            <span className="font-mono text-(length:--text-micro) opacity-70">{record.action}</span>
+            <span className={uiStyle("font-mono text-(length:--text-micro) opacity-70", "font-mono text-(length:--text-micro) text-muted-foreground")}>{record.action}</span>
           </div>
         </div>
         <time
@@ -336,6 +337,7 @@ export function AuditFeed({
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: Boolean(companyId),
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const lacksAgentAuditPermission =
     evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
@@ -346,13 +348,17 @@ export function AuditFeed({
 
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
+    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
-    queryFn: () => accessApi.listUserDirectory(companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId, { signal }),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const agentMap = useMemo(
@@ -800,8 +806,11 @@ export function AuditFeed({
           <Button
             variant="outline"
             size="sm"
-            onClick={() => feed.fetchNextPage()}
-            disabled={feed.isFetchingNextPage}
+            onClick={() => {
+              if (feed.isFetching) return;
+              void feed.fetchNextPage();
+            }}
+            disabled={feed.isFetching}
           >
             {feed.isFetchingNextPage ? "Loading…" : "Load more"}
           </Button>

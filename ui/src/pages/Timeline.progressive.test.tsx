@@ -13,6 +13,7 @@ const routeState = vi.hoisted(() => ({
   search: "",
   setBreadcrumbs: vi.fn(),
   streamlined: false,
+  streamlinedLoaded: true,
 }));
 
 vi.mock("@/api/workTimeline", () => ({
@@ -30,7 +31,10 @@ vi.mock("@/lib/router", () => ({
   useLocation: () => ({ pathname: "/activity/timeline", search: routeState.search, hash: "" }),
 }));
 vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({
-  useStreamlinedUiEnabled: () => ({ enabled: routeState.streamlined }),
+  useStreamlinedUiEnabled: () => ({
+    enabled: routeState.streamlined,
+    loaded: routeState.streamlinedLoaded,
+  }),
 }));
 vi.mock("@/components/PageSkeleton", () => ({
   PageSkeleton: () => <div data-testid="timeline-skeleton" />,
@@ -115,6 +119,7 @@ describe("Timeline progressive loading and abort handling", () => {
     vi.clearAllMocks();
     routeState.search = "";
     routeState.streamlined = false;
+    routeState.streamlinedLoaded = true;
     client = new QueryClient({
       defaultOptions: {
         queries: { retry: false },
@@ -397,5 +402,68 @@ describe("Timeline progressive loading and abort handling", () => {
     expect(merged!.events).toHaveLength((pageCount - 1) * (eventsPerPage / 2) + eventsPerPage);
     expect(merged!.edges).toHaveLength((pageCount - 1) * (edgesPerPage / 2) + edgesPerPage);
     expect(keyReads).toBe(totalInputItems);
+  });
+
+  it("fires only 1x initial GET /timeline when streamlined UI settles without ?projectId=", async () => {
+    timelineApi.get.mockResolvedValue(
+      makePage({
+        offset: 0,
+        limit: 200,
+        totalIssues: 1,
+        hasMore: false,
+        spans: [makeSpan("run-1", "issue-1")],
+      }),
+    );
+
+    routeState.search = "";
+    routeState.streamlined = false;
+    routeState.streamlinedLoaded = false;
+
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(timelineApi.get).toHaveBeenCalledTimes(1);
+    });
+
+    routeState.streamlined = true;
+    routeState.streamlinedLoaded = true;
+    await render(<Timeline />);
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+    expect(timelineApi.get).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for streamlined UI setting before fetching when ?projectId= is present so only 1x GET /timeline fires", async () => {
+    timelineApi.get.mockResolvedValue(
+      makePage({
+        offset: 0,
+        limit: 200,
+        totalIssues: 1,
+        hasMore: false,
+        spans: [makeSpan("run-1", "issue-1")],
+      }),
+    );
+
+    routeState.search = "?projectId=project-1";
+    routeState.streamlined = false;
+    routeState.streamlinedLoaded = false;
+
+    await render(<Timeline />);
+    expect(timelineApi.get).toHaveBeenCalledTimes(0);
+
+    routeState.streamlined = true;
+    routeState.streamlinedLoaded = true;
+    await render(<Timeline />);
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+    expect(timelineApi.get).toHaveBeenCalledTimes(1);
+    expect(timelineApi.get).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({ projectId: "project-1", limit: 200, offset: 0 }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 });

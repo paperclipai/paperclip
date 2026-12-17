@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 
 import { providerWorkResumed, usageLimitFailure } from "./attention-provider-limits.js";
@@ -46,21 +46,9 @@ export function listAttentionExhaustedRuns(
   // Keep both receipt filters as SQL literals so prepared statements match
   // `heartbeat_run_events_retry_exhausted_idx`, and omit `message` on compact
   // reads so Postgres can use an Index-Only Scan without heap visits.
-  const exhaustionFilter = and(
-    eq(heartbeatRunEvents.companyId, companyId),
-    sql`${heartbeatRunEvents.eventType} = 'lifecycle'`,
-    sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
-  );
-  const latestExhaustion = db
-    .selectDistinctOn([heartbeatRunEvents.runId], {
-      runId: heartbeatRunEvents.runId,
-      eventId: heartbeatRunEvents.id,
-      message: options.compact ? sql<string | null>`null` : heartbeatRunEvents.message,
-    })
-    .from(heartbeatRunEvents)
-    .where(exhaustionFilter)
-    .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
-    .as("latest_exhaustion");
+  const latestExhaustionSelectMessage = options.compact
+    ? sql`null::text as "message"`
+    : sql`${heartbeatRunEvents.message} as "message"`;
 
   const legacyIssueText = legacyContextIssueTextSql();
   const resolvedIssueUuid = sql<string | null>`case
@@ -72,12 +60,69 @@ export function listAttentionExhaustedRuns(
     end
   end`;
 
-  const baseQuery = db
+  const closedIssuesJoin = options.excludeClosedIssues
+    ? sql`left join ${issues}
+        on ${issues.companyId} = ${companyId}
+        and ${issues.id} = ${resolvedIssueUuid}`
+    : sql``;
+
+  const closedIssuesPredicate = options.excludeClosedIssues
+    ? sql`and (
+        (
+          ${heartbeatRuns.issueId} is null
+          and ${heartbeatRuns.nativeIssueId} is null
+          and ${legacyIssueText} is null
+        )
+        or (
+          ${issues.id} is not null
+          and ${issues.status} not in ('done', 'cancelled')
+          and ${issues.hiddenAt} is null
+          and ${issues.harnessKind} is null
+          and ${issues.scope} <> 'chat'
+          and ${issues.conversationAgentId} is null
+        )
+      )`
+    : sql``;
+
+  const candidateRunsSubquery = sql`(
+    with "candidate_runs" as materialized (
+      select
+        ${heartbeatRuns.id} as "run_id",
+        ${agents.name} as "agent_name",
+        "latest_exhaustion"."event_id" as "event_id",
+        "latest_exhaustion"."message" as "exhaustion_message"
+      from ${heartbeatRuns}
+      inner join ${agents}
+        on ${heartbeatRuns.agentId} = ${agents.id}
+        and ${agents.companyId} = ${companyId}
+      inner join (
+        select distinct on (${heartbeatRunEvents.runId})
+          ${heartbeatRunEvents.runId} as "run_id",
+          ${heartbeatRunEvents.id} as "event_id",
+          ${latestExhaustionSelectMessage}
+        from ${heartbeatRunEvents}
+        where ${heartbeatRunEvents.companyId} = ${companyId}
+          and ${heartbeatRunEvents.eventType} = 'lifecycle'
+          and ${heartbeatRunEvents.message} like 'Bounded retry exhausted%'
+        order by ${heartbeatRunEvents.runId} asc, ${heartbeatRunEvents.id} desc
+      ) "latest_exhaustion"
+        on "latest_exhaustion"."run_id" = ${heartbeatRuns.id}
+      ${closedIssuesJoin}
+      where ${heartbeatRuns.companyId} = ${companyId}
+        and ${agents.status} <> 'terminated'
+        and ${heartbeatRuns.status} in ('failed', 'timed_out')
+        ${closedIssuesPredicate}
+    )
+    select "run_id", "agent_name", "event_id", "exhaustion_message"
+    from "candidate_runs"
+  ) as "candidate_runs"`;
+
+  return db
     .select({
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
-      agentName: agents.name,
+      agentName: sql<string>`"candidate_runs"."agent_name"`,
       status: heartbeatRuns.status,
       error: options.compact ? sql<string | null>`null` : heartbeatRuns.error,
       errorCode: heartbeatRuns.errorCode,
@@ -127,45 +172,17 @@ export function listAttentionExhaustedRuns(
       createdAt: heartbeatRuns.createdAt,
       updatedAt: heartbeatRuns.updatedAt,
       finishedAt: heartbeatRuns.finishedAt,
-      exhaustionMessage: options.compact ? sql<string | null>`null` : latestExhaustion.message,
+      exhaustionMessage: options.compact
+        ? sql<string | null>`null`
+        : sql<string | null>`"candidate_runs"."exhaustion_message"`,
     })
-    .from(heartbeatRuns)
-    .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
-    .innerJoin(latestExhaustion, eq(latestExhaustion.runId, heartbeatRuns.id));
-
-  const joinedQuery = options.excludeClosedIssues
-    ? baseQuery.leftJoin(
-        issues,
-        and(
-          eq(issues.companyId, companyId),
-          sql`${issues.id} = ${resolvedIssueUuid}`,
-        ),
-      )
-    : baseQuery;
-
-  return joinedQuery
-    .where(and(
-      eq(heartbeatRuns.companyId, companyId),
-      eq(agents.companyId, companyId),
-      sql`${agents.status} <> 'terminated'`,
-      sql`${heartbeatRuns.status} in ('failed', 'timed_out')`,
-      options.excludeClosedIssues
-        ? or(
-            and(
-              isNull(heartbeatRuns.issueId),
-              isNull(heartbeatRuns.nativeIssueId),
-              sql`${legacyIssueText} is null`,
-            ),
-            and(
-              sql`${issues.id} is not null`,
-              sql`${issues.status} not in ('done', 'cancelled')`,
-              isNull(issues.hiddenAt),
-              isNull(issues.harnessKind),
-              sql`${issues.scope} <> 'chat'`,
-              isNull(issues.conversationAgentId),
-            ),
-          )
-        : undefined,
-    ))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(latestExhaustion.eventId));
+    .from(candidateRunsSubquery)
+    .innerJoin(
+      heartbeatRuns,
+      and(
+        eq(heartbeatRuns.companyId, companyId),
+        sql`${heartbeatRuns.id} = "candidate_runs"."run_id"`,
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt), sql`"candidate_runs"."event_id" desc`);
 }

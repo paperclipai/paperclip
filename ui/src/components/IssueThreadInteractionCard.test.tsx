@@ -62,6 +62,11 @@ import {
   connectedConnectionIntentInteraction,
 } from "../fixtures/issueThreadInteractionFixtures";
 
+vi.mock("@/lib/ui-refresh", () => ({
+  uiRefresh: true,
+  uiStyle: (_production: string, refresh: string) => refresh,
+}));
+
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
@@ -1324,16 +1329,15 @@ describe("IssueThreadInteractionCard", () => {
   it("renders a plan confirmation as a distinct state-coloured plan card", () => {
     const pending = renderCard({ interaction: pendingRequestConfirmationInteraction });
     const pendingShell = pending.firstElementChild as HTMLElement;
-    expect(pendingShell.className).toContain("border-violet-500/80");
+    expect(pendingShell.className).toContain("border-review/40");
     expect(pendingShell.className).not.toContain("border-l-");
     expect(pending.textContent).toContain("Plan");
     expect(pending.textContent).toContain("In review");
-    // Approve is a neutral CTA (foreground/background), not the blue primary.
     const approve = Array.from(pending.querySelectorAll("button")).find((button) =>
       button.textContent?.includes("Approve plan"),
     );
-    expect(approve?.className).toContain("bg-foreground");
-    expect(approve?.className).not.toContain("bg-primary");
+    expect(approve?.classList).toContain("bg-foreground");
+    expect(approve?.classList).not.toContain("bg-primary");
 
     act(() => root?.unmount());
     pending.remove();
@@ -1342,7 +1346,7 @@ describe("IssueThreadInteractionCard", () => {
     const accepted = renderCard({
       interaction: { ...pendingRequestConfirmationInteraction, status: "accepted" },
     });
-    expect((accepted.firstElementChild as HTMLElement).className).toContain("border-green-500/80");
+    expect((accepted.firstElementChild as HTMLElement).className).toContain("border-success/40");
     expect(accepted.textContent).toContain("Approved");
 
     act(() => root?.unmount());
@@ -1352,7 +1356,7 @@ describe("IssueThreadInteractionCard", () => {
     const resumeFailed = renderCard({
       interaction: planApprovalResumeFailedRequestConfirmationInteraction,
     });
-    expect((resumeFailed.firstElementChild as HTMLElement).className).toContain("border-amber-500/70");
+    expect((resumeFailed.firstElementChild as HTMLElement).className).toContain("border-warning/40");
     expect(resumeFailed.textContent).toContain("Approved — agent resume failed");
     expect(resumeFailed.textContent).toContain("Agent resume failed");
     expect(resumeFailed.textContent).toContain("Paperclip needs attention before the agent can resume this approved work.");
@@ -1369,7 +1373,7 @@ describe("IssueThreadInteractionCard", () => {
         result: { version: 1, outcome: "rejected", reason: "Tighten the spacing" },
       },
     });
-    expect((rejected.firstElementChild as HTMLElement).className).toContain("border-red-500/80");
+    expect((rejected.firstElementChild as HTMLElement).className).toContain("border-destructive/40");
     expect(rejected.textContent).toContain("Changes requested");
   });
 
