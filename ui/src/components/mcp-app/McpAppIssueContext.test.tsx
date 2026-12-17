@@ -37,8 +37,8 @@ describe("mcpAppsApi AbortSignal forwarding", () => {
     const getSpy = vi.spyOn(api, "get").mockResolvedValue([] as never);
     const controller = new AbortController();
 
-    await mcpAppsApi.list("issue-1", { signal: controller.signal });
-    await mcpAppsApi.toolCallProgress("issue-1", { signal: controller.signal });
+    await mcpAppsApi.list("issue-1", { signal: controller.signal, cache: "default" });
+    await mcpAppsApi.toolCallProgress("issue-1", { signal: controller.signal, cache: "default" });
 
     expect(getSpy).toHaveBeenNthCalledWith(1, "/issues/issue-1/mcp-app-views", {
       cache: "no-store",

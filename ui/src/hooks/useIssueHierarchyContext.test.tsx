@@ -140,6 +140,15 @@ describe("useIssueHierarchyContext", () => {
     });
     const callsAfterFirstRender = listCompactSpy.mock.calls.length;
 
+    // Re-render with freshly sliced copies (new array references, identical elements).
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Harness matches={initialMatches.slice()} collapsedParents={initialCollapsed.slice()} />
+        </QueryClientProvider>,
+      );
+    });
+
     // Re-render with the exact same IDs in reverse order and without duplicates.
     const reorderedMatches = [...baseMatches].reverse();
     const reorderedCollapsed = [...baseCollapsed].reverse();
