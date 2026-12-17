@@ -713,7 +713,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityRunsQuery).toBeDefined();
     expect(contextRunsQuery!.query).toMatch(/union all/i);
     expect(contextRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
-    expect(activityRunsQuery!.query).toMatch(/select\s+distinct\s+on/i);
+    expect(activityRunsQuery!.query).toMatch(/group by/i);
     expect(activityRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
     expect(activityRunsQuery!.query).toMatch(/"activity_log"\."run_id" is not null/i);
     // activity_log is joined once after the indexed overlapping-run union instead of 3x per arm.

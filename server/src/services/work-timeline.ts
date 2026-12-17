@@ -612,7 +612,7 @@ export function workTimelineService(db: Db) {
         ),
       () =>
         db
-          .selectDistinctOn([overlappingRuns.runId, activityLog.entityId], {
+          .select({
             runId: overlappingRuns.runId,
             agentId: overlappingRuns.agentId,
             issueId: activityLog.entityId,
@@ -635,7 +635,19 @@ export function workTimelineService(db: Db) {
               inArray(activityLog.entityId, readableIssueIds),
             ),
           )
-          .orderBy(overlappingRuns.runId, activityLog.entityId),
+          .groupBy(
+            overlappingRuns.runId,
+            overlappingRuns.agentId,
+            activityLog.entityId,
+            overlappingRuns.status,
+            overlappingRuns.startedAt,
+            overlappingRuns.finishedAt,
+            overlappingRuns.createdAt,
+            overlappingRuns.retryOfRunId,
+            overlappingRuns.continuationAttempt,
+            overlappingRuns.invocationSource,
+            overlappingRuns.usageJson,
+          ),
       () =>
         db
           .select({
