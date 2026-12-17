@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanySecret, EnvBinding, RoutineDetail as RoutineDetailType } from "@paperclipai/shared";
 import { EnvironmentVariablesEditor } from "@/components/environment-variables-editor";
 import { RoutineDetail } from "./RoutineDetail";
+import { Routines } from "./Routines";
 import { AgentCommentary } from "./audit/AgentCommentary";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -16,6 +17,8 @@ const ROUTINE_ID = "routine-1";
 
 const mocks = vi.hoisted(() => ({
   getRoutine: vi.fn(),
+  listRoutines: vi.fn(),
+  listFolders: vi.fn(),
   listIssues: vi.fn(),
   listAgents: vi.fn(),
   listProjects: vi.fn(),
@@ -32,6 +35,18 @@ vi.mock("@/api/routines", async (importOriginal) => {
     routinesApi: {
       ...actual.routinesApi,
       get: mocks.getRoutine,
+      list: mocks.listRoutines,
+    },
+  };
+});
+
+vi.mock("@/api/folders", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/api/folders")>();
+  return {
+    ...actual,
+    foldersApi: {
+      ...actual.foldersApi,
+      list: mocks.listFolders,
     },
   };
 });
@@ -233,6 +248,8 @@ describe("RoutineDetail and AgentCommentary performance", () => {
     document.body.appendChild(container);
     root = createRoot(container);
     mocks.getRoutine.mockResolvedValue(sampleRoutine);
+    mocks.listRoutines.mockResolvedValue([]);
+    mocks.listFolders.mockResolvedValue({ folders: [], unfiledCount: 0, totalCount: 0 });
     mocks.listIssues.mockResolvedValue([]);
     mocks.listAgents.mockResolvedValue([]);
     mocks.listProjects.mockResolvedValue([]);
@@ -441,5 +458,45 @@ describe("RoutineDetail and AgentCommentary performance", () => {
     await flushMicrotasks();
 
     expect(container.textContent).toContain("This secret no longer exists");
+  });
+
+  it("reuses cached routine folders, agents, and user directory across Routines remounts", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const mountRoutines = () =>
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={["/routines"]}>
+              <Routines />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+
+    mountRoutines();
+    await flushMicrotasks();
+
+    expect(mocks.listFolders).toHaveBeenCalledTimes(1);
+    expect(mocks.listFolders).toHaveBeenCalledWith(
+      COMPANY_ID,
+      "routine",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(mocks.listAgents).toHaveBeenCalledTimes(1);
+    expect(mocks.listUserDirectory).toHaveBeenCalledTimes(1);
+
+    // Remounting Routines within staleTime should reuse cached folders, agents, and user directory
+    act(() => {
+      root.render(null);
+    });
+    mountRoutines();
+    await flushMicrotasks();
+
+    expect(mocks.listFolders).toHaveBeenCalledTimes(1);
+    expect(mocks.listAgents).toHaveBeenCalledTimes(1);
+    expect(mocks.listUserDirectory).toHaveBeenCalledTimes(1);
   });
 });
