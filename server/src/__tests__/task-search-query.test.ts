@@ -34,18 +34,14 @@ describe("task search query intent", () => {
     const defaultSql = dialect.sqlToQuery(taskSearchCtes("company-1", search)).sql;
     expect(defaultSql).not.toContain("heartbeat_runs");
     expect(defaultSql).not.toContain("issue_recovery_actions");
-    // literal_matches must not re-scan issues.description when includeFieldMatchFlags is false.
     const literalStart = defaultSql.indexOf("literal_matches AS MATERIALIZED");
     const fuzzyStart = defaultSql.indexOf("fuzzy_candidates AS MATERIALIZED");
     const literalSection = defaultSql.slice(literalStart, fuzzyStart);
     expect(literalSection).not.toContain("issues.description ILIKE");
-    // Word-boundary regex is guarded by the title ILIKE check.
     expect(literalSection).toMatch(/issues\.title ILIKE \$\d+ AND issues\.title ~\* \$\d+/);
-    // Without fallbackFilters, fuzzy_candidates checks literal_matches without re-joining issues.
     const fuzzySection = defaultSql.slice(fuzzyStart);
     expect(fuzzySection).toMatch(/NOT EXISTS \(\s*SELECT 1 FROM literal_matches literal\s*\)/);
 
-    // Explicit includeDisplayStatus: true restores issueDisplayStatusSql() for facet callers.
     const withDisplayStatus = dialect.sqlToQuery(
       taskSearchCtes("company-1", search, true, undefined, undefined, { includeDisplayStatus: true }),
     ).sql;

@@ -148,9 +148,7 @@ export function taskSearchScore(search: TaskSearch): SQL<number> {
 }
 
 export type TaskSearchCtesOptions = {
-  /** Include `issueDisplayStatusSql()` projection (pass true when caller needs display_status facets/filtering; default false so score-only callers skip correlated status subplans). */
   includeDisplayStatus?: boolean;
-  /** Include field-level match flags (`ident_phrase`, `ident_token`, `title_token`, `desc_phrase`, `desc_token`) on every matched row. Default false so callers avoid detoasting `issues.description` across all matched rows and instead project them on the top-N page rows. */
   includeFieldMatchFlags?: boolean;
   /** Optional caller filter on `issues` (only when unfiltered facets are not required, e.g. `issueService.list`). */
   scopeFilter?: SQL;

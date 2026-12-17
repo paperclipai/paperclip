@@ -422,24 +422,20 @@ describe("CommandPalette query bounds and search debouncing", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
 
-    // Type "slack" and let the debounce fire so the request is in flight.
     await setPaletteQuery("slack");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
     expect(signalsByQuery.get("slack")?.aborted).toBe(false);
 
-    // Replacing the query while "slack" is still in flight aborts "slack" immediately.
     await setPaletteQuery("deadlock");
     expect(signalsByQuery.get("slack")?.aborted).toBe(true);
 
-    // Let "deadlock" debounce and start in flight.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
     expect(signalsByQuery.get("deadlock")?.aborted).toBe(false);
 
-    // Closing the palette while "deadlock" is in flight aborts "deadlock" immediately.
     await act(async () => {
       commandHarness.onOpenChange?.(false);
     });

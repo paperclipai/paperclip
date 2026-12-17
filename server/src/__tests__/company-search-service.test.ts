@@ -1191,7 +1191,6 @@ describeEmbeddedPostgres("companySearchService", () => {
       status: "done",
       priority: "low",
     });
-    // Seed 3 artifacts (including NULL title/summary) so limit=1 triggers countArtifacts().
     const docId = randomUUID();
     await db.insert(documents).values({
       id: docId,
@@ -1244,13 +1243,10 @@ describeEmbeddedPostgres("companySearchService", () => {
     expect(captured.result.filterOptionCounts.projectId).toEqual({ [projectId]: 1 });
     expect(captured.result.filterOptionCounts.updatedWithin["24h"]).toBe(2);
 
-    // Full page preserves description-only matchedFields parity.
     const fullPage = await svc.search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "issues", limit: 10 }));
     const descMatch = fullPage.results.find((row) => row.id === descOnlyIssueId);
     expect(descMatch?.matchedFields).toEqual(["description"]);
 
-    // Verify main issue search SQL uses single-pass FILTER + GROUPING SETS and
-    // scans `FROM matched m` at most 4 times (result + scalar agg + facets + labels).
     const issueSearchSql = captured.queries.find((q) => q.query.includes("matched AS MATERIALIZED"))?.query ?? "";
     expect(issueSearchSql).toContain("FILTER (WHERE");
     expect(issueSearchSql).toContain("GROUP BY GROUPING SETS");
@@ -1258,7 +1254,6 @@ describeEmbeddedPostgres("companySearchService", () => {
     expect(matchedScanCount).toBeLessThanOrEqual(4);
     expect(issueSearchSql).toContain("INNER JOIN issues issue_text");
 
-    // Verify countArtifacts SQL does not wrap indexed columns in coalesce(..., '') ILIKE.
     const artifactCountQueries = captured.queries.filter(
       (q) => q.query.includes("count(*)::int") && q.query.includes("ESCAPE"),
     );

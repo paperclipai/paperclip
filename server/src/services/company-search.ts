@@ -665,8 +665,6 @@ export function companySearchService(db: Db) {
                 CASE WHEN ranked.document_match THEN 'document' END
               ], NULL)::text[]`
             : sql`ARRAY[]::text[]`;
-          // Defer heavy `issues.description` detoasting and field-match flags to
-          // only the top `fetchLimit` ranked rows after `ORDER BY ... LIMIT`.
           branches.push(sql`(
             SELECT
               'result'::text AS kind,
@@ -716,9 +714,6 @@ export function companySearchService(db: Db) {
           )`);
         }
 
-        // Single-pass conditional aggregation over `matched` for all scalar
-        // counts (type counts, updatedWithin buckets, totals, and membership
-        // expiry), replacing 9-16 separate full scans of `matched`.
         const filterExpr = (conditions: SQL[]) =>
           conditions.length > 0 ? sql`FILTER (WHERE ${sql.join(conditions, sql` AND `)})` : sql``;
         const scalarSelects: SQL[] = [];
@@ -784,9 +779,6 @@ export function companySearchService(db: Db) {
           `);
         }
 
-        // Partition GROUP BY facets by effective omit-filter set so facets that
-        // share the same WHERE predicate (all 6 when unfiltered) scan `matched`
-        // once via GROUPING SETS instead of 6 separate scans.
         const activeFilterKeySet = new Set(filtersActive.map((filter) => filter.key));
         const facetSpecs: Array<{
           kind: string;

@@ -28,7 +28,6 @@ const NO_PINNED_TASK_IDS: readonly string[] = [];
 const NO_PINNED_TASKS: readonly IssueSummary[] = [];
 /** Summary chunks in flight at once for a history longer than one request. */
 export const RECENT_TASK_SUMMARY_CONCURRENCY = 3;
-/** Default initial summary hydration cap (pinned + newest recents) so mount stays within one batch. */
 export const RECENT_TASK_INITIAL_HYDRATION_LIMIT = ISSUE_SUMMARIES_MAX_IDS;
 
 /** Recents admits participation, tasks the viewer opened, and manual routine runs they started. */
@@ -148,6 +147,7 @@ export function useRecentTasks({
   }, [entries, uniquePinnedIds, effectiveHydrationLimit]);
 
   const loadMore = () => {
+    if (!hasMore || summaryQuery.isFetching) return;
     setHydrationExpansion((previous) => ({
       storageKey,
       extra: (previous.storageKey === storageKey ? previous.extra : 0) + ISSUE_SUMMARIES_MAX_IDS,

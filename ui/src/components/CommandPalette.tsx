@@ -206,9 +206,6 @@ export function CommandPalette() {
     && debouncedQuickSearchQuery.length > 0
     && debouncedQuickSearchQuery === quickSearchQuery;
 
-  // Cancel any in-flight quick-search request as soon as the user changes the
-  // query, clears input, closes the palette, or switches companies so
-  // superseded searches abort via their AbortSignal instead of running to 200 OK.
   useEffect(() => {
     if (!quickSearchActive || !selectedCompanyId) return;
     const activeKey = queryKeys.issues.search(

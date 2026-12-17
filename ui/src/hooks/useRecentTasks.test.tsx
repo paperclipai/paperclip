@@ -623,7 +623,6 @@ describe("recent task synchronization", () => {
       ...task(i + 1, `Task ${i}`),
       id: `issue-${String(i).padStart(3, "0")}`,
     }));
-    // Recorded oldest -> newest so issue-199 is newest and issue-000 is oldest.
     tasks.forEach((issue, index) => recordRecentTask(issue, "user-1", index + 1));
     const pinnedTaskIds = ["pinned-external-1", "issue-000"];
     const pinnedExternal = { ...task(500, "Pinned external"), id: "pinned-external-1", isParticipantForMe: false };
@@ -644,18 +643,15 @@ describe("recent task synchronization", () => {
     await act(async () => root.render(<QueryClientProvider client={client()}><Harness /></QueryClientProvider>));
     await flush();
 
-    // Only 1 initial summary batch of <= ISSUE_SUMMARIES_MAX_IDS (50) IDs instead of 4 batches.
     expect(summaries).toHaveBeenCalledTimes(1);
     const initialIds = summaries.mock.calls[0]?.[1] as string[];
     expect(initialIds).toHaveLength(ISSUE_SUMMARIES_MAX_IDS);
-    // Always includes all pinned tasks plus the newest recent tasks.
     expect(initialIds).toContain("pinned-external-1");
     expect(initialIds).toContain("issue-000");
     expect(initialIds).toContain(`issue-${String(count - 1).padStart(3, "0")}`);
     expect(state.pinnedTasks.map((issue) => issue.id)).toEqual(pinnedTaskIds);
     expect(state.hasMore).toBe(true);
 
-    // Expanding loads the next slice on demand.
     await act(async () => {
       state.loadMore();
     });
