@@ -58,12 +58,13 @@ describe("hubspot REST connector", () => {
     expect(() => hubspotClient({}, async () => jsonResponse({}))).toThrow(/Reconnect HubSpot/);
   });
 
-  it("executes all 23 HubSpot CRM, list, email, and event tools with verified payloads and token redaction", async () => {
-    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+  it("executes all 23 HubSpot CRM, list, email, and event tools with verified URLs, headers, payloads, and token redaction", async () => {
+    const calls: Array<{ url: string; method: string; headers: Headers; body?: unknown }> = [];
     const client = hubspotClient(AUTH_HEADERS, async (url, init) => {
       const method = init.method ?? "GET";
+      const headers = new Headers(init.headers);
       const body = typeof init.body === "string" ? JSON.parse(init.body) as unknown : undefined;
-      calls.push({ url, method, body });
+      calls.push({ url, method, headers, body });
 
       if (url.endsWith("/account-info/v3/details")) {
         return jsonResponse({ portalId: 248353035, accountType: "STANDARD", uiDomain: `app.hubspot.com ${VALID_TOKEN}` });
@@ -185,19 +186,26 @@ describe("hubspot REST connector", () => {
     const noteCall = calls.find(c => c.url.includes("/notes"));
     expect((noteCall?.body as Record<string, unknown>)?.associations).toHaveLength(3);
 
-    const searchedLists = await client.invoke("hubspot_search_lists", { query: "ABM", objectTypeId: "0-2", processingTypes: ["MANUAL"] }) as {
+    const searchedLists = await client.invoke("hubspot_search_lists", { query: "ABM", objectTypeId: "0-2", processingTypes: ["MANUAL"], count: 15, offset: 5 }) as {
       lists: Array<{ listId: string; name: string }>;
       total: number;
     };
     expect(searchedLists.total).toBe(1);
     expect(searchedLists.lists[0]?.listId).toBe("42");
     expect(searchedLists.lists[0]?.name).not.toContain(VALID_TOKEN);
+    expect(calls.find(c => c.url.endsWith("/crm/v3/lists/search"))?.body).toEqual({
+      query: "ABM",
+      objectTypeId: "0-2",
+      processingTypes: ["MANUAL"],
+      count: 15,
+      offset: 5,
+    });
 
     const fetchedList = await client.invoke("hubspot_get_list", { listId: "42" }) as { listId: string; objectTypeId: string };
     expect(fetchedList.listId).toBe("42");
     expect(fetchedList.objectTypeId).toBe("0-2");
 
-    const memberships = await client.invoke("hubspot_get_list_memberships", { listId: "42", limit: 25 }) as {
+    const memberships = await client.invoke("hubspot_get_list_memberships", { listId: "42", limit: 25, after: "cursor-1" }) as {
       memberships: Array<{ recordId: string }>;
       nextAfter: string | null;
     };
@@ -206,6 +214,11 @@ describe("hubspot REST connector", () => {
 
     const createdList = await client.invoke("hubspot_create_list", { name: "Nordic SaaS", objectTypeId: "0-2" }) as { listId: string };
     expect(createdList.listId).toBe("43");
+    expect(calls.find(c => c.method === "POST" && c.url.endsWith("/crm/v3/lists"))?.body).toEqual({
+      name: "Nordic SaaS",
+      objectTypeId: "0-2",
+      processingType: "MANUAL",
+    });
 
     const added = await client.invoke("hubspot_add_list_members", { listId: "42", recordIds: ["201", "202"] }) as { recordsIdsAdded: string[] };
     expect(added.recordsIdsAdded).toEqual(["201", "202"]);
@@ -215,13 +228,16 @@ describe("hubspot REST connector", () => {
     expect(removed.recordsIdsRemoved).toEqual(["202"]);
     expect(calls.find(c => c.url.endsWith("/memberships/remove"))?.body).toEqual(["202"]);
 
-    const listedEmails = await client.invoke("hubspot_list_emails", { limit: 10 }) as { emails: unknown[]; nextAfter: string | null };
+    const listedEmails = await client.invoke("hubspot_list_emails", { limit: 10, after: "600" }) as { emails: unknown[]; nextAfter: string | null };
     expect(listedEmails.emails).toHaveLength(1);
     expect(listedEmails.nextAfter).toBe("602");
 
     const createdEmail = await client.invoke("hubspot_create_email", {
       subject: "ABM Outreach",
       text: "Hi Alex, quick note on creative automation.",
+      html: "<p>Hi Alex, quick note on creative automation.</p>",
+      timestamp: "2026-12-17T12:00:00.000Z",
+      ownerId: "777",
       fromEmail: "sales@paperclip.ing",
       toEmail: "alex@acme.example",
       contactId: "102",
@@ -230,25 +246,53 @@ describe("hubspot REST connector", () => {
     }) as { id: string };
     expect(createdEmail.id).toBe("602");
     const emailCall = calls.find(c => c.method === "POST" && c.url.includes("/crm/v3/objects/emails"));
-    const emailBody = emailCall?.body as { properties: Record<string, string>; associations: unknown[] };
-    expect(emailBody.associations).toHaveLength(3);
-    expect(JSON.parse(emailBody.properties.hs_email_headers!)).toEqual({
-      from: { email: "sales@paperclip.ing" },
-      to: [{ email: "alex@acme.example" }],
+    expect(emailCall?.body).toEqual({
+      properties: {
+        hs_timestamp: "2026-12-17T12:00:00.000Z",
+        hs_email_direction: "EMAIL",
+        hs_email_status: "SENT",
+        hs_email_subject: "ABM Outreach",
+        hs_email_text: "Hi Alex, quick note on creative automation.",
+        hs_email_html: "<p>Hi Alex, quick note on creative automation.</p>",
+        hubspot_owner_id: "777",
+        hs_email_headers: JSON.stringify({
+          from: { email: "sales@paperclip.ing" },
+          to: [{ email: "alex@acme.example" }],
+        }),
+      },
+      associations: [
+        { to: { id: "102" }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 198 }] },
+        { to: { id: "202" }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 186 }] },
+        { to: { id: "302" }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 210 }] },
+      ],
     });
 
     const singleSend = await client.invoke("hubspot_send_single_email", {
       emailId: "9001",
       to: "alex@acme.example",
       from: "Team <hello@paperclip.ing>",
+      replyTo: ["reply@paperclip.ing"],
+      cc: ["cc@paperclip.ing"],
+      bcc: ["bcc@paperclip.ing"],
+      contactProperties: { firstname: "Alex" },
       customProperties: { account_tier: "enterprise" },
     }) as { statusId: string; status: string };
     expect(singleSend.statusId).toBe("send-1");
     expect(singleSend.status).toBe("PENDING");
-    const singleSendCall = calls.find(c => c.url.endsWith("/marketing/v4/email/single-send"));
-    expect((singleSendCall?.body as { emailId: number }).emailId).toBe(9001);
+    expect(calls.find(c => c.url.endsWith("/marketing/v4/email/single-send"))?.body).toEqual({
+      emailId: 9001,
+      message: {
+        to: "alex@acme.example",
+        from: "Team <hello@paperclip.ing>",
+        replyTo: ["reply@paperclip.ing"],
+        cc: ["cc@paperclip.ing"],
+        bcc: ["bcc@paperclip.ing"],
+      },
+      contactProperties: { firstname: "Alex" },
+      customProperties: { account_tier: "enterprise" },
+    });
 
-    const marketingEmails = await client.invoke("hubspot_list_marketing_emails", { limit: 10, state: "PUBLISHED" }) as {
+    const marketingEmails = await client.invoke("hubspot_list_marketing_emails", { limit: 10, after: "9000", state: "PUBLISHED" }) as {
       emails: Array<{ id: string }>;
       nextAfter: string | null;
     };
@@ -258,14 +302,19 @@ describe("hubspot REST connector", () => {
     const stats = await client.invoke("hubspot_get_email_statistics", {
       startTimestamp: "2026-12-01T00:00:00Z",
       endTimestamp: "2026-12-17T00:00:00Z",
-      emailIds: ["9001"],
+      emailIds: ["9001", "9002"],
     }) as { aggregate: { counters: { click: number } } };
     expect(stats.aggregate.counters.click).toBe(12);
 
     const emailEvents = await client.invoke("hubspot_list_email_events", {
       eventType: "CLICK",
       recipient: "alex@acme.example",
+      campaignId: "8801",
+      startTimestamp: 1734400000000,
+      endTimestamp: 1734486400000,
       limit: 50,
+      offset: "offset-0",
+      excludeFilteredEvents: true,
     }) as { events: Array<{ type: string; url: string }>; hasMore: boolean; offset: string | null };
     expect(emailEvents.events[0]?.type).toBe("CLICK");
     expect(emailEvents.events[0]?.url).not.toContain(VALID_TOKEN);
@@ -276,9 +325,46 @@ describe("hubspot REST connector", () => {
       objectType: "contact",
       objectId: "101",
       eventType: "pe123_demo_click",
+      occurredAfter: "2026-12-01T00:00:00Z",
+      occurredBefore: "2026-12-17T23:59:59Z",
+      limit: 25,
+      after: "ev-cursor-1",
     }) as { events: Array<{ id: string }>; nextAfter: string | null };
     expect(behavioralEvents.events[0]?.id).toBe("beh-1");
     expect(behavioralEvents.nextAfter).toBe("ev-cursor-2");
+
+    for (const call of calls) {
+      expect(call.headers.get("authorization")).toBe(`Bearer ${VALID_TOKEN}`);
+      expect(call.headers.get("accept")).toBe("application/json");
+      expect(call.headers.get("user-agent")).toBe("Paperclip");
+    }
+
+    expect(calls.map(c => `${c.method} ${c.url}`)).toEqual([
+      "GET https://api.hubapi.com/account-info/v3/details",
+      "GET https://api.hubapi.com/account-info/v3/details",
+      "GET https://api.hubapi.com/crm/v3/objects/contacts?limit=10&properties=email%2Cfirstname%2Clastname%2Ccompany%2Cphone%2Cjobtitle",
+      "POST https://api.hubapi.com/crm/v3/objects/contacts/search",
+      "POST https://api.hubapi.com/crm/v3/objects/contacts",
+      "PATCH https://api.hubapi.com/crm/v3/objects/contacts/102",
+      "GET https://api.hubapi.com/crm/v3/objects/companies?limit=20&properties=name%2Cdomain%2Cindustry%2Ccity%2Cphone",
+      "POST https://api.hubapi.com/crm/v3/objects/companies",
+      "GET https://api.hubapi.com/crm/v3/objects/deals?limit=20&properties=dealname%2Cdealstage%2Cpipeline%2Camount%2Cclosedate",
+      "POST https://api.hubapi.com/crm/v3/objects/deals",
+      "POST https://api.hubapi.com/crm/v3/objects/notes",
+      "POST https://api.hubapi.com/crm/v3/lists/search",
+      "GET https://api.hubapi.com/crm/v3/lists/42",
+      "GET https://api.hubapi.com/crm/v3/lists/42/memberships?limit=25&after=cursor-1",
+      "POST https://api.hubapi.com/crm/v3/lists",
+      "PUT https://api.hubapi.com/crm/v3/lists/42/memberships/add",
+      "PUT https://api.hubapi.com/crm/v3/lists/42/memberships/remove",
+      "GET https://api.hubapi.com/crm/v3/objects/emails?limit=10&after=600&properties=hs_timestamp%2Chs_email_subject%2Chs_email_status%2Chs_email_direction%2Chs_email_from_email%2Chs_email_to_email%2Chs_email_text",
+      "POST https://api.hubapi.com/crm/v3/objects/emails",
+      "POST https://api.hubapi.com/marketing/v4/email/single-send",
+      "GET https://api.hubapi.com/marketing/v3/emails?limit=10&after=9000&includeStats=true&state=PUBLISHED",
+      "GET https://api.hubapi.com/marketing/v3/emails/statistics/list?startTimestamp=2026-12-01T00%3A00%3A00Z&endTimestamp=2026-12-17T00%3A00%3A00Z&emailIds=9001%2C9002",
+      "GET https://api.hubapi.com/email/public/v1/events?eventType=CLICK&recipient=alex%40acme.example&campaignId=8801&startTimestamp=1734400000000&endTimestamp=1734486400000&limit=50&offset=offset-0&excludeFilteredEvents=true",
+      "GET https://api.hubapi.com/events/v3/events?objectType=contact&objectId=101&eventType=pe123_demo_click&occurredAfter=2026-12-01T00%3A00%3A00Z&occurredBefore=2026-12-17T23%3A59%3A59Z&limit=25&after=ev-cursor-1",
+    ]);
 
     expect(HUBSPOT_TOOLS.map(t => [t.name, hubspotRisk(t.name)])).toEqual([
       ["hubspot_get_account_info", "read"],
