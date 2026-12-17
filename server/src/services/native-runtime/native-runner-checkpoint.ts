@@ -2,7 +2,8 @@ import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retir
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { createHash } from "node:crypto";
-import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { promisify } from "node:util";
+import { deflateRaw, inflateRaw, inflateRawSync } from "node:zlib";
 import { and, eq, exists, gt, isNotNull, isNull, lte, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
 import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, nativeRunnerCheckpointError, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity, type NativeRunnerCheckpointErrorCode } from "../../vendor/paperclip-runner/index.js";
@@ -24,40 +25,90 @@ export type NativeRunnerCheckpointFenceOwner = Omit<NativeRunnerCheckpointOwner,
 const CHECKPOINT_DEFLATE_MAGIC = Buffer.from([0x50, 0x43, 0x5a, 0x01]);
 const MIN_CHECKPOINT_DEFLATE_BYTES = 128;
 const MAX_CHECKPOINT_PART_PLAINTEXT_BYTES = 32 * 1024 * 1024;
+const CHECKPOINT_COMPRESS_CONCURRENCY = 4;
+const CHECKPOINT_DECOMPRESS_CONCURRENCY = 8;
+const deflateRawAsync = promisify(deflateRaw);
+const inflateRawAsync = promisify(inflateRaw);
 
-function encodeCheckpointEnvelopeBytes(envelopeJson: string): Buffer {
+function hasDeflateMagic(raw: Buffer): boolean {
+  return raw.length > CHECKPOINT_DEFLATE_MAGIC.length
+    && raw[0] === CHECKPOINT_DEFLATE_MAGIC[0]
+    && raw[1] === CHECKPOINT_DEFLATE_MAGIC[1]
+    && raw[2] === CHECKPOINT_DEFLATE_MAGIC[2]
+    && raw[3] === CHECKPOINT_DEFLATE_MAGIC[3];
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const laneCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: laneCount }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index]!, index);
+    }
+  }));
+  return results;
+}
+
+async function encodeCheckpointEnvelopeBytes(envelopeJson: string): Promise<Buffer> {
   const plain = Buffer.from(envelopeJson, "utf8");
   if (plain.length < MIN_CHECKPOINT_DEFLATE_BYTES) return plain;
-  const deflated = deflateRawSync(plain);
+  const deflated = await deflateRawAsync(plain);
   if (deflated.length + CHECKPOINT_DEFLATE_MAGIC.length >= plain.length) return plain;
   return Buffer.concat([CHECKPOINT_DEFLATE_MAGIC, deflated]);
 }
 
-function decodeCheckpointEnvelopeBytes(raw: Buffer): string {
-  if (raw.length > CHECKPOINT_DEFLATE_MAGIC.length
-    && raw[0] === CHECKPOINT_DEFLATE_MAGIC[0]
-    && raw[1] === CHECKPOINT_DEFLATE_MAGIC[1]
-    && raw[2] === CHECKPOINT_DEFLATE_MAGIC[2]
-    && raw[3] === CHECKPOINT_DEFLATE_MAGIC[3]) {
-    return inflateRawSync(raw.subarray(CHECKPOINT_DEFLATE_MAGIC.length), {
+async function decodeCheckpointEnvelopeBytes(raw: Buffer): Promise<string> {
+  if (hasDeflateMagic(raw)) {
+    const inflated = await inflateRawAsync(raw.subarray(CHECKPOINT_DEFLATE_MAGIC.length), {
       maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
+    });
+    return inflated.toString("utf8");
+  }
+  return raw.toString("utf8");
+}
+
+function decodeCheckpointHeaderEnvelopeBytesSync(raw: Buffer): string {
+  if (hasDeflateMagic(raw)) {
+    return inflateRawSync(raw.subarray(CHECKPOINT_DEFLATE_MAGIC.length), {
+      maxOutputLength: 2 * NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES,
     }).toString("utf8");
   }
   return raw.toString("utf8");
 }
 
-export function encryptNativeRunnerCheckpointParts(binding: Binding, records: ReadonlyMap<string, string>) {
+function validateDecryptedEnvelope(binding: Binding, part: string, envelopeJson: string): string {
+  const envelope = JSON.parse(envelopeJson);
+  if (envelope.companyId !== binding.companyId || envelope.issueId !== binding.issueId
+    || envelope.runId !== binding.runId || envelope.part !== part || typeof envelope.contents !== "string") {
+    throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+  }
+  return envelope.contents;
+}
+
+export async function encryptNativeRunnerCheckpointParts(binding: Binding, records: ReadonlyMap<string, string>) {
   if (!records.size) return [];
   const cipher = createLocalEncryptedCipher("write");
-  return [...records].map(([part, contents]) => ({
-    companyId: binding.companyId,
-    issueId: binding.issueId,
-    runId: binding.runId,
-    part,
-    material: cipher.encryptBytes(encodeCheckpointEnvelopeBytes(
+  const entries = [...records];
+  return mapWithConcurrency(entries, CHECKPOINT_COMPRESS_CONCURRENCY, async ([part, contents]) => {
+    const encoded = await encodeCheckpointEnvelopeBytes(
       JSON.stringify({ companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, part, contents }),
-    )),
-  }));
+    );
+    return {
+      companyId: binding.companyId,
+      issueId: binding.issueId,
+      runId: binding.runId,
+      part,
+      material: cipher.encryptBytes(encoded),
+    };
+  });
 }
 
 function encryptParts(binding: Binding, records: ReadonlyMap<string, string>) {
@@ -66,9 +117,9 @@ function encryptParts(binding: Binding, records: ReadonlyMap<string, string>) {
 
 export async function insertMigratedNativeRunnerCheckpoint(tx: CheckpointTransaction, binding: Binding, checkpoint: DurablePrpCheckpoint) {
   if (checkpoint.runId !== binding.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
-  let batch: ReturnType<typeof encryptParts> = [];
+  let batch: Awaited<ReturnType<typeof encryptParts>> = [];
   let batchBytes = 0;
-  for (const part of encryptParts(binding, checkpoint.records)) {
+  for (const part of await encryptParts(binding, checkpoint.records)) {
     const bytes = Buffer.byteLength(JSON.stringify(part));
     if (batch.length && (batch.length >= 64 || batchBytes + bytes > 512 * 1024)) {
       await tx.insert(nativeRunnerCheckpoints).values(batch);
@@ -81,23 +132,35 @@ export async function insertMigratedNativeRunnerCheckpoint(tx: CheckpointTransac
   if (batch.length) await tx.insert(nativeRunnerCheckpoints).values(batch);
 }
 
-export function decryptNativeRunnerCheckpointPart(
+export async function decryptNativeRunnerCheckpointPart(
   cipher: ReturnType<typeof createLocalEncryptedCipher>,
   binding: Binding,
   part: string,
   material: Record<string, unknown>,
-): string {
-  const envelope = JSON.parse(decodeCheckpointEnvelopeBytes(cipher.decryptBytes(material)));
-  if (envelope.companyId !== binding.companyId || envelope.issueId !== binding.issueId
-    || envelope.runId !== binding.runId || envelope.part !== part || typeof envelope.contents !== "string") {
-    throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
-  }
-  return envelope.contents;
+): Promise<string> {
+  const envelopeJson = await decodeCheckpointEnvelopeBytes(cipher.decryptBytes(material));
+  return validateDecryptedEnvelope(binding, part, envelopeJson);
 }
 
-function decryptPart(cipher: ReturnType<typeof createLocalEncryptedCipher>, binding: Binding,
-  part: string, material: Record<string, unknown>): string {
-  return decryptNativeRunnerCheckpointPart(cipher, binding, part, material);
+export async function decryptNativeRunnerCheckpointParts(
+  cipher: ReturnType<typeof createLocalEncryptedCipher>,
+  binding: Binding,
+  rows: ReadonlyArray<{ readonly part: string; readonly material: Record<string, unknown> }>,
+): Promise<Map<string, string>> {
+  const entries = await mapWithConcurrency(rows, CHECKPOINT_DECOMPRESS_CONCURRENCY, async row => [
+    row.part,
+    await decryptNativeRunnerCheckpointPart(cipher, binding, row.part, row.material),
+  ] as const);
+  return new Map(entries);
+}
+
+function decryptHeaderPartSync(
+  cipher: ReturnType<typeof createLocalEncryptedCipher>,
+  binding: Binding,
+  material: Record<string, unknown>,
+): string {
+  const envelopeJson = decodeCheckpointHeaderEnvelopeBytesSync(cipher.decryptBytes(material));
+  return validateDecryptedEnvelope(binding, "header", envelopeJson);
 }
 
 type CheckpointTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -274,7 +337,7 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
   let leaseExpiredOrSettled = false;
   return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
     if (checkpoint.runId !== owner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
-    const changed = encryptParts(owner, checkpoint.changedRecords);
+    const changed = await encryptParts(owner, checkpoint.changedRecords);
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
     if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
       && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
@@ -491,7 +554,7 @@ export async function loadNativeRunnerCheckpointHeader(db: Pick<Db, "select">, b
     eq(nativeRunnerCheckpoints.runId, binding.runId), eq(nativeRunnerCheckpoints.part, "header"))).limit(1);
   if (!row) return null;
   if (readNativeCheckpointRetirement(row.material, binding)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
-  try { return decryptPart(createLocalEncryptedCipher("read"), binding, "header", row.material); }
+  try { return await decryptNativeRunnerCheckpointPart(createLocalEncryptedCipher("read"), binding, "header", row.material); }
   catch { return null; }
 }
 
@@ -503,8 +566,7 @@ export async function loadNativeRunnerCheckpoint(db: Pick<Db, "select">, binding
   const header = rows.find(row => row.part === "header");
   if (header && readNativeCheckpointRetirement(header.material, binding)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
   const cipher = createLocalEncryptedCipher("read");
-  const parts = new Map(rows.map(row =>
-    [row.part, decryptPart(cipher, binding, row.part, row.material)] as const));
+  const parts = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
   const checkpoint = decodeDurablePrpCheckpoint(parts);
   if (checkpoint.runId !== binding.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
   return checkpoint;
@@ -522,7 +584,7 @@ export async function loadNativeUnclaimedBootstrapCheckpoint(
     if (rows.length !== expectedRows || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
       > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return null;
     const cipher = createLocalEncryptedCipher("read");
-    const records = new Map(rows.map(row => [row.part, decryptPart(cipher, binding, row.part, row.material)] as const));
+    const records = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
     return inspectUnclaimedBootstrapCheckpoint(records, identity);
   } catch { return null; }
 }
@@ -541,7 +603,7 @@ export async function nativeRunnerNeverAuthenticated(
       || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
         > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return false;
     const cipher = createLocalEncryptedCipher("read");
-    const records = new Map(rows.map(row => [row.part, decryptPart(cipher, binding, row.part, row.material)] as const));
+    const records = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
     return inspectUnauthenticatedBootstrapCheckpoint(records, identity);
   } catch { return false; }
 }
@@ -679,7 +741,7 @@ export async function listExpiredNativeRunnerAuthorities(db: Db, now: Date, runI
 /** Only a header that decrypted has a repeatable answer: a key or material failure may not recur. */
 function inspectUpgradeHeaderMaterial(binding: Binding, material: Record<string, unknown>) {
   let contents: string;
-  try { contents = decryptPart(createLocalEncryptedCipher("read"), binding, "header", material); }
+  try { contents = decryptHeaderPartSync(createLocalEncryptedCipher("read"), binding, material); }
   catch { return { decrypted: false as const, identity: null }; }
   return { decrypted: true as const, identity: inspectDurablePrpCheckpointHeader(contents) };
 }

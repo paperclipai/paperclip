@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -446,8 +446,8 @@ it("decodes previous-release inline runAttachTemplate headers and preserves uncl
     expect(decoded.records.has("run-attach-template")).toBe(true);
 
     const projection = resolve(root, "projection");
-    checkpoint.restoreSessionDirectory(projection);
-    const localJson = JSON.stringify(decoded.records.has("header") ? core.store.state : null);
+    decoded.restoreSessionDirectory(projection);
+    const localJson = readFileSync(resolve(projection, "control-plane", "control-plane-state.json"), "utf8");
     const legacyProof = inspectUnclaimedBootstrapCheckpoint(legacyRecords, identity);
     const newProof = inspectUnclaimedBootstrapCheckpoint(checkpoint.records, identity);
     const localProof = inspectUnclaimedBootstrapState(localJson, identity, { version: runnerVersion, digest: runnerDigest });

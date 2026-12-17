@@ -462,7 +462,9 @@ const support = await getEmbeddedPostgresTestSupport();
       const loadedHeader = await loadNativeRunnerCheckpointHeader(db, binding);
       expect(loadedHeader).not.toBeNull();
       const loadedLive = await loadNativeRunnerCheckpoint(db, binding);
-      expect([...loadedLive!.records].sort()).toEqual([...liveCore.unclaimedBootstrapCheckpoint() ? (await loadNativeRunnerCheckpoint(db, binding))!.records : []].sort());
+      expect(JSON.parse(loadedLive!.records.get("run-attach-template")!)).toEqual(largeTemplate);
+      expect(JSON.parse(loadedLive!.records.get("command:1")!).payload).toEqual(largeTemplate);
+      expect(JSON.parse(loadedLive!.records.get("header")!).hasRunAttachTemplatePart).toBe(true);
       await liveCore.stop();
 
       const legacy = await fixture(new Date(Date.now() + 3_600_000));
@@ -632,6 +634,167 @@ const support = await getEmbeddedPostgresTestSupport();
 
       const secondPass = await compactSettledNativeRunnerCheckpoints(db, { maxRuns: 50 });
       expect(secondPass.compactedRuns).toBe(0);
+
+      const independenceProtected = await fixture(new Date(Date.now() - 60_000));
+      const protectedSessionId = randomUUID();
+      await db.insert(nativeRunnerCheckpoints).values([...settledLegacyMap].map(([part, contents]) => ({
+        companyId: independenceProtected.companyId,
+        issueId: independenceProtected.issueId,
+        runId: independenceProtected.runId,
+        part,
+        material: plainCipher.encrypt(JSON.stringify({
+          companyId: independenceProtected.companyId,
+          issueId: independenceProtected.issueId,
+          runId: independenceProtected.runId,
+          part,
+          contents: part === "header"
+            ? contents.replaceAll(settled.runId, independenceProtected.runId)
+            : contents,
+        })),
+      })));
+      await db.update(heartbeatRuns).set({
+        status: "succeeded",
+        finishedAt: new Date(),
+        nativeSessionId: protectedSessionId,
+        runnerProfileJson: { nativeHarnessFilesystemIndependence: { schema: "paperclip.native-harness-filesystem-independence.v1" } },
+      }).where(eq(heartbeatRuns.id, independenceProtected.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null, recoveryState: null })
+        .where(eq(nativeRunFinalizations.runId, independenceProtected.runId));
+      const protectedPass = await compactSettledNativeRunnerCheckpoints(db, { maxRuns: 50 });
+      expect(protectedPass.compactedRuns).toBe(0);
+      const [protectedHeaderRow] = await db.execute<{ bytes: number }>(sql`
+        select pg_column_size(material)::int as bytes from native_runner_checkpoints
+        where run_id = ${independenceProtected.runId}::uuid and part = 'header'`);
+      expect(protectedHeaderRow!.bytes).toBeGreaterThan(180_000);
+
+      const corruptSettled = await fixture(new Date(Date.now() - 60_000));
+      await db.insert(nativeRunnerCheckpoints).values({
+        companyId: corruptSettled.companyId,
+        issueId: corruptSettled.issueId,
+        runId: corruptSettled.runId,
+        part: "header",
+        material: { scheme: "local_encrypted_v1", iv: "bad", tag: "bad", ciphertext: randomBytes(3_000).toString("base64") },
+      });
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, corruptSettled.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, recoveryState: null })
+        .where(eq(nativeRunFinalizations.runId, corruptSettled.runId));
+      const corruptPass = await compactSettledNativeRunnerCheckpoints(db, { maxRuns: 50 });
+      expect(corruptPass.failedRuns).toBe(1);
+      expect(corruptPass.skippedRuns).toBe(0);
+      expect(Object.keys(corruptPass.failureCodes)).not.toHaveLength(0);
+      await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, corruptSettled.runId));
+
+      const abortTarget = await fixture(new Date(Date.now() - 60_000));
+      const abortIdentity = {
+        runnerInstanceId: `runner-${randomUUID()}`,
+        environmentLeaseId: `lease-${abortTarget.runId}`,
+        runId: abortTarget.runId,
+        normalizedSessionId: randomUUID(),
+        turnId: `turn-${abortTarget.runId}`,
+        itemId: `item-${abortTarget.runId}`,
+      };
+      const abortSeed = new DurablePrpControlPlane({
+        stateDirectory: resolve(tempDir(), "control-plane"),
+        identity: abortIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      let abortCp!: Parameters<typeof live.write>[0];
+      abortSeed.setCheckpointPersistence(async cp => { abortCp = cp; });
+      abortSeed.persistRunAttachTemplate(largeTemplate);
+      abortSeed.queueCommand("run.prepare", largeTemplate);
+      abortSeed.queueCommand("session.open", { reuse: "same_session" });
+      await abortSeed.flushCheckpoint();
+      await abortSeed.stop();
+      const abortLegacyMap = new Map(abortCp.records);
+      abortLegacyMap.delete("run-attach-template");
+      const abortHeader = JSON.parse(abortLegacyMap.get("header")!) as {
+        hasRunAttachTemplatePart?: boolean;
+        state: Record<string, unknown>;
+      };
+      delete abortHeader.hasRunAttachTemplatePart;
+      abortHeader.state.runAttachTemplate = largeTemplate;
+      abortLegacyMap.set("header", JSON.stringify(abortHeader));
+      await db.insert(nativeRunnerCheckpoints).values([...abortLegacyMap].map(([part, contents]) => ({
+        companyId: abortTarget.companyId,
+        issueId: abortTarget.issueId,
+        runId: abortTarget.runId,
+        part,
+        material: plainCipher.encrypt(JSON.stringify({
+          companyId: abortTarget.companyId,
+          issueId: abortTarget.issueId,
+          runId: abortTarget.runId,
+          part,
+          contents,
+        })),
+      })));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, abortTarget.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null, recoveryState: null })
+        .where(eq(nativeRunFinalizations.runId, abortTarget.runId));
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const abortedPass = await compactSettledNativeRunnerCheckpoints(db, {
+        maxRuns: 50,
+        afterRunId: "00000000-0000-0000-0000-000000000000",
+        signal: preAborted.signal,
+      });
+      expect(abortedPass.inspectedRuns).toBe(0);
+      expect(abortedPass.nextCursor).toBe("00000000-0000-0000-0000-000000000000");
+
+      const resumedPass = await compactSettledNativeRunnerCheckpoints(db, {
+        maxRuns: 50,
+        afterRunId: abortedPass.nextCursor ?? undefined,
+      });
+      expect(resumedPass.compactedRuns).toBe(1);
+
+      const responsivenessTarget = await fixture(new Date(Date.now() + 3_600_000));
+      const respIdentity = {
+        runnerInstanceId: `runner-${randomUUID()}`,
+        environmentLeaseId: `lease-${responsivenessTarget.runId}`,
+        runId: responsivenessTarget.runId,
+        normalizedSessionId: randomUUID(),
+        turnId: `turn-${responsivenessTarget.runId}`,
+        itemId: `item-${responsivenessTarget.runId}`,
+      };
+      const respCore = new DurablePrpControlPlane({
+        stateDirectory: resolve(tempDir(), "control-plane"),
+        identity: respIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      respCore.persistRunAttachTemplate(largeTemplate);
+      respCore.queueCommand("run.prepare", largeTemplate);
+      respCore.queueCommand("session.open", { reuse: "same_session" });
+      for (let i = 0; i < 32; i += 1) {
+        respCore.queueCommand("turn.start", { prompt: `turn-${i}-${"payload-segment-".repeat(2_000)}` });
+      }
+      let immediateTicksDuringSaveAndLoad = 0;
+      let sampling = true;
+      const pumpImmediates = () => {
+        if (!sampling) return;
+        immediateTicksDuringSaveAndLoad += 1;
+        setImmediate(pumpImmediates);
+      };
+      setImmediate(pumpImmediates);
+      try {
+        await registerNativeRunnerCheckpoint({
+          db,
+          binding: { companyId: responsivenessTarget.companyId, issueId: responsivenessTarget.issueId, runId: responsivenessTarget.runId },
+          bootId: responsivenessTarget.bootId,
+          authority: respCore,
+        });
+        const loadedLarge = await loadNativeRunnerCheckpoint(db, {
+          companyId: responsivenessTarget.companyId,
+          issueId: responsivenessTarget.issueId,
+          runId: responsivenessTarget.runId,
+        });
+        expect(loadedLarge?.records.size).toBe(37);
+      } finally {
+        sampling = false;
+        await respCore.stop();
+      }
+      expect(immediateTicksDuringSaveAndLoad).toBeGreaterThanOrEqual(4);
 
       const migratedTarget = await fixture(new Date(Date.now() + 3_600_000));
       await db.transaction(async tx => {
