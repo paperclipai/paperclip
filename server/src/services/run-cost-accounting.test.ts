@@ -21,6 +21,7 @@ import { accountingIntegrityService } from "./accounting-integrity.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { recordLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "./delivery-work-notifications.js";
+import { costService } from "./costs.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_ACCOUNTING_TEST_DATABASE_URL");
 if (external && process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL?.trim()) await getEmbeddedPostgresTestSupport();
@@ -563,6 +564,31 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, owner.runId));
     expect(run.usageJson).toMatchObject({ inputTokens: 130, accountingLateReceiptPending: false });
     expect((await accountingIntegrityService(db).inspect(owner.companyId)).findings.filter(finding => finding.entityId === owner.runId)).toEqual([]);
+  });
+
+  it.each(["exact", "inferred"] as const)("does not mark a late usage increment as a complete per-run record: %s", async kind => {
+    const sourceId = randomUUID();
+    const owner = await seed({ usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0, accountingReceiptOwner: "native_producer" } });
+    await persistUsageReceipt(db, receipt(owner, sourceId, 1, 1, 100));
+    await accountRunCost(db, owner.runId);
+    const late = kind === "exact" ? receipt(owner, sourceId, 2, 1.2, 120)
+      : { ...receipt(owner, randomUUID(), 1, 0.2, 20), lateDelta: { attribution: "inferred" as const, reportedByRunId: randomUUID() } };
+    await persistUsageReceipt(db, late);
+    expect(await accountRunCost(db, owner.runId)).toBe(true);
+    const charges = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
+    const final = charges.find(charge => charge.idempotencyKey === `heartbeat:${owner.runId}:final`);
+    const increment = charges.find(charge => charge.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
+    // The run's own receipt is a complete per-run record; the increment is only a part of one.
+    expect(final?.pricingProvenance).toMatchObject({ tokenAccounting: { version: "per-run/v1", completeness: "complete" } });
+    expect(increment?.inputTokens).toBe(20);
+    expect(increment?.pricingProvenance).not.toHaveProperty("tokenAccounting");
+    // A report window that counts only the increment must not call its 20 tokens complete.
+    const from = new Date(increment!.occurredAt.getTime() - 1), to = new Date(increment!.occurredAt.getTime() + 1);
+    await db.update(costEvents).set({ occurredAt: new Date(from.getTime() - 60_000) }).where(eq(costEvents.id, final!.id));
+    expect(await costService(db).byAgent(owner.companyId, { from, to })).toEqual([
+      expect.objectContaining({ inputTokens: 20, usageKnown: false })]);
+    expect(await costService(db).byAgent(owner.companyId)).toEqual([
+      expect.objectContaining({ inputTokens: 120, usageKnown: false })]);
   });
 
   it("keeps late increment totals through a heartbeat metadata write", async () => {

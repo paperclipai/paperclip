@@ -111,7 +111,10 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
   if (values.heartbeatRunId) {
     const [run] = await db.select({ agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot, usage: heartbeatRuns.usageJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, values.heartbeatRunId));
     if (run.agentId !== values.agentId) throw unprocessable("Heartbeat run does not belong to agent");
-    if (values.idempotencyKey?.startsWith(`heartbeat:${values.heartbeatRunId}:`)) tokenAccounting = tokenAccountingProvenance(run.usage);
+    // Only the run's own charges (its final event and per-model parts) carry its
+    // usage record. A late increment (`:late:`) is a part of a run, so it stays unmarked.
+    const runKey = `heartbeat:${values.heartbeatRunId}:`;
+    if (values.idempotencyKey === `${runKey}final` || values.idempotencyKey?.startsWith(`${runKey}model:`)) tokenAccounting = tokenAccountingProvenance(run.usage);
     const attribution = run.context?.aiConnection as { subscriptionId?: unknown; provider?: unknown } | undefined;
     if (SUBSCRIPTION_BILLING_TYPES.includes(values.billingType as typeof SUBSCRIPTION_BILLING_TYPES[number]) && attribution?.provider === values.provider && typeof attribution.subscriptionId === "string" && isUuidLike(attribution.subscriptionId)) {
       const [account] = await db.select({ id: aiSubscriptions.id }).from(aiSubscriptions).where(and(eq(aiSubscriptions.id, attribution.subscriptionId), eq(aiSubscriptions.companyId, companyId), eq(aiSubscriptions.provider, values.provider)));
