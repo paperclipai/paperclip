@@ -137,6 +137,22 @@ describe("lifecycle failure diagnostics", () => {
       .toContain("Paperclip could not complete this step");
   });
 
+  it("references Harness / Runtime and includes safe failed check codes on harness_test_failed", () => {
+    const message = lifecycleFailureMessage(
+      { stage: "host", phase: "verifying", verificationFailures: 3 },
+      {
+        code: "harness_test_failed",
+        failedCheckCodes: ["custom_check_warn", "secret provider detail", "extra_check_err"],
+      },
+    );
+    expect(message).toContain("Open Harness / Runtime");
+    expect(message).toContain("Update Harness / Runtime or choose Retry now.");
+    expect(message).toContain("(failed checks: custom_check_warn, extra_check_err)");
+    expect(message).not.toContain("Open Configuration");
+    expect(message).not.toContain("Update Configuration");
+    expect(message).not.toContain("secret provider detail");
+  });
+
   it.each(["host", "plugin", "claim", "renew", "scan", "defer"] as const)("reports %s failures with the available context", async stage => {
     const { store, driver, report, worker } = fixture();
     const error = new Error("private provider detail");
