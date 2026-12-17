@@ -682,26 +682,48 @@ describe("readFromIssueChatBootstrap in-flight fallback coalescing", () => {
     await expect(Promise.all([p3, p4])).resolves.toEqual([{ id: "run-130" }, { id: "run-130" }]);
   });
 
-  it("shares an in-flight chat-bootstrap across UUID and identifier aliases via agent-chats cache and keeps repeated lookups O(1) over large lists", async () => {
+  it("shares an in-flight chat-bootstrap across UUID and identifier aliases via agent-chats cache and keeps repeated lookups O(1) across large query caches", async () => {
+    const DETAIL_COUNT = 300;
+    const AGENT_CHAT_COUNT = 50;
     const CHAT_COUNT = 300;
     let propertyReads = 0;
-    const maxReads = CHAT_COUNT * 6;
-    const chats = Array.from({ length: CHAT_COUNT }, (_, index) => {
-      const base = {
-        id: idFor(200 + index),
-        identifier: `ABC-${200 + index}`,
-        companyId: "company-1",
-      };
-      return new Proxy(base, {
+    const maxReads = (DETAIL_COUNT + AGENT_CHAT_COUNT + CHAT_COUNT) * 6;
+    const wrap = <T extends object>(base: T): T =>
+      new Proxy(base, {
         get(target, prop, receiver) {
           if (typeof prop === "string" && ++propertyReads > maxReads) {
-            throw new Error(`agent-chats alias lookup exceeded linear budget (${propertyReads} > ${maxReads})`);
+            throw new Error(`alias lookup exceeded linear budget (${propertyReads} > ${maxReads})`);
           }
           return Reflect.get(target, prop, receiver);
         },
       });
-    });
+
+    // Seed a realistically large query cache across issues.detail, agent-chat, and agent-chats.
+    for (let index = 0; index < DETAIL_COUNT; index += 1) {
+      const uuid = idFor(1000 + index);
+      client.setQueryData(
+        queryKeys.issues.detail(uuid),
+        wrap({ id: uuid, identifier: `TASK-${1000 + index}`, companyId: "company-1" }),
+      );
+    }
+    for (let index = 0; index < AGENT_CHAT_COUNT; index += 1) {
+      const uuid = idFor(2000 + index);
+      client.setQueryData(
+        queryKeys.agentChats.detail("company-1", "user-1", `agent-detail-${index}`),
+        wrap({ id: uuid, identifier: `CHAT-${2000 + index}`, companyId: "company-1" }),
+      );
+    }
+    const chats = Array.from({ length: CHAT_COUNT }, (_, index) =>
+      wrap({
+        id: idFor(200 + index),
+        identifier: `ABC-${200 + index}`,
+        companyId: "company-1",
+      }),
+    );
     client.setQueryData(queryKeys.agentChats.list("company-1", "user-1"), chats);
+
+    const getQueriesDataSpy = vi.spyOn(client, "getQueriesData");
+    const getAllSpy = vi.spyOn(client.getQueryCache(), "getAll");
 
     let resolveBootstrap!: (value: { items: ChatBootstrapItem[] }) => void;
     chatBootstrap.mockImplementationOnce(
@@ -724,11 +746,15 @@ describe("readFromIssueChatBootstrap in-flight fallback coalescing", () => {
       fallbackRead,
     );
 
-    // Repeated lookups against the same agent-chats list must reuse the indexed map (0 extra item scans).
+    // Repeated lookups against the large cache must stay strictly O(1):
+    // 0 getQueriesData scans, 0 additional getAll scans, and 0 extra property reads.
     const readsAfterIndex = propertyReads;
+    const getAllCallsAfterIndex = getAllSpy.mock.calls.length;
     for (let i = 0; i < 50; i += 1) {
       void startIssueChatBootstrap(client, "company-1", targetIdentifier);
     }
+    expect(getQueriesDataSpy).not.toHaveBeenCalled();
+    expect(getAllSpy.mock.calls.length).toBe(getAllCallsAfterIndex);
     expect(propertyReads).toBe(readsAfterIndex);
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
