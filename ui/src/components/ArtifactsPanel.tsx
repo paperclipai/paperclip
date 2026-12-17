@@ -1,8 +1,9 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { IssueWorkProduct } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
+import { resolveCanonicalIssueId } from "@/lib/issue-alias-cache";
 import { queryKeys } from "../lib/queryKeys";
 import { MarkdownBody } from "./MarkdownBody";
 import { cn } from "../lib/utils";
@@ -87,12 +88,14 @@ function statusBadge(status: string) {
 }
 
 export function ArtifactsPanel({ taskId, isAgentWorking, openDocKey, openDocTitle, onClearOpenDoc, onApprove, onReject }: ArtifactsPanelProps) {
+  const queryClient = useQueryClient();
+  const canonicalTaskId = resolveCanonicalIssueId(queryClient, taskId) ?? taskId;
   const [filter, setFilter] = useState<FilterValue>("all");
   const [viewingDoc, setViewingDoc] = useState<{ key: string; title: string } | null>(null);
 
   const { data: workProducts, isLoading } = useQuery({
-    queryKey: queryKeys.issues.workProducts(taskId),
-    queryFn: () => issuesApi.listWorkProducts(taskId),
+    queryKey: queryKeys.issues.workProducts(canonicalTaskId),
+    queryFn: () => issuesApi.listWorkProducts(canonicalTaskId),
     refetchInterval: 5000,
   });
 
@@ -117,7 +120,7 @@ export function ArtifactsPanel({ taskId, isAgentWorking, openDocKey, openDocTitl
   if (effectiveViewingDoc) {
     return (
       <DocumentViewer
-        taskId={taskId}
+        taskId={canonicalTaskId}
         docKey={effectiveViewingDoc.key}
         title={effectiveViewingDoc.title}
         onBack={handleBack}
