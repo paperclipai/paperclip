@@ -1244,7 +1244,7 @@ export async function provisionRemoteWorkspace(input: {
     if (!operation) continue;
     await input.assertOwned?.();
     const result = await input.target.runner!.execute({ command: "bash", args: ["-lc", command], cwd: input.remoteCwd,
-      timeoutMs: 300_000, bypassSession: true });
+      env: { PAPERCLIP_RUN_ID: input.runId }, timeoutMs: 300_000, bypassSession: true });
     if (result.exitCode !== 0 || result.timedOut) {
       // A reported non-zero exit is a finished command, not an ambiguous one.
       // A timeout stays uncertain: the runner may not have stopped it.

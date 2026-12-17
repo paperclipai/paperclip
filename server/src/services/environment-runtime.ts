@@ -80,7 +80,7 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady, isSshTransportFailure } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure, stopAndVerifySshRun } from "@paperclipai/adapter-utils/ssh";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -1286,6 +1286,27 @@ function createLocalEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
   };
 }
 
+async function sshRunStopReceipt(db: Db, environment: Environment,
+  lease: Pick<EnvironmentLease, "id" | "companyId" | "heartbeatRunId" | "issueId" | "provider" | "providerLeaseId"
+    | "metadata" | "acquiredAt">) {
+  if (!lease.heartbeatRunId) return undefined;
+  try {
+    const parsed = await resolveEnvironmentDriverConfigForRuntime(db, lease.companyId, environment, {
+      issueId: lease.issueId,
+      heartbeatRunId: lease.heartbeatRunId,
+    });
+    if (parsed.driver !== "ssh") return undefined;
+    const target = lease.metadata ?? {};
+    if (target.host !== parsed.config.host || target.port !== parsed.config.port
+      || target.username !== parsed.config.username) return undefined;
+    const runAgeSec = Math.max(0, Math.ceil((Date.now() - new Date(lease.acquiredAt).getTime()) / 1000)) + 5;
+    if (!await stopAndVerifySshRun(parsed.config, lease.heartbeatRunId, runAgeSec)) return undefined;
+    return remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" });
+  } catch {
+    return undefined;
+  }
+}
+
 function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
   const environmentsSvc = environmentService(db);
 
@@ -1340,7 +1361,9 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
     },
 
     async releaseRunLease(input) {
-      return await environmentsSvc.releaseLease(input.lease.id, input.status);
+      const termination = await sshRunStopReceipt(db, input.environment, input.lease);
+      return await environmentsSvc.releaseLease(input.lease.id, input.status,
+        termination ? { cleanupStatus: "success", remoteExecutionTermination: termination } : undefined);
     },
 
     async realizeWorkspace(input) {
