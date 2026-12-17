@@ -86,14 +86,14 @@ export async function completeOnboarding(page: Page, {
     ).toEqual([]);
   }
 
-  await page
-    .getByRole("button", { name: "Use API key instead", exact: true })
-    .click();
   const claudeSourceTile = page
     .getByRole("radiogroup", { name: "Model source" })
     .getByRole("radio", { name: /Claude/ });
   await expect(claudeSourceTile).toBeVisible({ timeout: 10_000 });
   await claudeSourceTile.click();
+  await page
+    .getByRole("button", { name: "Use API key instead", exact: true })
+    .click();
   const apiKeyField = page.getByLabel("API key");
   await expect(apiKeyField).toBeVisible({ timeout: 10_000 });
   await apiKeyField.fill(anthropicApiKey);

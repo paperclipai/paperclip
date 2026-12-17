@@ -735,6 +735,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
         connectionMethodKey: "customer-read-oauth",
         oauth: { scopes: ["https://www.googleapis.com/auth/chat.users.readstate.readonly"] },
       },
+      credentialDestinations: { endpoint: "https://8.8.8.8" },
     }).where(eq(toolConnections.id, connection.id));
     await db.update(toolCatalogEntries).set({
       name: "search_messages", toolName: "search_messages", description: "Search unread messages.",

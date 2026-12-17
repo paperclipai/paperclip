@@ -22,6 +22,7 @@ import {
 import { and, eq } from "drizzle-orm";
 import { badRequest, forbidden } from "../../errors.js";
 import {
+  invalidateSlackPreparationAuthority,
   resolveSlackTaskAuthority,
   slackEndpointCandidates,
   type SlackTaskBinding,
@@ -44,49 +45,71 @@ async function slackAssignedEndpoint(
   endpoint: { id: string; connectionId: string },
 ) {
   if (!binding.runId || !binding.issueId) return [];
+  let cachedAuthority: Awaited<ReturnType<typeof resolveSlackTaskAuthority>> | null | undefined;
   const authorize = async () => {
+    if (cachedAuthority !== undefined) return cachedAuthority;
     try {
-      return await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthority(db, binding as SlackTaskBinding));
+      cachedAuthority = await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthority(db, binding as SlackTaskBinding));
+      return cachedAuthority;
     } catch (error) {
-      if (error && typeof error === "object" && "status" in error && error.status === 403) return null;
+      if (error && typeof error === "object" && "status" in error && error.status === 403) {
+        cachedAuthority = null;
+        return null;
+      }
       throw error;
     }
   };
-  if (!await slackBotCatalogIsCurrent(db, { ...endpoint, companyId: binding.companyId })) {
+  const readEnabledProfile = () =>
+    measureRunPhase("connectors.slack.profile", () => db
+      .select({ id: toolProfiles.id })
+      .from(toolProfiles)
+      .innerJoin(
+        toolProfileBindings,
+        and(
+          eq(toolProfileBindings.profileId, toolProfiles.id),
+          eq(toolProfileBindings.companyId, binding.companyId),
+          eq(toolProfileBindings.targetType, "agent"),
+          eq(toolProfileBindings.targetId, binding.agentId),
+        ),
+      )
+      .innerJoin(
+        toolProfileEntries,
+        and(
+          eq(toolProfileEntries.profileId, toolProfiles.id),
+          eq(toolProfileEntries.connectionId, endpoint.connectionId),
+          eq(toolProfileEntries.effect, "include"),
+        ),
+      )
+      .where(
+        and(
+          eq(toolProfiles.companyId, binding.companyId),
+          eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`),
+          eq(toolProfiles.status, "active"),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null));
+  const [catalogCurrent, initialProfile] = await Promise.all([
+    slackBotCatalogIsCurrent(db, { ...endpoint, companyId: binding.companyId }),
+    readEnabledProfile(),
+  ]);
+  let enabledProfile = initialProfile;
+  if (!catalogCurrent) {
     const authority = await authorize();
     if (!authority || authority.endpoint.connectionId !== endpoint.connectionId) return [];
     await measureRunTransaction(db, "connectors.slack.catalog", (tx) =>
       syncSlackBotTools(tx, authority.endpoint, authority.userId, true),
     );
+    // Syncing the Slack bot catalog can update the authorization revision and
+    // create the default profile; re-resolve fresh authority afterwards.
+    cachedAuthority = undefined;
+    invalidateSlackPreparationAuthority(db, {
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      runId: binding.runId,
+    });
+    if (!enabledProfile) enabledProfile = await readEnabledProfile();
   }
-  const [enabledProfile] = await measureRunPhase("connectors.slack.profile", () => db
-    .select({ id: toolProfiles.id })
-    .from(toolProfiles)
-    .innerJoin(
-      toolProfileBindings,
-      and(
-        eq(toolProfileBindings.profileId, toolProfiles.id),
-        eq(toolProfileBindings.companyId, binding.companyId),
-        eq(toolProfileBindings.targetType, "agent"),
-        eq(toolProfileBindings.targetId, binding.agentId),
-      ),
-    )
-    .innerJoin(
-      toolProfileEntries,
-      and(
-        eq(toolProfileEntries.profileId, toolProfiles.id),
-        eq(toolProfileEntries.connectionId, endpoint.connectionId),
-        eq(toolProfileEntries.effect, "include"),
-      ),
-    )
-    .where(
-      and(
-        eq(toolProfiles.companyId, binding.companyId),
-        eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`),
-        eq(toolProfiles.status, "active"),
-      ),
-    )
-    .limit(1));
   if (!enabledProfile) return [];
   const authority = await authorize();
   if (!authority || authority.endpoint.connectionId !== endpoint.connectionId) return [];

@@ -3,6 +3,8 @@
  * own codes, plus the Node socket codes it passes through when the TCP connect
  * or DNS lookup fails. A host with several addresses fails with an
  * AggregateError that carries the first attempt's code (for example ETIMEDOUT).
+ * EPIPE is a query write to a pooled socket that the server or a proxy had
+ * already closed.
  */
 const transientDbConnectionCodes = new Set([
   "CONNECT_TIMEOUT",
@@ -12,6 +14,7 @@ const transientDbConnectionCodes = new Set([
   "ETIMEDOUT",
   "ECONNREFUSED",
   "ECONNRESET",
+  "EPIPE",
   "ENETUNREACH",
   "EHOSTUNREACH",
   "EAI_AGAIN",

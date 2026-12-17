@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Issue } from "@paperclipai/shared";
-import { includeIssueHierarchyContext, loadIssueHierarchyChildren } from "./issue-hierarchy-context";
+import { includeIssueHierarchyContext, loadIssueHierarchyAncestors, loadIssueHierarchyChildren } from "./issue-hierarchy-context";
 
 const task = (id: string, parentId: string | null = null) => ({ id, parentId, companyId: "company" } as Issue);
 
@@ -65,5 +65,85 @@ describe("bounded hierarchy reads", () => {
     expect(calls).toEqual([{ ids: parents.map((row) => row.id), limit: 30, offset: 0, oneChildPerParent: true }]);
     expect(result.issues).toHaveLength(30);
     expect(result.hasMore).toBe(false);
+  });
+
+  it("halts BFS frontiers and forwards signal when aborted", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let calls = 0;
+    await expect(
+      loadIssueHierarchyChildren(
+        "company",
+        [task("root")],
+        [],
+        10,
+        async () => {
+          calls += 1;
+          return [];
+        },
+        { signal: preAborted.signal },
+      ),
+    ).rejects.toThrow();
+    expect(calls).toBe(0);
+
+    const midFlight = new AbortController();
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    let wave = 0;
+    await expect(
+      loadIssueHierarchyChildren(
+        "company",
+        [task("root")],
+        [],
+        10,
+        async (ids, _limit, _offset, _oneChildPerParent, options) => {
+          wave += 1;
+          seenSignals.push(options?.signal);
+          midFlight.abort();
+          return [task(`child-${wave}`, ids[0])];
+        },
+        { signal: midFlight.signal },
+      ),
+    ).rejects.toThrow();
+    expect(wave).toBe(1);
+    expect(seenSignals).toEqual([midFlight.signal]);
+  });
+
+  it("loads ancestors breadth-first, rejects foreign-company rows, and halts when aborted", async () => {
+    const fetched: string[][] = [];
+    const ancestors = await loadIssueHierarchyAncestors(
+      "company",
+      ["parent-1"],
+      async (ids) => {
+        fetched.push(ids);
+        if (ids.includes("parent-1")) {
+          return [
+            task("parent-1", "grandparent-1"),
+            { ...task("foreign-parent", "ignored"), companyId: "other" },
+          ];
+        }
+        return [task("grandparent-1", null)];
+      },
+    );
+    expect(fetched).toEqual([["parent-1"], ["grandparent-1"]]);
+    expect(ancestors.map((row) => row.id)).toEqual(["parent-1", "grandparent-1"]);
+
+    const midFlight = new AbortController();
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    let wave = 0;
+    await expect(
+      loadIssueHierarchyAncestors(
+        "company",
+        ["parent-1"],
+        async (_ids, options) => {
+          wave += 1;
+          seenSignals.push(options?.signal);
+          midFlight.abort();
+          return [task("parent-1", "grandparent-1")];
+        },
+        { signal: midFlight.signal },
+      ),
+    ).rejects.toThrow();
+    expect(wave).toBe(1);
+    expect(seenSignals).toEqual([midFlight.signal]);
   });
 });

@@ -1,4 +1,5 @@
 import { isUuidLike, type ConnectionRequiredUserAction } from "@paperclipai/shared";
+import { assertSupportSessionMayUseConnections, isCloudSupportSession, withoutGoogleRowsForSupportSession } from "../services/cloud-support-session.js";
 import type { Request, RequestHandler } from "express";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { type Db, toolConnections, toolApplications, toolProfiles, toolProfileEntries, toolProfileBindings,
@@ -389,6 +390,9 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
       }
       if (!connectionId && options.personal && (body.ownership === "personal" || body.grantKind === "user" || req.method === "GET")) resource.selfServiceUserId = userId;
       for (const targetId of targets) uuid(targetId);
+      // A Paperclip support session never reads, changes or calls the
+      // workspace owner's Google Workspace connections.
+      await assertSupportSessionMayUseConnections(db, req.actor, resource.companyId, [resource, ...extraResources]);
       const context = await authorize(req.actor, action, resource, { targetAgentIds: [...targets], mutation: req.method !== "GET" });
       if (action === "connections:profiles" && resource.connectionId && req.method !== "GET" && (req.actor.type === "agent" || !resource.selfServiceAgentInstalls)) {
         await authorize(req.actor, "connections:configure", resource, { targetAgentIds: [...targets] });
@@ -455,6 +459,10 @@ export async function aiLoginUserAction(db: Db, req: Request, companyId: string,
 /** Collection projections use the same resolved-resource policy as individual reads. */
 export async function filterConnectionManagementRows<T>(db: Db, req: Request, action: ConnectionManagementAction,
   rows: T[], resource: (row: T) => Partial<ConnectionManagementResource>): Promise<T[]> {
+  if (isCloudSupportSession(req.actor)) {
+    const companyId = connectionRequestContext(req)?.resource.companyId || (typeof req.params.companyId === "string" ? req.params.companyId : "");
+    return companyId ? withoutGoogleRowsForSupportSession(db, req.actor, companyId, rows, row => resource(row).connectionId) : rows;
+  }
   if (req.actor.type !== "agent") return rows;
   const context = connectionRequestContext(req);
   if (!context) throw forbidden("Connection management authority is required");

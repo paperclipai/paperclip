@@ -13,35 +13,139 @@ export interface AgentAvatarRequest {
   background?: AgentAvatarBackground;
   view?: AgentAvatarView;
 }
+
+export interface AgentAvatarResult {
+  bytes: Buffer;
+  byteSize: number;
+  etag: string;
+}
+
+export interface AgentAvatarServiceOptions {
+  maxCacheBytes?: number;
+  prewarmWorker?: boolean;
+}
+
+export const DEFAULT_AGENT_AVATAR_CACHE_BYTES = 32 * 1024 * 1024;
+const MAX_AGENT_AVATAR_OBJECT_BYTES = 8 * 1024 * 1024;
+
 export function avatarCacheKey(request: AgentAvatarRequest) {
   const { appearance, size, scale, pose, muted, background, view } = request;
   return `generated-agent-avatars/${appearance.characterVersion}/${muted ? "muted-dream" : appearance.paletteId}/${pose}-${size}-${scale}${background === "paperclip-dark" ? "-paperclip-dark-v1" : ""}${view === "portrait" ? "-portrait-v1" : ""}.png`;
 }
+
 export class AvatarAdmissionError extends Error {
   constructor(public readonly retryAfterSeconds: number) { super("Too many cold avatar requests"); }
 }
-type CacheMetadata = { sha256: string; byteSize: number };
-export function createAgentAvatarService(storage: StorageProvider, render?: (request: AgentAvatarRequest) => Promise<Buffer>) {
-  const pool = render ? undefined : createAgentAvatarPool();
-  const pending = new Map<string, Promise<CacheMetadata>>();
+
+function isStorageObjectMissing(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    name?: unknown;
+    $metadata?: { httpStatusCode?: unknown };
+  };
+  if (candidate.status === 404 || candidate.statusCode === 404 || candidate.$metadata?.httpStatusCode === 404) {
+    return true;
+  }
+  return (
+    typeof candidate.name === "string" && ["NoSuchKey", "NotFound"].includes(candidate.name)
+  ) || (
+    typeof candidate.code === "string" && ["NoSuchKey", "NotFound", "ENOENT", "ENOTDIR"].includes(candidate.code)
+  );
+}
+
+async function readCachedObjectFromStorage(storage: StorageProvider, key: string): Promise<AgentAvatarResult | null> {
+  let object;
+  try {
+    object = await storage.getObject({ objectKey: key });
+  } catch (error) {
+    if (isStorageObjectMissing(error)) return null;
+    throw error;
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for await (const chunk of object.stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      total += buf.length;
+      if (total > MAX_AGENT_AVATAR_OBJECT_BYTES) {
+        object.stream.destroy();
+        return null;
+      }
+      chunks.push(buf);
+    }
+  } catch (error) {
+    object.stream.destroy();
+    if (isStorageObjectMissing(error)) return null;
+    throw error;
+  }
+  if (total === 0) return null;
+  if (typeof object.contentLength === "number" && object.contentLength >= 0 && total !== object.contentLength) {
+    return null;
+  }
+  const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  return { bytes, byteSize: bytes.length, etag: `"${sha256}"` };
+}
+
+export function createAgentAvatarService(
+  storage?: StorageProvider | null,
+  render?: (request: AgentAvatarRequest) => Promise<Buffer>,
+  options?: AgentAvatarServiceOptions,
+) {
+  const shouldPrewarm =
+    options?.prewarmWorker
+    ?? (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test");
+  const pool = render ? undefined : createAgentAvatarPool({ prewarmOnCreate: shouldPrewarm });
+  const maxCacheBytes = Math.max(0, options?.maxCacheBytes ?? DEFAULT_AGENT_AVATAR_CACHE_BYTES);
+  const memoryCache = new Map<string, AgentAvatarResult>();
+  let cachedBytes = 0;
+  const pending = new Map<string, Promise<AgentAvatarResult>>();
   // Only cold keys consume admission; warm images and single-flight joiners
   // remain available. Leave at least half the pool queue for other clients.
   const activeByClient = new Map<string, number>();
   const limiter = createInviteRateLimiter({ maxRequests: 256 });
-  async function ensure(request: AgentAvatarRequest, key: string, client: string): Promise<CacheMetadata> {
-    const metadataKey = `${key}.json`;
-    const [image, metadata] = await Promise.all([
-      storage.headObject({ objectKey: key }), storage.headObject({ objectKey: metadataKey }),
-    ]);
-    if (image.exists && metadata.exists) {
-      const object = await storage.getObject({ objectKey: metadataKey });
-      const chunks: Buffer[] = [];
-      for await (const chunk of object.stream) chunks.push(Buffer.from(chunk));
-      try {
-        const cached = JSON.parse(Buffer.concat(chunks).toString()) as CacheMetadata;
-        if (/^[a-f0-9]{64}$/.test(cached.sha256) && cached.byteSize > 0 && cached.byteSize === image.contentLength) return cached;
-      } catch { /* Disposable metadata: regenerate a corrupt or old cache entry. */ }
+
+  function readMemoryCache(key: string): AgentAvatarResult | undefined {
+    const hit = memoryCache.get(key);
+    if (!hit) return undefined;
+    memoryCache.delete(key);
+    memoryCache.set(key, hit);
+    return hit;
+  }
+
+  function writeMemoryCache(key: string, entry: AgentAvatarResult): void {
+    const existing = memoryCache.get(key);
+    if (existing) {
+      cachedBytes -= existing.byteSize;
+      memoryCache.delete(key);
     }
+    if (maxCacheBytes <= 0 || entry.byteSize > maxCacheBytes) return;
+    while (cachedBytes + entry.byteSize > maxCacheBytes && memoryCache.size > 0) {
+      const oldestKey = memoryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = memoryCache.get(oldestKey);
+      memoryCache.delete(oldestKey);
+      if (oldest) cachedBytes -= oldest.byteSize;
+    }
+    memoryCache.set(key, entry);
+    cachedBytes += entry.byteSize;
+  }
+
+  async function loadOrRender(request: AgentAvatarRequest, key: string, client: string): Promise<AgentAvatarResult> {
+    const cached = readMemoryCache(key);
+    if (cached) return cached;
+
+    if (storage) {
+      const stored = await readCachedObjectFromStorage(storage, key);
+      if (stored) {
+        writeMemoryCache(key, stored);
+        return stored;
+      }
+    }
+
     const active = activeByClient.get(client) ?? 0;
     if (active >= 32) throw new AvatarAdmissionError(5);
     const admission = limiter.consume(client);
@@ -49,30 +153,31 @@ export function createAgentAvatarService(storage: StorageProvider, render?: (req
     activeByClient.set(client, active + 1);
     try {
       const bytes = await (render ?? pool!.render)(request);
-      const result = { sha256: createHash("sha256").update(bytes).digest("hex"), byteSize: bytes.length };
-      // Both providers publish whole objects atomically. Publish metadata last so
-      // readers never consider an unfinished image a completed cache entry.
-      await storage.putObject({ objectKey: key, body: bytes, contentLength: bytes.length, contentType: "image/png" });
-      const encoded = Buffer.from(JSON.stringify(result));
-      await storage.putObject({ objectKey: metadataKey, body: encoded, contentLength: encoded.length, contentType: "application/json" });
-      return result;
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      if (storage) {
+        await storage.putObject({ objectKey: key, body: bytes, contentLength: bytes.length, contentType: "image/png" });
+      }
+      const entry: AgentAvatarResult = { bytes, byteSize: bytes.length, etag: `"${sha256}"` };
+      writeMemoryCache(key, entry);
+      return entry;
     } finally {
       const remaining = (activeByClient.get(client) ?? 1) - 1;
       if (remaining) activeByClient.set(client, remaining);
       else activeByClient.delete(client);
     }
   }
+
   return {
-    async get(request: AgentAvatarRequest, client = "unknown") {
+    async get(request: AgentAvatarRequest, client = "unknown"): Promise<AgentAvatarResult> {
       const key = avatarCacheKey(request);
-      let result = pending.get(key);
-      if (!result) {
-        result = ensure(request, key, client).finally(() => pending.delete(key));
-        pending.set(key, result);
+      const hit = readMemoryCache(key);
+      if (hit) return hit;
+      let inflight = pending.get(key);
+      if (!inflight) {
+        inflight = loadOrRender(request, key, client).finally(() => pending.delete(key));
+        pending.set(key, inflight);
       }
-      const metadata = await result;
-      const object = await storage.getObject({ objectKey: key });
-      return { stream: object.stream, byteSize: metadata.byteSize, etag: `"${metadata.sha256}"` };
+      return await inflight;
     },
     async close() { await pool?.close(); },
   };

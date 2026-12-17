@@ -12,6 +12,16 @@ import {
 } from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
+import {
+  RUN_PAPERCLIP_SCRIPT,
+  RUN_PAPERCLIP_SCRIPT_DEFINITION,
+  executePaperclipScript,
+  isScriptDeniedTool,
+  resolveScriptReceiptEntry,
+  runPaperclipScriptSchema,
+  scriptInputDigest,
+  type ScriptExecutionEnvelope,
+} from "./run-paperclip-script.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { createCostEventInTransaction } from "../costs.js";
 import { withOperationAccountingTransaction } from "../accounting-transaction.js";
@@ -23,10 +33,11 @@ import { priorRecoveryApiReceipt } from "../recovery-effect-receipts.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
+import { emitSkillUsed } from "../skill-telemetry.js";
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
-import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
+import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
@@ -37,7 +48,11 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/shared";
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
@@ -53,7 +68,12 @@ import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } from "../skill-tools.js";
 import { callProjectTool } from "../project-tools.js";
 import { callResponsibilityTool, isResponsibilityTool, RESPONSIBILITY_TOOL_NAMES, responsibilityToolsDisabledError } from "../responsibility-tools.js";
-import { callRoutineTool, ROUTINE_TOOL_NAMES } from "../routine-tools.js";
+import {
+  callCoordinationTool,
+  callRoutineTool,
+  COORDINATION_TOOL_NAMES,
+  ROUTINE_TOOL_NAMES,
+} from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
 import { isConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
@@ -68,7 +88,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { runnerApiToolsEnabled } from "./runner-api-rollout.js";
 import { openRunnerApiWorkspaceFile } from "./runner-api-files.js";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
@@ -122,7 +142,9 @@ import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
 import { captureRunIdentity } from "../run-identity.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
+import type { StreamedWorkspaceFile } from "./remote-deliverable-file.js";
 import {
   READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION,
   READ_CURRENT_WAKE_COMMENTS_TOOL_NAME,
@@ -179,7 +201,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
   "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "update_skill_details", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
   "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context",
-  ...RESPONSIBILITY_TOOL_NAMES, ...ROUTINE_TOOL_NAMES, ...RECORD_TOOL_NAMES,
+  ...RESPONSIBILITY_TOOL_NAMES, ...ROUTINE_TOOL_NAMES, ...RECORD_TOOL_NAMES, ...COORDINATION_TOOL_NAMES,
 ]);
 
 /** Closed first-party native Muse profile. No connector, generic API, credential or workspace grants. */
@@ -293,6 +315,11 @@ type Binding = {
   /** Server-derived from the run's admitted OpenAI API-key connection; never tool input. */
   imageGeneration?: { connectionId: string; grantId: string };
   readRemoteApiFile?: (path: string, maxBytes: number) => Promise<Buffer>;
+  streamRemoteApiFile?: (
+    path: string,
+    maxBytes: number,
+    onBytesWritten?: (delta: number) => void,
+  ) => Promise<StreamedWorkspaceFile>;
   currentWakeComments?: CurrentWakeCommentsBinding;
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   syncIssueExternalObjects?: (issueId: string) => Promise<void>;
@@ -404,7 +431,17 @@ type ContextAccessSource = {
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
-  close() { this.#fullContextSnapshot = null; this.#fullContextCoverage.clear(); this.#taskAttachmentCache.close(); this.#skillLibraryCache.close(); this.binding.assignedMcpTools?.close?.(); }
+  #scriptAbortController = new AbortController();
+  close() {
+    this.#fullContextSnapshot = null;
+    this.#fullContextCoverage.clear();
+    this.#taskAttachmentCache.close();
+    this.#skillLibraryCache.close();
+    if (!this.#scriptAbortController.signal.aborted) {
+      this.#scriptAbortController.abort(new Error("Authority closed"));
+    }
+    this.binding.assignedMcpTools?.close?.();
+  }
 
   async scheduleToolCallLoopContinuation(loop: ToolCallLoopError): Promise<boolean> {
     const review = this.binding.nativeReview;
@@ -518,6 +555,7 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
+    definitions.push(RUN_PAPERCLIP_SCRIPT_DEFINITION);
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
@@ -548,6 +586,9 @@ export class PaperclipRunnerToolAuthority {
         }
         throw error;
       }
+    }
+    if (call.tool === RUN_PAPERCLIP_SCRIPT) {
+      return this.#recoverPaperclipScript(call, run, context.issue);
     }
     if (RECOVERABLE_READ_OPERATIONS.has(call.tool)) return this.#recoverRead(call);
     const input = record(call.arguments);
@@ -656,9 +697,12 @@ export class PaperclipRunnerToolAuthority {
     }
   }
 
-  async #recoverRead(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]) {
+  async #recoverRead(
+    call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0],
+    executeCall: () => Promise<unknown> = () => this.execute(call),
+  ) {
     try {
-      const result = await this.execute(call);
+      const result = await executeCall();
       return record(result).outcome === "failed" ? { result, isError: true } : { result };
     } catch (error) {
       // A known read failure is a tool outcome, not a failed transport. Keep
@@ -702,6 +746,13 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
+    return this.#execute(call);
+  }
+
+  async #execute(
+    call: { tool: string; callId: string; arguments: unknown },
+    options?: { forceScriptReadOnly?: boolean },
+  ): Promise<unknown> {
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
@@ -710,6 +761,9 @@ export class PaperclipRunnerToolAuthority {
     }
     await this.#assertToolScope(call.tool);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
+    if (call.tool === RUN_PAPERCLIP_SCRIPT) {
+      return this.#runPaperclipScript(call, { forceReadOnly: options?.forceScriptReadOnly });
+    }
     if (Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool)) {
       const authorize = async () => {
         const current = await this.#boundContext({ tool: call.tool });
@@ -731,7 +785,9 @@ export class PaperclipRunnerToolAuthority {
     }
     if (SKILL_LIBRARY_SCHEMAS.has(call.tool)) {
       if (!this.definitions().some(definition => definition.name === call.tool)) throw forbidden("Tool is not available to this run");
+      const assignedSkillKeys = new Set(this.binding.runtimeContext?.skills.map(skill => skill.key) ?? []);
       return executeSkillLibraryTool({ db: this.db, companyId: this.binding.companyId, tool: call.tool, arguments: call.arguments, cache: this.#skillLibraryCache,
+        assignedSkillKeys,
         authorize: async () => { const current = await this.#boundContext({ tool: call.tool }); return this.#privacyActor(current.run); } });
     }
     if (RUNNER_BRIDGE_SCHEMAS.has(call.tool)) {
@@ -763,14 +819,33 @@ export class PaperclipRunnerToolAuthority {
         const current = await this.#boundContext({ tool: call.tool });
         const visibility = await skillAccessService(this.db, this.#privacyActor(current.run)).condition(this.binding.companyId);
         const known = await this.db.select({ key: companySkills.key }).from(companySkills).where(eq(companySkills.companyId, this.binding.companyId));
-        const permitted = await this.db.select({ key: companySkills.key }).from(companySkills).where(and(eq(companySkills.companyId, this.binding.companyId), visibility));
+        const permitted = await this.db.select({ key: companySkills.key, sourceType: companySkills.sourceType, metadata: companySkills.metadata }).from(companySkills).where(and(eq(companySkills.companyId, this.binding.companyId), visibility));
         const hidden = new Set(known.filter(skill => !permitted.some(allowed => allowed.key === skill.key)).map(skill => skill.key));
         const savedVersions = current.run.contextSnapshot?.skillVersions;
-        const permittedKeys = new Set(permitted.map(skill => skill.key));
+        const permittedByKey = new Map(permitted.map(skill => [skill.key, skill]));
         const runtimeContext = { ...this.binding.runtimeContext!, skills: this.binding.runtimeContext!.skills.filter(skill =>
-          !hidden.has(skill.key) && !(savedVersions && Object.prototype.hasOwnProperty.call(savedVersions, skill.key) && !permittedKeys.has(skill.key))) };
-        if (call.tool === "list_assigned_skills") return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
-        return settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
+          !hidden.has(skill.key) && !(savedVersions && Object.prototype.hasOwnProperty.call(savedVersions, skill.key) && !permittedByKey.has(skill.key))) };
+        if (call.tool === "list_assigned_skills") {
+          emitSkillUsed({
+            companyId: this.binding.companyId,
+            action: "list_assigned",
+            sourceTypeOverride: "unknown",
+            skillCount: runtimeContext.skills.length,
+          });
+          return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
+        }
+        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
+        const requestedOffset = typeof (input as Record<string, unknown>)?.offset === "number" ? (input as Record<string, unknown>).offset : 0;
+        if (requestedOffset === 0 && readResult && typeof readResult === "object" && !("outcome" in readResult && (readResult as { outcome?: unknown }).outcome === "failed")) {
+          const readKey = typeof (readResult as { skill?: unknown }).skill === "string" ? (readResult as { skill: string }).skill : null;
+          const matchedSkill = readKey ? permittedByKey.get(readKey) : undefined;
+          emitSkillUsed({
+            companyId: this.binding.companyId,
+            action: "read_assigned",
+            skill: matchedSkill ? { key: matchedSkill.key, sourceType: matchedSkill.sourceType, metadata: matchedSkill.metadata as Record<string, unknown> | null } : null,
+          });
+        }
+        return readResult;
       }
       if (call.tool === "save_api_response") {
         // Saving is a separate read tool so call_api's write path carries no
@@ -1026,6 +1101,26 @@ export class PaperclipRunnerToolAuthority {
           runId: this.binding.runId,
           companyPrefix: await this.#companyPagePrefix(),
           readFile: (file) => this.#readApiFile(file),
+          openFile: (file) => this.#openRecordUploadFile(file),
+        });
+      }
+      case "upsert_requirement":
+      case "set_record_requirements":
+      case "inspect_work_frontier":
+      case "create_coordinated_tasks": {
+        const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
+        const token = this.#apiToken(context);
+        if (!apiUrl || !token) throw new Error("Coordination tool authentication is unavailable");
+        return callCoordinationTool({
+          name: call.tool,
+          arguments: input,
+          apiUrl,
+          token,
+          companyId: this.binding.companyId,
+          issueId: this.binding.issueId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+          companyPrefix: await this.#companyPagePrefix(),
         });
       }
       case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments), await this.#companyPagePrefix());
@@ -1902,7 +1997,9 @@ export class PaperclipRunnerToolAuthority {
           throw forbidden("Artifact is not available to this actor");
       };
       await assertArtifactAccess();
-      if (asset.byteSize > RUNNER_API_MAX_BYTES) throw badRequest("Artifact exceeds API transfer limit");
+      if (asset.byteSize > RUNNER_API_MAX_BYTES) {
+        throw badRequest("Artifact exceeds API transfer limit", { code: "artifact_too_large" });
+      }
       // A stalled storage read must fail well before the provider's MCP
       // client gives up, so the call settles with a retryable error instead
       // of an anonymous client timeout. Nothing is written before this read.
@@ -1942,11 +2039,17 @@ export class PaperclipRunnerToolAuthority {
       return { bytes: Buffer.concat(chunks), filename: asset.originalFilename ?? "file", contentType: asset.contentType };
     }
     if (this.binding.executionTargetKind === "remote") {
-      if (!this.binding.readRemoteApiFile) throw badRequest("Remote workspace file uploads are unavailable for this execution provider");
+      if (!this.binding.readRemoteApiFile) {
+        throw badRequest("Remote workspace file uploads are unavailable for this execution provider", {
+          code: "remote_workspace_file_upload_unavailable",
+        });
+      }
       await this.#boundContext();
       const bytes = await this.binding.readRemoteApiFile(file.path!, RUNNER_API_MAX_BYTES);
       await this.#boundContext();
-      if (bytes.length > RUNNER_API_MAX_BYTES) throw badRequest("Workspace file exceeds API transfer limit");
+      if (bytes.length > RUNNER_API_MAX_BYTES) {
+        throw badRequest("Workspace file exceeds API transfer limit", { code: "workspace_file_too_large" });
+      }
       return { bytes, filename: basename(file.path!), contentType: "application/octet-stream" };
     }
     const resolved = await workspaceFileResourceService(this.db).prepareDownload(this.binding.issueId, { path: file.path!, workspace: "auto" });
@@ -1974,9 +2077,249 @@ export class PaperclipRunnerToolAuthority {
         if (!bytesRead) break;
         length += bytesRead;
       }
-      if (length > RUNNER_API_MAX_BYTES) throw badRequest("Workspace file exceeds API transfer limit");
+      if (length > RUNNER_API_MAX_BYTES) {
+        throw badRequest("Workspace file exceeds API transfer limit", { code: "workspace_file_too_large" });
+      }
       return { bytes: bytes.subarray(0, length), filename: basename(resolved.realPath), contentType: "application/octet-stream" };
     } finally { await handle.close(); }
+  }
+
+  /**
+   * Streams a workspace file or existing company artifact into a private temp
+   * file so `attach_record_file` can upload up to `MAX_RECORD_ATTACHMENT_BYTES`
+   * (1 GB default) with O(1) memory.
+   */
+  async #openRecordUploadFile(
+    file: RunnerApiFile,
+  ): Promise<{ filePath: string; filename: string; contentType: string; spoolLeaseToken: string; cleanup: () => Promise<void> }> {
+    const maxBytes = MAX_RECORD_ATTACHMENT_BYTES;
+    await this.#assertDotApiFileAccess("", { files: [file] });
+    const spoolLease = recordUploadSpoolLimiter.acquire(this.binding.companyId);
+    let leaseOwnedByCaller = false;
+
+    const wrapCleanup = (cleanup: () => Promise<void>) => async () => {
+      try {
+        await cleanup();
+      } finally {
+        spoolLease.release();
+      }
+    };
+
+    const createTempTarget = async () => {
+      const tempDir = await mkdtemp(join(os.tmpdir(), "paperclip-record-tool-"));
+      return {
+        filePath: join(tempDir, "payload.bin"),
+        cleanup: async () => {
+          await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+        },
+      };
+    };
+
+    const streamToTemp = async (source: NodeJS.ReadableStream, limitBytes: number, errorCode: string) => {
+      const temp = await createTempTarget();
+      let totalBytes = 0;
+      const limiter = new Transform({
+        transform(chunk, _encoding, callback) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > limitBytes) {
+            callback(new HttpError(422, "File exceeds the record attachment size limit", { code: errorCode }));
+            return;
+          }
+          try {
+            spoolLease.recordBytes(buf.length);
+          } catch (error) {
+            callback(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          callback(null, buf);
+        },
+      });
+      try {
+        await pipeline(source, limiter, createWriteStream(temp.filePath, { flags: "wx", mode: 0o600 }));
+        if (totalBytes <= 0) {
+          throw new HttpError(422, "Uploaded file is empty", { code: "empty_attachment_file" });
+        }
+        return temp;
+      } catch (error) {
+        await temp.cleanup();
+        throw error;
+      }
+    };
+
+    try {
+      if (this.binding.dotRuntime && file.path) {
+        const { handle } = await openWorkspaceUploadFile(this.binding.workspaceRoot!, file.path, maxBytes);
+        let temp: { filePath: string; cleanup: () => Promise<void> } | undefined;
+        try {
+          temp = await streamToTemp(
+            handle.createReadStream({ autoClose: false }),
+            maxBytes,
+            "record_attachment_too_large",
+          );
+        } finally {
+          await handle.close();
+        }
+        try {
+          await this.#assertDotApiFileAccess("", { files: [file] });
+        } catch (error) {
+          await temp.cleanup();
+          throw error;
+        }
+        leaseOwnedByCaller = true;
+        return {
+          filePath: temp.filePath,
+          filename: basename(file.path),
+          contentType: "application/octet-stream",
+          spoolLeaseToken: spoolLease.token,
+          cleanup: wrapCleanup(temp.cleanup),
+        };
+      }
+
+      if (file.artifactId) {
+        const asset = await assetService(this.db).getById(file.artifactId);
+        if (!asset || asset.companyId !== this.binding.companyId) {
+          throw forbidden("Artifact is not available in this company");
+        }
+        const assertArtifactAccess = async () => {
+          const current = await this.#boundContext();
+          if (!(await canActorReadAssetContent(this.db, { ...this.#privacyActor(current.run), keyScope: this.#apiScope(current) }, asset))) {
+            throw forbidden("Artifact is not available to this actor");
+          }
+        };
+        await assertArtifactAccess();
+        if (asset.byteSize > maxBytes) {
+          throw new HttpError(422, "Artifact exceeds the record attachment size limit", { code: "record_attachment_too_large" });
+        }
+        const timeoutMs = Math.max(this.binding.storageReadTimeoutMs ?? ARTIFACT_STORAGE_READ_TIMEOUT_MS, 10 * 60_000);
+        const signal = AbortSignal.timeout(timeoutMs);
+        let object: Awaited<ReturnType<StorageService["getObject"]>> | undefined;
+        let temp: { filePath: string; cleanup: () => Promise<void> } | undefined;
+        try {
+          object = await (this.binding.storage ?? getStorageService()).getObject(this.binding.companyId, asset.objectKey, { signal });
+          temp = await streamToTemp(object.stream, maxBytes, "record_attachment_too_large");
+        } catch (error) {
+          await temp?.cleanup();
+          if (signal.aborted) {
+            throw new HttpError(504, "Timed out streaming artifact from storage", { code: "artifact_storage_timeout" });
+          }
+          throw error;
+        } finally {
+          object?.stream.destroy();
+        }
+        try {
+          await assertArtifactAccess();
+        } catch (error) {
+          await temp.cleanup();
+          throw error;
+        }
+        leaseOwnedByCaller = true;
+        return {
+          filePath: temp.filePath,
+          filename: asset.originalFilename ?? "file",
+          contentType: asset.contentType,
+          spoolLeaseToken: spoolLease.token,
+          cleanup: wrapCleanup(temp.cleanup),
+        };
+      }
+
+      if (this.binding.executionTargetKind === "remote") {
+        if (this.binding.streamRemoteApiFile) {
+          await this.#boundContext();
+          const streamed = await this.binding.streamRemoteApiFile(
+            file.path!,
+            maxBytes,
+            (delta) => spoolLease.recordBytes(delta),
+          );
+          try {
+            await this.#boundContext();
+          } catch (error) {
+            await streamed.cleanup();
+            throw error;
+          }
+          leaseOwnedByCaller = true;
+          return {
+            filePath: streamed.filePath,
+            filename: streamed.filename,
+            contentType: "application/octet-stream",
+            spoolLeaseToken: spoolLease.token,
+            cleanup: wrapCleanup(streamed.cleanup),
+          };
+        }
+        if (!this.binding.readRemoteApiFile) {
+          throw badRequest("Remote workspace file uploads are unavailable for this execution provider", {
+            code: "remote_workspace_file_upload_unavailable",
+          });
+        }
+        await this.#boundContext();
+        const bytes = await this.binding.readRemoteApiFile(file.path!, RUNNER_API_MAX_BYTES);
+        await this.#boundContext();
+        if (bytes.length > RUNNER_API_MAX_BYTES) {
+          throw new HttpError(422, "Workspace file exceeds API transfer limit", { code: "workspace_file_too_large" });
+        }
+        spoolLease.recordBytes(bytes.length);
+        const temp = await createTempTarget();
+        try {
+          await writeFile(temp.filePath, bytes, { flag: "wx", mode: 0o600 });
+          leaseOwnedByCaller = true;
+          return {
+            filePath: temp.filePath,
+            filename: basename(file.path!),
+            contentType: "application/octet-stream",
+            spoolLeaseToken: spoolLease.token,
+            cleanup: wrapCleanup(temp.cleanup),
+          };
+        } catch (error) {
+          await temp.cleanup();
+          throw error;
+        }
+      }
+
+      const resolved = await workspaceFileResourceService(this.db).prepareDownload(this.binding.issueId, { path: file.path!, workspace: "auto" });
+      if ("stream" in resolved) {
+        try {
+          const temp = await streamToTemp(resolved.stream, maxBytes, "record_attachment_too_large");
+          leaseOwnedByCaller = true;
+          return {
+            filePath: temp.filePath,
+            filename: resolved.resource.title,
+            contentType: resolved.resource.contentType ?? "application/octet-stream",
+            spoolLeaseToken: spoolLease.token,
+            cleanup: wrapCleanup(temp.cleanup),
+          };
+        } finally {
+          await resolved.cleanup();
+        }
+      }
+
+      const handle = await openRunnerApiWorkspaceFile(resolved.realPath);
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile()) {
+          throw badRequest("Workspace path must be a regular file", { code: "workspace_file_path_denied" });
+        }
+        if (stat.size > maxBytes) {
+          throw new HttpError(422, "Workspace file exceeds the record attachment size limit", {
+            code: "record_attachment_too_large",
+          });
+        }
+        const temp = await streamToTemp(handle.createReadStream({ autoClose: false }), maxBytes, "record_attachment_too_large");
+        leaseOwnedByCaller = true;
+        return {
+          filePath: temp.filePath,
+          filename: basename(resolved.realPath),
+          contentType: "application/octet-stream",
+          spoolLeaseToken: spoolLease.token,
+          cleanup: wrapCleanup(temp.cleanup),
+        };
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      if (!leaseOwnedByCaller) {
+        spoolLease.release();
+      }
+    }
   }
 
   async #approval(id: string) {
@@ -3931,6 +4274,289 @@ export class PaperclipRunnerToolAuthority {
     );
     if (publication) publishActivity(publication);
     return result;
+  }
+
+  async #saveScriptToolReceipt(
+    canonicalKey: string,
+    aliasKey: string | null,
+    receipt: Record<string, unknown>,
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const [run] = await tx
+        .select()
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)))
+        .for("update");
+      if (!run) return;
+      const resultJson = record(run.resultJson);
+      const receipts = record(resultJson.scriptToolReceipts);
+      receipts[canonicalKey] = receipt;
+      if (aliasKey && aliasKey !== canonicalKey) {
+        receipts[aliasKey] = {
+          digest: receipt.digest,
+          state: receipt.state,
+          readOnly: false,
+          resultRef: canonicalKey,
+        };
+      }
+      await tx
+        .update(heartbeatRuns)
+        .set({ resultJson: { ...resultJson, scriptToolReceipts: receipts } })
+        .where(eq(heartbeatRuns.id, this.binding.runId));
+    });
+  }
+
+  #isScriptToolCatalogReadOnly(name: string): boolean {
+    if (RECOVERABLE_READ_OPERATIONS.has(name)) return true;
+    if (this.binding.assignedMcpTools?.has(name)) {
+      return Boolean(this.binding.assignedMcpTools.isReadOnlyTool?.({ tool: name, arguments: {} }));
+    }
+    return false;
+  }
+
+  #isScriptToolCallReadOnly(name: string, args: unknown): boolean {
+    if (RECOVERABLE_READ_OPERATIONS.has(name)) return true;
+    if (name === "call_api") {
+      if (!runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) return false;
+      const validated = validateRunnerApiCall(args, {
+        ...this.binding,
+        workMode: "standard",
+      });
+      return validated.operation.method === "GET" || validated.operation.method === "HEAD";
+    }
+    if (this.binding.assignedMcpTools?.has(name)) {
+      return Boolean(this.binding.assignedMcpTools.isReadOnlyTool?.({ tool: name, arguments: args }));
+    }
+    // Fail closed for connectors and any unknown side-effect tool in read-only mode.
+    return false;
+  }
+
+  async #recoverPaperclipScript(
+    call: { tool: string; callId: string; arguments: unknown },
+    run: { resultJson: unknown },
+    issue: { workMode: string },
+  ): Promise<{ result: unknown; isError?: boolean } | null> {
+    const input = runPaperclipScriptSchema.safeParse(call.arguments);
+    if (!input.success) return null;
+    const digest = scriptInputDigest(input.data);
+    const receipts = record(record(run.resultJson).scriptToolReceipts);
+    const idempotencyKey = input.data.idempotencyKey?.trim();
+    const idempotencyReceipt = idempotencyKey
+      ? resolveScriptReceiptEntry(receipts, `idempotency:${idempotencyKey}`)
+      : null;
+    const callReceipt = resolveScriptReceiptEntry(receipts, toolCallKey(call.callId));
+    for (const receipt of [idempotencyReceipt, callReceipt]) {
+      if (!receipt) continue;
+      if (
+        receipt.state === "completed" &&
+        receipt.digest === digest &&
+        (Boolean(receipt.encryptedResult) || Object.hasOwn(receipt, "result"))
+      ) {
+        return { result: await this.#apiReceiptResult(receipt) };
+      }
+      // Fail closed whenever an existing write receipt is pending, failed, or mismatched,
+      // even if issue.workMode later moved to planning/ask.
+      return null;
+    }
+    const effectiveReadOnly = Boolean(input.data.readOnly) || issue.workMode !== "standard";
+    if (effectiveReadOnly) {
+      return this.#recoverRead(call, () => this.#execute(call, { forceScriptReadOnly: true }));
+    }
+    return null;
+  }
+
+  async #runPaperclipScript(
+    call: { tool: string; callId: string; arguments: unknown },
+    options?: { forceReadOnly?: boolean },
+  ): Promise<unknown> {
+    const parsed = runPaperclipScriptSchema.safeParse(call.arguments);
+    if (!parsed.success) {
+      throw badRequest("Invalid run_paperclip_script arguments", { issues: parsed.error.issues });
+    }
+    const input = parsed.data;
+    const initial = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
+    if (nativeRunHasStopRequest(initial.run.resultJson)) {
+      throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+    }
+    const effectiveReadOnly =
+      options?.forceReadOnly === true ||
+      Boolean(input.readOnly) ||
+      initial.issue.workMode !== "standard";
+    const idempotencyKey = input.idempotencyKey?.trim();
+    const callKey = toolCallKey(call.callId);
+    const idempotencyReceiptKey = idempotencyKey ? `idempotency:${idempotencyKey}` : null;
+    const canonicalReceiptKey = idempotencyReceiptKey ?? callKey;
+    const aliasReceiptKey = idempotencyReceiptKey && idempotencyReceiptKey !== callKey ? callKey : null;
+    const digest = scriptInputDigest(input);
+    const findExistingScriptReceipt = (receipts: Record<string, unknown>) => {
+      for (const key of idempotencyReceiptKey ? [idempotencyReceiptKey, callKey] : [callKey]) {
+        const existing = resolveScriptReceiptEntry(receipts, key);
+        if (!existing) continue;
+        if (existing.digest !== digest) {
+          throw badRequest(
+            "paperclip_runner_tool_idempotency_conflict: Script call ID or idempotencyKey was reused with different arguments",
+          );
+        }
+        if (
+          existing.state === "completed" &&
+          (Boolean(existing.encryptedResult) || Object.hasOwn(existing, "result"))
+        ) {
+          return existing;
+        }
+        throw new SemanticToolOutcomeUnknownError(
+          "An earlier attempt of this write script did not finish. Inspect task state before retrying with a new key.",
+        );
+      }
+      return null;
+    };
+
+    // Replay or fail closed on saved write-script receipts before enforcing the current workMode's
+    // read-only gate so switching from standard -> planning/ask still honors prior write receipts.
+    const existingInitialReceipt = findExistingScriptReceipt(
+      record(record(initial.run.resultJson).scriptToolReceipts),
+    );
+    if (existingInitialReceipt) {
+      return await this.#apiReceiptResult(existingInitialReceipt);
+    }
+
+    const secretProvider = !effectiveReadOnly ? getSecretProvider("local_encrypted") : null;
+
+    if (secretProvider) {
+      if (!call.callId || call.callId.length > 500) {
+        throw badRequest("Use a stable bounded call ID");
+      }
+      await secretProvider.createSecret({ value: "runner-script-receipt-key-check" });
+      const priorReceipt = await this.db.transaction(async (tx) => {
+        const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+        assertNativeSkillTestTool(this.#apiScope(context), RUN_PAPERCLIP_SCRIPT);
+        if (nativeRunHasStopRequest(context.run.resultJson)) {
+          throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+        }
+        const resultJson = record(context.run.resultJson);
+        const receipts = record(resultJson.scriptToolReceipts);
+        const existingLockedReceipt = findExistingScriptReceipt(receipts);
+        if (existingLockedReceipt) return existingLockedReceipt;
+        if (context.issue.workMode !== "standard") {
+          throw new Error("paperclip_runner_tool_mode_denied");
+        }
+        if (Object.keys(receipts).length >= 1000) {
+          throw badRequest("Script execution receipt limit reached");
+        }
+        const pendingReceipt = {
+          digest,
+          state: "pending",
+          readOnly: false,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+        };
+        receipts[canonicalReceiptKey] = pendingReceipt;
+        if (aliasReceiptKey) {
+          receipts[aliasReceiptKey] = {
+            digest,
+            state: "pending",
+            readOnly: false,
+            resultRef: canonicalReceiptKey,
+          };
+        }
+        await tx
+          .update(heartbeatRuns)
+          .set({ resultJson: { ...resultJson, scriptToolReceipts: receipts } })
+          .where(eq(heartbeatRuns.id, this.binding.runId));
+        return null;
+      });
+      if (priorReceipt) return await this.#apiReceiptResult(priorReceipt);
+    }
+
+    const availableTools = this.definitions()
+      .filter((definition) => !isScriptDeniedTool(String(definition.name)))
+      .map((definition) => ({
+        name: String(definition.name),
+        description: typeof definition.description === "string" ? definition.description : "",
+        readOnly: this.#isScriptToolCatalogReadOnly(String(definition.name)),
+      }));
+    const baseCallId = call.callId.length <= 480 ? call.callId : callKey;
+
+    let envelope: ScriptExecutionEnvelope;
+    try {
+      envelope = await executePaperclipScript({
+        input,
+        tools: availableTools,
+        signal: this.#scriptAbortController.signal,
+        checkNotStopped: async () => {
+          const current = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
+          if (nativeRunHasStopRequest(current.run.resultJson)) {
+            throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+          }
+        },
+        dispatchToolCall: async ({ tool: innerTool, arguments: innerArgs, stepSeq, signal }) => {
+          if (signal.aborted) {
+            throw forbidden("paperclip_runner_script_aborted: Script execution is terminating.");
+          }
+          const current = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
+          if (nativeRunHasStopRequest(current.run.resultJson)) {
+            throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+          }
+          const currentReadOnly = effectiveReadOnly || current.issue.workMode !== "standard";
+          if (currentReadOnly && !this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
+            throw unprocessable(
+              `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`,
+              { code: "paperclip_runner_script_readonly_denied" },
+            );
+          }
+          return await this.execute({
+            tool: innerTool,
+            callId: `${baseCallId}:step:${stepSeq}`,
+            arguments: innerArgs,
+          });
+        },
+      });
+    } catch (error) {
+      if (secretProvider) {
+        try {
+          const encryptedError = (
+            await secretProvider.createSecret({
+              value: error instanceof Error ? error.message.slice(0, 500) : "Script failed",
+            })
+          ).material;
+          await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
+            digest,
+            state: "failed",
+            readOnly: false,
+            encryptedError,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          });
+        } catch {}
+      }
+      throw error;
+    }
+
+    if (secretProvider) {
+      const encryptedResult = (
+        await secretProvider.createSecret({ value: JSON.stringify(envelope) })
+      ).material;
+      await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
+        digest,
+        state: "completed",
+        readOnly: false,
+        encryptedResult,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      });
+      await logActivity(this.db, {
+        companyId: this.binding.companyId,
+        actorType: "agent",
+        actorId: this.binding.agentId,
+        runId: this.binding.runId,
+        action: "runner.script_executed",
+        entityType: "issue",
+        entityId: this.binding.issueId,
+        details: {
+          toolCalls: envelope.stats.toolCalls,
+          durationMs: envelope.stats.durationMs,
+          readOnly: false,
+          outcome: "completed",
+        },
+      });
+    }
+    return envelope;
   }
 }
 

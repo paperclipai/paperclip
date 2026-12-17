@@ -1,14 +1,6 @@
 import { userDisplayName } from "./user-display-name.js";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests,
-  agents,
-  approvals,
-  authUsers,
-  heartbeatRuns,
-  issueApprovals,
-  issueRecoveryActions,
-  issueThreadInteractions,
   issues,
   toolActionDeliveries,
   toolActionRequests,
@@ -29,11 +21,11 @@ import {
 } from "./issue-comment-stats.js";
 import {
   excludeIdleSlackReviewIssues,
-  loadCombinedRecoveryIssues,
   loadConsolidatedReviewAttentionFacts,
   parseObject,
   queryToolActionDeliveryCandidates,
   reviewAttentionIssueSelect,
+  type ActiveChatEndpointFact,
   type ActiveRunFact,
   type ActiveWakeFact,
   type InteractionFact,
@@ -53,6 +45,7 @@ import {
 } from "./native-runtime/external-review-wait.js";
 import {
   classifyIssueGraphLiveness,
+  createIssueGraphLivenessIndex,
   createIssueReviewPathClassifier,
   type IssueGraphLivenessInput,
 } from "./recovery/issue-graph-liveness.js";
@@ -60,7 +53,6 @@ import {
   parseIssueGraphLivenessIncidentKey,
   RECOVERY_ORIGIN_KINDS,
 } from "./recovery/origins.js";
-import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
 
 const REVIEW_ATTENTION_ISSUE_CHUNK_SIZE = 500;
 const TOOL_ACTION_RESPONSE_PREFIX = "tool-action-response:";
@@ -77,7 +69,15 @@ export type IssueReviewAttentionInput = Pick<
   assigneeAgentId?: string | null;
 };
 
-export type { ReviewAttentionAgentRow, ReviewAttentionFactRow };
+export type {
+  ActiveChatEndpointFact,
+  ActiveRunFact,
+  ActiveWakeFact,
+  InteractionFact,
+  RecoveryIssueFact,
+  ReviewAttentionAgentRow,
+  ReviewAttentionFactRow,
+};
 
 export type PreloadedReviewAttentionIssue = SelectedReviewIssue & {
   externalConversationState: "active" | "waiting" | null;
@@ -99,6 +99,16 @@ export type ListReviewAttentionOptions = {
     activeRecoveryActions?: readonly ReviewAttentionFactRow[];
     /** Complete pending or revision_requested linked approvals for the review set. */
     pendingOrRevisionApprovals?: readonly ReviewAttentionFactRow[];
+    /** Complete pending interactions for the company. */
+    pendingInteractions?: readonly InteractionFact[];
+    /** Complete live (`queued` / `running`) runs for the company. */
+    activeRuns?: readonly ActiveRunFact[];
+    /** Complete active wakeup requests for the company. */
+    activeWakes?: readonly ActiveWakeFact[];
+    /** Complete active visible `harness_liveness_escalation` issues for the company. */
+    livenessEscalationIssues?: readonly RecoveryIssueFact[];
+    /** Complete active chat endpoints for the company. */
+    activeChatEndpoints?: readonly ActiveChatEndpointFact[];
   };
 };
 
@@ -260,19 +270,42 @@ export async function listIssueReviewAttentionMap(
   ): Promise<T> =>
     traceSubPhase ? traceSubPhase(subPhase, work, attributes) : work(() => undefined);
 
+  const preloaded = options.preloaded;
+  const preloadedActiveChatEndpoints = !options.readExternalReviewWaits
+    ? preloaded?.activeChatEndpoints
+    : undefined;
+  const activeChatEndpointAgentIds = preloadedActiveChatEndpoints
+    ? new Set(preloadedActiveChatEndpoints.map((endpoint) => endpoint.assignedAgentId))
+    : null;
+  const isExternalWaitCandidate = (issue: {
+    lastStatusDecisionId?: string | null;
+    assigneeAgentId?: string | null;
+  }) =>
+    Boolean(
+      issue.lastStatusDecisionId &&
+        issue.assigneeAgentId &&
+        (!activeChatEndpointAgentIds || activeChatEndpointAgentIds.has(issue.assigneeAgentId)),
+    );
+
   const readExternalReviewWaits: ExternalReviewWaitReader =
     options.readExternalReviewWaits ??
     createExternalReviewWaitReader(
       dbOrTx as Db,
       companyId,
       undefined,
-      traceSubPhase ? { traceSubPhase } : undefined,
+      traceSubPhase || preloadedActiveChatEndpoints
+        ? {
+            ...(traceSubPhase ? { traceSubPhase } : {}),
+            ...(preloadedActiveChatEndpoints
+              ? { activeEndpoints: preloadedActiveChatEndpoints }
+              : {}),
+          }
+        : undefined,
     );
 
   const result = new Map<string, IssueReviewAttention>();
   for (const row of issueRows) result.set(row.id, reviewAttentionNone());
 
-  const preloaded = options.preloaded;
   let reviewIssues: SelectedReviewIssue[] = [];
   let externalResponseWaits: Awaited<ReturnType<ExternalReviewWaitReader>> = [];
   let companyActiveRunRows: ActiveRunFact[] = [];
@@ -312,7 +345,7 @@ export async function listIssueReviewAttentionMap(
       : fetched;
   };
 
-  if (!traceSubPhase) {
+  {
     let targetReviewIds: string[] = [];
     let loadIssuesInBundle = false;
     let earlyExternalWaitCandidateIds: string[] | null = null;
@@ -323,10 +356,18 @@ export async function listIssueReviewAttentionMap(
         if (row.externalConversationState === "waiting") continue;
         reviewIssues.push(row);
       }
+      await runSubPhase(
+        "load_issues",
+        async () => undefined,
+        {
+          "attention.read.review_liveness.skipped_issue_refetch": true,
+          "attention.read.review_liveness.active_review_count": reviewIssues.length,
+        },
+      );
       if (reviewIssues.length === 0) return result;
       targetReviewIds = reviewIssues.map((issue) => issue.id);
       earlyExternalWaitCandidateIds = reviewIssues
-        .filter((issue) => issue.lastStatusDecisionId !== null && issue.assigneeAgentId !== null)
+        .filter(isExternalWaitCandidate)
         .map((issue) => issue.id);
     } else {
       const knownNonWaitingReviewRows: IssueReviewAttentionInput[] = [];
@@ -350,12 +391,20 @@ export async function listIssueReviewAttentionMap(
       ) {
         loadIssuesInBundle = true;
         targetReviewIds = knownNonWaitingReviewRows.map((row) => row.id);
+        await runSubPhase(
+          "load_issues",
+          async () => undefined,
+          {
+            "attention.read.review_liveness.skipped_issue_refetch": true,
+            "attention.read.review_liveness.active_review_count": targetReviewIds.length,
+          },
+        );
         const hasExternalWaitHints = knownNonWaitingReviewRows.every(
           (row) => row.lastStatusDecisionId !== undefined && row.assigneeAgentId !== undefined,
         );
         if (hasExternalWaitHints) {
           earlyExternalWaitCandidateIds = knownNonWaitingReviewRows
-            .filter((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)
+            .filter(isExternalWaitCandidate)
             .map((row) => row.id);
         }
       } else {
@@ -363,31 +412,102 @@ export async function listIssueReviewAttentionMap(
           ...knownNonWaitingReviewRows.map((row) => row.id),
           ...unknownSlackReviewIds,
         ];
-        reviewIssues = await loadIssuesByIds(allTargetIds, new Set(unknownSlackReviewIds));
+        reviewIssues = await runSubPhase("load_issues", async (setAttrs) => {
+          const kept = await loadIssuesByIds(allTargetIds, new Set(unknownSlackReviewIds));
+          setAttrs({
+            "attention.read.review_liveness.skipped_issue_refetch": false,
+            "attention.read.review_liveness.active_review_count": kept.length,
+          });
+          return kept;
+        });
         if (reviewIssues.length === 0) return result;
         targetReviewIds = reviewIssues.map((issue) => issue.id);
         earlyExternalWaitCandidateIds = reviewIssues
-          .filter((issue) => issue.lastStatusDecisionId !== null && issue.assigneeAgentId !== null)
+          .filter(isExternalWaitCandidate)
           .map((issue) => issue.id);
       }
     }
 
-    const bundlePromise = loadConsolidatedReviewAttentionFacts(
-      dbOrTx,
-      companyId,
-      targetReviewIds,
-      {
-        loadIssues: loadIssuesInBundle,
-        loadAgents: !preloaded?.agents,
-        loadApprovals: preloaded?.pendingOrRevisionApprovals === undefined,
-        loadRecoveryActions: preloaded?.activeRecoveryActions === undefined,
-        knownUserIds: loadIssuesInBundle ? undefined : collectReviewUserIds(reviewIssues),
-      },
-    );
+    const preloadedActiveRunIds =
+      preloaded?.activeRuns !== undefined
+        ? preloaded.activeRuns
+            .filter(
+              (row) =>
+                row.companyId === companyId &&
+                (row.status === "queued" || row.status === "running"),
+            )
+            .map((row) => row.id)
+        : undefined;
+    const preloadedAgentAssignedReviewIds = !loadIssuesInBundle
+      ? reviewIssues
+          .filter((issue) => issue.assigneeAgentId !== null)
+          .map((issue) => issue.id)
+      : undefined;
+    const preloadedEligibleToolDeliveryAgentIds =
+      preloaded?.agents !== undefined
+        ? new Set(
+            preloaded.agents
+              .filter(
+                (agent) =>
+                  agent.companyId === companyId &&
+                  agent.status !== "paused" &&
+                  agent.status !== "terminated" &&
+                  agent.status !== "pending_approval",
+              )
+              .map((agent) => agent.id),
+          )
+        : null;
+    const preloadedUndeliveredToolDeliveryIssueIds = !loadIssuesInBundle
+      ? reviewIssues
+          .filter(
+            (issue) =>
+              issue.assigneeAgentId !== null &&
+              (!preloadedEligibleToolDeliveryAgentIds ||
+                preloadedEligibleToolDeliveryAgentIds.has(issue.assigneeAgentId)),
+          )
+          .map((issue) => issue.id)
+      : undefined;
+
+    const bundlePromise = runSubPhase("consolidated_facts", async (setAttrs) => {
+      const loaded = await loadConsolidatedReviewAttentionFacts(
+        dbOrTx,
+        companyId,
+        targetReviewIds,
+        {
+          loadIssues: loadIssuesInBundle,
+          loadAgents: !preloaded?.agents,
+          loadApprovals: preloaded?.pendingOrRevisionApprovals === undefined,
+          loadRecoveryActions: preloaded?.activeRecoveryActions === undefined,
+          loadActiveRuns: preloaded?.activeRuns === undefined,
+          loadActiveWakes: preloaded?.activeWakes === undefined,
+          loadRunLinkedToolWakes:
+            preloadedActiveRunIds === undefined || preloadedActiveRunIds.length > 0,
+          activeRunIds: preloadedActiveRunIds,
+          toolActionReviewIds: preloadedAgentAssignedReviewIds,
+          undeliveredToolDeliveryIssueIds: preloadedUndeliveredToolDeliveryIssueIds,
+          loadInteractions: preloaded?.pendingInteractions === undefined,
+          loadLivenessEscalations: preloaded?.livenessEscalationIssues === undefined,
+          knownUserIds: loadIssuesInBundle ? undefined : collectReviewUserIds(reviewIssues),
+        },
+      );
+      setAttrs({ "attention.read.review_liveness.active_review_count": targetReviewIds.length });
+      return loaded;
+    });
     const earlyExternalWaitsPromise =
       earlyExternalWaitCandidateIds !== null
         ? earlyExternalWaitCandidateIds.length > 0
-          ? readExternalReviewWaits(earlyExternalWaitCandidateIds)
+          ? runSubPhase(
+              "external_waits",
+              async (setAttrs) => {
+                const waits = await readExternalReviewWaits(earlyExternalWaitCandidateIds);
+                setAttrs({ "attention.read.review_liveness.row_count": waits.length });
+                return waits;
+              },
+              {
+                "attention.read.review_liveness.external_wait_candidate_count":
+                  earlyExternalWaitCandidateIds.length,
+              },
+            )
           : Promise.resolve([])
         : null;
 
@@ -404,36 +524,86 @@ export async function listIssueReviewAttentionMap(
     const activeReviewIds = reviewIssues.map((issue) => issue.id);
     const reviewIdSet = new Set(activeReviewIds);
 
+    const resolvedActiveRuns =
+      preloaded?.activeRuns !== undefined
+        ? preloaded.activeRuns.filter(
+            (row) =>
+              row.companyId === companyId &&
+              (row.status === "queued" || row.status === "running") &&
+              row.issueId !== null &&
+              reviewIdSet.has(row.issueId),
+          )
+        : bundle.activeRuns;
+    const resolvedActiveWakes =
+      preloaded?.activeWakes !== undefined
+        ? preloaded.activeWakes.filter((row) => row.companyId === companyId)
+        : bundle.activeWakes;
+
     const lateExternalWaitsPromise =
       earlyWaits !== null
         ? Promise.resolve(earlyWaits)
         : (() => {
             const candidateIds = reviewIssues
-              .filter((issue) => issue.lastStatusDecisionId !== null && issue.assigneeAgentId !== null)
+              .filter(isExternalWaitCandidate)
               .map((issue) => issue.id);
-            return candidateIds.length > 0 ? readExternalReviewWaits(candidateIds) : Promise.resolve([]);
+            return candidateIds.length > 0
+              ? runSubPhase(
+                  "external_waits",
+                  async (setAttrs) => {
+                    const waits = await readExternalReviewWaits(candidateIds);
+                    setAttrs({ "attention.read.review_liveness.row_count": waits.length });
+                    return waits;
+                  },
+                  { "attention.read.review_liveness.external_wait_candidate_count": candidateIds.length },
+                )
+              : Promise.resolve([]);
           })();
+
+    const agentAssignedReviewIds = reviewIssues
+      .filter((issue) => issue.assigneeAgentId !== null)
+      .map((issue) => issue.id);
+    const hasToolContinuationCandidates =
+      agentAssignedReviewIds.length > 0 &&
+      (bundle.undeliveredToolDeliveries.length > 0 ||
+        bundle.runLinkedToolWakes.length > 0 ||
+        resolvedActiveWakes.some(
+          (wake) => parseToolActionContinuationRequestId(wake.idempotencyKey) !== null,
+        ));
 
     const [resolvedWaits, resolvedToolContinuations] = await Promise.all([
       lateExternalWaitsPromise,
-      resolveToolReviewContinuationPaths(
-        dbOrTx,
-        companyId,
-        activeReviewIds,
-        reviewIdSet,
-        bundle.undeliveredToolDeliveries,
-        bundle.activeRuns,
-        bundle.activeWakes,
-        bundle.runLinkedToolWakes,
-      ),
+      hasToolContinuationCandidates
+        ? runSubPhase("tool_continuations", async (setAttrs) => {
+            const paths = await resolveToolReviewContinuationPaths(
+              dbOrTx,
+              companyId,
+              agentAssignedReviewIds,
+              reviewIdSet,
+              bundle.undeliveredToolDeliveries,
+              resolvedActiveRuns,
+              resolvedActiveWakes,
+              bundle.runLinkedToolWakes,
+            );
+            setAttrs({ "attention.read.review_liveness.row_count": paths.length });
+            return paths;
+          })
+        : Promise.resolve([]),
     ]);
 
     externalResponseWaits = resolvedWaits;
-    companyActiveRunRows = bundle.activeRuns;
-    companyActiveWakeRows = bundle.activeWakes;
+    companyActiveRunRows = resolvedActiveRuns;
+    companyActiveWakeRows = resolvedActiveWakes;
     toolReviewContinuationPaths = resolvedToolContinuations;
     agentRows = preloaded?.agents ? [...preloaded.agents] : bundle.agents;
-    interactionRows = bundle.interactions;
+    interactionRows =
+      preloaded?.pendingInteractions !== undefined
+        ? preloaded.pendingInteractions.filter(
+            (row) =>
+              row.companyId === companyId &&
+              row.status === "pending" &&
+              reviewIdSet.has(row.issueId),
+          )
+        : bundle.interactions;
     approvalRows =
       preloaded?.pendingOrRevisionApprovals !== undefined
         ? preloaded.pendingOrRevisionApprovals.filter(
@@ -452,328 +622,21 @@ export async function listIssueReviewAttentionMap(
               (row.status === "active" || row.status === "escalated"),
           )
         : bundle.recoveryActions;
-    recoveryIssueRows = bundle.recoveryIssues;
+    recoveryIssueRows =
+      preloaded?.livenessEscalationIssues !== undefined
+        ? [
+            ...bundle.recoveryIssues,
+            ...preloaded.livenessEscalationIssues.filter(
+              (row) =>
+                row.companyId === companyId &&
+                row.originKind === RECOVERY_ORIGIN_KINDS.issueGraphLivenessEscalation &&
+                row.originId !== null &&
+                row.status !== "done" &&
+                row.status !== "cancelled",
+            ),
+          ]
+        : bundle.recoveryIssues;
     userRows = bundle.users;
-  } else {
-    if (preloaded?.reviewIssues) {
-      for (const row of preloaded.reviewIssues) {
-        if (row.companyId !== companyId || row.status !== "in_review") continue;
-        if (row.externalConversationState === "waiting") continue;
-        reviewIssues.push(row);
-      }
-      await runSubPhase(
-        "load_issues",
-        async () => undefined,
-        {
-          "attention.read.review_liveness.skipped_issue_refetch": true,
-          "attention.read.review_liveness.active_review_count": reviewIssues.length,
-        },
-      );
-    } else {
-      const knownNonWaitingReviewIds: string[] = [];
-      const unknownSlackReviewIds: string[] = [];
-      for (const row of issueRows) {
-        if (row.companyId !== companyId || row.status !== "in_review") continue;
-        if (row.externalConversationState === "waiting") continue;
-        if (row.externalConversationState !== undefined) {
-          knownNonWaitingReviewIds.push(row.id);
-        } else {
-          unknownSlackReviewIds.push(row.id);
-        }
-      }
-      if (knownNonWaitingReviewIds.length === 0 && unknownSlackReviewIds.length === 0) {
-        return result;
-      }
-
-      const allTargetIds = [...knownNonWaitingReviewIds, ...unknownSlackReviewIds];
-      const unknownSlackIdSet = new Set(unknownSlackReviewIds);
-
-      reviewIssues = await runSubPhase(
-        "load_issues",
-        async (setAttrs) => {
-          const kept = await loadIssuesByIds(allTargetIds, unknownSlackIdSet);
-          setAttrs({
-            "attention.read.review_liveness.skipped_issue_refetch": false,
-            "attention.read.review_liveness.active_review_count": kept.length,
-          });
-          return kept;
-        },
-      );
-    }
-
-    if (reviewIssues.length === 0) return result;
-
-    const activeReviewIds = reviewIssues.map((issue) => issue.id);
-    const reviewIdSet = new Set(activeReviewIds);
-    const externalWaitCandidateIds = reviewIssues
-      .filter((issue) => issue.lastStatusDecisionId !== null && issue.assigneeAgentId !== null)
-      .map((issue) => issue.id);
-    const userIds = collectReviewUserIds(reviewIssues);
-
-    const externalWaitsPromise = externalWaitCandidateIds.length > 0
-      ? runSubPhase(
-          "external_waits",
-          async (setAttrs) => {
-            const waits = await readExternalReviewWaits(externalWaitCandidateIds);
-            setAttrs({ "attention.read.review_liveness.row_count": waits.length });
-            return waits;
-          },
-          { "attention.read.review_liveness.external_wait_candidate_count": externalWaitCandidateIds.length },
-        )
-      : Promise.resolve([]);
-
-    const companyActiveRunsPromise = runSubPhase("active_runs", async (setAttrs) => {
-      const rows = await dbOrTx
-        .select({
-          id: heartbeatRuns.id,
-          companyId: heartbeatRuns.companyId,
-          issueId: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
-          agentId: heartbeatRuns.agentId,
-          status: heartbeatRuns.status,
-          createdAt: heartbeatRuns.createdAt,
-        })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            sql`${heartbeatRuns.status} IN ('queued', 'running')`,
-          ),
-        );
-      setAttrs({
-        "attention.read.review_liveness.row_count": rows.filter(
-          (row) => row.issueId !== null && reviewIdSet.has(row.issueId),
-        ).length,
-        "attention.read.review_liveness.scanned_row_count": rows.length,
-      });
-      return rows;
-    });
-
-    const companyActiveWakesPromise = runSubPhase("wakes", async (setAttrs) => {
-      const rows = await dbOrTx
-        .select({
-          id: agentWakeupRequests.id,
-          companyId: agentWakeupRequests.companyId,
-          issueId: sql<string | null>`coalesce(
-            ${agentWakeupRequests.payload} ->> 'issueId',
-            ${agentWakeupRequests.payload} ->> 'taskId',
-            ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-            ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-          )`,
-          agentId: agentWakeupRequests.agentId,
-          status: agentWakeupRequests.status,
-          reason: agentWakeupRequests.reason,
-          idempotencyKey: agentWakeupRequests.idempotencyKey,
-          runId: agentWakeupRequests.runId,
-          createdAt: agentWakeupRequests.requestedAt,
-        })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, companyId),
-            activeWakeupRequestStatusCondition(),
-          ),
-        );
-      setAttrs({
-        "attention.read.review_liveness.row_count": rows.filter(
-          (row) => row.issueId !== null && reviewIdSet.has(row.issueId),
-        ).length,
-        "attention.read.review_liveness.scanned_row_count": rows.length,
-      });
-      return rows;
-    });
-
-    const toolReviewContinuationsPromise = runSubPhase("tool_continuations", async (setAttrs) => {
-      const undeliveredPromise = queryToolActionDeliveryCandidates(
-        dbOrTx,
-        companyId,
-        and(
-          isNull(toolActionDeliveries.deliveredAt),
-          sql`${toolActionRequests.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
-          sql`${issueThreadInteractions.status} <> 'pending'`,
-          sql`${agents.status} NOT IN ('paused', 'terminated', 'pending_approval')`,
-        ),
-      );
-      const runLinkedToolWakesPromise = dbOrTx
-        .select({
-          id: agentWakeupRequests.id,
-          runId: agentWakeupRequests.runId,
-          idempotencyKey: agentWakeupRequests.idempotencyKey,
-        })
-        .from(heartbeatRuns)
-        .innerJoin(
-          agentWakeupRequests,
-          and(
-            eq(agentWakeupRequests.companyId, companyId),
-            eq(agentWakeupRequests.runId, heartbeatRuns.id),
-          ),
-        )
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            sql`${heartbeatRuns.status} IN ('queued', 'running')`,
-            sql`${agentWakeupRequests.idempotencyKey} LIKE 'tool-action-response:%'`,
-            sql`${agentWakeupRequests.status} NOT IN ('skipped', 'failed', 'cancelled')`,
-          ),
-        );
-
-      const [undeliveredRows, runLinkedToolWakes, companyActiveRuns, companyActiveWakes] =
-        await Promise.all([
-          undeliveredPromise,
-          runLinkedToolWakesPromise,
-          companyActiveRunsPromise,
-          companyActiveWakesPromise,
-        ]);
-
-      const paths = await resolveToolReviewContinuationPaths(
-        dbOrTx,
-        companyId,
-        activeReviewIds,
-        reviewIdSet,
-        undeliveredRows,
-        companyActiveRuns,
-        companyActiveWakes,
-        runLinkedToolWakes,
-      );
-      setAttrs({ "attention.read.review_liveness.row_count": paths.length });
-      return paths;
-    });
-
-    [
-      externalResponseWaits,
-      companyActiveRunRows,
-      companyActiveWakeRows,
-      toolReviewContinuationPaths,
-      agentRows,
-      interactionRows,
-      approvalRows,
-      recoveryActionRows,
-      recoveryIssueRows,
-      userRows,
-    ] = await Promise.all([
-      externalWaitsPromise,
-      companyActiveRunsPromise,
-      companyActiveWakesPromise,
-      toolReviewContinuationsPromise,
-      preloaded?.agents
-        ? Promise.resolve([...preloaded.agents])
-        : runSubPhase("agents", async (setAttrs) => {
-            const rows = await dbOrTx
-              .select({
-                id: agents.id,
-                companyId: agents.companyId,
-                name: agents.name,
-                role: agents.role,
-                title: agents.title,
-                status: agents.status,
-                reportsTo: agents.reportsTo,
-              })
-              .from(agents)
-              .where(eq(agents.companyId, companyId));
-            setAttrs({ "attention.read.review_liveness.row_count": rows.length });
-            return rows;
-          }),
-      runSubPhase("interactions", async (setAttrs) => {
-        const rows = await dbOrTx
-          .select({
-            id: issueThreadInteractions.id,
-            companyId: issueThreadInteractions.companyId,
-            issueId: issueThreadInteractions.issueId,
-            status: issueThreadInteractions.status,
-            kind: issueThreadInteractions.kind,
-            createdByAgentId: issueThreadInteractions.createdByAgentId,
-            sourceRunId: issueThreadInteractions.sourceRunId,
-            addresseeAgentId: issueThreadInteractions.addresseeAgentId,
-            effectiveResolverPolicy: issueThreadInteractions.effectiveResolverPolicy,
-            resolverPolicyProvenance: issueThreadInteractions.resolverPolicyProvenance,
-            createdAt: issueThreadInteractions.createdAt,
-          })
-          .from(issueThreadInteractions)
-          .where(
-            and(
-              eq(issueThreadInteractions.companyId, companyId),
-              sql`${issueThreadInteractions.status} = 'pending'`,
-              sql`${issueThreadInteractions.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
-            ),
-          );
-        setAttrs({ "attention.read.review_liveness.row_count": rows.length });
-        return rows;
-      }),
-      preloaded?.pendingOrRevisionApprovals !== undefined
-        ? Promise.resolve(
-            preloaded.pendingOrRevisionApprovals.filter(
-              (row) =>
-                row.companyId === companyId &&
-                reviewIdSet.has(row.issueId) &&
-                (row.status === "pending" || row.status === "revision_requested"),
-            ),
-          )
-        : runSubPhase("approvals", async (setAttrs) => {
-            const rows = await dbOrTx
-              .select({
-                id: approvals.id,
-                companyId: issueApprovals.companyId,
-                issueId: issueApprovals.issueId,
-                status: approvals.status,
-                createdAt: approvals.createdAt,
-              })
-              .from(issueApprovals)
-              .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-              .where(
-                and(
-                  eq(issueApprovals.companyId, companyId),
-                  eq(approvals.companyId, companyId),
-                  sql`${approvals.status} IN ('pending', 'revision_requested')`,
-                  sql`${issueApprovals.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
-                ),
-              );
-            setAttrs({ "attention.read.review_liveness.row_count": rows.length });
-            return rows;
-          }),
-      preloaded?.activeRecoveryActions !== undefined
-        ? Promise.resolve(
-            preloaded.activeRecoveryActions.filter(
-              (row) =>
-                row.companyId === companyId &&
-                reviewIdSet.has(row.issueId) &&
-                (row.status === "active" || row.status === "escalated"),
-            ),
-          )
-        : runSubPhase("recovery_actions", async (setAttrs) => {
-            const rows = await dbOrTx
-              .select({
-                id: issueRecoveryActions.id,
-                companyId: issueRecoveryActions.companyId,
-                issueId: issueRecoveryActions.sourceIssueId,
-                status: issueRecoveryActions.status,
-                createdAt: issueRecoveryActions.createdAt,
-              })
-              .from(issueRecoveryActions)
-              .where(
-                and(
-                  eq(issueRecoveryActions.companyId, companyId),
-                  sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
-                  sql`${issueRecoveryActions.sourceIssueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
-                ),
-              );
-            setAttrs({ "attention.read.review_liveness.row_count": rows.length });
-            return rows;
-          }),
-      runSubPhase("recovery_issues", async (setAttrs) => {
-        const rows = await loadCombinedRecoveryIssues(dbOrTx, companyId, activeReviewIds);
-        setAttrs({ "attention.read.review_liveness.row_count": rows.length });
-        return rows;
-      }),
-      userIds.length > 0
-        ? runSubPhase("users", async (setAttrs) => {
-            const rows = await dbOrTx
-              .select({ id: authUsers.id, name: authUsers.name })
-              .from(authUsers)
-              .where(sql`${authUsers.id} = any(${sql.param(userIds)}::text[])`);
-            setAttrs({ "attention.read.review_liveness.row_count": rows.length });
-            return rows;
-          })
-        : Promise.resolve([]),
-    ]);
   }
 
   const reviewIdSet = new Set(reviewIssues.map((issue) => issue.id));
@@ -834,8 +697,12 @@ export async function listIssueReviewAttentionMap(
       openRecoveryIssues: recoveryPaths,
       now: new Date(),
     };
+    const livenessIndex = createIssueGraphLivenessIndex(livenessInput);
     const findingsByIssueId = new Map(
-      classifyIssueGraphLiveness(livenessInput).map((finding) => [
+      classifyIssueGraphLiveness(livenessInput, {
+        index: livenessIndex,
+        includeOwnerCandidates: false,
+      }).map((finding) => [
         finding.issueId,
         finding,
       ]),
@@ -860,7 +727,9 @@ export async function listIssueReviewAttentionMap(
     );
 
     // One index of the agents and paths for every review of the request.
-    const reviewPathsOf = createIssueReviewPathClassifier(livenessInput);
+    const reviewPathsOf = createIssueReviewPathClassifier(livenessInput, {
+      index: livenessIndex,
+    });
     for (const [reviewIndex, issue] of reviewIssues.entries()) {
       const pathFacts = reviewPathsOf(livenessInput.issues[reviewIndex]!);
       const paths: IssueReviewAttentionPath[] = pathFacts.map((path) => {

@@ -20,6 +20,21 @@ export async function slackAuthorizationRevision(
   agentId: string,
   userId: string,
 ) {
+  const bindingAppliesToAgent = sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`;
+  const profileBoundToAgent = (profileId: typeof toolProfiles.id | typeof toolProfileEntries.profileId) => sql`exists (
+    select 1 from ${toolProfileBindings}
+    where ${toolProfileBindings.companyId} = ${companyId}
+      and ${toolProfileBindings.profileId} = ${profileId}
+      and ${bindingAppliesToAgent}
+  )`;
+  const selectorAppliesTo = (key: "connectionId" | "agentId", expected: string) => {
+    const field = sql.raw(`'${key}'`);
+    return sql`(
+      coalesce(jsonb_typeof(${toolPolicies.selectors}->${field}), '') <> 'string'
+      or ${toolPolicies.selectors}->>${field} = ''
+      or ${toolPolicies.selectors}->>${field} = ${expected}
+    )`;
+  };
   const queries = [
     db
       .select({
@@ -80,22 +95,39 @@ export async function slackAuthorizationRevision(
     db
       .select(getTableColumns(toolPolicies))
       .from(toolPolicies)
-      .where(eq(toolPolicies.companyId, companyId)),
+      .where(
+        and(
+          eq(toolPolicies.companyId, companyId),
+          selectorAppliesTo("connectionId", connectionId),
+          selectorAppliesTo("agentId", agentId),
+        ),
+      ),
     db
       .select(getTableColumns(toolProfiles))
       .from(toolProfiles)
-      .where(eq(toolProfiles.companyId, companyId)),
+      .where(
+        and(
+          eq(toolProfiles.companyId, companyId),
+          profileBoundToAgent(toolProfiles.id),
+        ),
+      ),
     db
       .select(getTableColumns(toolProfileEntries))
       .from(toolProfileEntries)
-      .where(eq(toolProfileEntries.companyId, companyId)),
+      .where(
+        and(
+          eq(toolProfileEntries.companyId, companyId),
+          sql`(${toolProfileEntries.selectorType} <> 'connection' or ${toolProfileEntries.connectionId} is null or ${toolProfileEntries.connectionId} = ${connectionId})`,
+          profileBoundToAgent(toolProfileEntries.profileId),
+        ),
+      ),
     db
       .select(getTableColumns(toolProfileBindings))
       .from(toolProfileBindings)
       .where(
         and(
           eq(toolProfileBindings.companyId, companyId),
-          eq(toolProfileBindings.targetId, agentId),
+          bindingAppliesToAgent,
         ),
       ),
   ];

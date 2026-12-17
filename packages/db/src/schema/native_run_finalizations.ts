@@ -87,6 +87,18 @@ export const nativeRunFinalizations = pgTable(
       .on(table.runId, table.companyId)
       .where(sql`${table.phase} = 'retryable_failure' AND ${table.resultId} is null`)
       .concurrently(),
+    recoveryStateIdx: index("native_run_finalizations_recovery_state_idx")
+      .on(table.recoveryState)
+      .where(sql`${table.recoveryState} is not null`)
+      .concurrently(),
+    activeControllerBootIdx: index("native_run_finalizations_active_controller_boot_idx")
+      .on(table.controllerBootId)
+      .where(sql`${table.controllerBootId} is not null AND ${table.phase} not in ('committed', 'terminal_failure', 'applied')`)
+      .concurrently(),
+    activeLeaseOwnerIdx: index("native_run_finalizations_active_lease_owner_idx")
+      .on(table.leaseOwner)
+      .where(sql`${table.leaseOwner} is not null`)
+      .concurrently(),
     issueCompanyFk: foreignKey({
       columns: [table.companyId, table.issueId],
       foreignColumns: [issues.companyId, issues.id],

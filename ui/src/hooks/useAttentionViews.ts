@@ -1,6 +1,13 @@
-import { useCallback, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AttentionCloseMode, AttentionItem, AttentionFeedView, AttentionReceipt } from "@paperclipai/shared";
+import { useCallback, useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type {
+  AttentionCloseMode,
+  AttentionFeed,
+  AttentionFeedView,
+  AttentionItem,
+  AttentionReceipt,
+  AttentionSummary,
+} from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { attentionApi } from "@/api/attention";
 import { inboxDismissalsApi } from "@/api/inboxDismissals";
@@ -9,12 +16,135 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { attentionAlreadyClosedText, attentionUserLabel, readAttentionAlreadyClosed } from "@/lib/attention-close";
 import { EMPTY_ATTENTION_VIEW_COUNTS, attentionEveryoneViewAllowed } from "@/lib/attention-views";
 import { invalidateAttentionRecordViews } from "@/lib/attention-record-views";
-import { coordinatorAttentionQueryKey } from "@/lib/coordinator-attention";
+import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
 import { queryKeys } from "@/lib/queryKeys";
+
+export const ATTENTION_VIEW_FEED_STALE_TIME_MS = 60_000;
 
 interface AttentionViewFeedOptions {
   enabled?: boolean;
   refetchInterval?: number;
+}
+
+/**
+ * View-independent summary counts shared between `/attention/summary` and every
+ * `/attention?view=...` feed response. View-filtered totals (`totalCount` and
+ * `countsBySourceKind`) are included only when the source is `view === "all"`
+ * or `/attention/summary`.
+ */
+export type SharedAttentionSummaryCounts = Pick<
+  AttentionSummary,
+  "companyId" | "generatedAt" | "deskBadgeCount" | "viewCounts" | "waitingCount" | "nextSnoozeAt"
+> &
+  Partial<Pick<AttentionSummary, "totalCount" | "countsBySourceKind">>;
+
+export interface AttentionSummaryQueryOptions {
+  enabled?: boolean;
+  refetchInterval?: number | false;
+}
+
+/**
+ * Canonical TanStack Query options for the lightweight `/attention/summary`
+ * endpoint shared by off-surface nav badges and Decisions History.
+ */
+export function attentionSummaryQueryOptions(
+  companyId: string | null | undefined,
+  userId: string | null | undefined,
+  options: AttentionSummaryQueryOptions = {},
+) {
+  return {
+    queryKey: coordinatorAttentionSummaryQueryKey(companyId ?? "", userId ?? null),
+    queryFn: ({ signal }: { signal: AbortSignal }) => attentionApi.summary(companyId!, { signal }),
+    enabled: Boolean(companyId && userId && (options.enabled ?? true) && typeof attentionApi.summary === "function"),
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+    refetchInterval: options.refetchInterval,
+    refetchIntervalInBackground: false as const,
+  };
+}
+
+/**
+ * Seed the shared `/attention/summary` cache entry from another projection
+ * (a `/attention?view=...` feed or `/attention/tasks` index).
+ * - Rejects genuinely older out-of-order server responses (`incomingTime < existingTime`).
+ * - Never un-invalidates an invalidated summary from a historical `useEffect` sync.
+ * - Advances `dataUpdatedAt` when a fresher read arrives (including same-generation reads)
+ *   while preserving `totalCount`/`countsBySourceKind` from the same server generation.
+ */
+export function seedSharedAttentionSummaryCache(
+  queryClient: QueryClient,
+  companyId: string,
+  userId: string,
+  incoming: SharedAttentionSummaryCounts,
+  updatedAt?: number,
+) {
+  const summaryKey = coordinatorAttentionSummaryQueryKey(companyId, userId);
+  const existingState = queryClient.getQueryState<SharedAttentionSummaryCounts>(summaryKey);
+  const existing = existingState?.data;
+  const incomingTime = Date.parse(incoming.generatedAt ?? "") || 0;
+  const existingTime = Date.parse(existing?.generatedAt ?? "") || 0;
+  const existingUpdatedAt = existingState?.dataUpdatedAt ?? 0;
+  const targetUpdatedAt = updatedAt ?? Date.now();
+  const addsTotals =
+    incoming.totalCount !== undefined && existing?.totalCount === undefined;
+  if (existing) {
+    if (incomingTime < existingTime) {
+      return;
+    }
+    if (existingState?.isInvalidated && updatedAt !== undefined && targetUpdatedAt <= existingUpdatedAt) {
+      return;
+    }
+    if (
+      !existingState?.isInvalidated &&
+      incomingTime === existingTime &&
+      existingUpdatedAt >= targetUpdatedAt &&
+      !addsTotals
+    ) {
+      return;
+    }
+  }
+  const mergedSummary: SharedAttentionSummaryCounts = {
+    ...incoming,
+    ...(existing &&
+    incomingTime === existingTime &&
+    incoming.totalCount === undefined &&
+    existing.totalCount !== undefined
+      ? { totalCount: existing.totalCount }
+      : {}),
+    ...(existing &&
+    incomingTime === existingTime &&
+    incoming.countsBySourceKind === undefined &&
+    existing.countsBySourceKind !== undefined
+      ? { countsBySourceKind: existing.countsBySourceKind }
+      : {}),
+  };
+  queryClient.setQueryData<SharedAttentionSummaryCounts>(
+    summaryKey,
+    mergedSummary,
+    { updatedAt: targetUpdatedAt },
+  );
+}
+
+function seedSummaryCacheFromFeed(
+  queryClient: QueryClient,
+  companyId: string,
+  userId: string,
+  feed: AttentionFeed,
+  view: AttentionFeedView,
+  updatedAt?: number,
+) {
+  const sharedSummary: SharedAttentionSummaryCounts = {
+    companyId: feed.companyId,
+    generatedAt: feed.generatedAt,
+    deskBadgeCount: feed.deskBadgeCount,
+    viewCounts: feed.viewCounts,
+    ...(feed.waitingCount !== undefined ? { waitingCount: feed.waitingCount } : {}),
+    ...(feed.nextSnoozeAt !== undefined ? { nextSnoozeAt: feed.nextSnoozeAt } : {}),
+    ...(view === "all"
+      ? { totalCount: feed.totalCount, countsBySourceKind: feed.countsBySourceKind }
+      : {}),
+  };
+  seedSharedAttentionSummaryCache(queryClient, companyId, userId, sharedSummary, updatedAt);
 }
 
 /**
@@ -27,14 +157,39 @@ export function useAttentionViewFeed(
   view: AttentionFeedView,
   options: AttentionViewFeedOptions = {},
 ) {
+  const queryClient = useQueryClient();
   const { userId } = useCoordinatorWorkspaceEnabled();
-  return useQuery({
+  const query = useQuery({
     queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
-    queryFn: () => attentionApi.list(companyId!, { all: true, view }),
+    queryFn: async ({ signal }) => {
+      const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
+      if (companyId && userId) {
+        seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
+      }
+      return feed;
+    },
     enabled: !!companyId && !!userId && (options.enabled ?? true),
-    refetchOnWindowFocus: true,
+    placeholderData: (previousData, previousQuery) => {
+      if (!previousData || !previousQuery || !companyId || !userId) return undefined;
+      if (previousData.companyId !== companyId) return undefined;
+      const [, previousCompanyId, previousUserId, previousView] = previousQuery.queryKey as readonly unknown[];
+      if (previousCompanyId !== companyId || previousUserId !== userId) return undefined;
+      if (previousView === "waiting" || view === "waiting" || previousView === "archived" || view === "archived") {
+        return undefined;
+      }
+      return previousData;
+    },
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     refetchInterval: options.refetchInterval,
+    refetchIntervalInBackground: false,
   });
+  useEffect(() => {
+    if (companyId && userId && query.data && !query.isPlaceholderData) {
+      seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, view, query.dataUpdatedAt || Date.now());
+    }
+  }, [companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
+  return query;
 }
 
 /**
