@@ -72,6 +72,40 @@ describe("workflowSort", () => {
     ]);
   });
 
+  it("keeps independent pairs contiguous without scanning all waiting roots for each child", () => {
+    const count = 512;
+    let reads = 0;
+    const roots = Array.from({ length: count }, (_, i) => {
+      const id = String(i).padStart(3, "0");
+      return {
+        get id() {
+          reads++;
+          return id;
+        },
+        createdAt: "2026-04-01",
+      };
+    });
+    const children = roots.map(({ id }) => issue(`child-${id}`, "2026-04-02", [id]));
+    const expected = roots.flatMap((root, i) => [root.id, children[i]!.id]);
+
+    reads = 0;
+    const out = workflowSort([...roots, ...children]);
+    // Allow sorting and graph bookkeeping, but not a triangular scan of the roots.
+    expect(reads).toBeLessThan(count * 50);
+    expect(orderedIds(out)).toEqual(expected);
+  });
+
+  it("continues a merge only after its last blocker and queues branches even if one child is ready", () => {
+    const out = workflowSort([
+      issue("a", "2026-04-01"),
+      issue("b", "2026-04-02"),
+      issue("other", "2026-04-03"),
+      issue("branch", "2026-04-04", ["a"]),
+      issue("merge", "2026-04-05", ["a", "b", "b"]),
+    ]);
+    expect(orderedIds(out)).toEqual(["a", "b", "merge", "other", "branch"]);
+  });
+
   it("stops chain walking at a branch and returns to the ready queue in tie-break order", () => {
     // root -> child-a, root -> child-b. Root has two successors, so walk stops
     // after root and we fall back to ready-queue ordering (createdAt asc).
