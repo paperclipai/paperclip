@@ -225,9 +225,8 @@ it("avoids scanning the full query cache when waiting for metadata with many cac
   await mount();
   expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
   expect(findAllSpy).not.toHaveBeenCalled();
-  // One-time O(1) alias index initialization for non-UUID refs may read cache.getAll() at most once.
-  const initialGetAllCalls = getAllSpy.mock.calls.length;
-  expect(initialGetAllCalls).toBeLessThanOrEqual(1);
+  // issue-alias-cache performs one O(cache-size) cache.getAll() initialization for a non-UUID ref, then O(1) lookups.
+  expect(getAllSpy).toHaveBeenCalledTimes(1);
 
   await act(async () => {
     resolveDetail({ ...issue, documentSummaries: [] } as Issue);
@@ -239,7 +238,7 @@ it("avoids scanning the full query cache when waiting for metadata with many cac
   });
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
   expect(findAllSpy).not.toHaveBeenCalled();
-  expect(getAllSpy).toHaveBeenCalledTimes(initialGetAllCalls);
+  expect(getAllSpy).toHaveBeenCalledTimes(1);
 });
 
 it("waits for an in-flight detail query and fetches plan immediately when it resolves with a plan summary", async () => {
@@ -699,4 +698,33 @@ it("fetches /documents/plan for a stale cached null agent-chat when fresh metada
     expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(uuid, "plan");
     expect(host.textContent).toBe("Saved plan");
   });
+});
+
+it("bypasses metadata deferral and fetches /documents/plan immediately when fresh documents list reports a plan while core is still pending", async () => {
+  const uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const staleAt = Date.now() - 60_000;
+  const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
+  client.setQueryData(targetPlanKey, null, { updatedAt: staleAt });
+  client.setQueryData([...queryKeys.issues.documents(uuid), "list"], [{ key: "plan" }]);
+
+  let resolveCore!: (value: Issue) => void;
+  const corePromise = client.fetchQuery({
+    queryKey: [...queryKeys.issues.detail(uuid), "core"],
+    queryFn: () => new Promise<Issue>((resolve) => {
+      resolveCore = resolve;
+    }),
+  });
+
+  await mount(uuid);
+  try {
+    await vi.waitFor(() => {
+      expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(uuid, "plan");
+      expect(host.textContent).toBe("Saved plan");
+    });
+  } finally {
+    await act(async () => {
+      resolveCore({ ...issue, id: uuid, documentSummaries: [{ key: "plan" }] } as Issue);
+      await corePromise;
+    });
+  }
 });

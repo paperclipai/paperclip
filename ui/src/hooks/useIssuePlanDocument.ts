@@ -130,103 +130,38 @@ function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string
   return refs;
 }
 
-type AgentChatIndexState = {
-  refOwners: Map<string, Set<string>>;
-  queryRefs: Map<string, Set<string>>;
-  indexedListByHash: Map<string, readonly unknown[]>;
-};
+type LivePlanMetadataStatus = "present" | "absent" | "unknown";
 
-const agentChatIndexes = new WeakMap<QueryClient, AgentChatIndexState>();
-
-function isAgentChatQueryKey(queryKey: readonly unknown[]): boolean {
-  return queryKey.length >= 1 && (queryKey[0] === "agent-chats" || queryKey[0] === "agent-chat");
-}
-
-function removeAgentChatQueryEntry(state: AgentChatIndexState, queryHash: string): void {
-  state.indexedListByHash.delete(queryHash);
-  const ownedRefs = state.queryRefs.get(queryHash);
-  if (!ownedRefs) return;
-  state.queryRefs.delete(queryHash);
-  for (const normalized of ownedRefs) {
-    const owners = state.refOwners.get(normalized);
-    if (!owners) continue;
-    owners.delete(queryHash);
-    if (owners.size === 0) state.refOwners.delete(normalized);
+function readLiveState<T>(
+  queryClient: QueryClient,
+  key: readonly unknown[],
+  now: number,
+  maxAgeMs: number,
+  planUpdatedAt: number | undefined,
+): { data: T; isFresh: boolean; isNewerThanPlan: boolean } | null {
+  const state = queryClient.getQueryState<T>(key);
+  if (
+    !state ||
+    state.data === undefined ||
+    state.isInvalidated ||
+    isRestoredSavedRead(queryClient, key)
+  ) {
+    return null;
   }
-}
-
-function addAgentChatRefs(
-  state: AgentChatIndexState,
-  queryHash: string,
-  ownedRefs: Set<string>,
-  value: unknown,
-): void {
-  const parsed = readIssueRefs(value);
-  if (!parsed) return;
-  for (const raw of [parsed.id, parsed.identifier]) {
-    if (!raw) continue;
-    const normalized = refKey(raw);
-    ownedRefs.add(normalized);
-    let owners = state.refOwners.get(normalized);
-    if (!owners) {
-      owners = new Set();
-      state.refOwners.set(normalized, owners);
-    }
-    owners.add(queryHash);
-  }
-}
-
-function indexAgentChatQuery(
-  state: AgentChatIndexState,
-  queryHash: string,
-  queryKey: readonly unknown[],
-  data: unknown,
-): void {
-  if (!isAgentChatQueryKey(queryKey)) return;
-  if (queryKey[0] === "agent-chats") {
-    if (Array.isArray(data) && state.indexedListByHash.get(queryHash) === data) return;
-    removeAgentChatQueryEntry(state, queryHash);
-    if (!Array.isArray(data)) return;
-    state.indexedListByHash.set(queryHash, data);
-    const ownedRefs = new Set<string>();
-    for (const item of data) addAgentChatRefs(state, queryHash, ownedRefs, item);
-    if (ownedRefs.size > 0) state.queryRefs.set(queryHash, ownedRefs);
-    return;
-  }
-  removeAgentChatQueryEntry(state, queryHash);
-  if (data === undefined || data === null) return;
-  const ownedRefs = new Set<string>();
-  addAgentChatRefs(state, queryHash, ownedRefs, data);
-  if (ownedRefs.size > 0) state.queryRefs.set(queryHash, ownedRefs);
-}
-
-function getAgentChatIndex(queryClient: QueryClient): AgentChatIndexState {
-  const existing = agentChatIndexes.get(queryClient);
-  if (existing) return existing;
-
-  const state: AgentChatIndexState = {
-    refOwners: new Map(),
-    queryRefs: new Map(),
-    indexedListByHash: new Map(),
+  return {
+    data: state.data,
+    isFresh: now - state.dataUpdatedAt < maxAgeMs,
+    isNewerThanPlan: planUpdatedAt !== undefined && state.dataUpdatedAt > planUpdatedAt,
   };
-  agentChatIndexes.set(queryClient, state);
+}
 
-  const cache = queryClient.getQueryCache();
-  for (const query of cache.getAll()) {
-    indexAgentChatQuery(state, query.queryHash, query.queryKey, query.state.data);
-  }
-
-  cache.subscribe((event) => {
-    if (event.type === "removed") {
-      removeAgentChatQueryEntry(state, event.query.queryHash);
-      return;
-    }
-    if (event.type === "added" || event.type === "updated") {
-      indexAgentChatQuery(state, event.query.queryHash, event.query.queryKey, event.query.state.data);
-    }
-  });
-
-  return state;
+function matchesAnyRef(value: unknown, normalizedRefs: ReadonlySet<string>): boolean {
+  const parsed = readIssueRefs(value);
+  if (!parsed) return false;
+  return (
+    (parsed.id !== undefined && normalizedRefs.has(refKey(parsed.id))) ||
+    (parsed.identifier !== undefined && normalizedRefs.has(refKey(parsed.identifier)))
+  );
 }
 
 function isKnownAgentChatIssue(queryClient: QueryClient, refs: ReadonlySet<string>): boolean {
@@ -241,18 +176,92 @@ function isKnownAgentChatIssue(queryClient: QueryClient, refs: ReadonlySet<strin
       }
     }
   }
-  const index = getAgentChatIndex(queryClient);
-  for (const ref of refs) {
-    if (index.refOwners.has(refKey(ref))) return true;
+  const normalizedRefs = new Set(Array.from(refs, refKey));
+  for (const [, list] of queryClient.getQueriesData<readonly unknown[]>({ queryKey: ["agent-chats"] })) {
+    if (Array.isArray(list) && list.some((item) => matchesAnyRef(item, normalizedRefs))) {
+      return true;
+    }
+  }
+  for (const [, chat] of queryClient.getQueriesData<unknown>({ queryKey: ["agent-chat"] })) {
+    if (matchesAnyRef(chat, normalizedRefs)) {
+      return true;
+    }
   }
   return false;
 }
 
-function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): boolean {
+function inspectLivePlanMetadata(
+  queryClient: QueryClient,
+  refs: ReadonlySet<string>,
+  planUpdatedAt: number | undefined,
+): LivePlanMetadataStatus {
+  const now = Date.now();
+  let sawFreshAbsence = false;
+
+  for (const ref of refs) {
+    for (const docsKey of [
+      queryKeys.issues.documents(ref),
+      [...queryKeys.issues.documents(ref), "list"],
+    ]) {
+      const live = readLiveState<readonly Pick<IssueDocumentSummary, "key">[]>(
+        queryClient,
+        docsKey,
+        now,
+        PLAN_DOCUMENT_STALE_TIME_MS,
+        planUpdatedAt,
+      );
+      if (!live || !Array.isArray(live.data)) continue;
+      if ((live.isFresh || live.isNewerThanPlan) && live.data.some((doc) => doc.key === "plan")) {
+        return "present";
+      }
+      if (live.isFresh) sawFreshAbsence = true;
+    }
+
+    for (const [detailKey, maxAgeMs] of [
+      [queryKeys.issues.detail(ref), ISSUE_DETAIL_STALE_TIME_MS],
+      [[...queryKeys.issues.detail(ref), "core"], PLAN_DOCUMENT_STALE_TIME_MS],
+    ] as const) {
+      const live = readLiveState<Pick<Issue, "documentSummaries" | "planDocument"> | null>(
+        queryClient,
+        detailKey,
+        now,
+        maxAgeMs,
+        planUpdatedAt,
+      );
+      if (!live) continue;
+      if (live.isFresh || live.isNewerThanPlan) {
+        if (live.data?.planDocument != null) return "present";
+        if (
+          Array.isArray(live.data?.documentSummaries) &&
+          live.data.documentSummaries.some((doc) => doc.key === "plan")
+        ) {
+          return "present";
+        }
+      }
+      if (live.isFresh && Array.isArray(live.data?.documentSummaries)) {
+        sawFreshAbsence = true;
+      }
+    }
+  }
+
+  return sawFreshAbsence ? "absent" : "unknown";
+}
+
+function hasFetchingIssueMetadata(
+  queryClient: QueryClient,
+  issueId: string,
+  planKey: readonly unknown[],
+): boolean {
   const isFetching = (key: readonly unknown[]) =>
     queryClient.getQueryState(key)?.fetchStatus === "fetching";
 
-  for (const ref of collectIssueRefs(queryClient, issueId)) {
+  const refs = collectIssueRefs(queryClient, issueId);
+  const planUpdatedAt = queryClient.getQueryState(planKey)?.dataUpdatedAt;
+  if (inspectLivePlanMetadata(queryClient, refs, planUpdatedAt) === "present") {
+    return false;
+  }
+
+  for (const ref of refs) {
     if (
       isFetching(queryKeys.issues.detail(ref)) ||
       isFetching([...queryKeys.issues.detail(ref), "core"]) ||
@@ -283,66 +292,10 @@ function hasLiveKnownMissingPlan(
   const isRestoredPlan = isRestoredSavedRead(queryClient, planKey);
   if (planState?.data != null && !isRestoredPlan) return false;
 
-  const now = Date.now();
-  let sawFreshAbsence = false;
   const refs = collectIssueRefs(queryClient, issueId);
-
-  for (const ref of refs) {
-    for (const docsKey of [
-      queryKeys.issues.documents(ref),
-      [...queryKeys.issues.documents(ref), "list"],
-    ]) {
-      const state = queryClient.getQueryState(docsKey);
-      if (
-        !state ||
-        state.data === undefined ||
-        state.isInvalidated ||
-        isRestoredSavedRead(queryClient, docsKey)
-      ) {
-        continue;
-      }
-      const docs = state.data as readonly Pick<IssueDocumentSummary, "key">[];
-      if (!Array.isArray(docs)) continue;
-      const isFresh = now - state.dataUpdatedAt < PLAN_DOCUMENT_STALE_TIME_MS;
-      const isNewerThanPlan = planState != null && state.dataUpdatedAt > planState.dataUpdatedAt;
-      if ((isFresh || isNewerThanPlan) && docs.some((doc) => doc.key === "plan")) {
-        return false;
-      }
-      if (isFresh) sawFreshAbsence = true;
-    }
-
-    for (const [detailKey, maxAgeMs] of [
-      [queryKeys.issues.detail(ref), ISSUE_DETAIL_STALE_TIME_MS],
-      [[...queryKeys.issues.detail(ref), "core"], PLAN_DOCUMENT_STALE_TIME_MS],
-    ] as const) {
-      const state = queryClient.getQueryState(detailKey);
-      if (
-        !state ||
-        state.data === undefined ||
-        state.isInvalidated ||
-        isRestoredSavedRead(queryClient, detailKey)
-      ) {
-        continue;
-      }
-      const cached = state.data as Pick<Issue, "documentSummaries" | "planDocument"> | null;
-      const isFresh = now - state.dataUpdatedAt < maxAgeMs;
-      const isNewerThanPlan = planState != null && state.dataUpdatedAt > planState.dataUpdatedAt;
-      if (isFresh || isNewerThanPlan) {
-        if (cached?.planDocument != null) return false;
-        if (
-          Array.isArray(cached?.documentSummaries) &&
-          cached.documentSummaries.some((doc) => doc.key === "plan")
-        ) {
-          return false;
-        }
-      }
-      if (isFresh && Array.isArray(cached?.documentSummaries)) {
-        sawFreshAbsence = true;
-      }
-    }
-  }
-
-  if (sawFreshAbsence) return true;
+  const status = inspectLivePlanMetadata(queryClient, refs, planState?.dataUpdatedAt);
+  if (status === "present") return false;
+  if (status === "absent") return true;
   if (planState?.data === null && !isRestoredPlan && isKnownAgentChatIssue(queryClient, refs)) {
     return true;
   }
@@ -379,7 +332,7 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
     subscribe,
     () =>
       shouldDeferWhileMetadataFetching && canonicalIssueId
-        ? hasFetchingIssueMetadata(queryClient, canonicalIssueId)
+        ? hasFetchingIssueMetadata(queryClient, canonicalIssueId, queryKey)
         : false,
     () => false,
   );
