@@ -1979,6 +1979,13 @@ require('node:module').syncBuiltinESMExports();`);
       eq(activityLog.action, "workspace.remote_provision_settled")))).toHaveLength(1);
   }, 60_000);
 
+  it("runs a provisioning command tagged with its run, so the run's remote stop can find it", async () => {
+    const reserved = await reserve({ kind: "empty" }), first = await target("provision-run-tag");
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: first,
+      provisionCommand: "printf '%s' \"$PAPERCLIP_RUN_ID\" > provision-run-id.txt" });
+    expect(await fs.readFile(path.join(prepared.remoteRoot, "provision-run-id.txt"), "utf8")).toBe(ids.run);
+  }, 60_000);
+
   it("records a provisioning command that reported a failing exit as finished, not uncertain", async () => {
     const reserved = await reserve({ kind: "empty" }), first = await target("provision-exit-failure");
     await expect(prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: first,
