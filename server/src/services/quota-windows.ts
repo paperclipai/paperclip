@@ -21,8 +21,15 @@ type AccountQuotaCacheEntry = {
   settled: ProviderQuotaResult | null;
   freshUntil: number;
   staleUntil: number;
+  nextRevalidateAfter: number;
   revalidating: Promise<ProviderQuotaResult> | null;
 };
+
+const CREDENTIAL_REJECTED_ERROR_FAMILIES = new Set([
+  "authentication_required",
+  "credentials_unavailable",
+  "permission_denied",
+]);
 
 const accountRequests = new Map<string, AccountQuotaCacheEntry>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
@@ -163,17 +170,26 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
             settled: observation,
             freshUntil: completedAt + QUOTA_SUCCESS_FRESH_TTL_MS,
             staleUntil: completedAt + QUOTA_SUCCESS_STALE_TTL_MS,
+            nextRevalidateAfter: 0,
             revalidating: null,
           });
         } else if (accountRequests.get(key) === targetEntry) {
-          if (isBackgroundRefresh && !observation.ok && targetEntry.settled?.ok) {
+          const credentialRejected =
+            !observation.ok &&
+            typeof observation.errorFamily === "string" &&
+            CREDENTIAL_REJECTED_ERROR_FAMILIES.has(observation.errorFamily);
+          if (isBackgroundRefresh && !observation.ok && !credentialRejected && targetEntry.settled?.ok) {
             // Preserve the last good snapshot and its remaining stale window on
-            // a failed background SWR refresh; only clear the in-flight marker.
+            // a transient background SWR failure, while backing off retries by
+            // the 30s error TTL. Credential rejections overwrite the cache below
+            // so the client clears stale windows immediately.
             targetEntry.revalidating = null;
+            targetEntry.nextRevalidateAfter = completedAt + QUOTA_ERROR_TTL_MS;
           } else {
             targetEntry.settled = observation;
             targetEntry.result = Promise.resolve(observation);
             targetEntry.revalidating = null;
+            targetEntry.nextRevalidateAfter = 0;
             targetEntry.freshUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_FRESH_TTL_MS : QUOTA_ERROR_TTL_MS);
             targetEntry.staleUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_STALE_TTL_MS : QUOTA_ERROR_TTL_MS);
           }
@@ -188,7 +204,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       return existing.result;
     }
     if (existing && existing.settled?.ok && now < existing.staleUntil) {
-      if (!existing.revalidating) {
+      if (!existing.revalidating && now >= existing.nextRevalidateAfter) {
         const refreshPromise = enqueueBackgroundProbe(() => startAccountProbe(existing, true));
         existing.revalidating = refreshPromise;
         void refreshPromise.catch(() => {});
@@ -204,6 +220,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       settled: null,
       freshUntil: now + QUOTA_ERROR_TTL_MS,
       staleUntil: now + QUOTA_ERROR_TTL_MS,
+      nextRevalidateAfter: 0,
       revalidating: null,
     };
     entry.result = startAccountProbe(entry);

@@ -394,7 +394,7 @@ describe("connected account quotas", () => {
     expect(mocks.codex).toHaveBeenCalledTimes(2);
   });
 
-  it("preserves the last good quota snapshot during the remaining stale window when a background SWR refresh fails", async () => {
+  it("preserves the last good quota snapshot with 30s backoff on transient background SWR failure, and clears stale windows on credential rejection", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-17T04:00:00.000Z"));
     mocks.accounts.mockResolvedValue([account("swr-fail-codex")]);
@@ -406,27 +406,46 @@ describe("connected account quotas", () => {
     expect(initial[0].ok).toBe(true);
     expect(initial[0].windows[0]?.usedPercent).toBe(0.4);
 
-    // Enter SWR window (180s-300s) and fail the background refresh.
+    // Enter SWR window (180s-300s) and fail the background refresh transiently.
     mocks.codex.mockRejectedValueOnce(new Error("transient provider outage"));
     await vi.advanceTimersByTimeAsync(181_000);
     const stale = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
     expect(stale[0].ok).toBe(true);
     expect(stale[0].windows[0]?.usedPercent).toBe(0.4);
     await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
 
-    // Still within the 300s stale window: the last good snapshot is still served
-    // instead of being overwritten by the failed background refresh.
+    // Within 30s error backoff: serves last good snapshot without immediately re-probing.
+    await vi.advanceTimersByTimeAsync(10_000); // 191s total
+    const duringBackoff = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(duringBackoff[0].ok).toBe(true);
+    expect(duringBackoff[0].windows[0]?.usedPercent).toBe(0.4);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+
+    // After 30s backoff (still inside 300s stale window): retries in background and recovers.
     mocks.codex.mockResolvedValueOnce([
       { label: "5h", usedPercent: 0.55, resetsAt: null, valueLabel: null },
     ]);
-    await vi.advanceTimersByTimeAsync(10_000); // 191s total
-    const stillStale = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
-    expect(stillStale[0].ok).toBe(true);
-    expect(stillStale[0].windows[0]?.usedPercent).toBe(0.4);
+    await vi.advanceTimersByTimeAsync(21_000); // 212s total
+    const triggeringRetry = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(triggeringRetry[0].ok).toBe(true);
+    expect(triggeringRetry[0].windows[0]?.usedPercent).toBe(0.4);
     await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.codex).toHaveBeenCalledTimes(3);
 
     const recovered = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
     expect(recovered[0].ok).toBe(true);
     expect(recovered[0].windows[0]?.usedPercent).toBe(0.55);
+
+    // On credential rejection (401 -> authentication_required) during SWR, stop serving stale windows.
+    mocks.codex.mockRejectedValueOnce(new Error("401 unauthorized"));
+    await vi.advanceTimersByTimeAsync(181_000);
+    await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const rejected = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(rejected[0].ok).toBe(false);
+    expect(rejected[0].errorFamily).toBe("authentication_required");
+    expect(rejected[0].windows).toEqual([]);
   });
 });
