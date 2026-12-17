@@ -130,7 +130,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const liveIssue = useQuery({
     queryKey: readKeys.detail,
     queryFn: () => issuesApi.get(id),
-    refetchInterval: checkContinuation ? 5000 : false,
+    refetchInterval: checkContinuation ? 5000 : conversationRefetchInterval,
   });
   const pause = useQuery({
     queryKey: readKeys.pause,
