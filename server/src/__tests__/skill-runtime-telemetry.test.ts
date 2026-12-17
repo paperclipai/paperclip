@@ -74,7 +74,6 @@ function makeAuthority(skills: Array<{ key: string; sourceType: string; metadata
     },
   };
 
-  let skillSelectCall = 0;
   const db = {
     select: vi.fn((shape?: Record<string, unknown>) => ({
       from: vi.fn(() => {
@@ -95,12 +94,8 @@ function makeAuthority(skills: Array<{ key: string; sourceType: string; metadata
           };
         }
         return {
-          where: vi.fn().mockImplementation(async () => {
-            skillSelectCall += 1;
-            return skillSelectCall % 2 === 1
-              ? skills.map((s) => ({ key: s.key }))
-              : skills;
-          }),
+          where: vi.fn().mockImplementation(async () =>
+            skills.map((s) => ({ ...s, visible: true }))),
         };
       }),
     })),
