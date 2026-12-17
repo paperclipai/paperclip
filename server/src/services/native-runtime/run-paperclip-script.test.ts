@@ -1078,6 +1078,14 @@ describe("run_paperclip_script sandbox runtime", () => {
       expect(detachedWithStopCheckSettled).toBe(true);
 
       // 2c. Early return keeps the deadline active while draining an admitted call.
+      // The deadline starts at spawn, so it must comfortably exceed child-process
+      // startup plus dispatch admission plus the checkNotStopped delay: on loaded
+      // CI runners a 1s deadline can fire before the dispatch ever enters
+      // dispatchToolCall, in which case the queued call is silently dropped (abort
+      // observed while still acquiring) and the abort listener below is never
+      // registered. 10s matches the sibling deadlines in this suite and keeps the
+      // assertion deterministic; the drain still aborts the in-flight call at the
+      // deadline either way.
       let earlyTimeoutAborted = false;
       const earlyTimeoutErr = await executePaperclipScript({
         tools: baseTools(),
@@ -1086,7 +1094,7 @@ describe("run_paperclip_script sandbox runtime", () => {
             void paperclip.upsert_record({ recordKey: "slow-detached" });
             return "early-should-timeout";
           `,
-          timeoutMs: 1_000,
+          timeoutMs: 10_000,
         },
         checkNotStopped: async () => {
           await new Promise((resolve) => setTimeout(resolve, 40));
