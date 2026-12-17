@@ -1,21 +1,24 @@
 import type { CSSProperties } from "react";
-import type {
-  CompanyRecord,
-  RecordColumn,
-  RecordColumnConfig,
-  RecordFilesAcceptKind,
-  RecordHydratedAttachment,
-  RecordHydratedRelationItem,
-  RecordOptionTone,
-  RecordSelectOption,
-  RecordStatusGroup,
-  RecordView,
-  RecordViewCardLayout,
-  RecordViewCardPreview,
-  RecordViewCardSize,
-  RecordViewLayout,
-  RecordViewOpenMode,
-  RecordViewSettings,
+import {
+  RECORD_FILTER_OPERATORS,
+  type CompanyRecord,
+  type RecordColumn,
+  type RecordColumnConfig,
+  type RecordFilesAcceptKind,
+  type RecordFilterClause,
+  type RecordFilterOperator,
+  type RecordHydratedAttachment,
+  type RecordHydratedRelationItem,
+  type RecordOptionTone,
+  type RecordSelectOption,
+  type RecordStatusGroup,
+  type RecordView,
+  type RecordViewCardLayout,
+  type RecordViewCardPreview,
+  type RecordViewCardSize,
+  type RecordViewLayout,
+  type RecordViewOpenMode,
+  type RecordViewSettings,
 } from "@paperclipai/shared";
 import type { Breadcrumb } from "@/context/BreadcrumbContext";
 import { formatNumber } from "@/lib/utils";
@@ -479,4 +482,217 @@ export function resolveRecordDatabaseView(options: {
   }
 
   return { kind: "fallback", layout: "table", token: "table" };
+}
+
+export const RECORD_URL_FILTER_PARAM = "filter";
+
+const VALID_RECORD_FILTER_OPERATORS = new Set<string>(RECORD_FILTER_OPERATORS);
+const UNARY_RECORD_FILTER_OPERATORS = new Set<RecordFilterOperator>([
+  "is_empty",
+  "is_not_empty",
+]);
+const ARRAY_RECORD_FILTER_OPERATORS = new Set<RecordFilterOperator>([
+  "in",
+  "not_in",
+]);
+const BUILTIN_RECORD_FILTER_FIELDS = new Set([
+  "title",
+  "recordkey",
+  "record_key",
+  "createdat",
+  "created_at",
+  "updatedat",
+  "updated_at",
+  "haslinkedtasks",
+  "has_linked_tasks",
+]);
+const UUID_LIKE_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isRecordUuidLike(value: string): boolean {
+  return UUID_LIKE_RE.test(value.trim());
+}
+
+export function serializeRecordFilterClause(clause: RecordFilterClause): string {
+  const field = clause.field.trim();
+  if (UNARY_RECORD_FILTER_OPERATORS.has(clause.operator)) {
+    return `${field}:${clause.operator}`;
+  }
+  if (ARRAY_RECORD_FILTER_OPERATORS.has(clause.operator)) {
+    const list = Array.isArray(clause.value) ? clause.value : [clause.value];
+    return `${field}:${clause.operator}:${JSON.stringify(list)}`;
+  }
+  const serializedValue =
+    clause.value === undefined || clause.value === null ? "" : String(clause.value);
+  return `${field}:${clause.operator}:${serializedValue}`;
+}
+
+function coerceFilterScalarValue(
+  rawValue: string,
+  lowerField: string,
+  matchedColumn: RecordColumn | undefined,
+): { ok: true; value: unknown } | { ok: false } {
+  if (
+    lowerField === "haslinkedtasks" ||
+    lowerField === "has_linked_tasks" ||
+    matchedColumn?.kind === "boolean"
+  ) {
+    const normalized = rawValue.trim().toLowerCase();
+    if (normalized === "true") return { ok: true, value: true };
+    if (normalized === "false") return { ok: true, value: false };
+    return { ok: false };
+  }
+  if (matchedColumn?.kind === "number") {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return { ok: false };
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) return { ok: false };
+    return { ok: true, value: num };
+  }
+  return { ok: true, value: rawValue };
+}
+
+export function parseRecordFilterParam(
+  raw: string,
+  columns?: readonly RecordColumn[],
+): RecordFilterClause | null {
+  const trimmed = raw.trim();
+  const firstColon = trimmed.indexOf(":");
+  if (firstColon <= 0) return null;
+
+  const field = trimmed.slice(0, firstColon).trim();
+  if (!field) return null;
+  const lowerField = field.toLowerCase();
+
+  const matchedColumn = columns?.find(
+    (col) => col.id === field || col.key.toLowerCase() === lowerField,
+  );
+  if (columns && !matchedColumn && !BUILTIN_RECORD_FILTER_FIELDS.has(lowerField)) {
+    return null;
+  }
+
+  const rest = trimmed.slice(firstColon + 1);
+  const secondColon = rest.indexOf(":");
+
+  if (secondColon === -1) {
+    const operator = rest.trim() as RecordFilterOperator;
+    if (!UNARY_RECORD_FILTER_OPERATORS.has(operator)) return null;
+    return { field, operator };
+  }
+
+  const operator = rest.slice(0, secondColon).trim() as RecordFilterOperator;
+  if (!VALID_RECORD_FILTER_OPERATORS.has(operator)) return null;
+  if (UNARY_RECORD_FILTER_OPERATORS.has(operator)) {
+    return { field, operator };
+  }
+
+  const rawValue = rest.slice(secondColon + 1);
+  if (!rawValue) return null;
+
+  if (ARRAY_RECORD_FILTER_OPERATORS.has(operator)) {
+    let rawItems: unknown[];
+    if (rawValue.trim().startsWith("[")) {
+      try {
+        const parsed = JSON.parse(rawValue);
+        if (!Array.isArray(parsed) || parsed.length === 0) return null;
+        rawItems = parsed;
+      } catch {
+        return null;
+      }
+    } else {
+      const parts = rawValue
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0);
+      if (parts.length === 0) return null;
+      rawItems = parts;
+    }
+
+    const coercedItems: unknown[] = [];
+    for (const item of rawItems) {
+      if (item === null || item === undefined) continue;
+      if (typeof item === "boolean" || typeof item === "number") {
+        coercedItems.push(item);
+        continue;
+      }
+      const coerced = coerceFilterScalarValue(String(item), lowerField, matchedColumn);
+      if (!coerced.ok) return null;
+      coercedItems.push(coerced.value);
+    }
+    if (coercedItems.length === 0) return null;
+    return { field, operator, value: coercedItems };
+  }
+
+  const coerced = coerceFilterScalarValue(rawValue, lowerField, matchedColumn);
+  if (!coerced.ok) return null;
+  return { field, operator, value: coerced.value };
+}
+
+export function recordFilterClauseKey(
+  clause: RecordFilterClause,
+  columns?: readonly RecordColumn[],
+): string {
+  const trimmedField = clause.field.trim();
+  const lowerField = trimmedField.toLowerCase();
+  const matchedColumn = columns?.find(
+    (col) => col.id === trimmedField || col.key.toLowerCase() === lowerField,
+  );
+  const canonicalField = matchedColumn?.id ?? lowerField;
+  return `${canonicalField}|${clause.operator}|${JSON.stringify(clause.value ?? null)}`;
+}
+
+export function parseRecordFiltersFromSearchParams(
+  searchParams: URLSearchParams,
+  columns?: readonly RecordColumn[],
+): RecordFilterClause[] {
+  const rawValues = searchParams.getAll(RECORD_URL_FILTER_PARAM);
+  if (rawValues.length === 0) return [];
+  const seen = new Set<string>();
+  const out: RecordFilterClause[] = [];
+  for (const raw of rawValues) {
+    const parsed = parseRecordFilterParam(raw, columns);
+    if (!parsed) continue;
+    const key = recordFilterClauseKey(parsed, columns);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(parsed);
+  }
+  return out;
+}
+
+export function mergeRecordFilterClauses(
+  baseFilters: readonly RecordFilterClause[],
+  extraFilters: readonly RecordFilterClause[],
+  columns?: readonly RecordColumn[],
+): RecordFilterClause[] {
+  if (extraFilters.length === 0) return [...baseFilters];
+  if (baseFilters.length === 0) return [...extraFilters];
+  const seen = new Set(baseFilters.map((clause) => recordFilterClauseKey(clause, columns)));
+  const merged = [...baseFilters];
+  for (const clause of extraFilters) {
+    const key = recordFilterClauseKey(clause, columns);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(clause);
+  }
+  return merged;
+}
+
+export function buildRecordDatabaseHref(
+  databasePath: string,
+  options?: {
+    view?: string | null;
+    filters?: readonly RecordFilterClause[];
+  },
+): string {
+  const normalizedPath = databasePath.replace(/^\/+|\/+$/g, "");
+  const params = new URLSearchParams();
+  if (options?.view) {
+    params.set("view", options.view);
+  }
+  for (const clause of options?.filters ?? []) {
+    params.append(RECORD_URL_FILTER_PARAM, serializeRecordFilterClause(clause));
+  }
+  const qs = params.toString();
+  return `/records/${normalizedPath}${qs ? `?${qs}` : ""}`;
 }

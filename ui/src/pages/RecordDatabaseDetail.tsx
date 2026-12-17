@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Database, Kanban, Lock } from "lucide-react";
 import {
   deriveRecordDatabaseFolders,
@@ -32,7 +38,7 @@ import {
   buildMarkdownMentionOptions,
 } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
-import { useNavigate, useSearchParams } from "@/lib/router";
+import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import {
@@ -48,12 +54,19 @@ import {
 import { RecordTableView } from "@/components/records/RecordTableView";
 import { RecordViewSettingsPopover } from "@/components/records/RecordViewSettingsPopover";
 import {
+  RECORD_URL_FILTER_PARAM,
   buildRecordBreadcrumbs,
+  getRecordRelationItems,
+  isRecordUuidLike,
+  mergeRecordFilterClauses,
   normalizeRecordViewSettings,
+  parseRecordFiltersFromSearchParams,
   persistLastRecordDatabaseView,
   readLastRecordDatabaseView,
+  recordFilterClauseKey,
   resolveRecordDatabaseView,
   resolveVisibleColumnsForView,
+  serializeRecordFilterClause,
 } from "@/components/records/record-utils";
 
 const RECORD_SEARCH_DEBOUNCE_MS = 180;
@@ -79,6 +92,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const selectedRecordId = searchParams.get("record");
@@ -270,13 +284,47 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       ? resolvedView.view.layout
       : (resolvedView?.layout ?? "table"));
 
-  const filters = useMemo(
+  const baseFilters = useMemo(
     () =>
       activeOverrides?.filters ??
       (activeSavedView?.filters && activeSavedView.filters.length > 0
         ? activeSavedView.filters
         : EMPTY_FILTERS),
     [activeOverrides?.filters, activeSavedView?.filters],
+  );
+
+  const urlFilters = useMemo(
+    () =>
+      parseRecordFiltersFromSearchParams(
+        searchParams,
+        database ? activeColumns : undefined,
+      ),
+    [activeColumns, database, searchParams],
+  );
+
+  const filters = useMemo(
+    () => mergeRecordFilterClauses(baseFilters, urlFilters, activeColumns),
+    [activeColumns, baseFilters, urlFilters],
+  );
+
+  const syncFiltersInUrl = useCallback(
+    (nextUrlFilters: readonly RecordFilterClause[], replace = false) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete(RECORD_URL_FILTER_PARAM);
+          for (const clause of nextUrlFilters) {
+            next.append(
+              RECORD_URL_FILTER_PARAM,
+              serializeRecordFilterClause(clause),
+            );
+          }
+          return next.toString() === prev.toString() ? prev : next;
+        },
+        { replace },
+      );
+    },
+    [setSearchParams],
   );
 
   const sorts = useMemo(
@@ -394,6 +442,82 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     }
     return out;
   }, [recordsQuery.data?.pages]);
+
+  const routeFilterValueLabels = (
+    location.state as { filterValueLabels?: Record<string, string> } | null
+  )?.filterValueLabels;
+
+  const relationFilterIds = useMemo(() => {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const clause of filters) {
+      const col = activeColumns.find(
+        (c) =>
+          c.id === clause.field ||
+          c.key.toLowerCase() === clause.field.toLowerCase(),
+      );
+      if (col?.kind !== "relation") continue;
+      const values = Array.isArray(clause.value)
+        ? clause.value
+        : clause.value !== undefined && clause.value !== null
+          ? [clause.value]
+          : [];
+      for (const raw of values) {
+        const str = String(raw).trim();
+        if (!str || seen.has(str) || !isRecordUuidLike(str)) continue;
+        seen.add(str);
+        ids.push(str);
+      }
+    }
+    return ids;
+  }, [activeColumns, filters]);
+
+  const hydratedRelationLabels = useMemo(() => {
+    const map = new Map<string, string>();
+    if (routeFilterValueLabels) {
+      for (const [id, label] of Object.entries(routeFilterValueLabels)) {
+        if (label) map.set(id, label);
+      }
+    }
+    if (relationFilterIds.length === 0) return map;
+    const relationCols = activeColumns.filter((c) => c.kind === "relation");
+    for (const rec of combinedRecords) {
+      for (const col of relationCols) {
+        for (const item of getRecordRelationItems(rec, col)) {
+          if (item.id && item.title && !item.redacted && !map.has(item.id)) {
+            map.set(item.id, item.title);
+          }
+        }
+      }
+    }
+    return map;
+  }, [activeColumns, combinedRecords, relationFilterIds.length, routeFilterValueLabels]);
+
+  const unresolvedRelationIds = useMemo(
+    () => relationFilterIds.filter((id) => !hydratedRelationLabels.has(id)),
+    [hydratedRelationLabels, relationFilterIds],
+  );
+
+  const relationRecordQueries = useQueries({
+    queries: unresolvedRelationIds.map((id) => ({
+      queryKey: queryKeys.records.detail(selectedCompanyId ?? "", id),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        recordsApi.getRecord(selectedCompanyId!, id, { signal }),
+      enabled: Boolean(selectedCompanyId && isViewReady && !recordsQuery.isLoading),
+      staleTime: 5 * 60_000,
+      retry: false,
+    })),
+  });
+
+  const relationFilterLabels = useMemo(() => {
+    if (relationRecordQueries.length === 0) return hydratedRelationLabels;
+    const map = new Map(hydratedRelationLabels);
+    unresolvedRelationIds.forEach((id, idx) => {
+      const title = relationRecordQueries[idx]?.data?.title;
+      if (title) map.set(id, title);
+    });
+    return map;
+  }, [hydratedRelationLabels, relationRecordQueries, unresolvedRelationIds]);
 
   const breadcrumbs = useMemo(
     () =>
@@ -659,6 +783,29 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const handleFiltersChange = useCallback(
     (nextFilters: RecordFilterClause[]) => {
+      if (urlFilters.length > 0) {
+        const nextKeys = new Set(
+          nextFilters.map((clause) => recordFilterClauseKey(clause, activeColumns)),
+        );
+        const remainingBaseFilters = baseFilters.filter((clause) =>
+          nextKeys.has(recordFilterClauseKey(clause, activeColumns)),
+        );
+        const remainingBaseKeys = new Set(
+          remainingBaseFilters.map((clause) =>
+            recordFilterClauseKey(clause, activeColumns),
+          ),
+        );
+        const nextUrlFilters = nextFilters.filter(
+          (clause) =>
+            !remainingBaseKeys.has(recordFilterClauseKey(clause, activeColumns)),
+        );
+        syncFiltersInUrl(nextUrlFilters, false);
+        if (remainingBaseFilters.length !== baseFilters.length) {
+          patchLocalOverrides({ filters: remainingBaseFilters });
+        }
+        return;
+      }
+
       patchLocalOverrides({ filters: nextFilters });
       if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
@@ -667,7 +814,16 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeSavedView, canManageSchema, patchLocalOverrides, updateViewMutation],
+    [
+      activeColumns,
+      activeSavedView,
+      baseFilters,
+      canManageSchema,
+      patchLocalOverrides,
+      syncFiltersInUrl,
+      updateViewMutation,
+      urlFilters.length,
+    ],
   );
 
   const handleSortsChange = useCallback(
@@ -979,6 +1135,9 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         columns={activeColumns}
         filters={filters}
         onFiltersChange={handleFiltersChange}
+        userLabels={userLabels}
+        agentLabels={agentLabels}
+        relationLabels={relationFilterLabels}
       />
 
       {!isViewReady || recordsQuery.isLoading ? (
