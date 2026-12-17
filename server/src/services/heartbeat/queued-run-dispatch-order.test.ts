@@ -60,14 +60,14 @@ describe("queued run dispatch order", () => {
   });
 
   it("keeps both shares due when an aged person's run and a recovery are declined", () => {
-    const oldest = personRetry(100);
+    const oldest = [120, 110, 100, 90].map(age => personRetry(age));
     const recovery = backlogRecovery(80);
     const nextRecovery = backlogRecovery(75);
     const work = run({ wakeReason: "issue_assigned" });
-    const dispatcher = createQueuedRunDispatcher([work, recovery, oldest, nextRecovery], {
+    const dispatcher = createQueuedRunDispatcher([work, recovery, ...oldest, nextRecovery], {
       now, startsSinceRecovery: 3, startsSinceOldest: 3,
     });
-    expect(dispatcher.next()).toBe(oldest);
+    for (const person of oldest) expect(dispatcher.next()).toBe(person);
     expect(dispatcher.next()).toBe(recovery);
     expect(dispatcher.next()).toBe(nextRecovery);
     dispatcher.claimed(nextRecovery);

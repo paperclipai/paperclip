@@ -188,26 +188,28 @@ function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], n
     || left.createdAt.getTime() - right.createdAt.getTime());
 }
 
+const INDEX_AFTER_SKIPPED_OFFERS = 4;
+
 export function createQueuedRunDispatcher<T extends QueuedRunDispatchFacts>(
   runs: readonly T[],
   input: QueuedRunDispatchInput,
 ) {
   const remaining = sortForDispatch(runs, input.now);
   let indexed: ReturnType<typeof indexedDispatcher<T>> | undefined;
-  let offered = false;
+  let unclaimedOffers = 0;
   let sinceRecovery = input.startsSinceRecovery;
   let sinceOldest = input.startsSinceOldest ?? 0;
   return {
     next(): T | null {
       if (indexed) return indexed.next();
       if (!remaining.length) return null;
-      if (offered) {
+      if (unclaimedOffers >= INDEX_AFTER_SKIPPED_OFFERS) {
         indexed = indexedDispatcher(remaining, {
           now: input.now, startsSinceRecovery: sinceRecovery, startsSinceOldest: sinceOldest,
         });
         return indexed.next();
       }
-      offered = true;
+      unclaimedOffers += 1;
       const oldest = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? oldestShareCandidate(remaining, input.now) : null;
       if (oldest) return remaining.splice(remaining.indexOf(oldest), 1)[0]!;
       // Recovery's share comes out of agent work, never out of the turn of a run a person asked for.
@@ -222,7 +224,7 @@ export function createQueuedRunDispatcher<T extends QueuedRunDispatchFacts>(
     },
     claimed(run: T) {
       if (indexed) return indexed.claimed(run);
-      offered = false;
+      unclaimedOffers = 0;
       sinceRecovery = countsAsRecoveryStart(run) ? 0 : sinceRecovery + 1;
       // The same rule dispatchCountersFromStarts reads from the start history.
       const oldest = oldestShareCandidate([...remaining, run], input.now);
