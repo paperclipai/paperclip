@@ -267,7 +267,18 @@ export function routineRoutes(
   });
 
   router.get("/routines/:id", async (req, res) => {
-    const detail = await getAccessibleResource(req, res, svc.getDetail(req.params.id as string), "Routine not found");
+    const id = req.params.id as string;
+    if (typeof svc.hydrateDetail === "function") {
+      const routine = await getAccessibleResource(req, res, svc.get(id), "Routine not found");
+      if (!routine) return;
+      const [detail, allowedToChangeResponsibleUser] = await Promise.all([
+        svc.hydrateDetail(routine),
+        canChangeResponsibleUser(req, routine.companyId),
+      ]);
+      res.json({ ...detail, canChangeResponsibleUser: allowedToChangeResponsibleUser });
+      return;
+    }
+    const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
     if (!detail) return;
     res.json({ ...detail, canChangeResponsibleUser: await canChangeResponsibleUser(req, detail.companyId) });
   });

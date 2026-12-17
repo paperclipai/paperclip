@@ -157,6 +157,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     queryKey: [...queryKeys.responsibilities.routineLinks(companyId, routineId), userId],
     queryFn: () => responsibilitiesApi.lookupRoutineLinks(companyId, routineId),
     enabled: options.responsibilitiesOn && !!userId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const linkEntries = linksQuery.data?.responsibilities;
   const linksView = useQueryView(linksQuery);
@@ -167,6 +169,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     queryFn: () => documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }),
     enabled: Boolean(routine?.descriptionDocument),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const openCommentCount = (annotationsQuery.data ?? []).filter(
     (thread) => thread.status === "open" && thread.anchorState !== "orphaned",
