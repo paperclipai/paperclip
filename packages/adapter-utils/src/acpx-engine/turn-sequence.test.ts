@@ -28,6 +28,7 @@ function noopStarted(): StartedTurn {
 // drives and records the calls it cares about.
 function baseSteps(order: string[], overrides: Partial<TurnSteps<string>> = {}): TurnSteps<string> {
   return {
+    signal: overrides.signal,
     timeoutMs: overrides.timeoutMs,
     timeoutMessage: overrides.timeoutMessage ?? "timed out",
     promptBuild: overrides.promptBuild ?? (async () => {
@@ -186,5 +187,76 @@ describe("ACPX turn sequence", () => {
     ]);
     // It never released the borrowed resource.
     expect(released).toBe(false);
+  });
+
+  it("test_abort_forwards_explicit_signal_reason_to_cancel", async () => {
+    for (const [reason, expected] of [
+      [new Error("Legacy controller lease lost (renewal_deadline)"), "Legacy controller lease lost (renewal_deadline)"],
+      ["Stale run watchdog killed idle run", "Stale run watchdog killed idle run"],
+    ] as const) {
+      const controller = new AbortController();
+      const cancelReasons: string[] = [];
+      let releaseTurnStarted: () => void = () => {};
+      const turnStarted = new Promise<void>((resolve) => {
+        releaseTurnStarted = resolve;
+      });
+      let releaseRelay: (value: string) => void = () => {};
+      const relayPromise = new Promise<string>((resolve) => {
+        releaseRelay = resolve;
+      });
+      const steps = baseSteps([], {
+        signal: controller.signal,
+        turnStart: () => {
+          releaseTurnStarted();
+          return {
+            cancel: async (cancelReason) => {
+              cancelReasons.push(cancelReason);
+            },
+          };
+        },
+        eventRelay: async () => relayPromise,
+      });
+
+      const runPromise = runTurn(steps);
+      await turnStarted;
+      controller.abort(reason);
+      releaseRelay("terminal");
+      await runPromise;
+
+      expect(cancelReasons).toEqual([expected]);
+    }
+  });
+
+  it("test_bare_abort_uses_default_cancel_reason", async () => {
+    const controller = new AbortController();
+    const cancelReasons: string[] = [];
+    let releaseTurnStarted: () => void = () => {};
+    const turnStarted = new Promise<void>((resolve) => {
+      releaseTurnStarted = resolve;
+    });
+    let releaseRelay: (value: string) => void = () => {};
+    const relayPromise = new Promise<string>((resolve) => {
+      releaseRelay = resolve;
+    });
+    const steps = baseSteps([], {
+      signal: controller.signal,
+      turnStart: () => {
+        releaseTurnStarted();
+        return {
+          cancel: async (cancelReason) => {
+            cancelReasons.push(cancelReason);
+          },
+        };
+      },
+      eventRelay: async () => relayPromise,
+    });
+
+    const runPromise = runTurn(steps);
+    await turnStarted;
+    controller.abort();
+    releaseRelay("terminal");
+    await runPromise;
+
+    expect(cancelReasons).toEqual(["Paperclip operator stop"]);
   });
 });
