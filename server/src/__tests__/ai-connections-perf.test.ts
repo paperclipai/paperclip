@@ -4,7 +4,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiConnectionPool, AiManagedConnectionSummary } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
-import { aiConnectionPools, plugins } from "@paperclipai/db";
+import { aiConnectionPools, companyMemberships, plugins } from "@paperclipai/db";
 
 const mocks = vi.hoisted(() => ({
   listAccounts: vi.fn(),
@@ -55,21 +55,29 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function makeFakeDb(poolRow: {
-  id: string;
-  companyId: string;
-  pluginKey: string;
-  revision: number;
-  config: Omit<AiConnectionPool, "id" | "companyId" | "pluginKey" | "revision">;
-}) {
-  const pluginRow = {
-    id: randomUUID(),
-    pluginKey: poolRow.pluginKey,
-    status: "ready",
-    manifestJson: {
-      capabilities: ["ai.connections.route"],
-    },
-  };
+function makeFakeDb(
+  poolRows: Array<{
+    id: string;
+    companyId: string;
+    pluginKey: string;
+    revision: number;
+    config: Omit<AiConnectionPool, "id" | "companyId" | "pluginKey" | "revision">;
+  }>,
+  activeMemberships: Array<{ principalType: "agent" | "user"; principalId: string }> = [],
+) {
+  const pluginRowsByKey = new Map(
+    poolRows.map((poolRow) => [
+      poolRow.pluginKey,
+      {
+        id: randomUUID(),
+        pluginKey: poolRow.pluginKey,
+        status: "ready",
+        manifestJson: {
+          capabilities: ["ai.connections.route"],
+        },
+      },
+    ]),
+  );
 
   return {
     select: () => ({
@@ -77,13 +85,18 @@ function makeFakeDb(poolRow: {
         if (table === aiConnectionPools) {
           return {
             innerJoin: () => ({
-              where: async () => [{ pool: poolRow }],
+              where: async () => poolRows.map((pool) => ({ pool })),
             }),
           };
         }
         if (table === plugins) {
           return {
-            where: async () => [pluginRow],
+            where: async () => Array.from(pluginRowsByKey.values()),
+          };
+        }
+        if (table === companyMemberships) {
+          return {
+            where: async () => activeMemberships,
           };
         }
         throw new Error("Unexpected table queried in ai-connections-perf test");
@@ -180,7 +193,7 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
   });
 
   it("invokes aiConnectionService.list once and reuses preloaded accounts in pools.selectable", async () => {
-    const db = makeFakeDb(samplePoolRow);
+    const db = makeFakeDb([samplePoolRow]);
     const app = buildApp(
       {
         type: "board",
@@ -219,7 +232,7 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
   });
 
   it("keeps pools.selectable backward-compatible when preloadedAccounts is omitted", async () => {
-    const db = makeFakeDb(samplePoolRow);
+    const db = makeFakeDb([samplePoolRow]);
     const poolsService = aiConnectionRouterService(db);
 
     const selectable = await poolsService.selectable(companyId, userId);
@@ -263,7 +276,7 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
       return Promise.resolve({ allowed: true });
     });
 
-    const db = makeFakeDb(samplePoolRow);
+    const db = makeFakeDb([samplePoolRow]);
     const app = buildApp(
       {
         type: "board",
@@ -308,7 +321,7 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
   });
 
   it("fails closed on unauthorized company access with zero downstream reads", async () => {
-    const db = makeFakeDb(samplePoolRow);
+    const db = makeFakeDb([samplePoolRow]);
     const app = buildApp(
       {
         type: "board",
@@ -330,7 +343,7 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
   });
 
   it("fails closed on invalid agentId query parameter with zero downstream reads", async () => {
-    const db = makeFakeDb(samplePoolRow);
+    const db = makeFakeDb([samplePoolRow]);
     const app = buildApp(
       {
         type: "board",
@@ -349,5 +362,127 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
     expect(mocks.listProviders).not.toHaveBeenCalled();
     expect(mocks.getExperimental).not.toHaveBeenCalled();
     expect(mocks.capability).not.toHaveBeenCalled();
+  });
+
+  it("filters accounts and pools concurrently for delegated agents with shared readContext", async () => {
+    const agentId = randomUUID();
+    const deniedConnectionId = randomUUID();
+    const deniedGrantId = randomUUID();
+    const deniedPoolId = randomUUID();
+
+    const deniedAccount: AiManagedConnectionSummary = {
+      ...sampleAccount,
+      id: deniedConnectionId,
+      grantId: deniedGrantId,
+      name: "Hidden OpenAI",
+    };
+
+    const deniedPoolRow = {
+      ...samplePoolRow,
+      id: deniedPoolId,
+      config: {
+        ...samplePoolRow.config,
+        name: "Hidden Pool",
+      },
+    };
+
+    mocks.listAccounts.mockResolvedValue([sampleAccount, deniedAccount]);
+
+    const accountFilterGate = deferred<{ allowed: boolean }>();
+    const poolFilterGate = deferred<{ allowed: boolean }>();
+    const bothFiltersStarted = deferred<void>();
+    const seenReadContexts: unknown[] = [];
+    const filterStarts = new Set<string>();
+
+    mocks.capability.mockImplementation(
+      (
+        _actor,
+        action: string,
+        resource: { connectionId?: string; operation?: string },
+        options?: { readContext?: unknown },
+      ) => {
+        if (action === "connections:read") {
+          seenReadContexts.push(options?.readContext);
+          if (resource.connectionId === connectionId) {
+            filterStarts.add("account");
+            if (filterStarts.size === 2) bothFiltersStarted.resolve();
+            return accountFilterGate.promise;
+          }
+          if (resource.connectionId === poolId) {
+            filterStarts.add("pool");
+            if (filterStarts.size === 2) bothFiltersStarted.resolve();
+            return poolFilterGate.promise;
+          }
+          return Promise.resolve({ allowed: false });
+        }
+        return Promise.resolve({ allowed: resource.operation === "manage" });
+      },
+    );
+
+    const db = makeFakeDb(
+      [samplePoolRow, deniedPoolRow],
+      [
+        { principalType: "agent", principalId: agentId },
+        { principalType: "user", principalId: userId },
+      ],
+    );
+    const app = buildApp(
+      {
+        type: "agent",
+        agentId,
+        companyId,
+        onBehalfOfUserId: userId,
+        onBehalfOfMemberships: [{ companyId, status: "active", membershipRole: "member" }],
+      },
+      db,
+    );
+
+    const responsePromise = request(app)
+      .get(`/api/companies/${companyId}/ai-connections`)
+      .then((response) => response);
+
+    // Account and pool filterConnectionManagementRows loops run concurrently.
+    await bothFiltersStarted.promise;
+
+    accountFilterGate.resolve({ allowed: true });
+    poolFilterGate.resolve({ allowed: true });
+
+    const res = await responsePromise;
+
+    expect(res.status).toBe(200);
+    expect(mocks.listAccounts).toHaveBeenCalledTimes(1);
+    expect(res.body.connections.map((c: { id: string }) => c.id)).toEqual([connectionId]);
+    expect(res.body.connections[0]).not.toHaveProperty("canSetDefault");
+    expect(res.body.pools.map((p: { id: string }) => p.id)).toEqual([poolId]);
+    expect(seenReadContexts.length).toBe(4);
+    for (const ctx of seenReadContexts) {
+      expect(ctx).toBe(seenReadContexts[0]);
+      expect(ctx).toBeDefined();
+    }
+  });
+
+  it("returns empty pools when enableAiConnectionRouters is false while still loading accounts once", async () => {
+    mocks.getExperimental.mockResolvedValue({ enableAiConnectionRouters: false });
+
+    const db = makeFakeDb([samplePoolRow]);
+    const app = buildApp(
+      {
+        type: "board",
+        source: "session",
+        userId,
+        companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: "member" }],
+      },
+      db,
+    );
+
+    const res = await request(app).get(`/api/companies/${companyId}/ai-connections`);
+
+    expect(res.status).toBe(200);
+    expect(mocks.listAccounts).toHaveBeenCalledTimes(1);
+    expect(res.body.pools).toEqual([]);
+    expect(res.body.connections).toEqual([{ ...sampleAccount, canSetDefault: true }]);
+    expect(res.body.pluginProviders).toEqual(sampleProviders);
+    expect(res.body.canManageConnections).toBe(true);
   });
 });
