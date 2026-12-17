@@ -512,4 +512,101 @@ describe("projects list performance and fail-closed authorization", () => {
       budget: { amountCents: 50_000, windowKind: "lifetime" },
     });
   });
+
+  it("scopes active-only (includeArchived: false) hydration reads to active project IDs while overlapping providers", async () => {
+    const projectsDeferred = deferred<Array<Record<string, unknown>>>();
+    const providersDeferred = deferred<null>();
+
+    let workspacesStarted = false;
+    let taskCountsStarted = false;
+    let goalsStarted = false;
+    let managedStarted = false;
+    let budgetsStarted = false;
+
+    mocks.listProjectWorkspaceProviders.mockReturnValue(providersDeferred.promise);
+
+    const fakeDb = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === projects) {
+            return { where: () => projectsDeferred.promise };
+          }
+          if (table === projectWorkspaces) {
+            return {
+              where: () => ({
+                orderBy: () => {
+                  workspacesStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
+          if (table === issues) {
+            return {
+              where: () => ({
+                groupBy: () => {
+                  taskCountsStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
+          if (table === projectGoals) {
+            return {
+              innerJoin: () => ({
+                where: () => {
+                  goalsStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
+          if (table === pluginManagedResources) {
+            return {
+              innerJoin: () => ({
+                where: () => {
+                  managedStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
+          if (table === budgetPolicies) {
+            return {
+              where: () => {
+                budgetsStarted = true;
+                return Promise.resolve([]);
+              },
+            };
+          }
+          throw new Error("Unexpected table queried in active-only projectService.list");
+        },
+      }),
+    } as unknown as Db;
+
+    const svc = projectService(fakeDb);
+    const pending = svc.list(companyId, { includeArchived: false });
+
+    // Provider lookup overlaps with the active projects query, while per-project
+    // hydration waits for the active project IDs so archived projects are never read.
+    await vi.waitFor(() => {
+      expect(mocks.listProjectWorkspaceProviders).toHaveBeenCalledTimes(1);
+    });
+    expect(workspacesStarted).toBe(false);
+    expect(taskCountsStarted).toBe(false);
+    expect(goalsStarted).toBe(false);
+    expect(managedStarted).toBe(false);
+    expect(budgetsStarted).toBe(false);
+
+    projectsDeferred.resolve([]);
+    providersDeferred.resolve(null);
+
+    const result = await pending;
+    expect(result).toEqual([]);
+    expect(workspacesStarted).toBe(false);
+    expect(taskCountsStarted).toBe(false);
+    expect(goalsStarted).toBe(false);
+    expect(managedStarted).toBe(false);
+    expect(budgetsStarted).toBe(false);
+  });
 });

@@ -834,111 +834,218 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       // server-internal callers that pass no opts keep their pre-existing "return everything,
       // including archived" behaviour. Pass `{ includeArchived: false }` explicitly for active-only.
       const includeArchived = opts.includeArchived ?? true;
-      const where = includeArchived
-        ? eq(projects.companyId, companyId)
-        : and(eq(projects.companyId, companyId), isNull(projects.archivedAt));
 
-      // Overlap company-scoped reads under bounded concurrency so project rows,
-      // workspaces (+ chained runtime services), task counts, and providers do
-      // not serialize behind an initial projects round-trip or saturate small pools.
-      let emptyProjects = false;
-      const [
-        rows,
-        workspaceBundle,
-        taskCountRows,
-        providerCatalog,
-        goalLinks,
-        managedRows,
-        budgetRows,
-      ] = await runBounded(
+      let rows: ProjectRow[];
+      let workspaceBundle: {
+        workspaceRows: ProjectWorkspaceRow[];
+        runtimeServicesByWorkspaceId: Map<string, WorkspaceRuntimeServiceRow[]>;
+      };
+      let taskCountRows: TaskCountRow[];
+      let providerCatalog: Awaited<ReturnType<typeof listProjectWorkspaceProviders>>;
+      let goalLinks: Array<{ projectId: string; goalId: string; goalTitle: string }>;
+      let managedRows: ManagedProjectPluginRow[];
+      let budgetRows: ProjectBudgetRow[];
+
+      if (includeArchived) {
+        // All projects in the company match, so overlap every company-scoped read
+        // from t=0 under bounded concurrency without scanning excluded rows.
+        let emptyProjects = false;
         [
-          async () => {
-            const loaded = await db.select().from(projects).where(where);
-            if (loaded.length === 0) emptyProjects = true;
-            return loaded;
-          },
-          async () => {
-            const workspaceRows = await db
-              .select()
-              .from(projectWorkspaces)
-              .where(eq(projectWorkspaces.companyId, companyId))
-              .orderBy(desc(projectWorkspaces.isPrimary), asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
-            const runtimeServicesByWorkspaceId = emptyProjects || workspaceRows.length === 0
-              ? new Map<string, WorkspaceRuntimeServiceRow[]>()
-              : await listCurrentRuntimeServicesForProjectWorkspaces(
-                  db,
-                  companyId,
-                  workspaceRows.map((workspace) => workspace.id),
+          rows,
+          workspaceBundle,
+          taskCountRows,
+          providerCatalog,
+          goalLinks,
+          managedRows,
+          budgetRows,
+        ] = await runBounded(
+          [
+            async () => {
+              const loaded = await db.select().from(projects).where(eq(projects.companyId, companyId));
+              if (loaded.length === 0) emptyProjects = true;
+              return loaded;
+            },
+            async () => {
+              const workspaceRows = await db
+                .select()
+                .from(projectWorkspaces)
+                .where(eq(projectWorkspaces.companyId, companyId))
+                .orderBy(desc(projectWorkspaces.isPrimary), asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
+              const runtimeServicesByWorkspaceId = emptyProjects || workspaceRows.length === 0
+                ? new Map<string, WorkspaceRuntimeServiceRow[]>()
+                : await listCurrentRuntimeServicesForProjectWorkspaces(
+                    db,
+                    companyId,
+                    workspaceRows.map((workspace) => workspace.id),
+                  );
+              return { workspaceRows, runtimeServicesByWorkspaceId };
+            },
+            () =>
+              db
+                .select({
+                  projectId: issues.projectId,
+                  count: sql<number>`count(*)::int`,
+                })
+                .from(issues)
+                .where(and(eq(issues.companyId, companyId), isNotNull(issues.projectId), isNull(issues.conversationAgentId)))
+                .groupBy(issues.projectId),
+            () => listProjectWorkspaceProviders(db, companyId),
+            async () => {
+              if (emptyProjects) return [];
+              return db
+                .select({
+                  projectId: projectGoals.projectId,
+                  goalId: projectGoals.goalId,
+                  goalTitle: goals.title,
+                })
+                .from(projectGoals)
+                .innerJoin(goals, eq(projectGoals.goalId, goals.id))
+                .where(eq(projectGoals.companyId, companyId));
+            },
+            async () => {
+              if (emptyProjects) return [];
+              return db
+                .select({
+                  id: pluginManagedResources.id,
+                  pluginId: pluginManagedResources.pluginId,
+                  pluginKey: pluginManagedResources.pluginKey,
+                  manifestJson: plugins.manifestJson,
+                  resourceKind: pluginManagedResources.resourceKind,
+                  resourceKey: pluginManagedResources.resourceKey,
+                  resourceId: pluginManagedResources.resourceId,
+                  defaultsJson: pluginManagedResources.defaultsJson,
+                  createdAt: pluginManagedResources.createdAt,
+                  updatedAt: pluginManagedResources.updatedAt,
+                })
+                .from(pluginManagedResources)
+                .innerJoin(plugins, eq(pluginManagedResources.pluginId, plugins.id))
+                .where(and(
+                  eq(pluginManagedResources.companyId, companyId),
+                  eq(pluginManagedResources.resourceKind, "project"),
+                ));
+            },
+            async () => {
+              if (emptyProjects) return [];
+              return db
+                .select({
+                  scopeId: budgetPolicies.scopeId,
+                  amount: budgetPolicies.amount,
+                  windowKind: budgetPolicies.windowKind,
+                })
+                .from(budgetPolicies)
+                .where(
+                  and(
+                    eq(budgetPolicies.companyId, companyId),
+                    eq(budgetPolicies.scopeType, "project"),
+                    eq(budgetPolicies.metric, "billed_cents"),
+                    eq(budgetPolicies.isActive, true),
+                  ),
                 );
-            return { workspaceRows, runtimeServicesByWorkspaceId };
-          },
-          () =>
-            db
-              .select({
-                projectId: issues.projectId,
-                count: sql<number>`count(*)::int`,
-              })
-              .from(issues)
-              .where(and(eq(issues.companyId, companyId), isNotNull(issues.projectId), isNull(issues.conversationAgentId)))
-              .groupBy(issues.projectId),
-          () => listProjectWorkspaceProviders(db, companyId),
-          async () => {
-            if (emptyProjects) return [];
-            return db
-              .select({
-                projectId: projectGoals.projectId,
-                goalId: projectGoals.goalId,
-                goalTitle: goals.title,
-              })
-              .from(projectGoals)
-              .innerJoin(goals, eq(projectGoals.goalId, goals.id))
-              .where(eq(projectGoals.companyId, companyId));
-          },
-          async () => {
-            if (emptyProjects) return [];
-            return db
-              .select({
-                id: pluginManagedResources.id,
-                pluginId: pluginManagedResources.pluginId,
-                pluginKey: pluginManagedResources.pluginKey,
-                manifestJson: plugins.manifestJson,
-                resourceKind: pluginManagedResources.resourceKind,
-                resourceKey: pluginManagedResources.resourceKey,
-                resourceId: pluginManagedResources.resourceId,
-                defaultsJson: pluginManagedResources.defaultsJson,
-                createdAt: pluginManagedResources.createdAt,
-                updatedAt: pluginManagedResources.updatedAt,
-              })
-              .from(pluginManagedResources)
-              .innerJoin(plugins, eq(pluginManagedResources.pluginId, plugins.id))
-              .where(and(
-                eq(pluginManagedResources.companyId, companyId),
-                eq(pluginManagedResources.resourceKind, "project"),
-              ));
-          },
-          async () => {
-            if (emptyProjects) return [];
-            return db
-              .select({
-                scopeId: budgetPolicies.scopeId,
-                amount: budgetPolicies.amount,
-                windowKind: budgetPolicies.windowKind,
-              })
-              .from(budgetPolicies)
-              .where(
-                and(
-                  eq(budgetPolicies.companyId, companyId),
-                  eq(budgetPolicies.scopeType, "project"),
-                  eq(budgetPolicies.metric, "billed_cents"),
-                  eq(budgetPolicies.isActive, true),
+            },
+          ] as const,
+          PROJECT_LIST_READ_CONCURRENCY,
+        );
+        if (rows.length === 0) return [];
+      } else {
+        // Active-only requests overlap the company provider lookup with the active
+        // projects query, then scope every hydration read strictly to active project IDs
+        // so archived projects never incur workspace, runtime, metric, goal, or budget reads.
+        [rows, providerCatalog] = await Promise.all([
+          db.select().from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt))),
+          listProjectWorkspaceProviders(db, companyId),
+        ]);
+        if (rows.length === 0) return [];
+        const activeProjectIds = rows.map((row) => row.id);
+        [
+          workspaceBundle,
+          taskCountRows,
+          goalLinks,
+          managedRows,
+          budgetRows,
+        ] = await runBounded(
+          [
+            async () => {
+              const workspaceRows = await db
+                .select()
+                .from(projectWorkspaces)
+                .where(and(eq(projectWorkspaces.companyId, companyId), inArray(projectWorkspaces.projectId, activeProjectIds)))
+                .orderBy(desc(projectWorkspaces.isPrimary), asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
+              const runtimeServicesByWorkspaceId = workspaceRows.length === 0
+                ? new Map<string, WorkspaceRuntimeServiceRow[]>()
+                : await listCurrentRuntimeServicesForProjectWorkspaces(
+                    db,
+                    companyId,
+                    workspaceRows.map((workspace) => workspace.id),
+                  );
+              return { workspaceRows, runtimeServicesByWorkspaceId };
+            },
+            () =>
+              db
+                .select({
+                  projectId: issues.projectId,
+                  count: sql<number>`count(*)::int`,
+                })
+                .from(issues)
+                .where(
+                  and(
+                    eq(issues.companyId, companyId),
+                    inArray(issues.projectId, activeProjectIds),
+                    isNull(issues.conversationAgentId),
+                  ),
+                )
+                .groupBy(issues.projectId),
+            () =>
+              db
+                .select({
+                  projectId: projectGoals.projectId,
+                  goalId: projectGoals.goalId,
+                  goalTitle: goals.title,
+                })
+                .from(projectGoals)
+                .innerJoin(goals, eq(projectGoals.goalId, goals.id))
+                .where(and(eq(projectGoals.companyId, companyId), inArray(projectGoals.projectId, activeProjectIds))),
+            () =>
+              db
+                .select({
+                  id: pluginManagedResources.id,
+                  pluginId: pluginManagedResources.pluginId,
+                  pluginKey: pluginManagedResources.pluginKey,
+                  manifestJson: plugins.manifestJson,
+                  resourceKind: pluginManagedResources.resourceKind,
+                  resourceKey: pluginManagedResources.resourceKey,
+                  resourceId: pluginManagedResources.resourceId,
+                  defaultsJson: pluginManagedResources.defaultsJson,
+                  createdAt: pluginManagedResources.createdAt,
+                  updatedAt: pluginManagedResources.updatedAt,
+                })
+                .from(pluginManagedResources)
+                .innerJoin(plugins, eq(pluginManagedResources.pluginId, plugins.id))
+                .where(and(
+                  eq(pluginManagedResources.companyId, companyId),
+                  eq(pluginManagedResources.resourceKind, "project"),
+                  inArray(pluginManagedResources.resourceId, activeProjectIds),
+                )),
+            () =>
+              db
+                .select({
+                  scopeId: budgetPolicies.scopeId,
+                  amount: budgetPolicies.amount,
+                  windowKind: budgetPolicies.windowKind,
+                })
+                .from(budgetPolicies)
+                .where(
+                  and(
+                    eq(budgetPolicies.companyId, companyId),
+                    eq(budgetPolicies.scopeType, "project"),
+                    eq(budgetPolicies.metric, "billed_cents"),
+                    eq(budgetPolicies.isActive, true),
+                    inArray(budgetPolicies.scopeId, activeProjectIds),
+                  ),
                 ),
-              );
-          },
-        ] as const,
-        PROJECT_LIST_READ_CONCURRENCY,
-      );
-
-      if (rows.length === 0) return [];
+          ] as const,
+          PROJECT_LIST_READ_CONCURRENCY,
+        );
+      }
 
       const goalsByProjectId = new Map<string, ProjectGoalRef[]>();
       for (const link of goalLinks) {
