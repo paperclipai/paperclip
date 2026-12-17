@@ -203,7 +203,9 @@ export async function verifyCachedManagedConnection(
     return { hit: false };
   }
   if (live.connectionStatus !== "active" || !live.connectionEnabled || live.grantStatus !== "active") {
-    deleteManagedProvisionedEntry(db, input.flightKey);
+    // Keep the cached (connectionId, grantId) pointer so repeated reads for an intentionally
+    // disabled/revoked managed connection continue to fail closed via this single PK lookup
+    // instead of reopening the full provisioning transaction on every request.
     return { hit: true, value: null };
   }
   if (!managedConnectionConfigMatches(live.connectionConfig, input)) {

@@ -535,10 +535,12 @@ describe("ai-provider-catalog-cache", () => {
     expect(afterDrift[0]?.managedConnection?.connectionId).toBe(state.connectionId);
     expect(state.transactionCalls).toBe(2);
 
-    // Revoking the grant fails closed without re-running provisioning
+    // Revoking the grant fails closed without re-running provisioning, including on repeated reads
     state.grantStatus = "revoked";
     const afterRevoke = await svc.listProviders({ companyId: "company-1", userId: "user-1" });
     expect(afterRevoke[0]?.managedConnection).toBeUndefined();
+    const afterRevokeRepeat = await svc.listProviders({ companyId: "company-1", userId: "user-1" });
+    expect(afterRevokeRepeat[0]?.managedConnection).toBeUndefined();
     expect(state.transactionCalls).toBe(2);
 
     // Deleting the row triggers re-provisioning
