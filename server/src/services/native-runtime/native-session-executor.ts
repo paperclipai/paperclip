@@ -2947,6 +2947,10 @@ export class SessionAuthorityEpoch {
     }
   }
 
+  get revoked(): boolean {
+    return this.#revoked;
+  }
+
   revoke(): void {
     this.#revoked = true;
     this.#authority.close();
@@ -3030,6 +3034,34 @@ function releaseIdleSessionToolAuthority(scope: string): void {
   if (!epoch) return;
   sessionToolAuthorityEpochs.delete(scope);
   epoch.revoke();
+}
+
+function createSessionSemanticToolInputRecovery(input: {
+  sessionScopeId: string;
+  authorityEpoch: SessionAuthorityEpoch;
+  remoteWarmRecoveryIdentity?: { readonly runId?: string; readonly normalizedSessionId?: string };
+}): NonNullable<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>["recoverSemanticToolInput"]> {
+  return async (call) => {
+    const current = sessionToolAuthorityEpochs.get(input.sessionScopeId);
+    if (!current || current.revoked) throw new Error("native_tool_authority_epoch_revoked");
+    if (current.runId === call.correlation.runId) {
+      return current.recover({ tool: call.operationId, callId: call.callId, arguments: call.input }, call.admission);
+    }
+    // During remoteWarmRecovery, recoverSession runs under the prior settled run's
+    // PRP identity before attachRun rotates to this run's authority epoch. Leave
+    // any prior-run semantic input untouched instead of failing transport recovery
+    // or executing it under the new run's authority.
+    if (
+      current === input.authorityEpoch &&
+      typeof input.remoteWarmRecoveryIdentity?.runId === "string" &&
+      typeof input.remoteWarmRecoveryIdentity?.normalizedSessionId === "string" &&
+      call.correlation.runId === input.remoteWarmRecoveryIdentity.runId &&
+      call.correlation.normalizedSessionId === input.remoteWarmRecoveryIdentity.normalizedSessionId
+    ) {
+      return null;
+    }
+    throw new Error("native_tool_authority_epoch_revoked");
+  };
 }
 
 export function sessionToolAuthorityCount(): number {
@@ -19694,11 +19726,13 @@ async function createRunnerdBackendWithinSessionClaim(
           })(authority, identity);
           return owner.driver.controlPlaneRegistration!(authority, identity, signal);
         } : owner.driver.controlPlaneRegistration,
-        recoverSemanticToolInput: input.controllerPersistence ? call => {
-          const current = sessionToolAuthorityEpochs.get(sessionScopeId);
-          if (!current || current.runId !== call.correlation.runId) throw new Error("native_tool_authority_epoch_revoked");
-          return current.recover({ tool: call.operationId, callId: call.callId, arguments: call.input }, call.admission);
-        } : undefined,
+        recoverSemanticToolInput: input.controllerPersistence
+          ? createSessionSemanticToolInputRecovery({
+              sessionScopeId,
+              authorityEpoch,
+              remoteWarmRecoveryIdentity: input.remoteWarmRecovery?.identity,
+            })
+          : undefined,
         ...(provider.kind === "codex" ? { disableCodexWebSearch: "webSearch" in provider && provider.webSearch === "disabled" } : {}),
         ...(provider.kind === "acpx" ? { acpxAgent: provider.agent,
           acpxCandidateProfile: provider.agent === "pi" ? undefined : resolveAcpxQualification(provider, process.env),
@@ -21852,11 +21886,11 @@ async function createRunnerdBackendWithinSessionClaim(
         inheritControllerNetworkSettings,
         runnerBinary: controllerRunnerBinary,
         runnerArtifact: input.controllerPersistence?.runnerArtifact ?? providerPackAuthority?.runnerArtifact,
-        recoverSemanticToolInput: call => {
-          const current = sessionToolAuthorityEpochs.get(sessionScopeId);
-          if (!current || current.runId !== call.correlation.runId) throw new Error("native_tool_authority_epoch_revoked");
-          return current.recover({ tool: call.operationId, callId: call.callId, arguments: call.input }, call.admission);
-        },
+        recoverSemanticToolInput: createSessionSemanticToolInputRecovery({
+          sessionScopeId,
+          authorityEpoch,
+          remoteWarmRecoveryIdentity: input.remoteWarmRecovery?.identity,
+        }),
         codexCommand: remoteCodexBinary ?? undefined,
         sourceCodexHome: remoteTarget
           ? resolveSourceCodexHome(runnerEnvironment ?? buildNativeProviderEnvironment({}))
