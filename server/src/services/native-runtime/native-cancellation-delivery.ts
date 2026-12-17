@@ -8,6 +8,8 @@ import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object) => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeCancellation);
+// Mirrors HEARTBEAT_RUN_TERMINAL_STATUSES without loading heartbeat recovery.
+const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
 
 /** Called only when this process has neither an active handle nor a startup.
  * Expiry/release authorizes recovery, not a no-op acknowledgement: the remote
@@ -40,10 +42,17 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
       try {
         do {
           dirty = false;
-          const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+          const [run] = await db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
             .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
           const intent = object(run?.result?.nativeCancellation);
-          if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
+          if (intent.intentId !== input.intentId) {
+            // The owner can finish the run with a result read before this
+            // intent committed, which drops it. That run ended before Stop
+            // reached it; a live run that lost its intent is still a conflict.
+            if (intent.intentId === undefined && run && TERMINAL_RUN_STATUSES.has(run.status))
+              throw new Error("native_cancellation_run_settled");
+            throw new Error("native_cancellation_intent_conflict");
+          }
           if (intent.dispatchState === "acknowledged" && intent.dispatched === true && typeof intent.acknowledgementAuditId === "string") {
             finish(undefined, { dispatched: true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
               auditId: intent.acknowledgementAuditId });

@@ -94,3 +94,14 @@ it("keeps Stop pending across lease release and delivers after normal ownership 
   vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "false");
   expect(await nativeCancellationHasUnsettledOwner(b, runId)).toBe(false);
 });
+// Production (PAPERCLIP-BACKEND-BJ): the remote owner finished the run with a
+// result snapshot read before this Stop's intent committed. The terminal write
+// erased the intent, and the waiting Stop answered HTTP 500 as a conflict.
+it("reports a run that finished before its owner received the Stop, not an intent conflict", async () => {
+  await b.update(heartbeatRuns).set({ status: "running", resultJson: { summary: "still working" } }).where(eq(heartbeatRuns.id, runId));
+  // A live run that lost its intent is still a hard conflict.
+  await expect(waitForNativeCancellation(b, { companyId, runId, intentId }, 50)).rejects.toThrow("native_cancellation_intent_conflict");
+  await b.update(heartbeatRuns).set({ status: "succeeded", resultJson: { summary: "finished" } }).where(eq(heartbeatRuns.id, runId));
+  await expect(waitForNativeCancellation(b, { companyId, runId, intentId }, 50)).rejects.toThrow("native_cancellation_run_settled");
+  expect(provider.stop).not.toHaveBeenCalled();
+});
