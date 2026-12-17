@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { and, asc, eq, gt, inArray, or, sql, type SQL } from "drizzle-orm";
 import {
   agentRuntimeState,
@@ -58,14 +58,13 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const UUID_RE = new RegExp(`^${UUID_PATTERN}$`, "i");
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+// Diff-gated `change-consent-gate` targets (`agent:*`, `skill*`, `reflection-coach:*`)
+// are intentionally excluded: scrubbing `detailsMarkdown` invalidates unconsumed diff
+// proposals, and `skill-slug:` / `skill-import:` keys can embed agent-chosen text.
 const SERVER_OWNED_CUSTOM_TARGET_KEY_PATTERNS = [
   /^native_completion_review$/,
   new RegExp(`^responsibility(?:-area)?-delete:${UUID_PATTERN}$`, "i"),
   new RegExp(`^tool-action:${UUID_PATTERN}$`, "i"),
-  new RegExp(`^agent:${UUID_PATTERN}:(?:instructions|profile)$`, "i"),
-  new RegExp(`^reflection-coach:(?:agent-(?:instructions|description)|company-skill):${UUID_PATTERN}$`, "i"),
-  new RegExp(`^skill:${UUID_PATTERN}$`, "i"),
-  /^skills:scan-projects$/,
   /^connection-authorization:[0-9a-f]{64}$/i,
 ];
 
@@ -79,16 +78,15 @@ function isServerOwnedCustomTargetRevision(key: unknown, revisionId: string): bo
   return false;
 }
 
-function redactedRef(prefix: string, raw: string): string {
-  const alreadyRedacted = new RegExp(`^${prefix}-[0-9a-f]{12}$`);
-  if (alreadyRedacted.test(raw)) return raw;
-  const digest = createHash("sha256").update(`${prefix}:${raw}`, "utf8").digest("hex").slice(0, 12);
+function redactedRef(prefix: string, raw: string, refKey: Buffer): string {
+  const digest = createHmac("sha256", refKey).update(`${prefix}:${raw}`, "utf8").digest("hex").slice(0, 12);
   return `${prefix}-${digest}`;
 }
 
 function scrubQualityReviewBinding(
   value: unknown,
   allowedQualityReviewKeys?: ReadonlySet<string>,
+  refKey: Buffer = randomBytes(16),
 ): unknown {
   if (!isPlainRecord(value)) return value;
   const preserveKey =
@@ -96,7 +94,7 @@ function scrubQualityReviewBinding(
     && (allowedQualityReviewKeys === undefined || allowedQualityReviewKeys.has(value.key));
   return {
     ...(typeof value.key === "string"
-      ? { key: preserveKey ? value.key : redactedRef("qr", value.key) }
+      ? { key: preserveKey ? value.key : redactedRef("qr", value.key, refKey) }
       : {}),
     ...(typeof value.requirementHash === "string" ? { requirementHash: value.requirementHash } : {}),
   };
@@ -104,10 +102,11 @@ function scrubQualityReviewBinding(
 
 function scrubInteractionTarget(
   target: unknown,
-  options: { redactRefs?: boolean } = {},
+  options: { redactRefs?: boolean; refKey?: Buffer } = {},
 ): unknown {
   if (!isPlainRecord(target)) return target;
   const redactRefs = options.redactRefs ?? true;
+  const refKey = options.refKey ?? randomBytes(16);
   return {
     ...target,
     ...(target.type === "custom" && typeof target.key === "string"
@@ -115,7 +114,7 @@ function scrubInteractionTarget(
           key:
             !redactRefs || isServerOwnedCustomTargetKey(target.key)
               ? target.key
-              : redactedRef("target", target.key),
+              : redactedRef("target", target.key, refKey),
         }
       : {}),
     ...(target.type === "custom" && typeof target.revisionId === "string"
@@ -123,22 +122,22 @@ function scrubInteractionTarget(
           revisionId:
             !redactRefs || isServerOwnedCustomTargetRevision(target.key, target.revisionId)
               ? target.revisionId
-              : redactedRef("rev", target.revisionId),
+              : redactedRef("rev", target.revisionId, refKey),
         }
       : {}),
     ...(target.label != null ? { label: DELETED_TEXT } : {}),
-    ...(typeof target.href === "string" && /^https?:\/\//i.test(target.href) ? { href: null } : {}),
+    ...(target.href != null ? { href: null } : {}),
   };
 }
 
-function scrubRequiredQualityReview(value: unknown): unknown {
+function scrubRequiredQualityReview(value: unknown, refKey: Buffer): unknown {
   if (!isPlainRecord(value) || !Array.isArray(value.deliverables)) return value;
   return {
     version: value.version,
     deliverables: value.deliverables.map((deliverable) =>
       isPlainRecord(deliverable)
         ? {
-            key: typeof deliverable.key === "string" ? redactedRef("item", deliverable.key) : deliverable.key,
+            key: typeof deliverable.key === "string" ? redactedRef("item", deliverable.key, refKey) : deliverable.key,
             label: DELETED_TEXT,
           }
         : deliverable,
@@ -150,8 +149,9 @@ export function scrubInteractionPayload(
   kind: string,
   payload: Record<string, unknown>,
   deletedAt: string,
-  options: { allowedQualityReviewKeys?: ReadonlySet<string> } = {},
+  options: { allowedQualityReviewKeys?: ReadonlySet<string>; refKey?: Buffer } = {},
 ): Record<string, unknown> {
+  const refKey = options.refKey ?? randomBytes(16);
   switch (kind) {
     case "request_decision_view":
       return {
@@ -162,7 +162,7 @@ export function scrubInteractionPayload(
         media: null,
         submitLabel: null,
         cancelLabel: null,
-        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target) } : {}),
+        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target, { refKey }) } : {}),
         [RUN_CONTENT_DELETED_MARKER]: deletedAt,
       };
     case "ask_user_questions": {
@@ -176,7 +176,7 @@ export function scrubInteractionPayload(
               isPlainRecord(question)
                 ? {
                     ...question,
-                    ...(typeof question.id === "string" ? { id: redactedRef("q", question.id) } : {}),
+                    ...(typeof question.id === "string" ? { id: redactedRef("q", question.id, refKey) } : {}),
                     prompt: DELETED_TEXT,
                     ...(question.helpText !== undefined ? { helpText: null } : {}),
                     options: Array.isArray(question.options)
@@ -184,7 +184,7 @@ export function scrubInteractionPayload(
                           isPlainRecord(option)
                             ? {
                                 ...option,
-                                ...(typeof option.id === "string" ? { id: redactedRef("opt", option.id) } : {}),
+                                ...(typeof option.id === "string" ? { id: redactedRef("opt", option.id, refKey) } : {}),
                                 label: DELETED_TEXT,
                                 ...(option.description !== undefined ? { description: null } : {}),
                               }
@@ -207,7 +207,7 @@ export function scrubInteractionPayload(
             if (!isPlainRecord(question)) return question;
             const nextQuestion: Record<string, unknown> = {
               ...question,
-              ...(typeof question.id === "string" ? { id: redactedRef("q", question.id) } : {}),
+              ...(typeof question.id === "string" ? { id: redactedRef("q", question.id, refKey) } : {}),
               prompt: DELETED_TEXT,
             };
             delete nextQuestion.header;
@@ -218,7 +218,7 @@ export function scrubInteractionPayload(
                 if (!isPlainRecord(option)) return option;
                 const nextOption: Record<string, unknown> = {
                   ...option,
-                  ...(typeof option.id === "string" ? { id: redactedRef("opt", option.id) } : {}),
+                  ...(typeof option.id === "string" ? { id: redactedRef("opt", option.id, refKey) } : {}),
                   label: DELETED_TEXT,
                 };
                 delete nextOption.description;
@@ -246,26 +246,27 @@ export function scrubInteractionPayload(
         prompt: DELETED_TEXT,
         detailsMarkdown: null,
         reasonLabel: null,
-        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target) } : {}),
+        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target, { refKey }) } : {}),
         items: Array.isArray(payload.items)
           ? payload.items.map((item) =>
               isPlainRecord(item)
                 ? {
                     ...item,
-                    ...(typeof item.id === "string" ? { id: redactedRef("item", item.id) } : {}),
+                    ...(typeof item.id === "string" ? { id: redactedRef("item", item.id, refKey) } : {}),
                     ...(item.qualityReview !== undefined
                       ? {
                           qualityReview: scrubQualityReviewBinding(
                             item.qualityReview,
                             options.allowedQualityReviewKeys,
+                            refKey,
                           ),
                         }
                       : {}),
                     label: DELETED_TEXT,
                     description: null,
                     previewMarkdown: null,
-                    ...(typeof item.href === "string" && /^https?:\/\//i.test(item.href) ? { href: null } : {}),
-                    ...(item.target !== undefined ? { target: scrubInteractionTarget(item.target) } : {}),
+                    ...(item.href != null ? { href: null } : {}),
+                    ...(item.target !== undefined ? { target: scrubInteractionTarget(item.target, { refKey }) } : {}),
                   }
                 : item,
             )
@@ -281,16 +282,16 @@ export function scrubInteractionPayload(
                 ? {
                     ...task,
                     ...(typeof task.clientKey === "string"
-                      ? { clientKey: redactedRef("task", task.clientKey) }
+                      ? { clientKey: redactedRef("task", task.clientKey, refKey) }
                       : {}),
                     ...(typeof task.parentClientKey === "string"
-                      ? { parentClientKey: redactedRef("task", task.parentClientKey) }
+                      ? { parentClientKey: redactedRef("task", task.parentClientKey, refKey) }
                       : {}),
                     title: DELETED_TEXT,
                     ...(task.description !== undefined ? { description: null } : {}),
                     ...(task.initialPlan !== undefined ? { initialPlan: null } : {}),
                     ...(task.requiredQualityReview !== undefined
-                      ? { requiredQualityReview: scrubRequiredQualityReview(task.requiredQualityReview) }
+                      ? { requiredQualityReview: scrubRequiredQualityReview(task.requiredQualityReview, refKey) }
                       : {}),
                     ...(task.billingCode !== undefined ? { billingCode: null } : {}),
                     ...(task.labels !== undefined ? { labels: [] } : {}),
@@ -319,6 +320,7 @@ export function scrubInteractionPayload(
               qualityReview: scrubQualityReviewBinding(
                 payload.qualityReview,
                 options.allowedQualityReviewKeys,
+                refKey,
               ),
             }
           : {}),
@@ -328,14 +330,14 @@ export function scrubInteractionPayload(
         rejectLabel: null,
         rejectReasonLabel: null,
         declineReasonPlaceholder: null,
-        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target) } : {}),
+        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target, { refKey }) } : {}),
         ...(Array.isArray(payload.options)
           ? {
               options: payload.options.map((option) =>
                 isPlainRecord(option)
                   ? {
                       ...option,
-                      ...(typeof option.id === "string" ? { id: redactedRef("opt", option.id) } : {}),
+                      ...(typeof option.id === "string" ? { id: redactedRef("opt", option.id, refKey) } : {}),
                       label: DELETED_TEXT,
                       description: null,
                     }
@@ -346,7 +348,7 @@ export function scrubInteractionPayload(
         ...(Array.isArray(payload.defaultSelectedOptionIds)
           ? {
               defaultSelectedOptionIds: payload.defaultSelectedOptionIds.map((optionId) =>
-                typeof optionId === "string" ? redactedRef("opt", optionId) : optionId,
+                typeof optionId === "string" ? redactedRef("opt", optionId, refKey) : optionId,
               ),
             }
           : {}),
@@ -436,7 +438,7 @@ export function scrubInteractionPayload(
                     reason: null,
                     groupRef:
                       typeof change.groupRef === "string" && change.groupRef.length > 0
-                        ? redactedRef("area", change.groupRef)
+                        ? redactedRef("area", change.groupRef, refKey)
                         : null,
                     groupName: DELETED_TEXT,
                     ...(change.name != null ? { name: DELETED_TEXT } : {}),
@@ -469,14 +471,17 @@ export function scrubInteractionResult(
   deletedAt: string,
   options: {
     redactRefs?: boolean;
-    scrubAllVerdictReasons?: boolean;
+    refKey?: Buffer;
+    scrubWholeResult?: boolean;
+    scrubAllItemVerdictReasons?: boolean;
     taintedVerdictRunIds?: ReadonlySet<string>;
   } = {},
 ): Record<string, unknown> | null {
   if (!isPlainRecord(result)) return null;
   const redactRefs = options.redactRefs ?? true;
+  const refKey = options.refKey ?? randomBytes(16);
   const maybeRedactRef = (prefix: string, raw: string) =>
-    redactRefs ? redactedRef(prefix, raw) : raw;
+    redactRefs ? redactedRef(prefix, raw, refKey) : raw;
   switch (kind) {
     case "request_decision_view": {
       const next: Record<string, unknown> = {
@@ -484,7 +489,7 @@ export function scrubInteractionResult(
         summary: null,
         reason: null,
         ...(result.staleTarget !== undefined
-          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs }) }
+          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs, refKey }) }
           : {}),
         [RUN_CONTENT_DELETED_MARKER]: deletedAt,
       };
@@ -523,20 +528,24 @@ export function scrubInteractionResult(
       return next;
     }
     case "request_item_verdicts": {
-      const scrubAllVerdictReasons = options.scrubAllVerdictReasons ?? true;
+      const scrubWholeResult = options.scrubWholeResult ?? true;
+      const scrubAllItemVerdictReasons = options.scrubAllItemVerdictReasons ?? scrubWholeResult;
       return {
         ...result,
-        ...(scrubAllVerdictReasons ? { reason: null } : {}),
-        ...(result.staleTarget !== undefined
-          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs }) }
+        ...(scrubWholeResult ? { reason: null } : {}),
+        ...(scrubWholeResult && result.staleTarget !== undefined
+          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs, refKey }) }
           : {}),
         items: Array.isArray(result.items)
           ? result.items.map((item) => {
               if (!isPlainRecord(item)) return item;
+              const itemHasDistinctActor =
+                typeof item.resolvedByRunId === "string" || typeof item.resolvedByUserId === "string";
               const itemTainted =
-                scrubAllVerdictReasons
+                scrubAllItemVerdictReasons
                 || (typeof item.resolvedByRunId === "string"
-                  && Boolean(options.taintedVerdictRunIds?.has(item.resolvedByRunId)));
+                  && Boolean(options.taintedVerdictRunIds?.has(item.resolvedByRunId)))
+                || (scrubWholeResult && !itemHasDistinctActor);
               return {
                 ...item,
                 ...(typeof item.id === "string" ? { id: maybeRedactRef("item", item.id) } : {}),
@@ -544,7 +553,7 @@ export function scrubInteractionResult(
               };
             })
           : result.items,
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
+        ...(scrubWholeResult ? { [RUN_CONTENT_DELETED_MARKER]: deletedAt } : {}),
       };
     }
     case "suggest_tasks":
@@ -582,7 +591,7 @@ export function scrubInteractionResult(
         ...result,
         reason: null,
         ...(result.staleTarget !== undefined
-          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs }) }
+          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs, refKey }) }
           : {}),
         ...(Array.isArray(result.selectedOptionIds)
           ? {
@@ -780,7 +789,8 @@ async function scrubInteractionsForRunBatch(
     if (!needsSourceScrub && !needsResolverScrub) continue;
 
     const allowedQualityReviewKeys = qualityKeysByIssueId.get(interaction.issueId) ?? new Set<string>();
-    const redactRefs = sourceTainted || payloadAlreadyDeleted;
+    const redactRefs = sourceTainted && !payloadAlreadyDeleted;
+    const refKey = randomBytes(16);
     const shouldScrubResult =
       interaction.result !== null && (needsSourceScrub || needsResolverScrub);
 
@@ -788,13 +798,13 @@ async function scrubInteractionsForRunBatch(
       .update(issueThreadInteractions)
       .set({
         ...(sourceTainted ? { title: null, summary: null } : {}),
-        ...(sourceTainted && isPlainRecord(interaction.payload)
+        ...(sourceTainted && !payloadAlreadyDeleted && isPlainRecord(interaction.payload)
           ? {
               payload: scrubInteractionPayload(
                 interaction.kind,
                 interaction.payload,
                 deletedAt,
-                { allowedQualityReviewKeys },
+                { allowedQualityReviewKeys, refKey },
               ) as unknown as typeof issueThreadInteractions.$inferInsert["payload"],
             }
           : {}),
@@ -806,7 +816,9 @@ async function scrubInteractionsForRunBatch(
                 deletedAt,
                 {
                   redactRefs,
-                  scrubAllVerdictReasons: sourceTainted || resolverTainted,
+                  refKey,
+                  scrubWholeResult: sourceTainted || resolverTainted,
+                  scrubAllItemVerdictReasons: sourceTainted,
                   taintedVerdictRunIds: targetSet,
                 },
               ) as unknown as typeof issueThreadInteractions.$inferInsert["result"],

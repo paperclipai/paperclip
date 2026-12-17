@@ -163,7 +163,7 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
           cancelLabel: `Skip ${SECRET}`,
           requireDraft: true,
           defaultHeight: 420,
-          target: { type: "custom", key: "gmail-draft-1", label: SECRET, href: "https://docs.google.com/document/d/secret-doc" },
+          target: { type: "custom", key: "gmail-draft-1", label: SECRET, href: `/search?q=${encodeURIComponent(SECRET)}` },
         } as never,
         result: {
           version: 1,
@@ -233,7 +233,7 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
           verdicts: ["approve", "reject"],
           requireReasonOn: ["reject"],
           allowBulkApprove: true,
-          items: [{ id: "item-1", label: `Row ${SECRET}`, description: `Desc ${SECRET}`, previewMarkdown: `Preview ${SECRET}`, href: "https://docs.google.com/spreadsheets/d/secret-sheet" }],
+          items: [{ id: "item-1", label: `Row ${SECRET}`, description: `Desc ${SECRET}`, previewMarkdown: `Preview ${SECRET}`, href: `#${encodeURIComponent(SECRET)}` }],
         } as never,
         result: {
           version: 1,
@@ -265,7 +265,7 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
         payload: {
           version: 1,
           tasks: [{
-            clientKey: `key-${SECRET}`,
+            clientKey: "task-0123456789ab",
             title: `Draft ${SECRET}`,
             description: `Body ${SECRET}`,
             initialPlan: `Full confidential plan: ${SECRET}`,
@@ -278,7 +278,7 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
           version: 1,
           reason: `Reason ${SECRET}`,
           rejectionReason: `Reject ${SECRET}`,
-          createdTasks: [{ clientKey: `key-${SECRET}`, issueId: issue!.id, identifier: "TST-1", title: `Created ${SECRET}` }],
+          createdTasks: [{ clientKey: "task-0123456789ab", issueId: issue!.id, identifier: "TST-1", title: `Created ${SECRET}` }],
         } as never,
       },
       {
@@ -374,8 +374,9 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
       expect(row.summary).toBeNull();
       const serialized = JSON.stringify({ payload: row.payload, result: row.result });
       expect(serialized).not.toContain(SECRET);
+      expect(serialized).not.toContain(encodeURIComponent(SECRET));
       expect(serialized).not.toContain("iVBORw0KGgo");
-      expect(serialized).not.toContain("docs.google.com");
+      expect(serialized).not.toContain("task-0123456789ab");
     }
 
     const scrubbedDecisionRow = rowsById.get(decisionView!.id)!;
@@ -390,6 +391,7 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
       expect(hydratedDecision.payload.prompt).toBe(DELETED_TEXT);
       expect(hydratedDecision.payload.data).toBeNull();
       expect(hydratedDecision.payload.media).toBeNull();
+      expect(hydratedDecision.payload.target?.href).toBeNull();
       expect(hydratedDecision.result?.value).toBeUndefined();
       expect(hydratedDecision.result?.summary).toBeNull();
     }
@@ -397,6 +399,7 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
     if (hydratedTasks.kind === "suggest_tasks") {
       expect(hydratedTasks.payload.tasks[0]!.initialPlan).toBeNull();
       expect(hydratedTasks.payload.tasks[0]!.clientKey).toMatch(/^task-[0-9a-f]{12}$/);
+      expect(hydratedTasks.payload.tasks[0]!.clientKey).not.toBe("task-0123456789ab");
       expect(hydratedTasks.result?.createdTasks?.[0]?.clientKey).toBe(hydratedTasks.payload.tasks[0]!.clientKey);
       expect(hydratedTasks.payload.tasks[0]!.requiredQualityReview?.deliverables).toEqual([
         { key: expect.stringMatching(/^item-[0-9a-f]{12}$/), label: DELETED_TEXT },
@@ -787,6 +790,74 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
       expect(verdictAfterSource.payload.items[0]!.id).toMatch(/^item-[0-9a-f]{12}$/);
       expect(verdictAfterSource.result?.items[0]!.id).toBe(verdictAfterSource.payload.items[0]!.id);
     }
+  });
+
+  it("scrubs a withdrawing run's reason in a second pass after an earlier pass cleaned another run's item verdict", async () => {
+    const runLogs = memoryRunLogs();
+    const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    const seed = await seedFixture(runLogs);
+    const [untaintedCreatorRun] = await db.insert(heartbeatRuns).values({
+      companyId: seed.company.id,
+      agentId: seed.agent.id,
+      status: "succeeded",
+      finishedAt: new Date(Date.now() - 90_000),
+    }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: seed.company.id, title: "Two-pass withdrawal scrub" }).returning();
+    const itemSecret = "Confidential item verdict from connection A";
+    const withdrawSecret = "Confidential withdrawal reason from connection B";
+
+    const [withdrawnCard] = await db.insert(issueThreadInteractions).values({
+      companyId: seed.company.id,
+      issueId: issue!.id,
+      kind: "request_item_verdicts",
+      status: "withdrawn",
+      sourceRunId: untaintedCreatorRun!.id,
+      resolvedByAgentId: seed.agent.id,
+      resolvedByRunId: seed.otherRun.id,
+      payload: {
+        version: 1,
+        prompt: "Review two items",
+        items: [
+          { id: "item-1", label: "First" },
+          { id: "item-2", label: "Second" },
+        ],
+      } as never,
+      result: {
+        version: 1,
+        outcome: "withdrawn",
+        complete: false,
+        reason: withdrawSecret,
+        items: [{
+          id: "item-1",
+          verdict: "reject",
+          reason: itemSecret,
+          resolvedByAgentId: seed.agent.id,
+          resolvedByRunId: seed.settledRun.id,
+          resolvedAt: "2026-01-01T00:00:00.000Z",
+        }],
+      } as never,
+    }).returning();
+
+    // Pass 1: clean connection A (which authored item-1's verdict).
+    const { deletion: pass1 } = await service.request(seed.connection, { actorType: "user", actorId: "board-user" });
+    await service.process(pass1.id, new AbortController().signal);
+
+    const [afterPass1] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, withdrawnCard!.id));
+    expect(JSON.stringify(afterPass1!.result)).not.toContain(itemSecret);
+    expect(JSON.stringify(afterPass1!.result)).toContain(withdrawSecret);
+
+    // Pass 2: clean connection B (which withdrew the card with a top-level reason).
+    const { deletion: pass2 } = await service.request(seed.other, { actorType: "user", actorId: "board-user" });
+    await service.process(pass2.id, new AbortController().signal);
+
+    const [afterPass2] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, withdrawnCard!.id));
+    expect(JSON.stringify(afterPass2!.result)).not.toContain(itemSecret);
+    expect(JSON.stringify(afterPass2!.result)).not.toContain(withdrawSecret);
+    expect(afterPass2!.result).toMatchObject({
+      outcome: "withdrawn",
+      reason: null,
+      items: [expect.objectContaining({ id: "item-1", reason: null })],
+    });
   });
 
   it("waits for a still-running same-session continuation run with no tool calls of its own and scrubs its late cards once it settles", async () => {

@@ -224,7 +224,7 @@ describe("boardMutationGuard", () => {
     expect(misconfiguredHttpPublicUrlRes.status).toBe(403);
   });
 
-  it("validates WebSocket upgrade Origin with trustedWebSocketUpgradeOrigin across TRUST_PROXY and PAPERCLIP_ALLOWED_HOSTNAMES", () => {
+  it("validates WebSocket upgrade Origin with trustedWebSocketUpgradeOrigin across TRUST_PROXY and PAPERCLIP_ALLOWED_HOSTNAMES", async () => {
     const checkWsOrigin = (guardModule as Record<string, unknown>).trustedWebSocketUpgradeOrigin as
       | ((req: unknown, opts?: { allowedHostnames?: readonly string[]; trustProxy?: unknown }) => string | null)
       | undefined;
@@ -283,5 +283,30 @@ describe("boardMutationGuard", () => {
         headers: { host: "internal:80", origin: "https://allowed.paperclip.example" },
       }),
     ).toBe("https://allowed.paperclip.example");
+
+    vi.unstubAllEnvs();
+    vi.stubEnv("BETTER_AUTH_URL", "https://auth-configured.paperclip.example");
+    expect(
+      checkWsOrigin!({
+        headers: { host: "internal:80", origin: "https://auth-configured.paperclip.example" },
+      }),
+    ).toBe("https://auth-configured.paperclip.example");
+
+    vi.unstubAllEnvs();
+    const explicitApp = express();
+    explicitApp.use(express.json());
+    explicitApp.use((req, _res, next) => {
+      req.actor = { type: "board", userId: "user-1", source: "session" };
+      next();
+    });
+    explicitApp.use(boardMutationGuard({ allowedHostnames: ["custom-config.paperclip.example"] }));
+    explicitApp.post("/mutate", (_req, res) => res.status(200).json({ ok: true }));
+
+    const explicitAllowedRes = await request(explicitApp)
+      .post("/mutate")
+      .set("Host", "internal.service")
+      .set("Origin", "https://custom-config.paperclip.example")
+      .send({ ok: true });
+    expect(explicitAllowedRes.status).toBe(200);
   });
 });

@@ -89,9 +89,9 @@ it('configures @opentelemetry/instrumentation-http requestHook to scrub live HTT
     | undefined;
   expect(httpConfig?.requestHook).toEqual(expect.any(Function));
 
-  const rawExporter = new InMemorySpanExporter();
+  const configuredExporter = sdk.options.at(-1)!.traceExporter as InMemorySpanExporter;
   const provider = new TracerProvider({
-    spanProcessors: [new BatchSpanProcessor({ exporter: rawExporter })],
+    spanProcessors: [new BatchSpanProcessor({ exporter: configuredExporter })],
   });
   const liveSnapshots: Array<Record<string, unknown>> = [];
   const server = createServer((req, res) => {
@@ -157,12 +157,26 @@ it('configures @opentelemetry/instrumentation-http requestHook to scrub live HTT
     expect(liveOutgoingAttrs).not.toHaveProperty('url.fragment');
     outgoingSpan.end();
 
+    const unhookedExporterSpan = tracer.startSpan('UNHOOKED', {
+      attributes: {
+        'url.full': 'https://accounts.google.com/o/oauth2/v2/auth?code=oauth-secret-code#exporter-frag-secret',
+        'url.fragment': 'exporter-frag-secret',
+      },
+    });
+    unhookedExporterSpan.end();
+
     await provider.forceFlush();
-    const serialized = JSON.stringify(rawExporter.getFinishedSpans().map((span) => span.attributes));
+    const exportedAttrs = capturedExporter.getFinishedSpans().map((span) => span.attributes);
+    for (const attrs of exportedAttrs) {
+      expect(attrs).not.toHaveProperty('url.fragment');
+      expect(attrs).not.toHaveProperty('url.query');
+    }
+    const serialized = JSON.stringify(exportedAttrs);
     expect(serialized).not.toContain('oauth-secret-code');
     expect(serialized).not.toContain('oauth-secret-state');
     expect(serialized).not.toContain('claim-secret');
     expect(serialized).not.toContain('frag-secret');
+    expect(serialized).not.toContain('exporter-frag-secret');
     expect(serialized).not.toContain('pcp_invite_secret');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

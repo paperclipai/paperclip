@@ -1,5 +1,7 @@
 import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import express, { type Request, type RequestHandler } from "express";
+import { readConfigFile } from "../config-file.js";
+import { resolvePaperclipConfigPath } from "../paths.js";
 import { applyTrustProxy, parseTrustProxyEnv, type TrustProxyValue } from "./trust-proxy.js";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -112,12 +114,73 @@ function resolveTrustProxyFn(
   return undefined;
 }
 
-function parseAllowedHostnamesEnv(raw: string | undefined): string[] {
-  if (!raw) return [];
+function parseAllowedHostnamesEnv(raw: string | undefined): string[] | null {
+  if (raw === undefined) return null;
   return raw
     .split(",")
     .map((entry) => entry.trim().toLowerCase())
     .filter((entry) => entry.length > 0);
+}
+
+let cachedAllowedHostnamesKey: string | undefined;
+let cachedAllowedHostnames: string[] = [];
+
+function resolveConfiguredAllowedHostnames(): string[] {
+  let configPath = "";
+  try {
+    configPath = resolvePaperclipConfigPath();
+  } catch {
+    configPath = "";
+  }
+  const cacheKey = [
+    configPath,
+    process.env.PAPERCLIP_DEPLOYMENT_MODE ?? "",
+    process.env.PAPERCLIP_CLOUD_MANAGED ?? "",
+    process.env.PAPERCLIP_ALLOWED_HOSTNAMES ?? "\0",
+    process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL ?? "",
+    process.env.BETTER_AUTH_URL ?? "",
+    process.env.BETTER_AUTH_BASE_URL ?? "",
+    process.env.PAPERCLIP_PUBLIC_URL ?? "",
+    process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL ?? "",
+  ].join("|");
+  if (cacheKey === cachedAllowedHostnamesKey) return cachedAllowedHostnames;
+
+  let fileConfig: ReturnType<typeof readConfigFile> = null;
+  try {
+    fileConfig = readConfigFile();
+  } catch {
+    fileConfig = null;
+  }
+  const fromEnv = parseAllowedHostnamesEnv(process.env.PAPERCLIP_ALLOWED_HOSTNAMES);
+  const authPublicBaseUrl = [
+    process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL,
+    process.env.BETTER_AUTH_URL,
+    process.env.BETTER_AUTH_BASE_URL,
+    process.env.PAPERCLIP_PUBLIC_URL,
+    fileConfig?.auth?.publicBaseUrl,
+    process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL,
+  ].find((value): value is string => typeof value === "string" && value.trim().length > 0);
+  let publicUrlHostname: string | null = null;
+  if (authPublicBaseUrl) {
+    try {
+      publicUrlHostname = new URL(authPublicBaseUrl.trim()).hostname.trim().toLowerCase() || null;
+    } catch {
+      publicUrlHostname = null;
+    }
+  }
+
+  cachedAllowedHostnamesKey = cacheKey;
+  cachedAllowedHostnames = Array.from(
+    new Set(
+      [
+        ...(fromEnv ?? fileConfig?.server?.allowedHostnames ?? []),
+        ...(publicUrlHostname ? [publicUrlHostname] : []),
+      ]
+        .map((entry) => entry.trim().toLowerCase())
+        .filter((entry) => entry.length > 0),
+    ),
+  );
+  return cachedAllowedHostnames;
 }
 
 function isTrustedProxyPeer(
@@ -196,7 +259,7 @@ function trustedOriginsForRequest(
   }
 
   const allowedHostnames =
-    opts?.allowedHostnames ?? parseAllowedHostnamesEnv(process.env.PAPERCLIP_ALLOWED_HOSTNAMES);
+    opts?.allowedHostnames ?? resolveConfiguredAllowedHostnames();
   if (allowedHostnames.length > 0) {
     const parsedHost = parseHostHeader(host);
     const portSuffix =
@@ -241,8 +304,16 @@ export function trustedWebSocketUpgradeOrigin(
  * evidence, but must still apply any protocol-specific constraints (for
  * example OAuth requiring HTTPS outside loopback).
  */
-export function trustedBoardMutationOrigin(req: Request): string | null {
-  const allowedOrigins = trustedOriginsForRequest(req);
+export type BoardMutationGuardOptions = {
+  allowedHostnames?: readonly string[];
+  trustProxy?: TrustProxyPolicy;
+};
+
+export function trustedBoardMutationOrigin(
+  req: Request,
+  opts?: BoardMutationGuardOptions,
+): string | null {
+  const allowedOrigins = trustedOriginsForRequest(req, opts);
   const origin = parseOrigin(req.header("origin"));
   if (origin && allowedOrigins.has(origin)) return origin;
 
@@ -252,7 +323,7 @@ export function trustedBoardMutationOrigin(req: Request): string | null {
   return null;
 }
 
-export function boardMutationGuard(): RequestHandler {
+export function boardMutationGuard(opts?: BoardMutationGuardOptions): RequestHandler {
   return (req, res, next) => {
     if (SAFE_METHODS.has(req.method.toUpperCase())) {
       next();
@@ -278,7 +349,7 @@ export function boardMutationGuard(): RequestHandler {
       return;
     }
 
-    if (!trustedBoardMutationOrigin(req)) {
+    if (!trustedBoardMutationOrigin(req, opts)) {
       res.status(403).json({ error: "Board mutation requires trusted browser origin" });
       return;
     }
