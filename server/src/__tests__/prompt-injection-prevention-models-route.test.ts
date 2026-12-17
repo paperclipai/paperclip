@@ -3,10 +3,11 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 
+const CONNECTION_ID = "00000000-0000-4000-8000-000000000003";
+
 const mocks = vi.hoisted(() => ({
   canManageAiConnections: vi.fn(),
-  choices: vi.fn(),
-  selectPromptInjectionPrevention: vi.fn(),
+  resolveModelsConnection: vi.fn(),
   listOpenRouterModels: vi.fn(),
 }));
 
@@ -16,13 +17,7 @@ vi.mock("../routes/ai-connections.js", () => ({
 
 vi.mock("../services/prompt-injection-prevention.js", () => ({
   promptInjectionPreventionService: () => ({
-    choices: (...args: unknown[]) => mocks.choices(...args),
-  }),
-}));
-
-vi.mock("../services/ai-connections.js", () => ({
-  aiConnectionService: () => ({
-    selectPromptInjectionPrevention: (...args: unknown[]) => mocks.selectPromptInjectionPrevention(...args),
+    resolveModelsConnection: (...args: unknown[]) => mocks.resolveModelsConnection(...args),
   }),
 }));
 
@@ -48,17 +43,16 @@ function deferred<T>() {
 describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
   beforeEach(() => {
     mocks.canManageAiConnections.mockReset().mockResolvedValue(true);
-    mocks.choices.mockReset().mockResolvedValue([{ id: "conn-1", grantId: "grant-1" }]);
-    mocks.selectPromptInjectionPrevention.mockReset();
+    mocks.resolveModelsConnection.mockReset();
     mocks.listOpenRouterModels.mockReset();
   });
 
-  it("runs selectPromptInjectionPrevention and listOpenRouterModels concurrently", async () => {
+  it("runs resolveModelsConnection and listOpenRouterModels concurrently", async () => {
     const selectGate = deferred<void>();
     const modelsGate = deferred<Array<{ id: string; label: string }>>();
     const started: string[] = [];
 
-    mocks.selectPromptInjectionPrevention.mockImplementation(() => {
+    mocks.resolveModelsConnection.mockImplementation(() => {
       started.push("select");
       return selectGate.promise;
     });
@@ -82,7 +76,7 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
     app.use(errorHandler);
 
     const pendingRequest = request(app)
-      .get("/api/companies/company-1/prompt-injection-prevention/models?connectionId=conn-1")
+      .get(`/api/companies/company-1/prompt-injection-prevention/models?connectionId=${CONNECTION_ID}`)
       .then((res) => res);
 
     await vi.waitFor(() => {

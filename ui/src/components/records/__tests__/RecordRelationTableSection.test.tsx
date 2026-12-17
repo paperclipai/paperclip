@@ -844,4 +844,49 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     });
     expect(querySignal?.aborted).toBe(true);
   });
+
+  it("links the relation section header to the target database filtered by the parent record", async () => {
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+        onLink={vi.fn()}
+      />,
+    );
+
+    const headerLink = container.querySelector("h3 a") as HTMLAnchorElement | null;
+    expect(headerLink).not.toBeNull();
+    const href = headerLink!.getAttribute("href") ?? "";
+    const parsed = new URL(href, "https://example.test");
+    expect(parsed.pathname).toBe("/PAP/records/marketing/waves");
+    expect(parsed.searchParams.getAll("filter")).toEqual([
+      `campaign:eq:${CAMPAIGN_RECORD.id}`,
+    ]);
+  });
+
+  it("falls back to pairedColumnId when pairedColumnKey is absent on the relation header link", async () => {
+    const columnWithoutPairedKey: RecordColumn = {
+      ...CAMPAIGN_COLUMNS[1]!,
+      pairedColumnKey: null,
+    };
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={columnWithoutPairedKey}
+        items={[]}
+        onLink={vi.fn()}
+      />,
+    );
+
+    const headerLink = container.querySelector("h3 a") as HTMLAnchorElement | null;
+    expect(headerLink).not.toBeNull();
+    const parsed = new URL(headerLink!.getAttribute("href") ?? "", "https://example.test");
+    expect(parsed.pathname).toBe("/PAP/records/marketing/waves");
+    expect(parsed.searchParams.getAll("filter")).toEqual([
+      `col-wave-campaign:eq:${CAMPAIGN_RECORD.id}`,
+    ]);
+  });
 });

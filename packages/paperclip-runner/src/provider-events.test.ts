@@ -11,6 +11,7 @@ import {
   acpxToolDetailFromRuntimeEvent,
   boundedAcpMeta,
   createAcpxToolEventNormalizer,
+  createAcpxToolBoundaryMessageNormalizer,
   createGrokMessageNormalizer,
   providerFamilyCapabilities,
 } from "./provider-events.js";
@@ -1251,6 +1252,12 @@ describe("Grok output message boundaries", () => {
     expect(normalize({ type: "text_delta", messageId: "native-id", text: " there" }).messageId).toBe("native-id");
     const reasoning = { type: "text_delta", tag: "agent_thought_chunk", text: "private" };
     expect(normalize(reasoning)).toBe(reasoning);
+  });
+  it("separates Antigravity commentary from post-tool answers with an antigravity prefix", () => {
+    const normalize = createAcpxToolBoundaryMessageNormalizer("antigravity");
+    expect(normalize({ type: "text_delta", text: "Checking records" }).messageId).toBe("antigravity-output-0");
+    normalize({ type: "tool_call", toolCallId: "t1", status: "in_progress" });
+    expect(normalize({ type: "text_delta", text: "Updated." }).messageId).toBe("antigravity-output-1");
   });
 });
 

@@ -14,9 +14,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
 import {
   consumeRunObservedLive,
+  fetchCachedTerminalRunRead,
   isTerminalRunStatus,
   markRunObservedLive,
   runEventsQueryKey,
+  runLogPageQueryKey,
+  runLogPagesQueryKeyPrefix,
 } from "../../lib/heartbeat-run-cache";
 import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
@@ -49,8 +52,6 @@ import {
   redactPathText,
 } from "./RunDetails";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-
-const TERMINAL_RUN_EVENTS_GC_TIME_MS = 10 * 60_000;
 
 export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType: string }) {
   const queryClient = useQueryClient();
@@ -189,6 +190,7 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     if (isTerminalRun && consumeRunObservedLive(queryClient, "log-viewer", run.id)) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.runWorkspaceOperations(run.id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.tools.runDecisions(run.companyId, run.id) });
+      queryClient.removeQueries({ queryKey: runLogPagesQueryKeyPrefix(run.id) });
     }
   }, [isLive, isTerminalRun, queryClient, run.companyId, run.id]);
 
@@ -263,30 +265,21 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       try {
         const cursor = catchup ? Math.max(eventsCatchupCursorRef.current, eventsReadCursorRef.current) : eventsReadCursorRef.current;
         const initializesHistory = eventsReadCursorRef.current === 0;
-        let rows: HeartbeatRunEvent[];
-        if (isTerminalRun) {
-          const eventsKey = runEventsQueryKey(run.id, cursor, 1000);
-          const onAbort = () => {
-            void queryClient.cancelQueries({ queryKey: eventsKey, exact: true });
-          };
-          abort.signal.addEventListener("abort", onAbort, { once: true });
-          try {
-            rows = await queryClient.fetchQuery({
-              queryKey: eventsKey,
-              queryFn: ({ signal }) =>
+        const rows = isTerminalRun
+          ? await fetchCachedTerminalRunRead(
+              queryClient,
+              runEventsQueryKey(run.id, cursor, 1000),
+              abort.signal,
+              (querySignal) =>
                 readTranscriptRequest(
                   (reqSignal) => heartbeatsApi.events(run.id, cursor, 1000, { signal: reqSignal }),
-                  signal,
+                  querySignal,
                 ),
-              staleTime: Infinity,
-              gcTime: TERMINAL_RUN_EVENTS_GC_TIME_MS,
-            });
-          } finally {
-            abort.signal.removeEventListener("abort", onAbort);
-          }
-        } else {
-          rows = await readTranscriptRequest(signal => heartbeatsApi.events(run.id, cursor, 1000, { signal }), abort.signal);
-        }
+            )
+          : await readTranscriptRequest(
+              (signal) => heartbeatsApi.events(run.id, cursor, 1000, { signal }),
+              abort.signal,
+            );
         if (cancelled) return;
         appendEvents(rows, !catchup || initializesHistory);
         setLoading(false);
@@ -434,7 +427,20 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     fetcher: async (signal) => {
       const offset = logOffsetRef.current;
       try {
-        const result = await readTranscriptRequest(signal => heartbeatsApi.log(run.id, offset, RUN_LOG_PAGE_BYTES, { signal }), signal);
+        const readLogPage = (querySignal: AbortSignal) =>
+          readTranscriptRequest(
+            (reqSignal) => heartbeatsApi.log(run.id, offset, RUN_LOG_PAGE_BYTES, { signal: reqSignal }),
+            querySignal,
+          );
+        const result =
+          isTerminalRun && !wasLiveRef.current && Boolean(run.logRef) && typeof run.logBytes === "number"
+            ? await fetchCachedTerminalRunRead(
+                queryClient,
+                runLogPageQueryKey(run.id, run.logRef, run.logBytes, offset, RUN_LOG_PAGE_BYTES),
+                signal,
+                readLogPage,
+              )
+            : await readLogPage(signal);
         return { offset, result };
       } catch (error) {
         if (shouldPollShellLog && isRunLogUnavailable(error)) {

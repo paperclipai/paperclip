@@ -53,7 +53,11 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { NativeSelect } from "@/components/ui/select";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import { recordOptionChipStyle, type IndexedRecordOption } from "./record-utils";
+import {
+  isRecordUuidLike,
+  recordOptionChipStyle,
+  type IndexedRecordOption,
+} from "./record-utils";
 
 export function RecordColumnIcon({
   kind,
@@ -813,12 +817,21 @@ export function RecordActiveFiltersRow({
   columns,
   filters,
   onFiltersChange,
+  userLabels,
+  agentLabels,
+  relationLabels,
 }: {
   columns: readonly RecordColumn[];
   filters: readonly RecordFilterClause[];
   onFiltersChange: (next: RecordFilterClause[]) => void;
+  userLabels?: ReadonlyMap<string, string>;
+  agentLabels?: ReadonlyMap<string, string>;
+  relationLabels?: ReadonlyMap<string, string>;
 }) {
   if (filters.length === 0) return null;
+
+  const findColumn = (field: string): RecordColumn | undefined =>
+    columns.find((c) => c.key === field || c.id === field);
 
   const fieldLabel = (field: string): string => {
     if (field === "title") return "Title";
@@ -826,35 +839,89 @@ export function RecordActiveFiltersRow({
     if (field === "hasLinkedTasks") return "Has linked tasks";
     if (field === "updatedAt") return "Updated";
     if (field === "createdAt") return "Created";
-    const col = columns.find((c) => c.key === field || c.id === field);
-    return col?.name ?? field;
+    return findColumn(field)?.name ?? field;
+  };
+
+  const formatSingleValue = (
+    raw: unknown,
+    col: RecordColumn | undefined,
+  ): { text: string; humanLabel: boolean } => {
+    const str = String(raw);
+    if (!col) return { text: str, humanLabel: false };
+    if (col.kind === "relation") {
+      const resolved = relationLabels?.get(str);
+      if (resolved) return { text: resolved, humanLabel: true };
+      if (isRecordUuidLike(str)) return { text: "Linked record", humanLabel: true };
+      return { text: str, humanLabel: false };
+    }
+    if (col.kind === "select" || col.kind === "status" || col.kind === "multi_select") {
+      const opt = col.config?.options?.find(
+        (o) => o.id === str || o.key === str || o.key.toLowerCase() === str.toLowerCase(),
+      );
+      if (opt) return { text: opt.label, humanLabel: true };
+    }
+    if (col.kind === "user") {
+      const resolved = userLabels?.get(str);
+      if (resolved) return { text: resolved, humanLabel: true };
+    }
+    if (col.kind === "agent") {
+      const resolved = agentLabels?.get(str);
+      if (resolved) return { text: resolved, humanLabel: true };
+    }
+    return { text: str, humanLabel: false };
+  };
+
+  const formatClauseValue = (
+    clause: RecordFilterClause,
+  ): { text: string; humanLabel: boolean } | null => {
+    if (clause.value === undefined) return null;
+    const col = findColumn(clause.field);
+    if (Array.isArray(clause.value)) {
+      const parts = clause.value.map((item) => formatSingleValue(item, col));
+      return {
+        text: parts.map((p) => p.text).join(", "),
+        humanLabel: parts.every((p) => p.humanLabel),
+      };
+    }
+    return formatSingleValue(clause.value, col);
   };
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {filters.map((clause, idx) => (
-        <Badge
-          key={`${clause.field}-${clause.operator}-${idx}`}
-          variant="secondary"
-          className="gap-1.5 pr-1 text-xs font-normal"
-        >
-          <span>{fieldLabel(clause.field)}</span>
-          <span className="text-muted-foreground">
-            {FILTER_OPERATOR_LABELS[clause.operator]}
-          </span>
-          {clause.value !== undefined ? (
-            <span className="font-mono text-xs">{String(clause.value)}</span>
-          ) : null}
-          <button
-            type="button"
-            aria-label={`Remove filter on ${fieldLabel(clause.field)}`}
-            onClick={() => onFiltersChange(filters.filter((_, i) => i !== idx))}
-            className="inline-flex size-4 items-center justify-center rounded-full hover:bg-accent"
+      {filters.map((clause, idx) => {
+        const formattedValue = formatClauseValue(clause);
+        return (
+          <Badge
+            key={`${clause.field}-${clause.operator}-${idx}`}
+            variant="secondary"
+            className="gap-1.5 pr-1 text-xs font-normal"
           >
-            <X className="size-3" />
-          </button>
-        </Badge>
-      ))}
+            <span>{fieldLabel(clause.field)}</span>
+            <span className="text-muted-foreground">
+              {FILTER_OPERATOR_LABELS[clause.operator]}
+            </span>
+            {formattedValue ? (
+              <span
+                className={
+                  formattedValue.humanLabel
+                    ? "font-medium text-foreground"
+                    : "font-mono text-xs"
+                }
+              >
+                {formattedValue.text}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              aria-label={`Remove filter on ${fieldLabel(clause.field)}`}
+              onClick={() => onFiltersChange(filters.filter((_, i) => i !== idx))}
+              className="inline-flex size-4 items-center justify-center rounded-full hover:bg-accent"
+            >
+              <X className="size-3" />
+            </button>
+          </Badge>
+        );
+      })}
       <Button
         type="button"
         variant="ghost"
