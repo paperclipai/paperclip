@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   HEARTBEAT_RUN_LIST_MAX_LIMIT,
   type HeartbeatRun,
@@ -186,7 +186,8 @@ export function AuditRuns({
     queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit", routineLimit],
     queryFn: ({ signal }) => routinesApi.listRuns(routineId!, routineLimit, { signal }),
     enabled: Boolean(routineId),
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === (routineId ?? "") ? previousData : undefined,
     staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
     refetchOnWindowFocus: false,

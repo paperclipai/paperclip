@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent, HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
+import type { Agent, CompactIssue, HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
+import { issuesApi } from "@/api/issues";
 import { routinesApi } from "@/api/routines";
 import { AuditRuns } from "./AuditRuns";
 
@@ -32,27 +33,28 @@ vi.mock("@/api/heartbeats", () => ({
   },
 }));
 
+vi.mock("@/api/issues", () => ({
+  issuesApi: {
+    listCompact: vi.fn(),
+  },
+}));
+
 vi.mock("@/api/routines", () => ({
   routinesApi: {
     listRuns: vi.fn(),
   },
 }));
 
-vi.mock("./AgentScopedRuns", () => ({
-  AgentScopedRuns: ({ runs }: { runs: HeartbeatRun[] }) => (
-    <ul data-testid="agent-scoped-runs">
-      {runs.map((run) => (
-        <li key={run.id}>{run.id}</li>
-      ))}
-    </ul>
-  ),
-}));
+function makeIssueId(index: number): string {
+  return `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`;
+}
 
 function makeRun(index: number, overrides: Partial<HeartbeatRun> = {}): HeartbeatRun {
   return {
-    id: `run-${String(index).padStart(3, "0")}-uuid`,
+    id: `run-${String(index).padStart(4, "0")}-uuid`,
     companyId: "company-1",
     agentId: "agent-1",
+    issueId: makeIssueId(index),
     invocationSource: "assignment",
     triggerDetail: null,
     status: "succeeded",
@@ -64,13 +66,13 @@ function makeRun(index: number, overrides: Partial<HeartbeatRun> = {}): Heartbea
   } as unknown as HeartbeatRun;
 }
 
-function makeRoutineRun(index: number): RoutineRunSummary {
+function makeRoutineRun(index: number, labelPrefix = "Trigger"): RoutineRunSummary {
   return {
-    id: `routine-run-${index}`,
+    id: `routine-run-${labelPrefix}-${index}`,
     status: "succeeded",
     source: "schedule",
     triggeredAt: new Date(Date.UTC(2026, 6, 1, 12, 0, 0) - index * 1000).toISOString(),
-    trigger: { label: `Trigger ${index}` },
+    trigger: { label: `${labelPrefix} ${index}` },
     linkedIssue: null,
   } as unknown as RoutineRunSummary;
 }
@@ -82,10 +84,20 @@ beforeEach(() => {
   setMockSearchParams.mockClear();
   vi.mocked(agentsApi.list).mockReset();
   vi.mocked(heartbeatsApi.list).mockReset();
+  vi.mocked(issuesApi.listCompact).mockReset();
   vi.mocked(routinesApi.listRuns).mockReset();
   vi.mocked(agentsApi.list).mockResolvedValue([
     { id: "agent-1", name: "Builder" } as Agent,
   ]);
+  vi.mocked(issuesApi.listCompact).mockImplementation(async (companyId, params) => {
+    const ids = (params?.ids ?? []) as string[];
+    return ids.map((id, idx) => ({
+      id,
+      companyId,
+      identifier: `TSK-${idx + 1}`,
+      title: `Task ${id.slice(-4)}`,
+    })) as CompactIssue[];
+  });
 });
 
 afterEach(async () => {
@@ -143,12 +155,20 @@ async function renderAuditRuns(props: {
 }
 
 describe("AuditRuns progressive pagination and abort behavior", () => {
-  it("loads initial page with limit=50, expands via Load more with offset=50, and suppresses focus refetches", async () => {
-    const firstPage = Array.from({ length: 50 }, (_, idx) => makeRun(idx));
-    const secondPage = Array.from({ length: 12 }, (_, idx) => makeRun(50 + idx));
+  it("loads initial page with limit=50, expands across 250+ runs with overlapping IDs deduplicated, and suppresses focus refetches", async () => {
+    // 5 full pages + 1 partial page = 262 fetched rows with 10 overlapping IDs across page boundaries => 252 unique runs.
+    const pageOffsets = [0, 50, 100, 150, 200, 250];
+    const pagesByOffset = new Map<number, HeartbeatRun[]>([
+      [0, Array.from({ length: 50 }, (_, idx) => makeRun(idx))],
+      [50, Array.from({ length: 50 }, (_, idx) => makeRun(48 + idx))], // overlaps 48, 49
+      [100, Array.from({ length: 50 }, (_, idx) => makeRun(96 + idx))], // overlaps 96, 97
+      [150, Array.from({ length: 50 }, (_, idx) => makeRun(144 + idx))], // overlaps 144, 145
+      [200, Array.from({ length: 50 }, (_, idx) => makeRun(192 + idx))], // overlaps 192, 193
+      [250, Array.from({ length: 12 }, (_, idx) => makeRun(240 + idx))], // overlaps 240, 241
+    ]);
 
     vi.mocked(heartbeatsApi.list).mockImplementation(async (_companyId, _agentId, _limit, options) => {
-      return options?.offset === 50 ? secondPage : firstPage;
+      return pagesByOffset.get(options?.offset ?? 0) ?? [];
     });
 
     const { container } = await renderAuditRuns();
@@ -175,28 +195,29 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     });
     expect(heartbeatsApi.list).toHaveBeenCalledTimes(1);
 
-    // Load more button fetches next page via offset=50 and disappears once fewer than 50 rows return.
-    const loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
-      btn.textContent?.includes("Load more"),
-    );
-    expect(loadMoreButton).toBeDefined();
-
-    await act(async () => {
-      loadMoreButton!.click();
-    });
+    // Click Load more through all remaining pages.
+    for (let pageIdx = 1; pageIdx < pageOffsets.length; pageIdx++) {
+      const loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Load more"),
+      );
+      expect(loadMoreButton).toBeDefined();
+      await act(async () => {
+        loadMoreButton!.click();
+      });
+    }
 
     await vi.waitFor(() => {
-      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(62);
+      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(252);
     });
 
-    expect(heartbeatsApi.list).toHaveBeenCalledTimes(2);
+    expect(heartbeatsApi.list).toHaveBeenCalledTimes(pageOffsets.length);
     expect(heartbeatsApi.list).toHaveBeenLastCalledWith(
       "company-1",
       undefined,
       50,
       expect.objectContaining({
         summary: true,
-        offset: 50,
+        offset: 250,
         signal: expect.any(AbortSignal),
       }),
     );
@@ -234,14 +255,20 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     expect(capturedSignals[1]?.aborted).toBe(true);
   });
 
-  it("supports lockedAgentId progressive loading and forwards signal for routine runs", async () => {
-    const agentRuns = Array.from({ length: 50 }, (_, idx) => makeRun(idx, { agentId: "agent-1" }));
-    vi.mocked(heartbeatsApi.list).mockResolvedValue(agentRuns);
+  it("renders real AgentScopedRuns across multiple pages with bounded task batching", async () => {
+    const pagesByOffset = new Map<number, HeartbeatRun[]>([
+      [0, Array.from({ length: 50 }, (_, idx) => makeRun(idx, { agentId: "agent-1" }))],
+      [50, Array.from({ length: 50 }, (_, idx) => makeRun(50 + idx, { agentId: "agent-1" }))],
+      [100, Array.from({ length: 25 }, (_, idx) => makeRun(100 + idx, { agentId: "agent-1" }))],
+    ]);
+    vi.mocked(heartbeatsApi.list).mockImplementation(async (_companyId, _agentId, _limit, options) => {
+      return pagesByOffset.get(options?.offset ?? 0) ?? [];
+    });
 
-    const { container, unmount } = await renderAuditRuns({ lockedAgentId: "agent-1", hideHeader: true });
+    const { container } = await renderAuditRuns({ lockedAgentId: "agent-1", hideHeader: true });
 
     await vi.waitFor(() => {
-      expect(container.querySelectorAll('[data-testid="agent-scoped-runs"] li')).toHaveLength(50);
+      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(50);
     });
     expect(heartbeatsApi.list).toHaveBeenCalledWith(
       "company-1",
@@ -249,17 +276,57 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       50,
       expect.objectContaining({ summary: true, signal: expect.any(AbortSignal) }),
     );
-    await unmount();
+    expect(issuesApi.listCompact).toHaveBeenCalledTimes(1);
 
-    vi.mocked(routinesApi.listRuns).mockResolvedValue([makeRoutineRun(0)]);
-    const routineRender = await renderAuditRuns({ routineId: "routine-1" });
+    for (let step = 0; step < 2; step++) {
+      const loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Load more"),
+      );
+      expect(loadMoreButton).toBeDefined();
+      await act(async () => {
+        loadMoreButton!.click();
+      });
+    }
+
     await vi.waitFor(() => {
-      expect(routineRender.container.querySelectorAll('ul[aria-label="Routine runs"] li')).toHaveLength(1);
+      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(125);
+    });
+    // Real AgentScopedRuns batches 125 task IDs into 2 bounded 100-item requests (no per-row fan-out).
+    const lastBatchSizes = vi.mocked(issuesApi.listCompact).mock.calls.map((call) => ((call[1]?.ids ?? []) as string[]).length);
+    expect(lastBatchSizes.every((size) => size <= 100)).toBe(true);
+  });
+
+  it("forwards signal for routine runs and clears previous routine rows when routineId changes", async () => {
+    let resolveRoutineTwo: ((rows: RoutineRunSummary[]) => void) | undefined;
+    vi.mocked(routinesApi.listRuns).mockImplementation(async (routineId) => {
+      if (routineId === "routine-1") return [makeRoutineRun(0, "Alpha")];
+      return new Promise<RoutineRunSummary[]>((resolve) => {
+        resolveRoutineTwo = resolve;
+      });
+    });
+
+    const { container, render } = await renderAuditRuns({ routineId: "routine-1" });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Alpha 0");
     });
     expect(routinesApi.listRuns).toHaveBeenCalledWith(
       "routine-1",
       50,
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
+
+    // Switching routineId without unmounting must NOT keep routine-1's rows visible while routine-2 loads.
+    await render({ routineId: "routine-2" });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Loading routine runs…");
+    });
+    expect(container.textContent).not.toContain("Alpha 0");
+
+    await act(async () => {
+      resolveRoutineTwo?.([makeRoutineRun(0, "Beta")]);
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Beta 0");
+    });
   });
 });
