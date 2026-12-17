@@ -109,106 +109,106 @@ async function loadHydratedRelationsForRecords(params: {
     targetDatabaseCreatedByUserId: string | null;
   }
 
-  const rawTargets: RawEdgeTarget[] = [];
-
-  // Forward edges: canonical_column_id = col.id, from_record_id IN recordIds -> target = to_record_id
-  if (forwardCols.length > 0) {
-    const forwardCanonicalIds = [...new Set(forwardCols.map((c) => c.id))];
-    const rows = await tx
-      .select({
-        canonicalColumnId: recordRelations.canonicalColumnId,
-        fromRecordId: recordRelations.fromRecordId,
-        toRecordId: records.id,
-        toRecordKey: records.recordKey,
-        toTitle: records.title,
-        toDatabaseId: records.databaseId,
-        toDatabasePath: recordDatabases.path,
-        toDatabaseAccessMode: recordDatabases.accessMode,
-        toDatabaseCreatedByUserId: recordDatabases.createdByUserId,
-      })
-      .from(recordRelations)
-      .innerJoin(
-        records,
-        and(eq(records.id, recordRelations.toRecordId), isNull(records.archivedAt)),
-      )
-      .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
-      .where(
-        and(
-          eq(recordRelations.companyId, companyId),
-          inArray(recordRelations.canonicalColumnId, forwardCanonicalIds),
-          inArray(recordRelations.fromRecordId, [...recordIds]),
-        ),
-      )
-      .orderBy(asc(recordRelations.fromPosition), asc(recordRelations.createdAt));
-
-    for (const row of rows) {
-      rawTargets.push({
-        sourceRecordId: row.fromRecordId,
-        columnIds: [row.canonicalColumnId],
-        targetId: row.toRecordId,
-        targetRecordKey: row.toRecordKey ?? null,
-        targetTitle: row.toTitle,
-        targetDatabaseId: row.toDatabaseId,
-        targetDatabasePath: row.toDatabasePath,
-        targetDatabaseAccessMode: row.toDatabaseAccessMode,
-        targetDatabaseCreatedByUserId: row.toDatabaseCreatedByUserId ?? null,
-      });
-    }
+  const reverseByCanonicalId = new Map<string, RecordColumnRow[]>();
+  for (const col of reverseCols) {
+    const canonicalId = col.pairedColumnId!;
+    const list = reverseByCanonicalId.get(canonicalId) ?? [];
+    list.push(col);
+    reverseByCanonicalId.set(canonicalId, list);
   }
 
-  // Reverse edges: canonical_column_id = col.pairedColumnId, to_record_id IN recordIds -> target = from_record_id
-  if (reverseCols.length > 0) {
-    const reverseByCanonicalId = new Map<string, RecordColumnRow[]>();
-    for (const col of reverseCols) {
-      const canonicalId = col.pairedColumnId!;
-      const list = reverseByCanonicalId.get(canonicalId) ?? [];
-      list.push(col);
-      reverseByCanonicalId.set(canonicalId, list);
-    }
+  const [forwardRows, reverseRows] = await Promise.all([
+    forwardCols.length > 0
+      ? tx
+          .select({
+            canonicalColumnId: recordRelations.canonicalColumnId,
+            fromRecordId: recordRelations.fromRecordId,
+            toRecordId: records.id,
+            toRecordKey: records.recordKey,
+            toTitle: records.title,
+            toDatabaseId: records.databaseId,
+            toDatabasePath: recordDatabases.path,
+            toDatabaseAccessMode: recordDatabases.accessMode,
+            toDatabaseCreatedByUserId: recordDatabases.createdByUserId,
+          })
+          .from(recordRelations)
+          .innerJoin(
+            records,
+            and(eq(records.id, recordRelations.toRecordId), isNull(records.archivedAt)),
+          )
+          .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
+          .where(
+            and(
+              eq(recordRelations.companyId, companyId),
+              inArray(
+                recordRelations.canonicalColumnId,
+                [...new Set(forwardCols.map((c) => c.id))],
+              ),
+              inArray(recordRelations.fromRecordId, [...recordIds]),
+            ),
+          )
+          .orderBy(asc(recordRelations.fromPosition), asc(recordRelations.createdAt))
+      : Promise.resolve([]),
+    reverseCols.length > 0
+      ? tx
+          .select({
+            canonicalColumnId: recordRelations.canonicalColumnId,
+            toRecordId: recordRelations.toRecordId,
+            fromRecordId: records.id,
+            fromRecordKey: records.recordKey,
+            fromTitle: records.title,
+            fromDatabaseId: records.databaseId,
+            fromDatabasePath: recordDatabases.path,
+            fromDatabaseAccessMode: recordDatabases.accessMode,
+            fromDatabaseCreatedByUserId: recordDatabases.createdByUserId,
+          })
+          .from(recordRelations)
+          .innerJoin(
+            records,
+            and(eq(records.id, recordRelations.fromRecordId), isNull(records.archivedAt)),
+          )
+          .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
+          .where(
+            and(
+              eq(recordRelations.companyId, companyId),
+              inArray(recordRelations.canonicalColumnId, [...reverseByCanonicalId.keys()]),
+              inArray(recordRelations.toRecordId, [...recordIds]),
+            ),
+          )
+          .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt))
+      : Promise.resolve([]),
+  ]);
 
-    const reverseCanonicalIds = [...reverseByCanonicalId.keys()];
-    const rows = await tx
-      .select({
-        canonicalColumnId: recordRelations.canonicalColumnId,
-        toRecordId: recordRelations.toRecordId,
-        fromRecordId: records.id,
-        fromRecordKey: records.recordKey,
-        fromTitle: records.title,
-        fromDatabaseId: records.databaseId,
-        fromDatabasePath: recordDatabases.path,
-        fromDatabaseAccessMode: recordDatabases.accessMode,
-        fromDatabaseCreatedByUserId: recordDatabases.createdByUserId,
-      })
-      .from(recordRelations)
-      .innerJoin(
-        records,
-        and(eq(records.id, recordRelations.fromRecordId), isNull(records.archivedAt)),
-      )
-      .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
-      .where(
-        and(
-          eq(recordRelations.companyId, companyId),
-          inArray(recordRelations.canonicalColumnId, reverseCanonicalIds),
-          inArray(recordRelations.toRecordId, [...recordIds]),
-        ),
-      )
-      .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt));
+  const rawTargets: RawEdgeTarget[] = [];
 
-    for (const row of rows) {
-      const mappedCols = reverseByCanonicalId.get(row.canonicalColumnId) ?? [];
-      if (mappedCols.length === 0) continue;
-      rawTargets.push({
-        sourceRecordId: row.toRecordId,
-        columnIds: mappedCols.map((c) => c.id),
-        targetId: row.fromRecordId,
-        targetRecordKey: row.fromRecordKey ?? null,
-        targetTitle: row.fromTitle,
-        targetDatabaseId: row.fromDatabaseId,
-        targetDatabasePath: row.fromDatabasePath,
-        targetDatabaseAccessMode: row.fromDatabaseAccessMode,
-        targetDatabaseCreatedByUserId: row.fromDatabaseCreatedByUserId ?? null,
-      });
-    }
+  for (const row of forwardRows) {
+    rawTargets.push({
+      sourceRecordId: row.fromRecordId,
+      columnIds: [row.canonicalColumnId],
+      targetId: row.toRecordId,
+      targetRecordKey: row.toRecordKey ?? null,
+      targetTitle: row.toTitle,
+      targetDatabaseId: row.toDatabaseId,
+      targetDatabasePath: row.toDatabasePath,
+      targetDatabaseAccessMode: row.toDatabaseAccessMode,
+      targetDatabaseCreatedByUserId: row.toDatabaseCreatedByUserId ?? null,
+    });
+  }
+
+  for (const row of reverseRows) {
+    const mappedCols = reverseByCanonicalId.get(row.canonicalColumnId) ?? [];
+    if (mappedCols.length === 0) continue;
+    rawTargets.push({
+      sourceRecordId: row.toRecordId,
+      columnIds: mappedCols.map((c) => c.id),
+      targetId: row.fromRecordId,
+      targetRecordKey: row.fromRecordKey ?? null,
+      targetTitle: row.fromTitle,
+      targetDatabaseId: row.fromDatabaseId,
+      targetDatabasePath: row.fromDatabasePath,
+      targetDatabaseAccessMode: row.fromDatabaseAccessMode,
+      targetDatabaseCreatedByUserId: row.fromDatabaseCreatedByUserId ?? null,
+    });
   }
 
   const unreadableDbIds = new Set<string>();
@@ -300,7 +300,11 @@ export async function hydrateCompanyRecordsInTx(params: {
   activeColumns?: readonly RecordColumnRow[];
   includeBody?: boolean;
   actor?: RecordServiceActor;
-  preloadedAttachments?: Awaited<ReturnType<typeof loadHydratedAttachmentsForRecordsInTx>>;
+  preloadedAttachments?:
+    | Awaited<ReturnType<typeof loadHydratedAttachmentsForRecordsInTx>>
+    | Promise<Awaited<ReturnType<typeof loadHydratedAttachmentsForRecordsInTx>>>;
+  skipIssueCount?: boolean;
+  skipDocMeta?: boolean;
 }): Promise<CompanyRecord[]> {
   const {
     tx,
@@ -310,45 +314,51 @@ export async function hydrateCompanyRecordsInTx(params: {
     includeBody = false,
     actor,
     preloadedAttachments,
+    skipIssueCount = false,
+    skipDocMeta = false,
   } = params;
   if (recordRows.length === 0) return [];
 
   const activeColumns =
     params.activeColumns ?? (await loadActiveColumnsForDatabase(tx, companyId, database.id));
   const recordIds = recordRows.map((r) => r.id);
-  const documentIds = recordRows
-    .map((r) => r.documentId)
-    .filter((id): id is string => Boolean(id));
-  const issueReadCond = actor
-    ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
-    : undefined;
+  const documentIds = skipDocMeta
+    ? []
+    : recordRows.map((r) => r.documentId).filter((id): id is string => Boolean(id));
 
   const [relationsByRecordId, attachmentsResult, issueCountRows, docRows] = await Promise.all([
     loadHydratedRelationsForRecords({ tx, companyId, recordIds, activeColumns, actor }),
     preloadedAttachments
       ? Promise.resolve(preloadedAttachments)
       : loadHydratedAttachmentsForRecordsInTx({ tx, companyId, recordRows, activeColumns }),
-    tx
-      .select({
-        recordId: recordIssueLinks.recordId,
-        cnt: sql<number>`count(*)::int`,
-      })
-      .from(recordIssueLinks)
-      .innerJoin(
-        issues,
-        and(
-          eq(issues.id, recordIssueLinks.issueId),
-          isNull(issues.hiddenAt),
-          ...(issueReadCond ? [issueReadCond] : []),
-        ),
-      )
-      .where(
-        and(
-          eq(recordIssueLinks.companyId, companyId),
-          inArray(recordIssueLinks.recordId, recordIds),
-        ),
-      )
-      .groupBy(recordIssueLinks.recordId),
+    skipIssueCount
+      ? Promise.resolve([])
+      : (async () => {
+          const issueReadCond = actor
+            ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
+            : undefined;
+          return tx
+            .select({
+              recordId: recordIssueLinks.recordId,
+              cnt: sql<number>`count(*)::int`,
+            })
+            .from(recordIssueLinks)
+            .innerJoin(
+              issues,
+              and(
+                eq(issues.id, recordIssueLinks.issueId),
+                isNull(issues.hiddenAt),
+                ...(issueReadCond ? [issueReadCond] : []),
+              ),
+            )
+            .where(
+              and(
+                eq(recordIssueLinks.companyId, companyId),
+                inArray(recordIssueLinks.recordId, recordIds),
+              ),
+            )
+            .groupBy(recordIssueLinks.recordId);
+        })(),
     documentIds.length > 0
       ? tx
           .select({
@@ -440,26 +450,75 @@ export async function hydrateCompanyRecordDetailInTx(params: {
     activeColumns,
   });
 
-  const [hydratedBase, attachmentsResult, permRows, issueReadCond] = await Promise.all([
-    attachmentsPromise.then((preloadedAttachments) =>
-      hydrateCompanyRecordsInTx({
-        tx,
-        companyId,
-        database,
-        recordRows: [recordRow],
-        activeColumns,
-        includeBody: false,
-        actor,
-        preloadedAttachments,
-      }).then((items) => items[0]!),
-    ),
+  const [hydratedBase, attachmentsResult, permRows, documentSummary, issueRows] = await Promise.all([
+    hydrateCompanyRecordsInTx({
+      tx,
+      companyId,
+      database,
+      recordRows: [recordRow],
+      activeColumns,
+      includeBody: false,
+      actor,
+      preloadedAttachments: attachmentsPromise,
+      skipIssueCount: true,
+      skipDocMeta: true,
+    }).then((items) => items[0]!),
     attachmentsPromise,
     database.accessMode
       ? loadDatabasePermissionRows(tx, companyId, database.id)
       : Promise.resolve(undefined),
-    actor
-      ? issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
-      : Promise.resolve(undefined),
+    recordRow.documentId
+      ? tx
+          .select({
+            id: documents.id,
+            format: documents.format,
+            latestBody: documents.latestBody,
+            latestRevisionId: documents.latestRevisionId,
+            latestRevisionNumber: documents.latestRevisionNumber,
+            updatedAt: documents.updatedAt,
+            updatedByUserId: documents.updatedByUserId,
+            updatedByAgentId: documents.updatedByAgentId,
+          })
+          .from(documents)
+          .where(and(eq(documents.companyId, companyId), eq(documents.id, recordRow.documentId)))
+          .limit(1)
+          .then(([docRow]) => (docRow ? mapDocumentSummary(docRow) : null))
+      : Promise.resolve<RecordDocumentSummary | null>(null),
+    (async () => {
+      const issueReadCond = actor
+        ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
+        : undefined;
+      return tx
+        .select({
+          linkId: recordIssueLinks.id,
+          issueId: issues.id,
+          identifier: issues.identifier,
+          title: issues.title,
+          status: issues.status,
+          priority: issues.priority,
+          assigneeAgentId: issues.assigneeAgentId,
+          assigneeUserId: issues.assigneeUserId,
+          relationship: recordIssueLinks.relationship,
+          note: recordIssueLinks.note,
+          createdAt: recordIssueLinks.createdAt,
+        })
+        .from(recordIssueLinks)
+        .innerJoin(
+          issues,
+          and(
+            eq(issues.id, recordIssueLinks.issueId),
+            isNull(issues.hiddenAt),
+            ...(issueReadCond ? [issueReadCond] : []),
+          ),
+        )
+        .where(
+          and(
+            eq(recordIssueLinks.companyId, companyId),
+            eq(recordIssueLinks.recordId, recordRow.id),
+          ),
+        )
+        .orderBy(asc(recordIssueLinks.createdAt));
+    })(),
   ]);
 
   const effectivePermissions =
@@ -473,59 +532,6 @@ export async function hydrateCompanyRecordDetailInTx(params: {
           permRows,
         )
       : undefined;
-
-  let documentSummary: RecordDocumentSummary | null = null;
-  if (recordRow.documentId) {
-    const [docRow] = await tx
-      .select({
-        id: documents.id,
-        format: documents.format,
-        latestBody: documents.latestBody,
-        latestRevisionId: documents.latestRevisionId,
-        latestRevisionNumber: documents.latestRevisionNumber,
-        updatedAt: documents.updatedAt,
-        updatedByUserId: documents.updatedByUserId,
-        updatedByAgentId: documents.updatedByAgentId,
-      })
-      .from(documents)
-      .where(and(eq(documents.companyId, companyId), eq(documents.id, recordRow.documentId)))
-      .limit(1);
-
-    if (docRow) {
-      documentSummary = mapDocumentSummary(docRow);
-    }
-  }
-
-  const issueRows = await tx
-    .select({
-      linkId: recordIssueLinks.id,
-      issueId: issues.id,
-      identifier: issues.identifier,
-      title: issues.title,
-      status: issues.status,
-      priority: issues.priority,
-      assigneeAgentId: issues.assigneeAgentId,
-      assigneeUserId: issues.assigneeUserId,
-      relationship: recordIssueLinks.relationship,
-      note: recordIssueLinks.note,
-      createdAt: recordIssueLinks.createdAt,
-    })
-    .from(recordIssueLinks)
-    .innerJoin(
-      issues,
-      and(
-        eq(issues.id, recordIssueLinks.issueId),
-        isNull(issues.hiddenAt),
-        ...(issueReadCond ? [issueReadCond] : []),
-      ),
-    )
-    .where(
-      and(
-        eq(recordIssueLinks.companyId, companyId),
-        eq(recordIssueLinks.recordId, recordRow.id),
-      ),
-    )
-    .orderBy(asc(recordIssueLinks.createdAt));
 
   const linkedIssues: RecordLinkedIssueSummary[] = issueRows.map((row) => ({
     linkId: row.linkId,
