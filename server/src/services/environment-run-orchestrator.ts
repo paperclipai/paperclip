@@ -598,7 +598,6 @@ export function environmentRunOrchestrator(
    * target spec that the adapter needs to run.
    */
   async function realizeForRun(input: {
-    /** The placement check already described the task of this lease. */
     taskDescribed?: boolean;
     environment: Environment;
     lease: EnvironmentLease;

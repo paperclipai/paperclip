@@ -226,31 +226,27 @@ function setSandboxExecSpanFailure(
 
 type RunnerTask = NonNullable<Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>["runnerTask"]>;
 
-/**
- * A new task is admitted only by its description and may refuse every earlier
- * operation. So the first other request sends one `describe` before it, and the
- * next caller that asks for the description gets that answer. Pass `described`
- * for a task that does not need this: one that already ran, or was described.
- */
 export function describeNewTaskFirst(task: RunnerTask, described: boolean): RunnerTask {
-  let admitted: Promise<unknown> | true | undefined = described || undefined;
+  let admitted = described;
+  let pending: Promise<unknown> | undefined;
   let unread: { result: unknown } | undefined;
+  let joined = false;
+  const describeTask = (context: Parameters<RunnerTask>[1]) => pending ??= task({ kind: "describe" }, context)
+    .then(result => { admitted = true; return result; })
+    .finally(() => { pending = undefined; });
   return async (operation, context) => {
     const { kind } = operation as { kind?: unknown };
     if (kind === "describe") {
-      if (admitted !== true && admitted) await admitted;
       const answer = unread;
       unread = undefined;
-      if (answer) return answer.result;
-      const result = await task(operation, context);
-      admitted = true;
-      return result;
+      joined = pending !== undefined;
+      return answer ? answer.result : await describeTask(context);
     }
-    // A task that was never admitted has nothing to stop.
-    if (admitted !== true && kind !== "stop") {
-      admitted ??= task({ kind: "describe" }, context?.executionContext ? { executionContext: context.executionContext } : undefined)
-        .then(result => { unread = { result }; admitted = true; }, error => { admitted = undefined; throw error; });
-      await admitted;
+    if (!admitted && kind !== "stop") {
+      const shared = pending !== undefined;
+      if (!shared) joined = false;
+      const result = await describeTask(context?.executionContext ? { executionContext: context.executionContext } : undefined);
+      if (!shared && !joined) unread = { result };
     }
     return task(operation, context);
   };
@@ -271,7 +267,6 @@ export async function resolveEnvironmentExecutionTarget(input: {
   environmentRuntime?: EnvironmentRuntimeService | null;
   /** Pre-verified result of `environmentRuntime.supportsTasks({ lease })` from the caller. */
   supportsTasks?: boolean;
-  /** The caller already described the task of this lease. */
   taskDescribed?: boolean;
   signal?: AbortSignal;
   // The startup tracer for the provider-exec span. Defaults to the endpoint-

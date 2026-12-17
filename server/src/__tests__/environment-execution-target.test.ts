@@ -116,7 +116,6 @@ describe("resolveEnvironmentExecutionTarget", () => {
     expect(task).toHaveBeenCalledWith({ companyId: "company", leaseId: "lease", operation: { kind: "stop" }, expectedTaskId: "physical-task" });
   });
 
-  // A new task is admitted by its description and may refuse every earlier operation.
   it.each([
     { task: "new", metadata: {}, asked: ["read_state", "status"], sent: ["describe", "read_state", "status"] },
     { task: "new", metadata: {}, asked: ["read_state", "describe", "describe"], sent: ["describe", "read_state", "describe"] },
@@ -124,7 +123,6 @@ describe("resolveEnvironmentExecutionTarget", () => {
     { task: "new", metadata: {}, asked: ["stop"], sent: ["stop"] },
     { task: "already described", metadata: {}, taskDescribed: true, asked: ["read_state"], sent: ["read_state"] },
     { task: "kept", metadata: { runnerTaskReused: true }, asked: ["read_state"], sent: ["read_state"] },
-    // Describing a task that already ran could replace it.
     { task: "already started", metadata: { runnerTaskDispatched: true }, asked: ["read_state"], sent: ["read_state"] },
     { task: "stopped", metadata: { runnerTaskDispatched: false, runnerTaskExecutionStopped: true }, asked: ["read_state"], sent: ["read_state"] },
   ])("sends $sent for $asked to a task that is $task", async ({ metadata, taskDescribed, asked, sent }) => {
@@ -157,6 +155,21 @@ describe("resolveEnvironmentExecutionTarget", () => {
     await expect(task({ kind: "status" })).rejects.toThrow("not ready");
     await Promise.all([task({ kind: "status" }), task({ kind: "status" })]);
     expect(operations).toEqual(["describe", "describe", "status", "status"]);
+  });
+
+  it.each([["describe", "status"], ["describe", "describe"], ["status", "describe"]])("shares one description between parallel %s and %s requests", async (...kinds) => {
+    const operations: string[] = [];
+    const task = describeNewTaskFirst(async operation => {
+      const { kind } = operation as { kind: string };
+      operations.push(kind);
+      await Promise.resolve();
+      return { kind };
+    }, false);
+    expect(await Promise.all(kinds.map(kind => task({ kind })))).toEqual(kinds.map(kind => ({ kind })));
+    expect(operations).toEqual(["describe", ...kinds.filter(kind => kind !== "describe")]);
+    operations.length = 0;
+    await task({ kind: "describe" });
+    expect(operations).toEqual(["describe"]);
   });
 
   it("uses a bounded default cwd for sandbox targets when lease metadata omits remoteCwd", async () => {

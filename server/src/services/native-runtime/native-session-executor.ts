@@ -20594,7 +20594,6 @@ async function createRunnerdBackendWithinSessionClaim(
     return moved.exitCode === 0 && !moved.timedOut;
   };
 
-  /** Finds a restore that a restart cut off, before anything reads the sandbox state. */
   let interruptedStartBackup: VerifiedHarnessBackup | null = null;
   const interruptedStartAwaitsRestore = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteRuntimeRoot || !remoteSessionRoot || !remoteStateDirectory
@@ -20898,7 +20897,6 @@ async function createRunnerdBackendWithinSessionClaim(
                     );
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new warm runner from the saved state of the exited runner.\n");
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed") {
-                    // One decision: why the saved session must be restored here, or null to continue in place.
                     let restoreReason: "start_interrupted" | "state_absent" | null = null;
                     if (await interruptedStartAwaitsRestore()) {
                       await input.onLog?.("stdout", "[paperclip-runner] The interrupted start never started its runner; restoring the saved session.\n");

@@ -3,12 +3,6 @@ import { readFile } from "node:fs/promises";
 import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 
-/**
- * Without lease reuse, a run restores its saved session into its own new
- * sandbox. A restart before or during that restore hands the same run that
- * sandbox back as resumed, so the restore is still due. Only the same run's
- * bootstrap claim proves it.
- */
 export function interruptedStartCanAwaitRestore(input: {
   acquisitionOutcome: "created" | "resumed" | "replacement" | null;
   restartClaim: { kind: string; runId: string } | null | undefined;
@@ -19,11 +13,6 @@ export function interruptedStartCanAwaitRestore(input: {
     && input.restartClaim?.kind === "bootstrap_incomplete" && input.restartClaim.runId === input.runId;
 }
 
-/**
- * Reads what a cut-off restore left in the sandbox: nothing, or only runner
- * files that are the backup's own. Returns null when anything else is there.
- * The runner directory is restored first, so half a restore can look complete.
- */
 export async function readInterruptedRestore(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">;
   remoteRuntimeRoot: string;
@@ -31,9 +20,6 @@ export async function readInterruptedRestore(input: {
   remoteStateDirectory: string;
   backupRoot: string;
 }): Promise<"absent" | "partial_backup" | null> {
-  // `set -e` ignores a failed check before the last `&&`, so each group exits by itself.
-  // Prints "absent", or the size, digest and path of each runner file. The
-  // child launcher creates the diagnostics directory before its marker.
   const probe = await input.runner.execute({
     command: "sh",
     args: ["-c",
@@ -56,7 +42,6 @@ export async function readInterruptedRestore(input: {
     const [size, digest, path] = /^(\d+) ([0-9a-f]{64}) (.+)$/.exec(line)?.slice(1) ?? [];
     const name = path && posix.dirname(path) === input.remoteStateDirectory ? posix.basename(path) : null;
     const saved = name ? await readFile(resolve(input.backupRoot, "runner", name)).catch(() => null) : null;
-    // A copy that stopped midway holds the first part of the saved file.
     if (!saved || Number(size) > saved.length
       || createHash("sha256").update(saved.subarray(0, Number(size))).digest("hex") !== digest) return null;
   }
