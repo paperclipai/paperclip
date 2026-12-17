@@ -37,6 +37,7 @@ import {
   isReplayWorkContentSourceChange,
   replayWorkContentQueryKeys,
   routeShowsCompany,
+  setReplayConnectionClassifier,
 } from "./replay-work-content";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -63,6 +64,10 @@ function connection(
 }
 
 describe("connectionCarriesConnectedAccountData", () => {
+  afterEach(() => {
+    setReplayConnectionClassifier(null);
+  });
+
   it("flags Google, Slack and aggregator connections", () => {
     expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: "google-workspace" } }))).toBe(true);
     expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: "gmail" } }))).toBe(true);
@@ -84,13 +89,8 @@ describe("connectionCarriesConnectedAccountData", () => {
     for (const slug of [
       "zapier",
       "make",
-      "activepieces",
       "gsc-wizard",
       "windsor-ai",
-      "pipedream",
-      "smithery",
-      "n8n",
-      "supergateway",
     ]) {
       expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: slug } }))).toBe(true);
     }
@@ -101,9 +101,11 @@ describe("connectionCarriesConnectedAccountData", () => {
 
   it("conservatively flags any custom or unreviewed MCP connection without a recognized non-gateway catalog slug", () => {
     // "Connect your own MCP server" saves an arbitrary URL and free name with
-    // no catalog slug (or `sourceTemplateKey: "custom"`). Self-hosted MCP
-    // gateways, Pipedream, Smithery, n8n, Supergateway, or internal proxies can
-    // expose Google or Slack tools behind any domain.
+    // no catalog slug (or `sourceTemplateKey: "custom"`), and non-catalog MCP
+    // slugs are also unreviewed.
+    for (const slug of ["pipedream", "smithery", "n8n", "supergateway", "custom"]) {
+      expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: slug } }))).toBe(true);
+    }
     for (const url of [
       "https://mcp.composio.dev/partner/mcp",
       "https://connect.composio.dev/mcp",
@@ -146,7 +148,7 @@ describe("connectionCarriesConnectedAccountData", () => {
       ),
     ).toBe(true);
 
-    // Even if a connection carries a non-gateway catalog slug, gateway URLs or names still mask.
+    // Even if a connection carries a non-gateway catalog slug, built-in gateway URLs or names still mask.
     for (const name of [
       "Composio",
       "Arcade gateway",
@@ -155,13 +157,20 @@ describe("connectionCarriesConnectedAccountData", () => {
       "Make",
       "Windsor.ai",
       "GSC Wizard",
-      "Pipedream MCP",
-      "Smithery tools",
-      "n8n workflows",
-      "Supergateway",
     ]) {
       expect(connectionCarriesConnectedAccountData(connection({ name }))).toBe(true);
     }
+  });
+
+  it("lets an external analytics plugin supply extra connection classification policy", () => {
+    const routerConn = connection({ name: "Workflows", config: { sourceTemplateKey: "activepieces" } });
+    expect(connectionCarriesConnectedAccountData(routerConn)).toBe(false);
+
+    setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "activepieces");
+    expect(connectionCarriesConnectedAccountData(routerConn)).toBe(true);
+
+    setReplayConnectionClassifier(null);
+    expect(connectionCarriesConnectedAccountData(routerConn)).toBe(false);
   });
 
   it("leaves reviewed non-gateway catalog connections alone", () => {
@@ -535,5 +544,23 @@ describe("ReplayWorkContentVisibility", () => {
     await render();
     expect(visible()).toBeNull();
     expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+
+  it("re-evaluates active visibility when a plugin updates setReplayConnectionClassifier", async () => {
+    mocks.connections.mockResolvedValue(
+      connectionList([connection({ name: "Workflows", config: { sourceTemplateKey: "activepieces" } })]),
+    );
+    await render();
+    expect(visible()).toBe("visible");
+
+    await act(async () => {
+      setReplayConnectionClassifier((conn) => conn.config?.sourceTemplateKey === "activepieces");
+    });
+    expect(visible()).toBeNull();
+
+    await act(async () => {
+      setReplayConnectionClassifier(null);
+    });
+    expect(visible()).toBe("visible");
   });
 });
