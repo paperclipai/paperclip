@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   HUMAN_COMPANY_MEMBERSHIP_ROLE_LABELS,
@@ -39,6 +39,24 @@ import { describeError } from "@/api/errors";
 const reassignmentIssueStatuses = "backlog,todo,in_progress,in_review,blocked,failed,timed_out";
 type EditableMemberStatus = "pending" | "active" | "suspended";
 
+function LegacyMembersHeaderFallback({
+  onActivate,
+  cloudInviteUrl,
+}: {
+  onActivate: () => void;
+  cloudInviteUrl: string | null;
+}) {
+  useEffect(() => {
+    onActivate();
+  }, [onActivate]);
+  if (!cloudInviteUrl) return null;
+  return (
+    <Button asChild>
+      <a href={cloudInviteUrl}><UserPlus />Invite people</a>
+    </Button>
+  );
+}
+
 export function CompanyAccess() {
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -55,10 +73,16 @@ export function CompanyAccess() {
   const membersHeaderActionError = membersHeaderSlotsResult?.errorMessage ?? null;
   const hasPluginMembersHeaderAction =
     !membersHeaderActionError && membersHeaderActionSlots.length > 0;
+  const [membersHeaderFallbackActive, setMembersHeaderFallbackActive] = useState(false);
+  const activateMembersHeaderFallback = useCallback(() => setMembersHeaderFallbackActive(true), []);
   const cloudStacksQuery = useQuery({
     queryKey: queryKeys.cloud.stacks,
     queryFn: () => cloudApi.listStacks(),
-    enabled: Boolean(cloud && selectedCompanyId && !hasPluginMembersHeaderAction),
+    enabled: Boolean(
+      cloud &&
+      selectedCompanyId &&
+      (!hasPluginMembersHeaderAction || membersHeaderFallbackActive),
+    ),
     staleTime: 30_000,
   });
   const cloudStacksView = useQueryView(cloudStacksQuery);
@@ -305,7 +329,7 @@ export function CompanyAccess() {
         </div>
         {hasPluginMembersHeaderAction ? (
           <div className="flex flex-wrap items-center gap-2">
-            {membersHeaderActionSlots.map((slot) => (
+            {membersHeaderActionSlots.map((slot, index) => (
               <PluginSlotMount
                 key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
                 slot={slot}
@@ -313,7 +337,14 @@ export function CompanyAccess() {
                   companyId: selectedCompanyId,
                   companyPrefix: selectedCompany?.issuePrefix ?? null,
                 }}
-                fallback={null}
+                fallback={
+                  index === 0 ? (
+                    <LegacyMembersHeaderFallback
+                      onActivate={activateMembersHeaderFallback}
+                      cloudInviteUrl={cloudInviteUrl}
+                    />
+                  ) : null
+                }
               />
             ))}
           </div>

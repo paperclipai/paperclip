@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   BookOpen,
@@ -117,6 +117,19 @@ function MenuAction({
   );
 }
 
+function LegacySlotFallback({
+  onActivate,
+  children,
+}: {
+  onActivate: () => void;
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    onActivate();
+  }, [onActivate]);
+  return <>{children}</>;
+}
+
 export function SidebarAccountMenu({
   deploymentMode,
   open: controlledOpen,
@@ -144,24 +157,33 @@ export function SidebarAccountMenu({
   const accountMenuActionError = accountMenuActionSlotsResult?.errorMessage ?? null;
   const hasPluginFooterAction = !footerActionError && footerActionSlots.length > 0;
   const hasPluginAccountMenuAction = !accountMenuActionError && accountMenuActionSlots.length > 0;
+  const [footerFallbackActive, setFooterFallbackActive] = useState(false);
+  const [accountMenuFallbackActive, setAccountMenuFallbackActive] = useState(false);
+  const activateFooterFallback = useCallback(() => setFooterFallbackActive(true), []);
+  const activateAccountMenuFallback = useCallback(() => setAccountMenuFallbackActive(true), []);
   // On Cloud the shortcut exists only for the current stack's owner/admin and
   // only once the stack metadata is known; the in-app Invites tab is never a
   // fallback there because it drives a different invitation flow.
   const { inviteUrl: cloudInviteUrl, slackFeedback } = useCloudSidebarLinks(cloud, {
-    enabled: !hasPluginFooterAction || !hasPluginAccountMenuAction,
+    enabled:
+      !hasPluginFooterAction ||
+      !hasPluginAccountMenuAction ||
+      footerFallbackActive ||
+      accountMenuFallbackActive,
   });
   // Self-hosted invites need the `users:invite` grant. Offer the shortcut only
   // to boards with role-default access (company owner/admin/operator,
   // instance admins, local boards). The server checks the actual grants.
   const canInviteMembers = useCanInviteCompanyMembers(!isCloud);
-  const inviteHref = isCloud
-    ? (hasPluginAccountMenuAction ? null : cloudInviteUrl)
+  const legacyInviteHref = isCloud
+    ? cloudInviteUrl
     : canInviteMembers ? INVITES_PATH : null;
-  const showInvite =
+  const canShowLegacyInvite =
     hiddenSettingsLoaded &&
-    inviteHref !== null &&
+    legacyInviteHref !== null &&
     !hidesCompanyPage(hiddenSettings, "company.members") &&
     !hidesCompanyPage(hiddenSettings, "company.invites");
+  const showStandaloneInvite = !hasPluginAccountMenuAction && canShowLegacyInvite;
   const [internalOpen, setInternalOpen] = useState(false);
   const { isMobile, setSidebarOpen } = useSidebar();
   const open = controlledOpen ?? internalOpen;
@@ -259,7 +281,7 @@ export function SidebarAccountMenu({
                 onClick={closeNavigationChrome}
               />
               {hasPluginAccountMenuAction &&
-                accountMenuActionSlots.map((slot) => (
+                accountMenuActionSlots.map((slot, index) => (
                   <PluginSlotMount
                     key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
                     slot={slot}
@@ -273,14 +295,28 @@ export function SidebarAccountMenu({
                         onNavigate: closeNavigationChrome,
                       },
                     }}
-                    fallback={null}
+                    fallback={
+                      index === 0 ? (
+                        <LegacySlotFallback onActivate={activateAccountMenuFallback}>
+                          {canShowLegacyInvite && legacyInviteHref ? (
+                            <MenuAction
+                              label="Invite"
+                              icon={UserPlus}
+                              href={legacyInviteHref}
+                              topLevel={isCloud}
+                              onClick={closeNavigationChrome}
+                            />
+                          ) : null}
+                        </LegacySlotFallback>
+                      ) : null
+                    }
                   />
                 ))}
-              {showInvite && inviteHref ? (
+              {showStandaloneInvite && legacyInviteHref ? (
                 <MenuAction
                   label="Invite"
                   icon={UserPlus}
-                  href={inviteHref}
+                  href={legacyInviteHref}
                   topLevel={isCloud}
                   onClick={closeNavigationChrome}
                 />
@@ -316,7 +352,7 @@ export function SidebarAccountMenu({
           </FlyoutContent>
         </Popover>
         {hasPluginFooterAction ? (
-          footerActionSlots.map((slot) => (
+          footerActionSlots.map((slot, index) => (
             <PluginSlotMount
               key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
               slot={slot}
@@ -327,7 +363,15 @@ export function SidebarAccountMenu({
               componentProps={{
                 sidebarFooterAction: { variant: "sidebar" },
               }}
-              fallback={null}
+              fallback={
+                index === 0 ? (
+                  <LegacySlotFallback onActivate={activateFooterFallback}>
+                    {slackFeedback ? (
+                      <SidebarSlackFeedback feedback={slackFeedback} className="hover:bg-sidebar-accent" />
+                    ) : null}
+                  </LegacySlotFallback>
+                ) : null
+              }
             />
           ))
         ) : slackFeedback ? (
