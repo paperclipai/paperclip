@@ -6356,7 +6356,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         );
         // Reuse the barrier's last observation. Diagnostic reads must not
         // extend the close deadline or depend on a now-unreachable remote root.
-        const state = lastSuspensionState as Record<string, unknown> | null;
+        let state = lastSuspensionState as Record<string, unknown> | null;
+        if (lostLocalRunner) {
+          // The barrier was skipped, so nothing read this Runner's saved state. It is a local file.
+          const read = await closeStepWithin(timings, "lateProofRead", () => this.#readDurableRunnerState().catch(() => null),
+            Math.min(closeDeadline, Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS));
+          if (read.answered) state = read.value;
+        }
         suspensionState = {
           commandStatus: command?.status ?? null,
           runnerLifecycle: state !== null && [
@@ -6369,6 +6375,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#diagnostic(
           `runner did not prove durable suspension before checkpoint: ${JSON.stringify({
             ...suspensionState, providerDrained, proofWindowEnd, connections: this.#core.activeRunnerConnectionCount(),
+            // A Runner that ended on its own explains a suspend nobody answered.
+            runnerExited: this.#evidence.runnerExited, runnerExitCode: this.#evidence.runnerExitCode, runnerSignal: this.#evidence.runnerSignal,
+            failureCode: /^[a-z]+(?:_[a-z0-9]+)+(?=:|$)/.exec(this.#failure?.message ?? "")?.[0] ?? null,
+            runnerNotes: Array.isArray(state?.diagnostics) ? state.diagnostics.slice(-4) : [],
             timings: { ...timings, totalMs: Date.now() - closeStartedAt },
           })}`,
         );
