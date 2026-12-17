@@ -82,7 +82,6 @@ import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@pa
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
   createPluginRunnerTaskOwner,
-  pluginRunnerHarnessSupportsReleaseResume,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
@@ -262,6 +261,7 @@ import {
   createNativeSessionBackend,
   createRunnerdCodexTransport,
   executeNativeSession,
+  runnerProviderSupportsHostParking,
   applyNativeSessionGoalControl,
   inspectStagedRunAttachment,
   inspectReconcilableSuspendReceiptState,
@@ -12886,12 +12886,12 @@ async function executePaperclipNativeSessionAttempt(
             NATIVE_WARM_CHECKPOINT_MAX_BYTES, "native_session_supervisor_checkpoint_too_large").toString("utf8"))).processConfigDigest),
       }) ?? undefined;
       if (remoteWarmRecovery) {
-        const executionHarness = input.execution.provider.kind === "acpx"
-          ? input.execution.provider.agent
-          : input.execution.provider.kind;
         const releasedSource = portableSource?.identity
           ?? (pluginTaskDescription?.releaseResumeVersion === 1
-            && pluginRunnerHarnessSupportsReleaseResume(executionHarness)
+            && runnerProviderSupportsHostParking({
+              provider: input.execution.provider,
+              driverKind: input.execution.session.driverKind,
+            })
             ? releasedDurableIdentity(identity)
             : undefined);
         remoteWarmRecovery.releasedSource = releasedSource;
@@ -19770,7 +19770,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runId: prior.runId, normalizedSessionId: prior.normalizedSessionId,
         turnId: prior.turnId ?? "", itemId: prior.itemId ?? "",
       } : undefined), projectAuthCheckVersion: description.projectAuthCheckVersion, task: pluginTask, projectIds: remoteTarget.runnerTaskProjectIds ?? [],
-      harness, resumeFrom, priorIdentity: prior ? {
+      harness, acpxProfile: provider.kind === "acpx" ? provider.profile : undefined, resumeFrom, priorIdentity: prior ? {
         runnerInstanceId: prior.runnerInstanceId, environmentLeaseId: prior.environmentLeaseId,
         runId: prior.runId, normalizedSessionId: prior.normalizedSessionId,
         turnId: typeof prior.turnId === "string" ? prior.turnId : "",

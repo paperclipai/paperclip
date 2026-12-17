@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
-import { runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
+import { QUALIFIED_ACPX_PROFILES, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
 import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from "./plugin-runner-task.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
@@ -1503,6 +1503,23 @@ describe("plugin task configured environment", () => {
       });
       expect(owner.driver.releaseResume, harness).toBeDefined();
     }
+    const driftedClaudeProfile = {
+      ...QUALIFIED_ACPX_PROFILES.claude,
+      commandDigest: `sha256:${"0".repeat(64)}`,
+    };
+    const driftedOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "claude",
+      acpxProfile: driftedClaudeProfile,
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(driftedOwner.driver.releaseResume).toBeUndefined();
+    await expect(driftedOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
     for (const harness of ["antigravity", "copilot", "grok", "cursor", "kimi", "pi"]) {
       const owner = createPluginRunnerTaskOwner({
         taskId: "task",
