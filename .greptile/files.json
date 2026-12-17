@@ -21,6 +21,10 @@
       "description": "Module ownership, justification of shared contract changes, delivery scope, and verification across affected consumers."
     },
     {
+      "path": "rules/prefer-plugins-over-core.mdc",
+      "description": "Default to plugins instead of Core for deployment-specific, hosted-only, vendor-specific, or optional integrations, adding only minimal generic host contracts to Core when needed."
+    },
+    {
       "path": "rules/feature-map-scope.mdc",
       "description": "Limit feature-map additions to substantial new user capabilities; avoid minor-update churn and keep factual corrections minimal.",
       "scope": [
