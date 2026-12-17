@@ -103,3 +103,31 @@ describe("Google Antigravity lifecycle", () => {
     expect(resolveHeartbeatNativeLifecyclePolicy({ ...antigravity, ...change })).toEqual(expected);
   });
 });
+
+describe("PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS default override", () => {
+  it("applies the stack env default when no explicit idleTimeoutMs is set and keeps explicit values authoritative", () => {
+    const previous = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = "600000";
+    try {
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: "warm",
+        agentIdleTimeoutMs: undefined,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 600_000 });
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: undefined,
+        agentIdleTimeoutMs: undefined,
+        localTarget: true,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 600_000 });
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: "warm",
+        agentIdleTimeoutMs: 120_000,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 120_000 });
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+      else process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = previous;
+    }
+  });
+});
