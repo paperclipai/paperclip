@@ -517,6 +517,10 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).not.toHaveBeenCalled();
 
+    render({ tasks: tasks(4), navigationKey: "/ACME/decisions" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
     render({ tasks: tasks(4), navigationKey: "/ACME/issues?view=mine" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
@@ -536,8 +540,6 @@ describe("useRecentTaskOpenWarmup", () => {
       "/ACME/chats/agent-1",
       "/dashboard",
       "/ACME/dashboard/live",
-      "/decisions",
-      "/ACME/decisions/queues/approvals",
     ]) {
       expect(isTaskFocusedWarmupRoute(path), path).toBe(true);
     }
@@ -545,6 +547,8 @@ describe("useRecentTaskOpenWarmup", () => {
     for (const path of [
       "/",
       "/ACME",
+      "/decisions",
+      "/ACME/decisions/queues/approvals",
       "/agents/agent-1/permissions",
       "/ACME/agents/agent-1/permissions",
       "/skills/skill-1",

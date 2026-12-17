@@ -33,8 +33,11 @@ export function promptInjectionPreventionRoutes(db: Db) {
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden();
     const choice = (await service.choices(companyId, userId)).find(c => c.id === req.query.connectionId);
     if (!choice) throw forbidden();
-    await aiConnectionService(db).selectPromptInjectionPrevention({ companyId, userId, connectionId: choice.id, grantId: choice.grantId });
-    res.json((await listOpenRouterModels()).map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") })));
+    const [, models] = await Promise.all([
+      aiConnectionService(db).selectPromptInjectionPrevention({ companyId, userId, connectionId: choice.id, grantId: choice.grantId }),
+      listOpenRouterModels(),
+    ]);
+    res.json(models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") })));
   });
   router.post("/companies/:companyId/prompt-injection-prevention/test", validate(z.object({}).strict()), async (req, res) => {
     const companyId = req.params.companyId as string;
