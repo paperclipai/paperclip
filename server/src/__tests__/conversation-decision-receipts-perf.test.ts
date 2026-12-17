@@ -1,4 +1,5 @@
-import { getTableName, sql } from "drizzle-orm";
+import { getTableName, sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import type { AttentionItem } from "@paperclipai/shared";
@@ -59,6 +60,7 @@ function makeMockDb(results: unknown[][]) {
   let callIndex = 0;
   const queriedTables: string[] = [];
   const executedTables: string[] = [];
+  const whereConditions: Array<{ table: string; condition: SQL | undefined }> = [];
   const nextResult = () => results[callIndex++] ?? [];
   const makeChain = () => {
     const chain: Record<string, unknown> = {};
@@ -74,7 +76,10 @@ function makeMockDb(results: unknown[][]) {
       return chain;
     };
     chain.innerJoin = pass;
-    chain.where = pass;
+    chain.where = (condition?: SQL) => {
+      whereConditions.push({ table: tableName, condition });
+      return chain;
+    };
     chain.orderBy = pass;
     chain.limit = pass;
     chain.then = (resolve: (value: unknown) => unknown, reject?: (err: unknown) => unknown) => {
@@ -89,6 +94,7 @@ function makeMockDb(results: unknown[][]) {
     } as unknown as Db,
     queriedTables,
     executedTables,
+    whereConditions,
   };
 }
 
@@ -231,7 +237,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     const unrelatedBacklog = Array.from({ length: 5_000 }, (_, i) => ({
       issueId: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
     }));
-    const { db, executedTables } = makeMockDb([
+    const { db, executedTables, whereConditions } = makeMockDb([
       unrelatedBacklog, // pending issue_thread_interactions from other chats/tasks
       [], // handoffTasks (none match this conversation)
       [], // directTasks (none match this conversation)
@@ -251,6 +257,21 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
       "issues",
     ]);
     expect(taskQuestionsMock).not.toHaveBeenCalled();
+
+    const pgDialect = new PgDialect();
+    const taskScopeWheres = whereConditions.filter(
+      (entry) => entry.table === "chat_task_handoffs" || entry.table === "issues",
+    );
+    expect(taskScopeWheres).toHaveLength(2);
+    for (const entry of taskScopeWheres) {
+      expect(entry.condition).toBeDefined();
+      const compiled = pgDialect.sqlToQuery(entry.condition!);
+      expect(compiled.sql).toMatch(/= any\(\$\d+::uuid\[\]\)/);
+      expect(compiled.params.length).toBeLessThan(20);
+      expect(
+        compiled.params.some((param) => Array.isArray(param) && param.length === 5_000),
+      ).toBe(true);
+    }
   });
 
   it("overlaps boundary comment lookup with issueReadSqlCondition in list() when conversation is preauthorized", async () => {
