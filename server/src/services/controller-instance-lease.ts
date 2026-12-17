@@ -19,15 +19,41 @@ export const CONTROLLER_LEASE_RENEW_MS = 30_000;
 export const CONTROLLER_LEASE_SELF_FENCE_MS = 60_000;
 /** A prover fences a boot only this long after the boot's last sign of life. */
 export const CONTROLLER_LEASE_FENCE_GRACE_MS = 30_000;
+
+const MAX_CONFIGURED_LEASE_MS = 24 * 60 * 60_000;
+
+function readPositiveMsEnv(name: string, fallback: number, minMs: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= minMs && parsed <= MAX_CONFIGURED_LEASE_MS ? parsed : fallback;
+}
+
+export function effectiveControllerLeaseTtlMs(): number {
+  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", CONTROLLER_LEASE_TTL_MS, 500);
+}
+
+export function effectiveControllerLeaseRenewMs(): number {
+  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", CONTROLLER_LEASE_RENEW_MS, 250);
+}
+
+export function effectiveControllerLeaseSelfFenceMs(): number {
+  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", CONTROLLER_LEASE_SELF_FENCE_MS, 500);
+}
+
+export function effectiveControllerLeaseFenceGraceMs(): number {
+  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_FENCE_GRACE_MS", CONTROLLER_LEASE_FENCE_GRACE_MS, 250);
+}
+
 /** A stamp counts as held work for a full lease, so a slow ownership write commits before the lease can lapse. */
-const STAMP_COMMIT_GRACE_MS = CONTROLLER_LEASE_TTL_MS;
+const effectiveStampCommitGraceMs = () => effectiveControllerLeaseTtlMs();
 /** A settle of other work re-checks holdings at most this often. */
-const SETTLE_RECHECK_MIN_MS = 5_000;
+const effectiveSettleRecheckMinMs = () => Math.min(5_000, effectiveControllerLeaseRenewMs());
 /** A renewal that has not answered within this bound counts as failed. */
 const RENEW_TIMEOUT_MS = 10_000;
 /** Server-side cancel for a renewal statement, below the client timeout. */
 export const RENEW_STATEMENT_TIMEOUT_MS = 8_000;
-const RETRY_MS = 5_000;
+const effectiveRetryMs = () => Math.min(5_000, effectiveControllerLeaseRenewMs());
 
 export type ControllerInstanceState = "live" | "grace" | "expired" | "fenced" | "stopped";
 /** "holding" saw an in-progress record held by this boot; "holding_stamp" held only for a recent stamp. */
@@ -35,6 +61,11 @@ type RenewResult = "holding" | "holding_stamp" | "idle" | "fenced";
 /** A stamp whose record no renewal has seen keeps the lease held until the server's tracked work next settles
  * (its write then committed or rolled back), and at most this long. */
 const UNOBSERVED_STAMP_CAP_MS = 10 * 60_000;
+const effectiveUnobservedStampCapMs = () => {
+  const overrideTtlMs = readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", -1, 500);
+  if (overrideTtlMs < 0) return UNOBSERVED_STAMP_CAP_MS;
+  return Math.min(UNOBSERVED_STAMP_CAP_MS, Math.max(overrideTtlMs * 2, 1_000));
+};
 
 type LeaseState = {
   onLost: (reason: "fenced" | "lease_lost") => void;
@@ -88,7 +119,10 @@ function holdsStampedWorkSql(bootId: string) {
       and lease_holder->>'token' = lease_owner and lease_holder->>'bootId' = ${bootId})
     or exists (select 1 from native_run_finalizations where controller_boot_id = ${bootId}
       and phase not in ('committed', 'terminal_failure', 'applied'))
-    or exists (select 1 from heartbeat_runs where status = 'running' and controller_boot_id::text = ${bootId}))`;
+    or exists (select 1 from heartbeat_runs where status = 'running' and controller_boot_id::text = ${bootId})
+    or exists (select 1 from company_skill_repository_snapshots where storage is null
+      and upload->'ownerStamp'->>'bootId' = ${bootId}
+      and (upload->>'expiresAt')::timestamptz > now()))`;
 }
 
 function validatedPeerMetadata(
@@ -120,7 +154,7 @@ function renewInDatabase(
     const peerMetadata = validatedPeerMetadata(peerMetadataOverride);
     const records = holdsStampedWorkSql(bootId);
     const holds = sql`(${stampedRecently} or ${records})`;
-    const expires = sql`now() + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval`;
+    const expires = sql`now() + ${`${effectiveControllerLeaseTtlMs()} milliseconds`}::interval`;
     // Its own connection: a busy main pool (request bursts at a traffic switch,
     // a replacement's startup pass) must not delay the proof that this boot is
     // alive. One statement per renewal, so an idle boot's last check stays a
@@ -182,7 +216,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   };
   state = current;
   const worker = coordinator.register(DELIVERY_QUEUES.controllerInstanceLease, {
-    retryMs: RETRY_MS,
+    retryMs: effectiveRetryMs(),
     runDuringDrain: true,
     run: () => tickControllerInstanceLease(),
     hasPending: async () => false,
@@ -206,7 +240,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     // All tracked work finished: any ownership write it made has committed or rolled back,
     // so the holdings query is authoritative from here on.
     current.unobservedStampSince = null;
-    if (current.active && !current.stopped && Date.now() - current.lastTickAt >= SETTLE_RECHECK_MIN_MS) worker.wake();
+    if (current.active && !current.stopped && Date.now() - current.lastTickAt >= effectiveSettleRecheckMinMs()) worker.wake();
   });
   current.unsubscribe = () => { unsubscribeStamp(); unsubscribeSettle(); };
   return {
@@ -220,8 +254,8 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
 
 function nextLeaseDeadline(current: LeaseState): number | null {
   if (current.stopped) return null;
-  if (current.failingSince !== null) return Date.now() + RETRY_MS;
-  return current.active ? Date.now() + CONTROLLER_LEASE_RENEW_MS : null;
+  if (current.failingSince !== null) return Date.now() + effectiveRetryMs();
+  return current.active ? Date.now() + effectiveControllerLeaseRenewMs() : null;
 }
 
 /** Renew while holding work; quiesce on failure; stop only if the failure outlasts the self-fence window with work held. */
@@ -232,8 +266,8 @@ export async function tickControllerInstanceLease(): Promise<void> {
   const stampSeqAtStart = current.stampSeq;
   current.lastTickAt = Date.now();
   // Held until a renewal sees the stamped record committed (or rolled back past the cap).
-  const stampedRecently = Date.now() - current.lastStampWallAt < STAMP_COMMIT_GRACE_MS
-    || (current.unobservedStampSince !== null && Date.now() - current.unobservedStampSince < UNOBSERVED_STAMP_CAP_MS);
+  const stampedRecently = Date.now() - current.lastStampWallAt < effectiveStampCommitGraceMs()
+    || (current.unobservedStampSince !== null && Date.now() - current.unobservedStampSince < effectiveUnobservedStampCapMs());
   let result: RenewResult | "failed";
   try { result = await withTimeout(current.renew(stampedRecently), RENEW_TIMEOUT_MS); } catch (error) {
     logger.warn({ err: error }, "controller instance lease renewal failed");
@@ -247,6 +281,9 @@ export async function tickControllerInstanceLease(): Promise<void> {
     // A held record does not show that every stamped write has committed: another stamp's
     // write may still be pending. Only the work-settled signal (or the cap) clears it.
     current.active = result !== "idle" || stampedDuringAttempt;
+    if (result === "idle" && !stampedDuringAttempt) {
+      current.unobservedStampSince = null;
+    }
     if (result === "idle" && stampedDuringAttempt) current.wake();
     setControllerLeaseQuiesce(false);
     return;
@@ -255,7 +292,7 @@ export async function tickControllerInstanceLease(): Promise<void> {
   setControllerLeaseQuiesce(true);
   if (result === "fenced") { current.stopped = true; current.onLost("fenced"); return; }
   current.failingSince ??= attemptStartedAt;
-  if (current.now() - current.failingSince >= CONTROLLER_LEASE_SELF_FENCE_MS && (current.active || stampedRecently)) {
+  if (current.now() - current.failingSince >= effectiveControllerLeaseSelfFenceMs() && (current.active || stampedRecently)) {
     current.stopped = true;
     current.onLost("lease_lost");
   }
@@ -281,13 +318,15 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
  */
 export async function proveControllerInstance(db: Db, bootId: string, touchedAt: Date | null,
   options: { readOnly?: boolean } = {}): Promise<ControllerInstanceState | null> {
+  const leaseTtlMs = effectiveControllerLeaseTtlMs();
+  const fenceGraceMs = effectiveControllerLeaseFenceGraceMs();
   const [row] = await db.select({
     fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
     stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
     live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
     pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
-      ${touchedAt?.toISOString() ?? null}::timestamptz + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval)
-      < now() - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`,
+      ${touchedAt?.toISOString() ?? null}::timestamptz + ${`${leaseTtlMs} milliseconds`}::interval)
+      < now() - ${`${fenceGraceMs} milliseconds`}::interval`,
   }).from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
   if (!row) return null;
   if (row.stopped) return "stopped";
@@ -303,8 +342,8 @@ export async function proveControllerInstance(db: Db, bootId: string, touchedAt:
   const [fenced] = await db.update(controllerInstances).set({ fencedAt: sql`now()`, fencedByEpoch: epoch })
     .where(and(eq(controllerInstances.bootId, bootId), isNull(controllerInstances.fencedAt), isNull(controllerInstances.stoppedAt),
       sql`greatest(${controllerInstances.leaseExpiresAt}, ${touchedAt.toISOString()}::timestamptz
-        + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval)
-        < now() - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`,
+        + ${`${leaseTtlMs} milliseconds`}::interval)
+        < now() - ${`${fenceGraceMs} milliseconds`}::interval`,
       sql`${controllerInstances.epoch} < ${epoch}`))
     .returning({ bootId: controllerInstances.bootId });
   if (fenced) return "fenced";

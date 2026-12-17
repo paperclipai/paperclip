@@ -4,15 +4,19 @@ import { isSkillPackageActive, touchSkillPackage, trimSkillPackageCache, withAct
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { hostname } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
-import { companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe } from "@paperclipai/db";
+import { companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe, type SkillPackageUpload } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
+import { currentControllerBootId, currentControllerProcessStamp } from "./controller-process-identity.js";
+import { proveControllerInstance } from "./controller-instance-lease.js";
+import { proveOwnerGone } from "./owner-proof.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
 import { deferAfterSkillVersionCacheLock, ensureSkillCacheDirectory, hasSkillVersionCacheLock, publishSkillDirectoryAtomically, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, MAX_SKILL_PACKAGE_BYTES, packageSha256,
@@ -790,6 +794,28 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     } catch {
     } finally { clearTimeout(timer); }
   }
+  async function isUploadOwnerDead(existingUpload: SkillPackageUpload | null | undefined): Promise<boolean> {
+    const owner = existingUpload?.ownerStamp;
+    if (!owner || !owner.bootId) return false;
+    if (owner.bootId === currentControllerBootId()) return false;
+    const localProof = await proveOwnerGone({
+      kind: "local",
+      scope: "skill_package_upload",
+      generation: null,
+      host: owner.host,
+      processSpace: owner.processSpace,
+      bootId: owner.bootId,
+      pid: owner.pid,
+      processStartedAt: owner.processStartedAt,
+      processGroupId: null,
+      touchedAt: existingUpload.claimedAt ?? null,
+    });
+    if (localProof.verdict === "gone") return true;
+    const touchedAtMs = existingUpload.claimedAt ? Date.parse(existingUpload.claimedAt) : Number.NaN;
+    const touchedAt = Number.isFinite(touchedAtMs) ? new Date(touchedAtMs) : null;
+    const leaseState = await proveControllerInstance(db, owner.bootId, touchedAt);
+    return leaseState === "stopped" || leaseState === "fenced" || leaseState === "expired";
+  }
   async function prepare(companyId: string, files: CompanySkillVersionFileInventoryEntry[], migrateLegacy = false, cancellation?: AbortSignal, restore?: SkillPackageRestoreRecipe): Promise<string> {
     cancellation?.throwIfAborted();
     const manifest = skillPackageManifest(files);
@@ -798,7 +824,28 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       const signal = cancellation ? AbortSignal.any([cancellation, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000);
       const token = randomUUID();
       const prefix = `${companyId}/skill-packages/${token}`;
-      const upload = { token, legacy: false, provider: storage().provider, archiveKey: `${prefix}/files.tar.gz`, manifestKey: `${prefix}/manifest.json`, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() };
+      const ownerProcess = currentControllerProcessStamp();
+      const ownerHost = hostname();
+      const makeUploadClaim = (legacy: boolean): SkillPackageUpload => {
+        const nowMs = Date.now();
+        return {
+          token,
+          legacy,
+          provider: storage().provider,
+          archiveKey: `${prefix}/files.tar.gz`,
+          manifestKey: `${prefix}/manifest.json`,
+          expiresAt: new Date(nowMs + 10 * 60_000).toISOString(),
+          claimedAt: new Date(nowMs).toISOString(),
+          ownerStamp: {
+            bootId: ownerProcess.bootId,
+            pid: ownerProcess.pid,
+            processStartedAt: ownerProcess.processStartedAt,
+            host: ownerHost,
+            processSpace: ownerProcess.hostHash,
+          },
+        };
+      };
+      let upload = makeUploadClaim(false);
       const [created] = await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
         return tx.insert(snapshots).values({ companyId, contentHash: manifest.contentHash, upload, restore,
@@ -815,13 +862,18 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           }
           return existing.id;
         }
-        // A stale claim is replaced atomically; the DB trigger retains its exact
-        // keys in the deletion outbox. Never reuse keys from another attempt.
-        upload.legacy = !existing.upload || Boolean(existing.upload.legacy);
+        // A stale claim (expired, or whose uploading process is proven dead/fenced/expired)
+        // is replaced atomically; the DB trigger retains its exact keys in the deletion outbox.
+        // Never reuse keys from another attempt.
+        const ownerDead = existing.upload ? await isUploadOwnerDead(existing.upload) : false;
+        upload = makeUploadClaim(!existing.upload || Boolean(existing.upload.legacy));
+        const reclaimGuard = ownerDead && existing.upload?.token
+          ? sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now() or ${snapshots.upload}->>'token' = ${existing.upload.token})`
+          : sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now())`;
         const [claimed] = await db.update(snapshots).set({ upload }).where(and(scope(companyId, existing.id),
           sql`${snapshots.storage} is null`,
-          sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now())`)).returning(descriptorColumns);
-        if (claimed) { existing = claimed; break; }
+          reclaimGuard)).returning(descriptorColumns);
+        if (claimed) { currentControllerProcessStamp(); existing = claimed; break; }
         try { await delay(250, undefined, { signal }); }
         catch (error) { signal.throwIfAborted(); throw error; }
         const [current] = await db.select(descriptorColumns).from(snapshots).where(scope(companyId, existing.id));
