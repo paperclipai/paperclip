@@ -1,10 +1,6 @@
 import { useMemo, useState } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import {
-  HEARTBEAT_RUN_LIST_MAX_LIMIT,
-  type HeartbeatRun,
-  type RoutineRunSummary,
-} from "@paperclipai/shared";
+import { useQuery } from "@tanstack/react-query";
+import type { HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
 import { Activity, CircleDotDashed } from "lucide-react";
 import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -28,6 +24,7 @@ import { AgentScopedRuns } from "./AgentScopedRuns";
 
 const ALL = "__all";
 const RUN_PAGE_SIZE = 50;
+const MAX_RUN_LIMIT = 200;
 const ROUTINE_RUN_MAX_LIMIT = 200;
 const RUNS_STALE_TIME_MS = 30_000;
 
@@ -162,8 +159,11 @@ export function AuditRuns({
   const agentId = lockedAgentId ?? searchParams.get("agentId") ?? ALL;
   const status = searchParams.get("runStatus") ?? ALL;
   const runScopeKey = `${companyId}:${agentId}`;
-  const [olderRunsScope, setOlderRunsScope] = useState<string | null>(null);
-  const olderRunsEnabled = !routineId && olderRunsScope === runScopeKey;
+  const [runLimitState, setRunLimitState] = useState<{ scopeKey: string; limit: number }>({
+    scopeKey: runScopeKey,
+    limit: RUN_PAGE_SIZE,
+  });
+  const runLimit = runLimitState.scopeKey === runScopeKey ? runLimitState.limit : RUN_PAGE_SIZE;
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
@@ -171,37 +171,22 @@ export function AuditRuns({
     refetchOnWindowFocus: false,
     enabled: !routineId && !lockedAgentId,
   });
-  // Keep the first page live on a single 50-row 15s poll so expanded history
-  // stays fresh without refetching every older page on each interval.
-  const latestRuns = useQuery({
-    queryKey: queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId),
+  const runs = useQuery({
+    queryKey: [...queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId), runLimit],
     queryFn: ({ signal }) =>
-      heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, RUN_PAGE_SIZE, {
+      heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, runLimit, {
         summary: true,
         signal,
       }),
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === companyId &&
+      previousQuery?.queryKey[3] === (agentId === ALL ? "__all" : agentId)
+        ? previousData
+        : undefined,
     staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
     refetchOnWindowFocus: false,
     enabled: !routineId,
-  });
-  const olderRuns = useInfiniteQuery({
-    queryKey: [...queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId), "older"],
-    initialPageParam: RUN_PAGE_SIZE,
-    queryFn: ({ pageParam, signal }) =>
-      heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, RUN_PAGE_SIZE, {
-        summary: true,
-        offset: pageParam,
-        signal,
-      }),
-    getNextPageParam: (lastPage, allPages) => {
-      if (lastPage.length < RUN_PAGE_SIZE) return undefined;
-      const nextOffset = (allPages.length + 1) * RUN_PAGE_SIZE;
-      return nextOffset < HEARTBEAT_RUN_LIST_MAX_LIMIT ? nextOffset : undefined;
-    },
-    staleTime: RUNS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    enabled: olderRunsEnabled,
   });
   const routineRuns = useQuery({
     queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit", routineLimit],
@@ -213,39 +198,19 @@ export function AuditRuns({
     refetchInterval: 15_000,
     refetchOnWindowFocus: false,
   });
-  const runsView = useQueryView(latestRuns);
+  const runsView = useQueryView(runs);
   const routineRunsView = useQueryView(routineRuns);
-  const loadedRuns = useMemo(() => {
-    const firstPage = latestRuns.data ?? [];
-    const olderPages = olderRunsEnabled ? (olderRuns.data?.pages ?? []) : [];
-    if (olderPages.length === 0) return firstPage;
-    const seen = new Set<string>();
-    const merged: HeartbeatRun[] = [];
-    for (const run of firstPage) {
-      if (seen.has(run.id)) continue;
-      seen.add(run.id);
-      merged.push(run);
-    }
-    for (const page of olderPages) {
-      for (const run of page) {
-        if (seen.has(run.id)) continue;
-        seen.add(run.id);
-        merged.push(run);
-      }
-    }
-    return merged;
-  }, [latestRuns.data, olderRunsEnabled, olderRuns.data?.pages]);
-  const loadingMoreRuns =
-    olderRunsEnabled && (olderRuns.isPending || olderRuns.isFetchingNextPage);
-  const hasMoreRuns = olderRunsEnabled
-    ? olderRuns.isPending || Boolean(olderRuns.hasNextPage)
-    : (latestRuns.data?.length ?? 0) >= RUN_PAGE_SIZE;
+  const loadedRuns = runs.data ?? [];
+  const loadingMoreRuns = runs.isFetching && runs.isPlaceholderData;
+  const hasMoreRuns = loadedRuns.length >= runLimit && runLimit < MAX_RUN_LIMIT;
   const loadMoreRuns = () => {
-    if (!olderRunsEnabled) {
-      setOlderRunsScope(runScopeKey);
-      return;
-    }
-    void olderRuns.fetchNextPage();
+    setRunLimitState((current) => ({
+      scopeKey: runScopeKey,
+      limit: Math.min(
+        MAX_RUN_LIMIT,
+        (current.scopeKey === runScopeKey ? current.limit : RUN_PAGE_SIZE) + RUN_PAGE_SIZE,
+      ),
+    }));
   };
   const agentById = useMemo(
     () => new Map((agents.data ?? []).map((agent) => [agent.id, agent])),

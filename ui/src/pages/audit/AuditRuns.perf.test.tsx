@@ -155,20 +155,17 @@ async function renderAuditRuns(props: {
 }
 
 describe("AuditRuns progressive pagination and abort behavior", () => {
-  it("loads initial page with limit=50, expands across 250+ runs with overlapping IDs deduplicated, and suppresses focus refetches", async () => {
-    // 5 full pages + 1 partial page = 262 fetched rows with 10 overlapping IDs across page boundaries => 252 unique runs.
-    const pageOffsets = [0, 50, 100, 150, 200, 250];
-    const pagesByOffset = new Map<number, HeartbeatRun[]>([
-      [0, Array.from({ length: 50 }, (_, idx) => makeRun(idx))],
-      [50, Array.from({ length: 50 }, (_, idx) => makeRun(48 + idx))], // overlaps 48, 49
-      [100, Array.from({ length: 50 }, (_, idx) => makeRun(96 + idx))], // overlaps 96, 97
-      [150, Array.from({ length: 50 }, (_, idx) => makeRun(144 + idx))], // overlaps 144, 145
-      [200, Array.from({ length: 50 }, (_, idx) => makeRun(192 + idx))], // overlaps 192, 193
-      [250, Array.from({ length: 12 }, (_, idx) => makeRun(240 + idx))], // overlaps 240, 241
-    ]);
+  it("loads initial page with limit=50, expands to 200 via Load more, suppresses focus refetches, and supports error retry", async () => {
+    const allRuns = Array.from({ length: 200 }, (_, idx) => makeRun(idx));
+    let failAt100Once = true;
 
-    vi.mocked(heartbeatsApi.list).mockImplementation(async (_companyId, _agentId, _limit, options) => {
-      return pagesByOffset.get(options?.offset ?? 0) ?? [];
+    vi.mocked(heartbeatsApi.list).mockImplementation(async (_companyId, _agentId, limit) => {
+      const requested = limit ?? 50;
+      if (requested === 100 && failAt100Once) {
+        failAt100Once = false;
+        throw new Error("boom");
+      }
+      return allRuns.slice(0, requested);
     });
 
     const { container } = await renderAuditRuns();
@@ -195,8 +192,32 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     });
     expect(heartbeatsApi.list).toHaveBeenCalledTimes(1);
 
-    // Click Load more through all remaining pages.
-    for (let pageIdx = 1; pageIdx < pageOffsets.length; pageIdx++) {
+    // First Load more (limit=100) fails and surfaces Retry; clicking Retry recovers.
+    const firstLoadMore = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Load more"),
+    );
+    expect(firstLoadMore).toBeDefined();
+    await act(async () => {
+      firstLoadMore!.click();
+    });
+
+    let retryButton: HTMLButtonElement | undefined;
+    await vi.waitFor(() => {
+      retryButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Retry"),
+      );
+      expect(retryButton).toBeDefined();
+    });
+    await act(async () => {
+      retryButton!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(100);
+    });
+
+    // Step from 100 -> 150 -> 200.
+    for (const expectedCount of [150, 200]) {
       let loadMoreButton: HTMLButtonElement | undefined;
       await vi.waitFor(() => {
         loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
@@ -207,20 +228,17 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       await act(async () => {
         loadMoreButton!.click();
       });
+      await vi.waitFor(() => {
+        expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(expectedCount);
+      });
     }
 
-    await vi.waitFor(() => {
-      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(252);
-    });
-
-    expect(heartbeatsApi.list).toHaveBeenCalledTimes(pageOffsets.length);
     expect(heartbeatsApi.list).toHaveBeenLastCalledWith(
       "company-1",
       undefined,
-      50,
+      200,
       expect.objectContaining({
         summary: true,
-        offset: 250,
         signal: expect.any(AbortSignal),
       }),
     );
@@ -258,14 +276,10 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     expect(capturedSignals[1]?.aborted).toBe(true);
   });
 
-  it("renders real AgentScopedRuns across multiple pages with bounded task batching", async () => {
-    const pagesByOffset = new Map<number, HeartbeatRun[]>([
-      [0, Array.from({ length: 50 }, (_, idx) => makeRun(idx, { agentId: "agent-1" }))],
-      [50, Array.from({ length: 50 }, (_, idx) => makeRun(50 + idx, { agentId: "agent-1" }))],
-      [100, Array.from({ length: 25 }, (_, idx) => makeRun(100 + idx, { agentId: "agent-1" }))],
-    ]);
-    vi.mocked(heartbeatsApi.list).mockImplementation(async (_companyId, _agentId, _limit, options) => {
-      return pagesByOffset.get(options?.offset ?? 0) ?? [];
+  it("renders real AgentScopedRuns up to 200 runs with bounded task batching", async () => {
+    const allAgentRuns = Array.from({ length: 200 }, (_, idx) => makeRun(idx, { agentId: "agent-1" }));
+    vi.mocked(heartbeatsApi.list).mockImplementation(async (_companyId, _agentId, limit) => {
+      return allAgentRuns.slice(0, limit ?? 50);
     });
 
     const { container } = await renderAuditRuns({ lockedAgentId: "agent-1", hideHeader: true });
@@ -281,7 +295,7 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     );
     expect(issuesApi.listCompact).toHaveBeenCalledTimes(1);
 
-    for (let step = 0; step < 2; step++) {
+    for (const expectedCount of [100, 150, 200]) {
       let loadMoreButton: HTMLButtonElement | undefined;
       await vi.waitFor(() => {
         loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
@@ -292,14 +306,14 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       await act(async () => {
         loadMoreButton!.click();
       });
+      await vi.waitFor(() => {
+        expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(expectedCount);
+      });
     }
 
-    await vi.waitFor(() => {
-      expect(container.querySelectorAll('ul[aria-label="Recent runs"] li')).toHaveLength(125);
-    });
-    // Real AgentScopedRuns batches 125 task IDs into 2 bounded 100-item requests (no per-row fan-out).
-    const lastBatchSizes = vi.mocked(issuesApi.listCompact).mock.calls.map((call) => ((call[1]?.ids ?? []) as string[]).length);
-    expect(lastBatchSizes.every((size) => size <= 100)).toBe(true);
+    // Real AgentScopedRuns batches 200 task IDs into bounded <=100-item requests (no per-row fan-out).
+    const batchSizes = vi.mocked(issuesApi.listCompact).mock.calls.map((call) => ((call[1]?.ids ?? []) as string[]).length);
+    expect(batchSizes.every((size) => size <= 100)).toBe(true);
   });
 
   it("forwards signal for routine runs, resets routine limit immediately on switch, and clears previous routine rows", async () => {
