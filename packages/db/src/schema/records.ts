@@ -196,6 +196,16 @@ export const records = pgTable(
       table.position,
       table.id,
     ),
+    companyDatabaseActiveOrderIdx: index("records_company_database_active_order_idx")
+      .on(
+        table.companyId,
+        table.databaseId,
+        table.position,
+        table.createdAt,
+        table.id,
+      )
+      .where(sql`${table.archivedAt} IS NULL`)
+      .concurrently(),
   }),
 );
 

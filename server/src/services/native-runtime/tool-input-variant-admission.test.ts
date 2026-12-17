@@ -14,6 +14,7 @@ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.
 import { runnerBridgeDefinitions } from "./runner-bridge-tools.js";
 import { TASK_ATTACHMENT_DEFINITIONS } from "./runner-task-attachments.js";
 import { READ_TOOL_RESULT_DEFINITION } from "./runner-tool-results.js";
+import { RUN_PAPERCLIP_SCRIPT_DEFINITION } from "./run-paperclip-script.js";
 
 const A = "00000000-0000-4000-8000-000000000101";
 const binding = { companyId: A, agentId: A, issueId: A, runId: A };
@@ -26,6 +27,7 @@ describe("agent-facing tool input schemas", () => {
       READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION, LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION, REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION,
       READ_CHAT_ATTACHMENT_TOOL_DEFINITION, READ_TOOL_RESULT_DEFINITION, ...TASK_ATTACHMENT_DEFINITIONS, ...SKILL_LIBRARY_TOOL_DEFINITIONS,
       ...runnerBridgeDefinitions({ workspace: true, skills: true, api: true, mode: "standard" }),
+      RUN_PAPERCLIP_SCRIPT_DEFINITION,
     ];
     const offenders = tools.flatMap(tool => {
       const issues = providerToolSchemaShapeIssues(tool.inputSchema);

@@ -30,6 +30,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createAgentAvatarService, avatarCacheKey, type AgentAvatarRequest } from "../services/agent-avatars.js";
 import {
   createAgentAvatarPool,
+  DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
   DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
   shouldUseTsxWorkerBootstrap,
 } from "../services/agent-avatar-pool.js";
@@ -233,7 +234,7 @@ describe("on-demand agent avatars", () => {
   });
 
   it("renders a PNG in an isolated worker without DOM or WebGL", async () => {
-    const pool = createAgentAvatarPool(1); cleanups.push(() => pool.close());
+    const pool = createAgentAvatarPool({ concurrency: 1 }); cleanups.push(() => pool.close());
     const png = await pool.render(request);
     expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
   }, 20_000);
@@ -258,7 +259,7 @@ describe("on-demand agent avatars", () => {
   }, 20_000);
 
   it("preserves transparent background pixels in ordinary 512px avatars", async () => {
-    const pool = createAgentAvatarPool(1); cleanups.push(() => pool.close());
+    const pool = createAgentAvatarPool({ concurrency: 1 }); cleanups.push(() => pool.close());
     const png = await pool.render({ ...request, size: 512, scale: 1 });
     const { data, info } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
     expect(info).toMatchObject({ width: 512, height: 512, channels: 4 });
@@ -418,7 +419,7 @@ describe("on-demand agent avatars", () => {
     expect(offlineDb.execute).not.toHaveBeenCalled();
   });
 
-  it("uses tsx worker bootstrap only for TypeScript sources without an inherited tsx loader and keeps workers warm for 5 minutes", () => {
+  it("uses tsx worker bootstrap only for TypeScript sources without an inherited tsx loader and keeps workers warm for 15 minutes", () => {
     expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: false, execArgv: [] })).toBe(false);
     expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: false, execArgv: ["--import", "tsx"] })).toBe(false);
     expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: true, execArgv: [] })).toBe(true);
@@ -428,8 +429,59 @@ describe("on-demand agent avatars", () => {
         execArgv: ["--import", "file:///node_modules/tsx/dist/loader.mjs"],
       }),
     ).toBe(false);
-    expect(DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS).toBe(5 * 60_000);
+    expect(DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS).toBe(15 * 60_000);
   });
+
+  it("prewarms one unref'd idle worker on demand and cleans up deterministically on dispose", async () => {
+    const pool = createAgentAvatarPool({
+      concurrency: 2,
+      maxQueue: 64,
+      idleTimeoutMs: DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
+      prewarmOnCreate: true,
+    });
+    cleanups.push(() => pool.dispose());
+    expect(pool.workerCount).toBe(1);
+    expect(pool.idleCount).toBe(1);
+    // Calling prewarm again while a worker already exists is an idempotent no-op.
+    expect(pool.prewarm()).toBe(false);
+    expect(pool.workerCount).toBe(1);
+
+    const png = await pool.render(request);
+    expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
+    expect(pool.workerCount).toBe(1);
+    expect(pool.idleCount).toBe(1);
+
+    await pool.dispose();
+    expect(pool.workerCount).toBe(0);
+    expect(pool.idleCount).toBe(0);
+    expect(pool.prewarm()).toBe(false);
+
+    // Verify prewarmed worker + idle timer stay unref'd so a Node process exits cleanly without calling dispose().
+    const execFileAsync = promisify(execFile);
+    const dir = await mkdtemp(path.join(os.tmpdir(), "agent-avatar-prewarm-unref-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
+    const poolModuleUrl = new URL("../services/agent-avatar-pool.ts", import.meta.url).href;
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+    const probePath = path.join(dir, "prewarm-unref-probe.ts");
+    await writeFile(path.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    await writeFile(
+      probePath,
+      [
+        `import { createAgentAvatarPool, DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS } from ${JSON.stringify(poolModuleUrl)};`,
+        "const pool = createAgentAvatarPool({ concurrency: 1, idleTimeoutMs: DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS, prewarmOnCreate: true });",
+        "process.stdout.write(JSON.stringify({ workerCount: pool.workerCount, idleCount: pool.idleCount }));",
+      ].join("\n"),
+    );
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+    const { stdout } = await execFileAsync(process.execPath, ["--import", tsxLoaderUrl, probePath], {
+      cwd: serverRoot,
+      env,
+      timeout: 10_000,
+    });
+    expect(JSON.parse(stdout)).toEqual({ workerCount: 1, idleCount: 1 });
+  }, 20_000);
 
   it("renders PNGs from TypeScript source when Node inherits --import tsx in process.execArgv", async () => {
     const execFileAsync = promisify(execFile);
@@ -451,7 +503,7 @@ describe("on-demand agent avatars", () => {
         "if (shouldUseTsxWorkerBootstrap({ isTypeScriptSource: true })) {",
         '  throw new Error("Expected inherited tsx loader to disable tsImport eval bootstrap");',
         "}",
-        "const pool = createAgentAvatarPool(1);",
+        "const pool = createAgentAvatarPool({ concurrency: 1 });",
         'const png = await pool.render({ appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false });',
         'process.stdout.write(JSON.stringify({ pngBase64: png.toString("base64") }));',
       ].join("\n"),
@@ -514,7 +566,7 @@ describe("on-demand agent avatars", () => {
       [
         'import { appearanceForPalette } from "@paperclipai/shared";',
         'import { createAgentAvatarPool } from "./services/agent-avatar-pool.js";',
-        "const pool = createAgentAvatarPool(1);",
+        "const pool = createAgentAvatarPool({ concurrency: 1 });",
         'const png = await pool.render({ appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false });',
         'process.stdout.write(JSON.stringify({ pngBase64: png.toString("base64") }));',
       ].join("\n"),
@@ -592,4 +644,52 @@ describe("on-demand agent avatars", () => {
       }
     }
   }, 20_000);
+
+  it("short-circuits matching If-None-Match to 304 on a cold service with 0 renders while still validating invalid params", async () => {
+    // First obtain the deterministic strong ETag from one instance.
+    const firstRender = vi.fn(async () => Buffer.from("png-bytes"));
+    const firstUrl = await serve(createAgentAvatarService(await storage(), firstRender));
+    const initial = await fetch(`${firstUrl}?size=24&scale=2`);
+    expect(initial.status).toBe(200);
+    const etag = initial.headers.get("etag")!;
+    expect(etag).toMatch(/^"[a-f0-9]{64}"$/);
+    await initial.arrayBuffer();
+    expect(firstRender).toHaveBeenCalledTimes(1);
+
+    // On a brand-new cold service (empty memory cache, empty storage), matching If-None-Match
+    // returns 304 without ever calling storage or rendering.
+    const coldProvider = await storage();
+    const coldGetSpy = vi.spyOn(coldProvider, "getObject");
+    const coldRender = vi.fn(async () => Buffer.from("should-not-render"));
+    const coldService = createAgentAvatarService(coldProvider, coldRender);
+    const coldUrl = await serve(coldService);
+
+    const exact304 = await fetch(`${coldUrl}?size=24&scale=2`, { headers: { "If-None-Match": etag } });
+    expect(exact304.status).toBe(304);
+    expect(exact304.headers.get("etag")).toBe(etag);
+    expect(exact304.headers.get("cache-control")).toContain("immutable");
+
+    const weak304 = await fetch(`${coldUrl}?size=24&scale=2`, { headers: { "If-None-Match": `W/${etag}` } });
+    expect(weak304.status).toBe(304);
+
+    const wildcard304 = await fetch(`${coldUrl}?size=24&scale=2`, { headers: { "If-None-Match": "*" } });
+    expect(wildcard304.status).toBe(304);
+
+    // Invalid params still return 400 even when If-None-Match: * is supplied.
+    for (const badUrl of [
+      `${coldUrl}?size=99999`,
+      `${coldUrl}?scale=3`,
+      coldUrl.replace("arctic-blue", "not-a-palette"),
+      coldUrl.replace("rest.png", "not-a-pose.png"),
+    ]) {
+      const invalid = await fetch(badUrl, { headers: { "If-None-Match": "*" } });
+      expect(invalid.status).toBe(400);
+      expect(invalid.headers.get("cache-control")).toBe("no-store");
+      await invalid.text();
+    }
+
+    expect(coldRender).not.toHaveBeenCalled();
+    expect(coldGetSpy).not.toHaveBeenCalled();
+    expect(DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY).toBe(Math.min(4, Math.max(2, os.availableParallelism())));
+  });
 });

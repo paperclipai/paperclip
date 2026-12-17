@@ -24,7 +24,6 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ErrorInfo,
   type ReactNode,
@@ -47,6 +46,7 @@ import { rememberPluginModuleUrl } from "@/lib/plugin-module-origins";
 import { cn } from "@/lib/utils";
 import { PluginBridgeContext } from "./bridge";
 import { slotContextToHostContext, type PluginSlotContext } from "./slotContext";
+import { PluginWebComponentMount } from "./webComponentMount";
 
 export type { PluginSlotContext };
 
@@ -763,33 +763,6 @@ class PluginSlotErrorBoundary extends Component<PluginSlotErrorBoundaryProps, Pl
   }
 }
 
-function PluginWebComponentMount({
-  tagName,
-  slot,
-  context,
-  className,
-}: {
-  tagName: string;
-  slot: ResolvedPluginSlot;
-  context: PluginSlotContext;
-  className?: string;
-}) {
-  const ref = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (!ref.current) return;
-    // Bridge manifest slot/context metadata onto the custom element instance.
-    const el = ref.current as HTMLElement & {
-      pluginSlot?: ResolvedPluginSlot;
-      pluginContext?: PluginSlotContext;
-    };
-    el.pluginSlot = slot;
-    el.pluginContext = context;
-  }, [context, slot]);
-
-  return createElement(tagName, { ref, className });
-}
-
 type PluginSlotMountProps = {
   slot: ResolvedPluginSlot;
   context: PluginSlotContext;
@@ -799,6 +772,8 @@ type PluginSlotMountProps = {
   componentProps?: Record<string, unknown>;
   /** Preserve required host navigation if an optional component is unavailable. */
   fallback?: ReactNode;
+  /** Restrict mounting to React components (e.g., slots whose props include React render helpers). */
+  reactOnly?: boolean;
 };
 
 /**
@@ -838,6 +813,7 @@ export function PluginSlotMount({
   missingBehavior = "hidden",
   componentProps,
   fallback,
+  reactOnly = false,
 }: PluginSlotMountProps) {
   usePluginRegistrySubscription();
   const [, forceRerender] = useState(0);
@@ -881,14 +857,22 @@ export function PluginSlotMount({
     );
   }
 
-  if (componentProps && fallback !== undefined) return fallback;
+  if (reactOnly) {
+    return fallback !== undefined ? fallback : null;
+  }
 
   return (
-    <PluginSlotErrorBoundary slot={slot} className={className}>
+    <PluginSlotErrorBoundary
+      key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+      slot={slot}
+      className={className}
+      fallback={fallback}
+    >
       <PluginWebComponentMount
         tagName={component.tagName}
         slot={slot}
         context={context}
+        componentProps={componentProps}
         className={className}
       />
     </PluginSlotErrorBoundary>

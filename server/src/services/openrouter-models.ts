@@ -4,9 +4,11 @@ import { classifyRemoteConnectionError } from "./remote-connection-failure.js";
 
 const CATALOG_URL = "https://openrouter.ai/api/v1/models?sort=most-popular";
 const CATALOG_TIMEOUT_MS = 10_000;
+const CATALOG_FRESH_TTL_MS = 10 * 60_000;
+const CATALOG_STALE_WHILE_REVALIDATE_MS = 60 * 60_000;
 const CATALOG_UNAVAILABLE = "Could not load OpenRouter models. Retry or enter a model ID manually.";
 
-let cached: { until: number; models: AdapterModel[] } | undefined;
+let cached: { freshUntil: number; staleUntil: number; models: AdapterModel[] } | undefined;
 let pending: Promise<AdapterModel[]> | undefined;
 
 // Local provenance: only errors this module created for an actual outage of
@@ -30,11 +32,14 @@ function requestFailure(error: unknown, signal: AbortSignal): unknown {
   return signal.aborted || classifyRemoteConnectionError(error) ? catalogUnavailable() : error;
 }
 
-/** OpenRouter's public catalog does not require access to anyone's credentials. */
-export async function listOpenRouterModels(refresh = false): Promise<AdapterModel[]> {
-  if (!refresh && cached && cached.until > Date.now()) return cached.models;
+export function resetOpenRouterModelsCacheForTest(): void {
+  cached = undefined;
+  pending = undefined;
+}
+
+function startCatalogFetch(): Promise<AdapterModel[]> {
   if (pending) return pending;
-  pending = (async () => {
+  const request = (async () => {
     const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
     let body: { data?: Array<{ id?: unknown; name?: unknown }> };
     try {
@@ -53,8 +58,29 @@ export async function listOpenRouterModels(refresh = false): Promise<AdapterMode
     const models = body.data.flatMap(model => typeof model.id === "string" && model.id.includes("/")
       ? [{ id: `openrouter/${model.id}`, label: typeof model.name === "string" ? model.name : model.id }]
       : []);
-    cached = { until: Date.now() + 60_000, models };
+    const now = Date.now();
+    cached = {
+      freshUntil: now + CATALOG_FRESH_TTL_MS,
+      staleUntil: now + CATALOG_FRESH_TTL_MS + CATALOG_STALE_WHILE_REVALIDATE_MS,
+      models,
+    };
     return models;
-  })();
-  try { return await pending; } finally { pending = undefined; }
+  })().finally(() => {
+    if (pending === request) pending = undefined;
+  });
+  pending = request;
+  return request;
+}
+
+/** OpenRouter's public catalog does not require access to anyone's credentials. */
+export async function listOpenRouterModels(refresh = false): Promise<AdapterModel[]> {
+  const now = Date.now();
+  if (!refresh && cached) {
+    if (cached.freshUntil > now) return cached.models;
+    if (cached.staleUntil > now) {
+      void startCatalogFetch().catch(() => {});
+      return cached.models;
+    }
+  }
+  return startCatalogFetch();
 }

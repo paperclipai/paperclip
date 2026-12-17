@@ -210,6 +210,13 @@ describe("project env routes", () => {
     expect(mockProjectService.createWorkspace).not.toHaveBeenCalled();
   });
 
+  it("rejects a default repository that is not in the selected repositories", async () => {
+    mockProjectService.getById.mockResolvedValue(buildProject());
+    const app = await createApp();
+    const res = await request(app).put("/api/projects/project-1/repositories").send({ repositoryIds: ["42"], defaultRepositoryId: "43" });
+    expect(res.status, JSON.stringify(res.body)).toBe(400);
+  });
+
   it("normalizes env bindings on create and logs only env keys", async () => {
     const normalizedEnv = {
       API_KEY: {

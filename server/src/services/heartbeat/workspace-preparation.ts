@@ -49,6 +49,9 @@ import {
 } from "./workspaces.js";
 import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
+import { isHostedTaskFolder, permittedHostFolder } from "../managed-sandbox-host-floor.js";
+import { addRepositoryWhenFolderHasNone } from "../managed-repository-checkout.js";
+import { nextPendingFolderNotice, PENDING_FOLDER_NOTICE_KEY, unusedFolderText } from "./unused-saved-settings.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "../workspace-host-provision.js";
@@ -494,6 +497,17 @@ async function prepareHeartbeatWorkspaceLocked(
     reusableExistingExecutionWorkspace = null;
     requestedShouldReuseExisting = false;
   }
+  let unusedTaskFolder: string | null = null;
+  const boundHostWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace;
+  if (boundHostWorkspace?.cwd && !controllerOnly && !pluginTaskWorkspace && !remoteAuthority
+    && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput
+    && (boundHostWorkspace.providerType === "local_fs" || boundHostWorkspace.providerType === "git_worktree")
+    && await permittedHostFolder(boundHostWorkspace.cwd, { companyId: agent.companyId, agentId: agent.id }) === null) {
+    unusedTaskFolder = boundHostWorkspace.cwd;
+    existingExecutionWorkspace = null;
+    reusableExistingExecutionWorkspace = null;
+    requestedShouldReuseExisting = false;
+  }
   const workspaceServices = parseObject(mergedConfig.workspaceRuntime).services;
   if (pluginTaskWorkspace && Array.isArray(workspaceServices) && workspaceServices.length > 0) {
     throw new WorkspaceValidationFailure("The selected plugin environment does not support Core workspace services.",
@@ -717,6 +731,26 @@ async function prepareHeartbeatWorkspaceLocked(
         : workspace;
     },
   }));
+  if (unusedTaskFolder) {
+    resolvedWorkspace.unusedSavedFolder = { savedOn: "task", folder: unusedTaskFolder, ...resolvedWorkspace.unusedSavedFolder, taskFolder: unusedTaskFolder };
+  }
+  const worktreeWithoutRepository = !resolvedWorkspace.repoUrl && issueId !== null && !controllerOnly && !remoteAuthority && !pluginTaskWorkspace
+    && resolveEffectiveWorkspaceStrategyType(requestedExecutionWorkspaceMode, mergedConfig) === "git_worktree";
+  const replacesUnusedFolder = worktreeWithoutRepository && resolvedWorkspace.unusedSavedFolder?.savedOn === "project";
+  const keepsOwnTaskFolder = worktreeWithoutRepository && requestedShouldReuseExisting
+    && reusableExistingExecutionWorkspace?.strategyType === "project_primary" && reusableExistingExecutionWorkspace.mode === "isolated_workspace"
+    && await isHostedTaskFolder(reusableExistingExecutionWorkspace.cwd, { companyId: agent.companyId, issueId: issueId! });
+  if (replacesUnusedFolder && !fresh) {
+    resolvedWorkspace.cwd = await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId: issueId! });
+    await addRepositoryWhenFolderHasNone(resolvedWorkspace.cwd);
+  }
+  const admittedSync = nativeRecoveryExecutionWorkspaceId
+    ? readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync) : null;
+  const admittedCwd = admittedSync !== null && reusableExistingExecutionWorkspace?.cwd
+    && await permittedHostFolder(reusableExistingExecutionWorkspace.cwd, { companyId: agent.companyId, agentId: agent.id }) === null
+    ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id,
+      workspaceId: nativeRecoveryExecutionWorkspaceId!, reference: admittedSync }).catch(() => null) : null;
+  const finishingAdmittedRun = admittedCwd !== null && path.resolve(admittedCwd) === path.resolve(reusableExistingExecutionWorkspace!.cwd!);
   if (detachedWorkspaceId) {
     resolvedWorkspace.warnings.push("This run uses a separate workspace. Files from the previous workspace stay in its original environment.");
   }
@@ -959,7 +993,7 @@ async function prepareHeartbeatWorkspaceLocked(
           repoUrl: resolvedWorkspace.repoUrl, baseRef: resolvedWorkspace.repoRef } }) : null;
   const freshTaskReservation = freshTaskReservationId ? await executionWorkspacesSvc.getStoredById(agent.companyId, freshTaskReservationId) : null;
   const rawHostExecutionWorkspaceConfig = controllerOnly ? {} :
-    (fresh || useIsolatedTaskDirectory) && !remoteAuthority
+    (fresh || useIsolatedTaskDirectory || replacesUnusedFolder || keepsOwnTaskFolder) && !remoteAuthority
       ? { ...mergedConfig, workspaceStrategy: { type: "project_primary" } }
       : mergedConfig;
   const executionWorkspaceBase = {
@@ -1147,6 +1181,7 @@ async function prepareHeartbeatWorkspaceLocked(
       beforeCopy: verifySourceAccess,
     });
     await verifySourceAccess();
+    if (replacesUnusedFolder) await addRepositoryWhenFolderHasNone(cwd);
     executionWorkspaceBase.baseCwd = cwd;
     resolvedWorkspace.cwd = cwd;
     await controllerLease.assertOwned();
@@ -1178,6 +1213,7 @@ async function prepareHeartbeatWorkspaceLocked(
                 cwd: reusableExistingExecutionWorkspace.cwd!, agentId: agent.id, runId: run.id, sourceCwd,
               }) : undefined,
               skipHostProvision,
+              finishingAdmittedRun,
               db,
               base: executionWorkspaceBase,
               workspace: {
@@ -1425,6 +1461,8 @@ async function prepareHeartbeatWorkspaceLocked(
     }
   }
   const coreConfigFingerprint = baseExecutionWorkspaceMetadata?.[WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY];
+  const pendingFolderNotice = issueId && (resolvedWorkspace.unusedSavedFolder || fresh)
+    ? await nextPendingFolderNotice(db, { companyId: agent.companyId, issueId, unused: resolvedWorkspace.unusedSavedFolder }) : null;
   const nextExecutionWorkspaceMetadata = {
     ...baseExecutionWorkspaceMetadata,
     ...(pluginPrepared?.metadata ?? {}),
@@ -1433,6 +1471,7 @@ async function prepareHeartbeatWorkspaceLocked(
       : {}),
     ...(taskWorkspaceOwner && !pluginPrepared ? { runnerTaskWorkspaceOwner: taskWorkspaceOwner } : {}),
     ...(providerFresh && pluginTaskWorkspace && !pluginPrepared ? { runnerTaskFreshWorkspace: providerFresh } : {}),
+    ...(pendingFolderNotice ? { [PENDING_FOLDER_NOTICE_KEY]: pendingFolderNotice } : {}),
     ...(copyOnlyProvisioning ? { [CONTROLLER_PROVISION_COPY_ONLY]: true } : {}),
     ...(persistedWorktreeInstanceRoot
       ? {
@@ -1970,13 +2009,16 @@ async function prepareHeartbeatWorkspaceLocked(
     // workspace that the fresh sync preparation will seed from.
     const reference = readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync);
     const cwd = reference
-      ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id, workspaceId, reference })
+      ? admittedCwd ?? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id, workspaceId, reference })
       : nativeExecutionUsesTaskWorkspace(persistedNativeExecutionInput)
         && executionTarget?.kind !== "remote"
         ? persistedNativeExecutionInput.workspace.cwd
         : executionWorkspace.cwd;
     await timeWorkspace("workspace_recovery_root", () => executionWorkspacesSvc.assertTaskRepositoryRecoveryBinding({ companyId: agent.companyId,
       issueId, workspaceId, cwd, agentId: agent.id, runId: run.id }));
+  }
+  if (resolvedWorkspace.unusedSavedFolder) {
+    resolvedWorkspace.warnings.push(unusedFolderText(resolvedWorkspace.unusedSavedFolder, executionWorkspace));
   }
   // Preserve the host-owned source before adapter context can share lease
   // metadata. A later copy-back failure must not adopt a rebound source.

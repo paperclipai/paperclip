@@ -690,22 +690,40 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
 
     // 1. Single-issue endpoints must scope issue_work_products, issue_documents, issue_attachments,
     //    and heartbeat_run_events (retry exhaustion) by company_id so composite indexes are used.
-    const single = await recordStatements(async () => {
+    //    Non-failed runs skip the exhaustion query completely; a failed run triggers the company-scoped lookup.
+    const singleHealthy = await recordStatements(async () => {
       await request(server).get(`/api/issues/${tasks[0]!.identifier}?view=core`).expect(200);
       await request(server).get(`/api/issues/${tasks[0]!.identifier}/work-products`).expect(200);
       await request(server).get(`/api/issues/${tasks[0]!.identifier}/attachments`).expect(200);
       await request(server).get(`/api/issues/${tasks[0]!.identifier}/runs?view=recent`).expect(200);
     });
-    const workProductReads = single.statements.filter((s) => /from "issue_work_products"/i.test(s));
-    const documentReads = single.statements.filter((s) => /from "issue_documents"/i.test(s));
-    const attachmentReads = single.statements.filter((s) => /from "issue_attachments"/i.test(s));
-    const exhaustionReads = single.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s));
+    const workProductReads = singleHealthy.statements.filter((s) => /from "issue_work_products"/i.test(s));
+    const documentReads = singleHealthy.statements.filter((s) => /from "issue_documents"/i.test(s));
+    const attachmentReads = singleHealthy.statements.filter((s) => /from "issue_attachments"/i.test(s));
+    const healthyExhaustionReads = singleHealthy.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s));
     expect(workProductReads.length).toBeGreaterThan(0);
     expect(workProductReads.every((s) => /"issue_work_products"\."company_id"\s*=/i.test(s))).toBe(true);
     expect(documentReads.length).toBeGreaterThan(0);
     expect(documentReads.every((s) => /"issue_documents"\."company_id"\s*=/i.test(s))).toBe(true);
     expect(attachmentReads.length).toBeGreaterThan(0);
     expect(attachmentReads.every((s) => /"issue_attachments"\."company_id"\s*=/i.test(s))).toBe(true);
+    expect(healthyExhaustionReads).toHaveLength(0);
+
+    await ctx.db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId: f.companyId,
+      agentId: tasks[1]!.agentId,
+      issueId: tasks[1]!.issueId,
+      status: "failed",
+      runtimeMode: "native",
+      contextSnapshot: { issueId: tasks[1]!.issueId },
+      createdAt: new Date("2026-11-09T11:58:00.000Z"),
+      finishedAt: new Date("2026-11-09T11:58:30.000Z"),
+    });
+    const singleFailed = await recordStatements(async () => {
+      await request(server).get(`/api/issues/${tasks[1]!.identifier}/runs?view=recent`).expect(200);
+    });
+    const exhaustionReads = singleFailed.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s));
     expect(exhaustionReads.length).toBeGreaterThan(0);
     expect(exhaustionReads.every((s) => /"heartbeat_run_events"\."company_id"\s*=/i.test(s))).toBe(true);
 

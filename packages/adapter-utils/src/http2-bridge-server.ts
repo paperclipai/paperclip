@@ -450,9 +450,10 @@ export function wrapDuplexChannelAsNodeDuplex(
       }
     },
     final(callback) {
-      channel
-        .close()
-        .then(() => callback(), (error) => callback(error instanceof Error ? error : new Error(String(error))));
+      channel.close().then(undefined, (error) => {
+        duplex.destroy(error instanceof Error ? error : new Error(String(error)));
+      });
+      callback();
     },
   });
   channel.onData((chunk) => {

@@ -28,34 +28,47 @@ const NO_SECRETS: CompanySecret[] = [];
  */
 export function useRoutineFormOptions(
   companyId: string | null | undefined,
-  { active = true }: { active?: boolean } = {},
+  { active = true, includeSecrets = true }: { active?: boolean; includeSecrets?: boolean } = {},
 ) {
   const queryClient = useQueryClient();
   // Nothing is fetched until the form (or page) that needs these choices is shown.
   const enabled = Boolean(companyId) && active;
+  const secretsEnabled = enabled && includeSecrets;
   const { enabled: responsibilitiesOn } = useResponsibilitiesEnabled();
 
   const { userId } = useResolvedViewerId({ enabled: enabled && responsibilitiesOn });
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(companyId ?? ""),
-    queryFn: () => agentsApi.list(companyId!),
+    queryFn: ({ signal }) => agentsApi.list(companyId!, { signal }),
     enabled,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
-  const projectsQuery = useQuery({ ...companyProjectsQuery(companyId ?? "", { includeArchived: true }), enabled });
+  const projectsQuery = useQuery({
+    ...companyProjectsQuery(companyId ?? "", { includeArchived: true }),
+    enabled,
+    refetchOnWindowFocus: false,
+  });
   const directoryQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId ?? ""),
-    queryFn: () => accessApi.listUserDirectory(companyId!),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId!, { signal }),
     enabled,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const secretsQuery = useQuery({
     queryKey: queryKeys.secrets.list(companyId ?? ""),
-    queryFn: () => secretsApi.list(companyId!),
-    enabled,
+    queryFn: ({ signal }) => secretsApi.list(companyId!, { signal }),
+    enabled: secretsEnabled,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const responsibilitiesQuery = useQuery({
     queryKey: queryKeys.responsibilities.overview(companyId ?? "", { ownerUserId: userId }),
     queryFn: () => responsibilitiesApi.overview(companyId!),
     enabled: enabled && responsibilitiesOn && !!userId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   // Failed reads are reported, never shown as empty choices.
@@ -68,7 +81,7 @@ export function useRoutineFormOptions(
     { action: "load agents", view: agentsView },
     { action: "load projects", view: projectsView },
     { action: "load people", view: peopleView },
-    { action: "load secrets", view: secretsView },
+    ...(secretsEnabled ? [{ action: "load secrets", view: secretsView }] : []),
     { action: "load responsibilities", view: responsibilitiesView },
   ]
     .filter(({ view }) => view.kind === "error")
@@ -133,6 +146,8 @@ export function useRoutineFormOptions(
     allProjects: allProjects ?? NO_PROJECTS,
     people,
     secrets: secretsQuery.data ?? NO_SECRETS,
+    /** True while company secrets are being fetched for the first time. */
+    secretsLoading: secretsEnabled && secretsQuery.isPending,
     mentions,
     responsibilitiesOn,
     responsibilities,

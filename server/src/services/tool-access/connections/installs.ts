@@ -2,6 +2,7 @@ import { assertAgentToolAssignmentInteractions } from "../../connection-manageme
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnection, toConnectionInstall } from "./projection.js";
+import { projectEffectiveConnectionSummary } from "../profiles/projection.js";
 import { actorBinding } from "../actor.js";
 import { lockToolAssignmentAgents, lockToolConnectionRuntimeInputs } from "../assignment-locks.js";
 import type { ActorInfo } from "../types.js";
@@ -85,8 +86,14 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
   async function listConnectionInstalls(
     connectionId: string,
     companyId?: string,
+    existingConnection?: typeof toolConnections.$inferSelect,
   ): Promise<ToolConnectionInstall[]> {
-    const connection = await getConnectionRow(connectionId, companyId);
+    const connection =
+      existingConnection
+      && (existingConnection.id === connectionId || existingConnection.uid === connectionId)
+      && (companyId === undefined || existingConnection.companyId === companyId)
+        ? existingConnection
+        : await getConnectionRow(connectionId, companyId);
     const rows = await db
       .select()
       .from(toolConnectionInstalls)
@@ -106,8 +113,108 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
   async function resolveInstalledConnectionsForAgent(
     companyId: string,
     agentId: string,
-    options?: { agentVerified?: boolean },
+    options?: { agentVerified?: boolean; view?: "full" | "connections" },
   ): Promise<ToolConnection[]> {
+    if (options?.view === "connections") {
+      const summaryQuery = db
+        .select({
+          id: toolConnections.id,
+          companyId: toolConnections.companyId,
+          applicationId: toolConnections.applicationId,
+          name: toolConnections.name,
+          uid: toolConnections.uid,
+          connectionKind: toolConnections.connectionKind,
+          connectionPurpose: toolConnections.connectionPurpose,
+          ownership: toolConnections.ownership,
+          transport: toolConnections.transport,
+          authKind: toolConnections.authKind,
+          credentialSource: toolConnections.credentialSource,
+          credentialPolicy: toolConnections.credentialPolicy,
+          status: toolConnections.status,
+          enabled: toolConnections.enabled,
+          agentInstructions: toolConnections.agentInstructions,
+          healthStatus: toolConnections.healthStatus,
+          healthCheckedAt: toolConnections.healthCheckedAt,
+          createdByAgentId: toolConnections.createdByAgentId,
+          createdByUserId: toolConnections.createdByUserId,
+          createdAt: toolConnections.createdAt,
+          updatedAt: toolConnections.updatedAt,
+          configSourceTemplateKey: sql<string | null>`${toolConnections.config} ->> 'sourceTemplateKey'`,
+          configProvider: sql<string | null>`${toolConnections.config} ->> 'provider'`,
+          configConnectionMethodKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.config} ->> 'connectionMethodKey' else null end`,
+          configMethodConfig: sql<Record<string, unknown> | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.config} -> 'methodConfig' else null end`,
+          transportSourceTemplateKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} ->> 'sourceTemplateKey' else null end`,
+          transportConnectionMethodKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} ->> 'connectionMethodKey' else null end`,
+          transportMethodConfig: sql<Record<string, unknown> | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} -> 'methodConfig' else null end`,
+        })
+        .from(toolConnections)
+        .where(
+          and(
+            eq(toolConnections.companyId, companyId),
+            sql`exists (
+              select 1 from ${toolConnectionInstalls}
+              where ${toolConnectionInstalls.companyId} = ${toolConnections.companyId}
+                and ${toolConnectionInstalls.connectionId} = ${toolConnections.id}
+                and (
+                  (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId})
+                  or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId})
+                )
+            )`,
+          ),
+        )
+        .orderBy(asc(toolConnections.name));
+      let rows;
+      if (!options?.agentVerified) {
+        const summaryPromise = summaryQuery.then((result) => result);
+        summaryPromise.catch(() => undefined);
+        [, rows] = await Promise.all([
+          assertOptionalAgent(
+            companyId,
+            agentId,
+            "Tool connection install agent",
+          ),
+          summaryPromise,
+        ]);
+      } else {
+        rows = await summaryQuery;
+      }
+      return rows.map((row) => {
+        const config: Record<string, unknown> = {};
+        if (row.configSourceTemplateKey !== null) config.sourceTemplateKey = row.configSourceTemplateKey;
+        if (row.configProvider !== null) config.provider = row.configProvider;
+        if (row.configConnectionMethodKey !== null) config.connectionMethodKey = row.configConnectionMethodKey;
+        if (row.configMethodConfig !== null) config.methodConfig = row.configMethodConfig;
+        const transportConfig: Record<string, unknown> = {};
+        if (row.transportSourceTemplateKey !== null) transportConfig.sourceTemplateKey = row.transportSourceTemplateKey;
+        if (row.transportConnectionMethodKey !== null) transportConfig.connectionMethodKey = row.transportConnectionMethodKey;
+        if (row.transportMethodConfig !== null) transportConfig.methodConfig = row.transportMethodConfig;
+        return projectEffectiveConnectionSummary({
+          id: row.id,
+          companyId: row.companyId,
+          applicationId: row.applicationId,
+          name: row.name,
+          uid: row.uid,
+          connectionKind: row.connectionKind,
+          connectionPurpose: row.connectionPurpose,
+          ownership: row.ownership,
+          transport: row.transport,
+          authKind: row.authKind,
+          credentialSource: row.credentialSource,
+          credentialPolicy: row.credentialPolicy,
+          status: row.status,
+          enabled: row.enabled,
+          agentInstructions: row.agentInstructions,
+          healthStatus: row.healthStatus,
+          healthCheckedAt: row.healthCheckedAt,
+          createdByAgentId: row.createdByAgentId,
+          createdByUserId: row.createdByUserId,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+          config,
+          transportConfig,
+        });
+      });
+    }
     const installRowsQuery = db
       .select()
       .from(toolConnectionInstalls)

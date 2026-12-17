@@ -359,6 +359,7 @@ const pluginEvictionSuitePaths = [
   "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
 ];
+const pluginWarmToPerTurnSuitePath = "server/src/services/native-runtime/plugin-runner-warm-to-per-turn.integration.test.ts";
 const dotRunnerSuitePath = "server/src/__tests__/dot-runner.test.ts";
 const restartRecoverySuitePath =
   "server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts";
@@ -413,14 +414,14 @@ test("12 PR without-chat shards plus the dedicated chat and native-runner lanes 
   assert.ok(!files.includes(warmCheckpointOwnershipSuitePath));
   assert.ok(!files.includes(warmSuccessorRunnerReleaseSuitePath));
   assert.ok(!files.includes(pluginWarmOwnerSuitePath));
-  for (const suitePath of [...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths]) {
+  for (const suitePath of [...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, pluginWarmToPerTurnSuitePath]) {
     assert.ok(!files.includes(suitePath));
   }
   const excludedNightly = shards[0].excludedNightlySuites ?? [];
   for (const shard of shards) {
     assert.deepEqual(shard.excludedNightlySuites ?? [], excludedNightly, "nightly exclusions must agree across shards");
   }
-  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
+  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, pluginWarmToPerTurnSuitePath, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
   assert.equal(new Set(files).size, files.length);
   const defaultRun = dryRunJson([], prEnv);
   assert.ok(defaultRun.generalServerSuiteCount === full.generalServerSuiteCount);
@@ -458,7 +459,7 @@ for (const [caller, envOverrides] of [["Release", { GITHUB_WORKFLOW: "Release" }
     assert.ok(files.includes(warmCheckpointOwnershipSuitePath));
     assert.ok(files.includes(warmSuccessorRunnerReleaseSuitePath));
     assert.ok(files.includes(pluginWarmOwnerSuitePath));
-    for (const suitePath of [...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths]) {
+    for (const suitePath of [...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, pluginWarmToPerTurnSuitePath]) {
       assert.ok(files.includes(suitePath));
     }
     assert.deepEqual([...files, ...allChatSuites].sort(), full.selectedGeneralServerSuites.sort());
@@ -500,6 +501,7 @@ test("the native-runner lane runs exactly the cargo-dependent suites", () => {
     pluginWarmOwnerSuitePath,
     ...pluginReleaseResumeSuitePaths,
     ...pluginEvictionSuitePaths,
+    pluginWarmToPerTurnSuitePath,
   ]);
 });
 
