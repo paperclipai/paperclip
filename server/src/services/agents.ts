@@ -27,6 +27,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
   const {
     normalizeAgentRows,
     listCompanyAgentRows,
+    listCompanyOrgAgentRows,
     getById,
     getIdentityById,
   } = agentRecordQueries(db);
@@ -295,12 +296,11 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     },
 
     orgForCompany: async (companyId: string) => {
-      const allCompanyRows = await listCompanyAgentRows(companyId);
-      const rows = allCompanyRows.filter((row) => row.status !== "terminated");
-      const normalizedRows = normalizeAgentRows(rows, allCompanyRows);
-      const byManager = new Map<string | null, typeof normalizedRows>();
-      for (const row of normalizedRows) {
-        const key = row.reportsTo && rows.some((candidate) => candidate.id === row.reportsTo) ? row.reportsTo : null;
+      const rows = await listCompanyOrgAgentRows(companyId);
+      const activeIds = new Set(rows.map((row) => row.id));
+      const byManager = new Map<string | null, typeof rows>();
+      for (const row of rows) {
+        const key = row.reportsTo && activeIds.has(row.reportsTo) ? row.reportsTo : null;
         const group = byManager.get(key) ?? [];
         group.push(row);
         byManager.set(key, group);
@@ -310,6 +310,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         const members = byManager.get(managerId) ?? [];
         return members.map((member) => ({
           ...member,
+          urlKey: normalizeAgentUrlKey(member.name) ?? member.id,
           reports: build(member.id),
         }));
       };

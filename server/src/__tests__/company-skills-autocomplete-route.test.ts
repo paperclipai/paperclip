@@ -193,6 +193,96 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
     expect(fullZeta).toHaveProperty("attachedAgentCount");
   }, 60_000);
 
+  it("collapses whitespace and truncates long descriptions to <= 120 chars on view=autocomplete while preserving full /skills descriptions", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Truncation");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    const longId = randomUUID();
+    const whitespaceId = randomUUID();
+    const emojiBoundaryId = randomUUID();
+    const fullLongDescription =
+      "  First paragraph with   irregular\tspacing.\n\nSecond paragraph explaining every single detail of how this skill works in production across multiple lines and repositories so that the full description exceeds two hundred characters easily.  ";
+    const emojiDescription = `${"a".repeat(118)}🚀${"b".repeat(20)}`;
+
+    await ctx.db.insert(companySkills).values([
+      {
+        id: longId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/long-desc`,
+        slug: "long-desc",
+        name: "Long Desc Skill",
+        description: fullLongDescription,
+        markdown: "# Long",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: whitespaceId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/whitespace-desc`,
+        slug: "whitespace-desc",
+        name: "Whitespace Desc Skill",
+        description: "   \n\t  ",
+        markdown: "# Whitespace",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: emojiBoundaryId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/emoji-desc`,
+        slug: "emoji-desc",
+        name: "Emoji Desc Skill",
+        description: emojiDescription,
+        markdown: "# Emoji",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+    ]);
+
+    const autoRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect(autoRes.headers.etag).toMatch(/^W\/"/);
+
+    const items = autoRes.body as Array<{ id: string; description: string | null }>;
+    const longItem = items.find((item) => item.id === longId);
+    const whitespaceItem = items.find((item) => item.id === whitespaceId);
+    const emojiItem = items.find((item) => item.id === emojiBoundaryId);
+
+    expect(longItem?.description).toBeTruthy();
+    expect(longItem!.description!).not.toMatch(/[\r\n\t]/);
+    expect(Array.from(longItem!.description!).length).toBeLessThanOrEqual(120);
+    expect(longItem!.description!.endsWith("…")).toBe(true);
+    expect(longItem!.description!.startsWith("First paragraph with irregular spacing. Second paragraph")).toBe(true);
+
+    expect(whitespaceItem?.description).toBeNull();
+
+    expect(emojiItem?.description).toBe(`${"a".repeat(118)}🚀…`);
+    expect(Array.from(emojiItem!.description!).length).toBe(120);
+
+    // Weak ETag matches the truncated autocomplete payload
+    await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .set("If-None-Match", autoRes.headers.etag!)
+      .expect(304);
+
+    // Full /skills endpoint still returns the unmodified full description
+    const fullRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills`)
+      .expect(200);
+    const fullLong = (fullRes.body as Array<{ id: string; description: string | null }>).find(
+      (item) => item.id === longId,
+    );
+    expect(fullLong?.description).toBe(fullLongDescription);
+  }, 60_000);
+
   it("enforces project-scoped skill source visibility on view=autocomplete", async () => {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Visibility");
 
