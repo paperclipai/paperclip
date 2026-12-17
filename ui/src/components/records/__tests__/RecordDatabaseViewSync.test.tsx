@@ -258,6 +258,36 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     window.history.replaceState(null, "", "/");
   });
 
+  async function flushTicks(count = 4) {
+    for (let i = 0; i < count; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+  }
+
+  function makeSampleRecord(id: string, title: string) {
+    return {
+      id,
+      companyId: "company-1",
+      databaseId: SAMPLE_DATABASE.id,
+      recordKey: id,
+      title,
+      properties: { status: "ready" },
+      position: 0,
+      generation: 1,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+  }
+
+  function findTitleHeader() {
+    return Array.from(container.querySelectorAll("th")).find(
+      (th) => th.hasAttribute("aria-sort") && th.textContent?.includes("Connector"),
+    );
+  }
+
   async function renderDatabasePage(initialEntry: string) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -274,11 +304,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
         </QueryClientProvider>,
       );
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
   }
 
   it("syncs the active view into the URL and defaults to the last visited view on return", async () => {
@@ -673,11 +699,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
         </QueryClientProvider>,
       );
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
 
     expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
@@ -719,11 +741,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     await act(async () => {
       navigateFn!("/records/aeo/citations");
     });
-    for (let i = 0; i < 6; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks(6);
 
     expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.getDatabase).toHaveBeenCalledWith(
@@ -731,7 +749,6 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       "aeo/citations",
       { signal: expect.any(AbortSignal) },
     );
-    // Must not fire any stale marketing/campaigns queries or leak Campaigns search/filters into Citations.
     const staleCampaignCalls = mockRecordsApi.queryRecords.mock.calls.filter(
       (call) => call[1] === "marketing/campaigns",
     );
@@ -740,10 +757,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
       "company-1",
       "aeo/citations",
-      expect.objectContaining({
-        search: undefined,
-        filters: [],
-      }),
+      expect.objectContaining({ search: undefined, filters: [] }),
       { signal: expect.any(AbortSignal) },
     );
   });
@@ -755,32 +769,17 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       sorts: [{ field: "createdAt", direction: "desc" }],
       settings: { cardPreview: "document" },
     };
-    const sampleRecord = {
-      id: "rec-view-1",
-      companyId: "company-1",
-      databaseId: SAMPLE_DATABASE.id,
-      recordKey: "view-1",
-      title: "View Switch Item",
-      properties: { status: "ready" },
-      position: 0,
-      generation: 1,
-      archivedAt: null,
-      createdAt: "2026-12-10T00:00:00.000Z",
-      updatedAt: "2026-12-10T00:00:00.000Z",
-    };
     mockRecordsApi.getDatabase.mockResolvedValue({
       ...SAMPLE_DATABASE,
       views: [TABLE_VIEW, filteredBoardView],
     });
     mockRecordsApi.queryRecords.mockResolvedValue({
-      records: [sampleRecord],
+      records: [makeSampleRecord("rec-view-1", "View Switch Item")],
       nextCursor: null,
     });
     mockRecordsApi.queryRecords.mockClear();
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     let navigateFn: ReturnType<typeof useNavigate> | null = null;
     function NavHarness() {
       navigateFn = useNavigate();
@@ -801,12 +800,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
         </QueryClientProvider>,
       );
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
-
+    await flushTicks();
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
     expect(latestSearch).toBe(`?view=${TABLE_VIEW.id}`);
 
@@ -816,15 +810,10 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       (btn) => btn.textContent?.includes("By Status"),
     );
     expect(byStatusTab).toBeDefined();
-
     await act(async () => {
       byStatusTab!.click();
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
 
     expect(latestSearch).toBe(`?view=${filteredBoardView.id}`);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
@@ -839,33 +828,24 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       { signal: expect.any(AbortSignal) },
     );
 
-    // Browser Back returns to All Records (already fresh in cache -> 0 redundant fetches).
+    // Browser Back/Forward reuse fresh cached results with 0 redundant fetches.
     mockRecordsApi.queryRecords.mockClear();
     await act(async () => {
       navigateFn!(-1);
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
     expect(latestSearch).toBe(`?view=${TABLE_VIEW.id}`);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
 
-    // Browser Forward returns to By Status (already fresh in cache -> 0 redundant fetches).
     await act(async () => {
       navigateFn!(1);
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
     expect(latestSearch).toBe(`?view=${filteredBoardView.id}`);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
 
     // Switch back to All Records and verify manual sort edit updates queryPayload,
-    // updates the visible column aria-sort, and survives a database metadata refresh.
+    // updates aria-sort, and survives a database metadata refresh.
     const allRecordsTab = Array.from(container.querySelectorAll("button")).find(
       (btn) => btn.textContent?.includes("All Records"),
     );
@@ -873,11 +853,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     await act(async () => {
       allRecordsTab!.click();
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
     expect(latestSearch).toBe(`?view=${TABLE_VIEW.id}`);
 
     mockRecordsApi.queryRecords.mockClear();
@@ -886,106 +862,57 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       sorts: [{ field: "title", direction: "asc" }],
     });
 
-    const findTitleHeader = () =>
-      Array.from(container.querySelectorAll("th")).find(
-        (th) => th.hasAttribute("aria-sort") && th.textContent?.includes("Connector"),
-      );
     const titleHeader = findTitleHeader();
-    expect(titleHeader).toBeDefined();
     expect(titleHeader?.getAttribute("aria-sort")).toBe("none");
-    const sortButton = titleHeader!.querySelector("button");
-    expect(sortButton).not.toBeNull();
-
     await act(async () => {
-      sortButton!.click();
+      titleHeader!.querySelector("button")!.click();
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
 
     expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
       "company-1",
       "connectors",
-      expect.objectContaining({
-        sorts: [{ field: "title", direction: "asc" }],
-      }),
+      expect.objectContaining({ sorts: [{ field: "title", direction: "asc" }] }),
       { signal: expect.any(AbortSignal) },
     );
 
-    // Metadata refresh for the database must not wipe the local manual sort edit.
     await act(async () => {
       await queryClient.invalidateQueries({
         queryKey: ["records", "company-1", "database", "connectors", false],
       });
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
     expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
   });
 
   it("preserves local sort overrides across fallback layout changes via View Settings (Table -> Board -> Table)", async () => {
-    const sampleRecord = {
-      id: "rec-fallback-sort-1",
-      companyId: "company-1",
-      databaseId: SAMPLE_DATABASE.id,
-      recordKey: "fallback-sort-1",
-      title: "Fallback Sort Item",
-      properties: { status: "ready" },
-      position: 0,
-      generation: 1,
-      archivedAt: null,
-      createdAt: "2026-12-10T00:00:00.000Z",
-      updatedAt: "2026-12-10T00:00:00.000Z",
-    };
-    mockRecordsApi.getDatabase.mockResolvedValue({
-      ...SAMPLE_DATABASE,
-      views: [],
-    });
+    mockRecordsApi.getDatabase.mockResolvedValue({ ...SAMPLE_DATABASE, views: [] });
     mockRecordsApi.queryRecords.mockResolvedValue({
-      records: [sampleRecord],
+      records: [makeSampleRecord("rec-fallback-sort-1", "Fallback Sort Item")],
       nextCursor: null,
     });
 
     await renderDatabasePage("/records/connectors?view=table");
     expect(latestSearch).toBe("?view=table");
-
-    const findTitleHeader = () =>
-      Array.from(container.querySelectorAll("th")).find(
-        (th) => th.hasAttribute("aria-sort") && th.textContent?.includes("Connector"),
-      );
-    const initialHeader = findTitleHeader();
-    expect(initialHeader?.getAttribute("aria-sort")).toBe("none");
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("none");
 
     // Apply a manual sort edit on the fallback table view.
     mockRecordsApi.queryRecords.mockClear();
     await act(async () => {
-      initialHeader!.querySelector("button")!.click();
+      findTitleHeader()!.querySelector("button")!.click();
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
     expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
       "company-1",
       "connectors",
-      expect.objectContaining({
-        sorts: [{ field: "title", direction: "asc" }],
-      }),
+      expect.objectContaining({ sorts: [{ field: "title", direction: "asc" }] }),
       { signal: expect.any(AbortSignal) },
     );
 
-    // Open View Settings -> Layout and switch Table -> Board.
-    const viewSettingsTrigger = container.querySelector(
-      'button[aria-label="View settings"]',
-    ) as HTMLButtonElement | null;
+    // Open View Settings -> Layout and switch Table -> Board -> Table without losing the sort override.
+    const viewSettingsTrigger = container.querySelector('button[aria-label="View settings"]') as HTMLButtonElement | null;
     expect(viewSettingsTrigger).not.toBeNull();
     await act(async () => {
       viewSettingsTrigger!.click();
@@ -1006,17 +933,11 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     await act(async () => {
       boardOptionBtn!.click();
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
     expect(latestSearch).toBe("?view=board");
     expect(container.textContent).toContain("Fallback Sort Item");
-    // Query payload did not reset back to default position sort (0 redundant fetches because payload is unchanged).
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
 
-    // Switch back Board -> Table via View Settings and verify the manual sort survived.
     const tableOptionBtn = Array.from(document.body.querySelectorAll("button")).find(
       (btn) => btn.textContent?.trim() === "Table" && !container.contains(btn),
     );
@@ -1024,11 +945,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     await act(async () => {
       tableOptionBtn!.click();
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
     expect(latestSearch).toBe("?view=table");
     expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
