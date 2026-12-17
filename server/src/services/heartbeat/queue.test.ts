@@ -726,7 +726,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const [formerComment, ownComment] = await db.insert(issueComments).values(["For the former owner", "For the new owner"].map(body => ({
       companyId: company.id, issueId: issue.id, authorType: "user" as const, authorUserId: user.id, body,
     }))).returning();
-    // The wake merged last sets the reason; the saved stage or continuation stays on the wake either way.
     const extra = (owner: string) => carried === "stage"
       ? { executionStage: { stageId: `${owner}-stage`, stageType: "review", wakeRole: "reviewer" } }
       : { livenessContinuationSourceRunId: randomUUID() };
@@ -750,14 +749,12 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, interruptedRunId: interruptedRun.id },
     });
 
-    // The verified handoff moves the former owner's comments to the new assignee and leaves its stage or continuation behind.
     expect(run).toMatchObject({ status: "queued", contextSnapshot: { wakeCommentIds: [formerComment.id],
       queuedCommentSourceWakeIds: [handoff.id] } });
     expect(run!.contextSnapshot).not.toHaveProperty("executionStage");
     expect(run!.contextSnapshot).not.toHaveProperty("livenessContinuationSourceRunId");
     const receipts = new Map((await db.select().from(agentWakeupRequests)).map(wake => [wake.id, wake]));
     expect(receipts.get(handoff.id)).toMatchObject({ status: "coalesced", runId: run!.id, agentId: previousAgent.id });
-    // The new assignee's own wake keeps its stage or continuation and waits for the release drain.
     expect(receipts.get(own.id)).toEqual(own);
     expect(deps.executeRun).not.toHaveBeenCalled();
   });

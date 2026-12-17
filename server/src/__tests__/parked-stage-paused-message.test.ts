@@ -136,7 +136,6 @@ describePostgres("paused messages that share a receipt with a review stage", () 
     expect(first.context.wakeCommentIds).not.toContain(other.id);
     expect(first.context).not.toHaveProperty("executionStage");
 
-    // The first run completes the issue, so the second comment outlives its stage.
     const otherDeliveries = deliveries(other.id);
     expect(otherDeliveries).toHaveLength(1);
     const [second] = otherDeliveries;

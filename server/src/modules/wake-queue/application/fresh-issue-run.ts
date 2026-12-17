@@ -90,7 +90,6 @@ type FreshIssueRunInput = {
 };
 
 const COMMENT_WAKE_REASONS = ["issue_commented", "issue_reopened_via_comment"];
-// Work a former owner saved for itself ends with a verified reassignment.
 const HANDOFF_ADOPTABLE_WAKE_REASONS = [
   ...COMMENT_WAKE_REASONS,
   ...EXECUTION_STAGE_WAKE_REASONS,
@@ -100,9 +99,6 @@ const HANDOFF_ADOPTABLE_WAKE_REASONS = [
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate, handoffAgentId: string | null): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
-  // The admitting agent's own stage or continuation waits for the release drain.
-  // A verified handoff adopts the former owner's comments, whichever wake merged
-  // last, and leaves its stage or continuation behind with the coalesced wake.
   const fromHandoff = handoffAgentId !== null && wake.agentId === handoffAgentId;
   const reasons = fromHandoff ? HANDOFF_ADOPTABLE_WAKE_REASONS : COMMENT_WAKE_REASONS;
   // Durable chat and interaction wakes carry their own actor, source, and session.
