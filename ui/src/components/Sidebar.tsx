@@ -165,7 +165,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   return (
     <aside
       className={cn(
-        "w-full h-full min-h-0 flex flex-col",
+        "w-full h-full min-h-0 min-w-0 flex flex-col",
         streamlinedUiEnabled
           ? primarySidebarStyles.surface
           : "border-r border-border bg-background",

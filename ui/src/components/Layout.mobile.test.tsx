@@ -601,6 +601,8 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(mockSidebarMount).toHaveBeenCalledTimes(1);
     expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
     expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.classList.contains("min-w-0")).toBe(true);
+    expect(getSidebarWrapper()?.parentElement?.classList.contains("min-w-0")).toBe(true);
     expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
 
     // Navigate to Company Settings (replacesPrimarySidebar === true)
@@ -622,6 +624,8 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(mockSidebarMount).toHaveBeenCalledTimes(1);
     expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
     expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.classList.contains("min-w-0")).toBe(true);
+    expect(getSidebarWrapper()?.parentElement?.classList.contains("min-w-0")).toBe(true);
     expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
     expect(Boolean(getSidebarWrapper()?.hasAttribute("inert") || getSidebarWrapper()?.inert)).toBe(false);
   });
