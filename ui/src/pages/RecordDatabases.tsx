@@ -725,7 +725,7 @@ export function RecordPathRoute() {
   }
 
   if (resolution?.kind === "database") {
-    return <RecordDatabaseDetail databasePath={resolution.path} />;
+    return <RecordDatabaseDetail key={resolution.path} databasePath={resolution.path} />;
   }
 
   if (resolution?.kind === "folder") {
