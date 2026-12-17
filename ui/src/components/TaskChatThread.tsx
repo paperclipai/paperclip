@@ -25,6 +25,7 @@ import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from 
 import type { TranscriptEntry } from "@/adapters";
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
+import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -465,6 +466,8 @@ function durableInputLabel(
     return interaction.title ?? "Choose options";
   if (interaction.kind === "request_item_verdicts")
     return interaction.title ?? "Review items";
+  if (interaction.kind === "request_decision_view")
+    return interaction.title ?? "Interactive review";
   if (interaction.kind === "connection_intent")
     return interaction.title ?? "Connect service";
   if (interaction.kind === "suggest_routine")
@@ -564,6 +567,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onCancelInteraction,
     onSkipInteraction,
     onSubmitInteractionVerdicts,
+    onSubmitInteractionDecision,
     externalReferences,
     threadHeader,
     browsers = EMPTY_BROWSERS,
@@ -661,6 +665,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
+  const recordActivityItems = useRecordActivityItems(props.creationActivity ?? [], companyId);
   const createdTaskItems = useMemo(() => {
     const representedTaskIds = new Set(taskHandoffs.handoffs.map((handoff) => handoff.issueId));
     for (const interaction of interactions ?? []) {
@@ -1602,6 +1607,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const item of createdSkillItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
     }
+    for (const item of recordActivityItems) {
+      entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
+    }
     for (const item of createdTaskItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 3 });
     }
@@ -1632,6 +1640,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [
     createdProjectItems,
     createdSkillItems,
+    recordActivityItems,
     createdTaskItems,
     browsers,
     hasOlderComments,
@@ -3200,6 +3209,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         onSubmitInteractionAnswers={onSubmitInteractionAnswers}
         onCancelInteraction={onCancelInteraction}
         onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+        onSubmitInteractionDecision={onSubmitInteractionDecision}
         onUploadImage={imageUploadHandler}
         mentions={mentions}
         externalReferences={externalReferences}
@@ -3214,6 +3224,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       onSubmitInteractionAnswers,
       onCancelInteraction,
       onSubmitInteractionVerdicts,
+      onSubmitInteractionDecision,
       imageUploadHandler,
       mentions,
       externalReferences,
@@ -3277,6 +3288,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         onRejectInteraction={onRejectInteraction}
         onSubmitInteractionAnswers={onSubmitInteractionAnswers}
         onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+        onSubmitInteractionDecision={onSubmitInteractionDecision}
         onUploadImage={imageUploadHandler}
         mentions={mentions}
         externalReferences={externalReferences}
@@ -3657,6 +3669,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         retryFailedRunId={retryFailedRunId}
                         onOpenSkill={onOpenSkill}
                         onOpenBrowser={onOpenBrowser}
+                        companyId={companyId}
                         tail={
                           tailRunId ||
                           optimisticRunnerStartup ||

@@ -128,7 +128,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     issuePrefix: companies.issuePrefix,
     issueCounter: companies.issueCounter,
     budgetMonthlyCents: companies.budgetMonthlyCents,
-    spentMonthlyCents: companies.spentMonthlyCents,
     defaultResponsibleUserId: companies.defaultResponsibleUserId,
     defaultDecisionOwnerUserId: companies.defaultDecisionOwnerUserId,
     budgetOwnerUserId: companies.budgetOwnerUserId,
@@ -143,11 +142,14 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     updatedAt: companies.updatedAt,
   };
 
-  function enrichCompany<T extends { logoAssetId: string | null; status: string; pauseReason: string | null }>(company: T) {
+  function enrichCompany<
+    T extends { logoAssetId: string | null; status: string; pauseReason: string | null; spentMonthlyCents: number },
+  >(company: T) {
     return {
       ...company,
       status: company.status as Company["status"],
       pauseReason: company.pauseReason as Company["pauseReason"],
+      spentMonthlyCents: Number(company.spentMonthlyCents ?? 0),
       logoUrl: company.logoAssetId ? `/api/assets/${company.logoAssetId}/content` : null,
     };
   }
@@ -161,43 +163,21 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     };
   }
 
-  async function getMonthlySpendByCompanyIds(
-    companyIds: string[],
-    database: Pick<Db, "select"> = db,
-  ) {
-    if (companyIds.length === 0) return new Map<string, number>();
-    const { start, end } = currentUtcMonthWindow();
-    const rows = await database
-        .select({
-          companyId: costEvents.companyId,
-          spentMonthlyCents: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
-        })
-      .from(costEvents)
-      .where(
-        and(
-          inArray(costEvents.companyId, companyIds),
-          gte(costEvents.occurredAt, start),
-          lt(costEvents.occurredAt, end),
-        ),
-      )
-      .groupBy(costEvents.companyId);
-    return new Map(rows.map((row) => [row.companyId, Number(row.spentMonthlyCents ?? 0)]));
-  }
-
-  async function hydrateCompanySpend<T extends { id: string; spentMonthlyCents: number }>(
-    rows: T[],
-    database: Pick<Db, "select"> = db,
-  ) {
-    const spendByCompanyId = await getMonthlySpendByCompanyIds(rows.map((row) => row.id), database);
-    return rows.map((row) => ({
-      ...row,
-      spentMonthlyCents: spendByCompanyId.get(row.id) ?? 0,
-    }));
-  }
-
   function getCompanyQuery(database: Pick<Db, "select">) {
+    const { start, end } = currentUtcMonthWindow();
     return database
-      .select(companySelection)
+      .select({
+        ...companySelection,
+        spentMonthlyCents: sql<number>`(
+          select coalesce(sum(${costEvents.costCents}), 0)::double precision
+          from ${costEvents}
+          where ${and(
+            eq(costEvents.companyId, companies.id),
+            gte(costEvents.occurredAt, start),
+            lt(costEvents.occurredAt, end),
+          )}
+        )`,
+      })
       .from(companies)
       .leftJoin(companyLogos, eq(companyLogos.companyId, companies.id));
   }
@@ -282,8 +262,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
   return {
     list: async () => {
       const rows = await getCompanyQuery(db);
-      const hydrated = await hydrateCompanySpend(rows);
-      return hydrated.map((row) => enrichCompany(row));
+      return rows.map((row) => enrichCompany(row));
     },
 
     getById: async (id: string) => {
@@ -296,8 +275,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(eq(companies.id, id))
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
-      const [hydrated] = await hydrateCompanySpend([row], db);
-      return enrichCompany(hydrated);
+      return enrichCompany(row);
     },
 
     create: async (data: typeof companies.$inferInsert) => {
@@ -308,8 +286,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(eq(companies.id, created.id))
         .then((rows) => rows[0] ?? null);
       if (!row) throw notFound("Company not found after creation");
-      const [hydrated] = await hydrateCompanySpend([row], db);
-      return enrichCompany(hydrated);
+      return enrichCompany(row);
     },
 
     update: async (
@@ -324,7 +301,14 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         if (data.status !== undefined || data.budgetMonthlyCents !== undefined) {
           await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, id)).for("no key update");
         }
-        const existing = await getCompanyQuery(tx)
+        const existing = await tx
+          .select({
+            id: companies.id,
+            status: companies.status,
+            logoAssetId: companyLogos.assetId,
+          })
+          .from(companies)
+          .leftJoin(companyLogos, eq(companyLogos.companyId, companies.id))
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
@@ -437,19 +421,17 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           await budgetServiceInTransaction(tx as unknown as Db, budgetPublications).upsertPolicy(id, {
             scopeType: "company", scopeId: id, amount: data.budgetMonthlyCents, isActive: data.budgetMonthlyCents > 0, windowKind: "calendar_month_utc",
           }, actor.actorType === "user" ? actor.actorId : null);
-          const [budgetUpdated] = await tx.select().from(companies).where(eq(companies.id, id));
-          Object.assign(updated, budgetUpdated);
         }
-        const [hydrated] = await hydrateCompanySpend([{
-          ...updated,
-          logoAssetId: logoAssetId === undefined ? existing.logoAssetId : logoAssetId,
-        }], tx);
+        const row = await getCompanyQuery(tx)
+          .where(eq(companies.id, id))
+          .then((rows) => rows[0] ?? null);
+        if (!row) return null;
 
         const shouldLogReactivation = willReactivate &&
           (existing.status === "archived" || agentsRestored > 0);
 
         return {
-          company: enrichCompany(hydrated),
+          company: enrichCompany(row),
           reactivated: shouldLogReactivation ? { agentsRestored } : null,
           archiveCascade,
           unarchived: willReactivate && existing.status === "archived",
@@ -541,9 +523,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
-        const [hydrated] = await hydrateCompanySpend([row], tx);
         return {
-          company: enrichCompany(hydrated),
+          company: enrichCompany(row),
           cascade,
         };
       });

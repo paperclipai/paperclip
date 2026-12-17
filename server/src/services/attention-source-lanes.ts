@@ -770,11 +770,11 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
   } = options;
 
   return timing.time("sources", async () => {
-    const idleExternalChatIssueIdsPromise = timing.time("lane_idle_chat", async (setAttrs) => {
-      const ids = await loadIdleExternalChatIssueIds(readDb, companyId);
-      setAttrs({ "attention.read.idle_chat_issue_count": ids.length });
-      return ids;
-    });
+    const idleExternalChatIssueIdsPromise: Promise<readonly string[]> = includeApprovals || includeAllSources
+      ? timing.time("lane_idle_chat", async (setAttrs) => {
+          const ids = await loadIdleExternalChatIssueIds(readDb, companyId);
+          setAttrs({ "attention.read.idle_chat_issue_count": ids.length }); return ids;
+        }) : Promise.resolve([]);
     const approvalsPromise = loadApprovalLane(options, idleExternalChatIssueIdsPromise);
     const interactionsPromise = loadInteractionLane(options);
     const recoveryPromise = loadRecoveryLane(options);
@@ -798,16 +798,18 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       ? new Promise<Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>> | null>((resolve, reject) => {
           let settled = false;
           let remaining = 2;
-          const start = (loadActiveChatEndpoints: boolean) => {
+          let reviewsEmpty = false;
+          void reviewsPromise.then((rows) => { if (rows.length === 0) reviewsEmpty = true; }, () => undefined);
+          const start = (loadActiveChatEndpoints: boolean, loadReviewFacts: boolean) => {
             if (settled) return;
             settled = true;
-            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints }).then(resolve, reject);
+            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints, loadReviewFacts }).then(resolve, reject);
           };
           const doneEmpty = () => { if (!settled && --remaining === 0) { settled = true; resolve(null); } };
           const fail = (err: unknown) => { if (!settled) { settled = true; reject(err); } };
-          fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true) : doneEmpty(), fail);
+          fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true, !reviewsEmpty) : doneEmpty(), fail);
           reviewAndInteractionPrePromise.then((pre) => pre.suspectReviewRows.length > 0
-            ? start(pre.suspectReviewRows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null))
+            ? start(pre.suspectReviewRows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null), true)
             : doneEmpty(), fail);
         })
       : Promise.resolve(null);
@@ -847,10 +849,14 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
             activeRecoveryActions: pre.activeRecoveryActionFacts,
             pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
             pendingInteractions: pre.pendingInteractionFacts,
-            activeRuns: shared?.activeRuns ?? [],
-            activeWakes: shared?.activeWakes ?? [],
+            activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
             livenessEscalationIssues: shared?.livenessEscalationIssues ?? [],
+            strandedRecoveryIssues: shared?.strandedRecoveryIssues,
+            undeliveredToolDeliveries: shared?.undeliveredToolDeliveries,
+            runLinkedToolWakes: shared?.runLinkedToolWakes,
+            deliveredToolContinuationCandidates: shared?.deliveredToolContinuationCandidates,
             activeChatEndpoints: hasExternalWaitSuspects ? shared?.activeChatEndpoints : undefined,
+            skipUserNames: true,
           },
         });
       });

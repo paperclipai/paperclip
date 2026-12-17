@@ -7,7 +7,6 @@ import { canManageAiConnections } from "./ai-connections.js";
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { promptInjectionPreventionService } from "../services/prompt-injection-prevention.js";
-import { aiConnectionService } from "../services/ai-connections.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
 
@@ -34,15 +33,18 @@ export function promptInjectionPreventionRoutes(db: Db) {
     res.json(await service.configure(companyId, getActorInfo(req).actorId, req.body));
   });
   router.get("/companies/:companyId/prompt-injection-prevention/models", async (req, res) => {
-    const companyId = req.params.companyId as string, userId = getActorInfo(req).actorId;
+    const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId); assertBoard(req);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden();
-    const choice = (await service.choices(companyId, userId)).find(c => c.id === req.query.connectionId);
-    if (!choice) throw forbidden();
-    const [, models] = await Promise.all([
-      aiConnectionService(db).selectPromptInjectionPrevention({ companyId, userId, connectionId: choice.id, grantId: choice.grantId }),
-      listOpenRouterModels(),
-    ]);
+    const parsedConnectionId = z.string().uuid().safeParse(req.query.connectionId);
+    if (!parsedConnectionId.success) throw forbidden();
+    const userId = getActorInfo(req).actorId;
+    const connectionPromise = service.resolveModelsConnection(companyId, userId, parsedConnectionId.data);
+    const modelsPromise = listOpenRouterModels();
+    // Prevent an unhandled rejection if connection validation fails before a slow catalog request rejects.
+    modelsPromise.catch(() => {});
+    await connectionPromise;
+    const models = await modelsPromise;
     res.json(models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") })));
   });
   router.post("/companies/:companyId/prompt-injection-prevention/test", validate(z.object({}).strict()), async (req, res) => {

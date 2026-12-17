@@ -1,6 +1,6 @@
 {
-  "id": "926b33da-5c88-4689-a0a4-58bf8674619d",
-  "prevId": "1b1391fb-81c4-4e9a-9049-c5240094dd97",
+  "id": "cc24ad5f-a660-41ba-a58d-cad5dbcc9e98",
+  "prevId": "e0561cf1-87ad-4085-9782-44d57033ad2e",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1711,6 +1711,40 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"action\" = 'attention.transferred'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_log_company_source_issue_created_idx": {
+          "name": "activity_log_company_source_issue_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"details\" ->> 'sourceIssueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"activity_log\".\"details\" ->> 'sourceIssueId') IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -52595,6 +52629,27 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "native_run_finalizations_company_issue_idx": {
+          "name": "native_run_finalizations_company_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -60399,6 +60454,46 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "records_company_database_active_order_idx": {
+          "name": "records_company_database_active_order_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "position",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"records\".\"archived_at\" IS NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -68084,6 +68179,33 @@
           "isUnique": false,
           "where": "\"tool_call_events\".\"error_message\" is not null",
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tool_call_events_company_connection_created_idx": {
+          "name": "tool_call_events_company_connection_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "connection_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }

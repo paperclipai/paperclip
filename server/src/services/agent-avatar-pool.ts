@@ -100,13 +100,18 @@ export function createAgentAvatarPool(
     }, Math.max(1, idleTimeoutMs));
     timer.unref(); timers.set(worker, timer);
   }
-  function prewarm(): boolean {
-    if (closed || concurrency <= 0 || workers.size > 0) return false;
-    let worker: Worker;
-    try { worker = spawn(); }
-    catch { return false; }
-    parkIdle(worker);
-    return true;
+  function prewarm(count = 1): boolean {
+    const targetCount = Math.min(concurrency, Math.max(0, Math.floor(count)));
+    if (closed || targetCount <= 0 || workers.size >= targetCount) return false;
+    let spawned = false;
+    while (workers.size < targetCount) {
+      let worker: Worker;
+      try { worker = spawn(); }
+      catch { break; }
+      parkIdle(worker);
+      spawned = true;
+    }
+    return spawned;
   }
   function drain() {
     while (!closed && active < concurrency && queue.length) {
@@ -146,7 +151,9 @@ export function createAgentAvatarPool(
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     idle.length = 0;
-    await Promise.all([...workers].map(worker => worker.terminate()));
+    const toTerminate = [...workers];
+    workers.clear();
+    await Promise.all(toTerminate.map(worker => worker.terminate()));
   }
   if (options?.prewarmOnCreate) {
     prewarm();

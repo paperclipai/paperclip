@@ -2973,6 +2973,8 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   margin: 0.4rem 0 !important;
   font-size: 1em !important;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
   white-space: pre;
 }
 

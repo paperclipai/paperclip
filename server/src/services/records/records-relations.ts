@@ -33,6 +33,10 @@ import {
 } from "./records-hydrate.js";
 import { reconcileDependentsForEntityInTx } from "../coordination/evaluation.js";
 import { loadOneHopRelationsInTx, onRecordPatchedInTx } from "../coordination/index.js";
+import {
+  appendRecordChangeInTx,
+  extractRelationTargetIdsByColId,
+} from "./records-history.js";
 
 export async function validateCompanyPrincipalsInValues(params: {
   tx: DbOrTx;
@@ -728,6 +732,43 @@ export async function modifyRecordRelationsInTx(params: {
       actor,
     });
     throw new RecordGenerationConflictError(currentDetail);
+  }
+
+  const afterRelations = await loadOneHopRelationsInTx(
+    tx,
+    companyId,
+    updatedRecord.id,
+    activeColumns,
+  );
+  const beforeColIds =
+    extractRelationTargetIdsByColId(beforeRelations, activeColumns).get(col.id) ?? [];
+  const afterColIds =
+    extractRelationTargetIdsByColId(afterRelations, activeColumns).get(col.id) ?? [];
+  const beforeSet = new Set(beforeColIds);
+  const afterSet = new Set(afterColIds);
+  const addedRelIds = afterColIds.filter((id) => !beforeSet.has(id));
+  const removedRelIds = beforeColIds.filter((id) => !afterSet.has(id));
+  if (addedRelIds.length > 0 || removedRelIds.length > 0) {
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: database.id,
+      recordId: updatedRecord.id,
+      generation: updatedRecord.generation,
+      eventKind: "relations_changed",
+      changes: [
+        {
+          colId: col.id,
+          colKey: col.key,
+          colName: col.name,
+          kind: "relation",
+          added: addedRelIds,
+          removed: removedRelIds,
+        },
+      ],
+      actor,
+      createdAt: now,
+    });
   }
 
   const patchedCoord = await onRecordPatchedInTx({

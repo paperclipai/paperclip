@@ -602,11 +602,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : coordinatorWorkspaceEnabled ? DEVICE_STORAGE_KEYS.coordinatorSidebarWidth : undefined}
           >
             {designSandbox ? <DesignSandboxSidebar /> : <>
-              <div className="flex flex-1 min-h-0">
+              <div className="flex flex-1 min-h-0 min-w-0">
                 <PrimarySidebarSlot
                   showContextual={replacesPrimarySidebar}
                   secondarySidebar={secondarySidebar}
-                  visibleClassName="flex flex-1 min-h-0"
+                  visibleClassName="flex flex-1 min-h-0 min-w-0"
                 >
                   <Sidebar>{sidebarSections}</Sidebar>
                 </PrimarySidebarSlot>
@@ -784,7 +784,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               <PrimarySidebarSlot
                 showContextual={showMobileContextualSidebar}
                 secondarySidebar={secondarySidebar}
-                visibleClassName="h-full w-full min-h-0"
+                visibleClassName="h-full w-full min-h-0 min-w-0"
               >
                 <Sidebar>{sidebarSections}</Sidebar>
               </PrimarySidebarSlot>

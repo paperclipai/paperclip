@@ -20,12 +20,15 @@ import type {
   LinkRecordIssueInput,
   ListCompanyRecordsQueryInput,
   ListRecordDatabasesQueryInput,
+  ListRecordDocumentRevisionsQueryInput,
+  ListRecordHistoryQueryInput,
   ModifyRecordRelationsInput,
   PutRecordDatabasePermissionsInput,
   PutRecordDocumentBodyInput,
   PutRecordDocumentBodyResponse,
   QueryCompanyRecordsInput,
   RenameRecordDatabaseFolderInput,
+  RestoreRecordDocumentRevisionInput,
   UpdateCompanyRecordInput,
   UpdateRecordColumnInput,
   UpdateRecordDatabaseInput,
@@ -50,6 +53,7 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./records/common.js";
+import { redactUnauthorizedRecordActivityRows } from "./records/activity-redaction.js";
 import {
   createViewForDatabase,
   deleteViewForDatabase,
@@ -87,10 +91,18 @@ import {
   attachUploadedAssetToRecord,
   removeAttachmentFromRecord,
 } from "./records/records-attachments.js";
+import {
+  appendRecordChangeInTx,
+  getRecordDocumentRevision,
+  listRecordDocumentRevisions,
+  listRecordHistory,
+  restoreRecordDocumentRevision,
+} from "./records/records-history.js";
 
 export {
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
+  redactUnauthorizedRecordActivityRows,
   resolveRecordServiceActor,
   evaluateEffectivePermissions,
   type RecordServiceActor,
@@ -403,7 +415,7 @@ export function recordsService(db: Db) {
               .then((rows) => rows[0] ?? null)
           : null;
 
-        const { documentId, document } = await upsertRecordDocumentInTx({
+        const { documentId, document, revisionId, revisionNumber, changed } = await upsertRecordDocumentInTx({
           tx,
           companyId,
           existingDocumentId: recordRow.documentId,
@@ -448,6 +460,28 @@ export function recordsService(db: Db) {
           throw new RecordGenerationConflictError(currentDetail);
         }
 
+        if (changed) {
+          await appendRecordChangeInTx({
+            tx,
+            companyId,
+            databaseId: databaseRow.id,
+            recordId: updatedRow.id,
+            generation: updatedRow.generation,
+            eventKind: "document_updated",
+            documentRevisionId: revisionId,
+            changes: [
+              {
+                field: "document",
+                fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
+                toRevisionNumber: revisionNumber,
+                ...(input.changeSummary ? { changeSummary: input.changeSummary } : {}),
+              },
+            ],
+            actor,
+            createdAt: now,
+          });
+        }
+
         const coordRes = await onRecordPatchedInTx({
           tx,
           companyId,
@@ -480,6 +514,35 @@ export function recordsService(db: Db) {
       });
       return res;
     },
+
+    listRecordDocumentRevisions: (
+      companyId: string,
+      recordId: string,
+      query: ListRecordDocumentRevisionsQueryInput,
+      actor?: RecordServiceActor,
+    ) => listRecordDocumentRevisions(db, companyId, recordId, query, actor),
+
+    getRecordDocumentRevision: (
+      companyId: string,
+      recordId: string,
+      revisionId: string,
+      actor?: RecordServiceActor,
+    ) => getRecordDocumentRevision(db, companyId, recordId, revisionId, actor),
+
+    restoreRecordDocumentRevision: (
+      companyId: string,
+      recordId: string,
+      revisionId: string,
+      input: RestoreRecordDocumentRevisionInput,
+      actor?: RecordServiceActor,
+    ) => restoreRecordDocumentRevision(db, companyId, recordId, revisionId, input, actor),
+
+    listRecordHistory: (
+      companyId: string,
+      recordId: string,
+      query: ListRecordHistoryQueryInput,
+      actor?: RecordServiceActor,
+    ) => listRecordHistory(db, companyId, recordId, query, actor),
 
     assertCanUploadToRecord: (params: {
       companyId: string;

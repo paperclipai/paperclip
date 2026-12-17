@@ -13,7 +13,7 @@ export const DEFAULT_ASSET_CACHE_MAX_QUEUED_COMPUTES = 32;
 const MAX_UNCACHEABLE_COMPUTE_KEYS = 4096;
 
 const SHA256_HEX_ETAG_PATTERN = /^[a-f0-9]{64}$/;
-const ASSET_ETAG_TOKEN_PATTERN = /^[a-f0-9]{64}(?:-s\d+)?$/;
+const ASSET_ETAG_TOKEN_PATTERN = /^[a-f0-9]{64}(?:-s\d+(?:-webp)?)?$/;
 const RESIZABLE_RASTER_CONTENT_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -105,8 +105,15 @@ export function hasValidAssetEtagToken(token: string | null | undefined): token 
   return typeof token === "string" && ASSET_ETAG_TOKEN_PATTERN.test(token);
 }
 
-export function formatAssetEtagToken(sha256: string, thumbnailSize?: number | null): string {
-  return thumbnailSize ? `${sha256}-s${thumbnailSize}` : sha256;
+export type AssetThumbnailFormat = "orig" | "webp";
+
+export function formatAssetEtagToken(
+  sha256: string,
+  thumbnailSize?: number | null,
+  format: AssetThumbnailFormat = "orig",
+): string {
+  if (!thumbnailSize) return sha256;
+  return format === "webp" ? `${sha256}-s${thumbnailSize}-webp` : `${sha256}-s${thumbnailSize}`;
 }
 
 export function isResizableRasterContentType(contentType: string | null | undefined): boolean {
@@ -120,13 +127,18 @@ export async function tryResizeRasterAssetImage(
   contentType: string,
   targetSize: number,
   signal?: AbortSignal,
+  options?: { format?: AssetThumbnailFormat; preferWebp?: boolean },
 ): Promise<{ body: Buffer; contentType: string } | null> {
   if (signal?.aborted) {
     throw signal.reason instanceof Error ? signal.reason : new AssetCacheClientAbortedError();
   }
   const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   if (!RESIZABLE_RASTER_CONTENT_TYPES.has(mediaType)) return null;
-  const outputContentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
+  const sourceOutputContentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
+  const encodeAsWebp =
+    (options?.format === "webp" || Boolean(options?.preferWebp))
+    && sourceOutputContentType !== "image/webp";
+  const outputContentType = encodeAsWebp ? "image/webp" : sourceOutputContentType;
   try {
     const image = sharp(source, { limitInputPixels: MAX_RESIZABLE_INPUT_PIXELS });
     const metadata = await image.metadata();
@@ -143,7 +155,8 @@ export async function tryResizeRasterAssetImage(
       return null;
     }
     if (
-      metadata.width
+      !encodeAsWebp
+      && metadata.width
       && metadata.height
       && metadata.width <= targetSize
       && metadata.height <= targetSize
@@ -165,7 +178,9 @@ export async function tryResizeRasterAssetImage(
         .rotate()
         .resize(targetSize, targetSize, { fit: "inside", withoutEnlargement: true });
       let body: Buffer;
-      if (outputContentType === "image/jpeg") {
+      if (encodeAsWebp) {
+        body = await pipeline.webp({ quality: 82 }).toBuffer();
+      } else if (outputContentType === "image/jpeg") {
         body = await pipeline.jpeg({ quality: 85 }).toBuffer();
       } else if (outputContentType === "image/webp") {
         body = await pipeline.webp({ quality: 85 }).toBuffer();

@@ -69,6 +69,7 @@ function useAgentContextualNavigation({
     queryFn: () => fetchAgentDetailWithAliases(queryClient, agentRef, selectedCompanyId),
     enabled: shouldResolveAgent && Boolean(agentRef && selectedCompanyId),
     staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const resolvedId = agentId ?? resolvedAgent?.id;
   const { slots: declaredTabs } = usePluginSlots({

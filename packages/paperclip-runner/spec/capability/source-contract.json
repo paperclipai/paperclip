@@ -47,6 +47,7 @@
     "paperclipAskUserQuestions": ["always_agent_tool", "request_human_input"],
     "paperclipRequestConfirmation": ["always_agent_tool", "request_human_input"],
     "paperclipRequestCheckboxConfirmation": ["always_agent_tool", "request_human_input"],
+    "paperclipRequestDecisionView": ["always_agent_tool", "request_human_input"],
     "paperclipUpsertIssueDocument": ["always_agent_tool", "write_document"],
     "paperclipRestoreIssueDocumentRevision": ["optional_agent_tool", "restore_document_revision"],
     "paperclipLinkIssueApproval": ["optional_agent_tool", "link_approval"],
