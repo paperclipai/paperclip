@@ -480,9 +480,9 @@ export function TaskChatQueuedMessages({
     if (presentation !== "conversation") return new Map<string, TaskChatMessageItem>();
     const items = commentsToTaskChatItems(entries.filter(entry => !entry.source).map(entry => ({
       ...entry.comment, queueState: "queued" as const,
-    })), { currentUserId, userLabelMap, userProfileMap });
+    })), { currentUserId, agentMap, userLabelMap, userProfileMap });
     return new Map(items.flatMap(item => item.kind === "message" ? [[item.id, item] as const] : []));
-  }, [entries, presentation, currentUserId, userLabelMap, userProfileMap]);
+  }, [entries, presentation, currentUserId, agentMap, userLabelMap, userProfileMap]);
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
