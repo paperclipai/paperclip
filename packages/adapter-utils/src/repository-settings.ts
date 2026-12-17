@@ -24,7 +24,7 @@ const LFS_FILTER: Record<string, readonly string[]> = {
   "filter.lfs.process": ["git-lfs filter-process", "git-lfs filter-process --skip"],
   "filter.lfs.required": ["true"],
 };
-export const MAX_SETTINGS_BYTES = 1024 * 1024;
+export const MAX_SETTINGS_BYTES = 16 * 1024 * 1024;
 const GIT_TRUE = /^(true|yes|on|\s*[+-]?(0x0*[1-9a-f][\da-f]*|0+[1-7][0-7]*|[1-9]\d*)[kmg]?)$/i;
 const GIT_FALSE = /^(|false|no|off|\s*[+-]?(0x)?0+[kmg]?)$/i;
 

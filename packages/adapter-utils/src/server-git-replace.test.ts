@@ -168,7 +168,55 @@ describe("a repository that Git cannot use", () => {
     expect(await git(project, "config", "submodule.sub.url")).toBe(origin);
     expect(await stateOf(path.join(project, ".git/modules/sub"))).toBe(before);
     expect(messages.join("")).toContain("cannot use the submodule sub");
+    expect(messages.join("")).toContain("Work that needs the Git status of this task stops until Git can use the submodule.");
+    await expect(server(project, "status", "--porcelain")).rejects.toMatchObject({ code: "workspace_repository_unreadable", repository: { top: path.join(project, "sub") } });
+    expect(await server(project, "rev-parse", "HEAD")).toBe(await git(project, "rev-parse", "HEAD"));
   });
+
+  it.each([["its settings", false], ["the settings of a worktree", true]])("keeps its own working folder when %s name one", async (_name, isWorktree) => {
+    const folder = path.join(path.dirname(project), "working-folder");
+    await fs.mkdir(folder);
+    await fs.writeFile(path.join(folder, ".git"), `gitdir: ${path.join(project, ".git")}\n`);
+    await fs.writeFile(path.join(folder, "a.txt"), "changed\n");
+    await fs.writeFile(path.join(folder, "new.txt"), "new\n");
+    await fs.rm(path.join(project, "a.txt"));
+    if (isWorktree) await git(project, "config", "extensions.worktreeConfig", "true");
+    await git(project, "config", ...isWorktree ? ["--worktree"] : [], "core.worktree", folder);
+    await git(project, "config", "extensions.preciousObjects", "true");
+    await fs.symlink("/made-up/place", path.join(project, ".git/another"));
+    const before = await git(project, "status", "--porcelain");
+    expect(before).toBe("M a.txt\n?? new.txt");
+    await prepare(project, noClone);
+    expect(await oldFolders()).toHaveLength(1);
+    expect(await server(project, "status", "--porcelain")).toBe(before);
+    expect(await git(project, "config", "extensions.preciousObjects")).toBe("true");
+    messages = [];
+    await prepare(project, noClone);
+    expect(messages).toEqual([]);
+  });
+
+  it.each(["the folder of another company", "a folder that does not exist"])("changes nothing when its settings name %s as its working folder", async (place) => {
+    const folder = place.includes("company") ? (await other()).folder : path.join(home, "made-up");
+    await git(project, "config", "core.worktree", folder);
+    await fs.symlink("/made-up/place", path.join(project, ".git/another"));
+    const before = await stateOf(path.join(project, ".git"));
+    await expect(prepare(project, noClone)).rejects.toThrow("a link that leads outside");
+    expect(await stateOf(path.join(project, ".git"))).toBe(before);
+    expect(messages.join("")).toContain("its settings name a working folder that is not its own");
+  });
+
+  it("with 300,000 long names in its index and lost settings is replaced", async () => {
+    const blob = await git(project, "rev-parse", "HEAD:a.txt");
+    const index = execFile("git", ["-C", project, "-c", "index.version=4", "update-index", "--index-info"], { env: plainEnv });
+    const folder = `${"n".repeat(120)}/${"m".repeat(120)}`;
+    index.stdin!.end(Array.from({ length: 300_000 }, (_, count) => `100644 ${blob}\t${folder}/${count}\n`).join(""));
+    await once(index, "close");
+    await fs.writeFile(path.join(project, ".git/config"), "[broken");
+    await prepare(project, noClone);
+    expect(await oldFolders()).toHaveLength(1);
+    expect((await fs.stat(path.join(project, ".git/index"))).size).toBe((await fs.stat(path.join((await oldFolders())[0]!, "index"))).size);
+    await server(project, "rev-parse", "HEAD");
+  }, 120_000);
 
   it("takes files that only the outside repository had from the project", async () => {
     await fs.rm(project, { recursive: true });

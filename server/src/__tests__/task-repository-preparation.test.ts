@@ -12,6 +12,7 @@ import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { addRepositoryWhenFolderHasNone, materializeManagedProjectWorkspace } from "../services/managed-repository-checkout.js";
 import { collectRepositoryNotices, ownTaskRepository, prepareTaskRepository } from "../services/task-repository-preparation.js";
+import { serverGit } from "../services/server-git.js";
 import { ensurePersistedExecutionWorkspaceAvailable } from "../services/workspace-runtime.js";
 import { db, describeEmbeddedPostgres, fixture, git, useGitWorkspaceExpirationHarness } from "./helpers/git-workspace-expiration-harness.js";
 
@@ -211,6 +212,25 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     vi.unstubAllEnvs();
   });
 
+  it("a task with a submodule that Git cannot use is not saved and not removed, and its Git status names the reason", async () => {
+    const f = await fixture(false, true);
+    git(f.cwd, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", (await f.row()).repoUrl!, "sub");
+    git(f.cwd, "commit", "-m", "sub");
+    await fs.writeFile(path.join(f.cwd, "sub/unsaved.txt"), "not committed\n");
+    const folder = git(path.join(f.cwd, "sub"), "rev-parse", "--absolute-git-dir");
+    await fs.symlink("/made-up/place", path.join(folder, "another"));
+    expect(git(f.cwd, "status", "--porcelain")).toBe("M sub");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+    isRestricted = true;
+    await expect(serverGit(["-C", f.cwd, "status", "--porcelain"])).rejects.toThrow("a link that leads outside");
+    const outcome = await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } });
+    isRestricted = false;
+    expect(outcome).toMatchObject({ expired: false });
+    expect(await fs.readFile(path.join(f.cwd, "sub/unsaved.txt"), "utf8")).toBe("not committed\n");
+    expect(git(f.cwd, "status", "--porcelain")).toBe("M sub");
+    vi.unstubAllEnvs();
+  });
+
   describe("with a damaged save", () => {
     const damageSave = () => {
       const storage = getStorageService();
@@ -234,7 +254,7 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
       const before = await fs.lstat(target);
       const getObject = damageSave();
       const notices: string[] = [];
-      await expect(collectRepositoryNotices(notices, () => prepareOwn(f, f.cwd))).rejects.toMatchObject({ code: "git_cache_restoration_failed" });
+      await expect(collectRepositoryNotices(notices, () => prepareOwn(f, f.cwd))).rejects.toMatchObject({ code: "git_cache_restoration_failed", message: expect.stringContaining("The last save of this task is damaged") });
       expect(getObject).toHaveBeenCalledTimes(2);
       expect((await fs.lstat(target)).ino).toBe(before.ino);
       expect(notices.join("")).toContain("did not change it, because the last save of this task is damaged");

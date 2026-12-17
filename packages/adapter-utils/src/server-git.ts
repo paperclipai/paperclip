@@ -262,7 +262,7 @@ export async function isOwn(folder: string, company: string | null): Promise<boo
   return company === null ? !contains(root, folder) : contains(root, folder) && await companyOfFolder(folder) === company;
 }
 
-const MAX_CHECKED_ENTRIES = 500_000;
+export const LINK_CHECK_LIMITS = { entries: 5_000_000 };
 const MAX_CHECKED_REPOSITORIES = 200;
 
 async function findLinkedFolder(repository: ServerRepository, link: string): Promise<string | null> {
@@ -341,10 +341,10 @@ async function assertOwnLinks(repository: ServerRepository, start: string, budge
   const seen = new Set([start]);
   let count = 0;
   for (let folders = [start]; folders.length > 0;) {
-    const found = await Promise.all(folders.map((folder) => checkFolder(repository, folder, known?.get(folder), MAX_CHECKED_ENTRIES - count, budget)));
+    const found = await Promise.all(folders.map((folder) => checkFolder(repository, folder, known?.get(folder), LINK_CHECK_LIMITS.entries - count, budget)));
     folders.forEach((folder, index) => checked.set(folder, found[index]!));
     for (const { count: more } of found) count += more;
-    if (count > MAX_CHECKED_ENTRIES) throw new RepositoryUnreadableError(repository, "size");
+    if (count > LINK_CHECK_LIMITS.entries) throw new RepositoryUnreadableError(repository, "size");
     folders = found.flatMap((folder) => folder.folders).filter((folder) => !seen.has(folder) && seen.add(folder));
   }
   checkedFolders.delete(start);
@@ -436,7 +436,7 @@ const settingsFiles = (repository: ServerRepository) => [...new Set([
   path.join(repository.commonFolder, "config"), path.join(repository.commonFolder, "config.worktree"), path.join(repository.gitFolder, "config.worktree"),
 ])];
 
-async function isOwnWorkingFolder(repository: ServerRepository, value: string): Promise<boolean> {
+export async function isOwnWorkingFolder(repository: ServerRepository, value: string): Promise<boolean> {
   const folder = path.resolve(repository.gitFolder, value);
   const actual = await fs.realpath(folder).catch(() => null);
   const found = actual ? await findServerRepository(actual, repository.company) : null;

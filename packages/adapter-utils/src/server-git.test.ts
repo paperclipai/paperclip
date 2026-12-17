@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
 import { withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
-import { LEFT_SETTINGS_LOCK_MS, findServerRepository, ifGitFails, setAgentCompanyLookup, tidyServerRepositories, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
+import { LEFT_SETTINGS_LOCK_MS, LINK_CHECK_LIMITS, findServerRepository, ifGitFails, setAgentCompanyLookup, tidyServerRepositories, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { withServerGitNetwork } from "./server-git-network.js";
 
 const run = promisify(execFile);
@@ -666,14 +666,28 @@ describe("a repository that a command reaches from a task", () => {
     expect(most).toBe(32);
   });
 
-  it("is not used when its Git folder has more than 500,000 entries", async () => {
+  it("is used with 1,000,000 entries in its Git folder, and is not used above the limit", async () => {
     const opendir = fs.opendir;
+    await fs.mkdir(path.join(repository, ".git/logs"), { recursive: true });
     const spy = vi.spyOn(fs, "opendir").mockImplementation(async (...args) => {
       if (args[0] !== path.join(repository, ".git/logs")) return await opendir(...args);
-      return (function* () { for (let count = 0; count <= 500_000; count += 1) yield { name: `${count}`, isSymbolicLink: () => false, isDirectory: () => false }; })() as unknown as Awaited<ReturnType<typeof opendir>>;
+      return (function* () { for (let count = 0; count < 1_000_000; count += 1) yield { name: `${count}`, isSymbolicLink: () => false, isDirectory: () => false }; })() as unknown as Awaited<ReturnType<typeof opendir>>;
     });
-    await fs.mkdir(path.join(repository, ".git/logs"), { recursive: true });
-    await expect(server(repository, "status").finally(() => spy.mockRestore())).rejects.toThrow("too many entries to check");
+    const usual = { ...LINK_CHECK_LIMITS };
+    try {
+      expect(await server(repository, "status", "--porcelain")).toBe("");
+      LINK_CHECK_LIMITS.entries = 900_000;
+      await expect(server(repository, "status")).rejects.toThrow("too many entries to check");
+    } finally {
+      Object.assign(LINK_CHECK_LIMITS, usual);
+      spy.mockRestore();
+    }
+  });
+
+  it("is used with the settings of 20,000 branches", async () => {
+    const branches = Array.from({ length: 20_000 }, (_, count) => `[branch "team/some-long-name-of-a-branch-${count}"]\n\tremote = origin\n\tmerge = refs/heads/team/some-long-name-of-a-branch-${count}\n`).join("");
+    await fs.appendFile(path.join(repository, ".git/config"), branches);
+    expect(await server(repository, "status", "--porcelain")).toBe("");
   });
 
   it.each([["the same company", "company-a", ""], ["another company", "company-b", "?? made.log\n"]])("is the only place whose files a setting can name (%s)", async (_whose, owner, expected) => {

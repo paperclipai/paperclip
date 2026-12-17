@@ -7,7 +7,7 @@ import { RepositoryBusyError, asRepositoryError, repositoryStateFolder, withRepo
 import { MAX_POINTER_BYTES, RepositoryRecords, listSome, lstat, objectFolders, readLimited } from "./repository-records.js";
 import { formatRepositorySettings, isRepositorySettingsFileDamaged, readRepositorySettingsFile, type RepositorySetting } from "./repository-settings.js";
 import {
-  RepositoryUnreadableError, cleanServerRepositories, findServerRepository, findStores, findUnusableSubmodules, isKeptSetting, isOwn, say, withServerGit,
+  RepositoryUnreadableError, cleanServerRepositories, findServerRepository, findStores, findUnusableSubmodules, isKeptSetting, isOwn, isOwnWorkingFolder, say, withServerGit,
   type ServerRepository,
 } from "./server-git.js";
 
@@ -19,7 +19,7 @@ const UNUSED_COPY_MS = 60 * 60 * 1000;
 const REPLACEABLE = new Set(["settings", "format", "folder", "objects", "links"]);
 const NOT_COPIED = /^(config|commondir|objects\/info)$|^(worktrees\/[^/]+\/)?config\.worktree$|\.lock$/;
 const HELD_OBJECT = /^(modules\/(?!.*\/(refs|logs)\/).+\/)?objects\/([0-9a-f]{2}|pack)\/[^/]+$/;
-const KEPT_EXTENSIONS = new Set(["extensions.objectformat", "extensions.partialclone", "extensions.worktreeconfig"]);
+const KEPT_EXTENSIONS = new Set(["extensions.objectformat", "extensions.partialclone", "extensions.preciousobjects", "extensions.worktreeconfig"]);
 
 export type ServerRepositorySource = {
   cwd: string;
@@ -28,7 +28,7 @@ export type ServerRepositorySource = {
   own?: OwnRepository | null;
 };
 export type OwnRepository = { folder: string; branchName: string | null; addSaved?: (folder: string, signal: AbortSignal) => Promise<string | null> };
-type Work = { source: ServerRepositorySource; own: OwnRepository | null; hasLostHead: boolean; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean; hasLostBranches: boolean };
+type Work = { source: ServerRepositorySource; own: OwnRepository | null; hasLostHead: boolean; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean; hasLostBranches: boolean; workingFolders: Array<[file: string, setting: RepositorySetting]> };
 
 export class SaveUnusableError extends Error {
   constructor(readonly outcome: Error) {
@@ -40,7 +40,7 @@ class CannotReplaceError extends Error {}
 
 function git(work: Pick<Work, "signal">, folder: string, args: readonly string[], input?: string): Promise<string> {
   return withServerGit({ args: ["-C", folder, ...args] }, (prepared, env) => new Promise((resolve, reject) => {
-    const child = execFile("git", prepared, { env, signal: work.signal, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
+    const child = execFile("git", prepared, { env, signal: work.signal, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024 }, (error, stdout) => {
       if (!error) resolve(stdout.trim());
       else reject(typeof error.code === "number" ? error : new RepositoryBusyError(0));
     });
@@ -91,14 +91,21 @@ async function usesSha256(objects: string): Promise<boolean> {
   return false;
 }
 
-async function writeSettings(old: string, next: string, work: Work): Promise<void> {
+async function writeSettings(repository: ServerRepository, old: string, next: string, work: Work): Promise<void> {
   const { repoUrl } = work.source;
   const read = async (file: string) => {
     const settings = await readRepositorySettingsFile(file);
     if (!settings && await lstat(file) && !await isRepositorySettingsFileDamaged(file)) throw new RepositoryBusyError(0);
     return settings;
   };
+  const keepWorkingFolder = async (settings: readonly RepositorySetting[], name: string, file: string) => {
+    const setting = settings.findLast(({ key }) => key === "core.worktree");
+    if (!setting) return;
+    if (!await isOwnWorkingFolder({ ...repository, gitFolder: path.join(repository.commonFolder, name) }, setting.value)) throw new CannotReplaceError("its settings name a working folder that is not its own");
+    work.workingFolders.push([file, setting]);
+  };
   const found = await read(path.join(old, "config"));
+  await keepWorkingFolder(found ?? [], "", "config");
   const kept = (settings: readonly RepositorySetting[]) => settings.filter((setting) => isKeptSetting(setting) && !/^(core\.(repositoryformatversion|worktree)|include.*)$/.test(setting.key)
     && (!setting.key.startsWith("extensions.") || KEPT_EXTENSIONS.has(setting.key)));
   const settings = found ? kept(found) : [
@@ -115,7 +122,9 @@ async function writeSettings(old: string, next: string, work: Work): Promise<voi
   for (const folder of await new RepositoryRecords(next).gitFolders()) {
     const name = path.relative(next, folder);
     const file = path.join(old, name, "config.worktree");
-    const own = kept(await read(file) ?? []);
+    const all = await read(file) ?? [];
+    await keepWorkingFolder(all, name, path.join(name, "config.worktree"));
+    const own = kept(all);
     const isSparseKnown = found && (!await lstat(file) || own.length > 0);
     if (!isSparseKnown && /^S /m.test(await ask(work, folder, ["ls-files", "-t"]) ?? "")) own.push({ key: "core.sparsecheckout", value: "true" });
     if (own.length === 0) continue;
@@ -211,7 +220,7 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
     const place = (await readLimited(path.join(worktree, "gitdir"), MAX_POINTER_BYTES))?.trim();
     if (place && !path.isAbsolute(place)) await fs.writeFile(path.join(worktree, "gitdir"), `${path.resolve(old, path.relative(next, worktree), place)}\n`);
   }
-  await writeSettings(old, next, work);
+  await writeSettings(repository, old, next, work);
   await restoreBranches(next, work);
   const isWhole = await isComplete(next, work);
   work.hasLostHistory = !isWhole && !borrowsFromOutside && await isComplete(next, work, ["--no-reflogs"]);
@@ -299,7 +308,7 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
   const before = await identify(target);
   await withRepositoryToItself(target, async () => {
     if (await identify(target) !== before) return;
-    const work: Work = { source, own, hasLostHead: false, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false, hasLostBranches: false };
+    const work: Work = { source, own, hasLostHead: false, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false, hasLostBranches: false, workingFolders: [] };
     const folder = path.join(repositoryStateFolder("replaced-repositories"), company, `${Date.now()}-${createHash("sha256").update(target).digest("hex").slice(0, 16)}`);
     const next = path.join(folder, "new", ".git");
     try {
@@ -310,6 +319,7 @@ async function replaceRepository(error: RepositoryUnreadableError, source: Serve
         await pointHead(next, await own?.addSaved?.(path.dirname(next), work.signal) ?? null, work, false);
         await ask(work, path.dirname(next), ["read-tree", "HEAD"]);
       }
+      for (const [file, setting] of work.workingFolders) await fs.appendFile(path.join(next, file), formatRepositorySettings([setting]));
       work.signal.throwIfAborted();
       await fs.writeFile(path.join(folder, "target"), target);
       await fs.rename(target, path.join(folder, "old"));
@@ -385,6 +395,6 @@ export async function prepareServerRepository(source: ServerRepositorySource): P
   const repository = await findServerRepository(source.cwd);
   if (!repository) return;
   const { unusable, isComplete: isChecked } = await findUnusableSubmodules(repository);
-  for (const { name, error } of unusable) await say(`[paperclip] Git cannot use the submodule ${name}: ${error.message} Paperclip did not change it.\n`);
+  for (const { name, error } of unusable) await say(`[paperclip] Git cannot use the submodule ${name}: ${error.message} Paperclip did not change it. Work that needs the Git status of this task stops until Git can use the submodule.\n`);
   if (!isChecked) await say("[paperclip] Paperclip did not check all submodules of this task, because the check reached its limit. The task continues.\n");
 }

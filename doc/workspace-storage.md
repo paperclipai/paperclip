@@ -542,17 +542,21 @@ gets nothing from a save, because a save also has files that the task did not
 commit. The save does not change its branch either.
 
 If the server needs the save of a task and the save is damaged, the run ends with
-`git_cache_restoration_failed`, like in a normal restore. The old Git folder and
-the save stay. The server reads a save two times before it counts as damaged.
+`git_cache_restoration_failed`, like in a normal restore, and the task says so.
+The old Git folder and the save stay. The server reads a save two times before it
+counts as damaged.
 
 The old Git folder stays in `replaced-repositories/<company>` for 30 days. If the
 server stops during a replacement, the next start of the server or of any run
 completes it. Code that makes a repository in a folder calls
 `finishServerReplacements` first. There is a limit
 for the size of one copy, for everything that the server keeps, and for the time
-of a replacement. The server does not change a submodule that Git cannot use. The
-run log names it. The check of submodules has a time limit. After that, the task
-continues, and the run log says that not all submodules were checked.
+of a replacement. The new Git folder keeps `core.worktree` if it names a working
+folder of this repository. If it names another folder, the server changes nothing.
+The server does not change a submodule that Git cannot use. The run log names it,
+and commands such as `status` stop, so that unsaved work in it is never hidden.
+The check of submodules has a time limit. After that, the task continues, and the
+run log says that not all submodules were checked.
 
 A fetch runs from a separate folder in `repository-fetches`. It holds the lock
 only while it writes the result.

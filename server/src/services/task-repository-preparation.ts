@@ -63,7 +63,9 @@ async function addOwnSave(folder: string, signal: AbortSignal, { companyId, repo
       if (isStorageUnavailableError(error.cause)) throw error.cause;
       if (attempt < SAVE_ATTEMPTS) continue;
       logger.warn({ err: error, executionWorkspaceId: row.id }, "the saved workspace could not be used for a new repository");
-      throw new SaveUnusableError(Object.assign(new GitCacheRestorationFailure(), { cause: error }));
+      throw new SaveUnusableError(Object.assign(new GitCacheRestorationFailure(), {
+        cause: error, message: "The last save of this task is damaged, so Paperclip could not restore its commits. The old Git folder and the save are unchanged.",
+      }));
     }
   }
 }
