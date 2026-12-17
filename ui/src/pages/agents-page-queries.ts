@@ -50,7 +50,7 @@ export function useAgentsPageQueries(
   const instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus =
     !environmentsEnabled || resolvedInstanceSettings !== undefined
       ? "resolved"
-      : instanceSettingsQuery.isError
+      : instanceSettingsQuery.status === "error"
         ? "error"
         : "loading";
 
