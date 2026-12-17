@@ -727,4 +727,33 @@ describe("ProviderAuthStep cancellation, retry CTA, and draft invalidation", () 
     });
     expect(onDraftChanged).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps an admitted remote login active when disabled flickers back to true", () => {
+    const client = makeClient();
+    const render = (disabled: boolean) => {
+      flushSync(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <ProviderAuthStep
+              companyId="company-1"
+              adapterType="claude_local"
+              environmentId="sandbox-1"
+              canLogin
+              disabled={disabled}
+              onConnected={() => {}}
+            />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    render(true);
+    expect(mocks.loginPanel.mock.calls.at(-1)?.[0]).toMatchObject({ active: false });
+
+    render(false);
+    expect(mocks.loginPanel.mock.calls.at(-1)?.[0]).toMatchObject({ active: true });
+
+    render(true);
+    expect(mocks.loginPanel.mock.calls.at(-1)?.[0]).toMatchObject({ active: true });
+  });
 });

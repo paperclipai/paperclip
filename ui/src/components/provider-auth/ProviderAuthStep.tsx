@@ -275,6 +275,7 @@ export function ProviderAuthStep({
   const [apiKeyRejected, setApiKeyRejected] = useState(false);
 
   const [loginRequested, setLoginRequested] = useState(false);
+  const [admittedLoginKey, setAdmittedLoginKey] = useState<string | null>(null);
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [loginPhase, setLoginPhase] = useState<ProviderAuthPhase>("loading");
   const phaseBeforeSubmit = useRef<ProviderAuthPhase>("ready");
@@ -449,6 +450,7 @@ export function ProviderAuthStep({
     setSubmitLoginCode(null);
     setLoginPhase("loading");
     setLoginRequested(false);
+    setAdmittedLoginKey(null);
     setStoredApiConnection(null);
     setApiKeyRejected(false);
     setError(null);
@@ -574,6 +576,7 @@ export function ProviderAuthStep({
       setSubmitLoginCode(null);
       setLoginPhase("loading");
       setLoginRequested(false);
+      setAdmittedLoginKey(null);
       setError(null);
     },
     [
@@ -1088,6 +1091,30 @@ export function ProviderAuthStep({
     };
   }, [onPrimarySubmitRef, primaryAction.disabled, primaryAction.onClick]);
 
+  const loginPanelKey = `${adapterType}:${environmentId ?? ""}:${agentId ?? ""}`;
+  const loginPanelMounted = Boolean(
+    !externalProgressLabel &&
+      method !== "api" &&
+      needsLogin &&
+      !loginComputerError &&
+      !loginHostPending &&
+      !preparingEnvironment &&
+      !awaitingLoginRequest,
+  );
+  // Once a login panel has been admitted for this target, transient `disabled`
+  // flickers (e.g. a parent background refetch) must not flip `active` to false
+  // and cancel the live server-side sign-in session.
+  useEffect(() => {
+    if (!loginPanelMounted) {
+      setAdmittedLoginKey(null);
+      return;
+    }
+    if (!disabled) {
+      setAdmittedLoginKey((current) => (current === loginPanelKey ? current : loginPanelKey));
+    }
+  }, [loginPanelMounted, disabled, loginPanelKey]);
+  const loginPanelActive = !disabled || admittedLoginKey === loginPanelKey;
+
   const showFooter =
     !hideFooterOnInlineSubscription ||
     !inlineSubscriptionActive ||
@@ -1265,7 +1292,7 @@ export function ProviderAuthStep({
             </OnboardingLoginCard>
           ) : needsLogin ? (
             <AdapterLoginPanel
-              key={`${adapterType}:${environmentId}:${agentId ?? ""}`}
+              key={loginPanelKey}
               companyId={companyId}
               adapterType={adapterType}
               environmentId={environmentId!}
@@ -1274,7 +1301,7 @@ export function ProviderAuthStep({
               chrome="onboarding"
               aiConnection={subscriptionIntent}
               autoStart
-              active={!disabled}
+              active={loginPanelActive}
               onStored={() => {
                 void queryClient.invalidateQueries({
                   queryKey: queryKeys.agents.authSignal(companyId, adapterType, environmentId),

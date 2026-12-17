@@ -977,8 +977,10 @@ function OnboardingWizardInner({
     experimentalSettingsForLogin?.enableManagedSandboxOnly,
   ]);
   const resolvedLoginEnvironmentId = loginEnvironmentResolution.environmentId;
-  const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady
-    && !loginEnvironmentsFetching && !loginSettingsFetching && !loginPolicyFetching;
+  // Ready once initial reads have resolved; background refetches (for example on
+  // tab focus or live-update reconnects) must not drop readiness back to false,
+  // which would disable ProviderAuthStep and rewrite the draft agent snapshot.
+  const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady;
   const runnerDiscovery = useQuery({
     queryKey: queryKeys.adapters.availability(createdCompanyId, resolvedLoginEnvironmentId),
     queryFn: () => adaptersApi.list({ companyId: createdCompanyId!, environmentId: resolvedLoginEnvironmentId }),
@@ -994,7 +996,7 @@ function OnboardingWizardInner({
     : runner;
   const runnerDiscoveryReady = !needsRunnerDiscovery
     || (loginEnvironmentSettingsReady
-      && runnerDiscovery.isSuccess && !runnerDiscovery.isFetching && resolvedRunner !== undefined);
+      && runnerDiscovery.isSuccess && resolvedRunner !== undefined);
   const runnerDiscoveryError = needsRunnerDiscovery && (loginEnvironmentsFailed || loginSettingsFailed || loginPolicyFailed)
     ? "Could not load execution environment settings. Retry setup."
     : needsRunnerDiscovery && (runnerDiscoveryView.kind === "error")
