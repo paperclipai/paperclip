@@ -111,8 +111,6 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
   if (values.heartbeatRunId) {
     const [run] = await db.select({ agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot, usage: heartbeatRuns.usageJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, values.heartbeatRunId));
     if (run.agentId !== values.agentId) throw unprocessable("Heartbeat run does not belong to agent");
-    // Only the run's own charges (its final event and per-model parts) carry its
-    // usage record. A late increment (`:late:`) is a part of a run, so it stays unmarked.
     const runKey = `heartbeat:${values.heartbeatRunId}:`;
     if (values.idempotencyKey === `${runKey}final` || values.idempotencyKey?.startsWith(`${runKey}model:`)) tokenAccounting = tokenAccountingProvenance(run.usage);
     const attribution = run.context?.aiConnection as { subscriptionId?: unknown; provider?: unknown } | undefined;

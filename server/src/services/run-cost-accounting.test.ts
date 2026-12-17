@@ -578,11 +578,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const charges = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, owner.runId));
     const final = charges.find(charge => charge.idempotencyKey === `heartbeat:${owner.runId}:final`);
     const increment = charges.find(charge => charge.idempotencyKey === `heartbeat:${owner.runId}:late:${late.id}`);
-    // The run's own receipt is a complete per-run record; the increment is only a part of one.
     expect(final?.pricingProvenance).toMatchObject({ tokenAccounting: { version: "per-run/v1", completeness: "complete" } });
     expect(increment?.inputTokens).toBe(20);
     expect(increment?.pricingProvenance).not.toHaveProperty("tokenAccounting");
-    // A report window that counts only the increment must not call its 20 tokens complete.
     const from = new Date(increment!.occurredAt.getTime() - 1), to = new Date(increment!.occurredAt.getTime() + 1);
     await db.update(costEvents).set({ occurredAt: new Date(from.getTime() - 60_000) }).where(eq(costEvents.id, final!.id));
     expect(await costService(db).byAgent(owner.companyId, { from, to })).toEqual([

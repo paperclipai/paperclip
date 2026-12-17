@@ -12,7 +12,6 @@ export function tokenAccountingProvenance(usage: unknown): typeof PER_RUN_MARKER
     .every(value => typeof value === "number" && Number.isFinite(value) && value >= 0)) return undefined;
   if (typeof row.accountingReceiptId === "string") {
     if (receiptUsageLost(row)) return undefined;
-    // Adapter receipts persist reported counts without verifying request coverage.
     if (row.accountingReceiptOwner === "native_producer") return PER_RUN_MARKER;
   }
   return row.accountingVersion === "per-run/v1" && row.usageCompleteness === "complete" ? PER_RUN_MARKER : undefined;
