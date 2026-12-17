@@ -1,9 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { isOutsideFolderError, readFolderPermissions, setFolderMode, type FolderPermissions } from "./folder-files.js";
-
-const MAX_NAMED = 100;
-const MAX_NAME_LENGTH = 60;
+import { nameSome } from "./restored-repositories.js";
 
 export const isNotPermitted = (error: unknown) => ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException)?.code ?? "");
 
@@ -43,7 +41,11 @@ export class ReadOnlyFolders {
   }
 
   async close(): Promise<void> {
-    for (const permissions of [...this.opened].reverse()) await setFolderMode(this.root, permissions, permissions.mode);
+    for (const permissions of [...this.opened].reverse()) {
+      await setFolderMode(this.root, permissions, permissions.mode).catch((error: unknown) => {
+        if (!isNotPermitted(error)) throw error;
+      });
+    }
     if (this.opened.length > 0) await fs.rm(this.journal, { force: true });
     this.opened = [];
     this.openedFor = null;
@@ -80,7 +82,5 @@ export class ReadOnlyFolders {
 
 export function describeUnwrittenFiles(entries: readonly string[]): string | null {
   if (entries.length === 0) return null;
-  const named = entries.slice(0, MAX_NAMED).map((relative) => JSON.stringify(relative.length > MAX_NAME_LENGTH * 2 ? `${relative.slice(0, MAX_NAME_LENGTH)}...${relative.slice(-MAX_NAME_LENGTH)}` : relative));
-  const more = entries.length - named.length;
-  return `[paperclip] Paperclip could not change some files in the workspace, because it has no permission: ${named.join(", ")}${more > 0 ? ` and ${more} more` : ""}. The local versions stay. It copied all other files.\n`;
+  return `[paperclip] Paperclip could not change some files in the workspace, because it has no permission: ${nameSome(entries)}. The local versions stay. It copied all other files.\n`;
 }

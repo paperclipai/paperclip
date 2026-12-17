@@ -836,10 +836,10 @@ export async function mergeDirectoryWithBaseline(input: {
         }
         await input.beforeApply?.();
         const notWritten: string[] = [];
-        const write = async (relative: string, work: () => Promise<void>) => {
+        const write = async (relative: string, work: () => Promise<void>, canStayLocal = true) => {
           if (notWritten.some((name) => relative.startsWith(`${name}/`))) return;
           await folders.write(relative, work).catch((error: unknown) => {
-            if (input.conflictPolicy === "reject" || !isNotPermitted(error)) throw error;
+            if (!canStayLocal || !input.onFilesNotWritten || input.conflictPolicy === "reject" || !isNotPermitted(error) || plan?.decidesGit(relative)) throw error;
             notWritten.push(relative);
           });
         };
@@ -859,7 +859,8 @@ export async function mergeDirectoryWithBaseline(input: {
           if (entriesMatch(input.baseline.entries.get(relative), entry) ||
               (input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) return;
           if (entry.kind !== "dir" && await replacementWouldDiscardExcludedEntry(path.join(canonicalTargetDir, relative), relative, input.baseline.exclude)) return;
-          await write(relative, () => copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, plan?.rewritten.get(relative)));
+          const replacesFolder = entry.kind !== "dir" && (await fs.lstat(path.join(canonicalTargetDir, relative)).catch(() => null))?.isDirectory() === true;
+          await write(relative, () => copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, plan?.rewritten.get(relative)), !replacesFolder);
         }
         const last: Array<[string, SnapshotEntry]> = [];
         for (const [relative, entry] of orderedEntries(source)) {

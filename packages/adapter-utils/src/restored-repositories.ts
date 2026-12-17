@@ -22,6 +22,7 @@ export type RestoredRepositoryPlan = {
   allGitChanges: boolean;
   links: ReadonlySet<string>;
   staysLocal: (relative: string) => boolean;
+  decidesGit: (relative: string) => boolean;
 };
 
 export type RestoredRepositoryChanges = { leftOut: string[]; stays: string[] };
@@ -744,9 +745,11 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
     });
     return found;
   };
+  const views: WorkspaceView[] = [before];
   const readAfter = () => {
     rewritten.clear();
-    return collectInputs(new AfterView(root), inputsBefore.repositories);
+    views[1] = new AfterView(root);
+    return collectInputs(views[1], inputsBefore.repositories);
   };
 
   const isPlainSample = async (folder: string, name: string) => isSample(name) && (await readEntry(path.join(sourceDir, folder, name), false))?.kind === "file";
@@ -899,6 +902,11 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
   return {
     withheld, kept, unreported, ordinarySettings, rewritten, shortened: new Set(dropped.keys()), overLimit: reader.overLimit, unchecked, hasUnknownIncludes, allGitChanges, links,
     staysLocal: (relative) => kept.has(relative) || isWithheld(relative),
+    decidesGit: (relative) => {
+      const id = idOf(relative);
+      return hasUnknownIncludes || id.split("/").some((name) => repositoryNames.has(name))
+        || views.some(({ touched }) => [...touched].some((name) => idOf(name) === id || holds(id, idOf(name))));
+    },
   };
 }
 
@@ -936,7 +944,7 @@ function shorten(relative: string): string {
   return `${relative.slice(0, MAX_NAME_LENGTH / 2)}...${relative.slice(-MAX_NAME_LENGTH / 2)}`;
 }
 
-function nameSome(entries: string[]): string {
+export function nameSome(entries: readonly string[]): string {
   const named: string[] = [];
   let bytes = 0;
   for (const relative of entries.slice(0, MAX_NAMED)) {

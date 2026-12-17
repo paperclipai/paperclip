@@ -25,6 +25,13 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
   const restore = (options: { conflictPolicy?: "reject" } = {}) => mergeDirectoryWithBaseline({
     baseline, sourceDir: incoming, targetDir: local, checkRepositories: true, onFilesNotWritten: (message) => { notices.push(message); }, ...options,
   });
+  const refuse = (work: "rename" | "chmod" | "rm", ...names: string[]) => {
+    const original = fs[work] as (file: unknown, ...rest: unknown[]) => Promise<void>;
+    vi.spyOn(fs, work).mockImplementation((async (file: unknown, ...rest: unknown[]) => {
+      if (names.some((name) => String(work === "rename" ? rest[0] : file).endsWith(name))) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      await original(file, ...rest);
+    }) as never);
+  };
   const journals = async () => (await fs.readdir(root, { recursive: true })).filter((name) => name.endsWith(".folders"));
 
   beforeEach(async () => {
@@ -115,11 +122,7 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
   it.each([undefined, "reject"] as const)("keeps the other files when one cannot be written at all, but not in a strict restore (%s)", async (conflictPolicy) => {
     for (const name of ["a/locked/one", "a/locked/two"]) await put(incoming, name, "after");
     await lock("a/locked");
-    const rename = fs.rename;
-    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
-      if (String(to).endsWith("a/locked/one")) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
-      await rename(from, to);
-    });
+    refuse("rename", "a/locked/one");
     const result = restore({ conflictPolicy });
     if (conflictPolicy) await expect(result).rejects.toMatchObject({ code: "EPERM" });
     else {
@@ -129,6 +132,90 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
     }
     expect(await modeOf(path.join(local, "a/locked"))).toBe("555");
     expect((await fs.readdir(path.join(local, "a/locked"))).filter((name) => name.startsWith(".paperclip-merge-"))).toEqual([]);
+  });
+
+  describe("and a Git file that cannot be written", () => {
+    const head = "ref: refs/heads/main\n";
+    const setUp = async (localFiles: Record<string, string>, incomingFiles: Record<string, string>) => {
+      for (const [name, text] of Object.entries(localFiles)) for (const directory of [local, incoming]) await put(directory, name, text);
+      baseline = await captureDirectorySnapshot(local, { exclude: [] });
+      for (const [name, text] of Object.entries(incomingFiles)) await put(incoming, name, text);
+    };
+    const plain = "[core]\n\tbare = false\n";
+    const marked = "[core]\n\tfsmonitor = marker\n";
+
+    it.each([
+      ["HEAD is new", ["objects/info/packs", "refs/heads/main"], ["HEAD"]],
+      ["refs is new", ["HEAD", "objects/info/packs"], ["refs/heads/main"]],
+      ["all of them are new", [], ["HEAD", "objects/info/packs", "refs/heads/main"]],
+    ])("stops before the folder becomes a repository with its old settings, when %s", async (_name, present, added) => {
+      const files = (names: string[]) => Object.fromEntries(names.map((name) => [`.git/${name}`, name === "HEAD" ? head : ""]));
+      await setUp({ ".git/config": marked, ...files(present) }, { ".git/config": plain, ...files(added) });
+      refuse("rename", ".git/config");
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(await read(".git/config")).toBe(marked);
+      expect(await Promise.all(added.map((name) => read(`.git/${name}`)))).toEqual(added.map(() => "ENOENT"));
+      expect(notices).toEqual([]);
+    });
+
+    it("stops when old settings cannot be deleted", async () => {
+      await setUp({ ".git/config": marked }, { ".git/HEAD": head, ".git/objects/info/packs": "", ".git/refs/heads/main": "" });
+      await fs.rm(path.join(incoming, ".git/config"));
+      refuse("rm", ".git/config");
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(await read(".git/HEAD")).toBe("ENOENT");
+    });
+
+    it("stops when a file that the settings include cannot be written", async () => {
+      await setUp({ "extra/settings": marked, ".git/config": "[include]\n\tpath = ../extra/settings\n", ".git/HEAD": head, ".git/objects/info/packs": "", ".git/refs/heads/main": "" },
+        { "extra/settings": plain });
+      refuse("rename", "extra/settings");
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(await read("extra/settings")).toBe(marked);
+    });
+
+    it("keeps the other files when the one that cannot be written is an ordinary file next to the repository", async () => {
+      await setUp({ ".git/config": plain, ".git/HEAD": head, ".git/objects/info/packs": "", ".git/refs/heads/main": "" },
+        { ".git/refs/heads/main": "after", "a/open": "after" });
+      refuse("rename", "a/open");
+      await restore();
+      expect(await Promise.all([".git/refs/heads/main", "a/open", "z"].map(read))).toEqual(["after", "before", "after"]);
+      expect(notices).toEqual([expect.stringContaining('"a/open"')]);
+    });
+  });
+
+  it("fails when a file cannot be written and the caller does not ask for the names", async () => {
+    await put(incoming, "a/open", "after");
+    refuse("rename", "a/open");
+    await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: incoming, targetDir: local, checkRepositories: false })).rejects.toMatchObject({ code: "EPERM" });
+  });
+
+  it("restores the other files when the permissions of a folder cannot be changed", async () => {
+    await put(incoming, "a/locked/one", "after");
+    await put(incoming, "a/open", "after");
+    await lock("a/locked");
+    const handle = await fs.open(local);
+    const prototype = Object.getPrototypeOf(handle) as { chmod: (mode: number) => Promise<void> };
+    await handle.close();
+    vi.spyOn(prototype, "chmod").mockRejectedValue(Object.assign(new Error("EPERM"), { code: "EPERM" }));
+    const { chmod } = fs;
+    vi.spyOn(fs, "chmod").mockImplementation(async (file, mode) => {
+      if (String(file).includes("locked") || String(file).startsWith("/proc")) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      await chmod(file, mode);
+    });
+    await restore();
+    expect(await Promise.all(["a/locked/one", "a/open", "z"].map(read))).toEqual(["before", "after", "after"]);
+    expect(notices).toEqual([expect.stringContaining('"a/locked/one"')]);
+    expect(await journals()).toEqual([]);
+  });
+
+  it("fails when a folder that has to become a file cannot be deleted completely", async () => {
+    await put(local, "a/locked/untracked", "mine");
+    await fs.rm(path.join(incoming, "a/locked"), { recursive: true });
+    await put(incoming, "a/locked", "after");
+    refuse("rm", "a/locked");
+    await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+    expect(notices).toEqual([]);
   });
 
   it("puts the permissions back when the restore stops with another error", async () => {
@@ -172,9 +259,10 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
 
 describe("the message about files that cannot be written", () => {
   it("names 100 files, counts the others and stays short", () => {
-    const message = describeUnwrittenFiles(Array.from({ length: 5_000 }, (_, index) => `${index}/${"文".repeat(2_000)}`))!;
-    expect(message).toContain(" and 4900 more. The local versions stay.");
-    expect(Buffer.byteLength(message)).toBeLessThan(64 * 1024);
+    const message = describeUnwrittenFiles(Array.from({ length: 5_000 }, (_, index) => `${index}`))!;
+    expect(message).toContain('"99" and 4900 more. The local versions stay.');
+    const long = describeUnwrittenFiles(Array.from({ length: 5_000 }, (_, index) => `${index}/${"文".repeat(2_000)}`))!;
+    expect(Buffer.byteLength(long)).toBeLessThan(8 * 1024);
     expect(describeUnwrittenFiles([])).toBeNull();
   });
 });
