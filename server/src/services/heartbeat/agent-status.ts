@@ -14,6 +14,7 @@ type Outcome = "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out
 
 const RECONCILIATION_GRACE_MS = 5 * 60_000;
 const RECONCILIATION_BATCH_SIZE = 25;
+const RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function errorReason(reason: string | null | undefined) {
   const trimmed = reason?.trim();
@@ -41,9 +42,13 @@ function publishStatus(agent: typeof agents.$inferSelect, outcome: string) {
 }
 
 export function settledAgentWorkCondition(liveRunIds: ReadonlySet<string>, now: Date) {
-  const localRuns = liveRunIds.size > 0
+  // Live-run registries also hold adapter-side process ids such as
+  // `opencode-models-…`; only well-formed UUIDs can match a run's primary key,
+  // so they are the only ones the `::uuid` cast may see.
+  const localRunIds = [...liveRunIds].filter(id => RUN_ID_UUID_RE.test(id));
+  const localRuns = localRunIds.length > 0
     ? sql`AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r
-        WHERE r.id IN (${sql.join([...liveRunIds].map(id => sql`${id}::uuid`), sql`, `)})
+        WHERE r.id IN (${sql.join(localRunIds.map(id => sql`${id}::uuid`), sql`, `)})
           AND r.company_id = ${agents.companyId} AND r.agent_id = ${agents.id})`
     : sql``;
   return sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs r

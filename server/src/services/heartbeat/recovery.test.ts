@@ -14,6 +14,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "../environment-runtime.js";
 import { environmentService } from "../environments.js";
 import { createHeartbeatRecovery, type HeartbeatRecoveryDependencies } from "./recovery.js";
+import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import type { HotRestartIntent } from "../hot-restart.js";
 import type { NativeRestartRecoveryClaim, NativeRestartRecoveryDisposition } from "../native-runtime/index.js";
@@ -221,6 +222,28 @@ describePostgres("heartbeat recovery module ownership", () => {
     await db.insert(issues).values({ id: issueId, companyId, title: "Recover this run", status: "in_progress", assigneeAgentId: agentId });
     return (await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, invocationSource: "automation", status: "running", runtimeMode: "legacy" }).returning())[0];
   }
+
+  it("settles a stranded agent while adapter process ids share the live-run registry", async () => {
+    const run = await seedRun();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, run.id));
+    const stale = new Date(Date.now() - 10 * 60_000);
+    await db.update(agents).set({ status: "running", updatedAt: stale })
+      .where(eq(agents.id, run.agentId));
+    const statuses = createHeartbeatAgentStatus(db);
+    // Adapter-side process ids such as `opencode-models-…` share the live-run
+    // registries; they can never match a run's primary key and must neither
+    // reach the ::uuid cast nor shield a still-live run from exclusion.
+    const adapterProcessId = "opencode-models-1797357001757-826a1e23a3fa98";
+    expect(await statuses.reconcileStrandedAgentStatuses(() => new Set([adapterProcessId, run.id])))
+      .not.toContain(run.agentId);
+    expect((await db.select({ status: agents.status }).from(agents)
+      .where(eq(agents.id, run.agentId)))[0].status).toBe("running");
+    expect(await statuses.reconcileStrandedAgentStatuses(() => new Set([adapterProcessId])))
+      .toContain(run.agentId);
+    expect((await db.select({ status: agents.status }).from(agents)
+      .where(eq(agents.id, run.agentId)))[0].status).toBe("idle");
+  });
 
   it.each(["unlaunched", "dispatched", "reassigned", "ambiguous"] as const)("claims the same expired portable preparation only with its original task lock (%s)", async state => {
     const run = await seedRun(), deps = callbacks(db);
