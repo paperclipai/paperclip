@@ -1,5 +1,5 @@
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useParams } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { goalsApi } from "../api/goals";
@@ -80,19 +80,21 @@ export function GoalDetail() {
   const cachedGoalsState = selectedCompanyId
     ? queryClient.getQueryState<Goal[]>(queryKeys.goals.list(selectedCompanyId))
     : undefined;
-  const cachedGoalCandidate =
-    goalId && cachedGoalsState?.status === "success" && !cachedGoalsState.isInvalidated
-      ? cachedGoalsState.data?.find((candidate) => candidate.id === goalId)
-      : undefined;
-  const cachedGoal = hasFullGoalDetail(cachedGoalCandidate) ? cachedGoalCandidate : undefined;
+  const cachedGoal = useMemo(() => {
+    if (!goalId || cachedGoalsState?.status !== "success" || cachedGoalsState.isInvalidated) {
+      return undefined;
+    }
+    const candidate = cachedGoalsState.data?.find((item) => item.id === goalId);
+    return hasFullGoalDetail(candidate) ? candidate : undefined;
+  }, [goalId, cachedGoalsState?.status, cachedGoalsState?.isInvalidated, cachedGoalsState?.data]);
 
   const goalQuery = useQuery({
     queryKey: queryKeys.goals.detail(goalId!),
     queryFn: () => goalsApi.get(goalId!),
     staleTime: GOALS_STALE_TIME_MS,
     refetchOnWindowFocus: false,
-    initialData: cachedGoal,
-    initialDataUpdatedAt: cachedGoal ? cachedGoalsState?.dataUpdatedAt : undefined,
+    initialData: () => cachedGoal,
+    initialDataUpdatedAt: () => (cachedGoal ? cachedGoalsState?.dataUpdatedAt : undefined),
     enabled: !!goalId,
   });
   const { data: goal, isLoading, error } = goalQuery;

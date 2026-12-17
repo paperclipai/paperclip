@@ -39,13 +39,13 @@ export function promptInjectionPreventionRoutes(db: Db) {
     const parsedConnectionId = z.string().uuid().safeParse(req.query.connectionId);
     if (!parsedConnectionId.success) throw forbidden();
     const userId = getActorInfo(req).actorId;
-    const [connectionResult, modelsResult] = await Promise.allSettled([
-      service.resolveModelsConnection(companyId, userId, parsedConnectionId.data),
-      listOpenRouterModels(),
-    ]);
-    if (connectionResult.status === "rejected") throw connectionResult.reason;
-    if (modelsResult.status === "rejected") throw modelsResult.reason;
-    res.json(modelsResult.value.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") })));
+    const connectionPromise = service.resolveModelsConnection(companyId, userId, parsedConnectionId.data);
+    const modelsPromise = listOpenRouterModels();
+    // Prevent an unhandled rejection if connection validation fails before a slow catalog request rejects.
+    modelsPromise.catch(() => {});
+    await connectionPromise;
+    const models = await modelsPromise;
+    res.json(models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") })));
   });
   router.post("/companies/:companyId/prompt-injection-prevention/test", validate(z.object({}).strict()), async (req, res) => {
     const companyId = req.params.companyId as string;

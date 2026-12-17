@@ -306,4 +306,54 @@ describe("Goals -> GoalDetail query cache reuse & useCloudTrialStatus options", 
     expect((statusQuery?.options as { staleTime?: number })?.staleTime).toBe(2 * 60_000);
     expect((statusQuery?.options as { refetchOnWindowFocus?: boolean })?.refetchOnWindowFocus).toBe(false);
   });
+
+  it("seeds GoalDetail from a 500-goal cached list with linear, deterministically bounded scan work", async () => {
+    const goalCount = 500;
+    const targetId = `goal-${goalCount}`;
+    const maxIdReads = goalCount * 3;
+    let idReads = 0;
+
+    const largeGoals: Goal[] = Array.from({ length: goalCount }, (_, index) => {
+      const id = `goal-${index + 1}`;
+      const base: Goal = {
+        ...goalFixture,
+        id,
+        title: `Goal ${index + 1}`,
+        parentId: index === 0 ? null : "goal-1",
+      };
+      Object.defineProperty(base, "id", {
+        enumerable: true,
+        get() {
+          idReads += 1;
+          if (idReads > maxIdReads) {
+            throw new Error(`Goal list scan exceeded linear bound (${idReads} > ${maxIdReads})`);
+          }
+          return id;
+        },
+      });
+      return base;
+    });
+
+    client.setQueryData(queryKeys.goals.list("company-1"), largeGoals);
+    client.setQueryData(queryKeys.projects.list("company-1", { includeArchived: true }), []);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter key="large-detail" initialEntries={[`/goals/${targetId}`]}>
+            <Routes>
+              <Route path="/goals/:goalId" element={<GoalDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(apiMocks.goalsGet).toHaveBeenCalledTimes(0);
+    expect(apiMocks.goalsList).toHaveBeenCalledTimes(0);
+    expect(container.textContent).toContain(`Goal ${goalCount}`);
+    expect(idReads).toBeGreaterThanOrEqual(goalCount);
+    expect(idReads).toBeLessThanOrEqual(maxIdReads);
+  });
 });

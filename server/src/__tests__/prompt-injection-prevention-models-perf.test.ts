@@ -322,4 +322,25 @@ describe("GET /api/companies/:companyId/prompt-injection-prevention/models perfo
     expect(res.status).toBe(403);
     expect(mocks.aiSelectPromptInjectionPrevention).not.toHaveBeenCalled();
   });
+
+  it("returns connection 403/422 immediately without waiting for a slow or stalled OpenRouter catalog fetch", async () => {
+    let rejectModels!: (err: Error) => void;
+    mocks.listOpenRouterModels.mockImplementation(
+      () => new Promise((_resolve, reject) => {
+        rejectModels = reject;
+      }),
+    );
+    const db = createFakeDb({
+      connectionRows: [],
+    });
+    const app = createApp(db);
+
+    const res = await request(app)
+      .get(`/api/companies/${COMPANY_ID}/prompt-injection-prevention/models?connectionId=${CONNECTION_ID}`);
+
+    expect(res.status).toBe(403);
+    // Reject the still-in-flight catalog request afterward to verify no unhandledRejection occurs
+    rejectModels(new Error("late catalog timeout"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 });
