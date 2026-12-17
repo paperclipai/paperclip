@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, StrictMode, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -465,5 +465,50 @@ describe("Timeline progressive loading and abort handling", () => {
       expect.objectContaining({ projectId: "project-1", limit: 200, offset: 0 }),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
+  });
+
+  it("fires only 1x initial GET /timeline without aborting under StrictMode mount", async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    let resolveFetch!: (value: WorkTimelineResult) => void;
+    timelineApi.get.mockImplementation(
+      (_companyId, _params, options?: { signal?: AbortSignal }) => {
+        signals.push(options?.signal);
+        return new Promise<WorkTimelineResult>((resolve, reject) => {
+          resolveFetch = resolve;
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+
+    await render(
+      <StrictMode>
+        <Timeline />
+      </StrictMode>,
+    );
+
+    await vi.waitFor(() => {
+      expect(timelineApi.get).toHaveBeenCalledTimes(1);
+    });
+    expect(signals[0]?.aborted).toBe(false);
+
+    await act(async () => {
+      resolveFetch(
+        makePage({
+          offset: 0,
+          limit: 200,
+          totalIssues: 1,
+          hasMore: false,
+          spans: [makeSpan("run-1", "issue-1")],
+        }),
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+    expect(timelineApi.get).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
   });
 });
