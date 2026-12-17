@@ -58,11 +58,12 @@ import {
   nativeCompletionSource,
   nativeImmediateObjectiveSource,
   nativeToolContractFingerprintForTarget,
-  prepareNativeSessionAdmissionPersistence,
+  prepareNativeSessionBootstrapPersistence,
   prepareNativeWorkspaceSync,
   type NativeRestartRecoveryClaim,
   rebindNativeSessionCheckpoint,
   type resolveHeartbeatNativeRuntimeMode,
+  shouldClearStaleSessionIdBefore,
 } from "../native-runtime/index.js";
 import {
   assertAgentCoreProfileRecoveryBinding,
@@ -1177,19 +1178,27 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
-      const [runtimeSkillPreservation, admissionPersistence] = await Promise.all([
+      let lockedHasProviderEvents = false;
+      const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
         bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
           companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
           execution: (lockedProfile.nativeExecutionInput ?? nativeExecution) as NativeExecutionInput, staged: stagedRuntimeSkills,
         }),
-        measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionAdmissionPersistence(tx, {
+        measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionBootstrapPersistence(tx, {
           run: lockedRun,
           selectedSessionId: nativeSessionId,
           execution: nativeExecution!,
           restoringCheckpoint: nativeResumeCheckpoint !== null,
+          onLockedProviderEvidence: (hasProviderEvents) => {
+            lockedHasProviderEvents = hasProviderEvents;
+          },
         })),
       ]);
-      const { nativeSessionId: persistedNativeSessionId, clearStaleSessionIdBefore } = admissionPersistence;
+      const clearStaleSessionIdBefore = shouldClearStaleSessionIdBefore({
+        run: lockedRun,
+        restoringCheckpoint: nativeResumeCheckpoint !== null,
+        hasProviderEvents: lockedHasProviderEvents,
+      });
       await Promise.all([
         measureRunPhase("runtime_selection.run_write", () => tx
           .update(heartbeatRuns)

@@ -498,22 +498,23 @@ export function shouldClearStaleSessionIdBefore(input: {
 }
 
 /** Caller holds the run row lock; recheck authority after waiting for that lock. */
-export async function prepareNativeSessionAdmissionPersistence(
+export async function prepareNativeSessionBootstrapPersistence(
   db: Pick<Db, "select">,
   input: {
     run: NativeSessionBootstrapState & {
       id: string;
       nativeSessionId: string | null;
-      sessionIdAfter: string | null;
     };
     selectedSessionId: string;
     execution: NativeExecutionInput;
     restoringCheckpoint: boolean;
+    onLockedProviderEvidence?: (hasProviderEvents: boolean) => void;
   },
-): Promise<{ nativeSessionId: string; clearStaleSessionIdBefore: boolean }> {
+) {
   const hasProviderEvents = (
     await nativeSessionProviderEvidence(db, [input.run.id])
   ).has(input.run.id);
+  input.onLockedProviderEvidence?.(hasProviderEvents);
   const profile = record(input.run.runnerProfileJson);
   if (
     profile.nativeExecutionInput !== undefined &&
@@ -530,39 +531,10 @@ export async function prepareNativeSessionAdmissionPersistence(
   ) {
     throw new Error("native_session_bootstrap_identity_conflict");
   }
-  const nativeSessionId = nativeSessionIdForBootstrapPersistence({
+  return nativeSessionIdForBootstrapPersistence({
     ...input,
     hasProviderEvents,
   });
-  return {
-    nativeSessionId,
-    clearStaleSessionIdBefore: shouldClearStaleSessionIdBefore({
-      run: input.run,
-      restoringCheckpoint: input.restoringCheckpoint,
-      hasProviderEvents,
-    }),
-  };
-}
-
-/** Caller holds the run row lock; recheck authority after waiting for that lock. */
-export async function prepareNativeSessionBootstrapPersistence(
-  db: Pick<Db, "select">,
-  input: {
-    run: NativeSessionBootstrapState & {
-      id: string;
-      nativeSessionId: string | null;
-      sessionIdAfter?: string | null;
-    };
-    selectedSessionId: string;
-    execution: NativeExecutionInput;
-    restoringCheckpoint: boolean;
-  },
-) {
-  const { nativeSessionId } = await prepareNativeSessionAdmissionPersistence(db, {
-    ...input,
-    run: { ...input.run, sessionIdAfter: input.run.sessionIdAfter ?? null },
-  });
-  return nativeSessionId;
 }
 
 /**

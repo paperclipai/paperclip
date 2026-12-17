@@ -86,7 +86,6 @@ import {
   nativeToolContractFingerprintForTarget,
   nativeSessionIdForBootstrapPersistence,
   nativeSessionProviderEvidence,
-  prepareNativeSessionAdmissionPersistence,
   prepareNativeSessionBootstrapPersistence,
   rebindNativeSessionCheckpoint,
   selectNativeSessionResumeRun,
@@ -2429,22 +2428,26 @@ describe("rebindNativeSessionCheckpoint", () => {
         }),
       }) as never;
     const currentExecution = execution(currentRunId);
+    const observed: boolean[] = [];
     await expect(
-      prepareNativeSessionAdmissionPersistence(fakeDb([]), {
+      prepareNativeSessionBootstrapPersistence(fakeDb([]), {
         run: unused,
         selectedSessionId: normalizedSessionId,
         execution: currentExecution,
         restoringCheckpoint: false,
+        onLockedProviderEvidence: (has) => observed.push(has),
       }),
-    ).resolves.toEqual({ nativeSessionId: normalizedSessionId, clearStaleSessionIdBefore: true });
+    ).resolves.toBe(normalizedSessionId);
     await expect(
-      prepareNativeSessionAdmissionPersistence(fakeDb([{ runId: currentRunId }]), {
+      prepareNativeSessionBootstrapPersistence(fakeDb([{ runId: currentRunId }]), {
         run: unused,
         selectedSessionId: normalizedSessionId,
         execution: currentExecution,
         restoringCheckpoint: false,
+        onLockedProviderEvidence: (has) => observed.push(has),
       }),
-    ).resolves.toEqual({ nativeSessionId: normalizedSessionId, clearStaleSessionIdBefore: false });
+    ).resolves.toBe(normalizedSessionId);
+    expect(observed).toEqual([false, true]);
   });
 
   it("recovers the latest exact checkpoint past only unused bootstrap failures", () => {
