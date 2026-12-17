@@ -1,0 +1,2 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "agent_wakeup_requests_coalesced_into_idx" ON "agent_wakeup_requests" USING btree ("company_id",("payload" ->> 'coalescedIntoWakeupRequestId')) WHERE ("agent_wakeup_requests"."payload" ->> 'coalescedIntoWakeupRequestId') IS NOT NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "workspace_operations_status_id_idx" ON "workspace_operations" USING btree ("status","id");
