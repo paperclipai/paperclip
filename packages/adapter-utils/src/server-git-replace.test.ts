@@ -710,6 +710,20 @@ describe("a repository that Git cannot use", () => {
       await expect(server(project, "symbolic-ref", "-q", "HEAD")).rejects.toThrow();
     });
 
+    it.each(["a branch", "a commit"])("branches come back at their own commits when only the remote repository has these (HEAD names %s)", async (head) => {
+      const commits: string[] = [];
+      for (const branch of ["task", "team/other"]) {
+        await git(project, "checkout", "-qb", branch, "main");
+        commits.push(await commit(project, `${branch.replace("/", "-")}.txt`));
+        await git(project, "push", "-q", "origin", `${branch}:refs/heads/pushed-${commits.length}`);
+      }
+      await (head === "a branch" ? git(project, "checkout", "-q", "task") : git(project, "checkout", "-q", "--detach", "main"));
+      for (const name of commits) await removeObject(name);
+      await linkRefs(true);
+      await prepare(project, clone, { branchName: "task", addSaved: async () => pushed });
+      expect(await server(project, "rev-parse", "task", "team/other", "main", "HEAD")).toBe([...commits, pushed, head === "a branch" ? commits[0] : pushed].join("\n"));
+    });
+
     it("every branch and worktree continues from its own history", async () => {
       const worktree = path.join(path.dirname(project), "worktree");
       await git(project, "worktree", "add", "-q", "-b", "team/other", worktree);

@@ -262,8 +262,8 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   const isWhole = await isComplete(next, work);
   work.hasLostHistory = !isWhole && !borrowsFromOutside && await isComplete(next, work, ["--no-reflogs"]);
   const ownBranch = work.own?.branchName;
-  const isOwnBranchLost = Boolean(work.hasLostBranches && ownBranch && !await readsCommit(next, `refs/heads/${ownBranch}`, work));
-  if ((isWhole || work.hasLostHistory) && !isOwnBranchLost && (!work.hasLostBranches || await everyHeadReads(next, work))) return;
+  const isOwnBranchLost = async () => Boolean(work.hasLostBranches && ownBranch && !await readsCommit(next, `refs/heads/${ownBranch}`, work));
+  if ((isWhole || work.hasLostHistory) && !await isOwnBranchLost() && (!work.hasLostBranches || await everyHeadReads(next, work))) return;
   let saved: string | null = null;
   let damage: SaveUnusableError | null = null;
   if (work.source.repoUrl) {
@@ -277,6 +277,7 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
     }) ?? null;
     await copyFolder(path.join(clone, ".git"), next, work, "objects");
     await takeRemoteBranches(clone, next, work);
+    await restoreBranches(old, next, work);
   }
   if (!await isComplete(next, work)) {
     if (!await isComplete(next, work, ["--no-reflogs"])) throw damage ?? new CannotReplaceError("some of its files or commits are missing");
@@ -286,7 +287,7 @@ async function makeCopy(repository: ServerRepository, old: string, folder: strin
   if (!await readsHead(next, work)) {
     if (damage) throw damage;
     await pointHead(next, saved, work, true);
-  } else if (isOwnBranchLost) {
+  } else if (await isOwnBranchLost()) {
     if (damage) throw damage;
     await startBranch(next, ownBranch!, [saved, `refs/remotes/origin/${ownBranch}`, "HEAD"], work);
   }
