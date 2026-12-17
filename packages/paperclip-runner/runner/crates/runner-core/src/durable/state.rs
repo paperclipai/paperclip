@@ -1255,6 +1255,32 @@ impl DurableStateStore {
         Ok((state, true))
     }
 
+    /// Notes why the Runner ended with an error. Its stderr does not reach the
+    /// controller on every host; the saved state does. Best effort: the error
+    /// itself is what the caller reports.
+    pub(crate) fn record_exit_reason(&self, error: &DurableRunnerError) {
+        let mut bytes = Vec::new();
+        let Ok(mut file) = open_private_regular_file(&self.path) else {
+            return;
+        };
+        if file.read_to_end(&mut bytes).is_err() {
+            return;
+        }
+        let Ok(mut state) = serde_json::from_slice::<DurableState>(&bytes) else {
+            return;
+        };
+        let reason = redact_text(&error.to_string());
+        if state
+            .diagnostics
+            .last()
+            .is_some_and(|last| last.ends_with(&reason))
+        {
+            return;
+        }
+        state.record_diagnostic(format!("runner stopped after an error: {error}"));
+        let _ = self.save(&state);
+    }
+
     pub fn save(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
         let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
             DurableRunnerError::invalid(format!("failed to serialize durable state: {error}"))
