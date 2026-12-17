@@ -10559,6 +10559,7 @@ function classifyNativeSessionFailure(
   if (error instanceof NativeGovernedWaitSettlementPendingError) return "native_governed_wait_settlement_pending";
   if (error instanceof NativeProviderStateIncompatibleError) return NATIVE_PROVIDER_STATE_INCOMPATIBLE;
   if (error instanceof NativeProviderSideEffectPendingError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
+  if (error instanceof NativeRunnerSourceReconciliationRequiredError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
   if (error instanceof NativeProviderTerminalFailure) {
     if (error.providerCode === "approval_required") return "native_provider_approval_required";
     // A /swarm turn the swarm route failed by its own closed code (no result,
@@ -21769,6 +21770,19 @@ async function createRunnerdBackendWithinSessionClaim(
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
+        ...(!stagedRecovery && !retainedTransition
+          ? {
+              get authorityRunId() {
+                return (sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch).runId;
+              },
+            }
+          : {}),
+        ...(settledWarmRelaunch && !adoptedProcess && input.execution.provider.kind === "codex"
+          ? { codexSourceRecoveryVersion: 1 as const }
+          : {}),
+        ...(settledWarmRelaunch && !adoptedProcess && input.execution.provider.kind === "acpx"
+          ? { acpxSourceRecoveryVersion: 1 as const }
+          : {}),
         measureOperation: measureAttachOperation,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         // Remote launchers record their own stage and launch spans.
