@@ -391,6 +391,34 @@ export function projectRoutes(db: Db) {
       res.json({ projects: selected, nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null } satisfies ProjectDiscoveryPage);
       return;
     }
+    if (req.actor.type === "board") {
+      const [listedProjects, boardReadDecision] = await Promise.all([
+        svc.list(companyId, { includeArchived }),
+        access.decide({
+          actor: req.actor,
+          action: "project:read",
+          resource: { type: "company", companyId },
+        }),
+      ]);
+      const bypassesProjectPrivacy =
+        boardReadDecision.reason === "allow_instance_admin" ||
+        boardReadDecision.reason === "allow_local_board";
+      const canUseCompanyWideDecision =
+        boardReadDecision.allowed &&
+        !listedProjects.some(
+          (project) =>
+            typeof project.id !== "string" ||
+            typeof project.companyId !== "string" ||
+            project.companyId !== companyId ||
+            (!bypassesProjectPrivacy && project.visibility !== "open"),
+        );
+      res.json(
+        canUseCompanyWideDecision
+          ? listedProjects
+          : await filterProjectsForActor(req, listedProjects),
+      );
+      return;
+    }
     const result = await svc.list(companyId, { includeArchived });
     res.json(await filterProjectsForActor(req, result));
   });

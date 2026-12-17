@@ -850,9 +850,24 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         .select()
         .from(projects)
         .where(and(eq(projects.companyId, companyId), inArray(projects.id, dedupedIds)));
-      const withGoals = await attachGoals(db, rows);
-      const withWorkspaces = await attachWorkspaces(db, withGoals);
-      const byId = new Map(withWorkspaces.map((project) => [project.id, project]));
+      if (rows.length === 0) return [];
+      const [withGoals, workspaceAttachments] = await Promise.all([
+        attachGoals(db, rows),
+        loadProjectWorkspaceAttachments(
+          db,
+          rows.map((row) => ({
+            id: row.id,
+            companyId: row.companyId,
+            executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy),
+          })),
+        ),
+      ]);
+      const byId = new Map(
+        withGoals.map((project, index) => [
+          project.id,
+          { ...project, ...workspaceAttachments[index]! },
+        ]),
+      );
       return dedupedIds.map((id) => byId.get(id)).filter((project): project is ProjectWithGoals => Boolean(project));
     },
 
@@ -1161,9 +1176,12 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await recordProjectLifecycleEvent(db, row.companyId, id, "archive");
       }
 
-      const [withGoals] = await attachGoals(db, [row]);
-      const [enriched] = withGoals ? await attachWorkspaces(db, [withGoals]) : [];
-      return enriched ?? null;
+      const executionWorkspacePolicy = parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy);
+      const [[withGoals], [workspaceAttachments]] = await Promise.all([
+        attachGoals(db, [row]),
+        loadProjectWorkspaceAttachments(db, [{ id: row.id, companyId: row.companyId, executionWorkspacePolicy }]),
+      ]);
+      return withGoals && workspaceAttachments ? { ...withGoals, ...workspaceAttachments } : null;
     }),
 
     clearExecutionWorkspaceEnvironmentSelection: async (companyId: string, environmentId: string) => {
