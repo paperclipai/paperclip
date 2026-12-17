@@ -459,7 +459,10 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     const res1600 = await request(app).get("/api/attachments/att-modal-webp/content?size=1600").expect(200);
     expect(res1600.headers["etag"]).toBe(`"${sha}-s1600"`);
     expect(res1600.headers["content-type"]).toBe("image/webp");
-    const meta1600 = await sharp(Buffer.from(res1600.body)).metadata();
+    const body1600 = Buffer.from(res1600.body);
+    expect(body1600.byteLength).toBeGreaterThan(512 * 1024);
+    expect(body1600.byteLength).toBeLessThanOrEqual(1024 * 1024);
+    const meta1600 = await sharp(body1600).metadata();
     expect(meta1600.width).toBe(1600);
     expect(meta1600.height).toBeLessThanOrEqual(1600);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
@@ -467,7 +470,7 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     // Second ?size=1600 request hits the 1 MiB-per-entry LRU cache with 0 extra storage reads.
     const cached1600 = await request(app).get("/api/attachments/att-modal-webp/content?size=1600").expect(200);
     expect(cached1600.headers["etag"]).toBe(`"${sha}-s1600"`);
-    expect(Buffer.from(cached1600.body)).toEqual(Buffer.from(res1600.body));
+    expect(Buffer.from(cached1600.body)).toEqual(body1600);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
   });
 });

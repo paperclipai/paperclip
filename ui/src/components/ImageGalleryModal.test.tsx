@@ -325,23 +325,38 @@ describe("ImageGalleryModal zoom & pan", () => {
     const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
     expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
     expect(img.getAttribute("decoding")).toBe("async");
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      width: 1600,
+      height: 1000,
+      top: 0,
+      left: 0,
+      bottom: 1000,
+      right: 1600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
 
     const openLink = document.body.querySelector<HTMLAnchorElement>('a[title="Open original"]')!;
     const downloadLink = document.body.querySelector<HTMLAnchorElement>('a[title="Download"]')!;
     expect(openLink.getAttribute("href")).toBe("/api/attachments/1/content");
     expect(downloadLink.getAttribute("href")).toBe("/api/attachments/1/content?download=1");
 
-    // Zoom in (> 100%) switches preview image to full-resolution original URL.
+    // Zoom in (> 100%) switches preview image to full-resolution original URL while locking fitted base dimensions.
     const zoomInBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
     await act(() => {
       zoomInBtn.click();
     });
     expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+    expect(img.style.width).toBe("1600px");
+    expect(img.style.height).toBe("1000px");
 
-    // Resetting zoom back to 100% returns to the ?size=1600 preview URL.
+    // Resetting zoom back to 100% returns to the ?size=1600 preview URL and clears the base size lock.
     await act(() => {
       getResetButton().click();
     });
     expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+    expect(img.style.width).toBe("");
+    expect(img.style.height).toBe("");
   });
 });

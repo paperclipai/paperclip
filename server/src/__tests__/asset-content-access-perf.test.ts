@@ -229,4 +229,72 @@ describe("canActorReadAssetContent concurrency and ACL parity", () => {
     });
     expect(deniedRecord).toBe(false);
   });
+
+  it("parallelizes heartbeat-run privacy checks for owned captures and denies on privacy failure, missing run, or wrong owner", async () => {
+    const run1 = { id: "run-1", agentId: "agent-1", responsibleUserId: "user-1" };
+    const run2 = { id: "run-2", agentId: "agent-2", responsibleUserId: "user-1" };
+
+    // 1. Owned captures run canActorReadHeartbeatRun concurrently and allow when all pass.
+    const captureBarrier = createBarrier(2);
+    mockCanActorReadHeartbeatRun.mockImplementation(async () => captureBarrier.enter(true));
+    const dbOwned = createFakeDb(async (table) => {
+      if (table === runnerApiResponseReservations) return [{ run: run1 }, { run: run2 }];
+      return [];
+    });
+    const allowed = await canActorReadAssetContent(dbOwned, boardActor, {
+      id: "asset-cap-ok",
+      companyId: "company-1",
+      objectKey: "company-1/assets/runner-api/capture.json",
+      createdByAgentId: null,
+      createdByUserId: "user-1",
+    });
+    expect(allowed).toBe(true);
+    expect(captureBarrier.maxConcurrent).toBe(2);
+    expect(mockCanActorReadHeartbeatRun).toHaveBeenCalledTimes(2);
+
+    // 2. Owned capture whose heartbeat-run privacy check returns false denies access.
+    mockCanActorReadHeartbeatRun.mockReset();
+    mockCanActorReadHeartbeatRun.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const deniedPrivacy = await canActorReadAssetContent(dbOwned, boardActor, {
+      id: "asset-cap-deny",
+      companyId: "company-1",
+      objectKey: "company-1/assets/runner-api/capture.json",
+      createdByAgentId: null,
+      createdByUserId: "user-1",
+    });
+    expect(deniedPrivacy).toBe(false);
+
+    // 3. Missing joined run fails closed without calling canActorReadHeartbeatRun.
+    mockCanActorReadHeartbeatRun.mockReset();
+    const dbMissingRun = createFakeDb(async (table) => {
+      if (table === runnerApiResponseReservations) return [{ run: null }];
+      return [];
+    });
+    const deniedMissing = await canActorReadAssetContent(dbMissingRun, boardActor, {
+      id: "asset-cap-missing",
+      companyId: "company-1",
+      objectKey: "company-1/assets/runner-api/capture.json",
+      createdByAgentId: null,
+      createdByUserId: "user-1",
+    });
+    expect(deniedMissing).toBe(false);
+    expect(mockCanActorReadHeartbeatRun).not.toHaveBeenCalled();
+
+    // 4. Wrong owner (different responsibleUserId for non-admin board actor) fails closed.
+    const dbWrongOwner = createFakeDb(async (table) => {
+      if (table === runnerApiResponseReservations) {
+        return [{ run: { id: "run-other", agentId: "agent-1", responsibleUserId: "user-other" } }];
+      }
+      return [];
+    });
+    const deniedOwner = await canActorReadAssetContent(dbWrongOwner, boardActor, {
+      id: "asset-cap-owner",
+      companyId: "company-1",
+      objectKey: "company-1/assets/runner-api/capture.json",
+      createdByAgentId: null,
+      createdByUserId: "user-1",
+    });
+    expect(deniedOwner).toBe(false);
+    expect(mockCanActorReadHeartbeatRun).not.toHaveBeenCalled();
+  });
 });
