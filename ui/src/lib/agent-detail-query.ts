@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import type { Agent, AgentDetail } from "@paperclipai/shared";
+import { isUuidLike, type Agent, type AgentDetail } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { queryKeys } from "./queryKeys";
 
@@ -13,8 +13,13 @@ export function agentLifecycleQueryKey(agentId: string, companyId?: string) {
   return [...queryKeys.agents.detail(agentId), "lifecycle", companyId] as const;
 }
 
+type AgentAliasEntry = {
+  companyId: string | null;
+  slugs: Set<string>;
+};
+
 const inFlightAgentDetailFetches = new WeakMap<QueryClient, Map<string, Promise<AgentDetail>>>();
-const agentSlugAliases = new WeakMap<QueryClient, Map<string, Set<string>>>();
+const agentSlugAliases = new WeakMap<QueryClient, Map<string, AgentAliasEntry>>();
 const subscribedAliasClients = new WeakSet<QueryClient>();
 
 function getInFlightMap(queryClient: QueryClient) {
@@ -26,19 +31,26 @@ function getInFlightMap(queryClient: QueryClient) {
   return map;
 }
 
-function registerAgentSlugAlias(queryClient: QueryClient, agentId: string, urlKey: string) {
+function registerAgentSlugAlias(
+  queryClient: QueryClient,
+  agentId: string,
+  urlKey: string,
+  companyId?: string | null,
+) {
   if (!agentId || !urlKey || agentId === urlKey) return;
   let aliasMap = agentSlugAliases.get(queryClient);
   if (!aliasMap) {
     aliasMap = new Map();
     agentSlugAliases.set(queryClient, aliasMap);
   }
-  let slugs = aliasMap.get(agentId);
-  if (!slugs) {
-    slugs = new Set();
-    aliasMap.set(agentId, slugs);
+  let entry = aliasMap.get(agentId);
+  if (!entry) {
+    entry = { companyId: companyId ?? null, slugs: new Set() };
+    aliasMap.set(agentId, entry);
+  } else if (companyId && !entry.companyId) {
+    entry.companyId = companyId;
   }
-  slugs.add(urlKey);
+  entry.slugs.add(urlKey);
 
   if (subscribedAliasClients.has(queryClient)) return;
   subscribedAliasClients.add(queryClient);
@@ -49,11 +61,11 @@ function registerAgentSlugAlias(queryClient: QueryClient, agentId: string, urlKe
     if (queryKey[0] !== "agents" || queryKey[1] !== "detail" || queryKey[3] === "lifecycle") return;
     const invalidatedRef = typeof queryKey[2] === "string" ? queryKey[2] : null;
     if (!invalidatedRef) return;
-    const knownSlugs = agentSlugAliases.get(queryClient)?.get(invalidatedRef);
-    if (!knownSlugs || knownSlugs.size === 0) return;
+    const known = agentSlugAliases.get(queryClient)?.get(invalidatedRef);
+    if (!known || known.slugs.size === 0) return;
     propagating = true;
     try {
-      for (const slug of knownSlugs) {
+      for (const slug of known.slugs) {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.agents.detail(slug),
           refetchType: "none",
@@ -104,6 +116,8 @@ export function getFreshSeededAgentDetail(
   for (const key of candidateKeys) {
     const state = queryClient.getQueryState<AgentDetail>(key);
     if (!state?.data || state.isInvalidated || state.dataUpdatedAt <= 0) continue;
+    if (agent.companyId && state.data.companyId && state.data.companyId !== agent.companyId) continue;
+    if (state.data.id !== agent.id) continue;
     if (!best || state.dataUpdatedAt > best.dataUpdatedAt) {
       best = { data: state.data, dataUpdatedAt: state.dataUpdatedAt };
     }
@@ -120,9 +134,13 @@ function findAlternateInFlightAgentDetailFetch(
   const map = inFlightAgentDetailFetches.get(queryClient);
   if (!map || map.size === 0) return undefined;
 
+  const scopedCached = companyId
+    ? queryClient.getQueryData<AgentDetail>(agentDetailQueryKey(agentRef, companyId))
+    : undefined;
+  const nullCached = queryClient.getQueryData<AgentDetail>(agentDetailQueryKey(agentRef, null));
   const cachedAgent =
-    queryClient.getQueryData<AgentDetail>(agentDetailQueryKey(agentRef, companyId))
-    ?? queryClient.getQueryData<AgentDetail>(agentDetailQueryKey(agentRef, null));
+    scopedCached
+    ?? (nullCached && (!companyId || nullCached.companyId === companyId) ? nullCached : undefined);
   if (cachedAgent) {
     const coalesced = getInFlightAgentDetailFetch(queryClient, cachedAgent, { excludeKey });
     if (coalesced) return coalesced;
@@ -131,21 +149,24 @@ function findAlternateInFlightAgentDetailFetch(
   const refs = new Set<string>([agentRef]);
   const aliasMap = agentSlugAliases.get(queryClient);
   if (aliasMap) {
-    const knownSlugs = aliasMap.get(agentRef);
-    if (knownSlugs) {
-      for (const slug of knownSlugs) refs.add(slug);
+    const byId = aliasMap.get(agentRef);
+    if (byId && (!companyId || !byId.companyId || byId.companyId === companyId)) {
+      for (const slug of byId.slugs) refs.add(slug);
     }
-    for (const [knownId, slugs] of aliasMap.entries()) {
-      if (slugs.has(agentRef)) {
-        refs.add(knownId);
-        for (const slug of slugs) refs.add(slug);
-      }
+    for (const [knownId, entry] of aliasMap.entries()) {
+      if (!entry.slugs.has(agentRef)) continue;
+      if (companyId && entry.companyId !== companyId) continue;
+      refs.add(knownId);
+      for (const slug of entry.slugs) refs.add(slug);
     }
   }
 
   for (const ref of refs) {
     if (companyId) {
-      for (const candidateKey of [inFlightKey(ref, companyId), inFlightKey(ref, null)]) {
+      const candidateKeys = isUuidLike(ref)
+        ? [inFlightKey(ref, companyId), inFlightKey(ref, null)]
+        : [inFlightKey(ref, companyId)];
+      for (const candidateKey of candidateKeys) {
         if (candidateKey === excludeKey) continue;
         const pending = map.get(candidateKey);
         if (pending) return pending;
@@ -178,7 +199,7 @@ export function fetchAgentDetailWithAliases(
   const request = agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
     const isLatest = inFlightMap.get(key) === tracked;
     if (data.id && data.urlKey) {
-      registerAgentSlugAlias(queryClient, data.id, data.urlKey);
+      registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);
     }
     if (!isLatest) {
       return data;

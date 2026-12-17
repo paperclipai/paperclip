@@ -628,4 +628,38 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       getSpy.mockRestore();
     }
   });
+
+  it("does not coalesce shortname fetches across different companies even when null-scoped cache holds another company's agent", async () => {
+    const companyA = "00000000-0000-4000-8000-0000000000a1";
+    const companyB = "00000000-0000-4000-8000-0000000000b2";
+    const agentA = makeAgent({ id: "00000000-0000-4000-8000-00000000000a", companyId: companyA, urlKey: "codie", name: "Codie A" });
+    const agentB = makeAgent({ id: "00000000-0000-4000-8000-00000000000b", companyId: companyB, urlKey: "codie", name: "Codie B" });
+
+    let resolveA!: (value: Agent) => void;
+    let resolveB!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockResolvedValueOnce(agentA)
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveA = resolve; }))
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveB = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+
+    // 1. Load company A's codie first (seeds aliases and null-scoped cache).
+    await fetchAgentDetailWithAliases(queryClient, "codie", companyA);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    // 2. Company A starts a refresh while user switches to company B's codie.
+    const refreshA = fetchAgentDetailWithAliases(queryClient, "codie", companyA);
+    const loadB = fetchAgentDetailWithAliases(queryClient, "codie", companyB);
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(3);
+    expect(mockAgentsApi.get).toHaveBeenLastCalledWith("codie", companyB);
+
+    resolveA(agentA);
+    resolveB(agentB);
+    await expect(refreshA).resolves.toEqual(agentA);
+    await expect(loadB).resolves.toEqual(agentB);
+  });
 });

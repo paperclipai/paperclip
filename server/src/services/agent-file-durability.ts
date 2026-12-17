@@ -269,7 +269,7 @@ export async function withSharedAgentFileProjectionRead<T>(
   db: Db,
   owner: { companyId: string; id: string },
   resolveRoot: (agent: typeof agents.$inferSelect) => string | null,
-  read: (tx: Tx, agent: typeof agents.$inferSelect, root: string, head?: Head) => Promise<T>,
+  read: (tx: Tx, agent: typeof agents.$inferSelect, root: string, head?: Head, headGeneration?: string) => Promise<T>,
   fallback: () => Promise<T>,
   durableRead?: (
     connection: SharedAgentFileProjectionReadConnection,
@@ -309,7 +309,7 @@ export async function withSharedAgentFileProjectionRead<T>(
       if (localGeneration !== null) {
         const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
         if (headMeta && headMeta.generation === localGeneration && await fs.stat(root).then((info) => info.isDirectory(), () => false)) {
-          return { kind: "value", value: await read(tx, current, root) };
+          return { kind: "value", value: await read(tx, current, root, undefined, headMeta.generation) };
         }
         if (headMeta) {
           const [head] = await tx.select().from(agentFileRoots).where(where(current));
@@ -322,7 +322,7 @@ export async function withSharedAgentFileProjectionRead<T>(
       }
       const [head] = await tx.select().from(agentFileRoots).where(where(current));
       if (await isLocalProjectionCurrent(head, root)) {
-        return { kind: "value", value: await read(tx, current, root, head) };
+        return { kind: "value", value: await read(tx, current, root, head, head?.generation) };
       }
       if (head) {
         const finalize = await durableRead(tx, current, root, head);
@@ -332,7 +332,7 @@ export async function withSharedAgentFileProjectionRead<T>(
     }
     const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
     if (await isLocalProjectionCurrent(headMeta, root)) {
-      return { kind: "value", value: await read(tx, current, root) };
+      return { kind: "value", value: await read(tx, current, root, undefined, headMeta?.generation) };
     }
     return { kind: "fallback" };
   });

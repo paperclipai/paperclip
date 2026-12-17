@@ -644,8 +644,14 @@ function getManagedFileDatesCache(db: Db): Map<string, CachedManagedFileDates> {
   return cache;
 }
 
-function managedFileDatesKey(companyId: string, agentId: string, relativePath: string, contentHash: string): string {
-  return `${companyId}\0${agentId}\0${relativePath}\0${contentHash}`;
+function managedFileDatesKey(
+  companyId: string,
+  agentId: string,
+  generation: string,
+  relativePath: string,
+  contentHash: string,
+): string {
+  return `${companyId}\0${agentId}\0${generation}\0${relativePath}\0${contentHash}`;
 }
 
 function readCachedManagedFileDates(
@@ -686,11 +692,8 @@ function invalidateManagedFileDates(
   cache: Map<string, CachedManagedFileDates>,
   companyId: string,
   agentId: string,
-  relativePath?: string,
 ): void {
-  const prefix = relativePath !== undefined
-    ? `${companyId}\0${agentId}\0${relativePath}\0`
-    : `${companyId}\0${agentId}\0`;
+  const prefix = `${companyId}\0${agentId}\0`;
   for (const key of cache.keys()) {
     if (key.startsWith(prefix)) {
       cache.delete(key);
@@ -731,9 +734,10 @@ export function agentInstructionsService(db?: Db) {
     relativePath: string,
     contentHash: string,
     connection: Pick<Db, "select">,
+    generation?: string,
   ): Promise<{ createdAt?: string; updatedAt?: string }> {
-    const cacheKey = fileDatesCache
-      ? managedFileDatesKey(agent.companyId, agent.id, relativePath, contentHash)
+    const cacheKey = fileDatesCache && generation
+      ? managedFileDatesKey(agent.companyId, agent.id, generation, relativePath, contentHash)
       : null;
     if (fileDatesCache && cacheKey) {
       const cached = readCachedManagedFileDates(fileDatesCache, cacheKey);
@@ -757,12 +761,12 @@ export function agentInstructionsService(db?: Db) {
     }
     return dates;
   }
-  async function getFileDates(agent: AgentLike, relativePath: string, contentHash?: string, connection?: Pick<Db, "select">): Promise<{ createdAt?: string; updatedAt?: string }> {
+  async function getFileDates(agent: AgentLike, relativePath: string, contentHash?: string, connection?: Pick<Db, "select">, generation?: string): Promise<{ createdAt?: string; updatedAt?: string }> {
     const state = await resolveBundleState(agent);
     if (!state.rootPath) return {};
     const filename = await assertInstructionPathSafe(state.rootPath, relativePath);
     if (connection && contentHash) {
-      const dates = await lookupManagedFileDates(agent, relativePath, contentHash, connection);
+      const dates = await lookupManagedFileDates(agent, relativePath, contentHash, connection, generation);
       if (dates.createdAt || dates.updatedAt) return dates;
     }
     if (db && state.mode !== "external") return {};
@@ -822,7 +826,7 @@ export function agentInstructionsService(db?: Db) {
     return toBundle(agent, state, summaries);
   }
 
-  async function readFile(agent: AgentLike, relativePath: string, connection?: Pick<Db, "select">): Promise<AgentInstructionsFileDetail> {
+  async function readFile(agent: AgentLike, relativePath: string, connection?: Pick<Db, "select">, generation?: string): Promise<AgentInstructionsFileDetail> {
     const state = await resolveBundleState(agent);
     if (relativePath === LEGACY_PROMPT_TEMPLATE_PATH) {
       const content = asString(state.config[PROMPT_KEY]);
@@ -844,7 +848,7 @@ export function agentInstructionsService(db?: Db) {
     const file = await inspectAgentFile(state.rootPath, relativePath);
     if (file === null) throw notFound("Instructions file not found");
     const summary = summarizeFile(relativePath, state.entryFile, file.size, file.bytes, file.hash);
-    return { ...summary, ...await getFileDates(agent, relativePath, file.hash, connection), content: summary.binary ? "" : file.bytes!.toString("utf8") };
+    return { ...summary, ...await getFileDates(agent, relativePath, file.hash, connection, generation), content: summary.binary ? "" : file.bytes!.toString("utf8") };
   }
 
   async function ensureWritableBundle(
@@ -1047,25 +1051,14 @@ export function agentInstructionsService(db?: Db) {
   async function writeFile(...args: Parameters<typeof writeFileUnversioned>) {
     const result = await withCurrentAgent(args[0], args[1], (current) => writeFileUnversioned(current, args[1], args[2], args[3]));
     if (fileDatesCache && args[1] !== LEGACY_PROMPT_TEMPLATE_PATH) {
-      const normalizedPath = normalizeRelativeFilePath(args[1]);
-      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id, normalizedPath);
-      if (result.file.contentHash && (result.file.createdAt || result.file.updatedAt)) {
-        writeCachedManagedFileDates(
-          fileDatesCache,
-          managedFileDatesKey(args[0].companyId, args[0].id, normalizedPath, result.file.contentHash),
-          {
-            ...(result.file.createdAt ? { createdAt: result.file.createdAt } : {}),
-            ...(result.file.updatedAt ? { updatedAt: result.file.updatedAt } : {}),
-          },
-        );
-      }
+      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
     }
     return result;
   }
   async function deleteFile(...args: Parameters<typeof deleteFileUnversioned>) {
     const result = await withCurrentAgent(args[0], args[1], (current) => deleteFileUnversioned(current, args[1]));
     if (fileDatesCache && args[1] !== LEGACY_PROMPT_TEMPLATE_PATH) {
-      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id, normalizeRelativeFilePath(args[1]));
+      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
     }
     return result;
   }
@@ -1217,7 +1210,7 @@ export function agentInstructionsService(db?: Db) {
   async function withProjection<T>(
     agent: AgentLike,
     write: boolean,
-    operation: (current: AgentLike, connection?: Pick<Db, "select">, head?: DurableAgentFileHead) => Promise<T>,
+    operation: (current: AgentLike, connection?: Pick<Db, "select">, head?: DurableAgentFileHead, headGeneration?: string) => Promise<T>,
     managedDestination = false,
     durableRead?: (current: AgentLike, connection: Pick<Db, "select">, head: DurableAgentFileHead) => Promise<(() => Promise<T>) | null>,
     prefetchHeadForWarmRead = false,
@@ -1239,7 +1232,7 @@ export function agentInstructionsService(db?: Db) {
       db,
       { companyId: agent.companyId, id: agent.id },
       (current) => (agentInstructionsBundleMode(current) !== "external" ? resolveManagedInstructionsRoot(current) : null),
-      (tx, current, _root, head) => operation(current, tx, head),
+      (tx, current, _root, head, headGeneration) => operation(current, tx, head, headGeneration),
       runExclusive,
       durableRead ? (connection, current, _root, head) => durableRead(current, connection, head) : undefined,
       durableRead
@@ -1292,13 +1285,13 @@ export function agentInstructionsService(db?: Db) {
     const { normalizedPath, entry } = resolved;
     return async (): Promise<AgentInstructionsFileDetail> => {
       if (entry.size > MAX_INSTRUCTION_BYTES) {
-        const dates = await lookupManagedFileDates(current, normalizedPath, entry.sha256, db!);
+        const dates = await lookupManagedFileDates(current, normalizedPath, entry.sha256, db!, head.generation);
         const summary = summarizeFile(relativePath, state.entryFile, entry.size, null, entry.sha256);
         return { ...summary, ...dates, content: "" };
       }
       const [bytes, dates] = await Promise.all([
         readDurableAgentFileBytes(current, entry, { maxBytes: MAX_INSTRUCTION_BYTES }),
-        lookupManagedFileDates(current, normalizedPath, entry.sha256, db!),
+        lookupManagedFileDates(current, normalizedPath, entry.sha256, db!, head.generation),
       ]);
       const summary = summarizeFile(relativePath, state.entryFile, bytes.length, bytes, entry.sha256);
       return { ...summary, ...dates, content: summary.binary ? "" : bytes.toString("utf8") };
@@ -1313,7 +1306,7 @@ export function agentInstructionsService(db?: Db) {
     readFile: (agent: AgentLike, relativePath: string) => withProjection(
       agent,
       false,
-      (current, connection) => readFile(current, relativePath, connection),
+      (current, connection, _head, headGeneration) => readFile(current, relativePath, connection, headGeneration),
       false,
       (current, connection, head) => readDurableFile(current, relativePath, connection, head),
     ),

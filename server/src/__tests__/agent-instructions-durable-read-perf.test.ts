@@ -208,6 +208,38 @@ describe("agent instructions durable read performance caches and coalescing", ()
     expect(updatedFile.content).toBe("## Tools v2\n");
     expect(objects.downloads).toHaveLength(1);
     expect(updatedQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    // 4. Reverting docs/TOOLS.md back to its original bytes advances head.generation,
+    // so the file-date cache misses and queries activity_log for the new save timestamp.
+    const revertedBytes = Buffer.from("## Tools\n");
+    await store.write(
+      {
+        companyId,
+        agentId,
+        path: "docs/TOOLS.md",
+        bytes: revertedBytes,
+        baseHash: fileHash(updatedBytes),
+      },
+      board(),
+    );
+    const revertedAt = new Date(Date.now() + 60_000);
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "agent.files_updated",
+      entityType: "agent",
+      entityId: agentId,
+      details: { path: "docs/TOOLS.md", contentHash: fileHash(revertedBytes) },
+      createdAt: revertedAt,
+    });
+    await loseLocalProjection();
+    const { result: revertedFile, queries: revertedQueries } = await captureQueries(() =>
+      instructions.readFile(agentRow!, "docs/TOOLS.md"),
+    );
+    expect(revertedFile.content).toBe("## Tools\n");
+    expect(revertedFile.updatedAt).toBe(revertedAt.toISOString());
+    expect(revertedQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
   });
 
   it("skips byte caching for files larger than 512 KiB and isolates cached buffers from caller mutation", async () => {
