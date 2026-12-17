@@ -159,6 +159,21 @@ describe("describeIssueWriteDenial", () => {
     expect(prose).not.toMatch(/actor class|actor-class|standard-trust/i);
   });
 
+  it("does not claim that no other agent can act when the policy restricts only this agent", () => {
+    const copy = describeIssueWriteDenial("issue_write_policy_restricted", {
+      actorLabel: "Fable",
+      issueIdentifier: "TASK-482",
+      policyDetail: "Low-trust review requires a concrete project, root issue, or issue-id boundary.",
+    });
+    expect(copy.description).toContain("Repeating the same write will get the same answer");
+    expect(copy.description).toContain("Low-trust review requires a concrete project");
+    expect(copy.whoCanAct).toContain("an agent the policy does not restrict");
+    expect(copy.sanctionedPath).toContain("low-trust scope of Fable");
+    expect(copy.sanctionedPath).toContain("an agent outside it makes the write");
+    const prose = `${copy.title} ${copy.boundary} ${copy.description} ${copy.whoCanAct} ${copy.sanctionedPath}`;
+    expect(prose).not.toMatch(/trust level|different agent or a wider scope/i);
+  });
+
   it("says plainly when a policy denial carries no reason", () => {
     for (const detail of [undefined, null, "", "   "]) {
       const copy = describeIssueWriteDenial("issue_write_policy_restricted", { policyDetail: detail });
