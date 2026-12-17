@@ -660,6 +660,66 @@ describe("useRecordActivityItems", () => {
     }
   });
 
+  it("does not trigger extra automatic batch refetches from retry wrappers when QueryClient retries are enabled", async () => {
+    const events = [
+      makeEvent("evt-retry-1", "rec-retry-1", 0),
+      makeEvent("evt-retry-2", "rec-retry-2", 100),
+    ];
+    let failTemp = true;
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async () => {
+      if (failTemp) {
+        throw new ApiError("Service Unavailable", 503, { error: "Service Unavailable" });
+      }
+      return makeBatchResponse({
+        records: [
+          makeRecord("rec-retry-1", "Recovered 1"),
+          makeRecord("rec-retry-2", "Recovered 2"),
+        ],
+        databases: [DATABASE],
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: 1,
+          retryDelay: 1,
+        },
+      },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems(events, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(20);
+
+    // Only batchQuery itself retried once (1 initial + 1 retry = 2 total);
+    // the synthetic per-record retry wrappers must NOT auto-refetch the batch.
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(2);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+
+    failTemp = false;
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.records.detail(COMPANY_ID, "rec-retry-1"),
+      });
+    });
+    await flushMicrotasks(10);
+
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(3);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("table");
+  });
+
   it("keeps earlier run bursts visible as receipt summaries when later runs exceed the 40-record fetch cap", async () => {
     const earlierEvent: ActivityEvent = {
       ...makeEvent("evt-early-1", "rec-early-1", 0),

@@ -866,7 +866,7 @@ describeEmbeddedPostgres("records-query SQL fast path", () => {
       companyId,
       {
         recordIds: [recordInArchivedDb!.id],
-        databaseIds: [archivedDb!.id],
+        databaseIds: [],
         includeArchived: true,
       },
       actor,

@@ -178,6 +178,7 @@ export function useRecordActivityItems(
               }
               return match;
             },
+            retry: false, // query-error-ok: synthetic per-record retry bridge; batchQuery handles retries via QueryClient defaults
             staleTime: Infinity,
             refetchOnMount: false,
             refetchOnWindowFocus: false,

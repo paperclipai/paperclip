@@ -146,6 +146,7 @@ export async function batchHydrateRecords(
   const missingRecordIds: string[] = [];
   const hydrationDbIdSet = new Set<string>();
   const returnedDbIdSet = new Set<string>();
+  const missingDatabaseIdSet = new Set<string>();
 
   for (const recordId of uniqueRecordIds) {
     const row = recordById.get(recordId);
@@ -160,18 +161,21 @@ export async function batchHydrateRecords(
     }
     readableRecordRows.push(row);
     hydrationDbIdSet.add(row.databaseId);
-    // Match getDatabase: never return archived database details in `databases`.
+    // Match getDatabase: never return archived database details in `databases`,
+    // and report discovered archived databases as missing so callers redacting
+    // on 404 database reads behave identically even when databaseIds omitted it.
     if (dbRowById.get(row.databaseId)?.archivedAt === null) {
       returnedDbIdSet.add(row.databaseId);
+    } else {
+      missingDatabaseIdSet.add(row.databaseId);
     }
   }
 
   const redactedDatabaseIds: string[] = [];
-  const missingDatabaseIds: string[] = [];
   for (const dbId of uniqueDatabaseIds) {
     const dbRow = dbRowById.get(dbId);
     if (!dbRow || dbRow.archivedAt !== null) {
-      missingDatabaseIds.push(dbId);
+      missingDatabaseIdSet.add(dbId);
       continue;
     }
     const canRead = effectivePermsByDbId.get(dbId)?.read ?? false;
@@ -182,6 +186,7 @@ export async function batchHydrateRecords(
     hydrationDbIdSet.add(dbId);
     returnedDbIdSet.add(dbId);
   }
+  const missingDatabaseIds = Array.from(missingDatabaseIdSet);
 
   const hydrationDbIds = Array.from(hydrationDbIdSet);
   const returnedDbIds = Array.from(returnedDbIdSet);
