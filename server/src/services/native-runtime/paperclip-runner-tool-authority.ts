@@ -4126,7 +4126,12 @@ export class PaperclipRunnerToolAuthority {
     }));
   }
 
-  async #lockAuthorizedMutationContext(tx: Db): Promise<{
+  #lockAuthorizedMutationContext(tx: Db) {
+    // Row-lock waits and rechecks are authorization, not receipt persistence.
+    return measureToolPhase("authorize", () => this.#lockAuthorizedMutationContextUntimed(tx));
+  }
+
+  async #lockAuthorizedMutationContextUntimed(tx: Db): Promise<{
     run: typeof heartbeatRuns.$inferSelect;
     issue: typeof issues.$inferSelect;
     actor: typeof agents.$inferSelect;

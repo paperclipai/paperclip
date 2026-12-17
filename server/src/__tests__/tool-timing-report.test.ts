@@ -1,15 +1,53 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, heartbeatRunEvents,
   heartbeatRuns } from "@paperclipai/db";
 import { createApp } from "../app.js";
-import { toolTimingReportService } from "../services/tool-timing-report.js";
+import { toolTimingQuery, toolTimingReportService } from "../services/tool-timing-report.js";
+import { sql } from "drizzle-orm";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { fetchReport, formatReport, loadToken, parseArgs, resolveAuthStorePath } from "../../../scripts/tool-timing-report.mjs";
+
+describe("tool timing report script", () => {
+  it("resolves the CLI auth store with the CLI's precedence", () => {
+    expect(resolveAuthStorePath({ PAPERCLIP_AUTH_STORE: "/tmp/store.json", PAPERCLIP_HOME: "/tmp/home" })).toBe(resolve("/tmp/store.json"));
+    expect(resolveAuthStorePath({ PAPERCLIP_HOME: "/tmp/home" })).toBe(join("/tmp/home", "auth.json"));
+    expect(resolveAuthStorePath({})).toBe(join(homedir(), ".paperclip", "auth.json"));
+  });
+
+  it("prefers PAPERCLIP_API_KEY, then the exact API base, then a unique same-origin credential", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tool-timing-auth-"));
+    const store = join(dir, "auth.json");
+    await writeFile(store, JSON.stringify({ credentials: {
+      a: { apiBase: "https://shared.example/one", token: "one" },
+      b: { apiBase: "https://shared.example/two/", token: "two" },
+      c: { apiBase: "http://localhost:3100", token: "local" },
+    } }));
+    try {
+      const env = { PAPERCLIP_AUTH_STORE: store };
+      expect(loadToken("https://shared.example/two", env)).toBe("two");
+      expect(loadToken("https://shared.example", env)).toBeNull();
+      expect(loadToken("http://localhost:3100/", env)).toBe("local");
+      expect(loadToken("http://localhost:3100", { ...env, PAPERCLIP_API_KEY: "env" })).toBe("env");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses arguments and formats a table", () => {
+    expect(parseArgs(["--company", "c", "--since-hours", "6", "--json"])).toEqual({ sinceHours: 6, json: true, companyId: "c" });
+    expect(() => parseArgs(["--since-hours", "0"])).toThrow(/since-hours/);
+    const table = formatReport({ companyId: "c", sinceHours: 24, since: "s", totals: { calls: 3, failed: 1, totalMs: 600 }, operations: [
+      { operation: "call_assigned_tool", calls: 3, failed: 1, errorRate: 0.3333, p50Ms: 200, p95Ms: 290, avgMs: 200, minMs: 100, maxMs: 300, totalMs: 600 },
+    ] });
+    expect(table).toMatch(/call_assigned_tool\s+3\s+1\s+33\.3\s+200\s+290\s+200\s+100\s+300\s+600/);
+  });
+});
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -99,6 +137,14 @@ describePostgres("tool timing report", () => {
     expect(wide.operations.find(row => row.operation === "get_identity")?.calls).toBe(3);
   });
 
+  it("matches the partial tool.execute index instead of scanning every company run event", async () => {
+    const plan = await db.transaction(async (tx) => {
+      await tx.execute(sql`set local enable_seqscan = off`);
+      return tx.execute(sql`explain ${toolTimingQuery(ids.companyId, new Date(Date.now() - 3_600_000))}`);
+    });
+    expect(JSON.stringify(plan)).toContain("heartbeat_run_events_tool_execute_span_idx");
+  });
+
   it("serves company board members only and validates the window", async () => {
     const app: App = await createApp(db, {
       uiMode: "none", serverPort: 0, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
@@ -125,6 +171,11 @@ describePostgres("tool timing report", () => {
       expect(ok.status).toBe(200);
       expect(ok.body).toMatchObject({ companyId: ids.companyId, sinceHours: 24, totals: { calls: 5 } });
       expect(ok.body.operations.map((row: { operation: string }) => row.operation)).toEqual(["call_assigned_tool", "get_identity"]);
+      // The script reads the same report from the live API.
+      const viaScript = await fetchReport({ companyId: ids.companyId, sinceHours: 24, api: `http://127.0.0.1:${address.port}` }, fetch,
+        { PAPERCLIP_API_KEY: keys.member });
+      expect(viaScript.operations).toEqual(ok.body.operations);
+      expect(formatReport(viaScript)).toContain("call_assigned_tool");
     } finally {
       await app.locals.paperclipShutdown?.();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

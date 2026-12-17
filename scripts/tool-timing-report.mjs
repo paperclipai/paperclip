@@ -1,17 +1,13 @@
 #!/usr/bin/env node
-// Print native tool execution timing per operation for one company.
-//
-// API mode (default): GET /api/companies/:companyId/telemetry/tool-timings.
-//   node scripts/tool-timing-report.mjs --company <id> [--api http://localhost:3100] [--since-hours 24]
-//   Token: PAPERCLIP_API_KEY, else the CLI credential for the API origin
-//   (PAPERCLIP_AUTH_STORE, else $PAPERCLIP_HOME/auth.json, else ~/.paperclip/auth.json).
-// Database mode: --database or DATABASE_URL without --api; runs the same aggregation
-//   as server/src/services/tool-timing-report.ts directly against heartbeat_run_events.
-// --json prints the raw report instead of a table.
+// Print native tool execution timing per operation for one company, from
+// GET /api/companies/:companyId/telemetry/tool-timings.
+//   node scripts/tool-timing-report.mjs --company <id> [--api http://localhost:3100] [--since-hours 24] [--json]
+// Token: PAPERCLIP_API_KEY, else the CLI credential saved for the API base
+// (PAPERCLIP_AUTH_STORE, else $PAPERCLIP_HOME/auth.json, else ~/.paperclip/auth.json).
+// The server owns the aggregation; this script only fetches and formats it.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 export function parseArgs(argv) {
@@ -26,14 +22,13 @@ export function parseArgs(argv) {
     };
     if (arg === "--company") options.companyId = value();
     else if (arg === "--api") options.api = value();
-    else if (arg === "--database") options.databaseUrl = value();
     else if (arg === "--since-hours") options.sinceHours = Number(value());
     else if (arg === "--json") options.json = true;
     else if (arg === "--help" || arg === "-h") options.help = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
-  if (!Number.isFinite(options.sinceHours) || options.sinceHours <= 0 || options.sinceHours > 336) {
-    throw new Error("--since-hours must be greater than 0 and at most 336");
+  if (!Number.isFinite(options.sinceHours) || options.sinceHours <= 0) {
+    throw new Error("--since-hours must be a number greater than 0");
   }
   return options;
 }
@@ -46,12 +41,19 @@ export function resolveAuthStorePath(env = process.env) {
   return path.join(homeDir, "auth.json");
 }
 
+const normalizeApiBase = (value) => value.trim().replace(/\/+$/, "");
+
 export function loadToken(apiBase, env = process.env, authPath = resolveAuthStorePath(env)) {
   if (env.PAPERCLIP_API_KEY) return env.PAPERCLIP_API_KEY;
   try {
+    const credentials = Object.values(JSON.parse(fs.readFileSync(authPath, "utf8")).credentials ?? {})
+      .filter((entry) => typeof entry?.token === "string" && typeof entry.apiBase === "string");
+    // The CLI keys credentials by exact API base; an origin match is only a fallback.
+    const exact = credentials.find((entry) => normalizeApiBase(entry.apiBase) === normalizeApiBase(apiBase));
+    if (exact) return exact.token;
     const origin = new URL(apiBase).origin;
-    const credentials = Object.values(JSON.parse(fs.readFileSync(authPath, "utf8")).credentials ?? {});
-    return credentials.find((entry) => entry?.token && entry.apiBase && new URL(entry.apiBase).origin === origin)?.token ?? null;
+    const sameOrigin = credentials.filter((entry) => new URL(entry.apiBase).origin === origin);
+    return sameOrigin.length === 1 ? sameOrigin[0].token : null;
   } catch {
     return null;
   }
@@ -78,61 +80,22 @@ export function formatReport(report) {
   ].join("\n");
 }
 
-async function fromApi(options) {
-  const base = (options.api ?? "http://localhost:3100").replace(/\/$/, "");
-  const token = loadToken(base);
+export async function fetchReport(options, fetchImpl = fetch, env = process.env) {
+  const base = normalizeApiBase(options.api ?? env.PAPERCLIP_API_URL ?? "http://localhost:3100");
+  const token = loadToken(base, env);
   const url = `${base}/api/companies/${encodeURIComponent(options.companyId)}/telemetry/tool-timings?sinceHours=${options.sinceHours}`;
-  const response = await fetch(url, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+  const response = await fetchImpl(url, { headers: token ? { authorization: `Bearer ${token}` } : {} });
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}: ${(await response.text()).slice(0, 500)}`);
   return response.json();
-}
-
-async function fromDatabase(options) {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const postgres = createRequire(path.join(root, "packages/db/package.json"))("postgres");
-  const sql = postgres(options.databaseUrl, { max: 1 });
-  const now = new Date();
-  const since = new Date(now.getTime() - options.sinceHours * 3_600_000);
-  try {
-    const rows = await sql`
-      with spans as (
-        select coalesce(payload->>'operation', 'other') as operation, payload->>'outcome' as outcome,
-               (payload->>'durationMs')::double precision as duration
-        from heartbeat_run_events
-        where company_id = ${options.companyId} and created_at >= ${since.toISOString()}::timestamptz
-          and event_type = 'run.performance.span' and payload->>'span' = 'tool.execute'
-          and jsonb_typeof(payload->'durationMs') = 'number'
-      )
-      select operation, count(*)::int as calls, count(*) filter (where outcome = 'failed')::int as failed,
-             percentile_cont(0.5) within group (order by duration) as p50,
-             percentile_cont(0.95) within group (order by duration) as p95,
-             avg(duration) as avg, min(duration) as min, max(duration) as max, sum(duration) as total
-      from spans group by operation order by total desc, operation asc limit 200`;
-    const round = (value) => Math.round(Number(value ?? 0) * 10) / 10;
-    const operations = rows.map((row) => ({
-      operation: row.operation, calls: row.calls, failed: row.failed,
-      errorRate: row.calls > 0 ? Math.round((row.failed / row.calls) * 10_000) / 10_000 : 0,
-      p50Ms: round(row.p50), p95Ms: round(row.p95), avgMs: round(row.avg), minMs: round(row.min), maxMs: round(row.max), totalMs: round(row.total),
-    }));
-    return {
-      companyId: options.companyId, sinceHours: options.sinceHours, since: since.toISOString(), generatedAt: now.toISOString(),
-      totals: operations.reduce((sum, row) => ({ calls: sum.calls + row.calls, failed: sum.failed + row.failed,
-        totalMs: round(sum.totalMs + row.totalMs) }), { calls: 0, failed: 0, totalMs: 0 }),
-      operations,
-    };
-  } finally {
-    await sql.end();
-  }
 }
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help || !options.companyId) {
-    console.log("Usage: node scripts/tool-timing-report.mjs --company <id> [--api <url> | --database <url>] [--since-hours 24] [--json]");
+    console.log("Usage: node scripts/tool-timing-report.mjs --company <id> [--api <url>] [--since-hours 24] [--json]");
     process.exit(options.help ? 0 : 1);
   }
-  if (!options.api && !options.databaseUrl && process.env.DATABASE_URL) options.databaseUrl = process.env.DATABASE_URL;
-  const report = options.databaseUrl && !options.api ? await fromDatabase(options) : await fromApi(options);
+  const report = await fetchReport(options);
   console.log(options.json ? JSON.stringify(report, null, 2) : formatReport(report));
 }
 

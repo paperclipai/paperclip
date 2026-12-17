@@ -1,6 +1,5 @@
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { NATIVE_RUN_SPAN_EVENT_TYPE } from "./native-runtime/native-run-trace.js";
 
 export const TOOL_TIMING_DEFAULT_SINCE_HOURS = 24;
 export const TOOL_TIMING_MAX_SINCE_HOURS = 24 * 14;
@@ -31,6 +30,36 @@ export interface ToolTimingReport {
 const round = (value: unknown) => Math.round(Number(value ?? 0) * 10) / 10;
 
 /**
+ * The report query. Its span predicates are literals, never parameters, so the
+ * planner can match the partial `heartbeat_run_events_tool_execute_span_idx`;
+ * keep them textually equal to that index in packages/db.
+ */
+export function toolTimingQuery(companyId: string, since: Date) {
+  return sql`
+    with spans as (
+      select coalesce(payload->>'operation', 'other') as operation,
+             payload->>'outcome' as outcome,
+             (payload->>'durationMs')::double precision as duration
+      from heartbeat_run_events
+      where company_id = ${companyId}
+        and created_at >= ${since.toISOString()}::timestamptz
+        and event_type = 'run.performance.span' and (payload ->> 'span') = 'tool.execute'
+        and jsonb_typeof(payload->'durationMs') = 'number'
+    )
+    select operation,
+           count(*)::int as calls,
+           count(*) filter (where outcome = 'failed')::int as failed,
+           percentile_cont(0.5) within group (order by duration) as p50,
+           percentile_cont(0.95) within group (order by duration) as p95,
+           avg(duration) as avg, min(duration) as min, max(duration) as max, sum(duration) as total
+    from spans
+    group by operation
+    order by total desc, operation asc
+    limit ${TOOL_TIMING_MAX_OPERATIONS}
+  `;
+}
+
+/**
  * Per-operation timing of native `tool.execute` spans from the run log.
  * Reads only the company's `run.performance.span` rows in the window; the
  * span payload already carries a closed `operation` vocabulary and no tool
@@ -42,33 +71,10 @@ export function toolTimingReportService(db: Db) {
       const sinceHours = options.sinceHours ?? TOOL_TIMING_DEFAULT_SINCE_HOURS;
       const now = options.now ?? new Date();
       const since = new Date(now.getTime() - sinceHours * 3_600_000);
-      // company_id + created_at uses heartbeat_run_events_company_created_idx.
       const result = await db.execute<{
         operation: string; calls: number; failed: number; p50: number; p95: number;
         avg: number; min: number; max: number; total: number;
-      }>(sql`
-        with spans as (
-          select coalesce(payload->>'operation', 'other') as operation,
-                 payload->>'outcome' as outcome,
-                 (payload->>'durationMs')::double precision as duration
-          from heartbeat_run_events
-          where company_id = ${companyId}
-            and created_at >= ${since.toISOString()}::timestamptz
-            and event_type = ${NATIVE_RUN_SPAN_EVENT_TYPE}
-            and payload->>'span' = 'tool.execute'
-            and jsonb_typeof(payload->'durationMs') = 'number'
-        )
-        select operation,
-               count(*)::int as calls,
-               count(*) filter (where outcome = 'failed')::int as failed,
-               percentile_cont(0.5) within group (order by duration) as p50,
-               percentile_cont(0.95) within group (order by duration) as p95,
-               avg(duration) as avg, min(duration) as min, max(duration) as max, sum(duration) as total
-        from spans
-        group by operation
-        order by total desc, operation asc
-        limit ${TOOL_TIMING_MAX_OPERATIONS}
-      `);
+      }>(toolTimingQuery(companyId, since));
       const rows = (Array.isArray(result) ? result : (result as { rows?: unknown[] }).rows ?? []) as Array<Record<string, unknown>>;
       const operations = rows.map((row): ToolTimingRow => {
         const calls = Number(row.calls ?? 0), failed = Number(row.failed ?? 0);

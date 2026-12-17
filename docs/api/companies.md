@@ -224,7 +224,7 @@ Board only. Aggregates native `tool.execute` run performance spans from the comp
 | `totals` | object | `calls`, `failed`, and `totalMs` across all operations |
 | `operations[]` | array | Per operation: `operation`, `calls`, `failed`, `errorRate`, `p50Ms`, `p95Ms`, `avgMs`, `minMs`, `maxMs`, `totalMs` |
 
-`scripts/tool-timing-report.mjs` prints this report as a table from the API or directly from `DATABASE_URL`.
+`scripts/tool-timing-report.mjs --company <id> [--api <url>]` prints this report as a table.
 
 ## Company Fields
 
