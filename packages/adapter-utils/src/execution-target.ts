@@ -1575,6 +1575,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
   // forwarded down to the transport so the sandbox/SSH children can attach byte
   // counters without further changes here.
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   onRuntimeProgress?: RuntimeStatusSink;
   // Optional host span runner for the workspace tarball build. Only the confined
   // sandbox lane uses it: it forwards the runner to prepareCommandManagedRuntime
@@ -1670,6 +1671,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
     installCommand: input.installCommand,
     detectCommand: input.detectCommand,
     onProgress: input.onProgress,
+    onNotice: input.onNotice,
     onRuntimeProgress: input.onRuntimeProgress,
     runtimeSpan: input.runtimeSpan,
     workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,
