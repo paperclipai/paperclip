@@ -298,6 +298,65 @@ describe("connected account quotas", () => {
     await vi.advanceTimersByTimeAsync(50);
     expect(mocks.codex).toHaveBeenCalledTimes(9);
     expect(maximum).toBe(4);
+
+    // Mixed uncached + stale accounts also share the same 4-probe concurrency cap.
+    active = 0;
+    maximum = 0;
+    mocks.codex.mockClear();
+    mocks.accounts.mockResolvedValue([
+      ...Array.from({ length: 5 }, (_, i) => account(`parallel-${i}`)),
+      ...Array.from({ length: 5 }, (_, i) => account(`mixed-fresh-${i}`)),
+    ]);
+    await vi.advanceTimersByTimeAsync(181_000);
+    const mixedPending = fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    await vi.advanceTimersByTimeAsync(50);
+    const mixedResults = await mixedPending;
+    expect(mixedResults).toHaveLength(10);
+    expect(mocks.codex).toHaveBeenCalledTimes(10);
+    expect(maximum).toBe(4);
+  });
+
+  it("cancels a still-queued background refresh when the stale window expires and runs a foreground probe instead", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T05:00:00.000Z"));
+    // Seed 5 accounts so all 5 enter the stale window together; 4 occupy slots, 1 stays queued.
+    const accs = Array.from({ length: 5 }, (_, i) => account(`queued-exp-${i}`));
+    mocks.accounts.mockResolvedValue(accs);
+    mocks.codex.mockResolvedValue([
+      { label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null },
+    ]);
+    const seeded = await fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user");
+    expect(seeded).toHaveLength(5);
+    expect(mocks.codex).toHaveBeenCalledTimes(5);
+
+    // At 295s (still inside 300s stale window), trigger background refresh for all 5.
+    // The first 4 block on deferred promises, leaving the 5th queued.
+    const resolvers: Array<(w: Array<{ label: string; usedPercent: number; resetsAt: null; valueLabel: null }>) => void> = [];
+    mocks.codex.mockImplementation(() => new Promise((resolve) => { resolvers.push(resolve); }));
+    await vi.advanceTimersByTimeAsync(295_000);
+    await fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(4); // 4 active, 5th still queued
+
+    // Advance past 300s (to 301s) and request the 5th account in foreground:
+    // its queued background job is cancelled and a foreground probe runs once a slot frees.
+    await vi.advanceTimersByTimeAsync(6_000);
+    mocks.accounts.mockResolvedValue([accs[4]!]);
+    const fgPending = fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Finish the 4 active background probes; only 1 probe (the foreground one) should run for accs[4].
+    for (const r of resolvers.splice(0, 4)) {
+      r([{ label: "5h", usedPercent: 0.2, resetsAt: null, valueLabel: null }]);
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(1);
+    resolvers[0]!([{ label: "5h", usedPercent: 0.9, resetsAt: null, valueLabel: null }]);
+    const fgResult = await fgPending;
+    expect(fgResult[0].ok).toBe(true);
+    expect(fgResult[0].windows[0]?.usedPercent).toBe(0.9);
+    // Total probes after seeding: 4 background + 1 foreground (queued duplicate was cancelled).
+    expect(mocks.codex).toHaveBeenCalledTimes(10);
   });
 
   it("caches successful quota for 180s fresh, serves stale-while-revalidate up to 300s with coalesced refresh, and blocks after 300s", async () => {

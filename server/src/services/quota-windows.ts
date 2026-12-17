@@ -16,13 +16,19 @@ const QUOTA_ERROR_TTL_MS = 30_000;
 const MAX_ACCOUNT_CACHE_ENTRIES = 500;
 const MAX_CONCURRENT_QUOTA_PROBES = 4;
 
+type BackgroundRefreshHandle = {
+  promise: Promise<ProviderQuotaResult>;
+  cancelIfQueued: () => boolean;
+  hasStarted: () => boolean;
+};
+
 type AccountQuotaCacheEntry = {
   result: Promise<ProviderQuotaResult>;
   settled: ProviderQuotaResult | null;
   freshUntil: number;
   staleUntil: number;
   nextRevalidateAfter: number;
-  revalidating: Promise<ProviderQuotaResult> | null;
+  revalidating: BackgroundRefreshHandle | null;
 };
 
 const CREDENTIAL_REJECTED_ERROR_FAMILIES = new Set([
@@ -34,25 +40,65 @@ const CREDENTIAL_REJECTED_ERROR_FAMILIES = new Set([
 const accountRequests = new Map<string, AccountQuotaCacheEntry>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
 
-let activeBackgroundProbes = 0;
-const backgroundProbeQueue: Array<() => void> = [];
+type QueuedQuotaProbe = {
+  priority: "foreground" | "background";
+  started: boolean;
+  cancelled: boolean;
+  run: () => void;
+};
 
-function enqueueBackgroundProbe(run: () => Promise<ProviderQuotaResult>): Promise<ProviderQuotaResult> {
-  return new Promise<ProviderQuotaResult>((resolve, reject) => {
-    const start = () => {
-      activeBackgroundProbes += 1;
-      void run().then(resolve, reject).finally(() => {
-        activeBackgroundProbes -= 1;
-        const next = backgroundProbeQueue.shift();
-        if (next) next();
-      });
-    };
-    if (activeBackgroundProbes < MAX_CONCURRENT_QUOTA_PROBES) {
-      start();
-    } else {
-      backgroundProbeQueue.push(start);
-    }
+let activeQuotaProbes = 0;
+const quotaProbeQueue: QueuedQuotaProbe[] = [];
+
+function drainQuotaProbeQueue() {
+  while (activeQuotaProbes < MAX_CONCURRENT_QUOTA_PROBES && quotaProbeQueue.length > 0) {
+    const next = quotaProbeQueue.shift()!;
+    if (next.cancelled) continue;
+    next.started = true;
+    next.run();
+  }
+}
+
+function enqueueQuotaProbe(
+  run: () => Promise<ProviderQuotaResult>,
+  priority: "foreground" | "background",
+): BackgroundRefreshHandle {
+  let resolvePromise!: (value: ProviderQuotaResult) => void;
+  let rejectPromise!: (reason: unknown) => void;
+  const promise = new Promise<ProviderQuotaResult>((resolve, reject) => {
+    resolvePromise = resolve;
+    rejectPromise = reject;
   });
+  const item: QueuedQuotaProbe = {
+    priority,
+    started: false,
+    cancelled: false,
+    run: () => {
+      activeQuotaProbes += 1;
+      void run().then(resolvePromise, rejectPromise).finally(() => {
+        activeQuotaProbes -= 1;
+        drainQuotaProbeQueue();
+      });
+    },
+  };
+  if (activeQuotaProbes < MAX_CONCURRENT_QUOTA_PROBES) {
+    item.started = true;
+    item.run();
+  } else if (priority === "foreground") {
+    const firstBgIndex = quotaProbeQueue.findIndex((queued) => queued.priority === "background" && !queued.cancelled);
+    quotaProbeQueue.splice(firstBgIndex === -1 ? quotaProbeQueue.length : firstBgIndex, 0, item);
+  } else {
+    quotaProbeQueue.push(item);
+  }
+  return {
+    promise,
+    cancelIfQueued: () => {
+      if (item.started || item.cancelled) return false;
+      item.cancelled = true;
+      return true;
+    },
+    hasStarted: () => item.started,
+  };
 }
 
 function setAccountCacheEntry(cacheKey: string, entry: AccountQuotaCacheEntry) {
@@ -205,14 +251,21 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
     }
     if (existing && existing.settled?.ok && now < existing.staleUntil) {
       if (!existing.revalidating && now >= existing.nextRevalidateAfter) {
-        const refreshPromise = enqueueBackgroundProbe(() => startAccountProbe(existing, true));
-        existing.revalidating = refreshPromise;
-        void refreshPromise.catch(() => {});
+        const handle = enqueueQuotaProbe(() => startAccountProbe(existing, true), "background");
+        existing.revalidating = handle;
+        void handle.promise.catch(() => {});
       }
       return existing.result;
     }
     if (existing?.revalidating) {
-      return existing.revalidating;
+      if (existing.revalidating.hasStarted()) {
+        return existing.revalidating.promise;
+      }
+      // If the background refresh is still queued when staleUntil expires,
+      // cancel it so this foreground caller starts immediately with its own
+      // bounded timeout instead of waiting behind queued background work.
+      existing.revalidating.cancelIfQueued();
+      existing.revalidating = null;
     }
 
     const entry: AccountQuotaCacheEntry = {
@@ -223,7 +276,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       nextRevalidateAfter: 0,
       revalidating: null,
     };
-    entry.result = startAccountProbe(entry);
+    entry.result = enqueueQuotaProbe(() => startAccountProbe(entry, false), "foreground").promise;
     setAccountCacheEntry(key, entry);
     return entry.result;
   }

@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getTableName, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { chatCompletionDeliveries, chatTaskHandoffs, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
@@ -90,7 +90,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       // column explicitly so Drizzle's single-table directTasks query cannot
       // resolve it against issue_thread_interactions.id.
       const outerIssueId = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
-      const hasPendingQuestion = sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${outerIssueId} and ${issueThreadInteractions.status} = ${PENDING_INTERACTION_STATUSES[0]} and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`;
+      const hasPendingQuestion = sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${outerIssueId} and ${inArray(issueThreadInteractions.status, [...PENDING_INTERACTION_STATUSES])} and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`;
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {
         ...options,
         extraIssueCondition: hasPendingQuestion,
