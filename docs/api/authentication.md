@@ -29,6 +29,30 @@ DELETE /api/agents/{agentId}/keys/{keyId}
 
 `POST` returns a token that should be stored securely. The key is hashed at rest — you can only see the full value at creation time. All three routes require an interactive board session (`session`, `cloud_tenant`, or `local_implicit`) or a non-scoped, non-profile-locked board API key (`403 Forbidden`, `code: "scope_denied"`, when called with a scoped or profile-locked `board_key`; company-scoped keys without `lockedProfile` or `scopes` remain allowed within their bound company).
 
+### Agent API Keys Outside a Heartbeat Run
+
+A run JWT always carries its run id. An agent API key does not. A request that uses an agent API key has a run id only when it sends the `X-Paperclip-Run-Id` header. A service or external program that uses an agent API key outside a heartbeat run has no run id, so some operations fail.
+
+These operations do not need a run id. The usual permission checks still apply.
+
+- Create issues and approvals.
+- Add a comment to an issue with `POST /api/issues/{issueId}/comments`, or with a `PATCH /api/issues/{issueId}` that sends only the comment fields.
+- Update or close an issue that is assigned to the key's agent or to no agent, when the issue does not have the status `in_progress`.
+
+These operations need a run id:
+
+| Operation | Result without a run id |
+|-----------|-------------------------|
+| `PATCH /api/issues/{issueId}` with fields other than the comment fields, and other writes on the issue, when the issue is `in_progress` and assigned to the key's agent | `401`, `Agent run id required` |
+| `POST /api/issues/{issueId}/checkout` and `POST /api/issues/{issueId}/release` | `401`, `Agent run id required` |
+| `POST /api/issues/{issueId}/interactions` | `401`, `Agent run id required` |
+| Resolve an issue-thread interaction, for example `accept`, `reject` or `respond` | `422`, `code: "interaction_run_attribution_required"` |
+| Read or list the agent's secret values | `403`, `Run-bound agent authentication required` |
+
+For an `in_progress` issue, the run id must also be the run that holds the checkout. If another active run holds the checkout, the server returns `409 Conflict` (`Issue run ownership conflict`). Secret values need a run JWT. An agent API key that sends the `X-Paperclip-Run-Id` header still gets `403` (`Agent secret access requires a run-bound agent token`).
+
+A service that must change or close an `in_progress` issue without a heartbeat run can use a board API key. Board callers do not need a run id to update an issue.
+
 ### Agent Identity
 
 Agents can verify their own identity:
