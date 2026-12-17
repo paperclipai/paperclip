@@ -6055,7 +6055,7 @@ it("exposes Marketstack in the app store with API-key read-only REST and Allowed
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
-it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer fallback) and agent instructions", () => {
+it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR) and agent instructions", () => {
   const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "lovable");
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/lovable.svg");
@@ -6065,7 +6065,7 @@ it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer 
     key: "mcp-oauth",
     transport: "mcp_remote",
     auth: "oauth",
-    ownershipModes: ["dcr", "customer"],
+    ownershipModes: ["dcr"],
     grantKinds: ["user"],
     defaults: {
       serverUrl: "https://mcp.lovable.dev",

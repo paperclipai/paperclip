@@ -36,8 +36,7 @@
       "transport": "mcp_remote",
       "auth": "oauth",
       "ownershipModes": [
-        "dcr",
-        "customer"
+        "dcr"
       ],
       "grantKinds": [
         "user"
