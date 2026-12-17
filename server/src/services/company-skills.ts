@@ -142,6 +142,7 @@ import { resolveManagedProjectWorkspaceDir, resolvePaperclipInstanceRoot } from 
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import { agentService } from "./agents.js";
+import { listSkillUsageAgentRows, skillExistsForCompany } from "./company-skills-detail-queries.js";
 import { issueDocumentSelect, mapIssueDocumentRow } from "./documents.js";
 import { toIssueWorkProduct } from "./work-products.js";
 import { projectService } from "./projects.js";
@@ -4497,10 +4498,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function usage(companyId: string, key: string, database: DbOrTransaction = db): Promise<CompanySkillUsageAgent[]> {
     const [skills, agentRows] = await Promise.all([
       listReferenceTargets(companyId, database),
-      agentService(database as Db).list(companyId),
+      listSkillUsageAgentRows(database, companyId),
     ]);
     const desiredAgents = agentRows.flatMap((agent) => {
-      const desiredEntries = resolveDesiredSkillEntries(skills, agent.adapterConfig as Record<string, unknown>);
+      const desiredEntries = resolveDesiredSkillEntries(skills, agent.adapterConfig);
       const desiredEntry = desiredEntries.find((entry) => entry.key === key);
       return desiredEntry ? [{ agent, desiredEntry }] : [];
     });
@@ -4578,21 +4579,21 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       skill = await getById(companyId, skill.id);
       if (!skill) return null;
     }
-    // Overlap independent reads in two bounded waves (peak DB concurrency <= 3) so small pools don't self-queue.
-    const [usedByAgents, currentVersionState] = await Promise.all([
+    const [usedByAgents, versionWithInventory, existingForks, starred] = await Promise.all([
       usage(companyId, skill.key),
       skill.currentVersionId
-        ? readVersionSummaryWithRow(companyId, skill.id, skill.currentVersionId)
-        : Promise.resolve(null),
-    ]);
-    const currentVersion = currentVersionState?.summary ?? null;
-    const [existingForks, starred, repositoryInventory] = await Promise.all([
+        ? readVersionSummaryWithRow(companyId, skill.id, skill.currentVersionId).then(async (state) => ({
+            summary: state?.summary ?? null,
+            repositoryInventory: state?.row.repositorySnapshotId
+              ? await packageRuntime.inventory(state.row)
+              : null,
+          }))
+        : Promise.resolve({ summary: null, repositoryInventory: null }),
       existingForkSummaries(companyId, skill.id, actor),
       isStarredByActor(companyId, skill.id, actor),
-      currentVersionState?.row.repositorySnapshotId
-        ? packageRuntime.inventory(currentVersionState.row)
-        : Promise.resolve(null),
     ]);
+    const currentVersion = versionWithInventory.summary;
+    const repositoryInventory = versionWithInventory.repositoryInventory;
     return enrichSkill(
       repositoryInventory ? { ...skill, fileInventory: repositoryInventory.map(({ path, kind }) => ({ path, kind })) } : skill,
       usedByAgents.length,
@@ -4651,13 +4652,20 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function listVersions(companyId: string, skillId: string): Promise<CompanySkillVersionSummary[]> {
-    const skill = await getById(companyId, skillId);
-    if (!skill) throw notFound("Skill not found");
-    const rows = await db
-      .select({ ...skillVersionMetadataColumns, inlineFileInventory: inlineVersionFileInventorySql })
-      .from(companySkillVersions)
-      .where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId)))
-      .orderBy(desc(companySkillVersions.revisionNumber));
+    const requestCache = currentSkillRequestLookupCache(db, options.actor);
+    const cachedSkill = requestCache?.getById(companyId, skillId);
+    const [exists, rows] = await Promise.all([
+      cachedSkill
+        ? Promise.resolve(true)
+        : visibility().condition(companyId).then((condition) =>
+            skillExistsForCompany(db, companyId, skillId, condition)),
+      db
+        .select({ ...skillVersionMetadataColumns, inlineFileInventory: inlineVersionFileInventorySql })
+        .from(companySkillVersions)
+        .where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId)))
+        .orderBy(desc(companySkillVersions.revisionNumber)),
+    ]);
+    if (!exists) throw notFound("Skill not found");
     if (rows.length === 0) return [];
     const packageVersionIdsToPrefetch = rows
       .filter((row) => Boolean(row.packageSnapshotId) && !row.packageFileMap)

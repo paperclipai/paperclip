@@ -2197,6 +2197,7 @@ function AttachAgentsPopover({
   selectedVersionId,
   pending,
   onSubmit,
+  onOpen,
   fullWidth = false,
 }: {
   agents: AttachAgentOption[];
@@ -2205,6 +2206,7 @@ function AttachAgentsPopover({
   selectedVersionId: string | null;
   pending: boolean;
   onSubmit: (nextIds: string[], versionId: string | null) => void;
+  onOpen?: () => void;
   fullWidth?: boolean;
 }) {
   const [draftVersionId, setDraftVersionId] = useState<string | null>(selectedVersionId);
@@ -2227,7 +2229,10 @@ function AttachAgentsPopover({
       contentAlign="end"
       showSelectionPreview={false}
       onOpenChange={(open) => {
-        if (open) setDraftVersionId(selectedVersionId);
+        if (open) {
+          setDraftVersionId(selectedVersionId);
+          onOpen?.();
+        }
       }}
       headerContent={sortedVersions.length > 0 ? (
         <div className="mt-2 flex items-center gap-2 text-xs">
@@ -2821,6 +2826,7 @@ export function SkillDetailPage({
   versionsLoading,
   attachAgents,
   onSubmitAttach,
+  onAttachPopoverOpen,
   attachPending,
   expandedDirs,
   onToggleDir,
@@ -2864,6 +2870,7 @@ export function SkillDetailPage({
   versionsLoading: boolean;
   attachAgents: AttachAgentOption[];
   onSubmitAttach: (ids: string[], versionId: string | null) => void;
+  onAttachPopoverOpen?: () => void;
   attachPending: boolean;
   expandedDirs: Set<string>;
   onToggleDir: (path: string) => void;
@@ -2948,7 +2955,8 @@ export function SkillDetailPage({
   const body = file?.markdown ? stripFrontmatter(file.content) : file?.content ?? "";
   const currentPin = shortRef(skill.sourceRef);
   const latestPin = shortRef(updateStatus?.latestRef);
-  const selectedVersion = versions.find((version) => version.id === currentVersionSelection(skill)) ?? null;
+  const selectedVersion = versions.find((version) => version.id === currentVersionSelection(skill))
+    ?? (skill.currentVersion?.id === currentVersionSelection(skill) ? skill.currentVersion : null);
   const subtitleText = resolveSkillSummaryText(skill) ?? source.label;
   const settingsCategories = splitCategoryDraft(settingsCategoryDraft);
   const settingsCategoriesDirty = categorySetKey(settingsCategories) !== categorySetKey(skill.categories);
@@ -3201,6 +3209,7 @@ export function SkillDetailPage({
             selectedVersionId={currentVersionSelection(skill)}
             pending={attachPending}
             onSubmit={onSubmitAttach}
+            onOpen={onAttachPopoverOpen}
           />
         </div>
         {attached.length === 0 ? (
@@ -3407,6 +3416,7 @@ export function SkillDetailPage({
                 selectedVersionId={currentVersionSelection(detail)}
                 pending={attachPending}
                 onSubmit={onSubmitAttach}
+                onOpen={onAttachPopoverOpen}
                 fullWidth
               />
               {detail.usedByAgents.length === 0 ? (
@@ -4000,6 +4010,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const [draft, setDraft] = useState("");
   const [displayedDetail, setDisplayedDetail] = useState<CompanySkillDetail | null>(null);
   const [displayedFile, setDisplayedFile] = useState<CompanySkillFileDetail | null>(null);
+  const [attachVersionsRequested, setAttachVersionsRequested] = useState(false);
   const [scanStatusMessage, setScanStatusMessage] = useState<string | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteTargetSkillId, setDeleteTargetSkillId] = useState<string | null>(null);
@@ -4274,27 +4285,85 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     [routeSkillToken, installedSkills],
   );
 
-  // At `/skills` root the discovery grid is shown, so we no longer auto-select
-  // the first skill; a skill is only "selected" once it is in the route.
-  const selectedSkillId = routeResolution.skill?.id ?? null;
+  const resolvedRouteSkillId = routeResolution.skill?.id ?? null;
+  const tokenCachedDetail = selectedCompanyId && routeSkillToken
+    ? queryClient.getQueryData<CompanySkillDetail>(queryKeys.companySkills.detail(selectedCompanyId, routeSkillToken))
+    : undefined;
+  const canonicalSkillId = resolvedRouteSkillId
+    ?? (tokenCachedDetail && typeof tokenCachedDetail.id === "string" ? tokenCachedDetail.id : null);
+  const tokenDetailState = selectedCompanyId && routeSkillToken
+    ? queryClient.getQueryState(queryKeys.companySkills.detail(selectedCompanyId, routeSkillToken))
+    : undefined;
+  const canonicalDetailState = selectedCompanyId && canonicalSkillId
+    ? queryClient.getQueryState(queryKeys.companySkills.detail(selectedCompanyId, canonicalSkillId))
+    : undefined;
+  // Unblock detailQuery from skillsQuery on direct /skills/:skillRef navigation while
+  // keeping the in-flight token request intact until it seeds the canonical UUID cache key.
+  const detailRequestRef = !routeSkillToken
+    ? null
+    : canonicalSkillId && (canonicalDetailState?.data !== undefined || tokenDetailState?.fetchStatus !== "fetching")
+      ? canonicalSkillId
+      : routeSkillToken;
 
   const detailQuery = useQuery({
-    queryKey: queryKeys.companySkills.detail(selectedCompanyId ?? "", selectedSkillId ?? ""),
-    queryFn: () => companySkillsApi.detail(selectedCompanyId!, selectedSkillId!),
-    enabled: Boolean(selectedCompanyId && selectedSkillId),
+    queryKey: queryKeys.companySkills.detail(selectedCompanyId ?? "", detailRequestRef ?? ""),
+    queryFn: async ({ signal }) => {
+      const detail = await companySkillsApi.detail(selectedCompanyId!, detailRequestRef!, { signal });
+      if (detail && typeof detail.id === "string" && detail.id !== detailRequestRef) {
+        queryClient.setQueryData(queryKeys.companySkills.detail(selectedCompanyId!, detail.id), detail);
+      }
+      return detail;
+    },
+    enabled: Boolean(selectedCompanyId && detailRequestRef),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const detailView = useQueryView(detailQuery);
 
+  // At `/skills` root the discovery grid is shown, so we no longer auto-select
+  // the first skill; a skill is only "selected" once it is in the route.
+  const selectedSkillId = routeSkillToken
+    ? (canonicalSkillId ?? (detailQuery.data && typeof detailQuery.data.id === "string" ? detailQuery.data.id : null))
+    : null;
+
+  const activeDetail = detailQuery.data ?? displayedDetail;
+  const matchingDetail = activeDetail && (!selectedSkillId || activeDetail.id === selectedSkillId)
+    ? activeDetail
+    : null;
+  const syntheticSkillMarkdownFile = useMemo<CompanySkillFileDetail | null>(() => {
+    if (selectedPath !== "SKILL.md" || !matchingDetail || typeof matchingDetail.markdown !== "string") {
+      return null;
+    }
+    return {
+      skillId: matchingDetail.id,
+      versionId: matchingDetail.currentVersionId ?? null,
+      path: "SKILL.md",
+      kind: "skill",
+      content: matchingDetail.markdown,
+      language: "markdown",
+      markdown: true,
+      editable: matchingDetail.editable,
+    };
+  }, [matchingDetail, selectedPath]);
+
+  const skipFileQueryForSkillMd = selectedPath === "SKILL.md"
+    && (Boolean(syntheticSkillMarkdownFile) || detailQuery.isLoading || !matchingDetail);
+
   const fileQuery = useQuery({
     queryKey: queryKeys.companySkills.file(selectedCompanyId ?? "", selectedSkillId ?? "", selectedPath),
-    queryFn: () => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath),
-    enabled: Boolean(selectedCompanyId && selectedSkillId && selectedPath),
+    queryFn: ({ signal }) => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath, { signal }),
+    enabled: Boolean(selectedCompanyId && selectedSkillId && selectedPath && !skipFileQueryForSkillMd),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
+  const shouldLoadVersions = detailTab === "versions" || detailTab === "agents" || attachVersionsRequested;
   const versionsQuery = useQuery({
     queryKey: queryKeys.companySkills.versions(selectedCompanyId ?? "", selectedSkillId ?? ""),
-    queryFn: () => companySkillsApi.versions(selectedCompanyId!, selectedSkillId!),
-    enabled: Boolean(selectedCompanyId && selectedSkillId),
+    queryFn: ({ signal }) => companySkillsApi.versions(selectedCompanyId!, selectedSkillId!, { signal }),
+    enabled: Boolean(selectedCompanyId && selectedSkillId && shouldLoadVersions),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const studioForkDetailQuery = useQuery({
@@ -4374,25 +4443,29 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   }, [selectedSkillId, selectedPath]);
 
   useEffect(() => {
+    setAttachVersionsRequested(false);
+  }, [selectedSkillId]);
+
+  useEffect(() => {
     if (detailQuery.data) {
       setDisplayedDetail(detailQuery.data);
     }
   }, [detailQuery.data]);
 
+  const resolvedFile = syntheticSkillMarkdownFile ?? fileQuery.data ?? null;
   useEffect(() => {
-    if (fileQuery.data) {
-      setDisplayedFile(fileQuery.data);
-      setDraft(fileQuery.data.markdown ? splitFrontmatter(fileQuery.data.content).body : fileQuery.data.content);
+    if (resolvedFile) {
+      setDisplayedFile(resolvedFile);
+      setDraft(resolvedFile.markdown ? splitFrontmatter(resolvedFile.content).body : resolvedFile.content);
     }
-  }, [fileQuery.data]);
+  }, [resolvedFile]);
 
   useEffect(() => {
-    if (selectedSkillId) return;
+    if (selectedSkillId || routeSkillToken) return;
     setDisplayedDetail(null);
     setDisplayedFile(null);
-  }, [selectedSkillId]);
+  }, [routeSkillToken, selectedSkillId]);
 
-  const activeDetail = detailQuery.data ?? displayedDetail;
   useEffect(() => {
     setBreadcrumbs([
       { label: "Skills", href: "/skills" },
@@ -4406,7 +4479,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     ]);
   }, [activeDetail, collectionView, isStudioNew, routeSkillToken, setBreadcrumbs, skillFoldersQuery.data, studioForkFromId]);
   const isFileRefused = isSkillFileLinkError(fileQuery.error);
-  const activeFile = isFileRefused ? null : fileQuery.data ?? (fileQuery.error ? null : displayedFile);
+  const activeFile = syntheticSkillMarkdownFile
+    ?? (isFileRefused ? null : fileQuery.data ?? (fileQuery.error ? null : displayedFile));
 
   function routeForSkill(skill: CompanySkillRouteSubject, path?: string | null) {
     return skillRoute(skill, withRouteSkill(installedSkills, skill), path);
@@ -5655,12 +5729,12 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           folderDisplayPath={activeSkillFolderDisplayPath}
           catalogSource={catalogSourceForDetail}
           routeSkills={installedSkills}
-          loading={skillsQuery.isLoading || detailQuery.isLoading || skillsView.kind === "reconnecting" || detailView.kind === "reconnecting"}
+          loading={detailQuery.isLoading || detailView.kind === "reconnecting"}
           activeTab={detailTab}
           onTabChange={setDetailTab}
           selectedPath={selectedPath}
           file={activeFile}
-          fileLoading={fileQuery.isLoading && !activeFile}
+          fileLoading={!activeFile && (fileQuery.isLoading || (selectedPath === "SKILL.md" && detailQuery.isLoading))}
           fileError={fileQuery.error ? describeError(fileQuery.error).body : null}
           viewMode={viewMode}
           editMode={editMode}
@@ -5674,6 +5748,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           versionsLoading={versionsQuery.isLoading}
           attachAgents={eligibleAgentsForAttach}
           onSubmitAttach={handleAttachSubmit}
+          onAttachPopoverOpen={() => setAttachVersionsRequested(true)}
           attachPending={attachAgentsMutation.isPending}
           expandedDirs={expandedDirs[selectedSkillId] ?? new Set<string>()}
           onToggleDir={(path) => {
@@ -5769,7 +5844,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         </div>
       ) : (
         <div className="min-h-(--sz-calc-30)">
-          {skillsQuery.isLoading || skillsView.kind === "reconnecting" ? (
+          {skillsQuery.isLoading || detailQuery.isLoading || skillsView.kind === "reconnecting" || detailView.kind === "reconnecting" ? (
             <PageSkeleton variant="detail" />
           ) : (
             <EmptyState icon={Boxes} message="Skill not found." />
