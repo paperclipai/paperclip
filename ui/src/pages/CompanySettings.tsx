@@ -355,7 +355,7 @@ export function CompanySettings() {
               hint="The short code at the start of task IDs and organization URLs. Only an organization owner or admin can change it."
             >
               <input
-                className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
+                className="w-full rounded-md border field-outline bg-transparent px-2.5 py-1.5 text-sm"
                 type="text"
                 value={issuePrefix}
                 maxLength={10}

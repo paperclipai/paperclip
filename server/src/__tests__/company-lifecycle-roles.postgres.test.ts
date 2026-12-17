@@ -158,6 +158,13 @@ const hash = (token: string) => createHash("sha256").update(token).digest("hex")
     },
   );
 
+  it("requires the role even when a member repeats the current issue prefix", async () => {
+    const companyId = await company();
+    await db.update(companies).set({ issuePrefix: "RSAME" }).where(eq(companies.id, companyId));
+    const headers = { "x-test-session": await user(companyId, "member") };
+    await request(app()).patch(`/api/companies/${companyId}`).set(headers).send({ issuePrefix: "RSAME" }).expect(403);
+  });
+
   it("reads the current role after a demotion", async () => {
     const companyId = await company();
     const userId = await user(companyId, "owner");
