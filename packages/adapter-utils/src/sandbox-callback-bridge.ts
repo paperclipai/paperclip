@@ -166,6 +166,7 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/companies\/[^/]+\/live-runs$/ },
   { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+$/ },
   { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+\/(?:events|log|workspace-operations|issues)$/ },
+  { method: "POST", path: /^\/api\/plugins\/install$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/(?:runs|recovery-actions)$/ },
 
   // Task-bound email actions. Company, inbox ownership, task/run authority,

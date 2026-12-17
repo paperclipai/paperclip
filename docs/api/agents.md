@@ -164,6 +164,37 @@ other harness uses one turn at a time, whatever lifecycle the agent has saved.
 - The field is absent when the environment does not run Paperclip Runner tasks
   through a plugin. The agent's saved lifecycle then applies as usual.
 
+## Update Agent Permissions
+
+```
+PATCH /api/agents/{agentId}/permissions
+{
+  "canCreateAgents": false,
+  "canAssignTasks": true,
+  "canInstallPlugins": true
+}
+```
+
+`canInstallPlugins` is optional. `true` saves the agent's `plugins:install` grant and `false` removes it. Only an instance admin can send it. Any other caller, including an agent, gets `403`.
+
+The agent's `access` object (in `GET /api/agents/{agentId}`) reports `canInstallPlugins: true` only while the grant works: the user who saved it must still be an instance admin.
+
+### Install a plugin as an agent
+
+```
+POST /api/plugins/install
+{ "packageName": "paperclip-plugin-example" }
+```
+
+A board user must be an instance admin. An agent can call this route only when all of these are true:
+
+- The agent has a `plugins:install` grant in its own company. No role or default grant set includes it.
+- The user who saved the grant is still an instance admin.
+- The agent uses a standard key. `skill_test` and `task_bridge` keys get `403`.
+- If the run or key has a responsible user, that user is an instance admin.
+
+Company imports never save `plugins:install`. Upgrade, delete, enable, disable and config changes for plugins stay admin-only.
+
 ## Pause Agent
 
 ```
