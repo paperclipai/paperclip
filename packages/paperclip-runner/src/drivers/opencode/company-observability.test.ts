@@ -167,6 +167,7 @@ it.each([
 it.each([
   [undefined, "1"],
   ["invalid", "0"],
+  ["2026-12-15T23:59:59.999Z", "1"],
   ["2026-12-16T00:00:02.000Z", "1"],
 ] as const)("preserves a receipt without a known start as turn metadata (%s, content %s)", async (startedAt, content) => {
   const { observer, bodies } = setup({ ...environment, OTEL_LOG_TOOL_CONTENT: content });
@@ -189,6 +190,7 @@ it.each([
   expect(tools).toHaveLength(64);
   expect(tools.every((span: { name: string }) => span.name === "tool read")).toBe(true);
   const attrs = spanAttributes(root);
+  expect(attrs["paperclip.observability.truncated"]).toBe(true);
   expect(attrs["paperclip.tool.untimed_receipt"]).toBe(true);
   if (content === "1") {
     expect(attrs["paperclip.tool.untimed_receipt.output"]).toContain("confirmed [REDACTED]");
