@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
@@ -680,7 +681,7 @@ function ClassicWhatNeedsMe() {
                       collapsed={collapsed}
                       onToggle={() => toggleGroupCollapse(group.key)}
                       trailing={
-                        <span className="text-xs tabular-nums text-muted-foreground">{group.items.length}</span>
+                        <span className="count-badge text-xs tabular-nums text-muted-foreground">{group.items.length}</span>
                       }
                     />
                   )}
@@ -715,7 +716,7 @@ function ClassicWhatNeedsMe() {
                           return (
                             <Fragment key={item.id}>
                               {header}
-                              <div className={bundleId ? "border-l-2 border-violet-500/40 pl-3" : undefined}>
+                              <div className={bundleId ? uiStyle("border-l-2 border-violet-500/40 pl-3", "border-l-2 border-review/30 pl-3") : undefined}>
                                 <AttentionQueueRow
                                   item={item}
                                   companyId={selectedCompanyId}
@@ -914,8 +915,8 @@ export function DecisionBundleHeader({
 }) {
   const noun = count === 1 ? "decision" : "decisions";
   return (
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-sm border-l-2 border-violet-500/60 bg-violet-500/5 px-3 py-1.5 text-xs">
-      <span className="font-semibold text-violet-800 dark:text-violet-200">
+    <div className={`flex flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-sm border-l-2 ${uiStyle("border-violet-500/60 bg-violet-500/5", "border-review/30 bg-review-surface")} px-3 py-1.5 text-xs`}>
+      <span className={uiStyle("font-semibold text-violet-800 dark:text-violet-200", "font-semibold text-review")}>
         {agentName ?? "An agent"} proposed {count} {noun}
       </span>
       {originIssue && (originIssue.identifier || originIssue.title) && (
@@ -970,8 +971,8 @@ const ZERO_STATE_DETAIL: Record<AttentionPersonalView, string> = {
 function ZeroState({ view }: { view: AttentionPersonalView }) {
   return (
     <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-20 text-center">
-      <div className="mb-4 rounded-full bg-green-500/10 p-4">
-        <CheckCircle2 className="h-10 w-10 text-green-500" />
+      <div className={uiStyle("mb-4 rounded-full bg-green-500/10 p-4", "mb-4 rounded-full bg-success-surface p-4")}>
+        <CheckCircle2 className={uiStyle("h-10 w-10 text-green-500", "h-10 w-10 text-success")} />
       </div>
       <p className="text-lg font-semibold text-foreground">{view === "mine" ? "You're all caught up" : CAUGHT_UP_TEXT[view]}</p>
       <p className="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground">

@@ -6,7 +6,8 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
-import { TooltipProvider } from "@/components/ui/tooltip";
+import { LazyHoverTooltip, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import * as refresh from "@/lib/ui-refresh";
 import { IssueRow } from "./IssueRow";
 import { InboxIssueTrailingColumns } from "./IssueColumns";
 
@@ -71,6 +72,98 @@ describe("IssueRow and IssueColumns lazy hover tooltips", () => {
       root.unmount();
     });
     container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it("unmounts the lazy trigger on Escape under the default tooltip behavior", async () => {
+    await act(async () => {
+      root.render(<TooltipProvider>
+        <LazyHoverTooltip content="Todo"><button>Task</button></LazyHoverTooltip>
+      </TooltipProvider>);
+    });
+    await act(async () => {
+      container.querySelector("button")!.dispatchEvent(createPointerEvent("pointerover", "mouse"));
+    });
+    expect(container.querySelector('[data-slot="tooltip-trigger"]')).not.toBeNull();
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(container.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
+  });
+
+  it("keeps one tooltip when moving from a focused control across task rows", async () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    await act(async () => {
+      root.render(
+        <TooltipProvider delayDuration={0}>
+          <Tooltip>
+            <TooltipTrigger>Layout</TooltipTrigger>
+            <TooltipContent>List view</TooltipContent>
+          </Tooltip>
+          <LazyHoverTooltip content="In Review"><button>First task</button></LazyHoverTooltip>
+          <LazyHoverTooltip content="Todo"><button>Second task</button></LazyHoverTooltip>
+        </TooltipProvider>,
+      );
+    });
+
+    const openTips = () => Array.from(document.querySelectorAll('[role="tooltip"]'), tip => tip.textContent);
+    const control = container.querySelector("button")!;
+    await act(async () => { control.focus(); });
+    expect(openTips()).toEqual(["List view"]);
+
+    for (const [index, label] of [[1, "In Review"], [2, "Todo"]] as const) {
+      await act(async () => {
+        container.querySelectorAll("button")[index]!.dispatchEvent(createPointerEvent("pointerover", "mouse"));
+      });
+      expect(openTips()).toEqual([label]);
+      expect(document.activeElement).toBe(control);
+    }
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(openTips()).toEqual([]);
+  });
+
+  it("dismisses on a single pointer exit and keeps the trigger stable through Escape and click", async () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    const onClick = vi.fn();
+    await act(async () => {
+      root.render(
+        <TooltipProvider>
+          <LazyHoverTooltip content="Todo"><button onClick={onClick}>Task</button></LazyHoverTooltip>
+        </TooltipProvider>,
+      );
+    });
+    const trigger = () => container.querySelector("button")!;
+    const pointer = async (type: string) => {
+      await act(async () => { trigger().dispatchEvent(createPointerEvent(type, "mouse")); });
+    };
+    await pointer("pointerover");
+    const hovered = trigger();
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
+    expect(trigger()).toBe(hovered);
+    await pointer("pointerout");
+    await pointer("pointerover");
+    const pressed = trigger();
+    await pointer("pointerdown");
+    expect(trigger()).toBe(pressed);
+    await pointer("pointerup");
+    await act(async () => { pressed.click(); });
+    expect(onClick).toHaveBeenCalledOnce();
+    await pointer("pointerout");
+    await pointer("pointerover");
+    expect(document.querySelector('[role="tooltip"]')).not.toBeNull();
+    vi.useFakeTimers();
+    try {
+      await pointer("pointerout");
+      await act(async () => { vi.advanceTimersByTime(500); });
+      expect(document.querySelector('[role="tooltip"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("mounts zero Radix tooltip triggers for refreshed IssueRow until non-touch pointer enter or focus", async () => {
@@ -117,7 +210,8 @@ describe("IssueRow and IssueColumns lazy hover tooltips", () => {
     expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toContain("In Progress");
   });
 
-  it("mounts zero Radix tooltip triggers for InboxIssueTrailingColumns until focus, and ignores touch pointers", async () => {
+  it.each([false, true])("defers InboxIssueTrailingColumns tooltips and ignores touch pointers with UI Refresh %s", async enabled => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(enabled);
     const issue = makeIssue({
       createdByAgentId: "agent-1",
       createdByUserId: null,
@@ -158,11 +252,11 @@ describe("IssueRow and IssueColumns lazy hover tooltips", () => {
     );
     expect(wsButton).not.toBeUndefined();
 
-    // Touch tap sequence (pointerover -> pointerdown -> focus -> click) must NOT
-    // mount/open the tooltip or swap the DOM node mid-tap
     await act(async () => {
       wsButton!.dispatchEvent(createPointerEvent("pointerover", "touch"));
       wsButton!.dispatchEvent(createPointerEvent("pointerdown", "touch"));
+      wsButton!.dispatchEvent(createPointerEvent("pointerup", "touch"));
+      if (enabled) wsButton!.dispatchEvent(createPointerEvent("pointerout", "touch"));
       wsButton!.focus();
       wsButton!.click();
     });

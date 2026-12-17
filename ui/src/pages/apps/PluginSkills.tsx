@@ -109,7 +109,7 @@ export function PluginSkills({
   return (
     <section aria-labelledby="plugin-skills-title" className="flex flex-col gap-2">
       <h2 id="plugin-skills-title" className="flex items-baseline gap-2 px-4 text-sm text-muted-foreground">
-        Skills {count > 0 ? <span className="tabular-nums">{count}</span> : null}
+        Skills {count > 0 ? <span className="count-badge tabular-nums">{count}</span> : null}
       </h2>
       {failed.length > 0 ? (
         <QueryErrorState

@@ -1,3 +1,4 @@
+import { uiRefresh } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -607,8 +608,8 @@ export function Search() {
     <div className="flex h-full min-h-0 flex-col" data-page="search">
       <div className="border-b border-border px-4 py-3 sm:px-6">
         <h1 className="sr-only">Search</h1>
-        <div className="relative">
-          <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+        <div className={uiRefresh ? "relative design-task-search" : "relative"} data-toolbar-search={uiRefresh || undefined}>
+          <SearchIcon aria-hidden className={uiRefresh ? undefined : "pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"} />
           <Input
             ref={inputRef}
             autoFocus

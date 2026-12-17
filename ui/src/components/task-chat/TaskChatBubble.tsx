@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { QuestionResponseSummary } from "./QuestionAnswerValue";
 import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
@@ -108,7 +109,7 @@ export function TaskChatAgentIdentity({
   const identity = (
     <>
       <span data-testid="task-chat-agent-avatar"><AgentAvatar agent={agent} name={agentName} size={24} /></span>
-      <span className="text-sm font-semibold text-foreground">{agentName}</span>
+      <span className={uiStyle("text-sm font-semibold text-foreground", "text-label font-label text-foreground")}>{agentName}</span>
     </>
   );
   const className = "flex items-center gap-2 px-1";
@@ -180,9 +181,9 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
         && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
       data-testid={testId ?? (human ? "task-chat-human-bubble" : "task-chat-agent-bubble")}
       className={cn(
-        "min-w-0 max-w-full break-words py-2 text-sm",
+        uiStyle("min-w-0 max-w-full break-words py-2 text-sm", "min-w-0 max-w-full break-words py-2 text-copy"),
         ownMessage
-          ? "max-w-(--pct-85) rounded-2xl rounded-br-sm bg-(--liveness-blue) px-3.5 text-white"
+          ? `max-w-(--pct-85) rounded-2xl ${uiStyle("rounded-br-sm", "rounded-br-tail")} bg-(--liveness-blue) px-3.5 text-white`
           : "w-full bg-transparent px-1 text-foreground",
       )}
     >
@@ -334,7 +335,7 @@ function TaskChatBubbleContent({
           <ActorProfileIdentity attribution={item.actorProfileAttribution} />
         </span>
       ) : isHuman && !item.isCurrentUser && item.authorName ? (
-        <span className="px-1 text-sm font-semibold text-foreground" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
+        <span className={uiStyle("px-1 text-sm font-semibold text-foreground", "px-1 text-label font-label text-foreground")} data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
       ) : null}
@@ -391,7 +392,7 @@ function TaskChatBubbleContent({
             {imageRefs.length > 4 ? (
               <button
                 type="button"
-                className="aspect-video min-w-0 rounded-md bg-muted text-sm font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className={`aspect-video min-w-0 rounded-md bg-muted ${uiStyle("text-sm font-semibold", "text-label font-label")} text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring`}
                 aria-label={`Open ${imageRefs.length - 3} more screenshots`}
                 onClick={() => openImage(imageRefs[3].url)}
               >
@@ -452,10 +453,10 @@ function TaskChatBubbleContent({
       ) : null}
       {!isHuman && item.verificationCaveats?.length ? (
         <div
-          className="mx-1 w-(--sz-calc-7) rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs"
+          className={`mx-1 w-(--sz-calc-7) rounded-md border ${uiStyle("border-amber-500/25 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-2 text-xs`}
           data-testid="task-chat-verification-caveats"
         >
-          <p className="font-medium text-amber-800 dark:text-amber-200">
+          <p className={uiStyle("font-medium text-amber-800 dark:text-amber-200", "font-medium text-warning")}>
             Verification caveat
           </p>
           <ul className="mt-1 space-y-1 text-muted-foreground">

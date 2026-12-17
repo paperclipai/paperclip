@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
@@ -1948,7 +1949,7 @@ function ConnectionStatusIcon({ state }: { state: ConnectionState }) {
   if (state.kind === "connected") {
     return (
       <span
-        className="mt-0.5 text-emerald-600 dark:text-emerald-400"
+        className={uiStyle("mt-0.5 text-emerald-600 dark:text-emerald-400", "mt-0.5 text-success")}
         title={state.label}
       >
         <Check className="h-4 w-4" aria-hidden="true" />
@@ -1967,7 +1968,7 @@ function ConnectionStatusIcon({ state }: { state: ConnectionState }) {
   if (state.kind === "draft") {
     return (
       <span
-        className="mt-0.5 text-amber-600 dark:text-amber-400"
+        className={uiStyle("mt-0.5 text-amber-600 dark:text-amber-400", "mt-0.5 text-warning")}
         title={state.label}
       >
         <Clock3 className="h-4 w-4" aria-hidden="true" />
