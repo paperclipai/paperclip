@@ -3,6 +3,40 @@ import { randomUUID } from "node:crypto";
 import { unprocessable } from "../../errors.js";
 import { readGitHubRepositoryCatalogFailure } from "./github-repository-catalog-failure.js";
 
+const MAX_INSTALLATION_FETCH_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!hasError) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= items.length) return;
+        try {
+          results[index] = await worker(items[index]!, index);
+        } catch (error) {
+          if (!hasError) {
+            hasError = true;
+            firstError = error;
+          }
+          return;
+        }
+      }
+    }),
+  );
+  if (hasError) throw firstError;
+  return results;
+}
+
 function gitHubRepositoryOwnerType(repository: Record<string, unknown>) {
   const type = recordValue(repository.owner) ? repository.owner.type : undefined;
   return type === "Organization" ? "organization" as const
@@ -217,10 +251,16 @@ export async function loadGitHubGrantMetadata(
       installation.html_url,
     );
     if (managementUrl) managementUrls.add(managementUrl);
-    for (const repository of await list(
-      `/user/installations/${installationId}/repositories`,
-      "repositories",
-    )) {
+  }
+  const installationRepositories = await mapWithConcurrency(
+    installationIds,
+    MAX_INSTALLATION_FETCH_CONCURRENCY,
+    (installationId) =>
+      list(`/user/installations/${installationId}/repositories`, "repositories"),
+  );
+  for (let i = 0; i < installationIds.length; i += 1) {
+    const installationId = installationIds[i]!;
+    for (const repository of installationRepositories[i] ?? []) {
       const id = githubId(repository.id);
       const fullName =
         typeof repository.full_name === "string" ? repository.full_name : "";

@@ -749,7 +749,52 @@ async function gitHubReadGrantAccess(db: Db, companyId: string, connectionId: st
 }
 
 const GITHUB_REPOSITORY_CATALOG_TTL_MS = 60_000;
+const GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS = 5 * 60_000;
+const GITHUB_CATALOG_FETCH_CONCURRENCY = 4;
 const GITHUB_REPOSITORY_CATALOG_MAX_ENTRIES = 256;
+
+function canReusePersistedGitHubGrantCatalog(
+  grant: typeof connectionGrants.$inferSelect,
+  nowMs: number,
+): boolean {
+  const github = grant.providerTenant?.github;
+  if (!github || !Array.isArray(github.repositories) || github.repositories.length === 0) {
+    return false;
+  }
+  if (github.bindingSync) {
+    return false;
+  }
+  if (typeof github.lastAccessRefreshAt !== "string") {
+    return false;
+  }
+  const refreshedAtMs = Date.parse(github.lastAccessRefreshAt);
+  if (!Number.isFinite(refreshedAtMs)) {
+    return false;
+  }
+  const ageMs = nowMs - refreshedAtMs;
+  return ageMs >= -60_000 && ageMs <= GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS;
+}
+
+async function mapWithBoundedConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index]!, index);
+      }
+    }),
+  );
+  return results;
+}
 
 interface GitHubRepositoryCatalogResult {
   repositories: import("@paperclipai/shared").ProjectRepository[];
@@ -4482,7 +4527,11 @@ export function toolAccessService(
     companyId: string,
     userId: string | null,
     localTrusted = false,
-    options?: { requiredRepositoryIds: readonly string[] },
+    options?: {
+      requiredRepositoryIds?: readonly string[];
+      preferPersistedCatalog?: boolean;
+      forceRefresh?: boolean;
+    },
   ): Promise<GitHubRepositoryCatalogResult> => measureRunPhase("connectors.github.catalog", async () => {
       const [connections, grants, members, memberships] = await Promise.all([
         measureRunPhase("connectors.github.connections", () => db
@@ -4522,8 +4571,12 @@ export function toolAccessService(
       >();
       const usableConnections: Array<{ id: string; name: string }> = [];
       let connectionCount = 0;
-      let failedConnectionCount = 0;
       const unavailable: RepositoryCatalogUnavailableError[] = [];
+      type GrantCatalogTask = {
+        connection: typeof toolConnections.$inferSelect;
+        initialGrant: typeof connectionGrants.$inferSelect | null;
+      };
+      const grantTasks: GrantCatalogTask[] = [];
       for (const connection of connections) {
         if (
           connection.status !== "active" ||
@@ -4557,68 +4610,146 @@ export function toolAccessService(
         if (!availableGrants.length && !legacyShared) continue;
         connectionCount += 1;
         usableConnections.push({ id: connection.id, name: connection.name });
-        const actor: ActorInfo = {
-          actorType: "user",
-          actorId: userId ?? "board",
-        };
-        let failed = false;
         for (const initialGrant of legacyShared ? [null] : availableGrants) {
-          try {
-            let rows: Array<{
-              id: string;
-              fullName: string;
-              private?: boolean;
-            }>;
+          grantTasks.push({ connection, initialGrant });
+        }
+      }
+
+      const actor: ActorInfo = {
+        actorType: "user",
+        actorId: userId ?? "board",
+      };
+      const preferPersistedCatalog =
+        options?.preferPersistedCatalog === true && options?.forceRefresh !== true;
+      const nowMs = now().getTime();
+
+      type GrantCatalogOutcome = {
+        task: GrantCatalogTask;
+        rows: Array<{ id: string; fullName: string; private?: boolean }>;
+        reusedPersisted: boolean;
+        failed: boolean;
+        unavailable?: RepositoryCatalogUnavailableError;
+      };
+
+      const loadGrantCatalog = async (
+        task: GrantCatalogTask,
+        allowPersisted: boolean,
+      ): Promise<GrantCatalogOutcome> => {
+        const { connection, initialGrant } = task;
+        try {
+          if (
+            initialGrant &&
+            asRecord(asRecord(connection.config).oauth).connectorProfile ===
+              "github.code"
+          ) {
             if (
-              initialGrant &&
-              asRecord(asRecord(connection.config).oauth).connectorProfile ===
-                "github.code"
+              allowPersisted &&
+              canReusePersistedGitHubGrantCatalog(initialGrant, nowMs)
             ) {
-              const grant = await refreshManagedGitHubGrantAccess(
-                connection,
-                initialGrant,
-                actor,
-              );
-              rows = grant.providerTenant?.github?.repositories ?? [];
-            } else {
-              const headers = await measureRunPhase("connectors.github.credentials", () => initialGrant
-                ? (async () => {
-                    const ref = initialGrant.credentialSecretRefs.find(
-                      (ref) =>
-                        ref.configPath === "oauth.access_token" ||
-                        /authorization|token|api_key/i.test(ref.configPath),
-                    );
-                    if (!ref)
-                      throw unprocessable(
-                        "Reconnect GitHub to load repositories",
-                      );
-                    const secret = await resolveOAuthGrantSecret(
-                      connection,
-                      initialGrant,
-                      ref,
-                      actor,
-                      undefined,
-                    );
-                    return { Authorization: `Bearer ${secret.value}` };
-                  })()
-                : resolveCredentialHeaders(connection, actor));
-              rows = await measureRunPhase("connectors.github.repositories", () => loadGitHubTokenRepositories(headers));
+              return {
+                task,
+                rows: initialGrant.providerTenant!.github!.repositories!,
+                reusedPersisted: true,
+                failed: false,
+              };
             }
-            for (const row of rows) {
-              mergeProjectRepository(repositories, row, connection.name, connection.id);
-            }
-          } catch (error) {
-            const catalogFailure = findRepositoryCatalogUnavailableError(error);
-            if (catalogFailure) unavailable.push(catalogFailure);
-            // Credential/provider errors may contain secrets. Only expose an
-            // aggregate failure; successful connections remain usable.
-            failed = true;
+            const grant = await refreshManagedGitHubGrantAccess(
+              connection,
+              initialGrant,
+              actor,
+            );
+            return {
+              task,
+              rows: grant.providerTenant?.github?.repositories ?? [],
+              reusedPersisted: false,
+              failed: false,
+            };
+          }
+          const headers = await measureRunPhase("connectors.github.credentials", () => initialGrant
+            ? (async () => {
+                const ref = initialGrant.credentialSecretRefs.find(
+                  (ref) =>
+                    ref.configPath === "oauth.access_token" ||
+                    /authorization|token|api_key/i.test(ref.configPath),
+                );
+                if (!ref)
+                  throw unprocessable(
+                    "Reconnect GitHub to load repositories",
+                  );
+                const secret = await resolveOAuthGrantSecret(
+                  connection,
+                  initialGrant,
+                  ref,
+                  actor,
+                  undefined,
+                );
+                return { Authorization: `Bearer ${secret.value}` };
+              })()
+            : resolveCredentialHeaders(connection, actor));
+          const rows = await measureRunPhase("connectors.github.repositories", () => loadGitHubTokenRepositories(headers));
+          return {
+            task,
+            rows,
+            reusedPersisted: false,
+            failed: false,
+          };
+        } catch (error) {
+          // Credential/provider errors may contain secrets. Only expose an
+          // aggregate failure; successful connections remain usable.
+          return {
+            task,
+            rows: [],
+            reusedPersisted: false,
+            failed: true,
+            unavailable: findRepositoryCatalogUnavailableError(error) ?? undefined,
+          };
+        }
+      };
+
+      const failedConnectionIds = new Set<string>();
+      const reusedManagedTasks: GrantCatalogTask[] = [];
+      const applyOutcomes = (outcomes: readonly GrantCatalogOutcome[], collectReused: boolean) => {
+        for (const outcome of outcomes) {
+          if (outcome.failed) {
+            failedConnectionIds.add(outcome.task.connection.id);
+            if (outcome.unavailable) unavailable.push(outcome.unavailable);
+            continue;
+          }
+          if (collectReused && outcome.reusedPersisted) {
+            reusedManagedTasks.push(outcome.task);
+          }
+          for (const row of outcome.rows) {
+            mergeProjectRepository(
+              repositories,
+              row,
+              outcome.task.connection.name,
+              outcome.task.connection.id,
+            );
           }
         }
-        if (failed) failedConnectionCount += 1;
+      };
+
+      const firstPassOutcomes = await mapWithBoundedConcurrency(
+        grantTasks,
+        GITHUB_CATALOG_FETCH_CONCURRENCY,
+        (task) => loadGrantCatalog(task, preferPersistedCatalog),
+      );
+      applyOutcomes(firstPassOutcomes, true);
+
+      if (
+        reusedManagedTasks.length > 0 &&
+        options?.requiredRepositoryIds?.some((id) => !repositories.has(id))
+      ) {
+        const refreshOutcomes = await mapWithBoundedConcurrency(
+          reusedManagedTasks,
+          GITHUB_CATALOG_FETCH_CONCURRENCY,
+          (task) => loadGrantCatalog(task, false),
+        );
+        applyOutcomes(refreshOutcomes, false);
       }
-      const availableIds = new Set([...repositories.values()].map(repository => repository.id));
-      if (unavailable.length && options?.requiredRepositoryIds.some(id => !availableIds.has(id))) {
+
+      const failedConnectionCount = failedConnectionIds.size;
+      if (unavailable.length && options?.requiredRepositoryIds?.some(id => !repositories.has(id))) {
         throw unavailable.reduce((latest, failure) => (failure.retryAt ?? 0) > (latest.retryAt ?? 0) ? failure : latest);
       }
       return {
@@ -4635,14 +4766,15 @@ export function toolAccessService(
     companyId: string,
     userId: string | null,
     localTrusted = false,
-    options?: { requiredRepositoryIds: readonly string[] },
+    options?: { requiredRepositoryIds?: readonly string[]; forceRefresh?: boolean },
   ): Promise<GitHubRepositoryCatalogResult> => {
     const cache = getGitHubRepositoryCatalogCache(db);
     const cacheKey = githubRepositoryCatalogCacheKey(companyId, userId, localTrusted);
     const nowMs = now().getTime();
     const requiredIds = options?.requiredRepositoryIds;
+    const forceRefresh = options?.forceRefresh === true;
 
-    const cached = cache.entries.get(cacheKey);
+    const cached = !forceRefresh ? cache.entries.get(cacheKey) : undefined;
     if (cached) {
       if (cached.expiresAt > nowMs) {
         const cachedRepoIds = requiredIds?.length
@@ -4660,16 +4792,20 @@ export function toolAccessService(
       }
     }
 
-    const inflightKey = requiredIds?.length
+    const baseInflightKey = requiredIds?.length
       ? `${cacheKey}:req:${[...new Set(requiredIds)].sort().join(",")}`
       : cacheKey;
+    const inflightKey = forceRefresh ? `${baseInflightKey}:force` : baseInflightKey;
     const existingInflight = cache.inflight.get(inflightKey);
     if (existingInflight) {
       return cloneGitHubRepositoryCatalogResult(await existingInflight.promise);
     }
 
     const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
-    const pending = listGitHubRepositories(companyId, userId, localTrusted, options).then((result) => {
+    const pending = listGitHubRepositories(companyId, userId, localTrusted, {
+      ...options,
+      preferPersistedCatalog: !forceRefresh,
+    }).then((result) => {
       if (
         result.failedConnectionCount === 0 &&
         (cache.companyGenerations.get(companyId) ?? 0) === startGeneration
