@@ -516,8 +516,9 @@ environment on unchanged. With it, the helper does three things:
   files that a setting names. Otherwise the command stops before it changes
   anything. Only a setting that names such a file is left out.
   No link in a Git folder may lead outside the company, also when its target does
-  not exist. The folders that hold only object files are not searched. A
-  temporary Git folder that uses a repository belongs in `ownerFolderOf`.
+  not exist. The server checks all folders, also the object folders, the folders
+  that a link leads to, and borrowed object folders. A temporary Git folder that
+  uses a repository belongs in `ownerFolderOf`.
 
 When Git cannot use a repository, the caller gets
 `workspace_repository_unreadable` with the reason, and the repository stays as it is.
