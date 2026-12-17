@@ -5,17 +5,12 @@ import { AgentRosterFilters, useAgentRosterFilters } from "@/components/agents/A
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useState, useEffect, useMemo, lazy, Suspense } from "react";
 import { Link, useNavigate, useLocation } from "@/lib/router";
-import { useQuery } from "@tanstack/react-query";
-import { agentsApi, type OrgNode } from "../api/agents";
-import { builtInAgentsApi, type BuiltInAgentState } from "../api/builtInAgents";
-import { environmentsApi } from "../api/environments";
-import { heartbeatsApi } from "../api/heartbeats";
-import { instanceSettingsApi } from "../api/instanceSettings";
+import type { OrgNode } from "../api/agents";
+import type { BuiltInAgentState } from "../api/builtInAgents";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
-import { queryKeys } from "../lib/queryKeys";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
 import { AgentStatusBadge, AgentStatusCapsule } from "../components/StatusBadge";
 import { LiveRunIndicator } from "../components/LiveRunIndicator";
@@ -28,7 +23,7 @@ import { relativeTime, cn, agentRouteRef, agentUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Bot, Plus, List, GitBranch } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
-import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
+import { useAgentsPageQueries } from "./agents-page-queries";
 
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
 
@@ -189,18 +184,18 @@ export function Agents() {
   const forceListView = isMobile;
   const effectiveView: "list" | "org" = forceListView ? "list" : view;
 
-  const { data: instanceSettings } = useQuery({
-    queryKey: queryKeys.instance.settings,
-    queryFn: () => instanceSettingsApi.get(),
-    enabled: !!selectedCompanyId,
-  });
-  const builtInAgentsEnabled = instanceSettings?.experimental.enableBuiltInAgents === true;
+  const {
+    agentsQuery,
+    builtInAgentsEnabled,
+    builtInAgents,
+    environmentsEnabled,
+    environments,
+    environmentCapabilities,
+    instanceDefaultEnvironmentId,
+    orgTree,
+    runs,
+  } = useAgentsPageQueries(selectedCompanyId, effectiveView);
   const tab: FilterTab = "all";
-  const { data: builtInAgents } = useQuery({
-    queryKey: queryKeys.builtInAgents.list(selectedCompanyId!),
-    queryFn: () => builtInAgentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && builtInAgentsEnabled,
-  });
   const builtInByAgentId = useMemo(() => {
     const map = new Map<string, BuiltInAgentState>();
     if (!builtInAgentsEnabled) return map;
@@ -212,51 +207,9 @@ export function Agents() {
   const builtInAgentIds = useMemo(() => new Set(builtInByAgentId.keys()), [builtInByAgentId]);
   const [configureState, setConfigureState] = useState<BuiltInAgentState | null>(null);
 
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
-
-  const { data: orgTree } = useQuery({
-    queryKey: queryKeys.org(selectedCompanyId!),
-    queryFn: () => agentsApi.org(selectedCompanyId!),
-    enabled: !!selectedCompanyId && effectiveView === "org",
-  });
-
-  const environmentsEnabled = instanceSettings?.experimental.enableEnvironments === true;
-
-  const { data: environments } = useQuery({
-    queryKey: queryKeys.environments.list(selectedCompanyId!),
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && environmentsEnabled,
-  });
-
-  const { data: environmentCapabilities } = useQuery({
-    queryKey: queryKeys.environments.capabilities(selectedCompanyId!),
-    queryFn: () => environmentsApi.capabilities(selectedCompanyId!),
-    enabled: !!selectedCompanyId && environmentsEnabled,
-  });
-
-  const runsQueryKey = [...queryKeys.liveRuns(selectedCompanyId!), "agents-page"] as const;
-  const sharedRuns = useSharedPollingQuery({
-    companyId: selectedCompanyId,
-    resourceKey: "live-runs:agents-page",
-    queryKey: runsQueryKey,
-    enabled: !!selectedCompanyId,
-    refetchInterval: 15_000,
-    leaderOnly: true,
-  });
-  const { data: runs, dataUpdatedAt: runsUpdatedAt } = useQuery({
-    queryKey: runsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
-    enabled: sharedRuns.enabled,
-    refetchInterval: sharedRuns.refetchInterval,
-  });
-  usePublishSharedQueryData(sharedRuns, runs, runsUpdatedAt);
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -293,13 +246,13 @@ export function Agents() {
         resolveAgentEnvironment(
           agent,
           environmentsById,
-          instanceSettings?.defaultEnvironmentId ?? null,
+          instanceDefaultEnvironmentId,
           environmentCapabilities,
         ),
       );
     }
     return map;
-  }, [agents, environmentsById, environmentCapabilities, instanceSettings?.defaultEnvironmentId]);
+  }, [agents, environmentsById, environmentCapabilities, instanceDefaultEnvironmentId]);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Agents" }]);
