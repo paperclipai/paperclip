@@ -149,7 +149,7 @@ const {
       toolActionDeliveries: { hasPending: vi.fn(async () => false), sweepPending: vi.fn(async () => ({ scanned: 0, delivered: 0 })) },
     },
   }) as never);
-  const createBetterAuthInstanceMock = vi.fn(() => ({}));
+  const createBetterAuthInstanceMock = vi.fn(() => ({ auth: {}, passkeyRelyingParty: null }));
   const createDbMock = vi.fn(() => ({
     select: vi.fn(() => ({
       from: vi.fn(() => ({ where: vi.fn(async () => []) })),
@@ -719,7 +719,7 @@ describe("startServer feedback export wiring", () => {
       suppressed: false,
       reason: null,
     });
-    createBetterAuthInstanceMock.mockReturnValue({});
+    createBetterAuthInstanceMock.mockReturnValue({ auth: {}, passkeyRelyingParty: null });
     deriveAuthTrustedOriginsMock.mockReturnValue([]);
     process.env.BETTER_AUTH_SECRET = "test-secret";
   });
@@ -2162,7 +2162,7 @@ describe("startServer authenticated auth origin setup", () => {
     loadConfigMock.mockReturnValue(buildTestConfig());
     cloudRuntimeStartupMocks.initialize.mockReset().mockResolvedValue(null);
     cloudRuntimeStartupMocks.bootstrap.mockReturnValue({ databaseMode: "postgres", databaseUrl: buildTestConfig().databaseUrl, databaseMigrationUrl: undefined });
-    createBetterAuthInstanceMock.mockReturnValue({});
+    createBetterAuthInstanceMock.mockReturnValue({ auth: {}, passkeyRelyingParty: null });
     deriveAuthTrustedOriginsMock.mockReturnValue([]);
     process.env.BETTER_AUTH_SECRET = "test-secret";
   });

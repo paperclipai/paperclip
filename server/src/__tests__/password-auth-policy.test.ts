@@ -70,7 +70,7 @@ describeEmbeddedPostgres("password auth switch against the real auth mount", () 
   function mount() {
     vi.stubEnv("BETTER_AUTH_SECRET", "password-auth-policy-test-secret");
     vi.stubEnv("PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "false");
-    const auth = createBetterAuthInstance(db, {
+    const { auth } = createBetterAuthInstance(db, {
       deploymentMode: "authenticated",
       deploymentExposure: "private",
       authBaseUrlMode: "explicit",
