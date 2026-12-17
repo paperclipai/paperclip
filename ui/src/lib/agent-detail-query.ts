@@ -125,11 +125,19 @@ export function getFreshSeededAgentDetail(
   return best;
 }
 
+export interface FetchAgentDetailOptions {
+  /** When false, coalesce onto any active detail fetch but do not register in-flight or overwrite detail alias caches. */
+  seedDetailCache?: boolean;
+  /** Optional known urlKey so UUID-keyed callers can coalesce onto an in-flight slug fetch before alias registration. */
+  urlKey?: string | null;
+}
+
 function findAlternateInFlightAgentDetailFetch(
   queryClient: QueryClient,
   agentRef: string,
   companyId: string | null | undefined,
-  excludeKey: string,
+  excludeKey: string | undefined,
+  urlKey?: string | null,
 ): Promise<AgentDetail> | undefined {
   const map = inFlightAgentDetailFetches.get(queryClient);
   if (!map || map.size === 0) return undefined;
@@ -147,6 +155,7 @@ function findAlternateInFlightAgentDetailFetch(
   }
 
   const refs = new Set<string>([agentRef]);
+  if (urlKey) refs.add(urlKey);
   const aliasMap = agentSlugAliases.get(queryClient);
   if (aliasMap) {
     const byId = aliasMap.get(agentRef);
@@ -186,13 +195,30 @@ export function fetchAgentDetailWithAliases(
   queryClient: QueryClient,
   agentRef: string,
   companyId?: string | null,
+  options?: FetchAgentDetailOptions,
 ): Promise<AgentDetail> {
   const inFlightMap = getInFlightMap(queryClient);
   const key = inFlightKey(agentRef, companyId);
+  const seedDetailCache = options?.seedDetailCache ?? true;
 
-  const coalesced = findAlternateInFlightAgentDetailFetch(queryClient, agentRef, companyId, key);
+  const coalesced = findAlternateInFlightAgentDetailFetch(
+    queryClient,
+    agentRef,
+    companyId,
+    seedDetailCache ? key : undefined,
+    options?.urlKey,
+  );
   if (coalesced) {
     return coalesced;
+  }
+
+  if (!seedDetailCache) {
+    return agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
+      if (data.id && data.urlKey) {
+        registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);
+      }
+      return data;
+    });
   }
 
   let tracked!: Promise<AgentDetail>;

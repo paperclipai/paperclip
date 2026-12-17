@@ -1,0 +1,299 @@
+// @vitest-environment jsdom
+
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import type { Agent } from "@paperclipai/shared";
+import {
+  AGENT_DETAIL_STALE_TIME_MS,
+  agentDetailQueryKey,
+  fetchAgentDetailWithAliases,
+} from "@/lib/agent-detail-query";
+import {
+  agentLifecycleRefetchInterval,
+  useAgentLifecycleStatus,
+} from "@/components/AgentLifecycleStatus";
+import { AgentContextualSidebar } from "@/components/AgentContextualSidebar";
+import { AgentDetailPage } from "@/pages/AgentDetailPage";
+import { useAgentEnvironmentSlots } from "@/plugins/useAgentEnvironmentSlots";
+import type { ResolvedPluginSlot } from "@/plugins/slots";
+
+const COMPANY_ID = "00000000-0000-4000-8000-000000000099";
+const AGENT_ID = "00000000-0000-4000-8000-000000000001";
+
+const mockAgentsApi = vi.hoisted(() => ({
+  get: vi.fn(),
+  list: vi.fn(),
+}));
+
+const mockEnvironmentsApi = vi.hoisted(() => ({
+  list: vi.fn(),
+}));
+
+const mockInstanceSettingsApi = vi.hoisted(() => ({
+  get: vi.fn(),
+}));
+
+const pluginSlot: ResolvedPluginSlot = {
+  pluginKey: "example.env",
+  id: "console",
+  displayName: "Console",
+  agentEnvironmentDriver: "tasks",
+} as ResolvedPluginSlot;
+
+vi.mock("@/api/agents", () => ({
+  agentsApi: mockAgentsApi,
+}));
+
+vi.mock("@/api/environments", () => ({
+  environmentsApi: mockEnvironmentsApi,
+}));
+
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: mockInstanceSettingsApi,
+}));
+
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({
+    slots: [pluginSlot],
+    isLoading: false,
+    errorMessage: null,
+  }),
+  PluginSlotMount: () => <div data-testid="plugin-slot-mount" />,
+}));
+
+vi.mock("@/pages/AgentDetail", () => ({
+  AgentDetail: () => <div data-testid="agent-detail-stub" />,
+}));
+
+vi.mock("@/components/ContextualSidebarFrame", () => ({
+  ContextualSidebarFrame: ({ children }: { children: React.ReactNode }) => (
+    <aside data-testid="contextual-sidebar">{children}</aside>
+  ),
+}));
+
+vi.mock("@/components/SidebarNavItem", () => ({
+  SidebarNavItem: ({ label }: { label: string }) => <div>{label}</div>,
+}));
+
+vi.mock("@/components/MobileContextualNav", () => ({
+  MobileContextualNav: () => null,
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    companies: [{ id: COMPANY_ID, issuePrefix: "ACME", name: "Acme" }],
+    selectedCompany: { id: COMPANY_ID, issuePrefix: "ACME", name: "Acme" },
+    selectedCompanyId: COMPANY_ID,
+    setSelectedCompanyId: vi.fn(),
+  }),
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+}));
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+async function flushReact() {
+  for (let i = 0; i < 6; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+function makeAgent(overrides: Partial<Agent> = {}): Agent {
+  return {
+    id: AGENT_ID,
+    companyId: COMPANY_ID,
+    name: "Codie",
+    urlKey: "codie",
+    status: "idle",
+    pauseReason: null,
+    pausedAt: null,
+    lifecycleState: "ready",
+    lifecycleVersion: 1,
+    lifecycleError: null,
+    defaultEnvironmentId: "env-1",
+    ...overrides,
+  } as Agent;
+}
+
+describe("Agent detail R33 deduplication and lifecycle polling", () => {
+  const roots: Array<{ unmount: () => void }> = [];
+
+  afterEach(() => {
+    while (roots.length > 0) {
+      const root = roots.pop()!;
+      act(() => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = "";
+    vi.clearAllMocks();
+  });
+
+  it("coalesces concurrent mounts of AgentDetailPage, AgentContextualSidebar, useAgentEnvironmentSlots, and useAgentLifecycleStatus into 1 GET /api/agents/:id", async () => {
+    const agent = makeAgent();
+    let resolveAgent!: (value: Agent) => void;
+    mockAgentsApi.get.mockImplementation(
+      () => new Promise<Agent>((resolve) => { resolveAgent = resolve; }),
+    );
+    mockEnvironmentsApi.list.mockResolvedValue([
+      {
+        id: "env-1",
+        driver: "plugin",
+        config: {},
+        pluginDriver: { pluginKey: "example.env", driverKey: "tasks" },
+      },
+    ]);
+    mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function CombinedHarness() {
+      // Mount all 4 consumers concurrently for the same agent
+      const slots = useAgentEnvironmentSlots([pluginSlot], AGENT_ID, COMPANY_ID);
+      const lifecycle = useAgentLifecycleStatus(agent);
+      return (
+        <div
+          data-slots-count={slots.slots.length}
+          data-lifecycle-state={lifecycle.data?.lifecycleState ?? ""}
+        >
+          <AgentContextualSidebar agentRef={AGENT_ID} />
+          <Routes>
+            <Route path="/:companyPrefix/agents/:agentId/:tab" element={<AgentDetailPage />} />
+          </Routes>
+        </div>
+      );
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={[`/ACME/agents/${AGENT_ID}/plugin:example.env:console`]}>
+          <QueryClientProvider client={queryClient}>
+            <CombinedHarness />
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveAgent(agent);
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[data-lifecycle-state]")?.getAttribute("data-lifecycle-state")).toBe("ready");
+
+    // Window focus while stale must not trigger refetches in any of the 4 consumers
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["agents", "detail"], refetchType: "none" });
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+  });
+
+  it("coalesces warm stale revisit across detail query and useAgentLifecycleStatus into 1 network call", async () => {
+    const agent = makeAgent();
+    let resolveWarmFetch!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockResolvedValueOnce(agent)
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveWarmFetch = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function WarmRevisitHarness() {
+      const detail = useQuery({
+        queryKey: agentDetailQueryKey(agent.id, COMPANY_ID),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID),
+        staleTime: AGENT_DETAIL_STALE_TIME_MS,
+        refetchOnWindowFocus: false,
+      });
+      const lifecycle = useAgentLifecycleStatus(detail.data);
+      return <div data-state={lifecycle.data?.lifecycleState ?? ""} />;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    // Initial visit
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <WarmRevisitHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    // Unmount and mark both detail and lifecycle stale (>30s warm revisit)
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <div />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["agents", "detail"], refetchType: "none" });
+    });
+
+    // Remount -> must fire only 1 fetch (coalescing lifecycle onto detail fetch)
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <WarmRevisitHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveWarmFetch({ ...agent, lifecycleVersion: 2 });
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("disables background polling for settled lifecycle states while keeping 2s polling for active transitions", () => {
+    // Settled/idle states must return false (no 30s background polling)
+    expect(agentLifecycleRefetchInterval("ready")).toBe(false);
+    expect(agentLifecycleRefetchInterval("paused")).toBe(false);
+    expect(agentLifecycleRefetchInterval("terminated")).toBe(false);
+    expect(agentLifecycleRefetchInterval("rejected")).toBe(false);
+    expect(agentLifecycleRefetchInterval("pending_approval")).toBe(false);
+    expect(agentLifecycleRefetchInterval(undefined)).toBe(false);
+
+    // Active/transitioning phases must still poll at 2s
+    expect(agentLifecycleRefetchInterval("preparing")).toBe(2_000);
+    expect(agentLifecycleRefetchInterval("verifying")).toBe(2_000);
+    expect(agentLifecycleRefetchInterval("pausing")).toBe(2_000);
+    expect(agentLifecycleRefetchInterval("resuming")).toBe(2_000);
+    expect(agentLifecycleRefetchInterval("terminating")).toBe(2_000);
+    expect(agentLifecycleRefetchInterval("cleaning_up")).toBe(2_000);
+  });
+});
