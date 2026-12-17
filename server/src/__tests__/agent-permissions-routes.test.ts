@@ -69,6 +69,7 @@ const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
   listPrincipalGrants: vi.fn(),
   setPrincipalPermission: vi.fn(),
+  isInstanceAdmin: vi.fn(),
 }));
 
 const mockApprovalService = vi.hoisted(() => ({
@@ -331,6 +332,8 @@ describe("agent permission routes", () => {
     mockAccessService.ensureMembership.mockReset();
     mockAccessService.listPrincipalGrants.mockReset();
     mockAccessService.setPrincipalPermission.mockReset();
+    mockAccessService.isInstanceAdmin.mockReset();
+    mockAccessService.isInstanceAdmin.mockResolvedValue(false);
     mockApprovalService.create.mockReset();
     mockApprovalService.getById.mockReset();
     mockApprovalService.findOpenHireApprovalForAgent.mockReset();
@@ -2415,6 +2418,7 @@ describe("agent permission routes", () => {
         updatedAt: new Date("2026-12-08T00:00:00.000Z"),
       },
     ]);
+    mockAccessService.isInstanceAdmin.mockImplementation(async (userId: string | null) => userId === "board-user");
     const app = await createApp({
       type: "board",
       userId: "board-user",
@@ -2427,6 +2431,35 @@ describe("agent permission routes", () => {
 
     expect(res.status).toBe(200);
     expect(res.body.access.canInstallPlugins).toBe(true);
+  }, 15_000);
+
+  it("reports plugin installation as off when the user who saved the grant is no longer an instance admin", async () => {
+    mockAccessService.listPrincipalGrants.mockResolvedValue([
+      {
+        id: "grant-plugins",
+        companyId,
+        principalType: "agent",
+        principalId: agentId,
+        permissionKey: "plugins:install",
+        scope: null,
+        grantedByUserId: "board-user",
+        createdAt: new Date("2026-12-08T00:00:00.000Z"),
+        updatedAt: new Date("2026-12-08T00:00:00.000Z"),
+      },
+    ]);
+    mockAccessService.isInstanceAdmin.mockResolvedValue(false);
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+
+    expect(res.status).toBe(200);
+    expect(res.body.access.canInstallPlugins).toBe(false);
   }, 15_000);
 
   it("does not let a board user who is not an instance admin grant plugin installation", async () => {

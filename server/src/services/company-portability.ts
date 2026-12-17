@@ -3558,9 +3558,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     permissionGrants: PortableAgentPermissionGrant[],
     grantedByUserId: string | null,
   ) {
-    if (permissionGrants.length === 0) return;
+    // An instance admin must turn on plugins:install for each agent by name.
+    // An import saves grants with the importer's user ID, so an admin's import
+    // would otherwise turn it on for every agent in the package.
+    const importable = permissionGrants.filter((grant) => grant.permissionKey !== "plugins:install");
+    if (importable.length === 0) return;
     await access.ensureMembership(companyId, "agent", agentId, "member", "active");
-    for (const grant of permissionGrants) {
+    for (const grant of importable) {
       await access.setPrincipalPermission(
         companyId,
         "agent",

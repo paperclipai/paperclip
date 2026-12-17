@@ -2149,6 +2149,50 @@ describe("company portability", () => {
     );
   });
 
+  it("does not save a plugins:install grant from an imported package", async () => {
+    const portability = companyPortabilityService({} as any);
+    agentSvc.list.mockResolvedValue([]);
+    agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({
+      id: "agent-imported",
+      name: input.name,
+      adapterType: input.adapterType,
+      adapterConfig: input.adapterConfig,
+      runtimeConfig: input.runtimeConfig,
+      status: input.status,
+    }));
+
+    await portability.importBundle({
+      source: {
+        type: "inline",
+        files: {
+          "COMPANY.md": ["---", "name: Import", "includes:", "  - agents/coder/AGENTS.md", "---", ""].join("\n"),
+          "agents/coder/AGENTS.md": ["---", "name: Coder", "slug: coder", "kind: agent", "---", "", "# Coder", ""].join("\n"),
+          ".paperclip.yaml": [
+            "schema: paperclip/v1",
+            "agents:",
+            "  coder:",
+            "    adapter:",
+            "      type: process",
+            "      config: {}",
+            "    permissionGrants:",
+            "      - permissionKey: plugins:install",
+            "      - permissionKey: agents:suggest-changes",
+            "",
+          ].join("\n"),
+        },
+      },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company", companyId: "company-1" },
+      collisionStrategy: "rename",
+    }, "instance-admin-1");
+
+    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith(
+      "company-1", "agent", "agent-imported", "agents:suggest-changes", true, "instance-admin-1", null,
+    );
+    const savedKeys = accessSvc.setPrincipalPermission.mock.calls.map((call) => call[3]);
+    expect(savedKeys).not.toContain("plugins:install");
+  });
+
   it("removes import secrets created before a later import failure", async () => {
     const portability = companyPortabilityService({} as any);
     agentSvc.list.mockResolvedValue([]);
