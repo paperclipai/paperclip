@@ -41,7 +41,7 @@ import {
   runRequestedProviderTrace,
 } from "./ProviderTraceStatusBadge";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 type IssueRunLedgerProps = {
   issueId: string;
@@ -740,7 +740,7 @@ export function IssueRunLedgerContent({
                   <span className="shrink-0 font-mono text-muted-foreground">
                     {child.identifier ?? child.id.slice(0, 8)}
                   </span>
-                  <span className="truncate">{child.title}</span>
+                  <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{child.title}</span>
                   <span className="shrink-0 text-muted-foreground">
                     {statusLabel(child.status)}
                   </span>

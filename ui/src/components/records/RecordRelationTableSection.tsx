@@ -554,7 +554,7 @@ export function RecordRelationTableSection({
   return (
     <div
       aria-label={`${column.name} related records`}
-      className={cn("space-y-1.5", ANALYTICS_WORK_CONTENT_CLASS)}
+      className="space-y-1.5"
     >
       <div className="record-page-column flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">

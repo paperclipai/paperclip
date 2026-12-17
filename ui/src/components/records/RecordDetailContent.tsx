@@ -105,7 +105,7 @@ export function RecordLinkedTasksSection({
   };
 
   return (
-    <div className={cn("-mx-1.5 flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3", ANALYTICS_WORK_CONTENT_CLASS)}>
+    <div className="-mx-1.5 flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3">
       <div className="flex w-full shrink-0 items-center gap-2 text-xs text-muted-foreground sm:h-7 sm:w-44">
         <ListTodo className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="truncate">Tasks</span>

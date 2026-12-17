@@ -97,7 +97,6 @@ export function RecordRelationPicker({
     <div
       className={cn(
         "flex min-h-6 items-center gap-1.5 px-1.5 py-0.5",
-        ANALYTICS_WORK_CONTENT_CLASS,
         isTable
           ? cn(
               "w-full rounded transition-colors",
@@ -378,7 +377,6 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             className={cn(
               "inline-flex min-h-6 max-w-full items-center rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
               showEmptyPlaceholder && "w-full",
-              ANALYTICS_WORK_CONTENT_CLASS,
             )}
           >
             {selectedOpt ? <RecordOptionBadge option={selectedOpt} /> : emptyNode}
@@ -449,7 +447,6 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             className={cn(
               "flex min-h-6 w-full items-center gap-1 rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
               wrapContent ? "flex-wrap" : "flex-nowrap overflow-hidden whitespace-nowrap",
-              ANALYTICS_WORK_CONTENT_CLASS,
             )}
           >
             {selectedOptions.length > 0
@@ -522,7 +519,6 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
         className={cn(
           "flex items-center gap-2",
           wrapContent ? "flex-wrap" : "flex-nowrap overflow-hidden whitespace-nowrap",
-          ANALYTICS_WORK_CONTENT_CLASS,
         )}
       >
         {shown.map((item) =>
@@ -666,7 +662,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     const href = typeof rawValue === "string" ? safeExternalHref(rawValue) : null;
     if (href) {
       return (
-        <div className={cn("group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
+        <div className="group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5">
           <a
             href={href}
             target="_blank"
@@ -695,7 +691,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
 
   if (column.kind === "email" && typeof rawValue === "string" && rawValue.trim()) {
     return (
-      <div className={cn("group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
+      <div className="group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5">
         <a
           href={`mailto:${rawValue.trim()}`}
           className="inline-flex min-w-0 max-w-full items-center gap-1 truncate text-xs text-foreground underline decoration-border underline-offset-4"
@@ -780,7 +776,6 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
       className={cn(
         "flex min-h-6 w-full items-center overflow-hidden rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
         rightAlignNumber && "justify-end text-right",
-        ANALYTICS_WORK_CONTENT_CLASS,
       )}
     >
       {displayNode ?? emptyNode}

@@ -18,7 +18,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
 type ExecutionWorkspaceCloseDialogProps = {
@@ -148,7 +148,7 @@ export function ExecutionWorkspaceCloseDialog({
                     <div key={issue.id} className="rounded-xl border border-destructive/20 bg-destructive/5 px-4 py-3 text-sm">
                       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                         <Link to={issueUrl(issue)} className="min-w-0 break-words font-medium hover:underline">
-                          {issue.identifier ?? issue.id} · {issue.title}
+                          {issue.identifier ?? issue.id} · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
                         </Link>
                         <span className="text-xs text-muted-foreground">{issue.status}</span>
                       </div>
@@ -228,7 +228,7 @@ export function ExecutionWorkspaceCloseDialog({
                     <div key={issue.id} className="rounded-xl border border-border bg-background px-4 py-3 text-sm">
                       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                         <Link to={issueUrl(issue)} className="min-w-0 break-words font-medium hover:underline">
-                          {issue.identifier ?? issue.id} · {issue.title}
+                          {issue.identifier ?? issue.id} · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
                         </Link>
                         <span className="text-xs text-muted-foreground">{issue.status}</span>
                       </div>

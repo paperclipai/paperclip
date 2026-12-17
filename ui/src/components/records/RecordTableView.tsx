@@ -636,7 +636,6 @@ export function RecordFilesCell({
         className={cn(
           "space-y-1.5 rounded-md px-1.5 py-0.5 transition-colors",
           dragActive && "bg-accent/40 ring-1 ring-ring",
-          ANALYTICS_WORK_CONTENT_CLASS,
         )}
       >
         <input
@@ -762,7 +761,6 @@ export function RecordFilesCell({
         wrapContent ? "flex-wrap" : "flex-nowrap overflow-hidden whitespace-nowrap",
         canUpload && items.length === 0 && "hover:bg-muted/50",
         dragActive && "bg-accent/40 ring-1 ring-ring",
-        ANALYTICS_WORK_CONTENT_CLASS,
       )}
     >
       <input

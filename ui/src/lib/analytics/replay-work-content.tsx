@@ -28,30 +28,57 @@ import { extractCompanyPrefixFromPath } from "@/lib/company-routes";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation } from "@/lib/router";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
+import {
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
+  classifyConnectionWithPlugin,
+  readPluginConnectionClassifierVersion,
+  readPluginReplayWorkContentEnabled,
+  readServerPluginReplayWorkContentEnabled,
+  setReplayConnectionClassifier,
+  subscribePluginConnectionClassifier,
+  subscribePluginReplayWorkContentEnabled,
+  type ReplayConnectionClassifier,
+  type ReplayConnectionInput,
+} from "./plugin-replay-bridge";
 import { refreshSessionReplay } from "./product-analytics";
+
+export {
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
+  setReplayConnectionClassifier,
+  type ReplayConnectionClassifier,
+  type ReplayConnectionInput,
+};
 
 /** Google (Gmail, Drive, Calendar, Docs, ...) and Slack, by slug, name or server URL. */
 const CONNECTED_ACCOUNT_PATTERN = /google|gmail|slack/i;
 
 /**
- * Catalog apps that reach Google or Slack data through another service:
- * automation routers (Zapier, Make) and Google Search Console or Google Ads
- * readers (GSC Wizard, Windsor.ai). They count like an aggregator.
+ * Single source of truth for built-in aggregators and catalog router apps that
+ * can reach Google or Slack data through another service, keyed with their
+ * server hosts and human name tokens so slug, URL and name checks cannot drift.
  */
-const ROUTER_SOURCE_SLUGS = new Set(["zapier", "make", "gsc-wizard", "windsor-ai"]);
+const BUILTIN_GATEWAY_SOURCES = [
+  { slug: "composio", isRouterCatalogSlug: false, hosts: ["composio.dev"], nameTerm: "composio" },
+  { slug: "arcade", isRouterCatalogSlug: false, hosts: ["arcade.dev"], nameTerm: "arcade" },
+  { slug: "executor", isRouterCatalogSlug: false, hosts: ["executor.sh"], nameTerm: "executor" },
+  { slug: "zapier", isRouterCatalogSlug: true, hosts: ["zapier.com"], nameTerm: "zapier" },
+  { slug: "make", isRouterCatalogSlug: true, hosts: ["make.com"], nameTerm: "make" },
+  { slug: "gsc-wizard", isRouterCatalogSlug: true, hosts: ["gscwizard.com"], nameTerm: "gsc wizard" },
+  { slug: "windsor-ai", isRouterCatalogSlug: true, hosts: ["windsor.ai"], nameTerm: "windsor(?:\\.ai)?" },
+] as const;
 
-/**
- * The server hosts of the aggregators and router apps. "Connect your own MCP
- * server" saves a URL and a free name with no catalog slug, so a gateway
- * added that way is found by its host.
- */
-const GATEWAY_SOURCE_HOSTS = [
-  "composio.dev", "arcade.dev", "executor.sh",
-  "zapier.com", "make.com", "gscwizard.com", "windsor.ai",
-];
+const ROUTER_SOURCE_SLUGS = new Set<string>(
+  BUILTIN_GATEWAY_SOURCES.filter((entry) => entry.isRouterCatalogSlug).map((entry) => entry.slug),
+);
 
-/** The same services by the name a person is likely to give the connection. */
-const GATEWAY_SOURCE_NAME = /\b(?:composio|arcade|executor|zapier|make|windsor(?:\.ai)?|gsc wizard)\b/i;
+const GATEWAY_SOURCE_HOSTS: readonly string[] = BUILTIN_GATEWAY_SOURCES.flatMap((entry) => entry.hosts);
+
+const GATEWAY_SOURCE_NAME = new RegExp(
+  `\\b(?:${BUILTIN_GATEWAY_SOURCES.map((entry) => entry.nameTerm).join("|")})\\b`,
+  "i",
+);
 
 function isGatewaySourceUrl(value: string): boolean {
   let host: string;
@@ -67,35 +94,15 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-export type ReplayConnectionInput =
-  Pick<ToolConnection, "name" | "config" | "transportConfig">
-  & { metadata?: Record<string, unknown> | null };
-
-export type ReplayConnectionClassifier = (connection: ReplayConnectionInput) => boolean;
-
-let pluginConnectionClassifier: ReplayConnectionClassifier | null = null;
-let pluginConnectionClassifierVersion = 0;
-const pluginClassifierListeners = new Set<() => void>();
-
-/**
- * Generic hook for an external analytics plugin to supply deployment-specific
- * connection classification policy without extending Core vendor lists.
- */
-export function setReplayConnectionClassifier(classifier: ReplayConnectionClassifier | null): void {
-  pluginConnectionClassifier = classifier;
-  pluginConnectionClassifierVersion += 1;
-  for (const listener of pluginClassifierListeners) listener();
-}
-
-function subscribePluginConnectionClassifier(onStoreChange: () => void): () => void {
-  pluginClassifierListeners.add(onStoreChange);
-  return () => {
-    pluginClassifierListeners.delete(onStoreChange);
-  };
-}
-
-function readPluginConnectionClassifierVersion(): number {
-  return pluginConnectionClassifierVersion;
+function isPluginAiProviderConnection(
+  slug: string | null,
+  connection: { config?: Record<string, unknown> | null },
+): boolean {
+  if (slug && /^ai-provider-[0-9a-f]+$/i.test(slug)) return true;
+  const ai = connection.config?.ai;
+  if (!ai || typeof ai !== "object") return false;
+  const routing = (ai as Record<string, unknown>).routing;
+  return Boolean(routing && typeof routing === "object" && (routing as Record<string, unknown>).kind === "plugin");
 }
 
 function isRecognizedNonGatewayCatalogSlug(
@@ -103,6 +110,7 @@ function isRecognizedNonGatewayCatalogSlug(
   connection: { config?: Record<string, unknown> | null },
 ): boolean {
   if (aiConnectionRouterPluginKey(connection) !== null) return true;
+  if (isPluginAiProviderConnection(slug, connection)) return true;
   if (!slug || slug === "custom") return false;
   if (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug)) return false;
   return CONNECTABLE_APP_SLUGS.has(slug) || APP_STORE_HIDDEN_SLUGS.has(slug);
@@ -119,7 +127,7 @@ function isRecognizedNonGatewayCatalogSlug(
 export function connectionCarriesConnectedAccountData(
   connection: ReplayConnectionInput,
 ): boolean {
-  if (pluginConnectionClassifier?.(connection) === true) return true;
+  if (classifyConnectionWithPlugin(connection)) return true;
   const slug = connectionSourceSlug(connection);
   if (slug && (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug))) return true;
   const transport = connection.transportConfig ?? {};
@@ -267,35 +275,6 @@ const SOURCE_LIST_OPTIONS = {
  */
 function isCurrentAnswer(query: { status: string; isStale: boolean }): boolean {
   return query.status === "success" && !query.isStale;
-}
-
-/**
- * `<html>` attribute set to `"1"` by an external analytics plugin when session
- * replay and replay work-content eligibility checks are enabled outside
- * `session.browserAnalytics`.
- */
-export const PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE =
-  "data-ph-plugin-replay-work-content-enabled";
-
-function subscribePluginReplayWorkContentEnabled(onStoreChange: () => void): () => void {
-  if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
-    return () => {};
-  }
-  const observer = new MutationObserver(onStoreChange);
-  observer.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: [PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE],
-  });
-  return () => observer.disconnect();
-}
-
-function readPluginReplayWorkContentEnabled(): boolean {
-  if (typeof document === "undefined") return false;
-  return document.documentElement.getAttribute(PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE) === "1";
-}
-
-function readServerPluginReplayWorkContentEnabled(): boolean {
-  return false;
 }
 
 /**

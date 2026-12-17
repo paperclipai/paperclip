@@ -23,12 +23,22 @@ import { RecentTaskNavItem } from "@/components/RecentTaskNavItem";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordMediaPreviewDialog } from "@/components/records/RecordMediaPreviewDialog";
-import { RecordActiveFiltersRow } from "@/components/records/RecordPrimitives";
+import { RecordActiveFiltersRow, RecordOptionBadge } from "@/components/records/RecordPrimitives";
 import { RecordTableView } from "@/components/records/RecordTableView";
+import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
+import { CoordinatorCreatedTaskLink } from "@/components/coordinator/CoordinatorTaskCommitment";
+import { InboxProviderLimit } from "@/components/coordinator/InboxProviderLimit";
+import { SearchResultRow } from "@/components/search/SearchResultRow";
+import { RelationNavigationList } from "@/components/task-detail/TaskDetailRelationsPanel";
 import * as CompanyContext from "@/context/CompanyContext";
 import { SidebarProvider } from "@/context/SidebarContext";
 import { ThemeProvider } from "@/context/ThemeContext";
-import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
+import {
+  ANALYTICS_MASK_CLASS,
+  ANALYTICS_WORK_CONTENT_CLASS,
+  REPLAY_WORK_CONTENT_ATTRIBUTE,
+  breadcrumbWorkContentClass,
+} from "./privacy";
 import { replayLeaks } from "./replay-recording.test-utils";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -327,7 +337,18 @@ describe("session replay masking across workspace content surfaces and portals",
       document.body.innerHTML = renderRecordsSurface();
       expect(replayLeaks("Globex Enterprise Renewal")).toEqual({ rendered: true, recorded: true });
       expect(replayLeaks("Globex Parent Corp")).toEqual({ rendered: true, recorded: true });
+      expect(replayLeaks("Negotiating")).toEqual({ rendered: true, recorded: true });
       expect(replayLeaks("sk-proj-AbCdEfGhIjKlMnOpQr12").recorded).toBe(false);
+
+      // Regression guard: a reusable RecordOptionBadge rendered inside a strict
+      // ph-mask container (such as task-chat record_activity cards) must NOT
+      // override the parent strict mask when work content is visible.
+      document.body.innerHTML = renderToStaticMarkup(
+        <div className={ANALYTICS_MASK_CLASS}>
+          <RecordOptionBadge option={{ id: "opt-chat", key: "secret_tier", label: "Globex VIP Tier", group: "active" }} />
+        </div>,
+      );
+      expect(replayLeaks("Globex VIP Tier")).toEqual({ rendered: true, recorded: false });
     } finally {
       document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
       useCompanySpy.mockRestore();
@@ -425,6 +446,62 @@ describe("session replay masking across workspace content surfaces and portals",
                     totalCount: 2,
                   }}
                 />
+                <CoordinatorCreatedTaskLink
+                  task={{ issueId: "iss-created", identifier: "ACME-100", title: "Fwd: Globex created handoff" }}
+                />
+                <InboxProviderLimit
+                  item={{
+                    id: "att-1",
+                    companyId: "co-1",
+                    sourceKind: "run",
+                    subject: { kind: "run", id: "run-1", title: null, identifier: null, status: null, href: null, companyId: "co-1" },
+                    relatedIssue: {
+                      kind: "issue",
+                      id: "iss-limit",
+                      identifier: "ACME-101",
+                      title: "Fwd: Globex provider limit task",
+                      status: "blocked",
+                      href: "/ACME/issues/ACME-101",
+                      companyId: "co-1",
+                    },
+                    providerLimit: {
+                      grouping: "retry_chain",
+                      state: "needs_retry",
+                      attempts: 2,
+                      resetAt: null,
+                      retryAt: null,
+                      agentId: "ag-1",
+                      agentName: "Nova",
+                      runId: "run-1",
+                    },
+                  } as never}
+                  evidence={[]}
+                />
+                <RelationNavigationList
+                  items={[{ id: "iss-rel", identifier: "ACME-102", title: "Fwd: Globex relation row", status: "todo" }]}
+                  emptyMessage="None"
+                  ariaLabel="Related tasks"
+                  issueLinkState={null}
+                />
+                <SearchResultRow
+                  result={{
+                    type: "issue",
+                    id: "iss-search",
+                    title: "Fwd: Globex search hit",
+                    href: "/ACME/issues/ACME-103",
+                    snippets: [],
+                    updatedAt: "2026-01-01T00:00:00Z",
+                    issue: {
+                      id: "iss-search",
+                      companyId: "co-1",
+                      identifier: "ACME-103",
+                      title: "Fwd: Globex search hit",
+                      status: "todo",
+                      priority: "medium",
+                      updatedAt: "2026-01-01T00:00:00Z",
+                    },
+                  } as never}
+                />
               </MemoryRouter>
             </QueryClientProvider>
           </SidebarProvider>
@@ -442,6 +519,10 @@ describe("session replay masking across workspace content surfaces and portals",
         "Fwd: Globex quicklook title",
         "Fwd: Globex sidebar recent",
         "Fwd: Globex sibling task",
+        "Fwd: Globex created handoff",
+        "Fwd: Globex provider limit task",
+        "Fwd: Globex relation row",
+        "Fwd: Globex search hit",
       ]) {
         expect(replayLeaks(title)).toEqual({ rendered: true, recorded: false });
       }
@@ -460,6 +541,44 @@ describe("session replay masking across workspace content surfaces and portals",
       document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
       useCompanySpy.mockRestore();
       company.mockRestore();
+      client.clear();
+    }
+  });
+
+  it("masks held task titles inside CloudTrialExhaustedModal dialog portal and shares breadcrumb replay rules", async () => {
+    const recordsTrail = [{ href: "/records" }, { href: "/records/crm/deals" }, {}];
+    expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[0]!)).toBeUndefined();
+    expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[1]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
+    expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[2]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
+    expect(breadcrumbWorkContentClass([{ identifier: "ACME-1" }], { identifier: "ACME-1" })).toBe(ANALYTICS_WORK_CONTENT_CLASS);
+    expect(breadcrumbWorkContentClass([{ href: "/agents" }], { href: "/agents" })).toBeUndefined();
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <CloudTrialExhaustedModal
+              companyId="co-1"
+              status={{
+                state: "exhausted",
+                gateReason: "work_requires_model",
+                trialAgents: [],
+                heldIssues: [{ id: "iss-held", identifier: "ACME-204", title: "Fwd: Globex held trial task" }],
+              } as never}
+              open
+              onOpenChange={() => {}}
+            />
+          </QueryClientProvider>,
+        );
+      });
+      expect(replayLeaks("Fwd: Globex held trial task", document.body)).toEqual({ rendered: true, recorded: false });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
       client.clear();
     }
   });

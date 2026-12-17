@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils";
 import { timeAgo } from "@/lib/timeAgo";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelRow, needsYouCardLabel } from "./NeedsYouCardKit";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 /**
  * Who is asking (PAP-775, UI2): the requester's avatar and name, agent or
@@ -111,7 +111,7 @@ export function NeedsYouTaskLink({ task, short = false, onOpen }: {
   return <button type="button" data-attention-task-link title={task.title ?? undefined} onClick={() => onOpen(href)}
     className={cn("flex min-w-0 items-center gap-1.5 text-left text-(length:--text-compact) leading-5 text-muted-foreground hover:text-foreground", short ? "shrink-0" : "max-w-full")}>
     {task.status ? <StatusIcon status={task.status} size="sm" /> : null}
-    <span className="min-w-0 truncate">{task.identifier ?? "Open task"}{short || !task.title ? null : ` · ${task.title}`}</span>
+    <span className="min-w-0 truncate">{task.identifier ?? "Open task"}{short || !task.title ? null : <> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{task.title}</span></>}</span>
     <ArrowUpRight className="size-4 shrink-0" />
   </button>;
 }

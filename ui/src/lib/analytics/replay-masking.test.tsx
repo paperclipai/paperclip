@@ -83,6 +83,15 @@ const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/artifacts/RichArtifactCards.tsx", content: "<ReactMarkdown" },
   { file: "components/artifacts/RichArtifactCards.tsx", content: "{columns.map(" },
   { file: "components/FileViewerSheet.tsx", content: "{lines.map(" },
+  { file: "components/CommandPalette.tsx", content: "{issue.title}</span>" },
+  { file: "components/CloudTrialExhaustedModal.tsx", content: "{issue.title}</span>" },
+  { file: "components/ExecutionWorkspaceCloseDialog.tsx", content: "{issue.title}</span>" },
+  { file: "components/coordinator/CoordinatorAttentionTasks.tsx", content: "{task.title}</span>" },
+  { file: "components/coordination/ResponsibilityCoordinationView.tsx", content: "{task.title}</span>" },
+  { file: "pages/ApprovalDetail.tsx", content: "{issue.title}</span>" },
+  { file: "pages/AgentDetail.tsx", content: "ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>" },
+  { file: "pages/UserProfile.tsx", content: "{issue.title}</span>" },
+  { file: "pages/OrgChart.tsx", content: "{task.title}</span>" },
 ];
 
 const MASKED_SURFACES: Array<{ file: string; content: string }> = [

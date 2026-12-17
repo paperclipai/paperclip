@@ -27,6 +27,7 @@ vi.mock("@/api/tools", () => ({ toolsApi: { listConnections: (id: string) => moc
 vi.mock("@/api/chatEndpoints", () => ({ chatEndpointsApi: { list: (id: string) => mocks.chatEndpoints(id) } }));
 vi.mock("./product-analytics", () => ({ refreshSessionReplay: () => mocks.refresh() }));
 
+import { AGGREGATOR_PRIORITY, aiProviderPluginSlug } from "@paperclipai/shared";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import {
@@ -173,6 +174,12 @@ describe("connectionCarriesConnectedAccountData", () => {
     expect(connectionCarriesConnectedAccountData(routerConn)).toBe(false);
   });
 
+  it("covers every shared aggregator slug in the built-in gateway table", () => {
+    for (const slug of AGGREGATOR_PRIORITY) {
+      expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: slug } }))).toBe(true);
+    }
+  });
+
   it("leaves reviewed non-gateway catalog connections alone", () => {
     expect(connectionCarriesConnectedAccountData(connection({ config: { sourceTemplateKey: "linear" } }))).toBe(false);
     expect(
@@ -201,6 +208,34 @@ describe("connectionCarriesConnectedAccountData", () => {
           config: {
             aiRouter: { pluginKey: "acme.router" },
             sourceTemplateKey: "ai-router-61636d652e726f75746572",
+          },
+        }),
+      ),
+    ).toBe(false);
+    // Plugin AI-provider model connections do not bring Google or Slack data.
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Acme Custom LLM",
+          config: {
+            sourceTemplateKey: aiProviderPluginSlug("acme.llm"),
+            ai: {
+              provider: "openai",
+              routing: { kind: "plugin", pluginKey: "acme.llm", protocol: "openai_compatible" },
+            },
+          },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      connectionCarriesConnectedAccountData(
+        connection({
+          name: "Acme Custom LLM (routing only)",
+          config: {
+            ai: {
+              provider: "openai",
+              routing: { kind: "plugin", pluginKey: "acme.llm", protocol: "openai_compatible" },
+            },
           },
         }),
       ),

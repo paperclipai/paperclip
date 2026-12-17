@@ -370,7 +370,6 @@ const RecordBoardCard = memo(function RecordBoardCard({
           : settings.cardSize === "large"
             ? "space-y-2.5 p-3.5"
             : "space-y-2 p-2.5",
-        ANALYTICS_WORK_CONTENT_CLASS,
       )}
     >
       {coverAttachment ? <BoardCardMediaCover attachment={coverAttachment} /> : null}

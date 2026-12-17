@@ -623,7 +623,7 @@ export function RecordDocumentSection({
     return (
       <section
         aria-label="Record notes editor"
-        className={cn("space-y-3", ANALYTICS_WORK_CONTENT_CLASS)}
+        className="space-y-3"
         onKeyDown={(event) => {
           if (event.key === "Escape" && draftBody === savedBody) {
             event.preventDefault();
@@ -736,7 +736,7 @@ export function RecordDocumentSection({
     const latestRevNumber = document?.latestRevisionNumber ?? 0;
     const isEmptyNotes = !savedBody.trim() && inlineMediaAttachments.length === 0;
     return (
-      <section aria-label="Record notes" className={cn("group/doc space-y-3", ANALYTICS_WORK_CONTENT_CLASS)}>
+      <section aria-label="Record notes" className="group/doc space-y-3">
         {!readOnly || canShowHistory ? (
           <div className="flex items-center justify-end gap-1">
             {canShowHistory && companyId ? (

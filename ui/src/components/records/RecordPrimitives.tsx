@@ -114,7 +114,6 @@ export function RecordOptionBadge({
       className={cn(
         "status-chip inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium leading-none whitespace-nowrap shrink-0",
         option.group === "cancelled" && "line-through",
-        ANALYTICS_WORK_CONTENT_CLASS,
         className,
       )}
       style={recordOptionChipStyle(option)}

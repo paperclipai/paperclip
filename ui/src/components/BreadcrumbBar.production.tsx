@@ -13,7 +13,7 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import { Fragment, useMemo } from "react";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { breadcrumbWorkContentClass } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
@@ -96,7 +96,7 @@ export function BreadcrumbBar() {
                 <span className="flex shrink-0 items-center">{breadcrumbs[0].leading}</span>
               )}
               <CrumbIdentifier identifier={breadcrumbs[0].identifier} />
-              <span className={cn("truncate", Boolean(breadcrumbs[0].identifier) && ANALYTICS_WORK_CONTENT_CLASS)}>{breadcrumbs[0].label}</span>
+              <span className={cn("truncate", breadcrumbWorkContentClass(breadcrumbs, breadcrumbs[0]))}>{breadcrumbs[0].label}</span>
             </h1>
           ) : (
             <h1 className="text-sm font-semibold uppercase tracking-wider truncate">
@@ -118,10 +118,7 @@ export function BreadcrumbBar() {
           <BreadcrumbList className="flex-nowrap">
             {breadcrumbs.map((crumb, i) => {
               const isLast = i === breadcrumbs.length - 1;
-              const isRecordsTrail = breadcrumbs[0]?.href === "/records";
-              const workClass = Boolean(crumb.identifier) || (isRecordsTrail && crumb.href !== "/records")
-                ? ANALYTICS_WORK_CONTENT_CLASS
-                : undefined;
+              const workClass = breadcrumbWorkContentClass(breadcrumbs, crumb);
               return (
                 <Fragment key={i}>
                   {i > 0 && <BreadcrumbSeparator />}

@@ -17,7 +17,7 @@ import {
 import { Fragment, useMemo, type ReactNode } from "react";
 import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_WORK_CONTENT_CLASS, breadcrumbWorkContentClass } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 
@@ -139,7 +139,6 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
 
   const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
   const isTaskTrail = Boolean(currentCrumb.identifier);
-  const isRecordsTrail = breadcrumbs[0]?.href === "/records";
   const mobileBaseBreadcrumbs = isMobile && isTaskTrail && breadcrumbs.length > 1 ? breadcrumbs.slice(1) : breadcrumbs;
   const visibleBreadcrumbs = isMobile && mobileBaseBreadcrumbs.length > 2
     ? mobileBaseBreadcrumbs.slice(-2)
@@ -168,8 +167,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
           {visibleBreadcrumbs.map((crumb, i) => {
             const isLast = i === visibleBreadcrumbs.length - 1;
             const isTask = isTaskTrail && (isMobile || i > 0 || visibleBreadcrumbs.length === 1);
-            const isWorkCrumb = isTask || Boolean(crumb.identifier) || (isRecordsTrail && crumb.href !== "/records");
-            const workClass = isWorkCrumb ? ANALYTICS_WORK_CONTENT_CLASS : undefined;
+            const workClass = breadcrumbWorkContentClass(breadcrumbs, crumb, { isTask });
             const pinnedIdentifier = (taskDetailLayout || isMobile) && isLast && Boolean(crumb.identifier);
             const label = isTask ? taskTitleLabel(crumb.label) : crumb.label;
             const accessibleLabel = [crumb.label, crumb.identifier].filter(Boolean).join(" ");
@@ -255,7 +253,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                 <span className="flex shrink-0 items-center self-center">{breadcrumbs[0].leading}</span>
               )}
               <CrumbIdentifier identifier={breadcrumbs[0].identifier} />
-              <span className={cn("truncate", Boolean(breadcrumbs[0].identifier) && ANALYTICS_WORK_CONTENT_CLASS)} title={breadcrumbs[0].label}>{isTaskTrail ? taskTitleLabel(breadcrumbs[0].label) : breadcrumbs[0].label}</span>
+              <span className={cn("truncate", breadcrumbWorkContentClass(breadcrumbs, breadcrumbs[0], { isTask: isTaskTrail }))} title={breadcrumbs[0].label}>{isTaskTrail ? taskTitleLabel(breadcrumbs[0].label) : breadcrumbs[0].label}</span>
             </h1>
           ) : (
             <h1 className={uiStyle("text-sm font-semibold uppercase tracking-wider truncate", "text-section font-semibold tracking-title truncate")}>

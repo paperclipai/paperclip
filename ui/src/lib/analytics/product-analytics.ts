@@ -31,6 +31,12 @@ import {
   redactAnalyticsUrl,
 } from "./privacy";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import {
+  REFRESH_SESSION_REPLAY_EVENT,
+  notifyPluginSessionReplayRefresh,
+} from "./plugin-replay-bridge";
+
+export { REFRESH_SESSION_REPLAY_EVENT };
 
 export type FeatureFlagValue = boolean | string;
 
@@ -180,7 +186,9 @@ export function buildPostHogInitOptions(
   return {
     api_host: config.apiHost,
     ...(config.uiHost ? { ui_host: config.uiHost } : {}),
-    // Browser storage only: never set non-HttpOnly JavaScript cookies.
+    // Browser storage only: never set non-HttpOnly JavaScript cookies. Cookie
+    // flags stay explicitly hardened as defense in depth if a future SDK path
+    // ever consults cookie options.
     persistence: "localStorage",
     cross_subdomain_cookie: false,
     secure_cookie: true,
@@ -456,22 +464,13 @@ export function startProductAnalytics(
 }
 
 /**
- * Window event dispatched when `ReplayWorkContentVisibility` requests a fresh
- * session-replay snapshot, so an external analytics plugin can restart its
- * recorder even when Core `product-analytics` is inactive.
- */
-export const REFRESH_SESSION_REPLAY_EVENT = "paperclip:refresh-session-replay";
-
-/**
  * Record the page again from a fresh snapshot. rrweb decides masking when it
  * records a node, so text recorded masked stays masked until it re-renders.
  * `ReplayWorkContentVisibility` calls this when work content becomes visible.
  * It does nothing when replay is off or not loaded yet.
  */
 export function refreshSessionReplay(): void {
-  if (typeof window !== "undefined" && typeof CustomEvent === "function") {
-    window.dispatchEvent(new CustomEvent(REFRESH_SESSION_REPLAY_EVENT));
-  }
+  notifyPluginSessionReplayRefresh();
   const current = state;
   if (!current?.client || !current.config.replayEnabled) return;
   current.client.stopSessionRecording?.();
