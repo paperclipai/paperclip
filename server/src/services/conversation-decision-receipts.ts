@@ -23,7 +23,7 @@ export function conversationDecisionReceiptsService(db: Db) {
   async function source(
     companyId: string,
     conversationId: string,
-    options: { actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation },
+    options: { actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation; readable?: SQL },
   ): Promise<AuthorizedConversation> {
     if (
       options.conversation &&
@@ -34,16 +34,16 @@ export function conversationDecisionReceiptsService(db: Db) {
     ) {
       return options.conversation;
     }
-    const readable = await issueReadSqlCondition(db, options.actor);
+    const readable = options.readable ?? await issueReadSqlCondition(db, options.actor);
     const [conversation] = await db.select().from(issues).where(and(eq(issues.id, conversationId), eq(issues.companyId, companyId),
       isNotNull(issues.conversationAgentId), eq(issues.conversationUserId, options.userId), readable));
     if (!conversation) throw notFound("Conversation not found");
     return conversation;
   }
   async function taskScopes(companyId: string, conversation: AuthorizedConversation, options: {
-    actor: AuthorizationActor; userId: string; extraIssueCondition?: SQL; includeDirect?: boolean;
+    actor: AuthorizationActor; userId: string; extraIssueCondition?: SQL; includeDirect?: boolean; readable?: SQL;
   }) {
-    const readable = await issueReadSqlCondition(db, options.actor);
+    const readable = options.readable ?? await issueReadSqlCondition(db, options.actor);
     const includeDirect = options.includeDirect ?? true;
     const conversationIssue = alias(issues, "conversation_issue");
     const [handoffTasks, directTasks] = await Promise.all([
@@ -83,7 +83,8 @@ export function conversationDecisionReceiptsService(db: Db) {
     async listPendingQuestions(companyId: string, conversationId: string, options: {
       actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation;
     }): Promise<AttentionItem[]> {
-      const conversation = await source(companyId, conversationId, options);
+      const readable = await issueReadSqlCondition(db, options.actor);
+      const conversation = await source(companyId, conversationId, { ...options, readable });
       // Filter candidate tasks in SQL to those with at least one pending
       // ask_user_questions interaction so historical tasks without open
       // questions are never fetched or hydrated. Qualify the outer issues.id
@@ -93,6 +94,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       const hasPendingQuestion = sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${outerIssueId} and ${inArray(issueThreadInteractions.status, [...PENDING_INTERACTION_STATUSES])} and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`;
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {
         ...options,
+        readable,
         extraIssueCondition: hasPendingQuestion,
       });
       // The conversation already renders its own forms in the transcript.
@@ -105,7 +107,8 @@ export function conversationDecisionReceiptsService(db: Db) {
     async listCreatedTasks(companyId: string, conversationId: string, options: {
       actor: AuthorizationActor; userId: string; cursor?: string; limit?: number; conversation?: AuthorizedConversation;
     }): Promise<ConversationTaskHandoffPage> {
-      const conversation = await source(companyId, conversationId, options);
+      const readable = await issueReadSqlCondition(db, options.actor);
+      const conversation = await source(companyId, conversationId, { ...options, readable });
       const limit = Math.max(1, Math.min(options.limit ?? 40, 100));
       let cursor: { at: string; id: string } | null = null;
       if (options.cursor) {
@@ -116,7 +119,6 @@ export function conversationDecisionReceiptsService(db: Db) {
           cursor = value;
         } catch { throw badRequest("Invalid chat handoff cursor"); }
       }
-      const readable = await issueReadSqlCondition(db, options.actor);
       const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
         status: issues.status, createdAt: chatTaskHandoffs.createdAt, sourceRunId: issues.originRunId,
         createdAtCursor: sql<string>`${chatTaskHandoffs.createdAt}::text`,
@@ -149,11 +151,12 @@ export function conversationDecisionReceiptsService(db: Db) {
       userId: string;
       conversation?: AuthorizedConversation;
     } & Pick<DecisionHistoryQuery, "cursor" | "limit">): Promise<DecisionHistoryPage> {
-      const conversation = await source(companyId, conversationId, options);
+      const readable = await issueReadSqlCondition(db, options.actor);
+      const conversation = await source(companyId, conversationId, { ...options, readable });
       const canHaveDirectHistory =
         Boolean(conversation.conversationBoundaryCommentId) || conversation.conversationSessionGeneration === 0;
       const [{ handoffIds, directIds }, [boundary]] = await Promise.all([
-        taskScopes(companyId, conversation, { ...options, includeDirect: canHaveDirectHistory }),
+        taskScopes(companyId, conversation, { ...options, readable, includeDirect: canHaveDirectHistory }),
         conversation.conversationBoundaryCommentId
           ? db.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
               eq(issueComments.id, conversation.conversationBoundaryCommentId), eq(issueComments.companyId, companyId),

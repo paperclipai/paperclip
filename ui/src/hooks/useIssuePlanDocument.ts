@@ -1,15 +1,18 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { Issue, IssueDocument, IssueDocumentSummary } from "@paperclipai/shared";
+import { isUuidLike, type Issue, type IssueDocument, type IssueDocumentSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import {
+  collectKnownBootstrapAliases,
+  resolveCanonicalIssueId,
+} from "@/lib/issue-alias-cache";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
 const PLAN_DOCUMENT_STALE_TIME_MS = 30_000;
 const MAX_CACHED_ISSUE_ALIASES = 512;
-const ISSUE_DETAIL_QUERY_PREFIX = queryKeys.issues.detail("").slice(0, -1);
 
 const knownIssueAliasesByClient = new WeakMap<QueryClient, Map<string, string>>();
 
@@ -45,11 +48,51 @@ function readIssueRefs(value: unknown): { id?: string; identifier?: string } | n
 }
 
 /**
+ * Resolve `issueId` to its canonical UUID when known in cache (`issues.detail`,
+ * `agent-chat`, or `agent-chats`) while avoiding any cache scan when a direct
+ * `issues.detail` entry is already cached or in flight.
+ */
+function resolvePlanIssueId(
+  queryClient: QueryClient,
+  issueId: string | null | undefined,
+): string | null {
+  if (!issueId) return null;
+  const trimmed = issueId.trim();
+  if (!trimmed) return null;
+  if (isUuidLike(trimmed) || trimmed.startsWith("chat:")) return trimmed;
+
+  const cachedAlias = knownIssueAliasesByClient.get(queryClient)?.get(trimmed);
+  if (cachedAlias && isUuidLike(cachedAlias)) return cachedAlias;
+
+  let hasDirectInFlight = false;
+  for (const key of [
+    queryKeys.issues.detail(trimmed),
+    [...queryKeys.issues.detail(trimmed), "core"],
+  ]) {
+    const state = queryClient.getQueryState(key);
+    if (!state) continue;
+    const parsed = readIssueRefs(state.data);
+    if (parsed?.id && isUuidLike(parsed.id)) {
+      recordIssueAlias(queryClient, parsed.id, parsed.identifier);
+      return parsed.id;
+    }
+    if (state.fetchStatus === "fetching") hasDirectInFlight = true;
+  }
+  if (hasDirectInFlight) return trimmed;
+
+  const resolved = resolveCanonicalIssueId(queryClient, trimmed);
+  if (resolved && resolved !== trimmed) {
+    recordIssueAlias(queryClient, resolved, trimmed);
+  }
+  return resolved;
+}
+
+/**
  * Collect the issue's known refs (id and identifier). Direct O(1) cache key
  * and per-client alias lookups run first so hot renders and cache notifications
  * with many cached issues never repeat full-cache scans. When a caller passes a
- * UUID while detail is cached only under the issue identifier (or vice versa),
- * a one-time fallback scans cached detail entries and memoizes the alias pair.
+ * UUID while detail is cached only under the issue identifier (or via
+ * `agent-chat` / `agent-chats`), the shared O(1) alias index resolves the pair.
  */
 function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string> {
   const refs = new Set<string>([issueId]);
@@ -79,15 +122,24 @@ function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string
     }
   }
   if (!hasDirectMatch) {
-    for (const query of queryClient.getQueryCache().findAll({ queryKey: ISSUE_DETAIL_QUERY_PREFIX })) {
-      const parsed = readIssueRefs(query.state.data);
-      if (!parsed || (parsed.id !== issueId && parsed.identifier !== issueId)) continue;
-      if (parsed.id) refs.add(parsed.id);
-      if (parsed.identifier) refs.add(parsed.identifier);
-      recordIssueAlias(queryClient, parsed.id, parsed.identifier);
+    const aliases = collectKnownBootstrapAliases(queryClient, issueId, []);
+    for (const alias of aliases) {
+      refs.add(alias);
+      if (alias !== issueId) recordIssueAlias(queryClient, issueId, alias);
     }
   }
   return refs;
+}
+
+function isFreshLiveQuery(queryClient: QueryClient, key: readonly unknown[], now: number): boolean {
+  const state = queryClient.getQueryState(key);
+  return Boolean(
+    state &&
+    state.data !== undefined &&
+    !state.isInvalidated &&
+    !isRestoredSavedRead(queryClient, key) &&
+    now - state.dataUpdatedAt < PLAN_DOCUMENT_STALE_TIME_MS,
+  );
 }
 
 function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): boolean {
@@ -123,17 +175,6 @@ function hasLiveKnownMissingPlan(
   if (planState?.data !== undefined && !isRestoredSavedRead(queryClient, planKey)) return false;
 
   const now = Date.now();
-  const isFreshLiveRead = (key: readonly unknown[]) => {
-    const state = queryClient.getQueryState(key);
-    return Boolean(
-      state &&
-      state.data !== undefined &&
-      !state.isInvalidated &&
-      !isRestoredSavedRead(queryClient, key) &&
-      now - state.dataUpdatedAt < PLAN_DOCUMENT_STALE_TIME_MS,
-    );
-  };
-
   let sawFreshAbsence = false;
   const refs = collectIssueRefs(queryClient, issueId);
 
@@ -142,7 +183,7 @@ function hasLiveKnownMissingPlan(
       queryKeys.issues.documents(ref),
       [...queryKeys.issues.documents(ref), "list"],
     ]) {
-      if (!isFreshLiveRead(docsKey)) continue;
+      if (!isFreshLiveQuery(queryClient, docsKey, now)) continue;
       const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
       if (!Array.isArray(docs)) continue;
       if (docs.some((doc) => doc.key === "plan")) return false;
@@ -153,7 +194,7 @@ function hasLiveKnownMissingPlan(
       queryKeys.issues.detail(ref),
       [...queryKeys.issues.detail(ref), "core"],
     ]) {
-      if (!isFreshLiveRead(detailKey)) continue;
+      if (!isFreshLiveQuery(queryClient, detailKey, now)) continue;
       const cached = queryClient.getQueryData<
         Pick<Issue, "documentSummaries" | "planDocument">
       >(detailKey);
@@ -177,8 +218,9 @@ function hasLiveKnownMissingPlan(
  */
 export function useIssuePlanDocument(issueId: string | null | undefined) {
   const queryClient = useQueryClient();
-  const queryKey = [...queryKeys.issues.documents(issueId ?? ""), "plan"];
-  const baseEnabled = Boolean(issueId) && !issueId?.startsWith("chat:");
+  const canonicalIssueId = resolvePlanIssueId(queryClient, issueId);
+  const queryKey = [...queryKeys.issues.documents(canonicalIssueId ?? ""), "plan"];
+  const baseEnabled = Boolean(canonicalIssueId) && !canonicalIssueId?.startsWith("chat:");
   const planState = baseEnabled ? queryClient.getQueryState(queryKey) : undefined;
   const shouldDeferWhileMetadataFetching =
     baseEnabled &&
@@ -194,7 +236,10 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
   );
   const isWaitingForMetadata = useSyncExternalStore(
     subscribe,
-    () => (shouldDeferWhileMetadataFetching && issueId ? hasFetchingIssueMetadata(queryClient, issueId) : false),
+    () =>
+      shouldDeferWhileMetadataFetching && canonicalIssueId
+        ? hasFetchingIssueMetadata(queryClient, canonicalIssueId)
+        : false,
     () => false,
   );
 
@@ -202,11 +247,12 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
     queryKey,
     enabled: baseEnabled && !isWaitingForMetadata,
     staleTime: PLAN_DOCUMENT_STALE_TIME_MS,
-    queryFn: () =>
+    refetchOnWindowFocus: false,
+    queryFn: ({ signal }) =>
       readFromIssueChatBootstrap(
         queryClient,
         queryKey,
-        issueId!,
+        canonicalIssueId!,
         (item) => {
           if (item.issue.planDocument !== undefined) return item.issue.planDocument;
           if (
@@ -218,14 +264,15 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
           return undefined;
         },
         async () => {
-          if (hasLiveKnownMissingPlan(queryClient, issueId!, queryKey)) return null;
+          if (hasLiveKnownMissingPlan(queryClient, canonicalIssueId!, queryKey)) return null;
           try {
-            return await issuesApi.getDocument(issueId!, "plan");
+            return await issuesApi.getDocument(canonicalIssueId!, "plan");
           } catch (error) {
             if (error instanceof ApiError && error.status === 404) return null;
             throw error;
           }
         },
+        { signal },
       ),
   });
 
