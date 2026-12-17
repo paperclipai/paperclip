@@ -142,6 +142,24 @@ describe("OpenCode MCP bridge", () => {
     });
   });
 
+  it.each([[], ["paperclip_finish"], ["paperclip_block"], ["paperclip_finish", "paperclip_block"]])("offers exactly the completion tools in a complete catalog: %j", async (...names) => {
+    const bridge = await startOpenCodeMcpBridge({ secret: "session-secret", addCompletionTools: false, handler: vi.fn(),
+      tools: ["documents.read", ...names].map(name => ({ name, inputSchema: { type: "object" } })) });
+    bridges.push(bridge);
+    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as { result: { tools: Array<{ name: string }> } };
+    expect(listed.result.tools.map(tool => tool.name)).toEqual(["documents.read", ...names]);
+  });
+
+  it("neither offers nor runs the completion tools when the controller did not authorize them", async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const bridge = await startOpenCodeMcpBridge({ secret: "session-secret", tools: [], addCompletionTools: false, handler });
+    bridges.push(bridge);
+    expect(await (await rpc(bridge, { id: 1, method: "tools/list" })).json()).toMatchObject({ result: { tools: [] } });
+    const called = await rpc(bridge, { id: 2, method: "tools/call", params: { name: "paperclip_finish", arguments: {} } });
+    expect(await called.json()).toMatchObject({ result: { isError: true, content: [{ text: "Unsupported tool." }] } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it("advertises slimmer schemas for caller-supplied terminal tools and request_human_input while preserving full call validation", async () => {
     const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../../semantic-tools/catalog.js");
     const rhi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "request_human_input")!;

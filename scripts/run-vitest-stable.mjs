@@ -9,8 +9,10 @@ import { invocationEnv } from "./ci-profile/record.mjs";
 import { vitestRetryArgs } from "./ci/vitest-retry.mjs";
 import {
   PR_WORKFLOW_NAME,
+  affectedNightlySuites,
   isNightlyExclusionEnabled,
   loadNightlyOnlySuites,
+  parseChangedFilesFromEnv,
   resolveNightlyOnlySuitesPath,
 } from "./ci/nightly-only-suites.mjs";
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
@@ -136,6 +138,7 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/plugin-runner-eviction-codex-abrupt.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
+  "server/src/services/native-runtime/plugin-runner-warm-to-per-turn.integration.test.ts",
 ];
 // Both callers of pr-trusted.yml run the native suites in dedicated Runner
 // lanes that restore the Rust cache. Reusable workflows inherit the caller's
@@ -152,7 +155,17 @@ try {
   fail(error.message);
 }
 const nightlyExclusionActive = isNightlyExclusionEnabled();
-const activeNightlyOnlySuites = nightlyExclusionActive ? allNightlyOnlySuites : new Set();
+const changedFilesForNightlyRetention = nightlyExclusionActive ? parseChangedFilesFromEnv() : [];
+const retainedNightlyOnlySuites = nightlyExclusionActive
+  ? affectedNightlySuites({
+      repoRoot,
+      nightlySuites: allNightlyOnlySuites,
+      changedFiles: changedFilesForNightlyRetention,
+    })
+  : new Set();
+const activeNightlyOnlySuites = nightlyExclusionActive
+  ? new Set([...allNightlyOnlySuites].filter((suite) => !retainedNightlyOnlySuites.has(suite)))
+  : new Set();
 
 function activeNativeRunnerSuites() {
   return nativeRunnerSuites.filter((file) => !activeNightlyOnlySuites.has(file));
@@ -810,8 +823,9 @@ const selectionProjects =
     : options.group === generalWorkspacesAGroupName ? generalWorkspacesAProjects
       : options.group === generalWorkspacesBGroupName ? generalWorkspacesBProjects
         : options.group === generalWorkspacesCGroupName ? generalWorkspacesCProjects : [];
-const selection = process.env.PAPERCLIP_CI_TEST_SELECTION
-  ? selectedShard(loadSelection(), options, selectionProjects) : null;
+const selectionManifest = process.env.PAPERCLIP_CI_TEST_SELECTION ? loadSelection() : null;
+const selection = selectionManifest
+  ? selectedShard(selectionManifest, options, selectionProjects) : null;
 if (selection?.["@paperclipai/server"]) {
   const owned = new Set(
     options.mode === serializedModeName
@@ -824,9 +838,10 @@ if (selection?.["@paperclipai/server"]) {
     if (!owned.has(file)) fail(`Selected test belongs to another server lane: ${file}`);
   }
 }
+const manifestRetainedNightlySuites = new Set(selectionManifest?.retainedNightlySuites ?? []);
 if (selection && activeNightlyOnlySuites.size > 0) {
   for (const [project, files] of Object.entries(selection)) {
-    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file));
+    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file) || manifestRetainedNightlySuites.has(file));
   }
 }
 if (selection && options.dryRun) {

@@ -1,4 +1,6 @@
+import { SERVER_ENVIRONMENT_MARKER_KEY } from "./remote-command-environment.js";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { assertHostProcessAllowed } from "./host-process-policy.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
@@ -2816,7 +2818,7 @@ function renderPaperclipWakePromptBody(
         "[issue description truncated; fetch the issue for the full brief]",
       );
     }
-  } else if (issueDescription !== null && resumeOmitsIssueDescription) {
+  } else if (issueDescription !== null && resumeOmitsIssueDescription && !externalChatReaderTurn) {
     lines.push(
       "- issue description: omitted from this resume delta; fetch the issue if you need the latest brief",
     );
@@ -3469,7 +3471,8 @@ export function buildInvocationEnvForLogs(
       redactCommandTextForLogs(resolvedCommand);
   }
 
-  for (const key of ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "PAPERCLIP_OBSERVABILITY_CODEX_CONFIG"]) {
+  for (const key of ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "PAPERCLIP_OBSERVABILITY_CODEX_CONFIG",
+    "OPENCODE_CONFIG_CONTENT", "ANTHROPIC_CUSTOM_HEADERS"]) {
     if (key in merged) merged[key] = "[REDACTED]";
   }
   return redactEnvForLogs(merged);
@@ -5013,8 +5016,10 @@ export async function runChildProcess(
     stdin?: string;
     remoteExecution?: RemoteExecutionSpec | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
+    paperclipOwnedCommand?: boolean;
   },
 ): Promise<RunProcessResult> {
+  if (!opts.remoteExecution && !opts.paperclipOwnedCommand) await assertHostProcessAllowed();
   const onLogError =
     opts.onLogError ??
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
@@ -5054,6 +5059,7 @@ export async function runChildProcess(
     for (const key of SERVICE_MANAGER_VARS) {
       delete rawMerged[key];
     }
+    delete rawMerged[SERVER_ENVIRONMENT_MARKER_KEY];
 
     const mergedEnv = ensurePathInEnv(rawMerged);
     if (opts.localProcessSandbox?.homeDir) {

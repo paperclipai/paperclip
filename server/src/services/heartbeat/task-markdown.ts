@@ -104,6 +104,7 @@ export function buildPaperclipTaskMarkdown(input: {
   // Experimental dashboard conversation (enableResponsibilities): the
   // standing instructions for the agent drafting or changing a person's Dashboard.
   responsibilityDashboardGuidance?: string | null;
+  responsibilityStandardsGuidance?: string | null;
   // false builds the compact variant used for resume deltas, where the session
   // already received the description with the assignment.
   includeDescription?: boolean;
@@ -274,7 +275,7 @@ export function buildPaperclipTaskMarkdown(input: {
         "",
         "Task clarification directive:",
         "A task may begin with only a description. Inspect the available task description, plan, conversation, prior answers, and relevant references before asking for more context. If the outcome and success criteria are clear enough to act, proceed without a setup checklist or ritual questions. Do not invent material user intent or success criteria that the available context does not establish.",
-        'When a missing decision materially changes the outcome, scope, or what counts as success, ask one focused question at a time in this task using request_human_input with interactionKind: "questions", payload.questions, resolverPolicy: "human_only", continuationPolicy: "wake_assignee", a concise title and prompt, and a stable idempotencyKey. This creates an ask_user_questions card here; do not send the user to a separate chat or create a replacement task. Offer useful choices or a recommended default when appropriate, while letting the user supply their own answer.',
+        'When a missing decision materially changes the outcome, scope, or what counts as success, ask one focused question at a time in this task using request_human_input with interactionKind: "questions", payload.questions, continuationPolicy: "wake_assignee", a concise title and prompt, and a stable idempotencyKey (omit resolverPolicy). This creates an ask_user_questions card here; do not send the user to a separate chat or create a replacement task. Offer useful choices or a recommended default when appropriate, while letting the user supply their own answer.',
         "Reuse an existing relevant pending question instead of creating another. Follow the task question guidance above for answered, historical, or dismissed requests. Continue independent work, but wait for the missing answer before dependent work; an unanswered question is not consent to your proposed default. When the answer arrives, incorporate it into this task and continue without asking for the same information again.",
       );
     }
@@ -295,6 +296,9 @@ export function buildPaperclipTaskMarkdown(input: {
     }
     if (input.responsibilityDashboardGuidance) {
       lines.push("", "Dashboard conversation:", input.responsibilityDashboardGuidance);
+    }
+    if (input.responsibilityStandardsGuidance) {
+      lines.push("", "Responsibility standards:", input.responsibilityStandardsGuidance);
     }
     if (input.nativeRunner && (input.coordinatorWorkspace || requiredQualityReview(issue.executionPolicy))) {
       lines.push("", "Requested quality review:", REQUIRED_QUALITY_REVIEW_GUIDANCE);

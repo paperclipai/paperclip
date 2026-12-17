@@ -3072,6 +3072,32 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(note).toBeTruthy();
   });
 
+  it.each([
+    [".claude/settings.local.json", "settings.local.json", "outside"], [".claude", "", "outside"],
+    [".claude/settings.local.json", "settings.local.json", "inside"], [".claude", "", "inside"], [".claude", "", "at the top of"],
+  ])("handles Claude settings when %s is a link (target %s, %s the workspace)", async (link, target, place) => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    const folder = place === "outside" ? path.join(root, "outside") : place === "inside" ? path.join(cwd, "shared") : cwd;
+    const contents = JSON.stringify({ theme: "MADE-UP", permissions: { defaultMode: "dontAsk" } });
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, "settings.local.json"), contents);
+    await fs.mkdir(path.dirname(path.join(cwd, link)), { recursive: true });
+    await fs.symlink(path.join(folder, target), path.join(cwd, link));
+
+    const { result, logs } = await runExecutor({ agent: "claude", stateDir: path.join(root, "state"), cwd }, { context: { paperclipWorkspace: { cwd } } });
+
+    expect(result.exitCode).toBe(0);
+    if (place === "outside") {
+      expect(await fs.readdir(folder)).toEqual(["settings.local.json"]);
+      expect(await fs.readFile(path.join(folder, "settings.local.json"), "utf8")).toBe(contents);
+    }
+    if (place === "outside" && link === ".claude") return expect(logs.map(({ text }) => text).join("")).toContain(".claude is a link that points outside the workspace");
+    const settings = JSON.parse(await fs.readFile(path.join(cwd, ".claude/settings.local.json"), "utf8"));
+    expect(settings.permissions.defaultMode).toBe("default");
+    expect(settings.theme).toBe(place === "outside" ? undefined : "MADE-UP");
+  });
+
   it("merges Paperclip allowlist into an existing .claude/settings.local.json without losing user entries", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");

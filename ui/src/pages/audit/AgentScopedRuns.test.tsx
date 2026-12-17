@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { CompactIssue, HeartbeatRun } from "@paperclipai/shared";
+import type { CompactIssue, HeartbeatRun, Issue, IssueSummary } from "@paperclipai/shared";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { issuesApi } from "@/api/issues";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentScopedRuns } from "./AgentScopedRuns";
 
 vi.mock("@/lib/router", () => ({
@@ -13,7 +14,9 @@ vi.mock("@/lib/router", () => ({
 }));
 vi.mock("@/api/issues", () => ({ issuesApi: { listCompact: vi.fn() } }));
 
-beforeEach(() => vi.mocked(issuesApi.listCompact).mockReset());
+beforeEach(() => {
+  vi.mocked(issuesApi.listCompact).mockReset();
+});
 
 const companyId = "company";
 const startedAt = new Date("2026-12-10T10:00:00Z");
@@ -41,13 +44,22 @@ afterEach(async () => {
   cleanup = undefined;
 });
 
-async function renderRuns(runs: HeartbeatRun[]) {
+async function renderRuns(runs: HeartbeatRun[], seedCache?: (queryClient: QueryClient) => void) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  seedCache?.(queryClient);
   const container = document.createElement("div");
   const root = createRoot(container);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let unmounted = false;
+  const unmount = async () => {
+    if (unmounted) return;
+    unmounted = true;
+    await act(async () => {
+      root.unmount();
+    });
+  };
   cleanup = async () => {
-    await act(async () => root.unmount());
+    await unmount();
     queryClient.clear();
     vi.unstubAllGlobals();
   };
@@ -55,7 +67,7 @@ async function renderRuns(runs: HeartbeatRun[]) {
     root.render(<QueryClientProvider client={queryClient}><AgentScopedRuns companyId={companyId} runs={runs} /></QueryClientProvider>);
   });
   await render();
-  return { container, render };
+  return { container, render, unmount, queryClient };
 }
 
 async function waitForRow(container: HTMLElement, index: number, title: string) {
@@ -181,4 +193,220 @@ it("keeps tasks from the successful batch visible and retries the failed batch",
   expect(fetchTasks).toHaveBeenLastCalledWith(companyId, expect.objectContaining({
     ids: [readableTasks[100].id],
   }), expect.anything());
+});
+
+it("seeds task titles and routine links immediately from cached company queries without flashing Loading task and aborts in-flight listCompact on unmount", async () => {
+  const listCachedId = "11111111-1111-4111-8111-111111111111";
+  const detailCachedId = "22222222-2222-4222-8222-222222222222";
+  const coreUuidCachedId = "25252525-2525-4252-8252-252525252525";
+  const coreIdentifierCachedId = "26262626-2626-4262-8262-262626262626";
+  const summaryCachedId = "33333333-3333-4333-8333-333333333333";
+  const foreignCachedId = "44444444-4444-4444-8444-444444444444";
+
+  let capturedSignal: AbortSignal | undefined;
+  vi.mocked(issuesApi.listCompact).mockImplementation((_companyId, _filters, options) => {
+    capturedSignal = options?.signal;
+    return new Promise<CompactIssue[]>((_resolve, reject) => {
+      options?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      }, { once: true });
+    });
+  });
+
+  const runs = [
+    run("11111111-run", { issueId: listCachedId }),
+    run("22222222-run", { issueId: detailCachedId, triggeredByRoutine: true }),
+    run("25252525-run", { issueId: coreUuidCachedId, triggeredByRoutine: true }),
+    run("26262626-run", { issueId: coreIdentifierCachedId }),
+    run("33333333-run", { issueId: summaryCachedId }),
+    run("44444444-run", { issueId: foreignCachedId }),
+  ];
+
+  const { container, unmount } = await renderRuns(runs, (queryClient) => {
+    queryClient.setQueryData(
+      [...queryKeys.issues.list(companyId), "participant-agent", "agent"],
+      [{
+        id: listCachedId,
+        companyId,
+        identifier: "TASK-10",
+        title: "Cached participant task",
+        status: "in_progress",
+      }] as Partial<Issue>[],
+    );
+    queryClient.setQueryData(
+      queryKeys.issues.detail(detailCachedId),
+      {
+        id: detailCachedId,
+        companyId,
+        identifier: "TASK-20",
+        title: "Cached routine execution",
+        status: "done",
+        originKind: "routine_execution",
+        originId: "routine-nightly",
+      } as Partial<Issue>,
+    );
+    queryClient.setQueryData(
+      [...queryKeys.issues.detail(coreUuidCachedId), "core"],
+      {
+        id: coreUuidCachedId,
+        companyId,
+        identifier: "TASK-25",
+        title: "Cached core routine task",
+        status: "in_progress",
+        originKind: "routine_execution",
+        originId: "routine-core",
+      } as Partial<Issue>,
+    );
+    queryClient.setQueryData(
+      [...queryKeys.issues.detail("TASK-26"), "core"],
+      {
+        id: coreIdentifierCachedId,
+        companyId,
+        identifier: "TASK-26",
+        title: "Cached identifier core task",
+        status: "todo",
+      } as Partial<Issue>,
+    );
+    queryClient.setQueryData(
+      queryKeys.issues.summaryBatch(companyId, null, [summaryCachedId]),
+      [{
+        id: summaryCachedId,
+        companyId,
+        identifier: "TASK-30",
+        title: "Cached summary task",
+        status: "todo",
+      }] as Partial<IssueSummary>[],
+    );
+    // Cross-company detail and core cache entries must never leak into this company's run rows.
+    queryClient.setQueryData(
+      queryKeys.issues.detail(foreignCachedId),
+      {
+        id: foreignCachedId,
+        companyId: "other-company",
+        identifier: "OTHER-99",
+        title: "Foreign company task",
+        status: "todo",
+      } as Partial<Issue>,
+    );
+    queryClient.setQueryData(
+      [...queryKeys.issues.detail(foreignCachedId), "core"],
+      {
+        id: foreignCachedId,
+        companyId: "other-company",
+        identifier: "OTHER-99",
+        title: "Foreign company core task",
+        status: "todo",
+      } as Partial<Issue>,
+    );
+  });
+
+  // Before listCompact resolves, cached company tasks (including core projections) render immediately without "Loading task…".
+  const initialRows = [...container.querySelectorAll("li")];
+  expect(initialRows[0]?.querySelector("p")?.textContent).toBe("Cached participant task");
+  expect(initialRows[0]?.querySelector("a")?.getAttribute("href")).toBe("/issues/TASK-10");
+  expect(initialRows[1]?.querySelector("p")?.textContent).toBe("Cached routine execution");
+  expect([...initialRows[1]!.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toContainEqual([
+    "Automation",
+    "/routines/routine-nightly",
+  ]);
+  expect(initialRows[2]?.querySelector("p")?.textContent).toBe("Cached core routine task");
+  expect([...initialRows[2]!.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toContainEqual([
+    "Automation",
+    "/routines/routine-core",
+  ]);
+  expect(initialRows[3]?.querySelector("p")?.textContent).toBe("Cached identifier core task");
+  expect(initialRows[3]?.querySelector("a")?.getAttribute("href")).toBe("/issues/TASK-26");
+  expect(initialRows[4]?.querySelector("p")?.textContent).toBe("Cached summary task");
+  // Uncached (or foreign-company) task still shows "Loading task…" while in-flight.
+  expect(initialRows[5]?.querySelector("p")?.textContent).toBe("Loading task…");
+  expect(capturedSignal).toBeInstanceOf(AbortSignal);
+  expect(capturedSignal?.aborted).toBe(false);
+
+  // Unmounting (e.g. switching away from the Runs tab) aborts the in-flight listCompact signal.
+  await unmount();
+  expect(capturedSignal?.aborted).toBe(true);
+});
+
+it("seeds 200 pending run rows across 600 cached tasks in multiple queries with bounded linear reads and zero extra work on rerender", async () => {
+  const totalCachedRows = 600;
+  const runCount = 200;
+  let cachedTaskIdReads = 0;
+  let runTaskIdReads = 0;
+
+  const makeCountedCachedTask = (index: number, withOrigin: boolean) => {
+    const base = task(index);
+    const id = base.id;
+    return {
+      companyId,
+      identifier: base.identifier,
+      title: base.title,
+      status: "in_progress",
+      ...(withOrigin ? { originKind: "manual", originId: null } : {}),
+      get id() {
+        if (++cachedTaskIdReads > totalCachedRows * 2) {
+          throw new Error("Cached run task scan exceeded linear work bound");
+        }
+        return id;
+      },
+    };
+  };
+
+  const listQueryA = Array.from({ length: 250 }, (_, i) => makeCountedCachedTask(i, i >= 100));
+  const listQueryB = Array.from({ length: 250 }, (_, i) => makeCountedCachedTask(i + 200, true));
+  const summaryQueryC = Array.from({ length: 100 }, (_, i) => makeCountedCachedTask(i + 450, false));
+
+  const targetIds = Array.from({ length: 150 }, (_, i) => task(i * 3).id);
+  const runs = Array.from({ length: runCount }, (_, index) => {
+    const targetId = targetIds[index % targetIds.length]!;
+    return {
+      ...run(`seeded-run-${index}`, {}),
+      get issueId() {
+        if (++runTaskIdReads > runCount * 2) {
+          throw new Error("Run task ID normalization exceeded linear work bound");
+        }
+        return targetId;
+      },
+    };
+  });
+
+  const batchResolvers: Array<(rows: CompactIssue[]) => void> = [];
+  vi.mocked(issuesApi.listCompact).mockImplementation((_companyId, _filters, options) => (
+    new Promise<CompactIssue[]>((resolve, reject) => {
+      batchResolvers.push(resolve);
+      options?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      }, { once: true });
+    })
+  ));
+
+  const { container, render } = await renderRuns(runs, (queryClient) => {
+    queryClient.setQueryData([...queryKeys.issues.list(companyId), "list-index"], listQueryA);
+    queryClient.setQueryData(
+      [...queryKeys.issues.list(companyId), "participant-agent", "agent"],
+      { pages: [listQueryB.slice(0, 125), { issues: listQueryB.slice(125) }] },
+    );
+    queryClient.setQueryData(queryKeys.issues.summaryBatch(companyId, null, ["batch"]), summaryQueryC);
+  });
+
+  // First render while listCompact batches are still pending: all 200 rows show seeded titles with linear scan cost.
+  const rows = [...container.querySelectorAll("li")];
+  expect(rows).toHaveLength(runCount);
+  for (const [index, row] of rows.entries()) {
+    const expected = task((index % targetIds.length) * 3);
+    expect(row.querySelector("p")?.textContent).toBe(expected.title);
+  }
+  expect(runTaskIdReads).toBe(runCount);
+  expect(cachedTaskIdReads).toBeLessThanOrEqual(totalCachedRows);
+
+  // Unchanged rerender while listCompact is STILL pending must hit memos with 0 extra reads.
+  const readsWhilePending = [runTaskIdReads, cachedTaskIdReads];
+  await render();
+  expect([runTaskIdReads, cachedTaskIdReads]).toEqual(readsWhilePending);
+
+  // Resolving listCompact settles pendingTaskIds to empty and performs 0 additional cached-list reads.
+  await act(async () => {
+    for (const resolve of batchResolvers) resolve([]);
+  });
+  await render();
+  expect(cachedTaskIdReads).toBe(readsWhilePending[1]);
 });

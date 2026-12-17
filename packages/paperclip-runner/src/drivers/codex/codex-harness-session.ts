@@ -1,3 +1,4 @@
+import { watchTurnChanges } from "./codex-turn-changes.js";
 import { readCodexThreadState, readCodexTurnMetadata, readCodexTurnItems } from "./codex-history.js";
 import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.js";
 import { codexRunUsage, codexUsageBaselineForNextRun, observeCodexUsage } from "./codex-usage-baseline.js";
@@ -769,6 +770,7 @@ export class CodexHarnessSession
   async #reconcile(): Promise<Record<string, unknown>> {
     this.assertProtocolIntegrity();
     this.requireCapability("reconciliation");
+    const duringRead = watchTurnChanges(this);
     const snapshot = await this.read();
     const thread = record(snapshot.thread);
     if (text(thread.id) !== this.opened.threadId) {
@@ -816,7 +818,7 @@ export class CodexHarnessSession
       }
     }
     const activeTurns = turns.filter(
-      (turn) => text(turn.status) === "inProgress",
+      (turn) => text(turn.status) === "inProgress" && !duringRead.ended(text(turn.id)),
     );
     const expectedTurnId = this.activeTurnId;
     const unexpectedActive = activeTurns.find(
@@ -835,10 +837,8 @@ export class CodexHarnessSession
     if (unexpectedActive !== undefined && !awaitedProviderTurn && !awaitedWhileWaiting) throw unexpectedActiveTurn();
 
     let reconciledTerminalTurnId: string | null = null;
-    if (expectedTurnId !== null) {
-      const expectedTurn = turns.find(
-        (turn) => text(turn.id) === expectedTurnId,
-      );
+    const expectedTurn = turns.find((turn) => text(turn.id) === expectedTurnId);
+    if (expectedTurnId !== null && (expectedTurn !== undefined || !duringRead.started(expectedTurnId))) {
       if (expectedTurn === undefined && this.result !== null && this.resultTurnId === expectedTurnId) {
         // Provider history can lose a turn whose process was killed before its
         // terminal was flushed. Paperclip already holds the semantic result this
@@ -873,7 +873,7 @@ export class CodexHarnessSession
 
     for (const [turnId, fingerprint] of this.terminalTurns) {
       const reported = turns.find((turn) => text(turn.id) === turnId);
-      if (reported === undefined) continue;
+      if (reported === undefined || (duringRead.ended(turnId) && text(reported.status) === "inProgress")) continue;
       // A turn settled from its held result keeps that outcome when the
       // restored runner later reports the same turn lost on restore.
       const observed = settleRestoreLostTurnWithHeldResult(this, reported, turnId);

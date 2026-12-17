@@ -8,7 +8,7 @@ import { skillPackageStore } from "./skill-package-store.js";
 import { skillPackageRuntime } from "./skill-package-runtime.js";
 import { skillPackageManifest, verifySkillPackageDirectory } from "./skill-package-files.js";
 import { skillFileBytes } from "./skill-snapshot.js";
-import { ensureSkillCacheDirectory, skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "./skill-version-cache.js";
+import { ensureSkillCacheDirectory, publishSkillDirectoryAtomically, skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { runVersionSnapshotFlight } from "./skill-version-retention.js";
 
 export type SkillContentReference = { companyId: string; skillId: string; versionId: string };
@@ -42,14 +42,13 @@ export function skillExecutionContent(db: Db, options: { actor?: AuthorizationAc
             await fs.writeFile(target, skillFileBytes(file), { mode: file.executable ? 0o555 : 0o444 });
           }
           if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Skill delivery verification failed");
-          await fs.rm(directory, { recursive: true, force: true });
-          await fs.rename(staging, directory);
+          await publishSkillDirectoryAtomically(db, staging, directory, () => verifySkillPackageDirectory(directory, manifest.files));
           return directory;
         } finally { await fs.rm(staging, { recursive: true, force: true }); }
       });
       await touchSkillVersionCache(companyId, skillId, versionId);
       return consume(directory);
-    });
+    }, false, "shared");
   }
   return { withVersion, withReadableVersion };
 }

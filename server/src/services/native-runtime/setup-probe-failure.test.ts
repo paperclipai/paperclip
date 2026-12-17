@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { NativeEnvironmentProbeInterruptedError } from "../../vendor/paperclip-runner/index.js";
 import { setupProbeFailure } from "./setup-probe-failure.js";
 
 it.each(["model_unavailable", "authentication", "permission", "quota_exhausted", "rate_limit", "overloaded", "timeout"])(
@@ -15,4 +16,15 @@ it.each(["model_unavailable", "authentication", "permission", "quota_exhausted",
 it("does not infer plan restrictions from arbitrary errors", () => {
   expect(setupProbeFailure(new Error("model_not_found https://private.example")))
     .toMatchObject({ code: "runner_hello_probe_failed" });
+});
+it("calls a test whose Runner ended early interrupted, not a failed account", () => {
+  const check = setupProbeFailure(new NativeEnvironmentProbeInterruptedError(new Error("runnerd exited unexpectedly: private output")));
+  expect(check).toMatchObject({ code: "runner_hello_probe_interrupted", level: "error", retryable: true });
+  expect(JSON.stringify(check)).not.toContain("private output");
+});
+it("keeps a provider's own answer when the Runner ended after it", () => {
+  const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn", category: "authentication",
+    retryability: "requires_action", message: "sign in" };
+  expect(setupProbeFailure(new NativeEnvironmentProbeInterruptedError(Object.assign(new Error("failed"), { providerFailure }))))
+    .toMatchObject({ code: "runner_hello_probe_auth_required" });
 });

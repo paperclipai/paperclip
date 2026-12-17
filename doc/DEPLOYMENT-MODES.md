@@ -78,12 +78,45 @@ Paperclip now treats **bind** as a separate concern from auth:
 
 ## 3. Security Policy
 
+### Board UI Content-Security-Policy
+
+In every mode, the server sends a `Content-Security-Policy` header with the
+board UI's HTML (`server/src/ui-content-security-policy.ts`). Scripts must be
+same-origin files or the page's own inline scripts (by hash); plugin UI modules
+load from `blob:` URLs. `<style>` elements need the per-response nonce, which
+the page publishes in `<meta property="csp-nonce">`. The framing, `base-uri`,
+`object-src` and `form-action` directives are locked down. Images may come from
+any https origin. Network access is limited to the same origin, `wss:` for the
+voice media transport, the public npm registry (adapter versions), and the browser error-reporting endpoint from
+`SENTRY_DSN_FRONTEND`/`SENTRY_DSN`.
+
+Untrusted HTML (HTML previews, MCP app views, announcement animations) renders
+in a sandboxed frame loaded from `/_paperclip/sandboxed-frame`. The frame gets
+that document's own policy as a header, so it does not inherit the board's
+policy.
+
+Operators can change the policy with two variables:
+
+- `PAPERCLIP_UI_CSP_EXTRA_SOURCES` adds sources in policy syntax, for example
+  `connect-src https://api.example.com; img-src https://cdn.example.com`. You
+  can extend `connect-src`, `font-src`, `form-action`, `frame-src`, `img-src`,
+  `media-src`, `script-src`, `style-src` and `worker-src`. Any other directive,
+  any malformed source and any `'unsafe-*'` keyword is ignored with a warning.
+- `PAPERCLIP_UI_CSP_MODE` is `enforce` (the default), `report-only`, or `off`.
+
 ## `local_trusted`
 
 - loopback-only host binding
 - no human login flow
 - optimized for fastest local startup
 - implicit board access belongs to the operator's own local processes. On Linux and macOS, a request that comes from inside an agent run's process tree receives no implicit board access and must authenticate with the run's own credentials. On Linux, a request whose process the server cannot inspect receives implicit board access only when every same-user process that the server cannot inspect has a readable operator parent chain outside any agent run. Requests over IPv4 and IPv6 loopback are covered. If the platform has no process inspection, or `/proc/net/tcp` and `/proc/net/tcp6` cannot be read, the server keeps the previous behavior and logs a warning. Other platforms keep the previous behavior.
+- the process check identifies agent runs by their process tree and run markers. A process that an agent run detaches from its tree and starts with an empty environment carries neither, so on its own the check cannot stop it. Set `PAPERCLIP_LOCAL_OPERATOR_CREDENTIAL=required` to close that gap: implicit board access then also requires the operator credential. The process check still applies. Any value other than `off`, `false`, `0` or `no`, including an empty one, turns the credential on; the server logs a warning for a value it does not recognize.
+  - the operator credential is a key in `secrets/local-operator.key` next to the instance's config file (`<instance>/secrets/local-operator.key` for the standard layout). The server and `paperclipai open` find the same file whether the instance was chosen with `--instance`, `--config` or the environment. The server creates it with owner-only permissions on first use and restores those permissions on an existing key. Agent environments never receive it.
+  - browsers sign in through a one-time link that expires after 10 minutes. `paperclipai onboard`, and any server started with `PAPERCLIP_OPEN_ON_LISTEN=true`, open the board with that link. `paperclipai open` opens a fresh link for the running server, or prints it with `--no-browser`. Use `--instance <id>` or `--config <path>` to pick a named instance. A browser that is not signed in sees a screen that asks the operator to run `paperclipai open`.
+  - the link gives the board page a token through the URL fragment. The page keeps the token in its own origin's storage and sends it as a header on its own requests. A browser cannot set headers on a WebSocket, so the page adds the token as a query parameter to its live-events and plugin sockets only. The server accepts that parameter on socket upgrades only and never passes it to plugin code. Pages served by other local servers cannot read it, even on the same host name.
+  - browsers send cookies to every port on a host, so a cookie never grants board actions. The sign-in also sets an `HttpOnly`, `SameSite=Strict` cookie, named per instance, that only lets the browser read attachments, assets, workspace files and agent instruction files it loads directly, and plugin event streams. Any local server the browser visits can receive that cookie. Its value rotates and stops working within a day, and the board page renews it with its header token.
+  - the CLI and local assistants use a board key. Run `paperclipai auth login`, approve the request in the signed-in browser, and the CLI stores the key.
+  - agent-run code running as the same OS user can still read the operator's files. Run agents with a filesystem sandbox that hides `~/.paperclip/instances/<id>/secrets`, or as a separate OS user, when you need that boundary to hold against a deliberate attempt.
 
 ## `authenticated + private`
 
