@@ -473,8 +473,6 @@ type ContextAccessSource = {
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
-  /** Issue prefix from the latest #boundContext read; every tool call refreshes it before building page links. */
-  #boundCompanyPrefix: string | null | undefined;
   #scriptAbortController = new AbortController();
   close() {
     this.#fullContextSnapshot = null;
@@ -912,7 +910,7 @@ export class PaperclipRunnerToolAuthority {
         // read-only options; the shared client still enforces GET-only export.
         return apiToolResult(await this.#callApi(call.callId, { ...input, saveResponse: true } as RunnerApiCall, bound));
       }
-      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input), bound)));
+      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input), bound), bound.companyPrefix));
     }
     if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || isConnectorTool(call.tool)
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
@@ -1096,7 +1094,7 @@ export class PaperclipRunnerToolAuthority {
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Workspace tool authentication is unavailable");
         return callTaskWorkspaceTool({ name: call.tool, arguments: input, apiUrl, token, companyId: this.binding.companyId, issueId: this.binding.issueId, workspaceRoot: this.binding.workspaceRoot,
-          workspacePagePrefix: ["get_workspace", "list_workspaces"].includes(call.tool) ? this.#workspacePagePrefix() : null });
+          workspacePagePrefix: ["get_workspace", "list_workspaces"].includes(call.tool) ? this.#workspacePagePrefix(context.companyPrefix) : null });
       }
       case "create_project":
       case "list_project_repositories":
@@ -1107,7 +1105,7 @@ export class PaperclipRunnerToolAuthority {
         return callProjectTool({ name: call.tool, arguments: input, apiUrl, token,
           companyId: this.binding.companyId, issueId: this.binding.issueId, agentId: this.binding.agentId,
           conversation: Boolean(context.issue.conversationAgentId),
-          companyPrefix: call.tool === "list_projects" ? await this.#companyPagePrefix() : null });
+          companyPrefix: call.tool === "list_projects" ? context.companyPrefix : null });
       }
       case "list_responsibilities":
       case "get_responsibility":
@@ -1127,7 +1125,7 @@ export class PaperclipRunnerToolAuthority {
         if (!apiUrl || !token) throw new Error("Responsibility tool authentication is unavailable");
         return callResponsibilityTool({ name: call.tool, arguments: input, apiUrl, token,
           companyId: this.binding.companyId, issueId: this.binding.issueId, agentId: this.binding.agentId,
-          companyPrefix: await this.#companyPagePrefix() });
+          companyPrefix: context.companyPrefix });
       }
       case "list_routines":
       case "update_routine": {
@@ -1135,7 +1133,7 @@ export class PaperclipRunnerToolAuthority {
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Routine tool authentication is unavailable");
         return callRoutineTool({ name: call.tool, arguments: input, apiUrl, token,
-          companyId: this.binding.companyId, companyPrefix: await this.#companyPagePrefix() });
+          companyId: this.binding.companyId, companyPrefix: context.companyPrefix });
       }
       case "list_record_databases":
       case "get_record_database":
@@ -1159,7 +1157,7 @@ export class PaperclipRunnerToolAuthority {
           agentId: this.binding.agentId,
           agentRole: context.actor.role,
           runId: this.binding.runId,
-          companyPrefix: await this.#companyPagePrefix(),
+          companyPrefix: context.companyPrefix,
           readFile: (file) => this.#readApiFile(file),
           openFile: (file) => this.#openRecordUploadFile(file),
         });
@@ -1180,10 +1178,10 @@ export class PaperclipRunnerToolAuthority {
           issueId: this.binding.issueId,
           agentId: this.binding.agentId,
           runId: this.binding.runId,
-          companyPrefix: await this.#companyPagePrefix(),
+          companyPrefix: context.companyPrefix,
         });
       }
-      case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments), await this.#companyPagePrefix());
+      case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments), context.companyPrefix);
       case "hire_agent": {
         return hireAgentResult(await this.#callApi(call.callId, hireAgentApiRequest(input, this.binding), context), context.actor.adapterConfig?.provider);
       }
@@ -1191,7 +1189,7 @@ export class PaperclipRunnerToolAuthority {
         // PRP reserves operationId/callId for semantic result identity. The
         // HTTP operation is metadata, including in previously saved receipts;
         // exposing it as operationId makes the runner reject a valid response.
-        return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments, context)));
+        return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments, context), context.companyPrefix));
       }
       case "get_task_context": {
         const cached = this.#fullContextSnapshot;
@@ -1534,24 +1532,20 @@ export class PaperclipRunnerToolAuthority {
       issueId: this.binding.issueId, workMode: context.issue.workMode });
   }
 
-  /** Company prefix for page hrefs in tool results, so chat replies link real pages. */
-  async #companyPagePrefix() {
-    if (this.#boundCompanyPrefix !== undefined) return this.#boundCompanyPrefix;
-    const [row] = await this.db.select({ issuePrefix: companies.issuePrefix }).from(companies)
-      .where(eq(companies.id, this.binding.companyId));
-    return row?.issuePrefix ?? null;
-  }
-
-  /** Workspace pages are routed only while isolated workspaces are enabled. */
-  async #workspacePagePrefix() {
+  /**
+   * Workspace pages are routed only while isolated workspaces are enabled.
+   * `companyPrefix` is the issue prefix #boundContext read for this call, so
+   * chat replies link real pages.
+   */
+  async #workspacePagePrefix(companyPrefix: string | null) {
     return (await instanceSettingsService(this.db).getExperimental()).enableIsolatedWorkspaces
-      ? this.#companyPagePrefix() : null;
+      ? companyPrefix : null;
   }
 
   /** Gives workspace reads the same page href get_workspace returns, reading the setting only for those reads. */
-  async #withWorkspacePageHref(result: unknown) {
+  async #withWorkspacePageHref(result: unknown, companyPrefix: string | null) {
     return apiResultMayHaveWorkspace(result)
-      ? withWorkspacePageHref(result, await this.#workspacePagePrefix(), this.binding.companyId) : result;
+      ? withWorkspacePageHref(result, await this.#workspacePagePrefix(companyPrefix), this.binding.companyId) : result;
   }
 
   #apiToken(context: {
@@ -2624,8 +2618,8 @@ export class PaperclipRunnerToolAuthority {
       throw forbidden(`${code}: ${detail}`);
     }
     if (options.tool) assertNativeSkillTestTool(this.#apiScope(context), options.tool);
-    this.#boundCompanyPrefix = company.issuePrefix ?? null;
-    return context;
+    // The company prefix builds page links in this call's results.
+    return { ...context, companyPrefix: company.issuePrefix ?? null };
   }
 
   async #assertNativeReviewAvailable(context: { run: { contextSnapshot: unknown }; issue: { executionRunId: string | null } }) {
