@@ -130,9 +130,9 @@ describe("EditorAutocompleteProvider", () => {
     expect(queryClient.getQueryData(queryKeys.companySkills.list("company-1"))).toEqual(fullSkillsEntry);
     expect(queryClient.getQueryData(queryKeys.routines.list("company-1"))).toEqual(fullListEntry);
 
-    // Dedicated autocomplete sub-keys and cache options (5m staleTime, refetchOnWindowFocus: false)
+    // Dedicated autocomplete keys and cache options (5m staleTime, refetchOnWindowFocus: false)
     const routinesQuery = queryClient.getQueryCache().find({
-      queryKey: [...queryKeys.routines.list("company-1"), "autocomplete"],
+      queryKey: ["editor-autocomplete", "routines", "company-1"],
       exact: true,
     });
     expect(routinesQuery).toBeDefined();
@@ -158,15 +158,41 @@ describe("EditorAutocompleteProvider", () => {
     await vi.waitFor(() => expect(seen.at(-1)).toEqual(["skill:skill-1", "skill:skill-2", "routine:routine-1"]));
     expect(mocks.apiGet).toHaveBeenCalledTimes(2);
 
-    // Prefix invalidation on queryKeys.routines.list(companyId) refreshes routines autocomplete
+    // Routine-run live invalidations (["routines"] or queryKeys.routines.list) must NOT refetch routines autocomplete
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["routines"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.routines.list("company-1") });
+    });
+    await flush();
+    expect(mocks.listAutocompleteRoutines).toHaveBeenCalledTimes(1);
+
+    // Mounting a new editor after the 5-minute staleTime window refreshes routines autocomplete
+    const cachedRoutinesQuery = queryClient.getQueryCache().find({
+      queryKey: ["editor-autocomplete", "routines", "company-1"],
+      exact: true,
+    });
+    expect(cachedRoutinesQuery).toBeDefined();
+    cachedRoutinesQuery!.setState({
+      ...cachedRoutinesQuery!.state,
+      dataUpdatedAt: Date.now() - 5 * 60_000 - 1,
+    });
     mocks.listAutocompleteRoutines.mockResolvedValueOnce([
       { id: "routine-1", title: "Nightly", status: "active" },
       { id: "routine-3", title: "Weekly", status: "active" },
     ]);
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.routines.list("company-1") });
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <EditorAutocompleteProvider>
+            <Editor />
+            <Editor key="remounted" />
+          </EditorAutocompleteProvider>
+        </QueryClientProvider>,
+      );
     });
-    await vi.waitFor(() => expect(seen.at(-1)).toEqual(["skill:skill-1", "skill:skill-2", "routine:routine-1", "routine:routine-3"]));
+    await vi.waitFor(() =>
+      expect(seen.at(-1)).toEqual(["skill:skill-1", "skill:skill-2", "routine:routine-1", "routine:routine-3"]),
+    );
     expect(mocks.listAutocompleteRoutines).toHaveBeenCalledTimes(2);
   });
 });
