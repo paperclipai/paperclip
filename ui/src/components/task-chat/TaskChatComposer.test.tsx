@@ -4589,6 +4589,40 @@ describe("task input history", () => {
     expect(editable().textContent).toBe(`/goal ${recalled}`);
   });
 
+  it("leaves arrow keys inside a recalled code block to the code editor", () => {
+    const recalled = "Run this:";
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.auth.session, { user: { id: scope.userId } });
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer workMode="standard" onAdd={vi.fn()}
+          inputHistorySource={{ scope, queuedIds: new Set(), activity: [], comments: [
+            comment("older", { body: "Older comment", createdAt: new Date(1_000) }),
+            comment("sent", { body: recalled, createdAt: new Date(2_000) }),
+          ] }} />
+      </QueryClientProvider>,
+    );
+    window.getSelection()!.collapse(editable(), 0);
+    pressKey("ArrowUp");
+    expect(editable().textContent).toBe(recalled);
+
+    // The mocked editor has no CodeMirror, so add the nested `.cm-content`
+    // that a fenced block renders, with recalled text above and below it.
+    const code = document.createElement("div");
+    code.className = "cm-content";
+    code.setAttribute("contenteditable", "true");
+    const codeText = document.createTextNode("pnpm test");
+    code.appendChild(codeText);
+    editable().append(code, document.createTextNode("Then report back."));
+    for (const [key, offset] of [["ArrowUp", 0], ["ArrowDown", codeText.length]] as const) {
+      window.getSelection()!.collapse(codeText, offset);
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      flushSync(() => code.dispatchEvent(event));
+      expect(event.defaultPrevented).toBe(false);
+      expect(editable().textContent).toBe(`${recalled}pnpm testThen report back.`);
+    }
+  });
+
   it("bounds history work for hundreds of comments and activity records", async () => {
     const total = 600;
     const pageSize = 50;

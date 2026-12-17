@@ -1,4 +1,4 @@
-import { inputHistoryDirection, isAtInputHistoryEdge, type InputHistoryDirection } from "./markdown-input-history";
+import { inputHistoryDirection, inputHistoryEditor, isAtInputHistoryEdge, type InputHistoryDirection } from "./markdown-input-history";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
 import { AgentAvatar } from "./AgentAvatar";
 import {
@@ -1641,7 +1641,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
 
         if (onInputHistory && !mentionActive && e.target instanceof HTMLElement) {
           const direction = inputHistoryDirection(e);
-          const editor = e.target.closest<HTMLElement>('[contenteditable="true"]');
+          const editor = inputHistoryEditor(e.target, e.currentTarget);
           const selection = editor?.ownerDocument.getSelection();
           if (direction && editor && selection?.isCollapsed && selection.rangeCount &&
             editor.contains(selection.anchorNode) &&
