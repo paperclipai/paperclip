@@ -51,29 +51,39 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     return false;
   }
 
-  const [sourceIssueRows, captures, attachments, recBindings] = await Promise.all([
-    needsSourceIssueCheck
-      ? db.select({ id: issues.id }).from(issues)
-          .where(and(eq(issues.id, sourceIssueId!), eq(issues.companyId, asset.companyId))).limit(1)
-      : Promise.resolve<Array<{ id: string }>>([]),
-    db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
-      .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
-      .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId))),
-    db.select({ issueId: issueAttachments.issueId }).from(issueAttachments)
-      .where(and(eq(issueAttachments.assetId, asset.id), eq(issueAttachments.companyId, asset.companyId))),
-    db
-      .select({
-        database: recordDatabases,
-      })
-      .from(recordAttachments)
-      .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
-      .where(
-        and(
-          eq(recordAttachments.assetId, asset.id),
-          eq(recordAttachments.companyId, asset.companyId),
+  const prefetchedRecordActorPromise =
+    ns === "records"
+      ? resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      : Promise.resolve(null);
+
+  const [sourceIssueRows, captures, attachments, recBindings, prefetchedRecordActor] =
+    await Promise.all([
+      needsSourceIssueCheck
+        ? db.select({ id: issues.id }).from(issues)
+            .where(and(eq(issues.id, sourceIssueId!), eq(issues.companyId, asset.companyId))).limit(1)
+        : Promise.resolve<Array<{ id: string }>>([]),
+      db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
+        .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
+        .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId))),
+      db.select({ issueId: issueAttachments.issueId }).from(issueAttachments)
+        .where(and(eq(issueAttachments.assetId, asset.id), eq(issueAttachments.companyId, asset.companyId))),
+      db
+        .select({
+          database: recordDatabases,
+        })
+        .from(recordAttachments)
+        .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+        .where(
+          and(
+            eq(recordAttachments.assetId, asset.id),
+            eq(recordAttachments.companyId, asset.companyId),
+          ),
         ),
-      ),
-  ]);
+      prefetchedRecordActorPromise,
+    ]);
 
   if (needsSourceIssueCheck && !sourceIssueRows[0]) return false;
   if (ns === "runner-api" && !captures.length) return false;
@@ -124,13 +134,19 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
   }
 
   if (needsRecordCheck) {
+    const getRecordActor = () => {
+      if (prefetchedRecordActor) {
+        if (!prefetchedRecordActor.ok) {
+          throw prefetchedRecordActor.error;
+        }
+        return Promise.resolve(prefetchedRecordActor.value);
+      }
+      return resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId);
+    };
+
     if (boundDatabases.length === 0) {
       if (actor.type === "agent") {
-        const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
-          db,
-          actor,
-          asset.companyId,
-        );
+        const recordActor = await getRecordActor();
         if (
           !(
             await access.decide({
@@ -153,7 +169,7 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
 
     const boundDbIds = [...new Set(boundDatabases.map((d) => d.id))];
     const [recordActor, permRows] = await Promise.all([
-      resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId),
+      getRecordActor(),
       db
         .select()
         .from(recordDatabasePermissions)
