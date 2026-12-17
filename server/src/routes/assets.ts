@@ -1,5 +1,6 @@
 import { canActorReadAssetContent } from "../services/asset-content-access.js";
 import {
+  acceptsWebp,
   AssetCacheBypassError,
   AssetCacheClientAbortedError,
   formatAssetEtagToken,
@@ -7,6 +8,7 @@ import {
   hasValidAssetSha256Etag,
   isCacheableAssetObjectKey,
   isResizableRasterContentType,
+  isWebpNegotiableContentType,
   matchesIfNoneMatch,
   MAX_CACHEABLE_ASSET_BYTES,
   readBoundedStreamBuffer,
@@ -450,10 +452,17 @@ export function assetRoutes(db: Db, storage: StorageService) {
     const rangeSyntax = rawRange && /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
     const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
     const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
+    const negotiableWebp =
+      effectiveThumbnailSize !== null && isWebpNegotiableContentType(asset.contentType);
+    const preferWebp = negotiableWebp && acceptsWebp(req.headers.accept);
+    const thumbnailFormat = preferWebp ? "webp" : "orig";
     const etagToken = validSha256Etag
-      ? formatAssetEtagToken(asset.sha256, effectiveThumbnailSize)
+      ? formatAssetEtagToken(asset.sha256, effectiveThumbnailSize, thumbnailFormat)
       : null;
     res.setHeader("Accept-Ranges", effectiveThumbnailSize !== null ? "none" : "bytes");
+    if (negotiableWebp) {
+      res.vary("Accept");
+    }
     if (etagToken) res.setHeader("ETag", `"${etagToken}"`);
     if (rawRange && (!rangeSyntax || (!rangeSyntax[1] && !rangeSyntax[2])
       || (!emptyRead && (!Array.isArray(ranges) || ranges.length !== 1)))) {
@@ -480,7 +489,8 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
 
     if (effectiveThumbnailSize !== null) {
-      const cacheKey = `${asset.companyId}:${asset.id}:${validSha256Etag ? asset.sha256 : "no-sha"}:s${effectiveThumbnailSize}`;
+      const formatCacheSuffix = preferWebp ? ":webp" : "";
+      const cacheKey = `${asset.companyId}:${asset.id}:${validSha256Etag ? asset.sha256 : "no-sha"}:s${effectiveThumbnailSize}${formatCacheSuffix}`;
       const requestAbort = new AbortController();
       const onClose = () => {
         if (!res.writableEnded) {
@@ -510,6 +520,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
               sourceContentType,
               effectiveThumbnailSize,
               signal,
+              { preferWebp },
             );
             if (resized) {
               return {

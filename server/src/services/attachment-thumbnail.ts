@@ -3,12 +3,14 @@ import { resolveAssetThumbnailSize, type AssetThumbnailSize } from "@paperclipai
 import { isInlineAttachmentContentType, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import type { StorageService } from "../storage/types.js";
 import {
+  acceptsWebp,
   AssetCacheBypassError,
   AssetCacheClientAbortedError,
   createAssetContentCache,
   formatAssetEtagToken,
   hasValidAssetSha256Etag,
   isResizableRasterContentType,
+  isWebpNegotiableContentType,
   matchesIfNoneMatch,
   readBoundedStreamBuffer,
   tryResizeRasterAssetImage,
@@ -161,10 +163,11 @@ async function computeAttachmentThumbnail(options: {
   storage: StorageService;
   attachment: AttachmentThumbnailTarget;
   effectiveThumbnailSize: AssetThumbnailSize;
+  preferWebp: boolean;
   resolveResponseContentType: (objectContentType?: string) => string;
   signal: AbortSignal;
 }): Promise<{ body: Buffer; contentType: string; cacheable: boolean }> {
-  const { storage, attachment, effectiveThumbnailSize, resolveResponseContentType, signal } = options;
+  const { storage, attachment, effectiveThumbnailSize, preferWebp, resolveResponseContentType, signal } = options;
   const object = await storage.getObject(attachment.companyId, attachment.objectKey, { signal });
   if (object.contentLength !== undefined && object.contentLength > MAX_ATTACHMENT_BYTES) {
     if (!object.stream.destroyed) object.stream.destroy();
@@ -182,6 +185,7 @@ async function computeAttachmentThumbnail(options: {
     sourceContentType,
     effectiveThumbnailSize,
     signal,
+    { preferWebp },
   );
   if (!resized) {
     throw new AttachmentThumbnailRawFallbackError(sourceBuffer, sourceContentType);
@@ -234,10 +238,16 @@ export async function tryServeAttachmentThumbnail(options: {
     return "fallback";
   }
 
+  const negotiableWebp = isWebpNegotiableContentType(storedResponseContentType);
+  const preferWebp = negotiableWebp && acceptsWebp(req.headers.accept);
+  const thumbnailFormat = preferWebp ? "webp" : "orig";
   const etagToken = validSha256
-    ? formatAssetEtagToken(validSha256, effectiveThumbnailSize)
+    ? formatAssetEtagToken(validSha256, effectiveThumbnailSize, thumbnailFormat)
     : null;
   res.setHeader("Accept-Ranges", "none");
+  if (negotiableWebp) {
+    res.vary("Accept");
+  }
   if (etagToken) {
     res.setHeader("ETag", `"${etagToken}"`);
     if (matchesIfNoneMatch(req.headers["if-none-match"], etagToken)) {
@@ -248,9 +258,10 @@ export async function tryServeAttachmentThumbnail(options: {
     }
   }
 
+  const formatCacheSuffix = preferWebp ? ":webp" : "";
   const cacheKey = validSha256
-    ? `attachment:${attachment.companyId}:${attachment.id}:${validSha256}:s${effectiveThumbnailSize}`
-    : `attachment:${attachment.companyId}:${attachment.id}:${attachment.objectKey}:${attachment.byteSize}:s${effectiveThumbnailSize}`;
+    ? `attachment:${attachment.companyId}:${attachment.id}:${validSha256}:s${effectiveThumbnailSize}${formatCacheSuffix}`
+    : `attachment:${attachment.companyId}:${attachment.id}:${attachment.objectKey}:${attachment.byteSize}:s${effectiveThumbnailSize}${formatCacheSuffix}`;
 
   const runtime = getAttachmentThumbnailRuntime(storage);
   const requestAbort = new AbortController();
@@ -281,6 +292,7 @@ export async function tryServeAttachmentThumbnail(options: {
               storage,
               attachment,
               effectiveThumbnailSize,
+              preferWebp,
               resolveResponseContentType,
               signal,
             });

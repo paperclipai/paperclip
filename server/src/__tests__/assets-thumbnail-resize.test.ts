@@ -603,4 +603,116 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     expect(cache.computeInFlightBytes).toBe(0);
     expect(cache.computeQueuedSize).toBe(0);
   });
+
+  it("negotiates image/webp on ?size= asset thumbnails with Vary: Accept, distinct ETags, and isolated cache/single-flight keys", async () => {
+    const { acceptsWebp } = await import("../services/asset-content-cache.js");
+    expect(acceptsWebp(undefined)).toBe(false);
+    expect(acceptsWebp("*/*")).toBe(false);
+    expect(acceptsWebp("image/*")).toBe(false);
+    expect(acceptsWebp("image/png, image/jpeg")).toBe(false);
+    expect(acceptsWebp("image/webp;q=0")).toBe(false);
+    expect(acceptsWebp("image/webp; q=0.000, image/png")).toBe(false);
+    expect(acceptsWebp("image/webp;q=invalid")).toBe(false);
+    expect(acceptsWebp("image/webp")).toBe(true);
+    expect(acceptsWebp("image/avif,image/webp,image/apng,image/*,*/*;q=0.8")).toBe(true);
+    expect(acceptsWebp("image/webp;foo=bar;q=0.5")).toBe(true);
+
+    const width = 512;
+    const height = 512;
+    const raw = Buffer.allocUnsafe(width * height * 4);
+    let seed = 0x55aa33cc;
+    for (let i = 0; i < raw.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      raw[i] = seed & 0xff;
+      raw[i + 1] = (seed >>> 8) & 0xff;
+      raw[i + 2] = (seed >>> 16) & 0xff;
+      raw[i + 3] = 255;
+    }
+    const pngBytes = await sharp(raw, { raw: { width, height, channels: 4 } })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    const sha = sha256Hex(pngBytes);
+    const avatarAsset = makeAsset({
+      id: "webp-neg-avatar",
+      objectKey: "company-1/agent-avatars/agent-1/2026/12/16/webp-neg.png",
+      contentType: "image/png",
+      byteSize: pngBytes.byteLength,
+      sha256: sha,
+      originalFilename: "webp-neg.png",
+    });
+
+    const storage = makeStorage();
+    getAssetByIdMock.mockResolvedValue(avatarAsset);
+    vi.mocked(storage.getObject).mockImplementation(async () => ({
+      stream: Readable.from(pngBytes),
+      contentType: "image/png",
+      contentLength: pngBytes.byteLength,
+    }));
+
+    const app = await buildApp(storage);
+
+    // Concurrent WebP and PNG requests must not poison each other's single-flight or cache entry.
+    const [webpRes, pngRes] = await Promise.all([
+      request(app)
+        .get("/api/assets/webp-neg-avatar/content?size=256")
+        .set("Accept", "image/webp,image/*,*/*;q=0.8")
+        .expect(200),
+      request(app)
+        .get("/api/assets/webp-neg-avatar/content?size=256")
+        .set("Accept", "image/png")
+        .expect(200),
+    ]);
+
+    expect(webpRes.headers["content-type"]).toBe("image/webp");
+    expect(webpRes.headers["vary"]).toContain("Accept");
+    expect(webpRes.headers["etag"]).toBe(`"${sha}-s256-webp"`);
+    const webpBody = Buffer.from(webpRes.body);
+    expect((await sharp(webpBody).metadata()).format).toBe("webp");
+
+    expect(pngRes.headers["content-type"]).toBe("image/png");
+    expect(pngRes.headers["vary"]).toContain("Accept");
+    expect(pngRes.headers["etag"]).toBe(`"${sha}-s256"`);
+    const pngBody = Buffer.from(pngRes.body);
+    expect((await sharp(pngBody).metadata()).format).toBe("png");
+    expect(webpBody.byteLength).toBeLessThan(pngBody.byteLength / 2);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    // Conditional 304 for WebP includes Vary: Accept and hits before storage.
+    const notModWebp = await request(app)
+      .get("/api/assets/webp-neg-avatar/content?size=256")
+      .set("Accept", "image/webp")
+      .set("If-None-Match", `"${sha}-s256-webp"`)
+      .expect(304);
+    expect(notModWebp.headers["etag"]).toBe(`"${sha}-s256-webp"`);
+    expect(notModWebp.headers["vary"]).toContain("Accept");
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    // Cross-format If-None-Match does not return 304 and hits the PNG cache entry.
+    const mismatch = await request(app)
+      .get("/api/assets/webp-neg-avatar/content?size=256")
+      .set("Accept", "image/webp;q=0")
+      .set("If-None-Match", `"${sha}-s256-webp"`)
+      .expect(200);
+    expect(mismatch.headers["content-type"]).toBe("image/png");
+    expect(mismatch.headers["etag"]).toBe(`"${sha}-s256"`);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    // Same-dimension PNG (<= targetSize) still converts to WebP when Accept: image/webp.
+    const sameDimWebp = await request(app)
+      .get("/api/assets/webp-neg-avatar/content?size=512")
+      .set("Accept", "image/webp")
+      .expect(200);
+    expect(sameDimWebp.headers["content-type"]).toBe("image/webp");
+    expect(sameDimWebp.headers["etag"]).toBe(`"${sha}-s512-webp"`);
+    expect((await sharp(Buffer.from(sameDimWebp.body)).metadata()).format).toBe("webp");
+
+    // Unresized asset preserves original PNG even when Accept: image/webp.
+    const fullRes = await request(app)
+      .get("/api/assets/webp-neg-avatar/content")
+      .set("Accept", "image/webp")
+      .expect(200);
+    expect(fullRes.headers["content-type"]).toBe("image/png");
+    expect(fullRes.headers["etag"]).toBe(`"${sha}"`);
+    expect(Buffer.from(fullRes.body).byteLength).toBe(pngBytes.byteLength);
+  });
 });
