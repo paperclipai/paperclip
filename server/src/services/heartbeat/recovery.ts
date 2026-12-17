@@ -1655,7 +1655,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   // Where the next unscoped orphaned run-lease page starts, per company scope.
   const orphanRunLeaseCursors = new Map<string, string>();
-  const orphanRunlessLeaseCursors = new Map<string, { updatedAt: Date; id: string }>();
+  const orphanRunlessLeaseCursors = new Map<string, { updatedAt: string; id: string }>();
 
   async function retryTerminalRunLeaseRelease(lease: typeof environmentLeases.$inferSelect,
     localRuns: { has(runId: string): boolean }, onDeferredDeadline?: (at: number) => void): Promise<boolean> {
@@ -1767,7 +1767,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       ? undefined
       : orphanRunlessLeaseCursors.get(runlessCursorKey);
     const runless = await db
-      .select({ lease: environmentLeases })
+      .select({ lease: environmentLeases, updatedAtText: sql<string>`${environmentLeases.updatedAt}::text` })
       .from(environmentLeases)
       .where(and(
         eq(environmentLeases.status, "active"),
@@ -1777,9 +1777,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${ENVIRONMENT_LEASE_CONTROLLER_KEY})`,
         lte(environmentLeases.updatedAt, cutoff),
         runlessAfter ? or(
-          gt(environmentLeases.updatedAt, runlessAfter.updatedAt),
+          sql`${environmentLeases.updatedAt} > ${runlessAfter.updatedAt}::timestamptz`,
           and(
-            eq(environmentLeases.updatedAt, runlessAfter.updatedAt),
+            sql`${environmentLeases.updatedAt} = ${runlessAfter.updatedAt}::timestamptz`,
             gt(environmentLeases.id, runlessAfter.id),
           ),
         ) : undefined,
@@ -1790,8 +1790,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (runless.length < ORPHANED_ACTIVE_LEASE_SWEEP_PAGE_SIZE) {
         orphanRunlessLeaseCursors.delete(runlessCursorKey);
       } else {
-        const last = runless[runless.length - 1]!.lease;
-        orphanRunlessLeaseCursors.set(runlessCursorKey, { updatedAt: last.updatedAt, id: last.id });
+        const last = runless[runless.length - 1]!;
+        orphanRunlessLeaseCursors.set(runlessCursorKey, { updatedAt: last.updatedAtText, id: last.lease.id });
       }
     }
     for (const { lease } of runless) {

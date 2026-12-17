@@ -640,26 +640,28 @@ describe("residual recovery production matrix", () => {
   });
   it("recovers orphan active leases after restart, including a deleted heartbeat reference, without starving behind 100 guarded rows", async () => {
     const f = await fixture(), foreign = await fixture(), resource = randomUUID(), old = new Date(Date.now() - 6 * 60_000);
+    const precise = sql<string>`'2026-01-01 00:00:00.123456+00'::timestamptz`;
     await db.insert(environmentLeases).values({ companyId: foreign.companyId, status: "retained", provider: "fixture", providerLeaseId: resource, updatedAt: old });
     const guarded = await db.insert(environmentLeases).values(Array.from({ length: 105 }, () => ({ companyId: f.companyId,
-      status: "active", provider: "fixture", providerLeaseId: resource, updatedAt: old }))).returning();
+      status: "active", provider: "fixture", providerLeaseId: resource, updatedAt: precise }))).returning();
+    const originalTimes = guarded.map(row => row.updatedAt.getTime());
     const [deleted] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status: "succeeded", finishedAt: old }).returning();
     const [orphan] = await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: deleted.id,
-      status: "active", provider: "local", updatedAt: old }).returning();
+      status: "active", provider: "local", updatedAt: precise }).returning();
     await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, deleted.id));
     expect((await getLease(orphan.id)).heartbeatRunId).toBeNull(); await start();
     await vi.waitFor(async () => expect((await getLease(orphan.id)).status).toBe("pending_cleanup"), { timeout: 15_000 });
     expect(await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, f.companyId),
       eq(environmentLeases.status, "pending_cleanup")))).toHaveLength(1);
-    for (const row of guarded) {
+    for (const [index, row] of guarded.entries()) {
       expect((await getLease(row.id)).status).toBe("active");
-      expect((await getLease(row.id)).updatedAt.getTime()).toBe(old.getTime());
+      expect((await getLease(row.id)).updatedAt.getTime()).toBe(originalTimes[index]);
     }
 
     const [earlier] = await db.insert(environmentLeases).values({ companyId: f.companyId,
-      heartbeatRunId: deleted.id, status: "active", provider: "local", updatedAt: old }).returning();
+      status: "active", provider: "local", updatedAt: precise }).returning();
     await vi.waitFor(async () => expect((await getLease(earlier.id)).status).toBe("pending_cleanup"), { timeout: 15_000 });
-    for (const row of guarded) expect((await getLease(row.id)).updatedAt.getTime()).toBe(old.getTime());
+    for (const [index, row] of guarded.entries()) expect((await getLease(row.id)).updatedAt.getTime()).toBe(originalTimes[index]);
     await quiet();
   });
   it("reactivates an orphan when a different company's physical resource owner releases it", async () => {
