@@ -1,6 +1,5 @@
-import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
-import { chatCompletionDeliveries, chatTaskHandoffs, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { and, desc, eq, getTableName, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -62,44 +61,101 @@ export function conversationDecisionReceiptsService(db: Db) {
     if (!conversation) throw notFound("Conversation not found");
     return conversation;
   }
+  function hasResolvedReceiptCondition(companyId: string): SQL {
+    const outerIssueId = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
+    return sql`(
+      exists (
+        select 1 from ${issueThreadInteractions}
+        where ${issueThreadInteractions.companyId} = ${companyId}
+          and ${issueThreadInteractions.issueId} = ${outerIssueId}
+          and ${issueThreadInteractions.resolvedAt} is not null
+          and ${issueThreadInteractions.status} <> 'pending'
+      )
+      or exists (
+        select 1 from ${decisions}
+        where ${decisions.companyId} = ${companyId}
+          and ${decisions.originIssueId} = ${outerIssueId}
+          and ${decisions.status} <> 'open'
+      )
+      or exists (
+        select 1 from ${issueApprovals}
+        inner join ${approvals} on ${approvals.id} = ${issueApprovals.approvalId}
+        where ${issueApprovals.companyId} = ${companyId}
+          and ${issueApprovals.issueId} = ${outerIssueId}
+          and ${approvals.companyId} = ${companyId}
+          and ${approvals.status} <> 'pending'
+      )
+    )`;
+  }
   async function taskScopes(companyId: string, conversation: AuthorizedConversation, options: {
-    actor: AuthorizationActor; userId: string; extraIssueCondition?: SQL; includeDirect?: boolean; readable?: SQL;
+    actor: AuthorizationActor;
+    userId: string;
+    extraIssueCondition?: SQL;
+    includeDirect?: boolean;
+    readable?: SQL;
+    verifyLiveConversation?: boolean;
   }) {
     const readable = options.readable ?? await issueReadSqlCondition(db, options.actor);
     const includeDirect = options.includeDirect ?? true;
-    const conversationIssue = alias(issues, "conversation_issue");
-    const [handoffTasks, directTasks] = await Promise.all([
-      db.select({ id: issues.id })
-        .from(chatTaskHandoffs)
-        .innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)))
-        .innerJoin(conversationIssue, and(
-          eq(conversationIssue.id, chatTaskHandoffs.conversationId),
-          eq(conversationIssue.companyId, chatTaskHandoffs.companyId),
-        ))
-        .where(and(
-          eq(chatTaskHandoffs.companyId, companyId),
-          eq(chatTaskHandoffs.conversationId, conversation.id),
-          eq(chatTaskHandoffs.agentId, conversationIssue.conversationAgentId),
-          eq(chatTaskHandoffs.sessionGeneration, conversationIssue.conversationSessionGeneration),
-          eq(conversationIssue.conversationUserId, options.userId),
-          readable,
-          options.extraIssueCondition,
-        )),
-      includeDirect
-        ? db.select({ id: issues.id }).from(issues).where(and(
-            eq(issues.companyId, companyId), isNull(issues.conversationAgentId),
-            eq(issues.createdByUserId, options.userId), eq(issues.assigneeAgentId, conversation.conversationAgentId!), readable,
-            // An older or different chat handoff must not re-enter through the
-            // direct-task branch and bypass its original session/audience scope.
-            sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id})`,
-            options.extraIssueCondition,
-          ))
-        : Promise.resolve([]),
-    ]);
-    return {
-      handoffIds: [...new Set(handoffTasks.map(task => task.id))],
-      directIds: directTasks.map(task => task.id),
-    };
+    const col = (tableName: string, column: { name: string }) =>
+      sql`${sql.identifier(tableName)}.${sql.identifier(column.name)}`;
+    const outerIssueId = col(getTableName(issues), issues.id);
+    const handoffTable = getTableName(chatTaskHandoffs);
+    const handoffCondition: SQL<boolean> = options.verifyLiveConversation
+      ? sql<boolean>`exists (
+          select 1
+          from ${chatTaskHandoffs}
+          inner join ${issues} ${sql.identifier("conversation_issue")}
+            on ${col("conversation_issue", issues.id)} = ${col(handoffTable, chatTaskHandoffs.conversationId)}
+            and ${col("conversation_issue", issues.companyId)} = ${col(handoffTable, chatTaskHandoffs.companyId)}
+          where ${col(handoffTable, chatTaskHandoffs.taskId)} = ${outerIssueId}
+            and ${col(handoffTable, chatTaskHandoffs.companyId)} = ${companyId}
+            and ${col(handoffTable, chatTaskHandoffs.conversationId)} = ${conversation.id}
+            and ${col(handoffTable, chatTaskHandoffs.agentId)} = ${col("conversation_issue", issues.conversationAgentId)}
+            and ${col(handoffTable, chatTaskHandoffs.sessionGeneration)} = ${col("conversation_issue", issues.conversationSessionGeneration)}
+            and ${col("conversation_issue", issues.conversationUserId)} = ${options.userId}
+        )`
+      : sql<boolean>`exists (
+          select 1
+          from ${chatTaskHandoffs}
+          where ${col(handoffTable, chatTaskHandoffs.taskId)} = ${outerIssueId}
+            and ${col(handoffTable, chatTaskHandoffs.companyId)} = ${companyId}
+            and ${col(handoffTable, chatTaskHandoffs.conversationId)} = ${conversation.id}
+            and ${col(handoffTable, chatTaskHandoffs.agentId)} = ${conversation.conversationAgentId!}
+            and ${col(handoffTable, chatTaskHandoffs.sessionGeneration)} = ${conversation.conversationSessionGeneration}
+        )`;
+
+    const directCondition = includeDirect
+      ? and(
+          isNull(issues.conversationAgentId),
+          eq(issues.createdByUserId, options.userId),
+          eq(issues.assigneeAgentId, conversation.conversationAgentId!),
+          // An older or different chat handoff must not re-enter through the
+          // direct-task branch and bypass its original session/audience scope.
+          sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${outerIssueId})`,
+        )
+      : undefined;
+
+    const rows = await db
+      .select({
+        id: issues.id,
+        isHandoff: includeDirect ? handoffCondition : sql<boolean>`true`,
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, companyId),
+        includeDirect ? or(handoffCondition, directCondition) : handoffCondition,
+        readable,
+        options.extraIssueCondition,
+      ));
+
+    const handoffIds: string[] = [];
+    const directIds: string[] = [];
+    for (const row of rows) {
+      if (row.isHandoff) handoffIds.push(row.id);
+      else directIds.push(row.id);
+    }
+    return { handoffIds, directIds };
   }
   return {
     async listPendingQuestions(companyId: string, conversationId: string, options: {
@@ -157,6 +213,7 @@ export function conversationDecisionReceiptsService(db: Db) {
         ...options,
         readable,
         extraIssueCondition,
+        verifyLiveConversation: Boolean(preauthorized),
       });
       const taskIds = new Set([...handoffIds, ...directIds].filter((id) => id !== conversationId));
       if (taskIds.size === 0) return [];
@@ -220,7 +277,13 @@ export function conversationDecisionReceiptsService(db: Db) {
       const canHaveDirectHistory =
         Boolean(conversation.conversationBoundaryCommentId) || conversation.conversationSessionGeneration === 0;
       const [{ handoffIds, directIds }, [boundary]] = await Promise.all([
-        taskScopes(companyId, conversation, { ...options, readable, includeDirect: canHaveDirectHistory }),
+        taskScopes(companyId, conversation, {
+          ...options,
+          readable,
+          includeDirect: canHaveDirectHistory,
+          extraIssueCondition: hasResolvedReceiptCondition(companyId),
+          verifyLiveConversation: Boolean(preauthorized),
+        }),
         boundaryPromise ?? loadBoundaryComment(companyId, conversationId, conversation.conversationBoundaryCommentId),
       ]);
       // /new resets the standing chat's receipt timeline, but does not reset an
