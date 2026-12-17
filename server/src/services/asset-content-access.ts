@@ -38,70 +38,132 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
   if (actor.type === "agent") {
     if (actor.companyId !== asset.companyId) return false;
   } else if (actor.type !== "board" || !(await access.decide({ actor, action: "company_scope:read", resource: { type: "company", companyId: asset.companyId } })).allowed) return false;
+
+  const ns = namespace(asset);
+  if (ns === "cases") return false;
+
   const parts = asset.objectKey.split("/");
   const isDraft = parts[1] === "assets" && parts[2] === "issues" && parts[3] === "drafts";
   const sourceIssueId = parts[1] === "assets" ? parts[3] : parts[2];
-  if (namespace(asset) === "issues" && !isDraft) {
-    if (!sourceIssueId || !isUuidLike(sourceIssueId)) return false;
-    const [issue] = await db.select({ id: issues.id }).from(issues)
-      .where(and(eq(issues.id, sourceIssueId), eq(issues.companyId, asset.companyId))).limit(1);
-    if (!issue || !(await access.decide({ actor, action: "issue:read", resource: {
-      type: "issue", companyId: asset.companyId, issueId: sourceIssueId,
-    } })).allowed) return false;
+  const needsSourceIssueCheck = ns === "issues" && !isDraft;
+  if (needsSourceIssueCheck && (!sourceIssueId || !isUuidLike(sourceIssueId))) return false;
+  if (ns === "records" && actor.type === "agent" && actor.keyScope && actor.keyScope.kind !== "standard") {
+    return false;
   }
-  const captures = await db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
-    .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
-    .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId)));
-  if (namespace(asset) === "runner-api" && !captures.length) return false;
+
+  const [sourceIssueRows, captures, attachments, recBindings] = await Promise.all([
+    needsSourceIssueCheck
+      ? db.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.id, sourceIssueId!), eq(issues.companyId, asset.companyId))).limit(1)
+      : Promise.resolve<Array<{ id: string }>>([]),
+    db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
+      .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
+      .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId))),
+    db.select({ issueId: issueAttachments.issueId }).from(issueAttachments)
+      .where(and(eq(issueAttachments.assetId, asset.id), eq(issueAttachments.companyId, asset.companyId))),
+    db
+      .select({
+        database: recordDatabases,
+      })
+      .from(recordAttachments)
+      .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+      .where(
+        and(
+          eq(recordAttachments.assetId, asset.id),
+          eq(recordAttachments.companyId, asset.companyId),
+        ),
+      ),
+  ]);
+
+  if (needsSourceIssueCheck && !sourceIssueRows[0]) return false;
+  if (ns === "runner-api" && !captures.length) return false;
   for (const { run } of captures) {
     const owns = run && (actor.type === "agent"
       ? actor.agentId === run.agentId && (!run.responsibleUserId || actor.onBehalfOfUserId === run.responsibleUserId)
       : actor.type === "board" && (actor.source === "local_implicit" || actor.isInstanceAdmin
         || (Boolean(actor.userId) && actor.userId === run.responsibleUserId)));
-    if (!owns || !run || !(await canActorReadHeartbeatRun(db, access, actor, run))) return false;
+    if (!owns || !run) return false;
   }
-  const attachments = await db.select({ issueId: issueAttachments.issueId }).from(issueAttachments)
-    .where(and(eq(issueAttachments.assetId, asset.id), eq(issueAttachments.companyId, asset.companyId)));
   if (isDraft && !attachments.length && !(actor.type === "board"
     ? actor.source === "local_implicit" || actor.isInstanceAdmin || actor.userId === asset.createdByUserId
     : actor.type === "agent" && actor.agentId === asset.createdByAgentId
       && (!asset.createdByUserId || actor.onBehalfOfUserId === asset.createdByUserId))) return false;
-  for (const attachment of attachments) {
-    if (!(await access.decide({ actor, action: "issue:read", resource: {
-      type: "issue", companyId: asset.companyId, issueId: attachment.issueId,
-    } })).allowed) return false;
-  }
-  if (namespace(asset) === "cases") return false;
 
-  const recBindings = await db
-    .select({
-      database: recordDatabases,
-    })
-    .from(recordAttachments)
-    .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
-    .where(
-      and(
-        eq(recordAttachments.assetId, asset.id),
-        eq(recordAttachments.companyId, asset.companyId),
-      ),
-    );
   const boundDatabases = recBindings
     .map((b) => b.database)
     .filter((d): d is NonNullable<typeof d> => d != null);
+  const needsRecordCheck = boundDatabases.length > 0 || ns === "records";
+  if (
+    needsRecordCheck &&
+    actor.type === "agent" &&
+    actor.keyScope &&
+    actor.keyScope.kind !== "standard"
+  ) {
+    return false;
+  }
 
-  if (boundDatabases.length > 0 || namespace(asset) === "records") {
-    if (
-      actor.type === "agent" &&
-      actor.keyScope &&
-      actor.keyScope.kind !== "standard"
-    ) {
-      return false;
+  const issueIdsToCheck = new Set<string>();
+  if (needsSourceIssueCheck && sourceIssueId) issueIdsToCheck.add(sourceIssueId);
+  for (const attachment of attachments) issueIdsToCheck.add(attachment.issueId);
+
+  if (captures.length > 0 || issueIdsToCheck.size > 0) {
+    const [captureAllowedList, issueDecisionList] = await Promise.all([
+      Promise.all(captures.map(({ run }) => canActorReadHeartbeatRun(db, access, actor, run!))),
+      Promise.all(
+        [...issueIdsToCheck].map((issueId) =>
+          access.decide({
+            actor,
+            action: "issue:read",
+            resource: { type: "issue", companyId: asset.companyId, issueId },
+          }),
+        ),
+      ),
+    ]);
+    if (captureAllowedList.some((allowed) => !allowed)) return false;
+    if (issueDecisionList.some((decision) => !decision.allowed)) return false;
+  }
+
+  if (needsRecordCheck) {
+    if (boundDatabases.length === 0) {
+      if (actor.type === "agent") {
+        const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
+          db,
+          actor,
+          asset.companyId,
+        );
+        if (
+          !(
+            await access.decide({
+              actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
+              action: "company_scope:read",
+              resource: { type: "company", companyId: asset.companyId },
+            })
+          ).allowed
+        ) {
+          return false;
+        }
+      }
+      return actor.type === "board"
+        ? actor.source === "local_implicit" ||
+            Boolean(actor.isInstanceAdmin) ||
+            Boolean(actor.userId && actor.userId === asset.createdByUserId)
+        : actor.type === "agent" &&
+            Boolean(actor.agentId && actor.agentId === asset.createdByAgentId);
     }
-    const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
-      db,
-      actor,
-      asset.companyId,
-    );
+
+    const boundDbIds = [...new Set(boundDatabases.map((d) => d.id))];
+    const [recordActor, permRows] = await Promise.all([
+      resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId),
+      db
+        .select()
+        .from(recordDatabasePermissions)
+        .where(
+          and(
+            eq(recordDatabasePermissions.companyId, asset.companyId),
+            inArray(recordDatabasePermissions.databaseId, boundDbIds),
+          ),
+        ),
+    ]);
     if (
       actor.type === "agent" &&
       !(
@@ -114,31 +176,12 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     ) {
       return false;
     }
-    if (boundDatabases.length === 0) {
-      return actor.type === "board"
-        ? actor.source === "local_implicit" ||
-            Boolean(actor.isInstanceAdmin) ||
-            Boolean(actor.userId && actor.userId === asset.createdByUserId)
-        : actor.type === "agent" &&
-            Boolean(actor.agentId && actor.agentId === asset.createdByAgentId);
-    }
-    const boundDbIds = [...new Set(boundDatabases.map((d) => d.id))];
+
     const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
-    if (boundDbIds.length > 0) {
-      const permRows = await db
-        .select()
-        .from(recordDatabasePermissions)
-        .where(
-          and(
-            eq(recordDatabasePermissions.companyId, asset.companyId),
-            inArray(recordDatabasePermissions.databaseId, boundDbIds),
-          ),
-        );
-      for (const p of permRows) {
-        const list = permsByDbId.get(p.databaseId) ?? [];
-        list.push(p);
-        permsByDbId.set(p.databaseId, list);
-      }
+    for (const p of permRows) {
+      const list = permsByDbId.get(p.databaseId) ?? [];
+      list.push(p);
+      permsByDbId.set(p.databaseId, list);
     }
 
     const canReadAtLeastOne = boundDatabases.some(

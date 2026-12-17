@@ -1,5 +1,6 @@
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
+import { shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
@@ -912,9 +913,11 @@ function pruneCompanySummaryBucket(bucket: CompanySummaryCacheBucket, nowMs: num
 }
 
 subscribeAllCompanyLiveEvents((event) => {
+  if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
   invalidateAttentionSummaryCache(undefined, event.companyId);
 });
-subscribeGlobalLiveEvents(() => {
+subscribeGlobalLiveEvents((event) => {
+  if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
   invalidateAttentionSummaryCache();
 });
 subscribeCompanyResyncSignals("*", (signal) => {

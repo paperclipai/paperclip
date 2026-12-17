@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { UserPlus2 } from "lucide-react";
@@ -100,7 +101,7 @@ export function JoinRequestQueue() {
         <label className="space-y-2 text-sm">
           <span className="font-medium">Status</span>
           <select
-            className="rounded-md border border-border bg-background px-3 py-2"
+            className={uiStyle("rounded-md border border-border bg-background px-3 py-2", "rounded-md border field-outline bg-background px-3 py-2")}
             value={status}
             onChange={(event) =>
               setStatus(event.target.value as "pending_approval" | "approved" | "rejected")
@@ -114,7 +115,7 @@ export function JoinRequestQueue() {
         <label className="space-y-2 text-sm">
           <span className="font-medium">Request type</span>
           <select
-            className="rounded-md border border-border bg-background px-3 py-2"
+            className={uiStyle("rounded-md border border-border bg-background px-3 py-2", "rounded-md border field-outline bg-background px-3 py-2")}
             value={requestType}
             onChange={(event) =>
               setRequestType(event.target.value as "all" | "human" | "agent")

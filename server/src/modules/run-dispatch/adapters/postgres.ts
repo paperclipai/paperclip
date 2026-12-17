@@ -727,6 +727,18 @@ export function createPostgresRunDispatchAdapter(
       ? null : replacementReadiness;
     const continuesNoWorkRun = retryReasonKind === "native_safe_replacement" && issue?.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
+    const [completedOnboardingHandoffWake, nativeReviewParticipant] = await Promise.all([
+      isCompletedOnboardingHandoffWake(dbOrTx, {
+        companyId: input.companyId, issueId, agentId: input.agentId,
+        reason: wakeReason, contextSnapshot: context,
+      }),
+      issue
+        ? readNativeReviewParticipantFacts(dbOrTx, {
+            companyId: input.companyId, issueId, agentId: input.agentId,
+            contextSnapshot: context,
+          })
+        : Promise.resolve(null),
+    ]);
     return {
       runId: input.runId,
       runAgentId: input.agentId,
@@ -762,20 +774,14 @@ export function createPostgresRunDispatchAdapter(
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
-      isCompletedOnboardingHandoffWake: await isCompletedOnboardingHandoffWake(dbOrTx, {
-        companyId: input.companyId, issueId, agentId: input.agentId,
-        reason: wakeReason, contextSnapshot: context,
-      }),
+      isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
       continuationParkApplies,
       continuationParksExecutor,
       continuationSummaryBody,
       wakeReason,
       retryReason,
       reviewParticipant: issue
-        ? await readNativeReviewParticipantFacts(dbOrTx, {
-            companyId: input.companyId, issueId, agentId: input.agentId,
-            contextSnapshot: context,
-          }) ?? buildReviewParticipantFacts({
+        ? nativeReviewParticipant ?? buildReviewParticipantFacts({
             isInReview: issue.status === "in_review",
             executionState: issue.status === "in_review" ? parseIssueExecutionState(issue.executionState) : null,
           })
@@ -1341,28 +1347,30 @@ export function createPostgresRunDispatchAdapter(
     }
     // A native run's own scheduled resume is not a hold against that run: the
     // same-run attempt is how its saved state (e.g. a governed wait) settles.
-    const recovery = await getExecutionBlocker(tx, run.companyId, issueId, {
-      conversationResetCommentId: deriveCommentId(contextSnapshot),
-      resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
-    });
+    const [recovery, facts] = await Promise.all([
+      getExecutionBlocker(tx, run.companyId, issueId, {
+        conversationResetCommentId: deriveCommentId(contextSnapshot),
+        resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
+      }),
+      loadStalenessFacts(
+        {
+          runId: run.id,
+          companyId: run.companyId,
+          agentId: run.agentId,
+          responsibleUserId: run.responsibleUserId,
+          conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
+          issueId,
+          contextSnapshot,
+          scheduledRetryReason: run.scheduledRetryReason,
+        },
+        now,
+        tx,
+      ),
+    ]);
     if (recovery) return { issueId, facts: null, executionBlocker: recovery, decision: { stale: true as const,
       errorCode: "execution_reconciliation_required" as const, reason: recovery.nextAction,
       details: { issueId, recoveryActionId: recovery.recoveryActionId },
     } };
-    const facts = await loadStalenessFacts(
-      {
-        runId: run.id,
-        companyId: run.companyId,
-        agentId: run.agentId,
-        responsibleUserId: run.responsibleUserId,
-        conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
-        issueId,
-        contextSnapshot,
-        scheduledRetryReason: run.scheduledRetryReason,
-      },
-      now,
-      tx,
-    );
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
   }
 
@@ -1449,15 +1457,16 @@ export function createPostgresRunDispatchAdapter(
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
       if (!decision.stale || !issueId) {
         if (input.expectedStatus === "queued" && facts?.isInteractionWake) {
-          // Preserve the authority accepted under the issue/run locks. Later
-          // preflight reads can observe a reassignment; they must not turn an
-          // assignee comment into a non-assignee subscription-wait exception.
-          await tx.update(heartbeatRuns).set({
-            runnerProfileJson: {
-              ...parseObject(run.runnerProfileJson),
-              aiConnectionNonAssigneeCommentWake: facts.issueAssigneeAgentId !== run.agentId,
-            },
-          }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+          const existingProfile = parseObject(run.runnerProfileJson);
+          const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== run.agentId;
+          if (existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
+            await tx.update(heartbeatRuns).set({
+              runnerProfileJson: {
+                ...existingProfile,
+                aiConnectionNonAssigneeCommentWake: nextNonAssigneeCommentWake,
+              },
+            }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+          }
         }
         return { outcome: "not_stale" as const };
       }
@@ -1584,6 +1593,7 @@ export function createPostgresRunDispatchAdapter(
 
       const [scope] = await tx.select({ companyStatus: companies.status, agentStatus: agents.status,
         lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
+        reservationAmountCents: budgetReservations.amountCents,
         projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
         .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
         .leftJoin(budgetReservations, and(eq(budgetReservations.companyId, companies.id), eq(budgetReservations.runId, run.id),
@@ -1621,6 +1631,7 @@ export function createPostgresRunDispatchAdapter(
       }
       const budgetBlock = stopRecovery ? null : await recheckAdmittedRunBudgetReadOnly(tx, { companyId: run.companyId, agentId: run.agentId,
         runId: run.id, projectId: scope.projectId, reservationId: input.reservationId,
+        reservationAmountCents: scope.reservationAmountCents ?? undefined,
         admittedRecovery: Boolean(input.recoveryLeaseOwner) });
       if (budgetBlock) return { dispatched: false as const, admissionBlockReason: budgetBlock };
       if (input.recoveryLeaseOwner) {

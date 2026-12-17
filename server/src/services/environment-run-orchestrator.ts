@@ -27,6 +27,9 @@ import { EnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailu
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
+import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
+import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -254,6 +257,35 @@ export function environmentRunOrchestrator(
   }
 
   /**
+   * The SSH user cannot create or enter the environment's remote workspace
+   * path. Only the environment owner can change the path or the host's
+   * permissions, so the run stops as a configuration gap before dispatch.
+   */
+  function sshWorkspacePathConfigurationFailure(
+    input: { companyId: string; environment: Environment; issueId: string | null; agentId: string },
+    err: SshWorkspacePathUnavailableError,
+  ): ConfigurationIncompleteFailure {
+    const failure = new ConfigurationIncompleteFailure(
+      `Environment "${input.environment.name}" (${input.environment.driver}) cannot prepare its remote workspace path `
+        + `"${err.remoteWorkspacePath}": ${err.message}`,
+      {
+        configurationIncomplete: {
+          reason: SSH_WORKSPACE_PATH_UNAVAILABLE,
+          companyId: input.companyId,
+          agentId: input.agentId,
+          issueId: input.issueId,
+          environmentId: input.environment.id,
+          environmentDriver: input.environment.driver,
+          fingerprint: `ssh_workspace_path:${input.environment.id}`,
+          actionUrl: "/company/settings/instance/environments",
+        },
+      },
+    );
+    failure.cause = err;
+    return failure;
+  }
+
+  /**
    * Acquire an environment lease for a heartbeat run.
    * Wraps the runtime driver's acquire call with standardized error handling.
    */
@@ -277,6 +309,7 @@ export function environmentRunOrchestrator(
         heartbeatRunId: input.heartbeatRunId, issueId: input.issueId });
       return await environmentRuntime.acquireRunLease({ ...input, assertCompanyBinding: true });
     } catch (err) {
+      if (err instanceof SshWorkspacePathUnavailableError) throw sshWorkspacePathConfigurationFailure(input, err);
       // Lease acquisition precedes any provider work, so a failure without a
       // definite non-transient status (HTTP 5xx/429, errno, acquisition
       // deadline, unfinished creation, database error) is retried by the setup
@@ -424,6 +457,7 @@ export function environmentRunOrchestrator(
       runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
       adapterType: input.adapterType ?? null,
+      newRunHarness: newTaskHostRunHarness(environment.driver, input),
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
     };

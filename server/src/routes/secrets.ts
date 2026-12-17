@@ -593,7 +593,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     await assertSecretCatalogReadAllowed(req, companyId);
-    const secrets = await svc.list(companyId);
+    const secrets = await svc.listCatalog(companyId);
     res.json(secrets.map(({ id, name, key, status }) => ({ id, name, key, status })));
   });
 

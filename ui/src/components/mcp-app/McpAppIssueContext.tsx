@@ -64,7 +64,7 @@ export function useMcpAppViewsForRun(runId: string | null | undefined, freshness
   const queryKey = queryKeys.mcpApps.views(issueId ?? "");
   const { data, dataUpdatedAt, isFetching } = useQuery({
     queryKey,
-    queryFn: () => mcpAppsApi.list(issueId!),
+    queryFn: ({ signal }) => mcpAppsApi.list(issueId!, { signal }),
     enabled,
     staleTime: 30_000,
   });

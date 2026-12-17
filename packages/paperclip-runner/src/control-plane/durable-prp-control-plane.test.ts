@@ -7036,4 +7036,96 @@ describe("host-tool callback orphaned by a server restart", () => {
       }
     }
   });
+
+  it("defers checkpoint flush on quiesceForWarmAttach session.snapshot results and coalesces them into the next command write", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-quiesce-snapshot-defer-"));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    const persisted: DurablePrpCheckpoint[] = [];
+    core.setCheckpointPersistence(async checkpoint => {
+      persisted.push(checkpoint);
+    });
+    let stateChanges = 0;
+    const unsubscribe = core.onReadableStateChange(() => {
+      stateChanges += 1;
+    });
+    let client: AuthenticatedClient | null = null;
+    try {
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const baselineFlushes = persisted.length;
+
+      const probe1 = core.queueCommand("session.snapshot", { quiesceForWarmAttach: true }, "cmd_quiesce_1", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_quiesce_1" } });
+      expect(persisted.length).toBe(baselineFlushes + 1);
+
+      const changesBeforeResult = stateChanges;
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: probe1.commandId,
+          commandType: "session.snapshot",
+          controllerSeq: probe1.controllerSeq,
+          status: "completed",
+          result: { warmAttachReady: true, warmAttachBlockers: [] },
+        },
+      });
+      await vi.waitFor(() => expect(core.getCommand(probe1.commandId)?.status).toBe("completed"));
+      expect(stateChanges).toBeGreaterThan(changesBeforeResult);
+      expect(persisted.length).toBe(baselineFlushes + 1);
+
+      const probe2 = core.queueCommand("session.snapshot", { quiesceForWarmAttach: true }, "cmd_quiesce_2", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_quiesce_2" } });
+      expect(persisted.length).toBe(baselineFlushes + 2);
+      const coalesced = decodeDurablePrpCheckpoint(persisted.at(-1)!.records);
+      const savedProbe1 = JSON.parse(coalesced.records.get(`command:${probe1.controllerSeq}`) ?? "{}") as { status?: string };
+      const savedProbe2 = JSON.parse(coalesced.records.get(`command:${probe2.controllerSeq}`) ?? "{}") as { status?: string };
+      expect(savedProbe1.status).toBe("completed");
+      expect(savedProbe2.status).toBe("pending");
+
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: probe2.commandId,
+          commandType: "session.snapshot",
+          controllerSeq: probe2.controllerSeq,
+          status: "completed",
+          result: { warmAttachReady: true, warmAttachBlockers: [] },
+        },
+      });
+      await vi.waitFor(() => expect(core.getCommand(probe2.commandId)?.status).toBe("completed"));
+      expect(persisted.length).toBe(baselineFlushes + 2);
+
+      const openCmd = core.queueCommand("session.open", {}, "cmd_open_flush", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_open_flush" } });
+      expect(persisted.length).toBe(baselineFlushes + 3);
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: openCmd.commandId,
+          commandType: "session.open",
+          controllerSeq: openCmd.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      await vi.waitFor(() => expect(persisted.length).toBe(baselineFlushes + 4));
+      expect(core.getCommand(openCmd.commandId)?.status).toBe("completed");
+    } finally {
+      unsubscribe();
+      client?.socket.destroy();
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
