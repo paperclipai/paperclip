@@ -12,6 +12,7 @@ import {
   createDb,
   issueComments,
   issues,
+  recordDatabases,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -39,9 +40,6 @@ describeEmbeddedPostgres("GET /companies/:companyId/users/:userSlug/profile", ()
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-user-profile-route-");
     db = createDb(tempDb.connectionString);
-  }, 20_000);
-
-  beforeEach(async () => {
     vi.resetModules();
     vi.doUnmock("../routes/user-profiles.js");
     vi.doUnmock("../routes/authz.js");
@@ -52,6 +50,9 @@ describeEmbeddedPostgres("GET /companies/:companyId/users/:userSlug/profile", ()
     ]);
     userProfileRoutes = routes.userProfileRoutes;
     errorHandler = middleware.errorHandler;
+  }, 60_000);
+
+  beforeEach(async () => {
     companyId = randomUUID();
     userId = randomUUID();
     agentId = randomUUID();
@@ -95,6 +96,7 @@ describeEmbeddedPostgres("GET /companies/:companyId/users/:userSlug/profile", ()
     await db.delete(costEvents);
     await db.delete(issueComments);
     await db.delete(activityLog);
+    await db.delete(recordDatabases);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companyMemberships);
@@ -106,14 +108,14 @@ describeEmbeddedPostgres("GET /companies/:companyId/users/:userSlug/profile", ()
     await tempDb?.cleanup();
   });
 
-  function createApp() {
+  function createApp(actorOverride?: Record<string, unknown>) {
     if (!userProfileRoutes || !errorHandler) {
       throw new Error("user profile route test dependencies were not loaded");
     }
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
-      (req as any).actor = {
+      (req as any).actor = actorOverride ?? {
         type: "board",
         source: "local_implicit",
         userId,
@@ -215,5 +217,145 @@ describeEmbeddedPostgres("GET /companies/:companyId/users/:userSlug/profile", ()
     expect(response.body.recentActivity[0].action).toBe("issue.updated");
     expect(response.body.topAgents[0]).toMatchObject({ agentId, agentName: "Coder", costCents: 42 });
     expect(response.body.topProviders[0]).toMatchObject({ provider: "openai", model: "gpt-test", costCents: 42 });
+  });
+
+  it("redacts restricted record activity details for viewers without database read access", async () => {
+    const memberUserId = randomUUID();
+    const issueId = randomUUID();
+    const restrictedDbId = randomUUID();
+    const openDbId = randomUUID();
+    const restrictedRecordId = randomUUID();
+    const openRecordId = randomUUID();
+    const now = new Date();
+
+    await db.insert(authUsers).values({
+      id: memberUserId,
+      name: "Member Viewer",
+      email: "member@example.com",
+      emailVerified: true,
+      image: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: memberUserId,
+      status: "active",
+      membershipRole: "member",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(recordDatabases).values([
+      {
+        id: restrictedDbId,
+        companyId,
+        path: "finance/secret-budgets",
+        name: "Secret Budgets",
+        singularName: "Budget",
+        accessMode: "restricted",
+      },
+      {
+        id: openDbId,
+        companyId,
+        path: "marketing/campaigns",
+        name: "Campaigns",
+        singularName: "Campaign",
+        accessMode: "company_open",
+      },
+    ]);
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "user",
+        actorId: userId,
+        action: "record.attachment_uploaded",
+        entityType: "record",
+        entityId: restrictedRecordId,
+        details: {
+          sourceIssueId: issueId,
+          databaseId: restrictedDbId,
+          databasePath: "finance/secret-budgets",
+          filename: "executive-salaries.pdf",
+          propertyKeys: ["salary", "bonus"],
+        },
+        createdAt: now,
+      },
+      {
+        companyId,
+        actorType: "user",
+        actorId: userId,
+        action: "record_database.updated",
+        entityType: "record_database",
+        entityId: restrictedDbId,
+        details: {
+          databasePath: "finance/secret-budgets",
+          name: "Secret Budgets",
+        },
+        createdAt: new Date(now.getTime() - 1_000),
+      },
+      {
+        companyId,
+        actorType: "user",
+        actorId: userId,
+        action: "record.created",
+        entityType: "record",
+        entityId: openRecordId,
+        details: {
+          sourceIssueId: issueId,
+          databaseId: openDbId,
+          databasePath: "marketing/campaigns",
+          recordKey: "launch-thread",
+        },
+        createdAt: new Date(now.getTime() - 2_000),
+      },
+    ]);
+
+    const memberApp = createApp({
+      type: "board",
+      source: "session",
+      userId: memberUserId,
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    });
+    const memberRes = await request(memberApp).get(`/api/companies/${companyId}/users/dotta/profile`);
+    expect(memberRes.status).toBe(200);
+
+    const memberRestrictedRec = memberRes.body.recentActivity.find(
+      (entry: { entityId: string }) => entry.entityId === restrictedRecordId,
+    );
+    const memberRestrictedDb = memberRes.body.recentActivity.find(
+      (entry: { entityId: string }) => entry.entityId === restrictedDbId,
+    );
+    const memberOpenRec = memberRes.body.recentActivity.find(
+      (entry: { entityId: string }) => entry.entityId === openRecordId,
+    );
+    expect(memberRestrictedRec?.details).toEqual({ sourceIssueId: issueId, redacted: true });
+    expect(memberRestrictedDb?.details).toEqual({ redacted: true });
+    expect(memberOpenRec?.details).toMatchObject({
+      sourceIssueId: issueId,
+      databasePath: "marketing/campaigns",
+      recordKey: "launch-thread",
+    });
+    expect(JSON.stringify(memberRes.body.recentActivity)).not.toContain("executive-salaries.pdf");
+    expect(JSON.stringify(memberRes.body.recentActivity)).not.toContain("finance/secret-budgets");
+
+    const ownerApp = createApp({
+      type: "board",
+      source: "session",
+      userId,
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    });
+    const ownerRes = await request(ownerApp).get(`/api/companies/${companyId}/users/dotta/profile`);
+    expect(ownerRes.status).toBe(200);
+    const ownerRestrictedRec = ownerRes.body.recentActivity.find(
+      (entry: { entityId: string }) => entry.entityId === restrictedRecordId,
+    );
+    expect(ownerRestrictedRec?.details).toMatchObject({
+      sourceIssueId: issueId,
+      databasePath: "finance/secret-budgets",
+      filename: "executive-salaries.pdf",
+    });
   });
 });

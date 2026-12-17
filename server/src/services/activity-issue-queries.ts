@@ -100,15 +100,34 @@ export function buildRankedActivityForIssuesSubquery(
           limit ${limitLiteral}
         ) al
         union all
-        select (details ->> 'sourceIssueId') as target_issue_id, id as activity_id, created_at
-        from ${activityLog}
-        where company_id = ${companyId}::uuid
-          and entity_type in ('project', 'company_skill')
-          and (
-            (entity_type = 'project' and action = 'project.created')
-            or (entity_type = 'company_skill' and action = 'company.skill_created')
-          )
-          and (details ->> 'sourceIssueId') = any(${sql.param([...uniqueIssueIds])}::text[])
+        select ti.issue_id as target_issue_id, al.id as activity_id, al.created_at
+        from unnest(${sql.param([...uniqueIssueIds])}::text[]) as ti(issue_id)
+        cross join lateral (
+          select id, created_at
+          from ${activityLog}
+          where company_id = ${companyId}::uuid
+            and (details ->> 'sourceIssueId') = ti.issue_id
+            and (details ->> 'sourceIssueId') is not null
+            and entity_type in ('project', 'company_skill', 'record')
+            and (
+              (entity_type = 'project' and action = 'project.created')
+              or (entity_type = 'company_skill' and action = 'company.skill_created')
+              or (
+                entity_type = 'record'
+                and action in (
+                  'record.created',
+                  'record.upserted',
+                  'record.updated',
+                  'record.document_updated',
+                  'record.attachment_uploaded',
+                  'record.relations_linked',
+                  'record.relations_unlinked'
+                )
+              )
+            )
+          order by created_at desc, id desc
+          limit ${limitLiteral}
+        ) al
       ) combined
     ) combined_ranked
     where combined_ranked.rn <= ${limitLiteral}

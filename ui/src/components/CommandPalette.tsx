@@ -8,9 +8,8 @@ import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useSidebar } from "../context/SidebarContext";
 import { issuesApi } from "../api/issues";
-import { authApi } from "../api/auth";
 import { agentsApi } from "../api/agents";
-import { instanceSettingsApi } from "../api/instanceSettings";
+import { accountSessionQueryOptions, experimentalSettingsQueryOptions } from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
 import {
   CommandDialog,
@@ -107,10 +106,7 @@ export function CommandPalette() {
   const { isMobile, setSidebarOpen } = useSidebar();
   const searchQuery = query.trim();
   const onIssueDetail = isOnIssueDetail(location.pathname);
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions);
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const { enabled: responsibilitiesEnabled } = useResponsibilitiesEnabled();
   const fileViewerEnabled = experimentalSettings?.enableExperimentalFileViewer === true;
@@ -141,7 +137,6 @@ export function CommandPalette() {
   const { data: allProjects = [] } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && open,
-    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
   const projects = useMemo(
     () => allProjects,
@@ -159,10 +154,8 @@ export function CommandPalette() {
   const waitingForLabels = hasLabelOperator && labelsQuery.isLoading;
 
   const { data: session } = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
+    ...accountSessionQueryOptions,
     enabled: open,
-    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;

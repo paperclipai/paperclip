@@ -1,5 +1,6 @@
 import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { trackIdleWork } from "./task-admission.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
 import { awsRoleSetup } from "./connectors/aws/setup.js";
@@ -750,29 +751,41 @@ async function gitHubReadGrantAccess(db: Db, companyId: string, connectionId: st
 
 const GITHUB_REPOSITORY_CATALOG_TTL_MS = 60_000;
 const GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS = 5 * 60_000;
+const GITHUB_PERSISTED_GRANT_CATALOG_STALE_TTL_MS = 7 * 24 * 60 * 60_000;
 const GITHUB_CATALOG_FETCH_CONCURRENCY = 4;
 const GITHUB_REPOSITORY_CATALOG_MAX_ENTRIES = 256;
 
-function canReusePersistedGitHubGrantCatalog(
+type PersistedGitHubGrantCatalogState = "fresh" | "stale_reusable" | "unusable";
+
+function classifyPersistedGitHubGrantCatalog(
   grant: typeof connectionGrants.$inferSelect,
   nowMs: number,
-): boolean {
+): PersistedGitHubGrantCatalogState {
   const github = grant.providerTenant?.github;
   if (!github || !Array.isArray(github.repositories) || github.repositories.length === 0) {
-    return false;
+    return "unusable";
   }
   if (github.bindingSync) {
-    return false;
+    return "unusable";
   }
   if (typeof github.lastAccessRefreshAt !== "string") {
-    return false;
+    return "unusable";
   }
   const refreshedAtMs = Date.parse(github.lastAccessRefreshAt);
   if (!Number.isFinite(refreshedAtMs)) {
-    return false;
+    return "unusable";
   }
   const ageMs = nowMs - refreshedAtMs;
-  return ageMs >= -60_000 && ageMs <= GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS;
+  if (ageMs < -60_000) {
+    return "unusable";
+  }
+  if (ageMs <= GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS) {
+    return "fresh";
+  }
+  if (ageMs <= GITHUB_PERSISTED_GRANT_CATALOG_STALE_TTL_MS) {
+    return "stale_reusable";
+  }
+  return "unusable";
 }
 
 interface GitHubRepositoryCatalogResult {
@@ -785,12 +798,26 @@ interface GitHubRepositoryCatalogResult {
 interface GitHubRepositoryCatalogCacheEntry {
   companyId: string;
   expiresAt: number;
+  stale: boolean;
   value: GitHubRepositoryCatalogResult;
+}
+
+interface BackgroundGitHubGrantRefreshEntry {
+  companyId: string;
+  revalKey: string;
+  promise: Promise<void>;
+  run: () => Promise<void>;
+  resolve: () => void;
+  cancelled: boolean;
 }
 
 interface GitHubRepositoryCatalogCacheState {
   entries: Map<string, GitHubRepositoryCatalogCacheEntry>;
   inflight: Map<string, { companyId: string; promise: Promise<GitHubRepositoryCatalogResult> }>;
+  backgroundGrantRefreshes: Map<string, BackgroundGitHubGrantRefreshEntry>;
+  backgroundRefreshQueue: BackgroundGitHubGrantRefreshEntry[];
+  activeBackgroundRefreshes: number;
+  shuttingDown: boolean;
   companyGenerations: Map<string, number>;
 }
 
@@ -802,11 +829,74 @@ function getGitHubRepositoryCatalogCache(db: Db): GitHubRepositoryCatalogCacheSt
     state = {
       entries: new Map(),
       inflight: new Map(),
+      backgroundGrantRefreshes: new Map(),
+      backgroundRefreshQueue: [],
+      activeBackgroundRefreshes: 0,
+      shuttingDown: false,
       companyGenerations: new Map(),
     };
     githubRepositoryCatalogCaches.set(db, state);
   }
   return state;
+}
+
+function pumpBackgroundGitHubGrantRefreshes(cache: GitHubRepositoryCatalogCacheState): void {
+  while (
+    !cache.shuttingDown &&
+    cache.activeBackgroundRefreshes < GITHUB_CATALOG_FETCH_CONCURRENCY &&
+    cache.backgroundRefreshQueue.length > 0
+  ) {
+    const entry = cache.backgroundRefreshQueue.shift()!;
+    if (entry.cancelled) continue;
+    cache.activeBackgroundRefreshes += 1;
+    void trackIdleWork(entry.run()).finally(() => {
+      cache.activeBackgroundRefreshes -= 1;
+      if (cache.backgroundGrantRefreshes.get(entry.revalKey) === entry) {
+        cache.backgroundGrantRefreshes.delete(entry.revalKey);
+      }
+      entry.resolve();
+      pumpBackgroundGitHubGrantRefreshes(cache);
+    });
+  }
+}
+
+export async function shutdownGitHubCatalogRevalidations(
+  db: Db,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const cache = githubRepositoryCatalogCaches.get(db);
+  if (!cache) return;
+  cache.shuttingDown = true;
+  const queued = cache.backgroundRefreshQueue.splice(0);
+  for (const entry of queued) {
+    entry.cancelled = true;
+    if (cache.backgroundGrantRefreshes.get(entry.revalKey) === entry) {
+      cache.backgroundGrantRefreshes.delete(entry.revalKey);
+    }
+    entry.resolve();
+  }
+  const activePromises = [...cache.backgroundGrantRefreshes.values()].map((entry) => entry.promise);
+  if (activePromises.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(activePromises),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function awaitPendingGitHubCatalogRevalidationsForTests(db: Db): Promise<void> {
+  const cache = githubRepositoryCatalogCaches.get(db);
+  if (!cache) return;
+  while (cache.backgroundGrantRefreshes.size > 0) {
+    await Promise.allSettled([...cache.backgroundGrantRefreshes.values()].map((entry) => entry.promise));
+  }
 }
 
 function githubRepositoryCatalogCacheKey(
@@ -4509,6 +4599,7 @@ export function toolAccessService(
     options?: {
       requiredRepositoryIds?: readonly string[];
       preferPersistedCatalog?: boolean;
+      onStaleReused?: () => void;
     },
   ): Promise<GitHubRepositoryCatalogResult> => measureRunPhase("connectors.github.catalog", async () => {
       const [connections, grants, members, memberships] = await Promise.all([
@@ -4604,8 +4695,48 @@ export function toolAccessService(
         task: GrantCatalogTask;
         rows: Array<{ id: string; fullName: string; private?: boolean }>;
         reusedPersisted: boolean;
+        staleReused: boolean;
         failed: boolean;
         unavailable?: RepositoryCatalogUnavailableError;
+      };
+
+      const scheduleBackgroundGitHubGrantRefresh = (
+        connection: typeof toolConnections.$inferSelect,
+        initialGrant: typeof connectionGrants.$inferSelect,
+      ): void => {
+        const cache = getGitHubRepositoryCatalogCache(db);
+        if (cache.shuttingDown) {
+          return;
+        }
+        const revalKey = JSON.stringify([companyId, initialGrant.id]);
+        if (cache.backgroundGrantRefreshes.has(revalKey)) {
+          return;
+        }
+        let resolveEntry!: () => void;
+        const promise = new Promise<void>((resolve) => {
+          resolveEntry = resolve;
+        });
+        const entry: BackgroundGitHubGrantRefreshEntry = {
+          companyId,
+          revalKey,
+          promise,
+          resolve: resolveEntry,
+          cancelled: false,
+          run: async () => {
+            try {
+              await refreshManagedGitHubGrantAccess(connection, initialGrant, actor);
+              if (!cache.shuttingDown) {
+                invalidateGitHubRepositoryCatalog(db, companyId);
+              }
+            } catch {
+              // Best-effort background refresh: swallow provider/credential errors
+              // (which may contain sensitive details) and allow subsequent reads to retry.
+            }
+          },
+        };
+        cache.backgroundGrantRefreshes.set(revalKey, entry);
+        cache.backgroundRefreshQueue.push(entry);
+        pumpBackgroundGitHubGrantRefreshes(cache);
       };
 
       const loadGrantCatalog = async (
@@ -4619,16 +4750,18 @@ export function toolAccessService(
             asRecord(asRecord(connection.config).oauth).connectorProfile ===
               "github.code"
           ) {
-            if (
-              allowPersisted &&
-              canReusePersistedGitHubGrantCatalog(initialGrant, nowMs)
-            ) {
-              return {
-                task,
-                rows: initialGrant.providerTenant!.github!.repositories!,
-                reusedPersisted: true,
-                failed: false,
-              };
+            if (allowPersisted) {
+              const allowStale = !(options?.requiredRepositoryIds?.length);
+              const catalogState = classifyPersistedGitHubGrantCatalog(initialGrant, nowMs);
+              if (catalogState === "fresh" || (allowStale && catalogState === "stale_reusable")) {
+                return {
+                  task,
+                  rows: initialGrant.providerTenant!.github!.repositories!,
+                  reusedPersisted: true,
+                  staleReused: catalogState === "stale_reusable",
+                  failed: false,
+                };
+              }
             }
             const grant = await refreshManagedGitHubGrantAccess(
               connection,
@@ -4639,6 +4772,7 @@ export function toolAccessService(
               task,
               rows: grant.providerTenant?.github?.repositories ?? [],
               reusedPersisted: false,
+              staleReused: false,
               failed: false,
             };
           }
@@ -4668,6 +4802,7 @@ export function toolAccessService(
             task,
             rows,
             reusedPersisted: false,
+            staleReused: false,
             failed: false,
           };
         } catch (error) {
@@ -4677,6 +4812,7 @@ export function toolAccessService(
             task,
             rows: [],
             reusedPersisted: false,
+            staleReused: false,
             failed: true,
             unavailable: findRepositoryCatalogUnavailableError(error) ?? undefined,
           };
@@ -4710,6 +4846,16 @@ export function toolAccessService(
         );
         for (let i = 0; i < reusedIndices.length; i += 1) {
           outcomes[reusedIndices[i]!] = refreshOutcomes[i]!;
+        }
+      }
+
+      for (const outcome of outcomes) {
+        if (outcome.staleReused && outcome.task.initialGrant) {
+          options?.onStaleReused?.();
+          scheduleBackgroundGitHubGrantRefresh(
+            outcome.task.connection,
+            outcome.task.initialGrant,
+          );
         }
       }
 
@@ -4758,10 +4904,13 @@ export function toolAccessService(
     const cached = cache.entries.get(cacheKey);
     if (cached) {
       if (cached.expiresAt > nowMs) {
-        const cachedRepoIds = requiredIds?.length
+        const allowCachedEntry = !(requiredIds?.length && cached.stale);
+        const cachedRepoIds = allowCachedEntry && requiredIds?.length
           ? new Set(cached.value.repositories.map((repository) => repository.id))
           : null;
-        const satisfiesRequired = !requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id));
+        const satisfiesRequired =
+          allowCachedEntry &&
+          (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
         if (satisfiesRequired) {
           // Refresh LRU recency on cache hit.
           cache.entries.delete(cacheKey);
@@ -4782,9 +4931,13 @@ export function toolAccessService(
     }
 
     const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
+    let usedStalePersisted = false;
     const pending = listGitHubRepositories(companyId, userId, localTrusted, {
       ...options,
       preferPersistedCatalog: true,
+      onStaleReused: () => {
+        usedStalePersisted = true;
+      },
     }).then((result) => {
       if (
         result.failedConnectionCount === 0 &&
@@ -4794,6 +4947,7 @@ export function toolAccessService(
         cache.entries.set(cacheKey, {
           companyId,
           expiresAt: now().getTime() + GITHUB_REPOSITORY_CATALOG_TTL_MS,
+          stale: usedStalePersisted,
           value: result,
         });
         while (cache.entries.size > GITHUB_REPOSITORY_CATALOG_MAX_ENTRIES) {
