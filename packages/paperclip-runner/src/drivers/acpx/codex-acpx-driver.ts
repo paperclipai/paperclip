@@ -63,6 +63,7 @@ import {
   createGrokMessageNormalizer,
 } from "../../provider-events.js";
 import { createClaudeSubagentLineageTracker } from "../../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "./antigravity-subagent-lineage.js";
 import {
   canonicalRunnerToolName,
   type RunnerToolCall,
@@ -1554,9 +1555,12 @@ class CodexAcpxSession implements HarnessSession {
         : this.#agent === "antigravity"
           ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
           : (event: AcpRuntimeEvent) => event;
+      const antigravitySubagents = this.#agent === "antigravity"
+        ? createAntigravitySubagentLineageTracker<AcpRuntimeEvent>()
+        : null;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
-        : (event: AcpRuntimeEvent) => event;
+        : antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
       const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
       for await (const raw of turn.events) {
         toolEvidence?.tool(raw);
@@ -1567,7 +1571,15 @@ class CodexAcpxSession implements HarnessSession {
         this.#mapRuntimeEvent(normalizeMessage(trackSubagents(normalizeToolEvent(projected))), turnId, ++index);
       }
       const result = await turn.result;
-      if (result.status === "completed") { piMessages?.settle(); kimiMessages?.settle(); }
+      if (result.status === "completed") {
+        piMessages?.settle();
+        kimiMessages?.settle();
+        if (antigravitySubagents) {
+          for (const settled of antigravitySubagents.settle()) {
+            this.#mapRuntimeEvent(settled as AcpRuntimeEvent, turnId, ++index);
+          }
+        }
+      }
       await drainExtensions();
       const usageAfter = await readUsageStatus(this.#host);
       // Diagnostic projection failures cannot replace the provider's terminal result.
