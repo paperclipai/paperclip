@@ -37,7 +37,6 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   onResponse?: () => void;
   onOpenFile?: (file: FileViewerUrlState) => void;
   onOpenFolder?: (folder: FileViewerFolderState) => void;
-  /** Opens one of this task's text attachments; never inherit the host task's handler. */
   onOpenTextAttachment?: (attachmentId: string, title: string) => void;
 }) {
   const { id, companyId } = issue;
