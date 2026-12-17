@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { createDb, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
+import { createDb, controllerInstances, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
@@ -12,6 +12,7 @@ import { pluginRegistryService } from "../services/plugin-registry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_PLUGIN_SCHEDULE_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -474,5 +475,171 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
   it("deleting the last job cancels its future deadline", async () => {
     await job(); await start(); await settled(); await pluginJobStore(db).deleteAllJobs(pluginId); await quiet();
+  });
+
+  it("handles concurrent syncJobDeclarations for the same job key without unique violations", async () => {
+    const store = pluginJobStore(db);
+    const declarations = [{ jobKey: "concurrent-sync", displayName: "Concurrent Sync", schedule: "*/5 * * * *" }];
+    await Promise.all([
+      store.syncJobDeclarations(pluginId, declarations),
+      store.syncJobDeclarations(pluginId, declarations),
+      store.syncJobDeclarations(pluginId, declarations),
+    ]);
+    const rows = await store.listJobs(pluginId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ jobKey: "concurrent-sync", schedule: "*/5 * * * *", status: "active" });
+
+    // Preserves nextRunAt when schedule is unchanged and resets it when schedule changes.
+    const savedNext = new Date(Date.now() + 300_000);
+    await store.updateRunTimestamps(rows[0]!.id, new Date(0), savedNext);
+    await store.syncJobDeclarations(pluginId, declarations);
+    expect((await store.getJobById(rows[0]!.id))?.nextRunAt?.getTime()).toBe(savedNext.getTime());
+
+    await store.syncJobDeclarations(pluginId, [{ jobKey: "concurrent-sync", displayName: "Concurrent Sync", schedule: "0 * * * *" }]);
+    const updated = await store.getJobById(rows[0]!.id);
+    expect(updated?.schedule).toBe("0 * * * *");
+    expect(updated?.nextRunAt).toBeNull();
+  });
+
+  it("handles concurrent pluginRegistryService.upsertJob for the same job key without unique violations", async () => {
+    const registry = pluginRegistryService(db);
+    const results = await Promise.all([
+      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *" }),
+      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *" }),
+      registry.upsertJob(pluginId, "concurrent-upsert", { schedule: "*/10 * * * *" }),
+    ]);
+    const uniqueIds = new Set(results.map((r) => r?.id));
+    expect(uniqueIds.size).toBe(1);
+    const rows = await pluginJobStore(db).listJobs(pluginId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ jobKey: "concurrent-upsert", schedule: "*/10 * * * *", status: "active" });
+  });
+
+  it("tags dispatched plugin job runs with the owning controller boot id", async () => {
+    await due("tagged");
+    await start();
+    await completed();
+    const allRuns = await runs();
+    expect(allRuns).toHaveLength(1);
+    expect(allRuns[0]!.status).toBe("succeeded");
+    expect(allRuns[0]!.logs).toContain(`[controller:${currentControllerBootId()}]`);
+  });
+
+  it("recovers a stranded running job run from a stopped/fenced controller and dispatches the due tick", async () => {
+    const deadBootId = randomUUID();
+    const fencedBootId = randomUUID();
+    await db.insert(controllerInstances).values([
+      {
+        bootId: deadBootId,
+        processSpace: "test-dead-space",
+        pid: 999_991,
+        leaseExpiresAt: sql`now() - interval '5 minutes'`,
+        stoppedAt: sql`now() - interval '1 minute'`,
+      },
+      {
+        bootId: fencedBootId,
+        processSpace: "test-fenced-space",
+        pid: 999_993,
+        leaseExpiresAt: sql`now() - interval '5 minutes'`,
+        fencedAt: sql`now() - interval '1 minute'`,
+      },
+    ]);
+    try {
+      const stoppedJob = await due("recover-stopped");
+      const fencedJob = await due("recover-fenced");
+      const [strandedStopped, strandedFenced] = await db.insert(pluginJobRuns).values([
+        {
+          jobId: stoppedJob.id,
+          pluginId,
+          trigger: "schedule",
+          status: "running",
+          startedAt: sql`now() - interval '10 seconds'`,
+          logs: [`[controller:${deadBootId}]`],
+        },
+        {
+          jobId: fencedJob.id,
+          pluginId,
+          trigger: "schedule",
+          status: "running",
+          startedAt: sql`now() - interval '10 seconds'`,
+          logs: [`[controller:${fencedBootId}]`],
+        },
+      ]).returning();
+
+      await start();
+      await completed(4);
+
+      const allRuns = await runs();
+      expect(allRuns.find((r) => r.id === strandedStopped!.id)).toMatchObject({
+        status: "failed",
+        error: "Plugin job owner terminated before completion",
+      });
+      expect(allRuns.find((r) => r.id === strandedFenced!.id)).toMatchObject({
+        status: "failed",
+        error: "Plugin job owner terminated before completion",
+      });
+      expect(allRuns.filter((r) => r.status === "succeeded")).toHaveLength(2);
+      expect(rpc).toHaveBeenCalledTimes(2);
+    } finally {
+      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, deadBootId));
+      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, fencedBootId));
+    }
+  });
+
+  it("does not reap a running job owned by a live peer controller and recovers it once the peer stops via bounded failover recheck", async () => {
+    const livePeerBootId = randomUUID();
+    await db.insert(controllerInstances).values({
+      bootId: livePeerBootId,
+      processSpace: "test-live-space",
+      pid: 999_992,
+      leaseExpiresAt: sql`now() + interval '5 minutes'`,
+    });
+    try {
+      const row = await due("live-peer-owned");
+      const [peerRun] = await db.insert(pluginJobRuns).values({
+        jobId: row.id,
+        pluginId,
+        trigger: "schedule",
+        status: "running",
+        startedAt: sql`now() - interval '2 seconds'`,
+        logs: [`[controller:${livePeerBootId}]`],
+      }).returning();
+
+      await start();
+      await settled();
+      // Advance past the initial registerPlugin coalesced wake so only the
+      // failover recheck deadline remains scheduled.
+      await vi.advanceTimersByTimeAsync(31_000);
+      await settled();
+
+      const stillRunning = await runs();
+      expect(stillRunning).toHaveLength(1);
+      expect(stillRunning[0]).toMatchObject({ id: peerRun!.id, status: "running" });
+      expect(rpc).not.toHaveBeenCalled();
+      const recheckAt = coordinator!.nextWakeAt();
+      expect(recheckAt).not.toBeNull();
+      expect(recheckAt! - Date.now()).toBeLessThanOrEqual(30_000);
+
+      // Once the peer stops, the scheduled failover recheck recovers the stranded
+      // run and dispatches the due tick without needing any external wake.
+      await db
+        .update(controllerInstances)
+        .set({ stoppedAt: sql`now()` })
+        .where(eq(controllerInstances.bootId, livePeerBootId));
+      await vi.advanceTimersByTimeAsync(Math.max(0, recheckAt! - Date.now()) + 1_000);
+      await completed(2);
+
+      const finalRuns = await runs();
+      expect(finalRuns.find((r) => r.id === peerRun!.id)).toMatchObject({
+        status: "failed",
+        error: "Plugin job owner terminated before completion",
+      });
+      expect(finalRuns.find((r) => r.id !== peerRun!.id)).toMatchObject({
+        status: "succeeded",
+      });
+      expect(rpc).toHaveBeenCalledTimes(1);
+    } finally {
+      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, livePeerBootId));
+    }
   });
 });
