@@ -468,6 +468,35 @@ export function invalidateVisibleRowDetails(
   }
 }
 
+function hasCachedCompanyIssues(
+  queryClient: Pick<QueryClient, "getQueriesData">,
+  companyId: string,
+): boolean {
+  if (typeof queryClient.getQueriesData !== "function") return false;
+  const labelsKey = queryKeys.issues.labels(companyId);
+  const onboardingKey = queryKeys.issues.onboardingFirstTask(companyId);
+  const starPromptKey = queryKeys.issues.starPromptDone(companyId);
+  const visibleRowDetailsKey = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
+  for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: queryKeys.issues.list(companyId) })) {
+    if (
+      startsWithQueryKey(queryKey, labelsKey) ||
+      startsWithQueryKey(queryKey, onboardingKey) ||
+      startsWithQueryKey(queryKey, starPromptKey) ||
+      startsWithQueryKey(queryKey, visibleRowDetailsKey)
+    ) {
+      continue;
+    }
+    if (Array.isArray(data) && data.length > 0) return true;
+    const record = readRecord(data);
+    if (!record) continue;
+    if (Array.isArray(record.issues) && record.issues.length > 0) return true;
+    if (Array.isArray(record.pages) && record.pages.some((page) => Array.isArray(page) && page.length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function shouldRefreshOnboardingFirstTask(
   queryClient: QueryClient,
   companyId: string,
@@ -477,7 +506,9 @@ export function shouldRefreshOnboardingFirstTask(
     queryKeys.issues.onboardingFirstTask(companyId),
   );
   if (!cached) return false;
-  if (cached.length === 0) return action === "issue.created";
+  if (cached.length === 0) {
+    return action === "issue.created" && !hasCachedCompanyIssues(queryClient, companyId);
+  }
   const hasUnfinished = cached.some(
     (issue) =>
       issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
