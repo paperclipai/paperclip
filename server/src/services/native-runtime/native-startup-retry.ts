@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
 import { connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
-import { aiRoutingHarness, readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
+import { agentHarnessName, readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
@@ -113,13 +113,14 @@ export function runProviderLimitHarness(runnerProfileJson: unknown): string | nu
 
   if (adapterType === "paperclip_runner" || (!adapterType && providerKind)) {
     if (!providerKind) return null;
-    const harness = aiRoutingHarness("paperclip_runner", providerKind, acpxAgent);
-    return harness !== "unsupported" ? harness : null;
+    return agentHarnessName("paperclip_runner", {
+      provider: providerKind,
+      ...(acpxAgent ? { acpxAgent } : {}),
+    });
   }
 
   if (!adapterType) return null;
-  const harness = aiRoutingHarness(adapterType);
-  return harness !== "unsupported" ? harness : null;
+  return agentHarnessName(adapterType);
 }
 
 /** SQL expression mirroring `runProviderLimitHarness` for host-credential filtering. */
@@ -129,17 +130,21 @@ function recordedHostHarnessSql() {
   const providerKind = sql`nullif(btrim(${provider} ->> 'kind'), '')`;
   const acpxAgent = sql`nullif(btrim(${provider} ->> 'agent'), '')`;
   const runnerHarness = sql`case
-    when ${providerKind} = 'acpx' and ${acpxAgent} = 'copilot' then 'copilot_runtime'
-    when ${providerKind} = 'acpx' and ${acpxAgent} = 'antigravity' then 'antigravity_runtime'
-    when ${providerKind} = 'acpx' and ${acpxAgent} = 'claude' then 'claude_local'
-    when ${providerKind} = 'acpx' and ${acpxAgent} = 'grok' then 'grok_local'
-    when ${providerKind} = 'acpx' and ${acpxAgent} = 'pi' then 'pi_local'
-    when ${providerKind} = 'claude' then 'claude_local'
+    when ${providerKind} is null then null
     when ${providerKind} = 'codex' then 'codex_local'
     when ${providerKind} = 'opencode' then 'opencode_local'
-    when ${providerKind} = 'grok' then 'grok_local'
-    when ${providerKind} = 'pi' then 'pi_local'
-    else null
+    when ${providerKind} = 'acpx' then case coalesce(${acpxAgent}, 'claude')
+      when 'codex' then 'codex_local'
+      when 'claude' then 'claude_local'
+      when 'grok' then 'grok_local'
+      when 'cursor' then 'cursor'
+      when 'pi' then 'pi_local'
+      when 'kimi' then 'kimi_local'
+      when 'antigravity' then 'antigravity_runtime'
+      when 'copilot' then 'copilot_runtime'
+      else 'acpx:' || ${acpxAgent}
+    end
+    else ${providerKind}
   end`;
   return sql`case
     when ${adapterType} = 'paperclip_runner' or (${adapterType} is null and ${providerKind} is not null)

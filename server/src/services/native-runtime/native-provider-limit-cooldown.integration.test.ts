@@ -302,5 +302,46 @@ describe("native provider limit cooldown", () => {
         now,
       }),
     ).toBeNull();
+    // acpx+codex runner failures also scope to codex_local without blocking claude_local.
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "failed",
+      startedAt: new Date(Date.now() - 2 * 60_000),
+      finishedAt: new Date(Date.now() - 60_000),
+      errorCode: "native_provider_usage_limit",
+      runnerProfileJson: {
+        adapterDispatch: { adapterType: "paperclip_runner" },
+        nativeExecutionInput: { provider: { kind: "acpx", agent: "codex" } },
+      },
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "openai",
+          phase: "turn",
+          category: "rate_limit",
+          message: "Try again later.",
+          retryability: "unknown",
+        },
+      },
+    });
+    expect(
+      await agentProviderLimitCooldown(db, {
+        companyId,
+        agentId,
+        credential: { kind: "host", harness: "codex_local" },
+        now,
+      }),
+    ).toMatchObject({ category: "rate_limit" });
+    expect(
+      await agentProviderLimitCooldown(db, {
+        companyId,
+        agentId,
+        credential: { kind: "host", harness: "claude_local" },
+        now,
+      }),
+    ).toBeNull();
   });
 });

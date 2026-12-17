@@ -93,6 +93,39 @@ describe("runProviderLimitHarness and host-credential scoping", () => {
         nativeExecutionInput: { provider: { kind: "acpx", agent: "antigravity" } },
       }),
     ).toBe("antigravity_runtime");
+    expect(
+      runProviderLimitHarness({
+        adapterDispatch: { adapterType: "paperclip_runner" },
+        nativeExecutionInput: { provider: { kind: "acpx", agent: "codex" } },
+      }),
+    ).toBe("codex_local");
+    expect(
+      runProviderLimitHarness({
+        adapterDispatch: { adapterType: "paperclip_runner" },
+        nativeExecutionInput: { provider: { kind: "acpx" } },
+      }),
+    ).toBe("claude_local");
+    expect(
+      runProviderLimitHarness({
+        adapterDispatch: { adapterType: "paperclip_runner" },
+        nativeExecutionInput: { provider: { kind: "acpx", agent: "kimi" } },
+      }),
+    ).toBe("kimi_local");
+    expect(
+      runProviderLimitHarness({
+        adapterDispatch: { adapterType: "paperclip_runner" },
+        nativeExecutionInput: { provider: { kind: "acpx", agent: "cursor" } },
+      }),
+    ).toBe("cursor");
+    expect(
+      runProviderLimitHarness({
+        adapterDispatch: { adapterType: "paperclip_runner" },
+        nativeExecutionInput: { provider: { kind: "acpx", agent: "custom" } },
+      }),
+    ).toBe("acpx:custom");
+    expect(runProviderLimitHarness({ adapterDispatch: { adapterType: "cursor_cloud" } })).toBe("cursor_cloud");
+    expect(runProviderLimitHarness({ adapterDispatch: { adapterType: "claude_managed" } })).toBe("claude_managed");
+    expect(runProviderLimitHarness({ adapterDispatch: { adapterType: "aws_agentcore" } })).toBe("aws_agentcore");
     expect(runProviderLimitHarness({ adapterDispatch: { adapterType: "paperclip_runner" } })).toBeNull();
     expect(runProviderLimitHarness(null)).toBeNull();
   });
@@ -241,5 +274,118 @@ describe("runProviderLimitHarness and host-credential scoping", () => {
     );
     expect(runnerCodexDeferred).toBe(true);
     expect(deps.setRunStatusIfRunning).toHaveBeenCalledTimes(1);
+
+    // Omitted provider defaults to codex_local on paperclip_runner, so it is held by a codex_local limit.
+    const runnerDefaultDeferred = await wait.deferRunForProviderLimit(
+      run as never,
+      {
+        id: agentId,
+        companyId,
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: {},
+      } as never,
+      { resumingAdmittedRun: false, conversation: false },
+    );
+    expect(runnerDefaultDeferred).toBe(true);
+    expect(deps.setRunStatusIfRunning).toHaveBeenCalledTimes(2);
+
+    // provider: "acpx" with omitted acpxAgent defaults to claude_local and is not held by codex_local.
+    const runnerAcpxDefaultDeferred = await wait.deferRunForProviderLimit(
+      run as never,
+      {
+        id: agentId,
+        companyId,
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx" },
+        runtimeConfig: {},
+      } as never,
+      { resumingAdmittedRun: false, conversation: false },
+    );
+    expect(runnerAcpxDefaultDeferred).toBe(false);
+    expect(deps.setRunStatusIfRunning).toHaveBeenCalledTimes(2);
+
+    // Direct cloud/hosted and specialized acpx harnesses keep distinct scopes instead of wildcarding.
+    for (const agent of [
+      { adapterType: "claude_managed", adapterConfig: {} },
+      { adapterType: "cursor_cloud", adapterConfig: {} },
+      { adapterType: "aws_agentcore", adapterConfig: {} },
+      { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "kimi" } },
+    ]) {
+      const deferred = await wait.deferRunForProviderLimit(
+        run as never,
+        { id: agentId, companyId, ...agent, runtimeConfig: {} } as never,
+        { resumingAdmittedRun: false, conversation: false },
+      );
+      expect(deferred).toBe(false);
+    }
+    expect(deps.setRunStatusIfRunning).toHaveBeenCalledTimes(2);
+
+    // acpx:kimi still respects a kimi_local host failure while claude_managed does not.
+    const kimiLimitDb = createCooldownMockDb([
+      makeQuotaFailureRow(
+        {
+          adapterDispatch: { adapterType: "paperclip_runner" },
+          nativeExecutionInput: { provider: { kind: "acpx", agent: "kimi" } },
+        },
+        5,
+        resetAt,
+      ),
+    ]);
+    const kimiWait = createProviderLimitWait(kimiLimitDb as never, deps as never);
+    expect(
+      await kimiWait.deferRunForProviderLimit(
+        run as never,
+        {
+          id: agentId,
+          companyId,
+          adapterType: "paperclip_runner",
+          adapterConfig: { provider: "acpx", acpxAgent: "kimi" },
+          runtimeConfig: {},
+        } as never,
+        { resumingAdmittedRun: false, conversation: false },
+      ),
+    ).toBe(true);
+    expect(
+      await kimiWait.deferRunForProviderLimit(
+        run as never,
+        {
+          id: agentId,
+          companyId,
+          adapterType: "claude_managed",
+          adapterConfig: {},
+          runtimeConfig: {},
+        } as never,
+        { resumingAdmittedRun: false, conversation: false },
+      ),
+    ).toBe(false);
+
+    // agentProviderLimitCooldown scopes acpx+codex to codex_local without blocking claude_local.
+    const acpxCodexCooldownDb = createCooldownMockDb([
+      makeQuotaFailureRow(
+        {
+          adapterDispatch: { adapterType: "paperclip_runner" },
+          nativeExecutionInput: { provider: { kind: "acpx", agent: "codex" } },
+        },
+        5,
+        resetAt,
+      ),
+    ]);
+    expect(
+      await agentProviderLimitCooldown(acpxCodexCooldownDb as never, {
+        companyId,
+        agentId,
+        credential: { kind: "host", harness: "codex_local" },
+        now,
+      }),
+    ).toMatchObject({ category: "quota_exhausted" });
+    expect(
+      await agentProviderLimitCooldown(acpxCodexCooldownDb as never, {
+        companyId,
+        agentId,
+        credential: { kind: "host", harness: "claude_local" },
+        now,
+      }),
+    ).toBeNull();
   });
 });
