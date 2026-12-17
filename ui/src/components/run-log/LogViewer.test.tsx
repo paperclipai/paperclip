@@ -427,6 +427,21 @@ describe("LogViewer persisted log polling", () => {
     await renderViewer(<LogViewer run={liveRun} adapterType="process" />);
     expect(readLogMock).toHaveBeenCalledTimes(2);
 
+    // Terminal runs whose final logBytes is unknown (null) stay uncached
+    readLogMock.mockClear();
+    const unfinalizedTerminalRun = makeRun({
+      id: "run-term-null-bytes",
+      status: "succeeded",
+      logRef: "runs/run-term-null-bytes.ndjson",
+      logBytes: null,
+    });
+    await renderViewer(<LogViewer run={unfinalizedTerminalRun} adapterType="process" />);
+    expect(readLogMock).toHaveBeenCalledTimes(1);
+
+    await renderViewer(<div />);
+    await renderViewer(<LogViewer run={unfinalizedTerminalRun} adapterType="process" />);
+    expect(readLogMock).toHaveBeenCalledTimes(2);
+
     // Abort forwarding on unmount for in-flight cached terminal log page read
     let capturedSignal: AbortSignal | undefined;
     readLogMock.mockImplementationOnce((_runId: string, _offset: number, _limit: number, opts?: { signal?: AbortSignal }) => {

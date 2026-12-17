@@ -438,7 +438,7 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       const offset = logOffsetRef.current;
       try {
         let result;
-        if (isTerminalRun && !wasLiveRef.current && Boolean(run.logRef)) {
+        if (isTerminalRun && !wasLiveRef.current && Boolean(run.logRef) && typeof run.logBytes === "number") {
           if (signal.aborted) {
             throw new DOMException("History read cancelled", "AbortError");
           }
