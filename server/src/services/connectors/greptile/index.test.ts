@@ -226,7 +226,9 @@ describe("Greptile REST connector", () => {
       [429, "greptile_rate_limited"],
     ] as const) {
       const client = greptileClient(HEADERS, async () => jsonResponse({ title: `leak ${KEY}` }, status));
-      const error = await client.invoke("greptile_get_repository", { id: "1" }).catch((caught: unknown) => caught as { message?: unknown });
+      const error = (await client
+        .invoke("greptile_get_repository", { id: "1" })
+        .catch((caught: unknown) => caught)) as { message?: unknown };
       expect(error).toMatchObject({ status, details: { code } });
       expect(String(error.message)).not.toContain(KEY);
     }
@@ -254,6 +256,11 @@ describe("Greptile REST connector", () => {
       status: 502,
       details: { code: "greptile_invalid_response" },
     });
+
+    const timedOutCreate = greptileClient(HEADERS, async () => jsonResponse({}), AbortSignal.timeout(30_000), Date.now() - 1);
+    await expect(
+      timedOutCreate.invoke("greptile_create_code_review", { repositoryId: "1", changeType: "MERGE_REQUEST", mergeRequestKey: "4" }),
+    ).rejects.toMatchObject({ status: 502, details: { code: "greptile_outcome_unknown" } });
 
     const expired = greptileClient(HEADERS, async () => jsonResponse({}), AbortSignal.timeout(30_000), Date.now() - 1);
     await expect(expired.probe()).rejects.toMatchObject({ status: 504, details: { code: "greptile_deadline_exceeded" } });

@@ -78,9 +78,22 @@ export function connectorToolPolicy(sourceTemplateKey?: string | null, connectio
   classifyRisk?: (tool: ToolDescriptor) => ToolRiskLevel | null;
   quarantineNewEntries: boolean;
 } {
-  const policy = (connection && reviewedPolicies.find(candidate => candidate.matchesEndpoint?.(connection)))
-    || bySource.get(sourceTemplateKey ?? "")
-    || declaredPolicy(sourceTemplateKey);
+  const endpointPolicy = connection && reviewedPolicies.find(candidate => candidate.matchesEndpoint?.(connection));
+  const sourcePolicy = bySource.get(sourceTemplateKey ?? "");
+  const declared = declaredPolicy(sourceTemplateKey);
+  if (!endpointPolicy && sourcePolicy && declared) {
+    // An app can pair a reviewed REST adapter with other methods (such as a
+    // hosted MCP server) whose tools only its declared review lists. The
+    // adapter classifies its own tools; the declared review covers the rest,
+    // and connections the adapter does not serve keep the declared quarantine.
+    const servesConnection = !connection || !sourcePolicy.matchesConnection || sourcePolicy.matchesConnection(connection);
+    return {
+      sourceTemplateKey: sourcePolicy.sourceTemplateKey,
+      classifyRisk: tool => sourcePolicy.classifyRisk?.(tool) ?? declared.classifyRisk?.(tool) ?? null,
+      quarantineNewEntries: servesConnection ? sourcePolicy.quarantineNewEntries : declared.quarantineNewEntries,
+    };
+  }
+  const policy = endpointPolicy || sourcePolicy || declared;
   return {
     sourceTemplateKey: policy?.sourceTemplateKey ?? sourceTemplateKey ?? null,
     classifyRisk: policy?.classifyRisk,

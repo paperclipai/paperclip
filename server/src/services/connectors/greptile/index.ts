@@ -207,7 +207,21 @@ export function greptileClient(
         return asObject(body, "repository");
       }
       case "greptile_create_code_review": {
-        const response = await transport.send({ method: "POST", path: "/code-reviews", jsonBody: args });
+        let response: Awaited<ReturnType<typeof transport.send>>;
+        try {
+          response = await transport.send({ method: "POST", path: "/code-reviews", jsonBody: args });
+        } catch (error) {
+          // Greptile may have accepted the review before the deadline fired, so
+          // a retry could spend credits twice or cancel the first review.
+          if (error instanceof HttpError && error.status === 504) {
+            throw new HttpError(
+              502,
+              "Greptile review request timed out and may have started; list recent code reviews before retrying.",
+              { code: "greptile_outcome_unknown" },
+            );
+          }
+          throw error;
+        }
         const review = asObject(transport.sanitize(response.body), "code review");
         if (typeof review.id !== "string" || review.id.length === 0) {
           throw new HttpError(
