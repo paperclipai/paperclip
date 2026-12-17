@@ -353,7 +353,6 @@ export function IssueProperties({
   const hasKnownPlanDocument =
     Boolean(paneTabPlanDocument)
     || Boolean(issue.planDocument)
-    || Boolean(issue.legacyPlanDocument)
     || Boolean(issueDocumentsList?.some((doc) => doc.key === "plan"));
   const hasPlanOrStandaloneDoc =
     Boolean(paneTabPlanDocument) || paneTabStandaloneDocuments.length > 0;

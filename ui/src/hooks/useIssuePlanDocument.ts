@@ -155,9 +155,9 @@ function hasLiveKnownMissingPlan(
     ]) {
       if (!isFreshLiveRead(detailKey)) continue;
       const cached = queryClient.getQueryData<
-        Pick<Issue, "documentSummaries" | "legacyPlanDocument" | "planDocument">
+        Pick<Issue, "documentSummaries" | "planDocument">
       >(detailKey);
-      if (cached?.planDocument != null || cached?.legacyPlanDocument != null) return false;
+      if (cached?.planDocument != null) return false;
       if (!Array.isArray(cached?.documentSummaries)) continue;
       if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
       sawFreshAbsence = true;

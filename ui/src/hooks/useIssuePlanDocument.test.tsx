@@ -342,7 +342,7 @@ it("fetches the plan when mounted with issue id and live detail cached under iss
   });
 });
 
-it("fetches the plan when mounted with issue id and live detail cached under issue identifier has legacyPlanDocument", async () => {
+it("skips a cold 404 plan fetch when live detail cached under issue identifier has only legacyPlanDocument and no plan summary", async () => {
   const identifierIssue = {
     ...issue,
     id: "issue-uuid-3",
@@ -360,9 +360,10 @@ it("fetches the plan when mounted with issue id and live detail cached under iss
 
   await mount("issue-uuid-3");
   await vi.waitFor(() => {
-    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith("issue-uuid-3", "plan");
-    expect(host.textContent).toBe("Saved plan");
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
   });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.textContent).toBe("No plan");
 });
 
 it("bounds cache scans to O(1) after initial alias discovery across many cached issues and pending cache updates", async () => {
