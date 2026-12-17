@@ -531,6 +531,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const unfinishedOtherContextRunId = randomUUID();
     const finishedActivityRunId = randomUUID();
     const queuedBeforeWindowActivityRunId = randomUUID();
+    const finishedAfterWindowActivityRunId = randomUUID();
     const liveActivityRunId = randomUUID();
 
     await db.insert(issues).values([
@@ -635,16 +636,14 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         contextSnapshot: {},
       },
       {
-        id: queuedBeforeWindowActivityRunId,
-        companyId,
-        agentId: agentAId,
-        status: "succeeded",
-        invocationSource: "on_demand",
-        startedAt: new Date("2026-03-01T00:05:00Z"),
-        finishedAt: new Date("2026-03-01T00:15:00Z"),
-        createdAt: new Date("2026-02-28T23:50:00Z"),
-        updatedAt: new Date("2026-03-01T00:15:00Z"),
-        contextSnapshot: {},
+        id: queuedBeforeWindowActivityRunId, companyId, agentId: agentAId, status: "succeeded", invocationSource: "on_demand",
+        startedAt: new Date("2026-03-01T00:05:00Z"), finishedAt: new Date("2026-03-01T00:15:00Z"),
+        createdAt: new Date("2026-02-28T23:50:00Z"), updatedAt: new Date("2026-03-01T00:15:00Z"), contextSnapshot: {},
+      },
+      {
+        id: finishedAfterWindowActivityRunId, companyId, agentId: agentAId, status: "succeeded", invocationSource: "on_demand",
+        startedAt: new Date("2026-03-01T23:50:00Z"), finishedAt: new Date("2026-03-02T00:15:00Z"),
+        createdAt: new Date("2026-03-01T23:50:00Z"), updatedAt: new Date("2026-03-02T00:15:00Z"), contextSnapshot: {},
       },
       {
         id: liveActivityRunId,
@@ -677,6 +676,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
       { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: finishedActivityRunId, createdAt: new Date("2026-02-20T00:05:00Z") },
       { companyId, actorType: "agent", actorId: agentAId, action: "issue.comment_added", entityType: "issue", entityId: issueId, agentId: agentAId, runId: finishedActivityRunId, createdAt: new Date("2026-02-20T00:06:00Z") },
       { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: queuedBeforeWindowActivityRunId, createdAt: new Date("2026-02-28T23:55:00Z") },
+      { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: finishedAfterWindowActivityRunId, createdAt: new Date("2026-03-02T00:10:00Z") },
       { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: liveActivityRunId, createdAt: new Date("2026-03-01T14:01:00Z") },
     ]);
     await db.execute(sql`analyze heartbeat_runs`);
@@ -704,6 +704,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         unfinishedOtherContextRunId,
         finishedActivityRunId,
         queuedBeforeWindowActivityRunId,
+        finishedAfterWindowActivityRunId,
         liveActivityRunId,
       ]),
     );

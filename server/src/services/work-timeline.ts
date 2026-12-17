@@ -588,7 +588,8 @@ export function workTimelineService(db: Db) {
         ),
       async () => {
         const fromIso = from.toISOString();
-        const createdOrStartedBeforeWindow = sql`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz)`;
+        const toIso = to.toISOString();
+        const finishedOutsideWindow = sql`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
         const [inWindowPairs, straddlingRuns] = await Promise.all([
           db
             .select({ runId: activityLog.runId, issueId: activityLog.entityId })
@@ -605,8 +606,9 @@ export function workTimelineService(db: Db) {
             )
             .groupBy(activityLog.runId, activityLog.entityId),
           unionAll(
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, createdOrStartedBeforeWindow)),
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(liveRunArm, createdOrStartedBeforeWindow)),
+            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, finishedOutsideWindow)),
+            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
+            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
           ),
         ]);
         const straddlingRunIds = maybeUuidList(straddlingRuns.map((row) => row.runId));
