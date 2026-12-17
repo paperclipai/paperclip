@@ -296,7 +296,7 @@ export function InterruptAssignConfirm({
           type="button"
           onClick={onConfirm}
           data-testid="interrupt-assign-confirm-action"
-          className={uiStyle("rounded bg-amber-600 px-2 py-0.5 font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400", "rounded bg-warning px-2 py-0.5 font-medium text-white hover:bg-warning")}
+          className={uiStyle("rounded bg-amber-600 px-2 py-0.5 font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400", "rounded bg-warning px-2 py-0.5 font-medium text-background hover:bg-warning/90")}
         >
           {copy.confirmAction}
         </button>
