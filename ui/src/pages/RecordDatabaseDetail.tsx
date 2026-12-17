@@ -13,10 +13,14 @@ import {
   type UpdateRecordDatabaseDto,
   type UpdateRecordViewDto,
 } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { recordsApi } from "@/api/records";
+import {
+  recordAgentsDirectoryQueryOptions,
+  recordDatabaseQueryOptions,
+  recordMembersDirectoryQueryOptions,
+  recordsDatabasesQueryOptions,
+} from "./records/records-queries";
 import { EmptyState } from "@/components/EmptyState";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -107,32 +111,24 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  const databaseQuery = useQuery({
-    queryKey: queryKeys.records.database(selectedCompanyId ?? "", databasePath),
-    queryFn: () => recordsApi.getDatabase(selectedCompanyId!, databasePath),
-    enabled: Boolean(selectedCompanyId && databasePath),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const databaseQuery = useQuery(
+    recordDatabaseQueryOptions(selectedCompanyId, databasePath),
+  );
   const dbQueryView = useQueryView(databaseQuery);
 
-  const allDatabasesQuery = useQuery({
-    queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
-    queryFn: () => recordsApi.listDatabases(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId && editDatabaseOpen),
-  });
+  const allDatabasesQuery = useQuery(
+    recordsDatabasesQueryOptions(selectedCompanyId, {
+      enabled: editDatabaseOpen,
+    }),
+  );
 
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const agentsQuery = useQuery(
+    recordAgentsDirectoryQueryOptions(selectedCompanyId),
+  );
 
-  const membersQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId ?? "__none__"),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const membersQuery = useQuery(
+    recordMembersDirectoryQueryOptions(selectedCompanyId),
+  );
 
   const agentLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -343,11 +339,16 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       queryPayload,
     ),
     initialPageParam: null as string | null,
-    queryFn: ({ pageParam }) =>
-      recordsApi.queryRecords(selectedCompanyId!, databasePath, {
-        ...queryPayload,
-        cursor: pageParam,
-      }),
+    queryFn: ({ pageParam, signal }) =>
+      recordsApi.queryRecords(
+        selectedCompanyId!,
+        databasePath,
+        {
+          ...queryPayload,
+          cursor: pageParam,
+        },
+        { signal },
+      ),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(selectedCompanyId && isViewReady),
     staleTime: 30_000,

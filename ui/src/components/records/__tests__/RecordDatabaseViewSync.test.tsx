@@ -341,6 +341,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       expect.objectContaining({
         sorts: [{ field: "createdAt", direction: "desc" }],
       }),
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -418,6 +419,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       "company-1",
       "connectors",
       expect.objectContaining({ search: "git" }),
+      { signal: expect.any(AbortSignal) },
     );
     await vi.waitFor(() => {
       expect(container.textContent).toContain("GitHub Connector");
@@ -507,6 +509,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       expect.objectContaining({
         filters: [{ field: "status", operator: "eq", value: "ready" }],
       }),
+      { signal: expect.any(AbortSignal) },
     );
   });
 

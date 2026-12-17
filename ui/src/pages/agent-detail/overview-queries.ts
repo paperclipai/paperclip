@@ -1,3 +1,4 @@
+import type { QueryFunctionContext } from "@tanstack/react-query";
 import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { companySkillsApi } from "@/api/companySkills";
@@ -114,7 +115,8 @@ export function agentOverviewSkillsSnapshotQueryOptions(input: {
   const getAgentSkills = input.getAgentSkills ?? agentsApi.skills;
   return {
     queryKey: queryKeys.agents.skills(input.agentId ?? "__none__"),
-    queryFn: () => getAgentSkills(input.agentId!, input.companyId ?? undefined),
+    queryFn: ({ signal }: Pick<QueryFunctionContext, "signal">) =>
+      getAgentSkills(input.agentId!, input.companyId ?? undefined, { signal }),
     enabled: Boolean(input.companyId && input.agentId && input.enabled),
     staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
@@ -128,7 +130,8 @@ export function agentOverviewCompanySkillsCacheQueryOptions(input: {
   const listCompanySkills = input.listCompanySkills ?? companySkillsApi.list;
   return {
     queryKey: queryKeys.companySkills.list(input.companyId ?? "__none__"),
-    queryFn: () => listCompanySkills(input.companyId!),
+    queryFn: ({ signal }: Pick<QueryFunctionContext, "signal">) =>
+      listCompanySkills(input.companyId!, { signal }),
     enabled: false as const,
     staleTime: OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,

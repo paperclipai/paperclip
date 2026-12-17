@@ -6,7 +6,7 @@ import type { Agent, AgentDesiredSkillEntry } from "@paperclipai/shared";
 import { agentsApi } from "../../api/agents";
 import { describeError, errorCodes } from "../../api/errors";
 import { companySkillsApi } from "../../api/companySkills";
-import { instanceSettingsApi } from "../../api/instanceSettings";
+import { experimentalSettingsQueryOptions } from "../records/records-queries";
 import { queryKeys } from "../../lib/queryKeys";
 import { resolveSkillSummaryText } from "../../lib/company-skill-summary";
 import { adapterLabels } from "../../components/agent-config-primitives";
@@ -100,17 +100,14 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
 
   const { data: companySkills } = useQuery({
     queryKey: queryKeys.companySkills.list(companyId ?? ""),
-    queryFn: () => companySkillsApi.list(companyId!),
+    queryFn: ({ signal }) => companySkillsApi.list(companyId!, { signal }),
     enabled: Boolean(companyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
 
   // Beta skills experimental flag — gates the per-agent release picker entirely.
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
   const betaSkillsEnabled = experimentalSettings?.enableBetaSkills === true;
 
   const paperclipCoreSkill = useMemo(
@@ -122,8 +119,11 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   // fetched when the flag is on and the skill is present in the library.
   const { data: paperclipVersions } = useQuery({
     queryKey: queryKeys.companySkills.versions(companyId ?? "", paperclipCoreSkill?.id ?? ""),
-    queryFn: () => companySkillsApi.versions(companyId!, paperclipCoreSkill!.id),
+    queryFn: ({ signal }) =>
+      companySkillsApi.versions(companyId!, paperclipCoreSkill!.id, { signal }),
     enabled: Boolean(companyId && betaSkillsEnabled && paperclipCoreSkill?.id),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const paperclipReleases = useMemo(
     () => (paperclipVersions ?? []).filter((version) => version.releaseId != null),

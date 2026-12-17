@@ -365,4 +365,135 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
     expect(container.textContent).toContain("Skill limit exceeded");
     expect(container.textContent).toContain(limitMessage);
   });
+
+  it("reuses fresh companySkills, experimentalSettings, and paperclipVersions caches across remounts and refreshes on invalidation", async () => {
+    const agent = makeAgent("codex_local");
+    const coreSkill: CompanySkillListItem = {
+      ...makeLibrarySkills(1)[0]!,
+      id: "skill-core",
+      key: "paperclipai/paperclip/paperclip",
+      slug: "paperclip",
+      name: "Paperclip",
+    };
+    const snapshot: AgentSkillSnapshot = {
+      adapterType: agent.adapterType,
+      supported: true,
+      mode: "ephemeral",
+      desiredSkills: [coreSkill.key],
+      entries: [],
+      warnings: [],
+    };
+    mockAgentsApi.skills.mockResolvedValue(snapshot);
+    mockCompanySkillsApi.list.mockResolvedValue([coreSkill]);
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableBetaSkills: true });
+    mockCompanySkillsApi.versions.mockResolvedValue([
+      {
+        id: "ver-1",
+        versionNumber: 1,
+        releaseId: "rel-1",
+        releaseName: "v1.0.0-beta.1",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockCompanySkillsApi.list).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(1);
+    expect(mockCompanySkillsApi.versions).toHaveBeenCalledTimes(1);
+
+    // Unmount and remount within staleTime window -> 0 extra fetches.
+    flushSync(() => {
+      root.render(<div />);
+    });
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockCompanySkillsApi.list).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(1);
+    expect(mockCompanySkillsApi.versions).toHaveBeenCalledTimes(1);
+
+    // Invalidation on the companySkills prefix refreshes both list and versions immediately.
+    await queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list("company-1") });
+    await flushReact();
+
+    expect(mockCompanySkillsApi.list).toHaveBeenCalledTimes(2);
+    expect(mockCompanySkillsApi.versions).toHaveBeenCalledTimes(2);
+  });
+
+  it("forwards AbortSignal to AgentSkillsTab read queries and aborts in-flight requests on unmount", async () => {
+    const agent = makeAgent("paperclip_runner");
+    let skillsSignal: AbortSignal | undefined;
+    let listSignal: AbortSignal | undefined;
+    let experimentalSignal: AbortSignal | undefined;
+
+    mockAgentsApi.skills.mockImplementation(
+      (_agentId: string, _companyId?: string, options?: { signal?: AbortSignal }) => {
+        skillsSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockCompanySkillsApi.list.mockImplementation(
+      (_companyId: string, query?: { signal?: AbortSignal }) => {
+        listSignal = query?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockInstanceSettingsApi.getExperimental.mockImplementation(
+      (options?: { signal?: AbortSignal }) => {
+        experimentalSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(skillsSignal).toBeInstanceOf(AbortSignal);
+    expect(listSignal).toBeInstanceOf(AbortSignal);
+    expect(experimentalSignal).toBeInstanceOf(AbortSignal);
+    expect(skillsSignal?.aborted).toBe(false);
+    expect(listSignal?.aborted).toBe(false);
+    expect(experimentalSignal?.aborted).toBe(false);
+
+    flushSync(() => {
+      root.unmount();
+    });
+    expect(skillsSignal?.aborted).toBe(true);
+    expect(listSignal?.aborted).toBe(true);
+    expect(experimentalSignal?.aborted).toBe(true);
+  });
 });

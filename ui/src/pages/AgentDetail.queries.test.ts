@@ -329,8 +329,11 @@ describe("AgentDetail overview query bounds", () => {
     expect(options.queryKey).toEqual(queryKeys.agents.skills("agent-1"));
     expect(options.staleTime).toBeGreaterThan(0);
     expect(options.refetchOnWindowFocus).toBe(false);
-    await options.queryFn();
-    expect(getAgentSkills).toHaveBeenCalledWith("agent-1", "company-1");
+    const controller = new AbortController();
+    await options.queryFn({ signal: controller.signal });
+    expect(getAgentSkills).toHaveBeenCalledWith("agent-1", "company-1", {
+      signal: controller.signal,
+    });
   });
 
   it("resolves overview skill names from cached company skills, falling back to snapshot runtimeName and key", () => {
