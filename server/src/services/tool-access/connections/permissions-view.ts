@@ -4,43 +4,13 @@ import {
   connectionPurposeTransportSchema,
   connectionSourceSlug,
   isRetiredComposioConnection,
-  type ToolConnection,
   type ToolConnectionInstall,
+  type ToolConnectionPermissionsView,
 } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "../../plugin-app-catalog.js";
 import { toConnectionInstall } from "./projection.js";
 
-/**
- * Narrow projection of `ToolConnection` for `GET /tools/connections?view=permissions`.
- *
- * Carries only the fields read by `AgentToolsTab` and `AgentAllowedConnectors`
- * (plus `createdByUserId` for draft-owner visibility filtering), omitting heavy
- * and sensitive fields (`agentInstructions`, `externalCredential`, `credentialRefs`,
- * `credentialSecretRefs`, `healthMessage`, `lastError`, `lastUsedAt`, and
- * unrelated `config`/`transportConfig` keys).
- */
-export type ToolConnectionPermissionsView = Pick<
-  ToolConnection,
-  | "id"
-  | "companyId"
-  | "applicationId"
-  | "name"
-  | "uid"
-  | "connectionKind"
-  | "connectionPurpose"
-  | "ownership"
-  | "transport"
-  | "authKind"
-  | "credentialSource"
-  | "credentialPolicy"
-  | "status"
-  | "enabled"
-  | "healthStatus"
-  | "config"
-  | "transportConfig"
-  | "createdByUserId"
-  | "installs"
->;
+export type { ToolConnectionPermissionsView };
 
 type PermissionsViewRow = {
   id: typeof toolConnections.$inferSelect["id"];

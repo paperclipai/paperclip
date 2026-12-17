@@ -217,6 +217,33 @@ export interface ToolConnection {
   grants?: ConnectionGrant[];
 }
 
+/**
+ * Narrow projection of `ToolConnection` returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export type ToolConnectionPermissionsView = Pick<
+  ToolConnection,
+  | "id"
+  | "companyId"
+  | "applicationId"
+  | "name"
+  | "uid"
+  | "connectionKind"
+  | "connectionPurpose"
+  | "ownership"
+  | "transport"
+  | "authKind"
+  | "credentialSource"
+  | "credentialPolicy"
+  | "status"
+  | "enabled"
+  | "healthStatus"
+  | "config"
+  | "transportConfig"
+  | "createdByUserId"
+  | "installs"
+>;
+
 export interface ConnectionGrant {
   id: string;
   companyId: string;

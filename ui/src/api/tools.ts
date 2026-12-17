@@ -7,6 +7,7 @@ import type {
   ConfigureRailwaySsh,
   RailwaySshSetup,
   ToolConnection,
+  ToolConnectionPermissionsView,
   ToolConnectionInstall,
   ToolConnectionInstallSnapshot,
   ToolConnectionRemovalSummary,
@@ -94,6 +95,10 @@ export type ToolConnectionsResponse = {
    * `connections` for this board reader: another person's draft, or a
    * connector whose plugin is unavailable. Absent from an older server.
    */
+  hiddenCount?: number;
+};
+export type ToolConnectionsPermissionsResponse = {
+  connections: ToolConnectionPermissionsView[];
   hiddenCount?: number;
 };
 export type ToolCatalogResponse = { catalog: ToolCatalogEntry[] };
@@ -400,13 +405,16 @@ export const toolsApi = {
     api.delete<ToolApplication>(`/tool-applications/${applicationId}`),
 
   // --- Connections ---
-  listConnections: (companyId: string, options?: RequestOptions & { view?: "permissions" }) => {
+  listConnections: ((companyId: string, options?: RequestOptions & { view?: "permissions" }) => {
     const { view, ...requestOptions } = options ?? {};
     const query = view ? `?view=${encodeURIComponent(view)}` : "";
     const path = `/companies/${companyId}/tools/connections${query}`;
     return Object.keys(requestOptions).length > 0
-      ? api.get<ToolConnectionsResponse>(path, requestOptions)
-      : api.get<ToolConnectionsResponse>(path);
+      ? api.get<ToolConnectionsResponse | ToolConnectionsPermissionsResponse>(path, requestOptions)
+      : api.get<ToolConnectionsResponse | ToolConnectionsPermissionsResponse>(path);
+  }) as {
+    (companyId: string, options: RequestOptions & { view: "permissions" }): Promise<ToolConnectionsPermissionsResponse>;
+    (companyId: string, options?: RequestOptions): Promise<ToolConnectionsResponse>;
   },
   getConnection: (connectionId: string, options?: RequestOptions) =>
     api.get<ToolConnection>(`/tool-connections/${connectionId}`, options),

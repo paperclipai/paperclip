@@ -1771,6 +1771,7 @@ export type {
   McpConnectionCredentialRef,
   ToolApplication,
   ToolConnection,
+  ToolConnectionPermissionsView,
   ToolCatalogEntry,
   ProviderToolIconEntry,
   ProviderToolIconsResponse,

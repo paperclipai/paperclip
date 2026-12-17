@@ -5,7 +5,7 @@ import type {
   AgentDetail as AgentDetailRecord,
   ConnectionGrant,
   ToolCatalogEntry,
-  ToolConnection,
+  ToolConnectionPermissionsView,
   ToolPolicy,
 } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
@@ -28,11 +28,11 @@ import { installPayload, installStateFrom, isAgentInstalled, INSTALLED_HINT } fr
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { dedicatedGitHubIdentityFor } from "@/lib/dedicated-github-identity";
 
-function isGitHubConnection(connection: ToolConnection): boolean {
+function isGitHubConnection(connection: ToolConnectionPermissionsView): boolean {
   return (connection.config?.sourceTemplateKey ?? connection.transportConfig?.sourceTemplateKey) === "github";
 }
 
-function isEligibleGitHubIdentityConnection(connection: ToolConnection, agentId: string): boolean {
+function isEligibleGitHubIdentityConnection(connection: ToolConnectionPermissionsView, agentId: string): boolean {
   return isGitHubConnection(connection)
     && connection.enabled
     && connection.status === "active"
@@ -49,9 +49,9 @@ function GitHubIdentitySection({
   onRetry,
 }: {
   agentName: string;
-  dedicatedIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
+  dedicatedIdentity: { connection: ToolConnectionPermissionsView; grant: ConnectionGrant } | null;
   sharedIdentity?: boolean;
-  personalIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
+  personalIdentity: { connection: ToolConnectionPermissionsView; grant: ConnectionGrant } | null;
   loading: boolean;
   loadError: boolean;
   onRetry: () => void;
@@ -193,7 +193,7 @@ function InstalledAppsSection({
 }: {
   agentId: string;
   agentName: string;
-  connections: ToolConnection[];
+  connections: ToolConnectionPermissionsView[];
   draft: Record<string, boolean>;
   permittedConnectionIds: Set<string>;
   pendingConnectionId: string | null;
@@ -408,7 +408,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   );
 
   const syncInstall = useMutation({
-    mutationFn: ({ connection, installed }: { connection: ToolConnection; installed: boolean }) => {
+    mutationFn: ({ connection, installed }: { connection: ToolConnectionPermissionsView; installed: boolean }) => {
       const nextState = installStateFrom(connection.installs);
       if (!nextState.onAll) {
         if (installed) nextState.agentIds.add(agent.id);
