@@ -337,11 +337,13 @@ async function buildRelationFilterConditionInTx(
 
   const allTokensAreUuids =
     nonEmptyValues.length > 0 && nonEmptyValues.every((v) => isUuid(v));
+  const useUuidFastPath =
+    canReadTarget && allTokensAreUuids && UUID_FAST_PATH_RELATION_OPS.has(clause.operator);
 
   const targetIds =
     nonEmptyValues.length === 0
       ? []
-      : !canReadTarget || (allTokensAreUuids && UUID_FAST_PATH_RELATION_OPS.has(clause.operator))
+      : !canReadTarget || useUuidFastPath
         ? [...new Set(nonEmptyValues.filter((v) => isUuid(v)).map((v) => v.toLowerCase()))]
         : await resolveFilterTargetIdsInTx(
             tx,
@@ -362,6 +364,21 @@ async function buildRelationFilterConditionInTx(
     sql`, `,
   );
 
+  const buildTargetMatchSql = (edgeTargetCol: SQL): SQL => {
+    if (!useUuidFastPath) {
+      return sql`${edgeTargetCol} IN (${targetIdSqlList})`;
+    }
+    const rawTokenSqlList = sql.join(
+      nonEmptyValues.map((v) => sql`${v}::text`),
+      sql`, `,
+    );
+    const lowerTokenSqlList = sql.join(
+      targetIds.map((v) => sql`${v}::text`),
+      sql`, `,
+    );
+    return sql`(${edgeTargetCol} IN (${targetIdSqlList}) OR tr.record_key IN (${rawTokenSqlList}) OR lower(btrim(tr.title)) IN (${lowerTokenSqlList}))`;
+  };
+
   const matchingEdgeSql = isForward
     ? sql`EXISTS (
         SELECT 1 FROM ${recordRelations} rr
@@ -373,7 +390,7 @@ async function buildRelationFilterConditionInTx(
         WHERE rr.company_id = ${companyId}::uuid
           AND rr.canonical_column_id = ${canonicalId}::uuid
           AND rr.from_record_id = ${records.id}
-          AND rr.to_record_id IN (${targetIdSqlList})
+          AND ${buildTargetMatchSql(sql`rr.to_record_id`)}
       )`
     : sql`EXISTS (
         SELECT 1 FROM ${recordRelations} rr
@@ -385,7 +402,7 @@ async function buildRelationFilterConditionInTx(
         WHERE rr.company_id = ${companyId}::uuid
           AND rr.canonical_column_id = ${canonicalId}::uuid
           AND rr.to_record_id = ${records.id}
-          AND rr.from_record_id IN (${targetIdSqlList})
+          AND ${buildTargetMatchSql(sql`rr.from_record_id`)}
       )`;
 
   return positiveOps.has(clause.operator) ? matchingEdgeSql : sql`NOT (${matchingEdgeSql})`;

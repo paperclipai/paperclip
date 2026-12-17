@@ -46,6 +46,7 @@ describeEmbeddedPostgres("records-query SQL fast path", () => {
   let gammaRecordId!: string;
   let targetOneId!: string;
   let targetTwoId!: string;
+  let targetTwoUuidKey!: string;
   let targetArchivedId!: string;
   let relationColId!: string;
   let actor!: RecordServiceActor;
@@ -202,6 +203,7 @@ describeEmbeddedPostgres("records-query SQL fast path", () => {
     betaRecordId = insertedItems.find((r) => r.title === "Beta Item")!.id;
     gammaRecordId = insertedItems.find((r) => r.title === "Gamma Item")!.id;
 
+    targetTwoUuidKey = randomUUID();
     const insertedTargets = await db
       .insert(records)
       .values([
@@ -217,7 +219,7 @@ describeEmbeddedPostgres("records-query SQL fast path", () => {
           companyId,
           databaseId: targetsDatabaseId,
           title: "Target Two",
-          recordKey: "TGT-2",
+          recordKey: targetTwoUuidKey,
           position: 1,
           values: {},
         },
@@ -453,7 +455,61 @@ describeEmbeddedPostgres("records-query SQL fast path", () => {
     );
     expect(eqUuid.result.records.map((r) => r.title)).toEqual(["Alpha Item"]);
     expect(eqUuid.result.totalCount).toBe(1);
-    expect(eqUuid.queries.some((q) => /lower\(btrim\(/i.test(q.query))).toBe(false);
+    expect(
+      eqUuid.queries.filter((q) => /\bfrom\s+"records"(?=\s|$)/i.test(q.query)),
+    ).toHaveLength(1);
+
+    // UUID-shaped recordKey on a readable target still matches without an extra resolver query
+    const eqUuidKey = await captureClientQueries(db, () =>
+      queryRecords(
+        db,
+        companyId,
+        "items",
+        {
+          filters: [{ field: "target_ref", operator: "eq", value: targetTwoUuidKey }],
+          sorts: [],
+          includeBody: false,
+          includeArchived: false,
+          limit: 10,
+        },
+        actor,
+      ),
+    );
+    expect(eqUuidKey.result.records.map((r) => r.title)).toEqual(["Beta Item"]);
+    expect(
+      eqUuidKey.queries.filter((q) => /\bfrom\s+"records"(?=\s|$)/i.test(q.query)),
+    ).toHaveLength(1);
+
+    const neqUuidKey = await queryRecords(
+      db,
+      companyId,
+      "items",
+      {
+        filters: [{ field: "target_ref", operator: "neq", value: targetTwoUuidKey }],
+        sorts: [],
+        includeBody: false,
+        includeArchived: false,
+        limit: 10,
+      },
+      actor,
+    );
+    expect(neqUuidKey.records.map((r) => r.title)).toEqual(["Alpha Item", "Gamma Item"]);
+
+    // Cross-DB unauthorized actor cannot probe a UUID-shaped recordKey on an unreadable target DB
+    const unauthorizedUuidKeyProbe = await queryRecords(
+      db,
+      companyId,
+      "items",
+      {
+        filters: [{ field: "target_ref", operator: "eq", value: targetTwoUuidKey }],
+        sorts: [],
+        includeBody: false,
+        includeArchived: false,
+        limit: 10,
+      },
+      restrictedActor,
+    );
+    expect(unauthorizedUuidKeyProbe.records).toHaveLength(0);
 
     const inUuid = await queryRecords(
       db,
