@@ -5,10 +5,13 @@ import path from "node:path";
 import type { AdapterModel } from "./types.js";
 import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
 import { readConfigFile } from "../config-file.js";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 
 const OPENAI_MODELS_ENDPOINT = "https://api.openai.com/v1/models";
 const OPENAI_MODELS_TIMEOUT_MS = 5000;
 const OPENAI_MODELS_CACHE_TTL_MS = 60_000;
+const CODEX_MODELS_CACHE_FILE = "models_cache.json";
+const CODEX_RUNTIME_HOME_DIR_NAMES = ["skill-runtimes", "connector-runtimes"];
 
 let cached: { keyFingerprint: string; expiresAt: number; models: AdapterModel[] } | null = null;
 let codexCache: { cachePath: string; expiresAt: number; models: AdapterModel[] } | null = null;
@@ -36,35 +39,44 @@ function mergedWithFallback(models: AdapterModel[]): AdapterModel[] {
   ]).sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true, sensitivity: "base" }));
 }
 
-/**
- * Read the Codex CLI's own model catalog, `$CODEX_HOME/models_cache.json`
- * (default `~/.codex/models_cache.json`). The CLI refreshes this file from
- * the ChatGPT backend during normal use, so it is authoritative for exactly
- * the ChatGPT-authenticated installs that the OpenAI API-key path cannot
- * serve. Entries the CLI does not list in its picker (`visibility` other
- * than "list", e.g. internal slugs) stay out of the catalog.
- *
- * Returns an empty list when the file is missing, unreadable, malformed, or
- * lists nothing usable — the caller merges the static fallback either way.
- */
-function readCodexModelsCache(options?: { forceRefresh?: boolean }): AdapterModel[] {
+function childDirs(dir: string): string[] {
   try {
-    const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
-    const cachePath = path.join(codexHome, "models_cache.json");
-    const now = Date.now();
-    if (
-      !options?.forceRefresh
-      && codexCache
-      && codexCache.cachePath === cachePath
-      && codexCache.expiresAt > now
-    ) {
-      return codexCache.models;
-    }
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(dir, entry.name));
+  } catch {
+    return [];
+  }
+}
+
+function managedCodexHomeDirs(): string[] {
+  let instanceRoot: string;
+  try {
+    instanceRoot = resolvePaperclipInstanceRoot();
+  } catch {
+    return [];
+  }
+  const homes = [
+    path.join(instanceRoot, "codex-home"),
+    ...childDirs(path.join(instanceRoot, "companies")).flatMap((companyDir) => [
+      path.join(companyDir, "codex-home"),
+      ...childDirs(path.join(companyDir, "agents")).map((agentDir) => path.join(agentDir, "codex-home")),
+    ]),
+  ];
+  return homes.flatMap((home) => [
+    home,
+    ...CODEX_RUNTIME_HOME_DIR_NAMES.flatMap((name) => childDirs(path.join(home, name)).flatMap(childDirs)),
+  ]);
+}
+
+function parseCodexModelsCache(cachePath: string): { fetchedAt: number; models: AdapterModel[] } | null {
+  try {
     const raw = fs.readFileSync(cachePath, "utf8");
     const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return [];
-    const entries = (parsed as { models?: unknown }).models;
-    if (!Array.isArray(entries)) return [];
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const { models: entries, fetched_at: fetchedAtRaw } = parsed as { models?: unknown; fetched_at?: unknown };
+    if (!Array.isArray(entries)) return null;
 
     const models: AdapterModel[] = [];
     for (const entry of entries) {
@@ -83,15 +95,55 @@ function readCodexModelsCache(options?: { forceRefresh?: boolean }): AdapterMode
       models.push({ id: slug.trim(), label });
     }
     const catalog = dedupeModels(models);
-    codexCache = {
-      cachePath,
-      expiresAt: now + OPENAI_MODELS_CACHE_TTL_MS,
+    if (catalog.length === 0) return null;
+    const fetchedAt = typeof fetchedAtRaw === "string" ? Date.parse(fetchedAtRaw) : Number.NaN;
+    return {
+      fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : fs.statSync(cachePath).mtimeMs,
       models: catalog,
     };
-    return catalog;
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * Read the Codex CLI's own model catalog, `models_cache.json` in
+ * `$CODEX_HOME` (default `~/.codex`) or in a Codex home Paperclip manages
+ * under the instance root, whichever was fetched most recently. The CLI
+ * refreshes this file from the ChatGPT backend during normal use, so it is
+ * authoritative for exactly the ChatGPT-authenticated installs that the
+ * OpenAI API-key path cannot serve. Entries the CLI does not list in its
+ * picker (`visibility` other than "list", e.g. internal slugs) stay out of
+ * the catalog.
+ *
+ * Returns an empty list when no file is found or none lists anything usable
+ * — the caller merges the static fallback either way.
+ */
+function readCodexModelsCache(options?: { forceRefresh?: boolean }): AdapterModel[] {
+  const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+  const cachePath = path.join(codexHome, CODEX_MODELS_CACHE_FILE);
+  const now = Date.now();
+  if (
+    !options?.forceRefresh
+    && codexCache
+    && codexCache.cachePath === cachePath
+    && codexCache.expiresAt > now
+  ) {
+    return codexCache.models;
+  }
+
+  let newest: { fetchedAt: number; models: AdapterModel[] } | null = null;
+  for (const home of [codexHome, ...managedCodexHomeDirs()]) {
+    const candidate = parseCodexModelsCache(path.join(home, CODEX_MODELS_CACHE_FILE));
+    if (candidate && (!newest || candidate.fetchedAt > newest.fetchedAt)) newest = candidate;
+  }
+  if (!newest) return [];
+  codexCache = {
+    cachePath,
+    expiresAt: now + OPENAI_MODELS_CACHE_TTL_MS,
+    models: newest.models,
+  };
+  return newest.models;
 }
 
 function resolveOpenAiApiKey(): string | null {

@@ -30,18 +30,35 @@ function cacheEntry(overrides: Record<string, unknown>): Record<string, unknown>
 
 describe("codex model discovery via the CLI models cache", () => {
   let tempHome: string;
+  let tempPaperclipHome: string;
   const originalCodexHome = process.env.CODEX_HOME;
   const originalOpenAiKey = process.env.OPENAI_API_KEY;
+  const originalPaperclipHome = process.env.PAPERCLIP_HOME;
+  const originalPaperclipInstanceId = process.env.PAPERCLIP_INSTANCE_ID;
+
+  function managedHome(...segments: string[]): string {
+    const dir = path.join(tempPaperclipHome, "instances", "default", ...segments);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
 
   beforeEach(() => {
     tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-codex-models-"));
+    tempPaperclipHome = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-codex-models-instance-"));
     process.env.CODEX_HOME = tempHome;
+    process.env.PAPERCLIP_HOME = tempPaperclipHome;
+    delete process.env.PAPERCLIP_INSTANCE_ID;
     delete process.env.OPENAI_API_KEY;
     resetCodexModelsCacheForTests();
   });
 
   afterEach(() => {
     fs.rmSync(tempHome, { recursive: true, force: true });
+    fs.rmSync(tempPaperclipHome, { recursive: true, force: true });
+    if (originalPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+    else process.env.PAPERCLIP_HOME = originalPaperclipHome;
+    if (originalPaperclipInstanceId === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
+    else process.env.PAPERCLIP_INSTANCE_ID = originalPaperclipInstanceId;
     if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = originalCodexHome;
     if (originalOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
@@ -127,5 +144,58 @@ describe("codex model discovery via the CLI models cache", () => {
 
     const refreshed = await refreshCodexModels();
     expect(refreshed.map((m) => m.id)).toContain("gpt-6-new");
+  });
+
+  it("reads the cache from a Paperclip-managed company runtime home when the shared home has none", async () => {
+    writeCache(managedHome("companies", "company-1", "codex-home", "skill-runtimes", "agent-1", "digest-1"), {
+      models: [cacheEntry({ slug: "gpt-managed", display_name: "GPT Managed" })],
+    });
+
+    const models = await listCodexModels();
+    expect(models.find((m) => m.id === "gpt-managed")?.label).toBe("GPT Managed");
+  });
+
+  it("reads the cache from a Paperclip-managed per-agent home", async () => {
+    writeCache(managedHome("companies", "company-1", "agents", "agent-1", "codex-home"), {
+      models: [cacheEntry({ slug: "gpt-agent-home" })],
+    });
+
+    const models = await listCodexModels();
+    expect(models.map((m) => m.id)).toContain("gpt-agent-home");
+  });
+
+  it("uses the most recently fetched cache across the shared and managed homes", async () => {
+    writeCache(tempHome, {
+      fetched_at: "2026-01-01T00:00:00Z",
+      models: [cacheEntry({ slug: "gpt-older" })],
+    });
+    writeCache(managedHome("companies", "company-1", "codex-home", "connector-runtimes", "agent-1", "digest-1"), {
+      fetched_at: "2026-02-01T00:00:00Z",
+      models: [cacheEntry({ slug: "gpt-newer" })],
+    });
+    writeCache(managedHome("companies", "company-2", "codex-home"), {
+      fetched_at: "2025-12-01T00:00:00Z",
+      models: [cacheEntry({ slug: "gpt-oldest" })],
+    });
+
+    const ids = (await listCodexModels()).map((m) => m.id);
+    expect(ids).toContain("gpt-newer");
+    expect(ids).not.toContain("gpt-older");
+    expect(ids).not.toContain("gpt-oldest");
+  });
+
+  it("skips a newer cache that lists nothing usable", async () => {
+    writeCache(tempHome, {
+      fetched_at: "2026-01-01T00:00:00Z",
+      models: [cacheEntry({ slug: "gpt-usable" })],
+    });
+    writeCache(managedHome("companies", "company-1", "codex-home"), {
+      fetched_at: "2026-02-01T00:00:00Z",
+      models: [cacheEntry({ slug: "gpt-hidden", visibility: "hide" })],
+    });
+
+    const ids = (await listCodexModels()).map((m) => m.id);
+    expect(ids).toContain("gpt-usable");
+    expect(ids).not.toContain("gpt-hidden");
   });
 });
