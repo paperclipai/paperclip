@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
 import { api } from "../api/client";
 import { routinesApi } from "../api/routines";
@@ -71,8 +71,34 @@ const AUTOCOMPLETE_STALE_TIME_MS = 5 * 60_000;
  */
 export function EditorAutocompleteProvider({ children }: { children: ReactNode }) {
   const { selectedCompanyId } = useCompany();
+  const queryClient = useQueryClient();
   const [requested, setRequested] = useState(false);
-  const requestSlashCommands = useCallback(() => setRequested(true), []);
+  const requestedRef = useRef(false);
+  const requestSlashCommands = useCallback(() => {
+    if (!requestedRef.current) {
+      requestedRef.current = true;
+      setRequested(true);
+      return;
+    }
+    if (!selectedCompanyId) return;
+    const routinesQueryKey = ["editor-autocomplete", "routines", selectedCompanyId] as const;
+    const routinesQuery = queryClient.getQueryCache().find({
+      queryKey: routinesQueryKey,
+      exact: true,
+    });
+    if (
+      routinesQuery
+      && routinesQuery.state.dataUpdatedAt > 0
+      && routinesQuery.state.fetchStatus !== "fetching"
+      && routinesQuery.isStale()
+    ) {
+      void queryClient.refetchQueries({
+        queryKey: routinesQueryKey,
+        exact: true,
+        stale: true,
+      });
+    }
+  }, [queryClient, selectedCompanyId]);
   const { data: companySkills = [] } = useQuery({
     queryKey: selectedCompanyId
       ? [...queryKeys.companySkills.list(selectedCompanyId), "autocomplete"]

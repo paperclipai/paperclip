@@ -13,8 +13,12 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import {
+  BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS,
   companySkillRoutes,
+  findMissingVersionedBundledKeys,
   formatSkillAutocompleteDescription,
+  isBundledRefreshCooledDown,
+  recordBundledRefreshCooldown,
   SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
   SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
 } from "../routes/company-skills.js";
@@ -628,5 +632,103 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
       .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
       .expect(200);
     expect(secondRes.headers["server-timing"]).toContain("skills_refresh;dur=0.0");
+  }, 60_000);
+
+  it("enforces per-Db bundled refresh cooldown, bypasses for a newly missing key, and retries after expiry", async () => {
+    // Unit-level cooldown semantics
+    const fakeDb = {};
+    const t0 = 1_000_000;
+    expect(
+      findMissingVersionedBundledKeys(
+        [{ key: "paperclipai/paperclip/first-task", currentVersionId: null }],
+        ["paperclipai/paperclip/first-task"],
+      ),
+    ).toEqual(["paperclipai/paperclip/first-task"]);
+
+    recordBundledRefreshCooldown(fakeDb, "company-a", ["paperclipai/paperclip/first-task"], t0);
+    expect(isBundledRefreshCooledDown(fakeDb, "company-a", ["paperclipai/paperclip/first-task"], t0 + 1_000)).toBe(true);
+    expect(
+      isBundledRefreshCooledDown(
+        fakeDb,
+        "company-a",
+        ["paperclipai/paperclip/first-task", "paperclipai/paperclip/paperclip"],
+        t0 + 1_000,
+      ),
+    ).toBe(false);
+    expect(
+      isBundledRefreshCooledDown(
+        fakeDb,
+        "company-a",
+        ["paperclipai/paperclip/first-task"],
+        t0 + BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS,
+      ),
+    ).toBe(false);
+
+    // End-to-end HTTP route verification
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Refresh Cooldown");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    // Seed company initially
+    await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+
+    // Remove first-task and record active cooldown (simulating a refresh that left it missing/unversioned)
+    await ctx.db
+      .delete(companySkills)
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/first-task"),
+        ),
+      );
+    recordBundledRefreshCooldown(ctx.db, company.companyId, ["paperclipai/paperclip/first-task"], Date.now());
+
+    // 1. Repeated request for the same cooled-down key skips refreshInventory
+    const cooledRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect(cooledRes.headers["server-timing"]).toContain("skills_refresh;dur=0.0");
+    expect((cooledRes.body as Array<{ key: string }>).map((s) => s.key)).not.toContain(
+      "paperclipai/paperclip/first-task",
+    );
+
+    // 2. Deleting a DIFFERENT bundled key bypasses the cooldown and repairs immediately
+    await ctx.db
+      .delete(companySkills)
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/paperclip"),
+        ),
+      );
+    const bypassedRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const bypassedKeys = (bypassedRes.body as Array<{ key: string }>).map((s) => s.key);
+    expect(bypassedKeys).toContain("paperclipai/paperclip/first-task");
+    expect(bypassedKeys).toContain("paperclipai/paperclip/paperclip");
+
+    // 3. Expired cooldown allows another refresh attempt and repairs the missing key
+    await ctx.db
+      .delete(companySkills)
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/first-task"),
+        ),
+      );
+    recordBundledRefreshCooldown(
+      ctx.db,
+      company.companyId,
+      ["paperclipai/paperclip/first-task"],
+      Date.now() - BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS - 1,
+    );
+    const expiredRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect((expiredRes.body as Array<{ key: string }>).map((s) => s.key)).toContain(
+      "paperclipai/paperclip/first-task",
+    );
   }, 60_000);
 });

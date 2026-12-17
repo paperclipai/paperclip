@@ -129,13 +129,13 @@ type SkillPolicyResourceInput =
 
 const bundledAutocompleteSkillKeysCache = new Map<string, string[]>();
 const bundledAutocompleteSkillKeysInFlight = new Map<string, Promise<string[]>>();
-const BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS = 5 * 60_000;
+export const BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS = 5 * 60_000;
 const bundledAutocompleteRefreshCooldowns = new WeakMap<
   object,
   Map<string, { missingKeys: Set<string>; attemptedAt: number }>
 >();
 
-function findMissingVersionedBundledKeys(
+export function findMissingVersionedBundledKeys(
   rows: ReadonlyArray<{ key: string; currentVersionId: string | null }>,
   expectedBundledKeys: readonly string[],
 ): string[] {
@@ -146,7 +146,7 @@ function findMissingVersionedBundledKeys(
   return expectedBundledKeys.filter((key) => !versionedKeys.has(key));
 }
 
-function isBundledRefreshCooledDown(
+export function isBundledRefreshCooledDown(
   db: object,
   companyId: string,
   missingKeys: readonly string[],
@@ -162,7 +162,7 @@ function isBundledRefreshCooledDown(
   return missingKeys.every((key) => entry.missingKeys.has(key));
 }
 
-function recordBundledRefreshCooldown(
+export function recordBundledRefreshCooldown(
   db: object,
   companyId: string,
   remainingMissingKeys: readonly string[],

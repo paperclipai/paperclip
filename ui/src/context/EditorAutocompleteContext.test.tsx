@@ -165,5 +165,34 @@ describe("EditorAutocompleteProvider", () => {
     });
     await flush();
     expect(mocks.listAutocompleteRoutines).toHaveBeenCalledTimes(1);
+
+    // Mounting a new editor after the 5-minute staleTime window refreshes routines autocomplete
+    const cachedRoutinesQuery = queryClient.getQueryCache().find({
+      queryKey: ["editor-autocomplete", "routines", "company-1"],
+      exact: true,
+    });
+    expect(cachedRoutinesQuery).toBeDefined();
+    cachedRoutinesQuery!.setState({
+      ...cachedRoutinesQuery!.state,
+      dataUpdatedAt: Date.now() - 5 * 60_000 - 1,
+    });
+    mocks.listAutocompleteRoutines.mockResolvedValueOnce([
+      { id: "routine-1", title: "Nightly", status: "active" },
+      { id: "routine-3", title: "Weekly", status: "active" },
+    ]);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <EditorAutocompleteProvider>
+            <Editor />
+            <Editor key="remounted" />
+          </EditorAutocompleteProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() =>
+      expect(seen.at(-1)).toEqual(["skill:skill-1", "skill:skill-2", "routine:routine-1", "routine:routine-3"]),
+    );
+    expect(mocks.listAutocompleteRoutines).toHaveBeenCalledTimes(2);
   });
 });
