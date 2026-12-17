@@ -656,10 +656,31 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
     expect(client.getQueryData(feedKey)).toEqual({ items: [] });
     expect(historyRead).toHaveBeenCalledTimes(1);
 
-    // Once slow history finishes, history follows up with a fresh read (feed is not double-fetched).
+    // A narrower immediate event (approval.created, includeHistory: false) arriving
+    // before slow history settles must NOT drop the queued history follow-up.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      COMPANY,
+      "/DEMO/decisions",
+      makeLiveEvent("activity.logged", {
+        entityType: "approval",
+        entityId: "approval-2",
+        action: "approval.created",
+        actorType: "agent",
+        actorId: "agent-1",
+      }),
+      () => null,
+      gate,
+      ACTOR,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(feedRead).toHaveBeenCalledTimes(3);
+    expect(historyRead).toHaveBeenCalledTimes(1);
+
+    // Once slow history finishes, history STILL follows up with a fresh read!
     resolveSlowHistory({ items: [] });
     await vi.advanceTimersByTimeAsync(0);
-    expect(feedRead).toHaveBeenCalledTimes(2);
+    expect(feedRead).toHaveBeenCalledTimes(3);
     expect(historyRead).toHaveBeenCalledTimes(2);
     expect(client.getQueryData(historyKey)).toEqual({ items: [{ id: "approval-1-resolved" }] });
 

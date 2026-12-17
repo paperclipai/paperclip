@@ -1392,6 +1392,7 @@ type ThrottledCompanyState<TFlag> = {
   timer: ReturnType<typeof setTimeout> | null;
   pendingClient: ReturnType<typeof useQueryClient> | null;
   pendingFlag: TFlag;
+  settleFlag: TFlag;
   awaitingSettle: boolean;
   generation: number;
 };
@@ -1430,6 +1431,7 @@ function createThrottledCompanyInvalidator<TFlag>(config: {
         timer: null,
         pendingClient: null,
         pendingFlag: config.initialFlag,
+        settleFlag: config.initialFlag,
         awaitingSettle: false,
         generation: 0,
       };
@@ -1548,7 +1550,7 @@ function createThrottledCompanyInvalidator<TFlag>(config: {
     flag: TFlag = config.initialFlag,
   ) => {
     const { byCompany, state } = getOrCreateState(queryClient, companyId);
-    const mergedFlag = config.mergeFlag(state.pendingFlag, flag);
+    const mergedFlag = config.mergeFlag(config.mergeFlag(state.pendingFlag, state.settleFlag), flag);
     if (state.timer !== null) {
       clearTimeout(state.timer);
       state.timer = null;
@@ -1561,6 +1563,7 @@ function createThrottledCompanyInvalidator<TFlag>(config: {
     state.awaitingSettle = false;
     state.pendingClient = null;
     state.pendingFlag = config.initialFlag;
+    state.settleFlag = fetchingPromises.length > 0 ? mergedFlag : config.initialFlag;
     state.lastInvalidatedAt = Date.now();
     config.invalidate(queryClient, companyId, mergedFlag);
 
@@ -1574,6 +1577,7 @@ function createThrottledCompanyInvalidator<TFlag>(config: {
         const subsequentFlag = state.pendingFlag;
         state.pendingClient = null;
         state.pendingFlag = config.initialFlag;
+        state.settleFlag = config.initialFlag;
         state.lastInvalidatedAt = Date.now();
         if (subsequentClient) {
           config.invalidate(subsequentClient, companyId, config.mergeFlag(mergedFlag, subsequentFlag));
@@ -1596,6 +1600,7 @@ function createThrottledCompanyInvalidator<TFlag>(config: {
       state.generation += 1;
       state.awaitingSettle = false;
       state.pendingFlag = config.initialFlag;
+      state.settleFlag = config.initialFlag;
       if (state.timer !== null) {
         clearTimeout(state.timer);
         state.timer = null;
