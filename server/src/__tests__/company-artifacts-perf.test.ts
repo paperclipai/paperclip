@@ -203,9 +203,10 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
       { id: otherAgentId, companyId: otherCompanyId, name: "OtherIndexer", role: "engineer" },
     ]);
 
-    // Seed 1,200 filler issues + TOASTed documents so Postgres's real cost model
-    // prefers GIN trigram Bitmap Index Scans over Seq Scans / company_id scans.
-    const fillerCount = 1200;
+    // Seed 3,000 filler issues + incompressible TOASTed documents (>2KB each) so Postgres's
+    // default cost model (random_page_cost=4.0) prefers GIN trigram Bitmap Index Scans
+    // over company_id B-tree scans when asserting index eligibility (enable_seqscan=off).
+    const fillerCount = 3000;
     const fillerIssues = Array.from({ length: fillerCount }, (_, idx) => ({
       id: randomUUID(),
       companyId,
@@ -217,13 +218,25 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
     }));
     await db.insert(issues).values(fillerIssues);
 
-    const fillerBody = `Ordinary boilerplate notes without target token. ${"padding ".repeat(400)}`;
+    // Deterministic high-entropy alphanumeric payload (>3KB) that resists LZ/pglz
+    // compression so Postgres actually stores documents.latest_body out-of-line in TOAST.
+    const alphabet = "bcdfghjklmnpqrstvwxyz0123456789";
+    let seed = 0x12345678;
+    const nextChunk = (len: number) => {
+      let out = "";
+      for (let i = 0; i < len; i += 1) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        out += alphabet[seed % alphabet.length];
+      }
+      return out;
+    };
+    const incompressibleBlock = Array.from({ length: 110 }, () => nextChunk(20)).join(" ");
     const fillerDocs = fillerIssues.map((issue, idx) => ({
       id: randomUUID(),
       companyId,
       title: `Routine doc ${idx}`,
       format: "markdown",
-      latestBody: fillerBody,
+      latestBody: `Ordinary boilerplate ${idx}: ${incompressibleBlock}`,
       createdByAgentId: agentId,
       updatedByAgentId: agentId,
       createdAt: issue.updatedAt,
@@ -238,6 +251,46 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
         key: `filler-${idx}`,
         createdAt: doc.updatedAt,
         updatedAt: doc.updatedAt,
+      })),
+    );
+
+    // Seed 400 filler work products and attachments so the planner drives their
+    // issue-match UNION arms from issues GIN indexes instead of probing issues by PK.
+    const fillerNonDocCount = 400;
+    await db.insert(issueWorkProducts).values(
+      fillerIssues.slice(0, fillerNonDocCount).map((issue, idx) => ({
+        companyId,
+        issueId: issue.id,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `filler-wp-${idx}`,
+        title: `Routine artifact ${idx}`,
+        summary: `Ordinary output ${idx}`,
+        status: "ready",
+        updatedAt: issue.updatedAt,
+      })),
+    );
+    const fillerAssets = fillerIssues.slice(0, fillerNonDocCount).map((issue, idx) => ({
+      id: randomUUID(),
+      companyId,
+      provider: "local_disk",
+      objectKey: `filler-asset-${idx}.png`,
+      contentType: "image/png",
+      byteSize: 256,
+      sha256: `sha-filler-${idx}`,
+      originalFilename: `routine-capture-${idx}.png`,
+      createdByAgentId: agentId,
+      createdAt: issue.updatedAt,
+      updatedAt: issue.updatedAt,
+    }));
+    await db.insert(assets).values(fillerAssets);
+    await db.insert(issueAttachments).values(
+      fillerAssets.map((asset, idx) => ({
+        companyId,
+        issueId: fillerIssues[idx]!.id,
+        assetId: asset.id,
+        createdAt: asset.updatedAt,
+        updatedAt: asset.updatedAt,
       })),
     );
 
@@ -570,40 +623,74 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
     const slashRes = await artifactsSvc.list(companyId, { q: "path\\to\\file", limit: 10 });
     expect(slashRes.artifacts.map((a) => a.id)).toEqual([`document:${docWildcardSlashId}`]);
 
-    // Check literal LIMITs and absence of coalesce/ESCAPE on artifact queries.
+    // Check literal LIMITs and absence of coalesce/ESCAPE on all three artifact arm queries.
     const docListQuery = listCapture.queries.find((q) => /from\s+"issue_documents"/i.test(q.query));
+    const wpListQuery = listCapture.queries.find((q) => /from\s+"issue_work_products"/i.test(q.query));
+    const attListQuery = listCapture.queries.find((q) => /from\s+"issue_attachments"/i.test(q.query));
     expect(docListQuery).toBeDefined();
-    expect(docListQuery!.query).not.toMatch(/\blimit\s+\$\d+/i);
-    expect(docListQuery!.query).toMatch(/\blimit\s+4\b/i);
-    expect(docListQuery!.query).not.toMatch(/coalesce\([^)]+\)\s+ILIKE/i);
-    expect(docListQuery!.query).not.toMatch(/\bESCAPE\b/i);
+    expect(wpListQuery).toBeDefined();
+    expect(attListQuery).toBeDefined();
+    for (const armQuery of [docListQuery!, wpListQuery!, attListQuery!]) {
+      expect(armQuery.query).not.toMatch(/\blimit\s+\$\d+/i);
+      expect(armQuery.query).toMatch(/\blimit\s+4\b/i);
+      expect(armQuery.query).not.toMatch(/coalesce\([^)]+\)\s+ILIKE/i);
+      expect(armQuery.query).not.toMatch(/\bESCAPE\b/i);
+    }
 
-    // Check EXPLAIN plans under both plan_cache_mode = auto and force_generic_plan
-    // use GIN trigram Bitmap Index Scans on documents & issues (using SSD random_page_cost=1.1).
+    // Trigger countArtifacts (via zero-result filter recovery) so we can also EXPLAIN it.
+    const zeroResultCapture = await captureClientQueries(db, () =>
+      searchSvc.search(
+        companyId,
+        companySearchQuerySchema.parse({ q: "quantumflux", scope: "artifacts", status: ["cancelled"], limit: 5 }),
+      ),
+    );
+    expect(zeroResultCapture.result.zeroResults?.unfilteredTotal).toBe(9);
+    const countDocQuery = zeroResultCapture.queries.find(
+      (q) => /select\s+count\(\*\)::int/i.test(q.query) && /from\s+"issue_documents"/i.test(q.query),
+    );
+    expect(countDocQuery).toBeDefined();
+
+    // Check EXPLAIN plans under default cost settings (random_page_cost=4.0, with
+    // enable_seqscan = off to assert GIN index eligibility on the 1,200-row fixture)
+    // for both plan_cache_mode = auto and force_generic_plan across all three artifact arms + countArtifacts!
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
-      await planDb.$client.unsafe("SET random_page_cost = 1.1");
-      await planDb.$client.unsafe("SET plan_cache_mode = auto");
-      const autoExplainRows = await planDb.$client.unsafe(
-        `EXPLAIN (COSTS OFF) ${docListQuery!.query}`,
-        docListQuery!.params as never[],
-      );
-      const autoPlanText = autoExplainRows
-        .map((r: Record<string, unknown>) => String(r["QUERY PLAN"] ?? ""))
-        .join("\n");
+      await planDb.$client.unsafe("SET enable_seqscan = off");
+      const explainAuto = async (captured: { query: string; params: unknown[] }) => {
+        await planDb.$client.unsafe("SET plan_cache_mode = auto");
+        const rows = await planDb.$client.unsafe(
+          `EXPLAIN (COSTS OFF) ${captured.query}`,
+          captured.params as never[],
+        );
+        return rows.map((r: Record<string, unknown>) => String(r["QUERY PLAN"] ?? "")).join("\n");
+      };
 
-      const genericNodes = await explainGenericPlan(planDb, docListQuery!);
-      const genericIndexes = new Set(genericNodes.map((n) => n.index).filter(Boolean));
-      expect(autoPlanText).toContain("documents_title_search_idx");
-      expect(autoPlanText).toContain("documents_latest_body_search_idx");
-      expect(autoPlanText).toContain("issues_title_search_idx");
-      expect(autoPlanText).toContain("issues_identifier_search_idx");
-      expect(genericIndexes.has("documents_title_search_idx")).toBe(true);
-      expect(genericIndexes.has("documents_latest_body_search_idx")).toBe(true);
-      expect(genericIndexes.has("issues_title_search_idx")).toBe(true);
-      expect(genericIndexes.has("issues_identifier_search_idx")).toBe(true);
+      for (const queryToPlan of [docListQuery!, countDocQuery!]) {
+        const autoPlan = await explainAuto(queryToPlan);
+        const genericNodes = await explainGenericPlan(planDb, queryToPlan);
+        const genericIndexes = new Set(genericNodes.map((n) => n.index).filter(Boolean));
+        expect(autoPlan).toContain("documents_title_search_idx");
+        expect(autoPlan).toContain("documents_latest_body_search_idx");
+        expect(autoPlan).toContain("issues_title_search_idx");
+        expect(autoPlan).toContain("issues_identifier_search_idx");
+        expect(genericIndexes.has("documents_title_search_idx")).toBe(true);
+        expect(genericIndexes.has("documents_latest_body_search_idx")).toBe(true);
+        expect(genericIndexes.has("issues_title_search_idx")).toBe(true);
+        expect(genericIndexes.has("issues_identifier_search_idx")).toBe(true);
+      }
+
+      // Work-product and attachment arms also use the issues GIN trigram indexes on their issue-match UNION arms.
+      for (const armQuery of [wpListQuery!, attListQuery!]) {
+        const autoPlan = await explainAuto(armQuery);
+        const genericNodes = await explainGenericPlan(planDb, armQuery);
+        const genericIndexes = new Set(genericNodes.map((n) => n.index).filter(Boolean));
+        expect(autoPlan).toContain("issues_title_search_idx");
+        expect(autoPlan).toContain("issues_identifier_search_idx");
+        expect(genericIndexes.has("issues_title_search_idx")).toBe(true);
+        expect(genericIndexes.has("issues_identifier_search_idx")).toBe(true);
+      }
     } finally {
-      await planDb.$client.unsafe("RESET random_page_cost").catch(() => {});
+      await planDb.$client.unsafe("RESET enable_seqscan").catch(() => {});
       await planDb.$client.end({ timeout: 1 });
     }
 

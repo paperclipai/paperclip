@@ -38,12 +38,13 @@ import {
   type CompanySearchSort,
   type CompanySearchUpdatedWithinOption,
 } from "@paperclipai/shared";
+import { companyArtifactsService } from "./company-artifacts.js";
 import {
   attachmentArtifactSearchCondition,
-  companyArtifactsService,
+  dedupeWorkProductTextMatchCondition,
   documentArtifactSearchCondition,
   workProductArtifactSearchCondition,
-} from "./company-artifacts.js";
+} from "./company-artifact-search.js";
 import { companySearchExtractService } from "./company-search-extract.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore, taskSearchFieldMatch, taskSearchTermMatch } from "./task-search.js";
@@ -1093,12 +1094,7 @@ export function companySearchService(db: Db) {
               AND "dedupe_work_product"."type" = 'artifact'
               AND "dedupe_work_product"."provider" = 'paperclip'
               AND "dedupe_work_product"."metadata"->>'attachmentId' = ${issueAttachments.id}::text
-              AND (
-                "dedupe_work_product"."title" ILIKE ${artifactContainsPattern}
-                OR "dedupe_work_product"."summary" ILIKE ${artifactContainsPattern}
-                OR ${issues.identifier} ILIKE ${artifactContainsPattern}
-                OR ${issues.title} ILIKE ${artifactContainsPattern}
-              )
+              AND ${dedupeWorkProductTextMatchCondition(artifactContainsPattern)}
           )`,
           attachmentArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
