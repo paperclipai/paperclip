@@ -2,7 +2,6 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
 import { agentWakeupRequests, issues } from "@paperclipai/db";
 import {
-  adoptableAsQueuedCommentsOnly,
   cancelStaleParkedWake,
   parkedExecutionWakePayloadSql,
   settleSavedWakesAfterDelivery,
@@ -245,27 +244,6 @@ describe("pause-lifted entry: the resumed receipt's saved stage", () => {
   it("leaves a receipt with no saved stage alone", () => {
     const receipt = resumedReceipt(merged(commentArrival("c1")));
     expect(withoutStaleStageOnResumedReceipt(receipt, issue).strippedStage).toBe(false);
-  });
-});
-
-describe("pause-lifted entry: another saved wake adopted by comment ID", () => {
-  const row = (payload: Record<string, unknown>) => ({ idempotencyKey: null, reason: "issue_commented", payload });
-
-  it.each([
-    ["current stage, then comment", () => merged(stageArrival("stage-current"), commentArrival("c2"))],
-    ["comment, then current stage", () => merged(commentArrival("c2"), stageArrival("stage-current"))],
-    ["stale stage, then comment", () => merged(stageArrival("stage-old"), commentArrival("c2"))],
-    ["comment, then stale stage", () => merged(commentArrival("c2"), stageArrival("stage-old"))],
-    ["liveness continuation, then comment", () => merged(livenessArrival(), commentArrival("c2"))],
-    ["comment, then liveness continuation", () => merged(commentArrival("c2"), livenessArrival())],
-  ])("stays deferred with its comments when it carries more than comments (%s)", (_order, build) => {
-    expect(adoptableAsQueuedCommentsOnly(row(build()))).toBe(false);
-  });
-
-  it("adopts a wake that carries only comments, as before", () => {
-    expect(adoptableAsQueuedCommentsOnly(row(merged(commentArrival("c2"), commentArrival("c3"))))).toBe(true);
-    expect(adoptableAsQueuedCommentsOnly(row(unmerged(commentArrival("c2"))))).toBe(true);
-    expect(adoptableAsQueuedCommentsOnly({ ...row(unmerged(commentArrival("c2"))), idempotencyKey: "chat-inbound:x" })).toBe(false);
   });
 });
 

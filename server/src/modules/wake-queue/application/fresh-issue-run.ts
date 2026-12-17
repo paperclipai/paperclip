@@ -97,7 +97,7 @@ const HANDOFF_ADOPTABLE_WAKE_REASONS = [
   RUN_LIVENESS_CONTINUATION_WAKE_REASON,
 ];
 
-function isOrdinaryBoardComment(wake: DeferredCommentCandidate, agentId: string, handoffAgentId: string | null): boolean {
+function isOrdinaryBoardComment(wake: DeferredCommentCandidate, handoffAgentId: string | null): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
   // The admitting agent's own stage or continuation waits for the release drain.
@@ -158,7 +158,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake, agentId, handoffAgentId));
+      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake, handoffAgentId));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 

@@ -1,9 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
-import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "./heartbeat/run-preparation.js";
 import {
-  carriesWorkBeyondQueuedComments,
   EXECUTION_STAGE_WAKE_REASONS,
   INTERACTION_CONTINUATION_CONTEXT_KEYS,
   QUEUED_MESSAGES_DELIVERED_REASON,
@@ -96,17 +94,4 @@ export async function settleSavedWakesAfterDelivery(
     if (!written) settledAll = false;
   }
   return settledAll;
-}
-
-export function adoptableAsQueuedCommentsOnly(wake: { idempotencyKey: string | null; reason: string | null; payload: unknown }) {
-  const deferredPayload = parseObject(wake.payload);
-  const deferredContext = parseObject(deferredPayload._paperclipWakeContext);
-  return (
-    !wake.idempotencyKey?.startsWith("chat-inbound:") &&
-    !isInteractionResolutionWakePayload(deferredPayload) &&
-    !hasInteractionContinuationWakeContext(deferredContext) &&
-    !carriesWorkBeyondQueuedComments(deferredPayload) &&
-    ["issue_commented", "issue_reopened_via_comment"].includes(String(deferredContext.wakeReason ?? wake.reason)) &&
-    queuedCommentIdsFromWakePayload(wake.payload).length > 0
-  );
 }
