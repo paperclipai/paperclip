@@ -1,0 +1,252 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  companies,
+  createDb,
+  documents,
+  issueComments,
+  issueDocuments,
+  issues,
+} from "@paperclipai/db";
+import { companySearchQuerySchema } from "@paperclipai/shared";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
+import { companySearchService } from "../services/company-search.js";
+import {
+  createSnippet,
+  enrichIssueSnippets,
+  matchTerms,
+  type IssueSearchRow,
+} from "../services/company-search-snippets.js";
+import { parseTaskSearch } from "../services/task-search.js";
+
+const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_COMPANY_SEARCH_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
+  let db!: ReturnType<typeof createDb>;
+  let svc!: ReturnType<typeof companySearchService>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    if (!externalDatabaseUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-company-search-snippets-");
+    db = createDb(externalDatabaseUrl ?? tempDb!.connectionString, { maxConnections: 1 });
+    if (externalDatabaseUrl) await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+    svc = companySearchService(db);
+    await db.execute(sql.raw("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
+  }, 20_000);
+
+  afterEach(async () => {
+    await db.delete(issueDocuments);
+    await db.delete(documents);
+    await db.delete(issueComments);
+    await db.delete(issues);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  async function seedCompany() {
+    const id = randomUUID();
+    const issuePrefix = `S${id.replace(/-/g, "").slice(0, 5).toUpperCase()}`;
+    await db.insert(companies).values({
+      id,
+      name: "Snippet Co",
+      issuePrefix,
+      issueCounter: 0,
+    });
+    return { id, issuePrefix };
+  }
+
+  async function seedIssue(companyId: string, prefix: string, num: number, title: string) {
+    const id = randomUUID();
+    await db.insert(issues).values({
+      id,
+      companyId,
+      issueNumber: num,
+      identifier: `${prefix}-${num}`,
+      title,
+      status: "todo",
+      priority: "medium",
+    });
+    return id;
+  }
+
+  it("matches full-body createSnippet parity for long TOAST bodies, multi-byte UTF-8, code fences, images, and case-insensitive terms", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 1, "Unrelated task title");
+
+    const leadingPadding = "Café naïve résumé 日本語テスト 🚀 ".repeat(350);
+    const fencedBlock = "```ts\n" + "const padding = 1;\n".repeat(120) + "```\n";
+    const trailingPadding = " trailing context words ".repeat(400);
+    const longDocBody = `![hero](https://cdn.example.com/toast-hero.png)\n\n${leadingPadding}\n${fencedBlock}Intro around the ZEBRA_NEEDLE_MATCH token with café 🚀 details.${trailingPadding}`;
+
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Architecture Spec",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "spec",
+    });
+
+    const queryText = "zebra_needle_match";
+    const parsedSearch = parseTaskSearch(queryText);
+    const baseRow: IssueSearchRow = {
+      id: issueId,
+      identifier: `${company.issuePrefix}-1`,
+      title: "Unrelated task title",
+      description: null,
+      status: "todo",
+      displayStatus: "todo",
+      priority: "medium",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      projectId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      score: 2000,
+      matchedFields: ["document"],
+      commentSnippet: null,
+      commentId: null,
+      documentSnippet: null,
+      documentTitle: null,
+      documentKey: null,
+    };
+
+    const enriched = await enrichIssueSnippets(db, company.id, [baseRow], parsedSearch);
+    expect(enriched).toHaveLength(1);
+    expect(enriched[0]!.documentSnippet).not.toBeNull();
+    expect(enriched[0]!.documentSnippet!.length).toBeLessThan(longDocBody.length);
+    expect(enriched[0]!.documentSnippet!.length).toBeLessThanOrEqual(4096);
+    expect(enriched[0]!.documentPreviewImageUrl).toBe("https://cdn.example.com/toast-hero.png");
+
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "Architecture Spec",
+      `Architecture Spec ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.matchedFields).toContain("document");
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+    expect(result.previewImageUrl).toBe("https://cdn.example.com/toast-hero.png");
+  });
+
+  it("preserves comment vs document precedence when multi-token hits are far apart in a TOAST document", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 2, "Neutral task");
+
+    const farApartDocBody = `${"alpha_token ".padEnd(50, "x")}${"filler word ".repeat(900)}omega_token end`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Far Apart Doc",
+      format: "markdown",
+      latestBody: farApartDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "far-doc",
+    });
+
+    await db.insert(issueComments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      body: "Comment mentions only alpha_token once.",
+    });
+
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: "alpha_token omega_token", scope: "all" }),
+    );
+
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    expect(result.snippets[0]?.field).toBe("document");
+    expect(result.snippets[0]?.label).toBe("Far Apart Doc");
+    expect(result.snippets[1]?.field).toBe("comment");
+  });
+
+  it("skips unneeded snippet queries, avoids LATERAL unnest rescans, and eliminates single-token body ILIKE in ORDER BY", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 3, "Plain task");
+
+    await db.insert(issueComments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      body: "Focused comment containing quorum_marker for verification.",
+    });
+
+    const parsedSearch = parseTaskSearch("quorum_marker");
+    const row: IssueSearchRow = {
+      id: issueId,
+      identifier: `${company.issuePrefix}-3`,
+      title: "Plain task",
+      description: null,
+      status: "todo",
+      displayStatus: "todo",
+      priority: "medium",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      projectId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      score: 2000,
+      matchedFields: ["comment"],
+      commentSnippet: null,
+      commentId: null,
+      documentSnippet: null,
+      documentTitle: null,
+      documentKey: null,
+    };
+
+    const { queries } = await captureClientQueries(db, () =>
+      enrichIssueSnippets(db, company.id, [row], parsedSearch),
+    );
+
+    expect(queries).toHaveLength(1);
+    const snippetSql = queries[0]!.query;
+    expect(snippetSql).not.toMatch(/LEFT JOIN LATERAL/i);
+    expect(snippetSql).not.toMatch(/unnest\(/i);
+    expect(snippetSql).toMatch(/SELECT DISTINCT ON/i);
+    const orderBySection = snippetSql.split(/ORDER BY/i)[1] ?? "";
+    expect(orderBySection).not.toMatch(/ILIKE/i);
+
+    const planTree = await explainGenericPlanTree(db, queries[0]!);
+    const planText = JSON.stringify(planTree);
+    expect(planText).toContain("Unique");
+    expect(planText).not.toContain("Function Scan");
+  });
+});

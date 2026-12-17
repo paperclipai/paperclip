@@ -29,12 +29,10 @@ import {
   type CompanySearchCountType,
   type CompanySearchFilterOptionCounts,
   type CompanySearchIssueFilterKey,
-  type CompanySearchIssueSummary,
   type CompanySearchQuery,
   type CompanySearchResponse,
   type CompanySearchResult,
   type CompanySearchScope,
-  type CompanySearchSnippet,
   type CompanySearchSort,
   type CompanySearchUpdatedWithinOption,
 } from "@paperclipai/shared";
@@ -46,44 +44,25 @@ import {
   workProductArtifactSearchCondition,
 } from "./company-artifact-search.js";
 import { companySearchExtractService } from "./company-search-extract.js";
+import {
+  artifactResult,
+  createSnippet,
+  enrichIssueSnippets,
+  iso,
+  issueResult,
+  matchTerms,
+  priorityRank,
+  routePrefix,
+  scoreSimpleRow,
+  type IssueSearchRow,
+  type SimpleSearchRow,
+} from "./company-search-snippets.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import { parseTaskSearch, taskSearchCtes, taskSearchScore, taskSearchFieldMatch, taskSearchTermMatch } from "./task-search.js";
+import { parseTaskSearch, taskSearchCtes, taskSearchFieldMatch, taskSearchScore } from "./task-search.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
-const SNIPPET_MAX_CHARS = 240;
 export const COMPANY_SEARCH_BRANCH_FETCH_LIMIT = COMPANY_SEARCH_MAX_OFFSET + COMPANY_SEARCH_MAX_LIMIT + 1;
-
-type IssueSearchRow = {
-  id: string;
-  identifier: string | null;
-  title: string;
-  description: string | null;
-  status: string;
-  displayStatus: string;
-  priority: string;
-  assigneeAgentId: string | null;
-  assigneeUserId: string | null;
-  projectId: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-  score: number | string;
-  matchedFields: string[] | null;
-  commentSnippet: string | null;
-  commentId: string | null;
-  documentSnippet: string | null;
-  documentTitle: string | null;
-  documentKey: string | null;
-};
-
-type SimpleSearchRow = {
-  id: string;
-  title: string;
-  description: string | null;
-  role?: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-};
 
 type SearchResultWithSort = CompanySearchResult & {
   sortCreatedAt: string | null;
@@ -101,100 +80,8 @@ function sqlTextArray(values: string[]) {
   return sql`ARRAY[${sql.join(values.map((value) => sql`${value}`), sql`, `)}]::text[]`;
 }
 
-function sqlUuidArray(values: string[]) {
-  if (values.length === 0) return sql`ARRAY[]::uuid[]`;
-  return sql`ARRAY[${sql.join(values.map((value) => sql`${value}`), sql`, `)}]::uuid[]`;
-}
-
 function noMatchSql() {
   return sql<boolean>`false`;
-}
-
-function plainText(value: string | null | undefined) {
-  return (value ?? "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/(^|\s)[#>*_~|]+|[#>*_~|]+(?=\s|$)/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-const MARKDOWN_IMAGE_PATTERN = /!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/;
-
-function extractFirstImageUrl(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const match = MARKDOWN_IMAGE_PATTERN.exec(value);
-  return match ? match[1] : null;
-}
-
-function findFirstMatchIndex(value: string, terms: string[]) {
-  const lower = value.toLowerCase();
-  let best = -1;
-  for (const term of terms) {
-    if (term.length === 0) continue;
-    const index = lower.indexOf(term.toLowerCase());
-    if (index >= 0 && (best < 0 || index < best)) best = index;
-  }
-  return best;
-}
-
-function highlightRanges(value: string, terms: string[]) {
-  const lower = value.toLowerCase();
-  const ranges: Array<{ start: number; end: number }> = [];
-  for (const term of terms) {
-    const normalized = term.toLowerCase();
-    if (normalized.length === 0) continue;
-    let index = lower.indexOf(normalized);
-    while (index >= 0) {
-      const next = { start: index, end: index + normalized.length };
-      const overlaps = ranges.some((range) => next.start < range.end && next.end > range.start);
-      if (!overlaps) ranges.push(next);
-      index = lower.indexOf(normalized, index + normalized.length);
-    }
-  }
-  return ranges.sort((left, right) => left.start - right.start);
-}
-
-function createSnippet(field: string, label: string, source: string | null | undefined, terms: string[]): CompanySearchSnippet | null {
-  const text = plainText(source);
-  if (!text) return null;
-  const firstMatch = findFirstMatchIndex(text, terms);
-  const windowStart = firstMatch < 0 ? 0 : Math.max(0, firstMatch - 80);
-  const windowEnd = Math.min(text.length, windowStart + SNIPPET_MAX_CHARS);
-  const prefix = windowStart > 0 ? "..." : "";
-  const suffix = windowEnd < text.length ? "..." : "";
-  const slice = text.slice(windowStart, windowEnd).trim();
-  const snippetText = `${prefix}${slice}${suffix}`;
-  const offset = prefix.length - windowStart;
-  return {
-    field,
-    label,
-    text: snippetText,
-    highlights: highlightRanges(text, terms)
-      .filter((range) => range.end > windowStart && range.start < windowEnd)
-      .map((range) => ({
-        start: Math.max(0, range.start + offset),
-        end: Math.min(snippetText.length, range.end + offset),
-      })),
-  };
-}
-
-function iso(value: Date | string | null | undefined) {
-  if (!value) return null;
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
-function routePrefix(issuePrefix: string | null | undefined) {
-  return issuePrefix?.trim() || "company";
-}
-
-function issueHref(prefix: string, issue: { id: string; identifier: string | null }, suffix = "") {
-  return `/${prefix}/issues/${encodeURIComponent(issue.identifier ?? issue.id)}${suffix}`;
-}
-
-function matchTerms(normalizedQuery: string, tokens: string[]) {
-  return [normalizedQuery, ...tokens].filter((term, index, terms) => term.length > 0 && terms.indexOf(term) === index);
 }
 
 function emptySearchCounts(): Record<CompanySearchCountType, number> {
@@ -212,11 +99,6 @@ function emptyFilterOptionCounts(): CompanySearchFilterOptionCounts {
     labelId: {},
     updatedWithin: {},
   };
-}
-
-function priorityRank(priority: string | null | undefined) {
-  const index = (ISSUE_PRIORITIES as readonly string[]).indexOf(priority ?? "");
-  return index >= 0 ? index : ISSUE_PRIORITIES.length;
 }
 
 /** Duration used by saved search membership and its deadline consumers. */
@@ -415,135 +297,6 @@ function scopeIncludesArtifacts(scope: CompanySearchScope) {
 
 function scopeIncludesProjects(scope: CompanySearchScope) {
   return scope === "all" || scope === "projects";
-}
-
-function selectPrimarySnippets(row: IssueSearchRow, normalizedQuery: string, tokens: string[]) {
-  const terms = matchTerms(normalizedQuery, tokens);
-  const identifierQuery = parseTaskSearch(normalizedQuery).identifierQuery;
-  if (!terms.includes(identifierQuery)) terms.push(identifierQuery);
-  const matchedFields = new Set(row.matchedFields ?? []);
-  const candidates: Array<CompanySearchSnippet | null> = [];
-  if (matchedFields.has("identifier")) {
-    candidates.push(createSnippet("identifier", "Identifier", row.identifier, terms));
-  }
-  if (matchedFields.has("title")) {
-    candidates.push(createSnippet("title", "Title", row.title, terms));
-  }
-  const description = matchedFields.has("description")
-    ? createSnippet("description", "Description", row.description, terms) : null;
-  const directMatch = Number(row.score) >= 3000 || Number(row.score) < 2000;
-  if (directMatch) candidates.push(description);
-  const context = [
-    { field: "comment", label: "Comment", text: row.commentSnippet },
-    { field: "document", label: row.documentTitle || "Document", text: [row.documentTitle, row.documentSnippet].filter(Boolean).join(" ") },
-  ].filter((source) => matchedFields.has(source.field));
-  const coverage = (text: string | null) => tokens.filter((term) => (text ?? "").toLowerCase().includes(term)).length;
-  context.sort((left, right) => coverage(right.text) - coverage(left.text));
-  const contextSnippets = context.map((source) => createSnippet(source.field, source.label, source.text, terms));
-  // The title and identifier are already visible in the row. For thread-only
-  // coverage, preserve the evidence before applying the two-snippet limit.
-  if (directMatch) candidates.push(...contextSnippets);
-  else candidates.unshift(...contextSnippets);
-  if (!directMatch) candidates.push(description);
-  return candidates.filter((snippet): snippet is CompanySearchSnippet => Boolean(snippet)).slice(0, 2);
-}
-
-function issueResult(row: IssueSearchRow, prefix: string, normalizedQuery: string, tokens: string[]): CompanySearchResult {
-  const snippets = selectPrimarySnippets(row, normalizedQuery, tokens);
-  const sourceLabel = snippets[0]?.label ?? null;
-  const documentSuffix = row.documentKey ? `#document-${encodeURIComponent(row.documentKey)}` : "";
-  const commentSuffix = row.commentId ? `#comment-${encodeURIComponent(row.commentId)}` : "";
-  // Direct task matches open the task; context matches open the evidence shown.
-  const directMatch = Number(row.score) >= 3000 || Number(row.score) < 2000;
-  const evidence = snippets.find((snippet) => snippet.field === "comment" || snippet.field === "document");
-  const suffix = directMatch ? "" : evidence?.field === "comment" ? commentSuffix
-    : evidence?.field === "document" ? documentSuffix : "";
-  const issue: CompanySearchIssueSummary = {
-    id: row.id,
-    identifier: row.identifier,
-    title: row.title,
-    status: row.status as CompanySearchIssueSummary["status"],
-    displayStatus: row.displayStatus as CompanySearchIssueSummary["displayStatus"],
-    priority: row.priority as CompanySearchIssueSummary["priority"],
-    assigneeAgentId: row.assigneeAgentId,
-    assigneeUserId: row.assigneeUserId,
-    projectId: row.projectId,
-    updatedAt: iso(row.updatedAt)!,
-  };
-  const previewImageUrl =
-    extractFirstImageUrl(row.description) ??
-    extractFirstImageUrl(row.commentSnippet) ??
-    extractFirstImageUrl(row.documentSnippet);
-  return {
-    id: row.id,
-    type: "issue",
-    score: Number(row.score),
-    title: row.identifier ? `${row.identifier} ${row.title}` : row.title,
-    href: issueHref(prefix, row, suffix),
-    matchedFields: row.matchedFields ?? [],
-    sourceLabel,
-    snippet: snippets[0]?.text ?? null,
-    snippets,
-    issue,
-    updatedAt: issue.updatedAt,
-    previewImageUrl,
-  };
-}
-
-function scoreSimpleRow(row: SimpleSearchRow, normalizedQuery: string, tokens: string[]) {
-  const haystack = [row.title, row.description, row.role].filter(Boolean).join(" ").toLowerCase();
-  let score = haystack.includes(normalizedQuery) ? 90 : 0;
-  for (const token of tokens) {
-    if (haystack.includes(token)) score += 20;
-  }
-  if (row.title.toLowerCase().startsWith(normalizedQuery)) score += 80;
-  // Keep other entity types on the same scale as the task relevance bands:
-  // an exact agent/project name must still outrank a speculative task typo.
-  return score * 10;
-}
-
-function artifactResult(artifact: CompanyArtifact, normalizedQuery: string, tokens: string[]): CompanySearchResult {
-  const terms = matchTerms(normalizedQuery, tokens);
-  const snippet = createSnippet(
-    "artifact",
-    "Artifact",
-    artifact.previewText ?? artifact.title,
-    terms,
-  );
-  const summary: CompanySearchArtifactSummary = {
-    id: artifact.id,
-    source: artifact.source,
-    mediaKind: artifact.mediaKind,
-    issueId: artifact.issue.id,
-    issueIdentifier: artifact.issue.identifier,
-    issueTitle: artifact.issue.title,
-    projectId: artifact.project?.id ?? null,
-    projectName: artifact.project?.name ?? null,
-    updatedAt: artifact.updatedAt,
-  };
-  const score = scoreSimpleRow({
-    id: artifact.id,
-    title: artifact.title,
-    description: [artifact.previewText, artifact.issue.identifier, artifact.issue.title, artifact.project?.name]
-      .filter(Boolean)
-      .join(" "),
-    createdAt: new Date(artifact.updatedAt),
-    updatedAt: new Date(artifact.updatedAt),
-  }, normalizedQuery, tokens);
-  return {
-    id: artifact.id,
-    type: "artifact",
-    score,
-    title: artifact.title,
-    href: artifact.href,
-    matchedFields: ["artifact"],
-    sourceLabel: snippet?.label ?? "Artifact",
-    snippet: snippet?.text ?? artifact.previewText,
-    snippets: snippet ? [snippet] : [],
-    artifact: summary,
-    updatedAt: artifact.updatedAt,
-    previewImageUrl: artifact.mediaKind === "image" ? artifact.contentPath : null,
-  };
 }
 
 function simpleTextCondition(fields: SQL[], containsPattern: string, tokenPatternArray: SQL) {
@@ -914,89 +667,10 @@ export function companySearchService(db: Db) {
           }
         }
         options?.onNextMembershipChange?.(nextMembershipChange);
-        return { rows: await enrichIssueSnippets(issueRowsRaw), aggregates };
-      }
-
-      // Fetch best-matching comment/document snippets only for the fetched
-      // page window (<= fetchLimit rows) instead of for every matching row.
-      async function enrichIssueSnippets(rows: IssueSearchRow[]): Promise<IssueSearchRow[]> {
-        if (!hasSearchText || rows.length === 0) return rows;
-        const snippetIds = rows
-          .filter((row) => {
-            const fields = row.matchedFields ?? [];
-            return fields.includes("comment") || fields.includes("document");
-          })
-          .map((row) => row.id);
-        if (snippetIds.length === 0) return rows;
-        const snippetRows = await db.execute(sql`
-          SELECT
-            target.id AS "issueId",
-            best_comment.id AS "commentId",
-            best_comment.body AS "commentSnippet",
-            best_document.latest_body AS "documentSnippet",
-            best_document.title AS "documentTitle",
-            best_document.key AS "documentKey"
-          FROM unnest(${sqlUuidArray(snippetIds)}) AS target(id)
-          LEFT JOIN LATERAL (
-            SELECT search_comments.id, search_comments.body
-            FROM issue_comments search_comments
-            WHERE search_comments.company_id = ${companyId}
-              AND search_comments.issue_id = target.id
-              AND search_comments.deleted_at IS NULL
-              AND (
-                ${taskSearchFieldMatch(sql`search_comments.body`, taskSearch)}
-              )
-            ORDER BY
-              CASE WHEN search_comments.body ILIKE ${containsPattern} THEN 0 ELSE 1 END,
-              ${sql.join(tokens.map((_, index) => sql`CASE WHEN ${taskSearchTermMatch(sql`search_comments.body`, taskSearch, index)} THEN 1 ELSE 0 END`), sql` + `)} DESC,
-              search_comments.updated_at DESC,
-              search_comments.id DESC
-            LIMIT 1
-          ) best_comment ON true
-          LEFT JOIN LATERAL (
-            SELECT search_issue_documents.key, search_documents.latest_body, search_documents.title
-            FROM issue_documents search_issue_documents
-            INNER JOIN documents search_documents
-              ON search_documents.id = search_issue_documents.document_id
-              AND search_documents.company_id = search_issue_documents.company_id
-            WHERE search_issue_documents.company_id = ${companyId}
-              AND search_issue_documents.issue_id = target.id
-              AND (
-                ${taskSearchFieldMatch(sql`search_documents.title`, taskSearch)}
-                OR ${taskSearchFieldMatch(sql`search_documents.latest_body`, taskSearch)}
-              )
-            ORDER BY
-              CASE
-                WHEN coalesce(search_documents.title, '') ILIKE ${containsPattern} THEN 0
-                WHEN search_documents.latest_body ILIKE ${containsPattern} THEN 1
-                ELSE 2
-              END,
-              ${sql.join(tokens.map((_, index) => sql`CASE WHEN ${taskSearchTermMatch(sql`search_documents.title`, taskSearch, index)} OR ${taskSearchTermMatch(sql`search_documents.latest_body`, taskSearch, index)} THEN 1 ELSE 0 END`), sql` + `)} DESC,
-              search_documents.updated_at DESC,
-              search_documents.id DESC
-            LIMIT 1
-          ) best_document ON true
-        `) as unknown as Array<{
-          issueId: string;
-          commentId: string | null;
-          commentSnippet: string | null;
-          documentSnippet: string | null;
-          documentTitle: string | null;
-          documentKey: string | null;
-        }>;
-        const byIssueId = new Map(snippetRows.map((row) => [row.issueId, row]));
-        return rows.map((row) => {
-          const snippet = byIssueId.get(row.id);
-          if (!snippet) return row;
-          return {
-            ...row,
-            commentSnippet: snippet.commentSnippet,
-            commentId: snippet.commentId,
-            documentSnippet: snippet.documentSnippet,
-            documentTitle: snippet.documentTitle,
-            documentKey: snippet.documentKey,
-          };
-        });
+        return {
+          rows: await enrichIssueSnippets(db, companyId, issueRowsRaw, taskSearch),
+          aggregates,
+        };
       }
 
       // --- agents / projects / artifacts ------------------------------------

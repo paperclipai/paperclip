@@ -53,6 +53,7 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -306,6 +307,8 @@ export function RecordDetailContent({
   onRestoreDocumentRevision,
   onToggleArchive,
 }: RecordDetailContentProps) {
+  usePageContentReady(Boolean(database), null, { enabled: mode === "page" });
+
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);
   const [diffRequest, setDiffRequest] = useState<RecordDocumentDiffRequest | null>(null);
