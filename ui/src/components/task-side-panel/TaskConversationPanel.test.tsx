@@ -142,3 +142,20 @@ it("shows the related task's description as its brief", async () => {
   expect(container.querySelector('[data-testid="brief"]')?.textContent).toBe("Read the brief before replying.");
   expect(container.textContent).not.toContain("No messages yet.");
 });
+
+function readsOf(pattern: RegExp) {
+  return vi.mocked(api.get).mock.calls.filter(([path]) => pattern.test(String(path).split("?")[0]!)).length;
+}
+
+it("polls the related task's work products when its company has no live connection", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    await renderPanel();
+    const before = readsOf(/\/issues\/source\/work-products/);
+    expect(before).toBeGreaterThan(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(readsOf(/\/issues\/source\/work-products/)).toBeGreaterThan(before);
+  } finally {
+    vi.useRealTimers();
+  }
+});
