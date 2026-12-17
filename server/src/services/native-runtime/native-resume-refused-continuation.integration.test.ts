@@ -176,10 +176,10 @@ describe("native run whose environment refuses to resume its saved session", () 
   it("ends a refused interrupted start at once and continues in exactly one new run", async () => {
     const refused = await refuseAdmission({ reason: "session_state_unavailable", resumedFrom: null,
       interruptedStart: { reusableLeaseConfigured: false } });
-    expect(refused.coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_session_interrupted",
+    expect(refused.coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "runner_harness_state_mismatch",
       leaseOwner: null, nextAttemptAt: null });
-    expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, refused.runId)))
-      .toEqual([{ status: "failed" }]);
+    expect(await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, refused.runId)))
+      .toEqual([{ status: "failed", errorCode: "runner_harness_state_mismatch" }]);
     const heartbeat = heartbeatService(db, { runtimeEnv: {} });
     for (let pass = 0; pass < 3; pass += 1) {
       await settleUnrecoverableExecutions(db);

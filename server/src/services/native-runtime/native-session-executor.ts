@@ -10231,6 +10231,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === NATIVE_PROVIDER_SESSION_CLOSED ||
     sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED ||
     sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER ||
+    sourceFailureCode === NATIVE_HARNESS_STATE_MISMATCH ||
     sourceFailureCode === NATIVE_SANDBOX_DISK_FULL ||
     sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE ||
     sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE;
@@ -10301,6 +10302,8 @@ export const NATIVE_PROVIDER_SESSION_CLOSED_ACTION =
   "The provider session closed after a turn start that may have reached the provider, and this run cannot reopen it. Retry starts a new run with a fresh provider conversation and the saved task context.";
 const RUNNER_PROVIDER_SESSION_CLOSED = "provider_session_closed";
 
+/** A run's own sandbox cannot provide or take its saved session. Only a new run helps. */
+export const NATIVE_HARNESS_STATE_MISMATCH = "runner_harness_state_mismatch";
 const REFUSED_INTERRUPTED_START_ACTION =
   "The server restarted while this run was starting, and its saved session could not be restored there. A new run continues the task.";
 export const NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER = "native_controller_journal_behind_runner";
@@ -10447,6 +10450,7 @@ function classifyNativeSessionFailure(
   | typeof NATIVE_PROVIDER_SESSION_CLOSED
   | typeof NATIVE_PROVIDER_STARTUP_REJECTED
   | typeof NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
+  | typeof NATIVE_HARNESS_STATE_MISMATCH
   | "native_session_cleanup_quarantined"
   | "native_adopted_runner_authentication_timeout"
   | "runner_remote_provider_artifact_incompatible"
@@ -15402,8 +15406,17 @@ async function executePaperclipNativeSessionAttempt(
         : null;
       const repeatedRemoteStartupFailure = remoteStartupRejection
         && nativeRepeatedStartupFailure(error, previousStartupSignature);
+      // The restore into a run's own sandbox needs its restart claim. A same-run
+      // retry no longer has that claim, so it meets the same refusal. End the
+      // run now, so that a new run continues the task.
+      const refusedInterruptedStart = input.restartRecovery?.kind === "bootstrap_incomplete"
+        && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
+        && !input.runnerExecutionTarget.runnerTask && input.runnerExecutionTarget.reusableLeaseConfigured === false
+        && error instanceof Error && error.message.includes("runner_harness_state_mismatch: resumed_unavailable");
       const sourceFailureCode =
-        classifiedFailureCode === "native_event_replay_conflict"
+        refusedInterruptedStart
+          ? NATIVE_HARNESS_STATE_MISMATCH
+          : classifiedFailureCode === "native_event_replay_conflict"
           ? classifiedFailureCode
           : providerUsageLimitObserved
             ? "native_provider_usage_limit"
@@ -15439,15 +15452,8 @@ async function executePaperclipNativeSessionAttempt(
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
       });
-      // The restore into a run's own sandbox needs its restart claim. A same-run
-      // retry no longer has that claim, so it meets the same refusal. End the
-      // run now, so that a new run continues the task.
-      const refusedInterruptedStart = input.restartRecovery?.kind === "bootstrap_incomplete"
-        && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
-        && !input.runnerExecutionTarget.runnerTask && input.runnerExecutionTarget.reusableLeaseConfigured === false
-        && error instanceof Error && error.message.includes("runner_harness_state_mismatch: resumed_unavailable");
       const phase =
-        recoveryEvidence.recoveryMode === "ambiguous_state" || refusedInterruptedStart
+        recoveryEvidence.recoveryMode === "ambiguous_state"
           ? ("terminal_failure" as const)
           : disposition.phase;
       const failureCode =
@@ -15493,7 +15499,7 @@ async function executePaperclipNativeSessionAttempt(
           : null;
       const providerCooldownAt = startupRetry?.providerCooldownAt ?? null;
       const nextAttemptAt =
-        recoveryEvidence.recoveryMode === "ambiguous_state" || refusedInterruptedStart
+        recoveryEvidence.recoveryMode === "ambiguous_state"
           ? null
           : startupRetry
             ? startupRetry.nextAttemptAt
@@ -15619,7 +15625,7 @@ async function executePaperclipNativeSessionAttempt(
                   ? NATIVE_PROVIDER_SESSION_CLOSED_ACTION
                   : sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED
                   ? startupRejectedAction
-                  : refusedInterruptedStart
+                  : sourceFailureCode === NATIVE_HARNESS_STATE_MISMATCH
                   ? REFUSED_INTERRUPTED_START_ACTION
                   : sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
                   ? NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER_ACTION
@@ -15939,7 +15945,7 @@ async function executePaperclipNativeSessionAttempt(
               ? NATIVE_PROVIDER_SESSION_CLOSED_ACTION
               : sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED
               ? startupRejectedAction
-              : refusedInterruptedStart
+              : sourceFailureCode === NATIVE_HARNESS_STATE_MISMATCH
               ? REFUSED_INTERRUPTED_START_ACTION
               : sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
               ? NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER_ACTION
@@ -20565,15 +20571,17 @@ async function createRunnerdBackendWithinSessionClaim(
         reusableLeaseConfigured: remoteTarget?.transport === "sandbox" ? remoteTarget.reusableLeaseConfigured : undefined })) return false;
     const backup = await verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
     if (!backup) return false;
+    // `set -e` ignores a failed check before the last `&&`, so each group exits by itself.
     // Prints "absent", or the size, digest and path of each runner file. The
     // child launcher creates the diagnostics directory before its marker.
     const probe = await remoteCommandRunner.execute({
       command: "sh",
       args: ["-c",
-        'set -eu; test -d "$1" && test ! -L "$1" && test -r "$1" && test -x "$1"; parent=$(dirname -- "$2"); if test -e "$parent" || test -L "$parent"; then test -d "$parent" && test ! -L "$parent"; fi; '
+        'set -eu; test -d "$1" && test ! -L "$1" && test -r "$1" && test -x "$1" || exit 1; '
+        + 'parent=$(dirname -- "$2"); if test -e "$parent" || test -L "$parent"; then test -d "$parent" && test ! -L "$parent" || exit 1; fi; '
         + 'if test ! -e "$2" && test ! -L "$2"; then echo absent; exit 0; fi; '
-        + 'test -d "$2" && test ! -L "$2"; for path in "$2/authority-epochs" "$2/diagnostics"; do if test -e "$path" || test -L "$path"; then exit 1; fi; done; '
-        + 'find "$2" \\( -name runner-state.json -o -name runner-process.identity \\) -exec sh -c \'set -eu; for file do test -f "$file" && test ! -L "$file"; '
+        + 'test -d "$2" && test ! -L "$2" || exit 1; for path in "$2/authority-epochs" "$2/diagnostics"; do if test -e "$path" || test -L "$path"; then exit 1; fi; done; '
+        + 'find "$2" \\( -name runner-state.json -o -name runner-process.identity \\) -exec sh -c \'set -eu; for file do test -f "$file" && test ! -L "$file" || exit 1; '
         + 'size=$(wc -c < "$file" | tr -d " "); if command -v sha256sum >/dev/null 2>&1; then digest=$(sha256sum < "$file"); else digest=$(shasum -a 256 < "$file"); fi; '
         + 'printf "%s %s %s\\n" "$size" "${digest%% *}" "$file"; done\' sh {} +; echo present',
         "paperclip-runner-interrupted-restore", remoteRuntimeRoot, remoteSessionRoot],

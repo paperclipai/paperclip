@@ -28869,7 +28869,10 @@ describe("runnerd provider runtime wiring", () => {
     { left: "half the provider directory", claimed: true, backup: "matching", restores: true },
     { left: "a launch marker", claimed: true, backup: "matching", restores: false },
     { left: "a Runner state", claimed: true, backup: "matching", restores: false },
+    { left: "a linked runtime directory", claimed: true, backup: "matching", restores: false },
     { left: "a linked sessions directory", claimed: true, backup: "matching", restores: false },
+    { left: "a sessions file", claimed: true, backup: "matching", restores: false },
+    { left: "a session file", claimed: true, backup: "matching", restores: false },
     // The launcher ran, but stopped before it wrote its marker.
     { left: "a started launcher", claimed: true, backup: "matching", restores: false },
     { left: "nothing", claimed: false, backup: "matching", restores: false },
@@ -28883,12 +28886,14 @@ describe("runnerd provider runtime wiring", () => {
     const runnerInstanceId = "per-turn-runner";
     const runtimeRoot = join(remoteCwd, ".paperclip-runtime/paperclip-runner");
     const remoteSession = join(runtimeRoot, "sessions", createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
-    await mkdir(left === "nothing" || left === "a linked sessions directory" ? runtimeRoot : join(remoteSession, "runner"), { recursive: true });
     const outside = join(isolatedStateDirectory, "outside");
-    if (left === "a linked sessions directory") {
+    const wrongPath = { "a linked runtime directory": runtimeRoot, "a linked sessions directory": dirname(remoteSession),
+      "a sessions file": dirname(remoteSession), "a session file": remoteSession }[left as string];
+    await mkdir(left === "nothing" ? runtimeRoot : wrongPath ? dirname(wrongPath) : join(remoteSession, "runner"), { recursive: true });
+    if (wrongPath && left.startsWith("a linked")) {
       await mkdir(outside);
-      await symlink(outside, join(runtimeRoot, "sessions"));
-    }
+      await symlink(outside, wrongPath);
+    } else if (wrongPath) await writeFile(wrongPath, "");
     // Daytona's assertConfinedSandboxPath: every path stays below the workspace folder.
     const confined = (path: string) => {
       const target = posix.normalize(path);
@@ -28983,11 +28988,10 @@ describe("runnerd provider runtime wiring", () => {
     } else {
       await expect(options.prepareExternalRunnerState()).rejects.toThrow(/runner_harness_state_mismatch|runner_harness_backup_unavailable/);
       expect(syncIn).not.toHaveBeenCalled();
-      if (left === "a linked sessions directory") expect(await readdir(outside)).toEqual([]);
-      const expected = { nothing: "missing=session_directory,runner_state,provider_state,runner_launched=false",
+      if (left.startsWith("a linked")) expect(await readdir(outside)).toEqual([]);
+      const expected = wrongPath ? "missing=session_directory,runner_state,provider_state,runner_launched=false" : { nothing: "missing=session_directory,runner_state,provider_state,runner_launched=false",
         "a launch marker": "missing=runner_state,provider_state,runner_launched=true",
         "a Runner state": "missing=provider_state,runner_launched=false",
-        "a linked sessions directory": "missing=session_directory,runner_state,provider_state,runner_launched=false",
         "a started launcher": "missing=runner_state,provider_state,runner_launched=false" }[left as string];
       expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining(`${expected},restart=${claimed ? "bootstrap_incomplete" : "none"}`));
     }
