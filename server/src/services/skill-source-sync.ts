@@ -149,6 +149,7 @@ export async function skillSourceSetupContext(db: Db, setup: Setup): Promise<Ski
       publications.push(publication);
     },
     publishCommittedActivity: () => { for (const publication of publications.splice(0)) publishActivity(publication); },
+    checkpointActivity: () => { const mark = publications.length; return () => { publications.splice(mark); }; },
   };
 }
 
@@ -315,6 +316,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     }
     return sources.refresh(companyId, sourceId, { ...setup, actor: initiator.actor,
       publishCommittedActivity: initiator.publishCommittedActivity,
+      checkpointActivity: initiator.checkpointActivity,
       authorize: async (action, resource) => { await initiator.authorize(action, resource); await setup.authorize(action, resource); },
       audit: async (tx, id, action, details) => initiator.audit(tx, id, action, { ...details, refreshUserId: source.refreshUserId }),
     });

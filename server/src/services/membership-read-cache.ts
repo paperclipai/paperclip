@@ -7,9 +7,17 @@ import {
   principalPermissionGrants,
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
+import {
+  cacheInvalidationBus,
+  publishCacheInvalidation,
+  type CacheInvalidationEvent,
+  type CacheInvalidationScope,
+} from "./cache-invalidation-bus.js";
 
 const DEFAULT_TTL_MS = 5_000;
+export const MEMBERSHIP_READ_CACHE_SAFETY_TTL_MS = 30_000;
 const MAX_ENTRIES_PER_BUCKET = 2_000;
+const LIVE_DB_PRUNE_INTERVAL = 64;
 
 type CacheEntry<T> = {
   value: T;
@@ -52,6 +60,7 @@ type ScopedInvalidationContext = {
   db: object;
   scope: MembershipCacheInvalidationScope;
   touched: Set<MutationTableKind>;
+  pendingPublish: Set<MutationTableKind>;
 };
 
 type MutationHooksTarget = {
@@ -62,7 +71,25 @@ type MutationHooksTarget = {
 };
 
 const stores = new WeakMap<object, MembershipReadCacheStore>();
+const liveDbRefs = new Set<WeakRef<object>>();
+const collectedDbRefs = new FinalizationRegistry<WeakRef<object>>((ref) => {
+  liveDbRefs.delete(ref);
+});
+let liveDbInsertsSincePrune = 0;
 const scopedInvalidations = new AsyncLocalStorage<ScopedInvalidationContext>();
+
+function pruneDeadDbRefs(): void {
+  for (const ref of liveDbRefs) {
+    if (ref.deref() === undefined) {
+      liveDbRefs.delete(ref);
+    }
+  }
+}
+
+export function membershipReadCacheLiveDbCount(): number {
+  pruneDeadDbRefs();
+  return liveDbRefs.size;
+}
 
 function createBucket<T>(): CacheBucket<T> {
   return {
@@ -72,11 +99,23 @@ function createBucket<T>(): CacheBucket<T> {
   };
 }
 
+function safetyTtlCapMs(): number {
+  const raw = process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_MAX_TTL_MS?.trim();
+  if (!raw) return MEMBERSHIP_READ_CACHE_SAFETY_TTL_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : MEMBERSHIP_READ_CACHE_SAFETY_TTL_MS;
+}
+
 function cacheTtlMs(): number {
   const raw = process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS?.trim();
-  if (!raw) return DEFAULT_TTL_MS;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_TTL_MS;
+  const configured = !raw
+    ? DEFAULT_TTL_MS
+    : (() => {
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_TTL_MS;
+      })();
+  if (configured <= 0) return 0;
+  return Math.min(configured, safetyTtlCapMs());
 }
 
 export function isDatabaseTransaction(db: unknown): boolean {
@@ -164,36 +203,82 @@ function invalidateByTableKind(store: MembershipReadCacheStore, kind: MutationTa
   clearBucket(store.responsibleUserMemberships);
 }
 
-function invalidateScopedByTableKind(
-  db: object,
+function tableKindToBusScope(kind: MutationTableKind): CacheInvalidationScope {
+  if (kind === "memberships") return "company_memberships";
+  if (kind === "grants") return "principal_permission_grants";
+  if (kind === "instanceAdmins") return "instance_user_roles";
+  return "auth_users";
+}
+
+function publishTableKindInvalidation(
+  kind: MutationTableKind,
+  scope?: MembershipCacheInvalidationScope,
+): void {
+  const busScope = tableKindToBusScope(kind);
+  if (!scope) {
+    publishCacheInvalidation({ scope: busScope });
+    return;
+  }
+  const userId = scope.userId ?? (scope.principalType === "user" ? scope.principalId : undefined);
+  if (kind === "instanceAdmins") {
+    publishCacheInvalidation({
+      scope: busScope,
+      ...(userId ? { userId } : {}),
+    });
+    return;
+  }
+  publishCacheInvalidation({
+    scope: busScope,
+    ...(scope.companyId ? { companyId: scope.companyId } : {}),
+    ...(scope.principalType ? { principalType: scope.principalType } : {}),
+    ...(scope.principalId ? { principalId: scope.principalId } : {}),
+    ...(scope.userId ? { userId: scope.userId } : {}),
+  });
+}
+
+function applyLocalScopedByTableKind(
   store: MembershipReadCacheStore,
   kind: MutationTableKind,
   scope: MembershipCacheInvalidationScope,
 ): void {
   if (kind === "memberships") {
-    invalidateMembershipReadCache(db, scope);
+    applyLocalMembershipInvalidation(store, scope);
     return;
   }
   if (kind === "grants") {
-    invalidatePermissionGrantReadCache(db, scope);
+    applyLocalPermissionGrantInvalidation(store, scope);
     return;
   }
   if (kind === "instanceAdmins") {
     const userId = scope.userId ?? (scope.principalType === "user" ? scope.principalId : undefined);
-    invalidateInstanceAdminReadCache(db, userId);
+    applyLocalInstanceAdminInvalidation(store, userId);
     return;
   }
   clearBucket(store.responsibleUserMemberships);
 }
 
-function flushTableKind(db: object, store: MembershipReadCacheStore, kind: MutationTableKind): void {
+function flushTableKind(
+  db: object,
+  store: MembershipReadCacheStore,
+  kind: MutationTableKind,
+  publish: boolean,
+): void {
   const activeScope = scopedInvalidations.getStore();
   if (activeScope && activeScope.db === db) {
     activeScope.touched.add(kind);
-    invalidateScopedByTableKind(db, store, kind, activeScope.scope);
+    applyLocalScopedByTableKind(store, kind, activeScope.scope);
+    if (publish) {
+      activeScope.pendingPublish.delete(kind);
+      publishTableKindInvalidation(kind, activeScope.scope);
+    } else {
+      activeScope.pendingPublish.add(kind);
+    }
     return;
   }
   invalidateByTableKind(store, kind);
+  if (publish) {
+    publishTableKindInvalidation(kind);
+  }
 }
 
 export async function withScopedMembershipCacheInvalidation<T>(
@@ -202,7 +287,13 @@ export async function withScopedMembershipCacheInvalidation<T>(
   work: () => Promise<T>,
 ): Promise<T> {
   if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return work();
-  const context: ScopedInvalidationContext = { db, scope, touched: new Set() };
+  getStore(db);
+  const context: ScopedInvalidationContext = {
+    db,
+    scope,
+    touched: new Set(),
+    pendingPublish: new Set(),
+  };
   return scopedInvalidations.run(context, async () => {
     try {
       return await work();
@@ -210,9 +301,13 @@ export async function withScopedMembershipCacheInvalidation<T>(
       const store = stores.get(db);
       if (store) {
         for (const kind of context.touched) {
-          invalidateScopedByTableKind(db, store, kind, scope);
+          applyLocalScopedByTableKind(store, kind, scope);
         }
       }
+      for (const kind of context.pendingPublish) {
+        publishTableKindInvalidation(kind, scope);
+      }
+      context.pendingPublish.clear();
     }
   });
 }
@@ -234,8 +329,9 @@ function installMutationHooks(db: object, store: MembershipReadCacheStore): void
           const kind = classifyTable(table);
           const builder = bound(table, ...rest);
           if (!kind || (kind === "authUsers" && method !== "delete")) return builder;
-          flushTableKind(db, store, kind);
-          return hookBuilder(method, builder, () => flushTableKind(db, store, kind));
+          // 0ms synchronous local flush before query executes; broadcast to peers on settlement.
+          flushTableKind(db, store, kind, false);
+          return hookBuilder(method, builder, () => flushTableKind(db, store, kind, true));
         },
       });
     } catch {
@@ -270,6 +366,7 @@ function installMutationHooks(db: object, store: MembershipReadCacheStore): void
                     if (kind && (kind !== "authUsers" || method === "delete")) {
                       touched.add(kind);
                       matchingScope?.touched.add(kind);
+                      matchingScope?.pendingPublish.add(kind);
                     }
                     return boundTxMethod(table, ...args);
                   },
@@ -299,9 +396,12 @@ function installMutationHooks(db: object, store: MembershipReadCacheStore): void
           const flushTouched = () => {
             for (const kind of touched) {
               if (matchingScope) {
-                invalidateScopedByTableKind(db, store, kind, matchingScope.scope);
+                applyLocalScopedByTableKind(store, kind, matchingScope.scope);
+                matchingScope.pendingPublish.delete(kind);
+                publishTableKindInvalidation(kind, matchingScope.scope);
               } else {
                 invalidateByTableKind(store, kind);
+                publishTableKindInvalidation(kind);
               }
             }
           };
@@ -340,9 +440,22 @@ function getStore(db: object): MembershipReadCacheStore {
       instanceAdmins: createBucket(),
     };
     stores.set(db, store);
+    const ref = new WeakRef(db);
+    liveDbRefs.add(ref);
+    collectedDbRefs.register(db, ref);
+    liveDbInsertsSincePrune += 1;
+    if (liveDbInsertsSincePrune >= LIVE_DB_PRUNE_INTERVAL) {
+      liveDbInsertsSincePrune = 0;
+      pruneDeadDbRefs();
+    }
     installMutationHooks(db, store);
   }
   return store;
+}
+
+export function ensureMembershipReadCacheHooks(db: object): void {
+  if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return;
+  getStore(db);
 }
 
 function clearBucket<T>(bucket: CacheBucket<T>): void {
@@ -391,10 +504,10 @@ function readFromBucket<T>(
 
   const store = getStore(db);
   const bucket = selectBucket(store);
-  const now = Date.now();
+  const readStartTime = Date.now();
   const cached = bucket.entries.get(key);
   if (cached) {
-    if (cached.expiresAt > now) return Promise.resolve(cached.value);
+    if (cached.expiresAt > readStartTime) return Promise.resolve(cached.value);
     bucket.entries.delete(key);
   }
 
@@ -411,8 +524,11 @@ function readFromBucket<T>(
       }
       if (bucket.generation === startGeneration) {
         const writeTime = Date.now();
-        pruneBucket(bucket, writeTime);
-        bucket.entries.set(key, { value, expiresAt: writeTime + ttlMs });
+        const expiresAt = readStartTime + ttlMs;
+        if (expiresAt > writeTime) {
+          pruneBucket(bucket, writeTime);
+          bucket.entries.set(key, { value, expiresAt });
+        }
       }
       return value;
     },
@@ -497,14 +613,10 @@ export function readCachedInstanceAdmin(
   return readFromBucket(db, (store) => store.instanceAdmins, userId, load);
 }
 
-export function invalidateMembershipReadCache(
-  db: object,
+function applyLocalMembershipInvalidation(
+  store: MembershipReadCacheStore,
   scope?: MembershipCacheInvalidationScope,
 ): void {
-  if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return;
-  const store = stores.get(db);
-  if (!store) return;
-
   if (!scope || (!scope.companyId && !scope.principalId && !scope.userId)) {
     invalidateByTableKind(store, "memberships");
     return;
@@ -554,14 +666,20 @@ export function invalidateMembershipReadCache(
   }
 }
 
-export function invalidatePermissionGrantReadCache(
+export function invalidateMembershipReadCache(
   db: object,
   scope?: MembershipCacheInvalidationScope,
 ): void {
   if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return;
   const store = stores.get(db);
-  if (!store) return;
+  if (store) applyLocalMembershipInvalidation(store, scope);
+  publishTableKindInvalidation("memberships", scope);
+}
 
+function applyLocalPermissionGrantInvalidation(
+  store: MembershipReadCacheStore,
+  scope?: MembershipCacheInvalidationScope,
+): void {
   if (!scope || (!scope.companyId && !scope.principalId && !scope.userId)) {
     invalidateByTableKind(store, "grants");
     return;
@@ -600,11 +718,20 @@ export function invalidatePermissionGrantReadCache(
   }
 }
 
-export function invalidateInstanceAdminReadCache(db: object, userId?: string): void {
+export function invalidatePermissionGrantReadCache(
+  db: object,
+  scope?: MembershipCacheInvalidationScope,
+): void {
   if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return;
   const store = stores.get(db);
-  if (!store) return;
+  if (store) applyLocalPermissionGrantInvalidation(store, scope);
+  publishTableKindInvalidation("grants", scope);
+}
 
+function applyLocalInstanceAdminInvalidation(
+  store: MembershipReadCacheStore,
+  userId?: string,
+): void {
   if (userId) {
     deleteExactKey(store.instanceAdmins, userId);
     deleteExactKey(store.cloudTenantMemberships, userId);
@@ -612,6 +739,71 @@ export function invalidateInstanceAdminReadCache(db: object, userId?: string): v
   }
 
   invalidateByTableKind(store, "instanceAdmins");
+}
+
+export function invalidateInstanceAdminReadCache(db: object, userId?: string): void {
+  if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return;
+  const store = stores.get(db);
+  if (store) applyLocalInstanceAdminInvalidation(store, userId);
+  publishTableKindInvalidation("instanceAdmins", userId ? { userId } : undefined);
+}
+
+export function applyRemoteMembershipCacheInvalidation(
+  event: CacheInvalidationEvent,
+  targetDbs?: Iterable<object>,
+): void {
+  const scope: MembershipCacheInvalidationScope | undefined =
+    event.companyId || event.principalType || event.principalId || event.userId
+      ? {
+          ...(event.companyId ? { companyId: event.companyId } : {}),
+          ...(event.principalType ? { principalType: event.principalType } : {}),
+          ...(event.principalId ? { principalId: event.principalId } : {}),
+          ...(event.userId ? { userId: event.userId } : {}),
+        }
+      : undefined;
+
+  const applyToStore = (store: MembershipReadCacheStore) => {
+    if (event.scope === "company_memberships") {
+      applyLocalMembershipInvalidation(store, scope);
+    } else if (event.scope === "principal_permission_grants") {
+      applyLocalPermissionGrantInvalidation(store, scope);
+    } else if (event.scope === "instance_user_roles") {
+      const userId =
+        event.userId ?? (event.principalType === "user" ? event.principalId : undefined);
+      applyLocalInstanceAdminInvalidation(store, userId);
+    } else if (event.scope === "auth_users") {
+      clearBucket(store.responsibleUserMemberships);
+    }
+  };
+
+  if (targetDbs) {
+    for (const db of targetDbs) {
+      const store = stores.get(db);
+      if (store) applyToStore(store);
+    }
+    return;
+  }
+
+  for (const ref of liveDbRefs) {
+    const db = ref.deref();
+    if (!db) {
+      liveDbRefs.delete(ref);
+      continue;
+    }
+    const store = stores.get(db);
+    if (store) applyToStore(store);
+  }
+}
+
+for (const scope of [
+  "company_memberships",
+  "principal_permission_grants",
+  "instance_user_roles",
+  "auth_users",
+] as const) {
+  cacheInvalidationBus.subscribe(scope, (event) => {
+    applyRemoteMembershipCacheInvalidation(event);
+  });
 }
 
 export function clearMembershipReadCacheForDb(db: Db | object): void {

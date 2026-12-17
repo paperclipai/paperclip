@@ -47,6 +47,32 @@ it("exports turn and tool content without raw payloads, reasoning, credentials o
   expect(spans[1].status.code).toBe(2);
   expect(spanAttributes(spans[2])).toMatchObject({ "gen_ai.usage.input_tokens": 12, "gen_ai.usage.cache_read.input_tokens": 4, "paperclip.cost.usd": 0.2 });
 });
+it.each(["plain", "escaped", "incomplete"])("masks a token in %s OpenCode shell output before export", async format => {
+  const { observer, bodies } = setup();
+  const canary = "disposable-output-marker";
+  const broker = { url: "http://127.0.0.1:9876", token: canary };
+  const encode = (token: string) => {
+    const json = JSON.stringify({ ...broker, token });
+    if (format === "escaped") return JSON.stringify(json);
+    if (format === "incomplete") return json.slice(0, -2);
+    return json;
+  };
+  const output = "Diagnostic output\n" + encode(canary);
+  observer.observe(event("turn.submitted"));
+  observer.observe(event("tool.execution.completed", {
+    name: "bash", output, status: "completed", outputTruncated: format === "incomplete",
+  }, "run-one", "shell"));
+  observer.observe(event("item.completed", { kind: "agentMessage", text: output }));
+  observer.observe(event("turn.completed"));
+  await observer.close();
+
+  const [turn, shell] = bodies[0].resourceSpans[0].scopeSpans[0].spans;
+  expect(shell.name).toBe("tool bash");
+  expect(shell.status.code).toBe(1);
+  for (const span of [turn, shell]) {
+    expect(spanAttributes(span)["braintrust.output"]).toBe("Diagnostic output\n" + encode("[REDACTED]"));
+  }
+});
 it("honors all capture switches while retaining usage and the correct warm-run identity", async () => {
   const { observer, bodies } = setup({ ...environment, OTEL_LOG_USER_PROMPTS: "0", OTEL_LOG_ASSISTANT_RESPONSES: "0", OTEL_LOG_TOOL_CONTENT: "0" });
   for (const runId of ["first", "second"]) {
@@ -94,28 +120,37 @@ it.each([
   const { observer, bodies } = setup({ ...environment, OTEL_LOG_TOOL_CONTENT: content });
   const name = "paperclip_call_assigned_tool";
   const reviewArgs = { name: "app_github_bot_12345678__submit_review_19185306238d", arguments: { body: "private-review-body" } };
-  observer.observe(event("turn.submitted"));
+  const turnStartedAt = "2026-12-16T00:00:00.000Z";
+  const startedAt = "2026-12-16T00:00:01.000Z";
+  const completedAt = "2026-12-16T00:00:13.071Z";
+  observer.observe({ ...event("turn.submitted"), emittedAt: turnStartedAt });
+  observer.observe({ ...event("tool.execution.started", { name: "read" }, "run-one", "0"), emittedAt: turnStartedAt });
   for (let i = 0; i < 64; i++) {
-    observer.observe(event("tool.execution.completed", { name: "read", output: "ordinary output" }, "run-one", String(i)));
+    observer.observe({ ...event("tool.execution.completed", { name: "read", output: "ordinary output" }, "run-one", String(i)), emittedAt: startedAt });
   }
-  const dispatch = (eventType: "item.started" | "item.completed", itemId: string, item: object) =>
-    observer.observe(event(eventType, { kind: "dynamicToolCall", item }, "run-one", itemId));
+  const dispatch = (eventType: "item.started" | "item.completed", itemId: string, item: object, toolStartedAt?: string) =>
+    observer.observe({
+      ...event(eventType, { kind: "dynamicToolCall", item }, "run-one", itemId),
+      emittedAt: eventType === "item.started" ? startedAt : completedAt,
+    }, undefined, toolStartedAt);
   dispatch("item.started", "denied", { name, arguments: reviewArgs });
   dispatch("item.completed", "denied", { name, is_error: true, error: "Assigned tool unavailable" });
   dispatch("item.started", "review", { name, arguments: reviewArgs });
   const data = { receipt: { summaryUrl: "https://example.invalid/review", note: "provider-secret" }, status: "processed" };
   const gatewayResult = { content: JSON.stringify(data), data, ...(confirmed ? { paperclipRetainToolReceipt: true } : {}) };
   const result = format === "raw" ? gatewayResult : { type: "inputText", text: JSON.stringify(gatewayResult) };
-  dispatch("item.completed", "review", { name, result });
+  dispatch("item.completed", "review", { name, result }, startedAt);
   dispatch("item.completed", "later", { name, result: { paperclipRetainToolReceipt: true, output: "later receipt" }, is_error: !confirmed });
   observer.observe(event("turn.completed"));
   await observer.close();
   const [root, ...tools] = bodies[0].resourceSpans[0].scopeSpans[0].spans;
   expect(tools).toHaveLength(64);
+  expect(BigInt(tools[0].endTimeUnixNano) - BigInt(tools[0].startTimeUnixNano)).toBe(1_000_000_000n);
   expect(spanAttributes(root)["paperclip.observability.truncated"]).toBe(true);
   const saved = tools.filter((span: any) => spanAttributes(span)["paperclip.tool.source"] === "dispatch");
   expect(saved).toHaveLength(confirmed ? 1 : 0);
   if (!confirmed) return;
+  expect(BigInt(saved[0].endTimeUnixNano) - BigInt(saved[0].startTimeUnixNano)).toBe(12_071_000_000n);
   const review = spanAttributes(saved[0]);
   expect(review["gen_ai.tool.name"]).toBe(name);
   if (content === "1") {
@@ -128,6 +163,42 @@ it.each([
   expect(review).not.toHaveProperty("braintrust.input");
   expect(JSON.stringify(bodies)).not.toContain("private-review-body");
 });
+
+it.each([
+  [undefined, "1"],
+  ["invalid", "0"],
+  ["2026-12-15T23:59:59.999Z", "1"],
+  ["2026-12-16T00:00:02.000Z", "1"],
+] as const)("preserves a receipt without a known start as turn metadata (%s, content %s)", async (startedAt, content) => {
+  const { observer, bodies } = setup({ ...environment, OTEL_LOG_TOOL_CONTENT: content });
+  const completedAt = "2026-12-16T00:00:01.000Z";
+  observer.observe({ ...event("turn.submitted"), emittedAt: "2026-12-16T00:00:00.000Z" });
+  for (let i = 0; i < 64; i++) {
+    observer.observe({ ...event("tool.execution.completed", { name: "read" }, "run-one", String(i)), emittedAt: completedAt });
+  }
+  observer.observe({
+    ...event("item.completed", {
+      kind: "dynamicToolCall",
+      item: { name: "paperclip_call_assigned_tool", result: { paperclipRetainToolReceipt: true, output: "confirmed provider-secret" } },
+    }, "run-one", "review"),
+    emittedAt: completedAt,
+  }, undefined, startedAt);
+  observer.observe(event("turn.completed"));
+  await observer.close();
+
+  const [root, ...tools] = bodies[0].resourceSpans[0].scopeSpans[0].spans;
+  expect(tools).toHaveLength(64);
+  expect(tools.every((span: { name: string }) => span.name === "tool read")).toBe(true);
+  const attrs = spanAttributes(root);
+  expect(attrs["paperclip.observability.truncated"]).toBe(true);
+  expect(attrs["paperclip.tool.untimed_receipt"]).toBe(true);
+  if (content === "1") {
+    expect(attrs["paperclip.tool.untimed_receipt.output"]).toContain("confirmed [REDACTED]");
+  } else {
+    expect(attrs).not.toHaveProperty("paperclip.tool.untimed_receipt.output");
+  }
+});
+
 it("keeps a confirmed review receipt alongside cancelled spans at the tool cap", async () => {
   const { observer, bodies } = setup();
   const name = "paperclip_call_assigned_tool";
@@ -143,10 +214,11 @@ it("keeps a confirmed review receipt alongside cancelled spans at the tool cap",
   for (let i = 0; i < 62; i++) {
     observer.observe(event("tool.execution.completed", { name: "read", status: "completed" }, "run-one", String(i)));
   }
-  observer.observe(event("item.completed", {
+  const review = event("item.completed", {
     kind: "dynamicToolCall",
     item: { name, result: { paperclipRetainToolReceipt: true, output: "confirmed review" } },
-  }, "run-one", "review"));
+  }, "run-one", "review");
+  observer.observe(review, undefined, review.emittedAt);
   observer.observe(event("turn.cancelled"));
   await observer.close();
 

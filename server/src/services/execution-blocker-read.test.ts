@@ -537,8 +537,10 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
       expect(captured.result.get(migratedUnrecoveredId)).toEqual(batchedAll.get(migratedUnrecoveredId));
       expect(captured.result.get(releasedHold!.id)).toBeNull();
       expect(captured.result.get(refusalIssue!.id)).toBeNull();
-      // 20 held issues (including 3 migrated legacy workspaces) evaluated in O(1) batched queries instead of ~160+ serial queries
-      expect(captured.queries.length).toBeLessThanOrEqual(17);
+      // 20 held issues (including 3 migrated legacy workspaces) evaluated in O(1) batched queries instead of ~160+ serial queries.
+      // The abandoned lost-files hold adds one batched superseded-hold check, issued once for the whole batch.
+      expect(captured.queries.length).toBeLessThanOrEqual(18);
+      expect(captured.queries.filter((entry) => entry.query.includes("continued.evidence"))).toHaveLength(1);
       // Preparation-cancelled turns without PID/PGID/restore/lease signals must be filtered out in SQL before follow-up reads
       const cancelledPrepSet = new Set<string>(cancelledPrepRunIds);
       for (const q of captured.queries.filter((entry) => entry.query.includes('from "heartbeat_run_events"'))) {
@@ -661,6 +663,187 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
       });
       expect(singleOwnership.queries).toHaveLength(1);
       expect(singleOwnership.queries[0]!.query).toContain("union all");
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("uses lightweight candidate filtering for batched restoreHoldsOnly, skips release checks on incomplete recovery, and projects wakeup payloads", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const now = Date.now();
+    await db.insert(companies).values({ id: companyId, name: "Batch fast path", issuePrefix: `B${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner", adapterType: "claude_local", status: "idle" });
+
+    const issueRows = Array.from({ length: 50 }, (_, i) => ({
+      id: randomUUID(),
+      companyId,
+      title: `Batch task ${i}`,
+      status: i < 10 ? "blocked" : "in_progress",
+      assigneeAgentId: agentId,
+    }));
+    await db.insert(issues).values(issueRows);
+    const allIds = issueRows.map((row) => row.id);
+    const resolvedOnlyIds = allIds.slice(10);
+
+    const histRuns: Array<typeof heartbeatRuns.$inferInsert> = [];
+    const histActions: Array<typeof issueRecoveryActions.$inferInsert> = [];
+    for (let i = 0; i < 50; i++) {
+      const issueId = allIds[i]!;
+      for (let h = 0; h < 4; h++) {
+        const runId = randomUUID();
+        histRuns.push({
+          id: runId,
+          companyId,
+          agentId,
+          issueId,
+          nativeIssueId: issueId,
+          scopeKind: "issue",
+          runtimeMode: "legacy",
+          status: "failed",
+          finishedAt: new Date(now - (h + 2) * 60_000),
+          contextSnapshot: { issueId },
+        });
+        histActions.push({
+          companyId,
+          sourceIssueId: issueId,
+          kind: "active_run_watchdog",
+          status: "resolved",
+          cause: "legacy_execution_requires_reconciliation",
+          fingerprint: `batch-hist-${i}-${h}`,
+          nextAction: "Resolved.",
+          evidence: { runId },
+        });
+      }
+    }
+    await db.insert(heartbeatRuns).values(histRuns);
+    await db.insert(issueRecoveryActions).values(histActions);
+
+    const exportIssueId = allIds[0]!;
+    const exportRunId = randomUUID();
+    const legacyIssueId = allIds[1]!;
+    const legacyRunId = randomUUID();
+    const savedCommentId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: exportRunId,
+        companyId,
+        agentId,
+        issueId: exportIssueId,
+        nativeIssueId: exportIssueId,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        finishedAt: new Date(now - 30_000),
+        runnerProfileJson: { nativeWorkspaceSync: { state: "prepared" } },
+      },
+      {
+        id: legacyRunId,
+        companyId,
+        agentId,
+        issueId: legacyIssueId,
+        nativeIssueId: legacyIssueId,
+        scopeKind: "issue",
+        runtimeMode: "legacy",
+        status: "failed",
+        finishedAt: new Date(now - 30_000),
+        runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
+      },
+    ]);
+    await db.insert(issueRecoveryActions).values([
+      {
+        companyId,
+        sourceIssueId: exportIssueId,
+        kind: "active_run_watchdog",
+        status: "active",
+        ownerType: "board",
+        cause: "native_workspace_sync_out_unrecoverable",
+        fingerprint: `exp-${exportRunId}`,
+        nextAction: "Inspect export.",
+        evidence: { runId: exportRunId },
+      },
+      {
+        companyId,
+        sourceIssueId: legacyIssueId,
+        kind: "active_run_watchdog",
+        status: "active",
+        ownerType: "board",
+        cause: "legacy_execution_requires_reconciliation",
+        fingerprint: `leg-${legacyRunId}`,
+        nextAction: "Inspect legacy restore.",
+        evidence: { runId: legacyRunId, workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" } },
+      },
+    ]);
+    await db.insert(issueComments).values({
+      id: savedCommentId,
+      companyId,
+      issueId: exportIssueId,
+      authorType: "user",
+      authorUserId: "user-1",
+      body: "Saved follow-up",
+    });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "on_demand",
+      reason: "issue_commented",
+      status: "deferred_issue_execution",
+      payload: {
+        issueId: exportIssueId,
+        commentId: savedCommentId,
+        largeUnusedBlob: randomBytes(32 * 1024).toString("base64"),
+        _paperclipWakeContext: { wakeCommentIds: [savedCommentId], wakeCommentId: savedCommentId },
+      },
+    });
+
+    await db.$client`analyze issues, heartbeat_runs, issue_recovery_actions, agent_wakeup_requests, issue_comments`;
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const emptyRestore = await captureClientQueries(planDb, () =>
+        listExecutionBlockersForIssues(planDb, companyId, resolvedOnlyIds, { restoreHoldsOnly: true }),
+      );
+      expect([...emptyRestore.result.values()].every((v) => v === null)).toBe(true);
+      expect(emptyRestore.queries).toHaveLength(1);
+      expect(emptyRestore.queries[0]!.query).not.toContain("workspace_operations");
+      expect(emptyRestore.queries[0]!.query).not.toContain("heartbeat_run_events");
+      expect(emptyRestore.queries[0]!.query).not.toContain("environment_leases");
+      const emptyNodes = await explainGenericPlan(planDb, emptyRestore.queries[0]!);
+      expect(emptyNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
+
+      const activeRestore = await captureClientQueries(planDb, () =>
+        listExecutionBlockersForIssues(planDb, companyId, allIds, { restoreHoldsOnly: true }),
+      );
+      const activeDefault = await captureClientQueries(planDb, () =>
+        listExecutionBlockersForIssues(planDb, companyId, allIds),
+      );
+      const activeRecoveryOnly = await listExecutionBlockersForIssues(planDb, companyId, allIds, { recoveryHoldOnly: true });
+
+      expect(activeRestore.result.get(exportIssueId)).toMatchObject({
+        runId: exportRunId,
+        cause: "native_workspace_sync_out_unrecoverable",
+        workspaceRepairRequired: true,
+        savedMessageCount: 1,
+      });
+      expect(activeRestore.result.get(legacyIssueId)).toMatchObject({
+        runId: legacyRunId,
+        cause: "legacy_execution_requires_reconciliation",
+        workspaceRepairRequired: true,
+      });
+      for (const id of allIds) {
+        expect(activeRestore.result.get(id)).toEqual(activeDefault.result.get(id));
+        expect(activeRecoveryOnly.get(id)).toEqual(activeDefault.result.get(id));
+      }
+
+      for (const q of [...activeRestore.queries, ...activeDefault.queries]) {
+        if (q.query.includes('from "issue_recovery_actions"')) {
+          expect(q.query).not.toContain("workspace_operations");
+          expect(q.query).not.toContain("native_run_results");
+        }
+        if (q.query.includes('from "agent_wakeup_requests"')) {
+          expect(q.query).not.toMatch(/select[^]*,\s*"payload",/i);
+        }
+      }
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

@@ -148,9 +148,9 @@ export function createTelegramChaosHarness(h: ChatChannelHarness) {
           eq(chatExternalPrincipals.externalId, chatId),
         ),
       );
-    const linkIntent = await service.createLinkIntent(endpoint.id, principal!.id, 1_800);
+    const linkIntent = await service.createLinkIntent(endpoint.id, principal!.id, 1_800, null);
     const linkToken = new URL(linkIntent.confirmationUrl).searchParams.get("token")!;
-    await service.confirmIdentityLink(linkToken, linkedUserId);
+    await service.confirmIdentityLink(linkToken, linkedUserId, null);
     const [conversation] = await service.listConversations(endpoint.id);
     return {
       fixture,

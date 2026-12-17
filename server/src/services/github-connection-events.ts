@@ -8,6 +8,8 @@ import { reconcilePendingSlackCloudEnrollments } from "./chat-channels/slack/clo
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
+import { githubGrantAccessUnchanged } from "./tool-approval-target.js";
 import { dispatchGitHubBotCloudEvent } from "./chat-github-cloud-ingress.js";
 import { dispatchSlackCloudEvent } from "./chat-channels/slack/cloud-ingress.js";
 import { chatEndpoints } from "@paperclipai/db";
@@ -28,6 +30,7 @@ import {
 } from "./activity-log.js";
 import {
   createPaperclipCloudConnector,
+  PaperclipCloudConnectorError,
   paperclipCloudConnectorConfigFromEnv,
   type PaperclipCloudConnector,
   type SealedConnectorEvents,
@@ -221,12 +224,29 @@ function githubSnapshotUpdate(payload: Record<string, unknown>) {
   } as const;
 }
 
+// Failed lease polls back off exponentially from the delivery worker's 5s
+// retry, with jitter, and never sooner than the broker's Retry-After. Every
+// stack retrying a failed lease on a fixed 5s schedule turns a brief broker
+// slowdown into a fleet-wide retry storm that keeps the broker overloaded.
+// The cap bounds how long a recovered broker waits for this instance.
+const LEASE_FAILURE_BACKOFF_BASE_MS = 5_000;
+const LEASE_FAILURE_BACKOFF_MAX_MS = 60_000;
+
+/** Delay before the next lease poll after `failures` consecutive failures. */
+export function connectionEventLeaseBackoffMs(failures: number, retryAfterMs: number | undefined, random: () => number): number {
+  const ceiling = Math.min(LEASE_FAILURE_BACKOFF_MAX_MS, LEASE_FAILURE_BACKOFF_BASE_MS * 2 ** Math.max(0, Math.min(failures - 1, 16)));
+  // Equal jitter: at least half the step, so instances that failed together spread out.
+  const jittered = Math.round(ceiling / 2 + (ceiling / 2) * Math.min(1, Math.max(0, random())));
+  return Math.max(jittered, Math.min(retryAfterMs ?? 0, LEASE_FAILURE_BACKOFF_MAX_MS * 5));
+}
+
 export function githubConnectionEventService(
   db: Db,
   options: {
     connector?: PaperclipCloudConnector;
     env?: NodeJS.ProcessEnv;
     now?: () => Date;
+    random?: () => number;
     wakeup?: NonNullable<Parameters<typeof issueThreadInteractionService>[1]>["wakeup"];
   } = {},
 ) {
@@ -252,6 +272,8 @@ export function githubConnectionEventService(
   }
   const forcePolling = (options.env ?? process.env).PAPERCLIP_GITHUB_EVENT_POLLING === "1";
   let emptyPolls = 0;
+  let leaseFailures = 0;
+  let leaseBackoffUntil = 0;
   let nextSetupPollAt = 0;
   let inFlight: Promise<GitHubConnectionEventPollResult> | null = null;
 
@@ -376,13 +398,14 @@ export function githubConnectionEventService(
     // A newly bound instance can receive installation events from before OAuth
     // verified its repository list. Those events must not erase newer access.
     if (Date.parse(github.lastAccessRefreshAt ?? "") > Date.parse(event.createdAt)) {
-      await database.update(connectionGrants).set({
-        providerTenant: {
-          ...currentProviderTenant,
-          github: { ...github, lastWebhookAt: now().toISOString(), webhookHealth: "healthy" },
-        },
-        updatedAt: now(),
-      }).where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        database.update(connectionGrants).set({
+          providerTenant: {
+            ...currentProviderTenant,
+            github: { ...github, lastWebhookAt: now().toISOString(), webhookHealth: "healthy" },
+          },
+          updatedAt: now(),
+        }).where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId))));
       return;
     }
     const unavailable = event.event === "installation" && (event.action === "deleted" || event.action === "suspend");
@@ -421,11 +444,25 @@ export function githubConnectionEventService(
       },
     };
     await notifyGitHubCredentialChange(database, { companyId: binding.companyId, config: { sourceTemplateKey: "github" } });
-    await database.update(connectionGrants).set({ providerTenant, updatedAt: now() })
-      .where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+    const updateGrant = () =>
+      database.update(connectionGrants).set({ providerTenant, updatedAt: now() })
+        .where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+    const accessUnchanged = !unavailable && githubGrantAccessUnchanged(github, providerTenant.github);
+    if (accessUnchanged) {
+      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(updateGrant);
+    } else {
+      await updateGrant();
+    }
     await notifyToolConnectionHealth(database, { companyId: binding.companyId, id: binding.connectionId });
+    const nextHealthStatus = unavailable ? "failed" : "ok";
+    const [currentConnection] = await database
+      .select({ healthStatus: toolConnections.healthStatus })
+      .from(toolConnections)
+      .where(and(eq(toolConnections.id, binding.connectionId), eq(toolConnections.companyId, binding.companyId)))
+      .limit(1);
+    const healthStatusChanged = !currentConnection || currentConnection.healthStatus !== nextHealthStatus;
     await database.update(toolConnections).set({
-      healthStatus: unavailable ? "failed" : "ok",
+      ...(healthStatusChanged ? { healthStatus: nextHealthStatus } : {}),
       healthMessage: unavailable
         ? "GitHub installation access was removed or suspended. Manage repository access on GitHub."
         : "GitHub installation and repository access are available.",
@@ -483,20 +520,21 @@ export function githubConnectionEventService(
           for (const binding of bindings) {
             const github = binding.providerTenant.github;
             if (!github) continue;
-            await database.update(connectionGrants).set({
-              // Update only webhook fields; a concurrent access/token refresh
-              // owns the remaining metadata and must not be replaced here.
-              providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github}',
-                (${connectionGrants.providerTenant}->'github') || ${JSON.stringify({
-                  lastWebhookAt: touchedAt.toISOString(), webhookHealth: "healthy",
-                })}::jsonb)`,
-              updatedAt: touchedAt,
-            }).where(and(
-              eq(connectionGrants.id, binding.grantId),
-              eq(connectionGrants.companyId, companyId),
-              eq(connectionGrants.status, "active"),
-              sql`${connectionGrants.providerTenant}->'github' is not null`,
-            ));
+            await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+              database.update(connectionGrants).set({
+                // Update only webhook fields; a concurrent access/token refresh
+                // owns the remaining metadata and must not be replaced here.
+                providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github}',
+                  (${connectionGrants.providerTenant}->'github') || ${JSON.stringify({
+                    lastWebhookAt: touchedAt.toISOString(), webhookHealth: "healthy",
+                  })}::jsonb)`,
+                updatedAt: touchedAt,
+              }).where(and(
+                eq(connectionGrants.id, binding.grantId),
+                eq(connectionGrants.companyId, companyId),
+                eq(connectionGrants.status, "active"),
+                sql`${connectionGrants.providerTenant}->'github' is not null`,
+              )));
           }
         }
         const finishedAt = now();
@@ -576,6 +614,10 @@ export function githubConnectionEventService(
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
     }
     try {
+      // A failed lease holds the broker call, for wakes and delivery retries
+      // too, until its backoff ends. Slack enrollment and form work below
+      // keep their own deadlines. Pending wake negotiations still lease at once.
+      if (now().getTime() < leaseBackoffUntil && !negotiations.size) return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
       return await drainConnectorEvents(connector, pass);
     } catch (error) {
       if (!pass.negotiated) settleNegotiation(pass, connector, error);
@@ -655,7 +697,19 @@ export function githubConnectionEventService(
     pass.leasePending = true;
     let lease: Awaited<ReturnType<PaperclipCloudConnector["leaseEvents"]>>;
     try { lease = await connector.leaseEvents({ subject: first.subject, companyId: first.companyId, eventWakeVersion: forcePolling ? 0 : 1 }); }
+    catch (error) {
+      leaseFailures += 1;
+      const time = now().getTime();
+      const retryAt = error instanceof PaperclipCloudConnectorError ? error.retryAt : undefined;
+      leaseBackoffUntil = time + connectionEventLeaseBackoffMs(leaseFailures, retryAt === undefined ? undefined : retryAt - time, options.random ?? Math.random);
+      // A failed lease still owes a retry, even for an instance that otherwise
+      // waits for event wakes, so its deadline is the end of the backoff.
+      nextPollAt = leaseBackoffUntil;
+      throw error;
+    }
     finally { pass.leasePending = false; }
+    leaseFailures = 0;
+    leaseBackoffUntil = 0;
     pass.negotiated = true;
     // Settle at the signed response BEFORE any event callback can await this
     // same handoff. The original service still owns all dispatch and ACK work.

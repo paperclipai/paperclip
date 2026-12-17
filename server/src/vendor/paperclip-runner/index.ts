@@ -134,6 +134,7 @@ export const NativeSessionCleanupQuarantinedError =
 export const NativeSessionProtocolIntegrityError =
   runner.NativeSessionProtocolIntegrityError;
 export const NativeEnvironmentProbeCleanupError = runner.NativeEnvironmentProbeCleanupError;
+export const NativeEnvironmentProbeInterruptedError = runner.NativeEnvironmentProbeInterruptedError;
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
@@ -274,3 +275,4 @@ export const CursorCloudClient = runner.CursorCloudClient;
 export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;
 
 export const archiveCursorCloudSessionCheckpoint = runner.archiveCursorCloudSessionCheckpoint;
+export const materializeNativeRuntimeSkills = runner.materializeNativeRuntimeSkills;

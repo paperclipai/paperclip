@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ExecutionWorkspace } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
@@ -34,9 +35,9 @@ function readinessTone(state: "ready" | "ready_with_warnings" | "blocked") {
     return "border-destructive/30 bg-destructive/5 text-destructive";
   }
   if (state === "ready_with_warnings") {
-    return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300";
+    return uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning");
   }
-  return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+  return uiStyle("border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success");
 }
 
 export function ExecutionWorkspaceCloseDialog({
@@ -175,7 +176,7 @@ export function ExecutionWorkspaceCloseDialog({
                 <h3 className="text-sm font-medium">Warnings</h3>
                 <ul className="space-y-2 text-sm text-muted-foreground">
                   {readiness.warnings.map((warning) => (
-                    <li key={warning} className="break-words rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2">
+                    <li key={warning} className={`break-words rounded-lg border ${uiStyle("border-amber-500/20 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-2`}>
                       {warning}
                     </li>
                   ))}
@@ -280,7 +281,7 @@ export function ExecutionWorkspaceCloseDialog({
             </section>
 
             {currentStatus === "cleanup_failed" ? (
-              <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-sm text-muted-foreground">
+              <div className={`rounded-xl border ${uiStyle("border-amber-500/20 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-4 py-3 text-sm text-muted-foreground`}>
                 Cleanup previously failed on this workspace. Retrying close will rerun the cleanup flow and update the
                 workspace status if it succeeds.
               </div>

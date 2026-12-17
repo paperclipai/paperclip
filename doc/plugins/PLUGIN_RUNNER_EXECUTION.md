@@ -406,8 +406,13 @@ A driver declares `warmTaskVersion: 1`, implements `onEnvironmentResumeLease`,
 and returns `warmTaskVersion: 1` from `describe` only when its execution host
 supports authorized run attachment. Newly hired agents targeting such a driver
 are configured for warm execution. Existing agents keep their explicit policy;
-plugin runs without an explicit policy prefer warm execution. There is no
-provider-specific warm gate or additional setting. Existing runs retain their
+plugin runs without an explicit policy prefer warm execution. This applies to
+Claude and Codex. Any other harness needs the driver's own declaration: list it
+in `warmAdapters`, using its `supportedAdapters` name, once the driver has proven
+it keeps that harness warm. Without it, new runs of that harness, including an
+automatic retry of a failed warm run, use one turn at a time. The saved
+choice is not rewritten, and the agent form shows the lifecycle in effect. There
+is no other provider-specific warm gate or additional setting. Existing runs retain their
 admitted lifecycle policy during restart recovery. The existing
 `runnerIdleTimeoutMs` controls bounded retention. Fresh warm admission requires
 a Core-managed credential identity before lease acquisition. The saved warm

@@ -1,3 +1,4 @@
+import "./csp-bootstrap";
 import { VoiceCallProvider } from "./components/voice/VoiceCallProvider";
 import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
@@ -20,6 +21,7 @@ import { DialogProvider } from "./context/DialogContext";
 import { TaskCancellationProvider } from "./context/TaskCancellationContext";
 import { EditorAutocompleteProvider } from "./context/EditorAutocompleteContext";
 import { applyLiveEventFreeQueryDefaults } from "./lib/live-reconcile";
+import { applyRootShellQueryDefaults } from "./lib/root-shell-query-defaults";
 import { PrimaryAgentProvider } from "./context/PrimaryAgentProvider";
 import { ToastProvider, useToastActions, type ToastInput } from "./context/ToastContext";
 import { ThemeProvider } from "./context/ThemeContext";
@@ -39,9 +41,19 @@ import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
 import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
+import {
+  captureLocalOperatorToken,
+  installLocalOperatorFetch,
+  installLocalOperatorWebSocket,
+  startLocalOperatorReadCookieRefresh,
+} from "./lib/local-operator";
 import "@mdxeditor/editor/style.css";
 import "./index.css";
 
+captureLocalOperatorToken();
+installLocalOperatorFetch();
+installLocalOperatorWebSocket();
+startLocalOperatorReadCookieRefresh();
 initPluginBridge(React, ReactDOM);
 
 // React 19.2 emits an unbounded stream of performance.measure() entries for its
@@ -91,6 +103,8 @@ const queryClient = createAppQueryClient(
 );
 // Instance and personal preference reads have no live events; see live-reconcile.ts.
 applyLiveEventFreeQueryDefaults(queryClient);
+// Root-shell reads stay fresh across route transitions while remaining live-reconciled.
+applyRootShellQueryDefaults(queryClient);
 // Outages pause queries and replayable mutations instead of failing them, and
 // live queries refresh once when the server answers again.
 bindConnectivity(queryClient, connectivity);

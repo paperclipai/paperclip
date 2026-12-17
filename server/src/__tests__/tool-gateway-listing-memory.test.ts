@@ -679,4 +679,41 @@ describeEmbeddedPostgres("tool gateway listing memory", () => {
 
     expect(cache.size).toBe(0);
   });
+
+  it("batches connection and access-boundary reads across 6 connections and enforces live revocation", async () => {
+    const fixture = await createListingFixture(db, 120, { connectionCount: 6 });
+    const listing = await measureNamedGatewayListing(fixture);
+
+    expect(listing.tools.filter((tool) => tool.catalogEntryId)).toHaveLength(118);
+    const connectionSelects = listing.statements.filter((query) =>
+      query.startsWith("select ") && query.includes('from "tool_connections"'));
+    const installSelects = listing.statements.filter((query) =>
+      query.startsWith("select ") && query.includes('from "tool_connection_installs"'));
+    const profileSelects = listing.statements.filter((query) =>
+      query.startsWith("select ") && query.includes('from "tool_profiles"'));
+    expect(connectionSelects.length).toBeLessThanOrEqual(2);
+    expect(installSelects.length).toBeLessThanOrEqual(1);
+    expect(profileSelects.length).toBeLessThanOrEqual(2);
+
+    // Live connection disable takes effect immediately on the next listing.
+    await db
+      .update(toolConnections)
+      .set({ enabled: false })
+      .where(eq(toolConnections.id, fixture.connection.id));
+    const afterDisable = await createToolGatewayService(db).listToolsForNamedGateway({
+      gatewayId: fixture.namedGateway.id,
+      bearerToken: fixture.token.token,
+    });
+    expect(afterDisable.some((tool) => tool.connectionId === fixture.connection.id)).toBe(false);
+
+    // Live token revocation fails closed immediately.
+    await db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: new Date() })
+      .where(eq(toolMcpGatewayTokens.id, fixture.token.id));
+    await expect(createToolGatewayService(db).listToolsForNamedGateway({
+      gatewayId: fixture.namedGateway.id,
+      bearerToken: fixture.token.token,
+    })).rejects.toMatchObject({ status: 401 });
+  });
 });

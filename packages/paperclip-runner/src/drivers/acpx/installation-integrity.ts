@@ -505,6 +505,7 @@ export interface VerifiedAcpxInstallation {
  */
 export async function verifyNativeAcpxInstallation(
   input: NativeAcpxDistributionInput,
+  options?: { resolveExtraArguments?: () => readonly string[] },
 ): Promise<VerifiedAcpxInstallation> {
   const declaration: NativeAcpxDistributionInput = Object.freeze({
     ...input, fixedArguments: Object.freeze([...input.fixedArguments]),
@@ -514,8 +515,15 @@ export async function verifyNativeAcpxInstallation(
     commandDigest: `sha256:${declaration.expectedClosureSha256}`,
     agentServerPackageJsonPath: declaration.manifestPath,
     agentRuntimePackageJsonPath: null,
-    async openCommand(options?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
-      const native = await createNativeAcpxDistributionSnapshot(declaration, entries, options?.signal);
+    async openCommand(open?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
+      const extraArgs = options?.resolveExtraArguments ? options.resolveExtraArguments() : [];
+      if (!Array.isArray(extraArgs) || extraArgs.length > 64 || extraArgs.some(arg => typeof arg !== "string" || arg.length > 16_384 || arg.includes("\0"))) {
+        throw new Error("Native ACPX launch arguments are invalid");
+      }
+      const effectiveDeclaration = extraArgs.length > 0
+        ? Object.freeze({ ...declaration, fixedArguments: Object.freeze([...declaration.fixedArguments, ...extraArgs]) })
+        : declaration;
+      const native = await createNativeAcpxDistributionSnapshot(effectiveDeclaration, entries, open?.signal);
       const lease = commandLease(
         native.snapshot.roots[0]!, NATIVE_ACPX_BOOTSTRAP_NAME, "commonjs",
         native.bootstrap, native.commandDirectory, [], 0, "commonjs", [],

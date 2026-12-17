@@ -82,6 +82,7 @@ export interface CompanyStopStatus {
   activeControllerLeases: number;
   liveProviderSandboxes: number;
   terminationReceipts: number;
+  unconfirmedLeaseCount?: number;
   unconfirmedLeases: CompanyStopUnconfirmedLease[];
   verifiedStopped: boolean;
   checkedAt: Date;

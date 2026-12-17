@@ -35,7 +35,7 @@
     "issue-references:backfill": "pnpm run preflight:workspace-links && tsx scripts/backfill-issue-reference-mentions.ts",
     "secrets:migrate-inline-env": "tsx scripts/migrate-inline-env-secrets.ts",
     "db:backup": "./scripts/backup-db.sh",
-    "paperclipai": "node cli/node_modules/tsx/dist/cli.mjs cli/src/index.ts",
+    "paperclipai": "node server/node_modules/tsx/dist/cli.mjs cli/src/index.ts",
     "build:npm": "./scripts/build-npm.sh",
     "release": "./scripts/release.sh",
     "release:canary": "./scripts/release.sh canary",
@@ -156,7 +156,10 @@
       "fast-copy@>=4.0.0 <4.1.0": "^4.1.0",
       "ip-address@>=10.0.0 <10.7.4": "^10.7.4",
       "qs@>=6.0.0 <6.16.1": "6.17.1",
-      "ws@>=8.0.0 <9.0.0": "8.23.1"
+      "ws@>=8.0.0 <9.0.0": "8.23.1",
+      "@azure/msal-node@<7.1.0": "^7.1.0",
+      "form-data@>=4.0.0 <4.0.6": "^4.0.6",
+      "better-auth>drizzle-kit": "-"
     }
   }
 }

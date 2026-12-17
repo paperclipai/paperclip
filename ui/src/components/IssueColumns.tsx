@@ -1,8 +1,9 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentQueueWaitChip } from "./AgentQueueWait";
 import type { IssueWaiting } from "../lib/liveIssueIds";
 import type { AvatarAgent } from "./AgentAvatar";
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { deriveOriginatingActor, type Issue } from "@paperclipai/shared";
 import { Columns3 } from "lucide-react";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
@@ -16,7 +17,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { LazyHoverTooltip } from "@/components/ui/tooltip";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import type { InboxIssueColumn } from "../lib/inbox";
 import { cn } from "../lib/utils";
@@ -229,22 +230,22 @@ export function InboxIssueMetaLeading({
         <Badge variant="ghost"
           className={cn(
             "px-1.5 sm:gap-1.5 sm:px-2",
-            "bg-blue-500/10",
+            uiStyle("bg-blue-500/10", "bg-info-surface"),
           )}
         >
           <span className="relative flex h-2 w-2">
-            <span className="absolute inline-flex h-full w-full animate-pulse rounded-full bg-blue-400 opacity-75" />
+            <span className={`absolute inline-flex h-full w-full animate-pulse rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
             <span
               className={cn(
                 "relative inline-flex h-2 w-2 rounded-full",
-                "bg-blue-500",
+                uiStyle("bg-blue-500", "bg-interactive"),
               )}
             />
           </span>
           <span
             className={cn(
               "hidden text-(length:--text-micro) font-medium sm:inline",
-              "text-blue-600 dark:text-blue-400",
+              uiStyle("text-blue-600 dark:text-blue-400", "text-info"),
             )}
           >
             Live
@@ -275,7 +276,7 @@ export function InboxIssueMetaLeading({
   );
 }
 
-export function InboxIssueTrailingColumns({
+export const InboxIssueTrailingColumns = memo(function InboxIssueTrailingColumns({
   issue,
   columns,
   projectName,
@@ -371,37 +372,31 @@ export function InboxIssueTrailingColumns({
           if (originatingActor?.kind === "agent") {
             const name = creatorAgentName ?? originatingActor.id.slice(0, 8);
             return (
-              <Tooltip key={column}>
-                <TooltipTrigger asChild>
-                  <span className="min-w-0 text-xs text-foreground">
-                    <AgentIdentity
-                      agent={creatorAgent ?? { id: originatingActor.id, name }}
-                      size="sm"
-                      className="min-w-0 max-w-full"
-                    />
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="top" sideOffset={6}>{name}</TooltipContent>
-              </Tooltip>
+              <LazyHoverTooltip key={column} content={name} side="top" sideOffset={6}>
+                <span className="min-w-0 text-xs text-foreground">
+                  <AgentIdentity
+                    agent={creatorAgent ?? { id: originatingActor.id, name }}
+                    size="sm"
+                    className="min-w-0 max-w-full"
+                  />
+                </span>
+              </LazyHoverTooltip>
             );
           }
 
           if (originatingActor?.kind === "user") {
             const tooltipText = viaAgentName ? `${creatorUserLabel} · via ${viaAgentName}` : creatorUserLabel;
             return (
-              <Tooltip key={column}>
-                <TooltipTrigger asChild>
-                  <span className="min-w-0 text-xs text-foreground">
-                    <Identity
-                      name={creatorUserLabel}
-                      avatarUrl={creatorUserAvatarUrl}
-                      size="sm"
-                      className="min-w-0 max-w-full"
-                    />
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="top" sideOffset={6}>{tooltipText}</TooltipContent>
-              </Tooltip>
+              <LazyHoverTooltip key={column} content={tooltipText} side="top" sideOffset={6}>
+                <span className="min-w-0 text-xs text-foreground">
+                  <Identity
+                    name={creatorUserLabel}
+                    avatarUrl={creatorUserAvatarUrl}
+                    size="sm"
+                    className="min-w-0 max-w-full"
+                  />
+                </span>
+              </LazyHoverTooltip>
             );
           }
 
@@ -461,24 +456,19 @@ export function InboxIssueTrailingColumns({
           return (
             <span key={column} className="min-w-0 truncate text-xs text-muted-foreground">
               {workspaceId && onFilterWorkspace ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      className="truncate rounded-sm text-left text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onFilterWorkspace(workspaceId);
-                      }}
-                    >
-                      {workspaceName}
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" sideOffset={6}>
-                    Filter by workspace
-                  </TooltipContent>
-                </Tooltip>
+                <LazyHoverTooltip content="Filter by workspace" side="top" sideOffset={6}>
+                  <button
+                    type="button"
+                    className="truncate rounded-sm text-left text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      onFilterWorkspace(workspaceId);
+                    }}
+                  >
+                    {workspaceName}
+                  </button>
+                </LazyHoverTooltip>
               ) : (
                 workspaceName
               )}
@@ -514,4 +504,4 @@ export function InboxIssueTrailingColumns({
       })}
     </span>
   );
-}
+});
