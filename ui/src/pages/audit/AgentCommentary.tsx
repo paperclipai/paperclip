@@ -47,6 +47,8 @@ function CommentaryDetail({ companyId, id, onClose, triggerRef }: { companyId: s
     queryKey: queryKeys.agentCommentary.detail(companyId, id),
     queryFn: ({ signal }) => agentCommentaryApi.get(companyId, id!, signal),
     enabled: id !== null,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const entry = detail.data;
   return (
@@ -111,8 +113,18 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
     }, { replace: id === null });
   }
   const filters = { q: q || undefined, agentId: agentId === ALL ? undefined : agentId, kind, offset, limit: PAGE_SIZE };
-  const messages = useQuery({ queryKey: queryKeys.agentCommentary.list(companyId, filters), queryFn: ({ signal }) => agentCommentaryApi.list(companyId, filters, signal) });
-  const agents = useQuery({ queryKey: queryKeys.agents.list(companyId), queryFn: () => agentsApi.list(companyId) });
+  const messages = useQuery({
+    queryKey: queryKeys.agentCommentary.list(companyId, filters),
+    queryFn: ({ signal }) => agentCommentaryApi.list(companyId, filters, signal),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const agents = useQuery({
+    queryKey: queryKeys.agents.list(companyId),
+    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
   const hasFilters = Boolean(q || agentId !== ALL || kind);
   const clearFilters = () => updateFilters({ q: "", agentId: "", kind: "" });
 

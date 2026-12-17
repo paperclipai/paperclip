@@ -85,9 +85,10 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const { setBreadcrumbs, setBreadcrumbToolbar } = useBreadcrumbs();
   const { isMobile } = useSidebar();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  const options = useRoutineFormOptions(companyId);
-
   const [editOpen, setEditOpen] = useState(false);
+  const options = useRoutineFormOptions(companyId, {
+    includeSecrets: editOpen || view === "history",
+  });
   const [editInitial, setEditInitial] = useState<RoutineFormDraft | null>(null);
   const [saveConflict, setSaveConflict] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -114,7 +115,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const detailKey = queryKeys.routines.detail(routineId);
   const routineQuery = useQuery({
     queryKey: detailKey,
-    queryFn: () => routinesApi.get(routineId),
+    queryFn: ({ signal }) => routinesApi.get(routineId, { signal }),
     // Live webhook status while its dialog is open (test events, first delivery).
     refetchInterval: webhookDialogOpen ? 2000 : false,
   });
@@ -125,20 +126,25 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
 
   const historyQuery = useInfiniteQuery({
     queryKey: routineHistoryQueryKey(companyId, routineId),
-    queryFn: ({ pageParam }) =>
-      issuesApi.list(companyId, {
-        originKind: "routine_execution",
-        originId: routineId,
-        limit: ROUTINE_HISTORY_PAGE_SIZE + 1,
-        offset: pageParam,
-        sortField: "created",
-        sortDir: "desc",
-      }),
+    queryFn: ({ pageParam, signal }) =>
+      issuesApi.list(
+        companyId,
+        {
+          originKind: "routine_execution",
+          originId: routineId,
+          limit: ROUTINE_HISTORY_PAGE_SIZE + 1,
+          offset: pageParam,
+          sortField: "created",
+          sortDir: "desc",
+        },
+        { signal },
+      ),
     initialPageParam: 0,
     getNextPageParam: (last: Issue[], pages: Issue[][]) =>
       last.length > ROUTINE_HISTORY_PAGE_SIZE ? pages.length * ROUTINE_HISTORY_PAGE_SIZE : undefined,
     enabled: view === "routine",
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const historyView = useQueryView(historyQuery);
   const history = useMemo(
@@ -662,6 +668,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           projects={projects}
           people={options.people}
           secrets={options.secrets}
+          secretsLoading={options.secretsLoading}
           responsibilities={responsibilityOptions}
           mentions={options.mentions}
           canChangeResponsibleUser={routine.canChangeResponsibleUser !== false}
