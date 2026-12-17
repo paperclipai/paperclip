@@ -25,6 +25,7 @@ import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js
 import { isTransientUpgradeReadinessCensusMiss } from "../services/heartbeat/upgrade-readiness-census-miss.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
+import { isRemoteSecretProviderOutage } from "../secrets/remote-provider-outage.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { isStorageCredentialRejection, isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 
@@ -219,13 +220,14 @@ export function errorHandler(
             },
         reportableError,
       );
-      // An unreachable public provider catalog still answers 503 with its
-      // retry guidance, but it is the provider's outage, not a server fault.
+      // An unreachable public provider catalog or company secret vault still
+      // answers 503, but it is the provider's outage, not a server fault.
       reportCrash(
         reportableError,
         req,
         !isExpectedMcpConnectionFailure(err)
           && !isOpenRouterCatalogUnavailable(err)
+          && !isRemoteSecretProviderOutage(err)
           && !isExpectedOAuthProviderFailure(err)
           && !isTransientUpgradeReadinessCensusMiss(err),
       );
