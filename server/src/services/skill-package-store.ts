@@ -439,16 +439,18 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
   }
   async function prefetch(companyId: string, versionIds: string[]) {
     const context = readScope.getStore();
-    if (context?.db !== db || versionIds.length < 2) return;
+    if (!versionIds.length) return [];
     const rows = await db.select(skillVersionMetadataColumns).from(companySkillVersions).where(and(
       eq(companySkillVersions.companyId, companyId), inArray(companySkillVersions.id, [...new Set(versionIds)])));
+    if (context?.db !== db) return rows;
     for (const row of rows) context.versions.set(`${companyId}:${row.id}`, row);
     const ids = [...new Set(rows.flatMap(row => [row.repositorySnapshotId, row.packageSnapshotId]).filter((id): id is string => Boolean(id)))];
-    if (!ids.length) return;
+    if (!ids.length) return rows;
     const packages = await db.select(descriptorColumns).from(snapshots).where(and(eq(snapshots.companyId, companyId), inArray(snapshots.id, ids)));
     for (const row of packages) if (row.storage || row.restorable || !row.upload || row.upload.legacy) {
       context.descriptors.set(`${companyId}:${row.id}`, Promise.resolve(row));
     }
+    return rows;
   }
   async function restoreRecipe(row: Descriptor, database = db) {
     const [saved] = await database.select({ restore: snapshots.restore }).from(snapshots).where(scope(row.companyId, row.id));

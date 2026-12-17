@@ -27,12 +27,13 @@ export async function environmentSkillConfig(db: Db, companyId: string,
   if (environment?.driver !== "plugin") return { config, skillKeys: [] };
   const { pluginKey, driverKey } = environment.config ?? {};
   if (typeof pluginKey !== "string" || typeof driverKey !== "string") return { config, skillKeys: [] };
-  const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
+  const [plugin] = await db.select({ id: plugins.id, status: plugins.status, manifestJson: plugins.manifestJson,
+    enabled: pluginCompanySettings.enabled }).from(plugins)
+    .leftJoin(pluginCompanySettings, and(eq(pluginCompanySettings.companyId, companyId), eq(pluginCompanySettings.pluginId, plugins.id)))
+    .where(eq(plugins.pluginKey, pluginKey));
   const keys = plugin?.manifestJson.environmentDrivers?.find(driver => driver.driverKey === driverKey)?.skillKeys ?? [];
   if (!plugin || !keys.length) return { config, skillKeys: [] };
-  const [settings] = await db.select().from(pluginCompanySettings).where(and(
-    eq(pluginCompanySettings.companyId, companyId), eq(pluginCompanySettings.pluginId, plugin.id)));
-  if (plugin.status !== "ready" || settings?.enabled === false || !plugin.manifestJson.capabilities.includes("skills.managed")) {
+  if (plugin.status !== "ready" || plugin.enabled === false || !plugin.manifestJson.capabilities.includes("skills.managed")) {
     throw unprocessable("Environment skills require an enabled plugin with skills.managed capability");
   }
   // Existing bindings need only a bounded metadata query, not a file-by-file drift scan.
@@ -56,6 +57,7 @@ export async function environmentSkillConfig(db: Db, companyId: string,
   const preference = readPaperclipSkillSyncPreference(config);
   const explicit = new Set(preference.desiredSkillEntries.map(entry => entry.key));
   const skillKeys = keys.flatMap(key => selected.has(key) ? [selected.get(key)!] : []);
+  if (!explicit.size) return { config: writePaperclipSkillSyncPreference(config, skillKeys), skillKeys };
   const candidates = await db.select({ key: companySkills.key, slug: companySkills.slug, name: companySkills.name })
     .from(companySkills).where(and(eq(companySkills.companyId, companyId),
       or(inArray(sql<string>`lower(${companySkills.key})`, [...new Set([...explicit, ...skillKeys])].map(key => key.toLowerCase())),

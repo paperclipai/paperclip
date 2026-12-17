@@ -10,6 +10,8 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
 import { companySkillService, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
+import { publishSkillVersion } from "../services/native-runtime/runtime-context.js";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { withSkillActor } from "../services/skill-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -34,7 +36,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     else process.env.PAPERCLIP_HOME = previousHome;
     await db?.$client.end({ timeout: 0 });
     await database?.cleanup();
-    if (home) await fs.rm(home, { recursive: true, force: true });
+    if (home) await removeRuntimeAssetTree(home);
   });
 
   function observeTransactionStatements(observe: (query: { sql: string; params: unknown[] }) => void) {
@@ -86,7 +88,8 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const skill = await companySkillService(db).createLocalSkill(companyId, { name: "Private local skill" });
     await db.update(companySkills).set({ accessSourceId: source!.id }).where(eq(companySkills.id, skill.id));
     const read = (agentId: string) => withSkillActor({ type: "agent", companyId, agentId, source: "agent_jwt" },
-      () => companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true }));
+      () => companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true,
+        versionSelections: new Map([[skill.key, skill.currentVersionId]]), publishVersion: publishSkillVersion }));
     const [allowed, denied] = await Promise.all(readers.map(reader => read(reader.id)));
     expect(allowed!.map(entry => entry.key)).toEqual([skill.key]);
     expect(allowed![0]!.sourceStatus).toBe("available");

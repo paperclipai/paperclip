@@ -33,6 +33,7 @@ import {
   requiresPluginRunnerAiConnection,
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
+import { publishSkillVersion } from "../native-runtime/runtime-context.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
@@ -540,6 +541,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   let skillsPrepareEndedAtMs = skillsPrepareStartedAtMs;
   let skillDeliveryConfig: Record<string, unknown> = baseSkillConfig;
   let resolvedShadowedSkills: Array<{ key: string; shadowedBy: string }> = savedShadowedSkills;
+  let followsLocalFolder = false;
   let pendingSkillSnapshotPatch: Record<string, unknown> | null = null;
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
@@ -559,6 +561,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         });
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
+        publishVersion: agent.adapterType === "paperclip_runner" ? publishSkillVersion : undefined,
         versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
@@ -588,6 +591,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
               : resolveLegacyPaperclipDesiredSkillNames(effectiveResolvedConfig, available);
           const selectedKeys = new Set(desiredKeys.filter(key => availableKeys.has(key)));
           const resolved = available.filter(entry => selectedKeys.has(entry.key));
+          // A local edit can change the next selection without changing a DB revision.
+          followsLocalFolder = resolved.some(entry => entry.followsLocalFolder);
           skillDeliveryConfig = writePaperclipSkillSyncPreference(effectiveResolvedConfig,
             resolved.map(entry => ({ key: entry.key, versionId: entry.versionId ?? null })));
           if (!hasStoredVersions) {
@@ -855,6 +860,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   };
   const canStoreWarmCache = Boolean(
     warmEligible &&
+    !followsLocalFolder &&
     !hasStoredVersions &&
     warmCacheKey &&
     preAiResolvedConfig &&

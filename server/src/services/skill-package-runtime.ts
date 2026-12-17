@@ -1,10 +1,11 @@
+import { unprocessable } from "../errors.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { skillPackageStore, type StoredSkillVersion } from "./skill-package-store.js";
-import { assertSkillPackageFileSize, packageSha256, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
+import { assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR, repositorySkillProjection } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
 import { ensureSkillCacheDirectory, publishSkillDirectoryAtomically } from "./skill-version-cache.js";
@@ -91,28 +92,45 @@ export function skillPackageRuntime(db: Db) {
     if (generatedFiles.length && bytes <= MAX_PROJECTION_BYTES) { projections.set(key, { files: generatedFiles, bytes }); projectionBytes += bytes; }
     return [...files, ...generatedFiles];
   }
-  async function materialize(version: StoredSkillVersion, directory: string) {
-    const files = await measureRunPhase("skills.repository.read", () => projection(version));
-    const parent = path.dirname(directory);
-    await ensureSkillCacheDirectory(parent, true);
-    if (await measureRunPhase("skills.version.verify", () => verifySkillPackageDirectory(directory, files), { fileCount: files.length })) return directory;
-    return store.withPackage(version.companyId, (version.repositorySnapshotId ?? version.packageSnapshotId)!, async root => {
-      const staging = await fs.mkdtemp(path.join(parent, `.${version.id}-`));
-      try {
+  // Resolve the committed file list before opening the package. Only a publisher
+  // that actually needs to fill a staging directory pays for the file bodies.
+  async function prepare(version: StoredSkillVersion) {
+    const packageId = version.repositorySnapshotId ?? version.packageSnapshotId;
+    const files = await measureRunPhase("skills.repository.read", async (): Promise<ProjectedFile[]> => {
+      if (packageId) return projection(version);
+      const inline = await store.versionFiles(version);
+      if (!inline.some(file => file.path === "SKILL.md")) throw unprocessable("Skill version has no SKILL.md snapshot.");
+      return skillPackageManifest(inline).files.map((file, i) => ({ ...file, generated: skillFileBytes(inline[i]!) }));
+    });
+    async function populate(staging: string) {
+      async function write(root?: string) {
         for (const file of files) {
           const target = path.join(staging, file.path);
           await fs.mkdir(path.dirname(target), { recursive: true });
           if (file.generated) await fs.writeFile(target, file.generated);
-          else await fs.copyFile(path.join(root, file.sourcePath!), target);
+          else await fs.copyFile(path.join(root!, file.sourcePath!), target);
           await fs.chmod(target, file.executable ? 0o555 : 0o444);
         }
-        if (!await verifySkillPackageDirectory(staging, files)) throw new Error("Prepared skill version failed integrity verification");
-        if (await publishSkillDirectoryAtomically(db, staging, directory, () => verifySkillPackageDirectory(directory, files))) {
-          relocateSkillPackageVerification(staging, directory, files);
-        }
-        return directory;
-      } finally { await fs.rm(staging, { recursive: true, force: true }); }
-    });
+      }
+      return packageId ? store.withPackage(version.companyId, packageId, write) : write();
+    }
+    return { files, populate };
+  }
+
+  async function materialize(version: StoredSkillVersion, directory: string) {
+    const { files, populate } = await prepare(version);
+    const parent = path.dirname(directory);
+    await ensureSkillCacheDirectory(parent, true);
+    if (await measureRunPhase("skills.version.verify", () => verifySkillPackageDirectory(directory, files), { fileCount: files.length })) return directory;
+    const staging = await fs.mkdtemp(path.join(parent, `.${version.id}-`));
+    try {
+      await populate(staging);
+      if (!await verifySkillPackageDirectory(staging, files)) throw new Error("Prepared skill version failed integrity verification");
+      if (await publishSkillDirectoryAtomically(db, staging, directory, () => verifySkillPackageDirectory(directory, files))) {
+        relocateSkillPackageVerification(staging, directory, files);
+      }
+      return directory;
+    } finally { await fs.rm(staging, { recursive: true, force: true }); }
   }
   async function readFile(version: StoredSkillVersion, relative: string, maxBytes?: number) {
     const id = (version.repositorySnapshotId ?? version.packageSnapshotId)!;
@@ -126,5 +144,5 @@ export function skillPackageRuntime(db: Db) {
     if (content === undefined) return null;
     return { path: file.path, kind: file.kind, content, encoding: file.encoding, executable: file.executable };
   }
-  return { inventory, materialize, readFile };
+  return { inventory, prepare, materialize, readFile };
 }

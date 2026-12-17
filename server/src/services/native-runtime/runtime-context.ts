@@ -1,7 +1,11 @@
-import { skillExecutionContent } from "../skill-execution-content.js";
+import { skillPackageRuntime } from "../skill-package-runtime.js";
+import { skillPackageStore, withSkillPackageReadScope, type StoredSkillVersion } from "../skill-package-store.js";
+import { skillAccessService } from "../skill-access.js";
 import { withRuntimeAssetUse, removeRuntimeAssetTree } from "./runtime-asset-retention.js";
 import {
   cachedSkillAsset,
+  preparedSkillBundle,
+  preparedSkillSource,
   dirStatSignature,
   fileStatSignature,
   forgetPublishedAsset,
@@ -13,7 +17,7 @@ import {
   type TreeSnapshot,
   type TreeSnapshotEntry,
 } from "./skill-asset-cache.js";
-import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
+import type { FileManifestEntry } from "../file-manifest-cache.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
@@ -24,8 +28,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, desc, eq } from "drizzle-orm";
-import { agentInstructionRevisions, agents, companySkillVersions, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray } from "drizzle-orm";
+import { agentInstructionRevisions, agents, companySkills, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import { isToolConnectionAttentionHealth } from "@paperclipai/shared";
 import {
@@ -56,7 +60,6 @@ type RuntimeAgent = { id: string; companyId: string; name: string; adapterType?:
 type AssetFile = { path: string; content: Buffer; mode: number };
 type MaterializedAssetResult = {
   bundle: NativeRuntimeAssetReference;
-  manifest: FileManifestEntry[];
   bundleSnapshot: TreeSnapshot | null;
   manifestSignature: string | null;
 };
@@ -220,24 +223,30 @@ async function verifyMaterializedAsset(
   return snapshot;
 }
 
-async function materializeAssetInternal(files: AssetFile[]): Promise<MaterializedAssetResult> {
-  const { sorted, manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest } = await measureRunPhase("runtime_context.asset_manifest", () => {
-    const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
-    const manifestFiles = sorted.map((file) => ({ path: safeRelativePath(file.path, "runtime context path"), sha256: sha256(file.content), mode: file.mode & 0o555, size: file.content.byteLength }));
+type SkillProjection = Awaited<ReturnType<ReturnType<typeof skillPackageRuntime>["prepare"]>>;
+
+async function materializeAssetInternal(files: AssetFile[] | SkillProjection): Promise<MaterializedAssetResult> {
+  const { manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest } = await measureRunPhase("runtime_context.asset_manifest", () => {
+    // A package already has verified sizes, executable bits and file digests.
+    // Preserve the exact v1 field order for existing run and Runner receipts.
+    const manifestFiles = (Array.isArray(files)
+      ? files.map(file => ({ path: safeRelativePath(file.path, "runtime context path"), sha256: sha256(file.content), mode: file.mode & 0o555, size: file.content.byteLength }))
+      : files.files.map(file => ({ path: safeRelativePath(file.path, "runtime context path"), sha256: file.sha256, mode: file.executable ? 0o555 : 0o444, size: file.size }))
+    ).sort((a, b) => a.path.localeCompare(b.path));
+    if (new Set(manifestFiles.map(file => file.path)).size !== manifestFiles.length) throw new Error("Duplicate runtime context path");
     const expectedManifest: FileManifestEntry[] = manifestFiles.map((file) => ({ ...file, executable: Boolean(file.mode & 0o111) }));
     const totalBytes = manifestFiles.reduce((sum, file) => sum + file.size, 0);
     if (!manifestFiles.length || manifestFiles.length > MAX_ASSET_FILES || totalBytes > MAX_ASSET_BYTES) throw new Error("runtime context bundle is empty or exceeds its bound");
     const assetDigest = sha256(JSON.stringify(manifestFiles));
     const manifestText = `${JSON.stringify({ schema: "paperclip.runtime-asset-manifest.v1", digest: assetDigest, fileCount: manifestFiles.length, totalBytes, files: manifestFiles })}\n`;
     const manifestDigest = sha256(manifestText);
-    return { sorted, manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest };
+    return { manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest };
   });
   const result = await withRuntimeAssetUse(assetDigest, async function publishOrReuse(locked): Promise<MaterializedAssetResult> {
     const cached = await verifyCachedPublishedAsset(assetDigest, manifestDigest);
     if (cached) {
       return {
         bundle: cached.bundle,
-        manifest: expectedManifest,
         bundleSnapshot: cached.bundleSnapshot,
         manifestSignature: cached.manifestSignature,
       };
@@ -261,7 +270,7 @@ async function materializeAssetInternal(files: AssetFile[]): Promise<Materialize
           fileCount: manifestFiles.length,
           totalBytes,
         };
-        return { bundle, manifest: expectedManifest, bundleSnapshot, manifestSignature: null };
+        return { bundle, bundleSnapshot, manifestSignature: null };
       }
     }
     if (!locked) return withRuntimeAssetUse(assetDigest, publishOrReuse, true);
@@ -275,19 +284,23 @@ async function materializeAssetInternal(files: AssetFile[]): Promise<Materialize
       const stagingRoot = path.join(assetsRoot, ".staging", randomUUID());
       await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
       try {
-        const parentDirs = new Set<string>();
-        for (const file of sorted) {
-          const dir = path.dirname(path.join(stagingRoot, file.path));
-          if (dir !== stagingRoot) parentDirs.add(dir);
+        if (Array.isArray(files)) {
+          const parentDirs = new Set<string>();
+          for (const file of files) {
+            const dir = path.dirname(path.join(stagingRoot, file.path));
+            if (dir !== stagingRoot) parentDirs.add(dir);
+          }
+          await Promise.all([...parentDirs].map((dir) => fs.mkdir(dir, { recursive: true, mode: 0o700 })));
+          await Promise.all(files.map((file) =>
+            withAssetIoSlot(async () => {
+              const target = path.join(stagingRoot, file.path);
+              await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
+              await fs.chmod(target, file.mode & 0o555);
+            }),
+          ));
+        } else {
+          await files.populate(stagingRoot);
         }
-        await Promise.all([...parentDirs].map((dir) => fs.mkdir(dir, { recursive: true, mode: 0o700 })));
-        await Promise.all(sorted.map((file) =>
-          withAssetIoSlot(async () => {
-            const target = path.join(stagingRoot, file.path);
-            await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
-            await fs.chmod(target, file.mode & 0o555);
-          }),
-        ));
         await fs.mkdir(path.dirname(rootPath), { recursive: true, mode: 0o700 });
         let publishedRoot = false;
         await fs.rename(stagingRoot, rootPath).then(() => {
@@ -325,7 +338,7 @@ async function materializeAssetInternal(files: AssetFile[]): Promise<Materialize
       fileCount: manifestFiles.length,
       totalBytes,
     };
-    return { bundle, manifest: expectedManifest, bundleSnapshot, manifestSignature: null };
+    return { bundle, bundleSnapshot, manifestSignature: null };
   });
   if (result.bundleSnapshot && !result.manifestSignature) {
     const manifestPath = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "manifests", `${assetDigest}.json`);
@@ -340,6 +353,15 @@ async function materializeAssetInternal(files: AssetFile[]): Promise<Materialize
 
 export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntimeAssetReference> {
   return (await materializeAssetInternal(files)).bundle;
+}
+
+async function materializeSkillVersion(db: Db, version: StoredSkillVersion) {
+  const projection = await skillPackageRuntime(db).prepare(version);
+  return (await materializeAssetInternal(projection)).bundle;
+}
+
+export async function publishSkillVersion(db: Db, version: StoredSkillVersion): Promise<{ source: string }> {
+  return preparedSkillSource(await materializeSkillVersion(db, version));
 }
 
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
@@ -377,17 +399,9 @@ async function materializeSkillAsset(source: string) {
   if (existing) return existing;
   const pending = (async () => {
     const collected = await measureRunPhase("runtime_context.asset_read", () => collectDirectoryFilesWithSnapshot(source));
-    const materialized = await materializeAssetInternal(collected.files);
-    if (collected.sourceSnapshot && materialized.bundleSnapshot && materialized.manifestSignature) {
-      rememberSkillAsset(source, materialized.manifest, materialized.bundle, {
-        source: collected.sourceSnapshot,
-        bundle: materialized.bundleSnapshot,
-        manifestSignature: materialized.manifestSignature,
-      });
-    } else if (await verifyFileManifest(source, materialized.manifest)) {
-      rememberSkillAsset(source, materialized.manifest, materialized.bundle);
-    }
-    return materialized.bundle;
+    const bundle = await materializeAsset(collected.files);
+    if (collected.sourceSnapshot) rememberSkillAsset(source, collected.sourceSnapshot, bundle);
+    return bundle;
   })();
   inflightSkillAssets.set(inflightKey, pending);
   try {
@@ -459,35 +473,38 @@ export async function rehydratePinnedSkillAssets(
   const actor = { type: "agent" as const, companyId: binding.companyId, agentId: binding.agentId,
     runId: binding.runId, source: "agent_jwt" as const,
     onBehalfOfUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId };
-  const delivery = skillExecutionContent(db, { actor });
   const pins = run.contextSnapshot?.skillVersions;
-  const skills: NativeRuntimeContextSnapshot["skills"] = [];
-  for (const skill of context.skills) {
-    if (!skill.versionId) {
-      // Newly admitted local assets remain usable during an ordinary rolling
-      // upgrade. A migrated asset uses its exact durable receipt on cold hosts.
-      const preserved = run.runnerProfileJson?.nativeRuntimeSkillPreservation;
-      if (!preserved) { skills.push(skill); continue; }
-      const bundle = await rehydratePreservedRuntimeSkill(db, run, skill, materializeSkillAsset);
-      skills.push({ ...skill, bundle });
-      continue;
+  return withSkillPackageReadScope(db, async () => {
+    const ids = context.skills.flatMap(skill => skill.versionId ? [skill.versionId] : []);
+    const rows = await skillPackageStore(db).prefetch(binding.companyId, ids);
+    const versions = new Map(rows.map(row => [row.id, row]));
+    if (ids.some(id => !versions.has(id))) throw new Error("Pinned skill version is unavailable for recovery");
+    if (rows.length) {
+      const owners = [...new Set(rows.map(row => row.companySkillId))];
+      const visible = await db.select({ id: companySkills.id }).from(companySkills).where(and(
+        eq(companySkills.companyId, binding.companyId), inArray(companySkills.id, owners),
+        await skillAccessService(db, actor).condition(binding.companyId)));
+      if (visible.length !== owners.length) throw new Error("Pinned skill is unavailable for recovery");
     }
-    if (pins !== undefined && (!pins || typeof pins !== "object" || Array.isArray(pins)
-      || (pins as Record<string, unknown>)[skill.key] !== skill.versionId)) {
-      throw new Error("Skill recovery differs from the admitted version selection");
-    }
-    const [version] = await db.select({ skillId: companySkillVersions.companySkillId }).from(companySkillVersions).where(and(
-      eq(companySkillVersions.companyId, binding.companyId), eq(companySkillVersions.id, skill.versionId)));
-    if (!version) throw new Error("Pinned skill version is unavailable for recovery");
-    const bundle = await delivery.withVersion({ companyId: binding.companyId, skillId: version.skillId, versionId: skill.versionId },
-      source => materializeSkillAsset(source));
-    if (bundle.digest !== skill.bundle.digest || bundle.manifestDigest !== skill.bundle.manifestDigest
-      || bundle.fileCount !== skill.bundle.fileCount || bundle.totalBytes !== skill.bundle.totalBytes) {
-      throw new Error("Recovered skill projection does not match its admitted digest");
-    }
-    skills.push({ ...skill, bundle });
-  }
-  return { ...context, skills };
+    const skills = await Promise.all(context.skills.map(async skill => {
+      if (!skill.versionId) {
+        // Earlier runs can have local-only assets. Migrated ones use their durable receipts.
+        if (!run.runnerProfileJson?.nativeRuntimeSkillPreservation) return skill;
+        return { ...skill, bundle: await rehydratePreservedRuntimeSkill(db, run, skill, materializeSkillAsset) };
+      }
+      if (pins !== undefined && (!pins || typeof pins !== "object" || Array.isArray(pins)
+        || (pins as Record<string, unknown>)[skill.key] !== skill.versionId)) {
+        throw new Error("Skill recovery differs from the admitted version selection");
+      }
+      const bundle = await materializeSkillVersion(db, versions.get(skill.versionId)!);
+      if (bundle.digest !== skill.bundle.digest || bundle.manifestDigest !== skill.bundle.manifestDigest
+        || bundle.fileCount !== skill.bundle.fileCount || bundle.totalBytes !== skill.bundle.totalBytes) {
+        throw new Error("Recovered skill projection does not match its admitted digest");
+      }
+      return { ...skill, bundle };
+    }));
+    return { ...context, skills };
+  });
 }
 
 /**
@@ -529,7 +546,7 @@ export async function materializeSelectedSkills(runtimeConfig: Record<string, un
     const entry = byKey.get(key);
     if (!entry) throw new Error(`assigned runtime skill is missing from the company library: ${key}`);
     if (entry.sourceStatus === "missing") throw new Error(entry.missingDetail ?? `assigned runtime skill source is missing: ${key}`);
-    const bundle = await materializeSkillAsset(entry.source);
+    const bundle = preparedSkillBundle(entry) ?? await materializeSkillAsset(entry.source);
     return { key: entry.key, runtimeName: safeRelativePath(entry.runtimeName, `runtime name for ${key}`), versionId: entry.versionId ?? entry.currentVersionId ?? null, bundle };
   }));
 }

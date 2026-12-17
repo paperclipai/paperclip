@@ -16,12 +16,23 @@ metadata and audit. A competing head returns `409`; it never overwrites another
 writer's files. Acknowledged saves survive cache loss. Studio submits the version it
 read and preserves unsaved text on a conflict.
 
-Repository and catalog installations also read committed versions. Runtime selection
-persists version pins before delivery materializes files. Recovery uses the pinned
-version and checks its reconstructed v1 asset digest; a previous server's `rootPath`
-is not proof of availability. Active or recovering run pins block whole-skill deletion,
-even after the agent assignment is detached. Explicit linked-local sources retain
-their local filesystem behavior and are outside this replacement guarantee.
+The server selects authorized versions in a batch. A pin follows its skill ID
+across renames. The native runtime builds the v1 asset digest from file paths,
+sizes, hashes and modes, including generated repository wrappers. It opens the
+package for file delivery only when the bundle needs publication or repair.
+Older inline versions use their saved file inventory. Linked local folders
+still require a change check before selecting the latest version.
+
+A warm native read checks the published bundle and manifest identities. It
+does not create a version directory or update a version access record. A change
+to the files triggers full verification. A missing or damaged bundle can be
+rebuilt from the exact version. Connector and MCP skills use the same publisher
+with their current generated content. A retained remote session can skip a
+transfer when its files match the full digest for that launch.
+
+Recovery checks access, saved version IDs and the reconstructed v1 asset digest.
+Active or recovering run pins block whole-skill deletion, even after the agent
+assignment is detached.
 
 See [ephemeral web-server operation](skill-ephemeral-web-servers.md) for the one-time
 installation conversion, rollback boundary and qualification procedure.
