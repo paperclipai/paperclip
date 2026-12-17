@@ -28863,8 +28863,14 @@ describe("runnerd provider runtime wiring", () => {
   it.each([
     { left: "nothing", claimed: true, backup: "matching", restores: true },
     { left: "staged files", claimed: true, backup: "matching", restores: true },
+    // The restart came while the saved session was being restored.
+    { left: "a cut-off Runner state", claimed: true, backup: "matching", restores: true },
+    { left: "only the Runner directory", claimed: true, backup: "matching", restores: true },
+    { left: "half the provider directory", claimed: true, backup: "matching", restores: true },
     { left: "a launch marker", claimed: true, backup: "matching", restores: false },
     { left: "a Runner state", claimed: true, backup: "matching", restores: false },
+    // The launcher ran, but stopped before it wrote its marker.
+    { left: "a started launcher", claimed: true, backup: "matching", restores: false },
     { left: "nothing", claimed: false, backup: "matching", restores: false },
     { left: "nothing", claimed: true, backup: "foreign", restores: false },
   ] as const)("restores the saved session after a restart cut the same run's start (left: $left, claimed: $claimed, backup: $backup)", async ({ left, claimed, backup, restores }) => {
@@ -28888,7 +28894,7 @@ describe("runnerd provider runtime wiring", () => {
       }) };
       if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
       if (command.args?.[1]?.includes("base64") || ["paperclip-runner-unlaunched-bootstrap", "paperclip-runner-claim-unstarted-session",
-        "paperclip-runner-bootstrap-restart", "paperclip-runner-session-absent", "paperclip-runner-missing-state"].includes(command.args?.[2] ?? "")) {
+        "paperclip-runner-bootstrap-restart", "paperclip-runner-interrupted-restore", "paperclip-runner-missing-state"].includes(command.args?.[2] ?? "")) {
         try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8", stdio: "pipe" }), stderr: "" }; }
         catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
       }
@@ -28925,6 +28931,9 @@ describe("runnerd provider runtime wiring", () => {
     const backupRoot = join(options.stateDirectory!, "failover-backups/current");
     for (const directory of resolveNativeHarnessPersistenceProfile(current).directories)
       await mkdir(join(backupRoot, directory.name), { recursive: true });
+    await mkdir(join(backupRoot, "codex-home/sessions"));
+    for (const file of ["first", "second"]) await writeFile(join(backupRoot, "codex-home/sessions", `${file}.jsonl`), file);
+    await writeFile(join(backupRoot, "runner/runner-process.identity"), "previous-nonce\n41\n");
     const runnerState = durableRunnerState({ runId: "previous-turn-run", normalizedSessionId: current.session.normalizedSessionId,
       runnerInstanceId, environmentLeaseId: "lease-previous" }, "suspended");
     await writeFile(join(backupRoot, "runner/runner-state.json"), JSON.stringify(runnerState));
@@ -28937,9 +28946,19 @@ describe("runnerd provider runtime wiring", () => {
       sourceProviderLeaseId: "sandbox-previous",
       providerSessionIdentity: { providerSessionId: "retained-provider-thread", providerBackendSessionId: null, providerSessionIdentity: null },
     })));
+    const providerHome = join(remoteSession, "filesystem/codex-home");
+    if (left === "a cut-off Runner state") await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(runnerState).slice(0, 40));
+    if (left === "only the Runner directory" || left === "half the provider directory")
+      await cp(join(backupRoot, "runner"), join(remoteSession, "runner"), { recursive: true });
+    if (left === "half the provider directory") {
+      await mkdir(join(providerHome, "sessions"), { recursive: true });
+      await writeFile(join(providerHome, "sessions/first.jsonl"), "fi");
+    }
+    if (left === "a started launcher") await mkdir(join(remoteSession, "diagnostics"));
     if (restores) {
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
+      for (const file of ["first", "second"]) expect(await readFile(join(providerHome, "sessions", `${file}.jsonl`), "utf8")).toBe(file);
       // Files that the interrupted start staged do not mix with the restored session.
       expect(existsSync(join(remoteSession, "runtime-context.json"))).toBe(false);
       expect(updates.filter(update => update.table === environmentLeases)).toEqual([expect.objectContaining({
@@ -28950,7 +28969,8 @@ describe("runnerd provider runtime wiring", () => {
       expect(syncIn).not.toHaveBeenCalled();
       const expected = { nothing: "missing=session_directory,runner_state,provider_state,runner_launched=false",
         "a launch marker": "missing=runner_state,provider_state,runner_launched=true",
-        "a Runner state": "missing=provider_state,runner_launched=false", "staged files": "" }[left];
+        "a Runner state": "missing=provider_state,runner_launched=false",
+        "a started launcher": "missing=runner_state,provider_state,runner_launched=false" }[left as string];
       expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining(`${expected},restart=${claimed ? "bootstrap_incomplete" : "none"}`));
     }
   });
