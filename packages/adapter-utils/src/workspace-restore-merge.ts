@@ -177,17 +177,19 @@ async function* walkDirectory(
         yield [nextRelative, entry];
         continue;
       }
-      // The listing can be stale by the time a directory is reached. Removing
-      // the directory between its lstat and this open must leave nothing in
-      // the snapshot: a marker alone would be re-created by the next restore.
-      // Opening here decides the marker and the recursion against one handle.
       const child = await fs.opendir(path.join(root, nextRelative)).catch((error: unknown) => {
         if (isVanishedEntry(error)) return null;
         throw error;
       });
       if (!child) continue;
-      yield [nextRelative, entry];
-      yield* walkDirectory(root, exclude, ignored, nextRelative, child);
+      let handedOff = false;
+      try {
+        yield [nextRelative, entry];
+        handedOff = true;
+        yield* walkDirectory(root, exclude, ignored, nextRelative, child);
+      } finally {
+        if (!handedOff) await child.close().catch(() => undefined);
+      }
     }
   };
   const current = relative ? path.join(root, relative) : root;
