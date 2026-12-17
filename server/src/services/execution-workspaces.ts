@@ -1,4 +1,5 @@
-import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
+import { ifGitFails, ifGitGivesNoResult } from "@paperclipai/adapter-utils/server-git";
+import { ownTaskRepository, prepareTaskRepository } from "./task-repository-preparation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
 import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
@@ -767,7 +768,7 @@ async function inspectExecutionWorkspaceBranchForReconcile(
     ],
   })
     .then((output) => output.stdout)
-    .catch(ifGitFails(() => null));
+    .catch(ifGitGivesNoResult(() => null));
   const statusLines = status === null
     ? null
     : status.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -4762,13 +4763,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         });
         return row ? toExecutionWorkspace(row) : null;
       }
-      const [identity] = await measureRunPhase("workspace.identity_read", () => db.select({ companyId: executionWorkspaces.companyId }).from(executionWorkspaces)
-        .where(eq(executionWorkspaces.id, id)));
-      if (!identity) return null;
       return measureRunTransaction(db, "workspace", async tx => {
-        const [current] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(and(
-          eq(executionWorkspaces.id, id), eq(executionWorkspaces.companyId, identity.companyId),
-        )).for("no key update"));
+        const [current] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(
+          eq(executionWorkspaces.id, id),
+        ).for("no key update"));
         if (!current) return null;
         const nextPatch = preserveWorkspaceMetadataForPatch(current, patch);
         await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${id}`));
@@ -4938,6 +4936,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       try {
         if (projectWorkspace?.cwd) await retainCurrentWorkspaceSource(projectWorkspace.cwd);
         if (recipe?.sourcePath) await retainCurrentWorkspaceSource(recipe.sourcePath);
+        if (isClosedExecutionWorkspaceStatus(snapshot.status)) {
+          const repository = { companyId: snapshot.companyId, repoUrl: snapshot.repoUrl, resolveGitAuth: gitAuth };
+          const bases = snapshot.strategyType === "git_worktree" ? [recipe?.sourcePath, projectWorkspace?.cwd] : [];
+          for (const cwd of new Set(bases)) if (cwd) await prepareTaskRepository({ ...repository, cwd });
+          if (folder) await prepareTaskRepository({ ...repository, cwd: folder, own: await ownTaskRepository(snapshot, folder, [recipe?.sourcePath, projectWorkspace?.cwd], { db, executionWorkspaceId: snapshot.id }) });
+        }
         resolvedBaseCwd = recipe && isClosedExecutionWorkspaceStatus(snapshot.status)
           ? await restoreGitCacheBase(snapshot, recipe, gitAuth, undefined, { freshStart })
           : await verifiedRecordedIsolatedRemoteSource(snapshot) ?? projectWorkspace?.cwd ?? null;

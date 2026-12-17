@@ -256,15 +256,20 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
     if (kind === "an unfinished repository") await rename(path.join(elsewhere, ".git"), dotGit);
     if (kind === "a link") await symlink(path.join(elsewhere, ".git"), dotGit);
     if (kind === "a file") await writeFile(dotGit, `gitdir: ${path.join(elsewhere, ".git")}\n`);
+    await writeFile(path.join(cwd, "work.txt"), "work of the task");
     const before = await lstat(dotGit).then((entry) => entry.ino, () => null);
     for (const workspace of [persistedExecutionWorkspace!, base.workspace]) {
       await reuse(base.input, workspace);
       const next = prepareHeartbeatWorkspace(db, base.input);
       if (kind === "a link" && workspace !== base.workspace) await expect(next).rejects.toThrow("workspace_git_source_unproven");
-      else if (kind === "a file" && workspace !== base.workspace) await expect(next).rejects.toThrow("Paperclip cannot use this task's Git repository");
       else expect((await next).executionWorkspace.cwd).toBe(cwd);
     }
-    if (before !== null) expect((await lstat(dotGit)).ino).toBe(before);
+    expect(await readFile(path.join(cwd, "work.txt"), "utf8")).toBe("work of the task");
+    if (kind === "a file") {
+      expect((await lstat(dotGit)).isDirectory()).toBe(true);
+      expect(await readFile(path.join(dotGit, "config"), "utf8")).not.toContain(program);
+      expect(execFileSync("git", ["-C", elsewhere, "config", "core.fsmonitor"], { encoding: "utf8" }).trim()).toBe(program);
+    } else if (before !== null) expect((await lstat(dotGit)).ino).toBe(before);
     expect(await lstat(marker).catch(() => null)).toBeNull();
     expect((await readdir(path.dirname(cwd))).filter((name) => name.startsWith(".new-repository-"))).toEqual([]);
   }, 90_000);

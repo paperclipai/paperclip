@@ -11,10 +11,10 @@ import type { StorageService } from "../storage/types.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
-import { ownerFolderOf, withServerGit, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { ownerFolderOf, withServerGit, ifGitFails, ifGitGivesNoResult, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { withServerGitNetwork } from "@paperclipai/adapter-utils/server-git-network";
 import { serverGit } from "./server-git.js";
-import { prepareTaskRepository } from "./task-repository-preparation.js";
+import { ownTaskRepository, prepareTaskRepository } from "./task-repository-preparation.js";
 import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
@@ -995,7 +995,7 @@ async function runGit(args: string[], cwd: string, opts?: {
   });
   opts?.observe?.(proc);
   if (proc.code !== 0) {
-    throw new Error(proc.stderr.trim() || proc.stdout.trim() || `git ${args.join(" ")} failed`);
+    throw Object.assign(new Error(proc.stderr.trim() || proc.stdout.trim() || `git ${args.join(" ")} failed`), { killed: proc.code === null });
   }
   return proc.stdout.trim();
 }
@@ -1497,7 +1497,7 @@ async function inspectGitWorktreeBranchIncoherence(input: {
       ...(input.executionWorkspaceId ? [`workspace:${input.executionWorkspaceId}`] : []),
       ...(input.sourceIssue?.id ? [`issue:${input.sourceIssue.id}`] : []),
     ],
-  }).catch(ifGitFails(() => null));
+  }).catch(ifGitGivesNoResult(() => null));
   const statusLines = status === null
     ? null
     : status.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line.trim().length > 0);
@@ -2710,7 +2710,7 @@ async function refreshUnstartedWorktreeToBase(input: {
     fairnessKeys: [
       ...(input.branchName ? [`branch:${input.branchName}`] : []),
     ],
-  }).catch(ifGitFails(() => null));
+  }).catch(ifGitGivesNoResult(() => null));
   if (status === null || status.trim().length > 0) {
     return { refreshed: false, baseRefSha: null };
   }
@@ -3541,7 +3541,7 @@ export async function realizeExecutionWorkspace(input: {
     };
   }
 
-  await prepareTaskRepository({ cwd: input.base.baseCwd });
+  await prepareTaskRepository({ companyId: input.agent.companyId, cwd: input.base.baseCwd, repoUrl: input.base.repoUrl, resolveGitAuth: input.resolveGitAuth });
   const repoRoot = await resolveGitOwnerRepoRoot(input.base.baseCwd);
   assertGitRefNames(requestedExistingBranch, asString(rawStrategy.baseRef, "").trim(), input.base.repoRef);
   let branchName: string;
@@ -4035,8 +4035,10 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   const provisionCommand = asString(input.workspace.config?.provisionCommand, "").trim();
 
   if (permitted) {
-    if (strategy === "git_worktree" && input.base.baseCwd) await prepareTaskRepository({ cwd: input.base.baseCwd });
-    await prepareTaskRepository({ cwd });
+    const repository = { companyId: input.agent.companyId, repoUrl: realized.repoUrl, resolveGitAuth: input.resolveGitAuth };
+    if (strategy === "git_worktree" && input.base.baseCwd) await prepareTaskRepository({ ...repository, cwd: input.base.baseCwd });
+    await prepareTaskRepository({ ...repository, cwd, own: await ownTaskRepository(input.workspace, realized.worktreePath ?? cwd, [input.base.baseCwd],
+      input.db && input.workspace.id ? { db: input.db, executionWorkspaceId: input.workspace.id, storage: input.restorePointStorage } : undefined) });
   }
 
   if (strategy !== "git_worktree" || !permitted) {

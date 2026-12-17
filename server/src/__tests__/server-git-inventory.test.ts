@@ -8,6 +8,7 @@ const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".
 const HELPER: Record<string, number> = {
   "packages/adapter-utils/src/repository-settings.ts": 1,
   "packages/adapter-utils/src/server-git-network.ts": 1,
+  "packages/adapter-utils/src/server-git-replace.ts": 1,
   "packages/adapter-utils/src/server-git.ts": 3,
   "server/src/services/server-git.ts": 1,
 };
@@ -95,7 +96,7 @@ function fileOf(file: string, source: string): string {
 }
 
 function findHiddenErrors(files: readonly string[], readText: (file: string) => string = read): string[] {
-  const started = ["withServerGit", "withServerGitNetwork", "serverGit", "serverGitBytes", "withServerRepositoriesHeld", "cleanServerRepositories"];
+  const started = ["withServerGit", "withServerGitNetwork", "serverGit", "serverGitBytes", "withServerRepositoriesHeld", "cleanServerRepositories", "prepareServerRepository"];
   const entries = files.map((file) => {
     const text = readText(file);
     const program = parseSync(file, text, { lang: "ts" }).program as unknown as Syntax;
@@ -131,7 +132,7 @@ function findHiddenErrors(files: readonly string[], readText: (file: string) => 
     const caught = part.type === "TryStatement" ? part.handler!.param?.name : handler.params?.[0]?.name;
     const passesOn = caught !== undefined && everyPart(handler).some((inner) => inner.type === "ThrowStatement" && inner.argument?.type === "Identifier" && inner.argument.name === caught);
     const isCause = everyPart(handler).some((inner) => inner.type === "Property" && inner.key?.name === "cause" && isSyntax(inner.value) && inner.value.name === caught);
-    return passesOn || isCause || /\b(throwIfRepositoryUnavailable|ifGitFails|restorationFailureAt)\b/.test(shown) ? [] : [`${file}: ${shown.trim().replace(/\s+/g, " ")}`];
+    return passesOn || isCause || /\b(throwIfRepositoryUnavailable|ifGitFails|ifGitGivesNoResult|restorationFailureAt)\b/.test(shown) ? [] : [`${file}: ${shown.trim().replace(/\s+/g, " ")}`];
   }));
 }
 
@@ -147,6 +148,11 @@ describe("starts of Git by the server", () => {
     expect(Object.entries(found).filter(([file, entries]) => entries.length !== REPORTS_THE_ERROR[file])).toEqual([]);
     expect(Object.keys(REPORTS_THE_ERROR).filter((file) => !found[file])).toEqual([]);
   }, 60_000);
+
+  it("continue without a result only in the known status checks", () => {
+    const found = Object.fromEntries(sources.map((file) => [file, (read(file).match(/ifGitGivesNoResult\(\(\)/g) ?? []).length] as const).filter(([, count]) => count > 0));
+    expect(found).toEqual({ "server/src/services/execution-workspaces.ts": 1, "server/src/services/fresh-workspace-seed.ts": 1, "server/src/services/workspace-runtime.ts": 2 });
+  });
 
   it.each([
     ["a fallback", "const x = await serverGit([]).catch(() => null);"],

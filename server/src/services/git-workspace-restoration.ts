@@ -314,7 +314,7 @@ async function assertCommitMessageSaved(cwd: string, gitDir: string, signal?: Ab
   const message = await readCommitMessage(gitDir);
   if (message === null) return;
   const saved = [(await gitCacheCommand(cwd, ["log", "-1", "--format=%B"], signal)).trim(),
-    ...(await gitCacheCommand(cwd, ["log", "-g", "--format=%B%x00", "HEAD"], signal).catch(ifGitFails(() => ""))).split("\0").map(entry => entry.trim())];
+    ...(await gitCacheCommand(cwd, ["log", "-g", "--format=%B%x00", "HEAD"], signal)).split("\0").map(entry => entry.trim())];
   if (!saved.includes(message.trim())) throw new Error("uncommitted_git_message");
 }
 
@@ -330,7 +330,7 @@ async function ownedNestedRefs(linked: LinkedNestedCheckout, signal?: AbortSigna
 async function ownedNestedReflogs(linked: LinkedNestedCheckout, refs: Array<[string, string]>, signal?: AbortSignal) {
   const commits = new Set<string>();
   for (const [, ref] of refs) {
-    for (const line of (await gitCacheCommand(linked.checkout, ["reflog", "show", "--format=%H", ref], signal).catch(ifGitFails(() => ""))).split("\n")) {
+    for (const line of (await gitCacheCommand(linked.checkout, ["reflog", "show", "--format=%H", ref], signal)).split("\n")) {
       if (shaPattern.test(line.trim())) commits.add(line.trim());
     }
     if (commits.size > MANAGED_CHECKOUT_LOCAL_TIP_LIMIT) throw new Error("managed_checkout_local_tip_budget");
@@ -384,7 +384,7 @@ export async function assertReproducibleManagedCheckout(checkout: string, input:
   const localTips = new Set([
     ...(await gitCacheCommand(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).split("\n"),
     ...linked ? owned.map(([sha]) => sha) : (await gitCacheCommand(checkout, ["for-each-ref", "--format=%(objectname)"], signal)).split("\n"),
-    ...(await gitCacheCommand(checkout, ["reflog", "show", ...linked ? [] : ["--all"], "--format=%H", ...linked ? ["HEAD"] : []], signal).catch(ifGitFails(() => ""))).split("\n"),
+    ...(await gitCacheCommand(checkout, ["reflog", "show", ...linked ? [] : ["--all"], "--format=%H", ...linked ? ["HEAD"] : []], signal)).split("\n"),
     ...linked ? await ownedNestedReflogs(linked, owned, signal) : [],
   ].map(line => line.trim()).filter(sha => shaPattern.test(sha)));
   if (localTips.size > MANAGED_CHECKOUT_LOCAL_TIP_LIMIT) throw new Error("managed_checkout_local_tip_budget");
@@ -407,9 +407,9 @@ export async function provenManagedCheckoutHistory(checkout: string, repoUrl: st
   const head = (await gitCacheCommand(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim();
   const shas = (output: string) => output.split("\n").map(line => line.trim()).filter(sha => shaPattern.test(sha));
   const covered = new Set([head,
-    ...shas(await gitCacheCommand(checkout, ["reflog", "show", "--format=%H", "HEAD"], signal).catch(ifGitFails(() => ""))),
+    ...shas(await gitCacheCommand(checkout, ["reflog", "show", "--format=%H", "HEAD"], signal)),
     ...shas(await gitCacheCommand(checkout, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], signal).catch(ifGitFails(() => "")))]);
-  const reflogs = [...new Set((await gitCacheCommand(checkout, ["reflog", "show", "--all", "--format=%H %gD"], signal).catch(ifGitFails(() => "")))
+  const reflogs = [...new Set((await gitCacheCommand(checkout, ["reflog", "show", "--all", "--format=%H %gD"], signal))
     .split("\n").map(line => line.trim().split(" ")).filter(([sha]) => shaPattern.test(sha ?? ""))
     .map(([sha, selector]) => `${sha} ${(selector ?? "").startsWith("refs/remotes/") ? "remote" : "local"}`))].map(entry => entry.split(" "));
   if (reflogs.length > MANAGED_CHECKOUT_LOCAL_TIP_LIMIT) throw new Error("managed_checkout_local_tip_budget");
@@ -446,7 +446,7 @@ async function provenNestedWorktreeHistory(linked: LinkedNestedCheckout, repoUrl
   const head = (await gitCacheCommand(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim();
   const shas = (output: string) => output.split("\n").map(line => line.trim()).filter(sha => shaPattern.test(sha));
   const covered = new Set([head,
-    ...shas(await gitCacheCommand(checkout, ["reflog", "show", "--format=%H", "HEAD"], signal).catch(ifGitFails(() => ""))),
+    ...shas(await gitCacheCommand(checkout, ["reflog", "show", "--format=%H", "HEAD"], signal)),
     ...shas(await gitCacheCommand(checkout, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], signal).catch(ifGitFails(() => "")))]);
   const allOwned = await ownedNestedRefs(linked, signal);
   const remotePrefix = `refs/heads/${linked.branchPrefix}remotes/`;
@@ -611,7 +611,7 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
     const message = await readCommitMessage(gitDir);
     if (message !== null && message.trim() !== (await gitCacheCommand(cwd, ["log", "-1", "--format=%B"], signal)).trim()) {
       const saved = options.restorePoint
-        ? (await gitCacheCommand(cwd, ["log", "-g", "--format=%B%x00", "HEAD"], signal).catch(ifGitFails(() => ""))).split("\0").map(entry => entry.trim())
+        ? (await gitCacheCommand(cwd, ["log", "-g", "--format=%B%x00", "HEAD"], signal)).split("\0").map(entry => entry.trim())
         : [];
       if (!saved.includes(message.trim())) throw new Error("uncommitted_git_message");
     }

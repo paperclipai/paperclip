@@ -24,7 +24,13 @@ const LFS_FILTER: Record<string, readonly string[]> = {
   "filter.lfs.process": ["git-lfs filter-process", "git-lfs filter-process --skip"],
   "filter.lfs.required": ["true"],
 };
-export const MAX_SETTINGS_BYTES = 1024 * 1024;
+export const MAX_SETTINGS_BYTES = 16 * 1024 * 1024;
+const GIT_TRUE = /^(true|yes|on|\s*[+-]?(0x0*[1-9a-f][\da-f]*|0+[1-7][0-7]*|[1-9]\d*)[kmg]?)$/i;
+const GIT_FALSE = /^(|false|no|off|\s*[+-]?(0x)?0+[kmg]?)$/i;
+
+export const isGitTrue = (value: string) => GIT_TRUE.test(value);
+export const isGitBoolean = (value: string) => GIT_TRUE.test(value) || GIT_FALSE.test(value);
+
 const PATH_PROTECTION = /^core\.protect(hfs|ntfs)$/;
 const REPOSITORY_LOCATION = /^(remote\..+\.(url|pushurl)|submodule\..+\.url)$/;
 
@@ -40,7 +46,7 @@ export function isPlainRepositoryLocation(value: string): boolean {
 
 export function isPlainRepositorySetting({ key, value }: RepositorySetting): boolean {
   if (REPOSITORY_LOCATION.test(key)) return isPlainRepositoryLocation(value);
-  if (PATH_PROTECTION.test(key)) return /^(true|yes|on|1)$/i.test(value);
+  if (PATH_PROTECTION.test(key)) return isGitTrue(value);
   if (LFS_FILTER[key]) return LFS_FILTER[key].includes(value);
   return PLAIN_SETTINGS.some((pattern) => pattern.test(key));
 }

@@ -5,7 +5,7 @@ import { hostProcessesRestricted } from "./host-process-policy.js";
 import { RepositoryRecords, lstat, readLimited } from "./repository-records.js";
 import { RepositoryBusyError, repositoryStateFolder, withRepositoriesInUse, type RepositoryLockOptions } from "./repository-lock.js";
 import { formatRepositorySettings } from "./repository-settings.js";
-import { assertOwnGitFolder, plainRepositorySettings, prepareSeparateGit, replaceLockedFile, serverRepositoryFor, withServerGit, type ServerGitInput, type ServerRepository } from "./server-git.js";
+import { assertOwnGitFolder, duringChecks, noticeMissingFolder, plainRepositorySettings, prepareSeparateGit, replaceLockedFile, serverRepositoryFor, withServerGit, type ServerGitInput, type ServerRepository } from "./server-git.js";
 
 const ABANDONED_AFTER_MS = 24 * 60 * 60 * 1000;
 const APPLY_DELAYS_MS = [100, 200, 400, 800, 1_500];
@@ -48,7 +48,7 @@ async function makeSeparateFolder(repository: ServerRepository, refs: Refs): Pro
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
   await removeAbandoned(root);
   const folder = await fs.mkdtemp(path.join(root, "fetch-"));
-  const settings = (await plainRepositorySettings(repository)).filter(({ key }) => !NOT_FOR_A_SEPARATE_FOLDER.test(key));
+  const settings = (await duringChecks(() => plainRepositorySettings(repository))).filter(({ key }) => !NOT_FOR_A_SEPARATE_FOLDER.test(key));
   const version = settings.some(({ key }) => key.startsWith("extensions.")) ? "1" : "0";
   await fs.mkdir(path.join(folder, "refs"));
   await fs.writeFile(path.join(folder, "HEAD"), "ref: refs/heads/paperclip-unused\n");
@@ -142,10 +142,12 @@ async function applyRefs(directory: string, before: Refs, after: Refs, options: 
 
 export async function withServerGitNetwork<T>(
   input: ServerGitInput,
-  run: (args: string[], env: NodeJS.ProcessEnv | undefined) => Promise<T>,
+  runGit: (args: string[], env: NodeJS.ProcessEnv | undefined) => Promise<T>,
   options: RepositoryLockOptions = {},
 ): Promise<T> {
-  if (!await hostProcessesRestricted()) return await run([...input.args], input.env);
+  const isRestricted = await hostProcessesRestricted();
+  const run = noticeMissingFolder(input, isRestricted, runGit);
+  if (!isRestricted) return await run([...input.args], input.env);
   const { repository, directory } = await serverRepositoryFor(input);
   if (!repository) return await withServerGit(input, run, options);
   const before = await listRefs(repository, directory, options);
@@ -157,7 +159,7 @@ export async function withServerGitNetwork<T>(
     const result = await run(prepared.args, prepared.env);
     const after = parseRefs(await readGit([...LIST_REFS], prepared.env, directory));
     await withRepositoriesInUse([repository.commonFolder], async () => {
-      await assertOwnGitFolder(repository);
+      await duringChecks(() => assertOwnGitFolder(repository));
       await applyShallow(repository, shallow, folder);
       await applyRefs(directory, before, after, options);
     }, options);

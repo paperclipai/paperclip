@@ -5,9 +5,9 @@ import { promises as fs, type BigIntStats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hostProcessesRestricted } from "./host-process-policy.js";
-import { RepositoryBusyError, RepositoryNotWritableError, asRepositoryError, isRepositoryInUseHere, outsideRepositoryUse, repositoryStateFolder, whenWantedAlone, withRepositoriesInUse, withRepositoryToItself, type RepositoryLockOptions } from "./repository-lock.js";
+import { RepositoryBusyError, RepositoryNotWritableError, asRepositoryError, isRepositoryInUseHere, outsideRepositoryUse, repositoryStateFolder, whenWantedAlone, withRepositoriesInUse, withRepositoryToItself, type RepositoryLockOptions, endsInTime } from "./repository-lock.js";
 import { listSome, readLimited, readLimitedBytes } from "./repository-records.js";
-import { MAX_SETTINGS_BYTES, formatRepositorySettings, isPlainRepositorySetting, isRepositorySettingsFileDamaged, readRepositorySettingsFile, type RepositorySetting } from "./repository-settings.js";
+import { MAX_SETTINGS_BYTES, formatRepositorySettings, isGitBoolean, isGitTrue, isPlainRepositorySetting, isRepositorySettingsFileDamaged, readRepositorySettingsFile, type RepositorySetting } from "./repository-settings.js";
 import { resolvePaperclipInstanceRootForAdapter } from "./instance-root.js";
 
 export const REPOSITORY_UNREADABLE_CODE = "workspace_repository_unreadable";
@@ -37,10 +37,48 @@ export function throwIfRepositoryUnavailable(error: unknown): void {
   if (error instanceof RepositoryBusyError || error instanceof RepositoryNotWritableError || error instanceof RepositoryUnreadableError) throw error;
 }
 
+type CommandError = { code?: unknown; syscall?: string; killed?: boolean; signal?: string | null };
+const NOT_AN_ANSWER = new Set<unknown>(["ABORT_ERR", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"]);
+const BRIEF_FILE_ERRORS = new Set<unknown>(["ENOENT", "ENOTDIR", "EMFILE", "ENFILE", "EAGAIN", "EBUSY", "EINTR", "ESTALE"]);
+const withoutFolderOrGit = new WeakSet<object>();
+
+const isFailedStart = ({ code, syscall }: CommandError) => typeof code === "string" && syscall?.startsWith("spawn") === true;
+const asFileError = (error: unknown) => BRIEF_FILE_ERRORS.has((error as CommandError).code)
+  ? new RepositoryBusyError(0, "the server could not read one of its files", error) : asRepositoryError(error);
+
+function throwUnlessGitAnswered(error: unknown): void {
+  throwIfRepositoryUnavailable(error);
+  if (typeof error !== "object" || error === null || withoutFolderOrGit.has(error)) return;
+  const { code, syscall, killed, signal } = error as CommandError;
+  if (NOT_AN_ANSWER.has(code)) throw error;
+  if (isFailedStart(error)) throw new RepositoryBusyError(0, "Git could not start on the server", error);
+  if (killed || signal) throw new RepositoryBusyError(0, "Git was stopped before it finished", error);
+  if (typeof code === "string" && syscall && code !== "ENOENT" && code !== "ENOTDIR") throw asFileError(error);
+}
+
 export function ifGitFails<T>(fallback: () => T): (error: unknown) => T {
   return (error) => {
-    throwIfRepositoryUnavailable(error);
+    throwUnlessGitAnswered(error);
     return fallback();
+  };
+}
+
+export function ifGitGivesNoResult<T>(unknown: () => T): (error: unknown) => T {
+  return (error) => {
+    throwIfRepositoryUnavailable(error);
+    return unknown();
+  };
+}
+
+export function noticeMissingFolder<T>(input: ServerGitInput, isRestricted: boolean, run: StartGit<T>): StartGit<T> {
+  return async (args, env) => {
+    try {
+      return await run(args, env);
+    } catch (error) {
+      const isMissing = isFailedStart(error as CommandError) && (error as CommandError).code === "ENOENT";
+      if (isMissing && (!isRestricted || input.cwd && !await fs.stat(input.cwd).catch(() => null))) withoutFolderOrGit.add(error as object);
+      throw error;
+    }
   };
 }
 
@@ -55,12 +93,13 @@ const NO_REPOSITORY_COMMANDS = new Set(["clone", "init", "check-ref-format", "ve
 const READS_A_SOURCE = new Set(["clone", "fetch", "ls-remote"]);
 const LOOKS_INTO_SUBMODULES = new Set(["status", "diff", "diff-files", "diff-index", "add", "commit", "stash", "checkout", "switch", "restore", "reset", "read-tree", "worktree", "submodule", "describe"]);
 const TEXT_MERGE = "git merge-file --marker-size=%L -L %X -L %S -L %Y %A %O %B";
-const KNOWN_EXTENSIONS: ReadonlyArray<readonly [RegExp, RegExp]> = [
-  [/^extensions\.(noop|noop-v1|partialclone)$/, /^/],
-  [/^extensions\.(preciousobjects|worktreeconfig)$/, /^(true|false|yes|no|on|off|1|0)$/i],
-  [/^extensions\.objectformat$/, /^sha(1|256)$/],
+const KNOWN_EXTENSIONS: ReadonlyArray<readonly [RegExp, (value: string) => boolean]> = [
+  [/^extensions\.(noop|noop-v1|partialclone)$/, () => true],
+  [/^extensions\.(preciousobjects|worktreeconfig)$/, isGitBoolean],
+  [/^extensions\.objectformat$/, (value) => /^sha(1|256)$/.test(value)],
 ];
 const MAX_SUBMODULES = 500;
+const MAX_SUBMODULE_NAMES = 10_000;
 const MAX_INDEX_RECORD_BYTES = 64 * 1024;
 const MAX_REMEMBERED = 2_000;
 const MAX_POINTER_BYTES = 8 * 1024;
@@ -136,6 +175,8 @@ function judge(setting: RepositorySetting): Verdict {
   return typeof verdict !== "string" && verdict.some(([key]) => key.includes("=")) ? "remove" : verdict;
 }
 
+export const isKeptSetting = (setting: RepositorySetting) => judge(setting) === "keep";
+
 export function maskRepositorySetting(key: string): string {
   const first = key.indexOf(".");
   const last = key.lastIndexOf(".");
@@ -149,7 +190,7 @@ function contains(root: string, entry: string): boolean {
 
 async function readPointer(file: string): Promise<string | null> {
   const actual = await fs.realpath(file).catch(() => null);
-  return (actual && await readLimited(actual, MAX_POINTER_BYTES).catch(() => null))?.replace(/[\r\n]+$/, "") || null;
+  return (actual && await readLimited(actual, MAX_POINTER_BYTES))?.replace(/[\r\n]+$/, "") || null;
 }
 
 async function repositoryAt(gitFolder: string, top: string | null, company: string | null): Promise<ServerRepository | null> {
@@ -215,13 +256,13 @@ async function companyOfStart(directory: string): Promise<string | null> {
   return await companyOfFolder(await fs.realpath(given).catch(() => given));
 }
 
-async function isOwn(folder: string, company: string | null): Promise<boolean> {
+export async function isOwn(folder: string, company: string | null): Promise<boolean> {
   const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
   if (!root) return true;
   return company === null ? !contains(root, folder) : contains(root, folder) && await companyOfFolder(folder) === company;
 }
 
-const MAX_CHECKED_ENTRIES = 500_000;
+export const LINK_CHECK_LIMITS = { entries: 5_000_000 };
 const MAX_CHECKED_REPOSITORIES = 200;
 
 async function findLinkedFolder(repository: ServerRepository, link: string): Promise<string | null> {
@@ -253,10 +294,19 @@ async function withOpenFolder<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+type CheckBudget = { entries: number; deadline: number };
+
+class CheckStoppedError extends Error {}
+
+function spend(budget: CheckBudget | undefined): void {
+  if (budget && ((budget.entries -= 1) < 0 || Date.now() > budget.deadline)) throw new CheckStoppedError();
+}
+
 type CheckedFolder = { stamp: string; count: number; folders: string[] };
 const checkedFolders = new Map<string, Map<string, CheckedFolder>>();
 
-async function checkFolder(repository: ServerRepository, folder: string, known: CheckedFolder | undefined, limit: number): Promise<CheckedFolder> {
+async function checkFolder(repository: ServerRepository, folder: string, known: CheckedFolder | undefined, limit: number, budget?: CheckBudget): Promise<CheckedFolder> {
+  spend(budget);
   const stats = await fs.lstat(folder, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
     throw error;
@@ -266,8 +316,13 @@ async function checkFolder(repository: ServerRepository, folder: string, known: 
   if (known?.stamp === stamp) return known;
   const found: CheckedFolder = { stamp: BigInt(Date.now()) * 1_000_000n - stats.mtimeNs < 2_000_000_000n ? "" : stamp, count: 0, folders: [] };
   await withOpenFolder(async () => {
-    for await (const entry of await fs.opendir(folder, { bufferSize: 1024 })) {
+    const entries = await fs.opendir(folder, { bufferSize: 1024 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
+      throw error;
+    });
+    for await (const entry of entries) {
       if ((found.count += 1) > limit) throw new RepositoryUnreadableError(repository, "size");
+      spend(budget);
       const full = path.join(folder, entry.name);
       if (entry.isSymbolicLink()) {
         const linked = await findLinkedFolder(repository, full);
@@ -280,16 +335,16 @@ async function checkFolder(repository: ServerRepository, folder: string, known: 
   return found;
 }
 
-async function assertOwnLinks(repository: ServerRepository, start: string): Promise<void> {
+async function assertOwnLinks(repository: ServerRepository, start: string, budget?: CheckBudget): Promise<void> {
   const known = checkedFolders.get(start);
   const checked = new Map<string, CheckedFolder>();
   const seen = new Set([start]);
   let count = 0;
   for (let folders = [start]; folders.length > 0;) {
-    const found = await Promise.all(folders.map((folder) => checkFolder(repository, folder, known?.get(folder), MAX_CHECKED_ENTRIES - count)));
+    const found = await Promise.all(folders.map((folder) => checkFolder(repository, folder, known?.get(folder), LINK_CHECK_LIMITS.entries - count, budget)));
     folders.forEach((folder, index) => checked.set(folder, found[index]!));
     for (const { count: more } of found) count += more;
-    if (count > MAX_CHECKED_ENTRIES) throw new RepositoryUnreadableError(repository, "size");
+    if (count > LINK_CHECK_LIMITS.entries) throw new RepositoryUnreadableError(repository, "size");
     folders = found.flatMap((folder) => folder.folders).filter((folder) => !seen.has(folder) && seen.add(folder));
   }
   checkedFolders.delete(start);
@@ -303,13 +358,13 @@ async function assertOwnFolders(repository: ServerRepository): Promise<void> {
   for (const folder of new Set([top ?? gitFolder, gitFolder, commonFolder])) if (!await isInPlace(folder)) throw new RepositoryUnreadableError(repository, "folder");
 }
 
-export async function assertOwnGitFolder(repository: ServerRepository): Promise<void> {
+export async function assertOwnGitFolder(repository: ServerRepository, budget?: CheckBudget): Promise<void> {
   await assertOwnFolders(repository);
-  for (const folder of new Set([repository.gitFolder, repository.commonFolder])) await assertOwnLinks(repository, folder);
+  for (const folder of new Set([repository.gitFolder, repository.commonFolder])) await assertOwnLinks(repository, folder, budget);
 }
 
-async function hasOwnLinks(repository: ServerRepository, folder: string): Promise<boolean> {
-  return await assertOwnLinks(repository, folder).then(() => true, (error: unknown) => {
+async function hasOwnLinks(repository: ServerRepository, folder: string, budget?: CheckBudget): Promise<boolean> {
+  return await assertOwnLinks(repository, folder, budget).then(() => true, (error: unknown) => {
     if (error instanceof RepositoryUnreadableError) return false;
     throw error;
   });
@@ -318,7 +373,7 @@ async function hasOwnLinks(repository: ServerRepository, folder: string): Promis
 const MAX_STORE_LIST_BYTES = 64 * 1024;
 const MAX_STORES = 100;
 
-export async function findStores(repository: ServerRepository): Promise<{ stores: string[]; outside: string[] }> {
+export async function findStores(repository: ServerRepository, budget?: CheckBudget): Promise<{ stores: string[]; outside: string[] }> {
   const { company } = repository;
   const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
   const outside: string[] = [];
@@ -338,16 +393,16 @@ export async function findStores(repository: ServerRepository): Promise<{ stores
       const folder = line.startsWith('"') ? null : await fs.realpath(path.resolve(store, line)).catch(() => undefined);
       if (folder === undefined) continue;
       if (folder === null || !await isOwn(folder, company)) outside.push(line);
-      else if (stores.includes(folder)) continue;
-      else if (stores.length >= MAX_STORES || !await hasOwnLinks(repository, folder)) outside.push(line);
+      else if (stores.includes(folder) || !(await fs.lstat(folder)).isDirectory()) continue;
+      else if (stores.length >= MAX_STORES || !await hasOwnLinks(repository, folder, budget)) outside.push(line);
       else stores.push(folder);
     }
   }
   return { stores, outside };
 }
 
-async function assertOwnObjects(repository: ServerRepository): Promise<void> {
-  if ((await findStores(repository)).outside.length > 0) throw new RepositoryUnreadableError(repository, "objects");
+async function assertOwnObjects(repository: ServerRepository, budget?: CheckBudget): Promise<void> {
+  if ((await findStores(repository, budget)).outside.length > 0) throw new RepositoryUnreadableError(repository, "objects");
 }
 
 type Remembered<T> = { stamp: string; value: T };
@@ -381,10 +436,10 @@ const settingsFiles = (repository: ServerRepository) => [...new Set([
   path.join(repository.commonFolder, "config"), path.join(repository.commonFolder, "config.worktree"), path.join(repository.gitFolder, "config.worktree"),
 ])];
 
-async function isOwnWorkingFolder(repository: ServerRepository, value: string): Promise<boolean> {
+export async function isOwnWorkingFolder(repository: ServerRepository, value: string): Promise<boolean> {
   const folder = path.resolve(repository.gitFolder, value);
   const actual = await fs.realpath(folder).catch(() => null);
-  const found = actual ? await findServerRepository(actual, repository.company) : null;
+  const found = actual && await isOwn(actual, repository.company) ? await findServerRepository(actual, repository.company) : null;
   return found !== null && found.top === actual && found.gitFolder === repository.gitFolder;
 }
 
@@ -554,7 +609,7 @@ function splitArguments(args: readonly string[], cwd: string) {
   return { command: args[index] ?? "", index, directory, gitFolder: gitFolder === null ? null : path.resolve(directory, gitFolder) };
 }
 
-async function listSubmodules(repository: ServerRepository, env: NodeJS.ProcessEnv, overrides: readonly string[]): Promise<string[]> {
+async function listSubmodules(repository: ServerRepository, env: NodeJS.ProcessEnv, overrides: readonly string[], timeout = 60_000): Promise<string[]> {
   if (!repository.top) return [];
   const index = path.join(repository.gitFolder, "index");
   const stats = await fs.lstat(index, { bigint: true }).catch(() => null);
@@ -562,13 +617,13 @@ async function listSubmodules(repository: ServerRepository, env: NodeJS.ProcessE
   const stamp = stampOf(stats);
   const known = rememberedSubmodules.get(index);
   if (known?.stamp === stamp) return known.value;
-  const names = await listSubmoduleNames(repository.top, env, overrides);
+  const names = await listSubmoduleNames(repository.top, env, overrides, timeout);
   return remember(rememberedSubmodules, index, { stamp, value: names.map((name) => path.join(repository.top!, name)) });
 }
 
-function listSubmoduleNames(top: string, env: NodeJS.ProcessEnv, overrides: readonly string[]): Promise<string[]> {
+function listSubmoduleNames(top: string, env: NodeJS.ProcessEnv, overrides: readonly string[], timeout: number): Promise<string[]> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...overrides, "ls-files", "--stage", "-z"], { cwd: top, env, timeout: 60_000, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn("git", [...overrides, "ls-files", "--stage", "-z"], { cwd: top, env, timeout, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] });
     const names = new Set<string>();
     let rest: Buffer = Buffer.alloc(0);
     child.stdout.on("data", (chunk: Buffer) => {
@@ -580,10 +635,10 @@ function listSubmoduleNames(top: string, env: NodeJS.ProcessEnv, overrides: read
         start = end + 1;
       }
       rest = Buffer.concat([rest, chunk.subarray(start)]);
-      if (rest.length > MAX_INDEX_RECORD_BYTES) child.kill("SIGKILL");
+      if (rest.length > MAX_INDEX_RECORD_BYTES || names.size > MAX_SUBMODULE_NAMES) child.kill("SIGKILL");
     });
     child.on("error", reject);
-    child.on("close", (_code, signal) => signal ? reject(new RepositoryBusyError(60_000)) : resolve([...names]));
+    child.on("close", (_code, signal) => signal && names.size <= MAX_SUBMODULE_NAMES ? reject(new RepositoryBusyError(timeout)) : resolve([...names]));
   });
 }
 
@@ -592,7 +647,7 @@ const knownFormats = new Map<string, Remembered<boolean>>();
 async function assertKnownFormat(repository: ServerRepository, settings: readonly RepositorySetting[]): Promise<void> {
   const format = settings.filter(({ key }) => key === "core.repositoryformatversion" || key.startsWith("extensions."));
   const isOrdinary = format.every(({ key, value }) => key === "core.repositoryformatversion" ? /^[01]$/.test(value)
-    : KNOWN_EXTENSIONS.some(([name, values]) => name.test(key) && values.test(value)));
+    : KNOWN_EXTENSIONS.some(([name, values]) => name.test(key) && values(value)));
   if (isOrdinary) return;
   const name = format.map(({ key, value }) => `${key}=${value}`).join("\n");
   const isKnown = knownFormats.get(name)?.value ?? remember(knownFormats, name, { stamp: "", value: await new Promise<boolean>((resolve) => {
@@ -621,16 +676,53 @@ async function withSubmodules(repository: ServerRepository, env: NodeJS.ProcessE
   const found = new Map([[repository.gitFolder, repository]]);
   for (const current of found.values()) {
     const { overrides } = await settingsOverrides(current);
-    for (const folder of await listSubmodules(current, env, toArguments([...FIXED_OVERRIDES, ...overrides]))) {
+    const folders = await listSubmodules(current, env, toArguments([...FIXED_OVERRIDES, ...overrides]));
+    if (folders.length > MAX_SUBMODULE_NAMES) throw new RepositoryUnreadableError(repository, "submodules");
+    for (const folder of folders) {
       const actual = await fs.realpath(folder).catch(() => null);
       const nested = actual ? await findServerRepository(actual, repository.company) : null;
       if (!nested || nested.top !== actual) continue;
-      await assertOwnGitFolder(nested);
       if (found.size >= MAX_SUBMODULES) throw new RepositoryUnreadableError(repository, "submodules");
+      await assertOwnGitFolder(nested);
       found.set(nested.gitFolder, nested);
     }
   }
   return [...found.values()];
+}
+
+export const SUBMODULE_CHECK_LIMITS = { timeMs: 10_000, entries: 500_000 };
+
+export async function findUnusableSubmodules(repository: ServerRepository): Promise<{ unusable: Array<{ name: string; error: RepositoryUnreadableError }>; isComplete: boolean }> {
+  const unusable: Array<{ name: string; error: RepositoryUnreadableError }> = [];
+  if (!repository.top || !await fs.lstat(path.join(repository.top, ".gitmodules")).catch(() => null)) return { unusable, isComplete: true };
+  const { top } = repository;
+  const { overrides } = await settingsOverrides(repository);
+  const budget = { entries: SUBMODULE_CHECK_LIMITS.entries, deadline: Date.now() + SUBMODULE_CHECK_LIMITS.timeMs };
+  let checked = 0;
+  const check = async () => {
+    const folders = await listSubmodules(repository, await serverEnvironment(undefined, repository, top), toArguments([...FIXED_OVERRIDES, ...overrides]), SUBMODULE_CHECK_LIMITS.timeMs);
+    for (const folder of folders) {
+      spend(budget);
+      const actual = await fs.realpath(folder).catch(() => null);
+      const nested = actual ? await findServerRepository(actual, repository.company) : null;
+      if (!nested || nested.top !== actual) continue;
+      if ((checked += 1) > MAX_SUBMODULES) throw new CheckStoppedError();
+      try {
+        await assertOwnGitFolder(nested, budget);
+        await assertOwnObjects(nested, budget);
+        await settingsOverrides(nested);
+      } catch (error) {
+        if (!(error instanceof RepositoryUnreadableError)) throw error;
+        unusable.push({ name: path.relative(top, folder), error });
+      }
+    }
+    if (folders.length > MAX_SUBMODULE_NAMES) throw new CheckStoppedError();
+  };
+  const isComplete = await endsInTime(check(), SUBMODULE_CHECK_LIMITS.timeMs).catch((error: unknown) => {
+    if (error instanceof CheckStoppedError || error instanceof RepositoryBusyError) return false;
+    throw error;
+  });
+  return { unusable: [...unusable], isComplete };
 }
 
 export async function checkServerRepository(repository: ServerRepository, options: RepositoryLockOptions = {}): Promise<void> {
@@ -642,10 +734,12 @@ export async function checkServerRepository(repository: ServerRepository, option
 export async function cleanServerRepositories(folders: readonly string[], options: RepositoryLockOptions = {}): Promise<string[]> {
   const commonFolders: string[] = [];
   for (const folder of folders) {
-    const repository = await findServerRepository(folder);
-    if (!repository) continue;
-    await checkServerRepository(repository, options);
-    commonFolders.push(repository.commonFolder);
+    await duringChecks(async () => {
+      const repository = await findServerRepository(folder);
+      if (!repository) return;
+      await checkServerRepository(repository, options);
+      commonFolders.push(repository.commonFolder);
+    });
   }
   return commonFolders;
 }
@@ -654,21 +748,21 @@ export const HOLD_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000];
 
 async function holdServerRepositories<T>(folders: readonly string[], work: () => Promise<T>, options: RepositoryLockOptions): Promise<{ value: T } | null> {
   const repositories = new Map<string, ServerRepository>();
-  for (const folder of folders) {
+  for (const folder of folders) await duringChecks(async () => {
     const repository = await findServerRepository(folder);
-    if (!repository) continue;
+    if (!repository) return;
     for (const current of await withSubmodules(repository, await serverEnvironment(undefined, repository, folder))) repositories.set(current.gitFolder, current);
-  }
-  const isClean = async (repository: ServerRepository) => {
+  });
+  const isClean = (repository: ServerRepository) => duringChecks(async () => {
     await assertOwnObjects(repository);
     return !(await settingsOverrides(repository)).mustClean;
-  };
+  });
   for (const repository of repositories.values()) {
     if (!await isClean(repository)) await cleanRepository(repository, options);
   }
   return await withRepositoriesInUse([...repositories.values()].map(({ commonFolder }) => commonFolder), async () => {
     for (const repository of repositories.values()) {
-      await assertOwnGitFolder(repository);
+      await duringChecks(() => assertOwnGitFolder(repository));
       if (!await isClean(repository)) return null;
     }
     return { value: await work() };
@@ -741,36 +835,50 @@ export function tidyServerRepositories(folders: readonly string[]): Promise<void
   return tidying;
 }
 
+export async function duringChecks<T>(work: () => Promise<T>): Promise<T> {
+  return await work().catch((error: NodeJS.ErrnoException) => {
+    if (typeof error.code !== "string" || !error.syscall) throw error;
+    throw asFileError(error);
+  });
+}
+
 export type ServerGitInput = { args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv };
+type StartGit<T> = (args: string[], env: NodeJS.ProcessEnv | undefined) => Promise<T>;
 
 export async function withServerGit<T>(
   input: ServerGitInput,
-  run: (args: string[], env: NodeJS.ProcessEnv | undefined) => Promise<T>,
+  runGit: StartGit<T>,
   options: RepositoryLockOptions = {},
 ): Promise<T> {
-  if (!await hostProcessesRestricted()) return await run([...input.args], input.env);
+  const isRestricted = await hostProcessesRestricted();
+  const run = noticeMissingFolder(input, isRestricted, runGit);
+  if (!isRestricted) return await run([...input.args], input.env);
   const { command, directory, gitFolder } = splitArguments(input.args, input.cwd ?? process.cwd());
-  const repository = NO_REPOSITORY_COMMANDS.has(command) ? null : gitFolder ? await repositoryAt(gitFolder, null, await companyOfStart(gitFolder)) : await findServerRepository(directory);
-  const env = await serverEnvironment(input.env, repository, directory, readsLocalSource(input.args, command));
+  const { repository, env } = await duringChecks(async () => {
+    const found = NO_REPOSITORY_COMMANDS.has(command) ? null : gitFolder ? await repositoryAt(gitFolder, null, await companyOfStart(gitFolder)) : await findServerRepository(directory);
+    return { repository: found, env: await serverEnvironment(input.env, found, directory, readsLocalSource(input.args, command)) };
+  });
   const start = (overrides: readonly Override[]) => {
     const prepared = withOverrides(overrides, input.args, env);
     return run(prepared.args, prepared.env);
   };
   if (!repository) return await start(FIXED_OVERRIDES);
-  await assertOwnFolders(repository);
+  await duringChecks(() => assertOwnFolders(repository));
   const waiting = { onWait: say, ...options };
   for (let attempt = 1; ; attempt += 1) {
-    const repositories = LOOKS_INTO_SUBMODULES.has(command) ? await withSubmodules(repository, env) : [repository];
+    const repositories = LOOKS_INTO_SUBMODULES.has(command) ? await duringChecks(() => withSubmodules(repository, env)) : [repository];
     const outcome = await withRepositoriesInUse(repositories.map(({ commonFolder }) => commonFolder), async () => {
       const overrides: Override[] = [...FIXED_OVERRIDES];
       const unclean: ServerRepository[] = [];
-      for (const current of repositories) {
-        await assertOwnGitFolder(current);
-        await assertOwnObjects(current);
-        const result = await settingsOverrides(current);
-        overrides.push(...result.overrides);
-        if (result.mustClean) unclean.push(current);
-      }
+      await duringChecks(async () => {
+        for (const current of repositories) {
+          await assertOwnGitFolder(current);
+          await assertOwnObjects(current);
+          const result = await settingsOverrides(current);
+          overrides.push(...result.overrides);
+          if (result.mustClean) unclean.push(current);
+        }
+      });
       return unclean.length > 0 ? { unclean } : { value: await start(overrides) };
     }, waiting);
     if (!("unclean" in outcome) || !outcome.unclean) return outcome.value as T;
@@ -781,17 +889,19 @@ export async function withServerGit<T>(
 
 export async function serverRepositoryFor(input: ServerGitInput): Promise<{ repository: ServerRepository | null; directory: string }> {
   const { directory, gitFolder } = splitArguments(input.args, input.cwd ?? process.cwd());
-  const repository = gitFolder ? await repositoryAt(gitFolder, null, await companyOfStart(gitFolder)) : await findServerRepository(directory);
-  if (repository) {
-    await assertOwnFolders(repository);
-    await assertOwnObjects(repository);
-  }
-  return { repository, directory };
+  return await duringChecks(async () => {
+    const repository = gitFolder ? await repositoryAt(gitFolder, null, await companyOfStart(gitFolder)) : await findServerRepository(directory);
+    if (repository) {
+      await assertOwnFolders(repository);
+      await assertOwnObjects(repository);
+    }
+    return { repository, directory };
+  });
 }
 
 export async function plainRepositorySettings(repository: ServerRepository): Promise<RepositorySetting[]> {
   const settings = await readSettings(repository, path.join(repository.commonFolder, "config"));
-  const hasOwn = /^(true|yes|on|[1-9]\d*)$/i.test(settings.findLast(({ key }) => key === "extensions.worktreeconfig")?.value ?? "");
+  const hasOwn = isGitTrue(settings.findLast(({ key }) => key === "extensions.worktreeconfig")?.value ?? "");
   const own = hasOwn ? await readSettings(repository, path.join(repository.gitFolder, "config.worktree")) : [];
   return [...settings, ...own].filter((setting) => judge(setting) === "keep");
 }

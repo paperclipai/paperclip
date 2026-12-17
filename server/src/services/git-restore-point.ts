@@ -136,7 +136,7 @@ async function startGitPipe(from: PreparedGit, to: PreparedGit, signal?: AbortSi
     let stderr = "";
     child.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 4096) stderr += chunk.toString("utf8"); });
     child.on("error", reject);
-    child.on("close", (code) => code === 0 ? resolve() : reject(Object.assign(new Error(`git exited with ${code}`), { code, stderr })));
+    child.on("close", (code) => code === 0 ? resolve() : reject(Object.assign(new Error(`git exited with ${code}`), { code, stderr, killed: code === null })));
   });
   const done = [finished(source), finished(sink)];
   try { await Promise.all(done); }
@@ -369,7 +369,7 @@ async function presentCommits(cwd: string, commits: readonly string[], signal?: 
 async function unpreservedHistory(cwd: string, head: string, boundary: readonly string[], signal?: AbortSignal, extra: readonly string[] = []) {
   if (new Set(extra).size > MAX_PRESERVED_COMMITS) throw new RestorePointSkip("restore_point_history_too_large");
   const candidates = new Set<string>(await presentCommits(cwd, extra, signal));
-  const reflog = await gitText(cwd, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(ifGitFails(() => ""));
+  const reflog = await gitText(cwd, ["reflog", "show", "--format=%H", "HEAD"], { signal });
   for (const line of reflog.split("\n")) if (SHA.test(line)) candidates.add(line);
   const original = await gitText(cwd, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], { signal }).catch(ifGitFails(() => ""));
   if (SHA.test(original)) candidates.add(original);
@@ -614,21 +614,21 @@ export async function openRestorePoint(input: {
 
 export async function restorePointHistoryDigest(input: string, signal?: AbortSignal): Promise<string> {
   const cwd = await fs.realpath(input);
-  const reflog = await gitText(cwd, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(ifGitFails(() => ""));
+  const reflog = await gitText(cwd, ["reflog", "show", "--format=%H", "HEAD"], { signal });
   const original = await gitText(cwd, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], { signal }).catch(ifGitFails(() => ""));
   const linked = (await fs.lstat(path.join(cwd, ".git")).catch(() => null))?.isFile() ?? false;
   const nested = linked ? await import("./nested-repository-worktrees.js") : null;
   const scope = nested ? `refs/heads/${await nested.nestedWorktreeBranchPrefix(cwd)}` : "refs/remotes";
   const remotes = await gitText(cwd, ["for-each-ref", ...nested ? [`--count=${nested.OWNED_NESTED_REF_LIMIT + 1}`] : [],
-    "--format=%(objectname) %(refname)", scope], { signal }).catch(ifGitFails(() => ""));
+    "--format=%(objectname) %(refname)", scope], { signal });
   const remoteReflogs: string[] = [];
   if (nested) {
     if (remotes.split("\n").filter(Boolean).length > nested.OWNED_NESTED_REF_LIMIT) throw new Error("managed_checkout_local_tip_budget");
     for (const ref of remotes.split("\n").map((line) => line.split(" ")[1]).filter(Boolean)) {
-      remoteReflogs.push(...(await gitText(cwd, ["reflog", "show", "--format=%H", ref!], { signal }).catch(ifGitFails(() => ""))).split("\n").filter((line) => SHA.test(line)).map((sha) => `${sha} ${ref}`));
+      remoteReflogs.push(...(await gitText(cwd, ["reflog", "show", "--format=%H", ref!], { signal })).split("\n").filter((line) => SHA.test(line)).map((sha) => `${sha} ${ref}`));
     }
   } else {
-    remoteReflogs.push(...(await gitText(cwd, ["reflog", "show", "--all", "--format=%H %gD"], { signal }).catch(ifGitFails(() => "")))
+    remoteReflogs.push(...(await gitText(cwd, ["reflog", "show", "--all", "--format=%H %gD"], { signal }))
       .split("\n").filter((line) => / refs\/remotes\//.test(line)));
   }
   return createHash("sha256").update(JSON.stringify([reflog.split("\n").filter((line) => SHA.test(line)), SHA.test(original) ? original : null,

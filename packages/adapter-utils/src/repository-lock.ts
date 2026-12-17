@@ -14,8 +14,9 @@ const GIVE_WAY_MS = 5_000;
 
 export class RepositoryBusyError extends Error {
   readonly code = REPOSITORY_BUSY_CODE;
-  constructor(readonly waitedMs: number) {
-    super("Paperclip is still using this task's Git repository for another operation. Nothing was changed.");
+  constructor(readonly waitedMs: number, reason?: string, cause?: unknown) {
+    super(reason ? `Paperclip could not read this task's Git repository, because ${reason}.`
+      : "Paperclip is still using this task's Git repository for another operation. Nothing was changed.", { cause });
     this.name = "RepositoryBusyError";
   }
 }
@@ -109,7 +110,7 @@ async function open(file: string, begin: string, deadline: number): Promise<Data
   }
 }
 
-async function endsInTime(work: Promise<unknown>, ms: number): Promise<boolean> {
+export async function endsInTime(work: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([work.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, ms)); })]);

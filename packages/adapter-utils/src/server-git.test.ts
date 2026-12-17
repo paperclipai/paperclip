@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
 import { withRepositoriesInUse, withRepositoryToItself } from "./repository-lock.js";
-import { LEFT_SETTINGS_LOCK_MS, findServerRepository, setAgentCompanyLookup, tidyServerRepositories, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
+import { LEFT_SETTINGS_LOCK_MS, LINK_CHECK_LIMITS, findServerRepository, ifGitFails, setAgentCompanyLookup, tidyServerRepositories, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { withServerGitNetwork } from "./server-git-network.js";
 
 const run = promisify(execFile);
@@ -487,6 +487,11 @@ describe("a repository that a command reaches from a task", () => {
     await fs.rm(from, { recursive: true, force: true });
     await fs.symlink(to, from);
   };
+  const nameWorkingFolder = async (folder: string) => {
+    await fs.rm(path.join(folder, ".git"), { recursive: true, force: true });
+    await fs.writeFile(path.join(folder, ".git"), `gitdir: ${repository}/.git\n`);
+    await git(repository, "config", "core.worktree", folder);
+  };
   const ways: Array<[way: string, reach: () => Promise<string | void>, atOther: "stops" | "leaves it out"]> = [
     ["a submodule that is a link", async () => {
       await addSubmodule("sub");
@@ -558,9 +563,74 @@ describe("a repository that a command reaches from a task", () => {
       return tree;
     }, "stops"],
     ["the working folder in a setting", () => git(repository, "config", "core.worktree", other).then(() => {}), "leaves it out"],
+    ["a working folder in a setting that leads back to the repository", () => nameWorkingFolder(other), "leaves it out"],
     ["an included file in a setting", () => git(repository, "config", "include.path", path.join(other, ".git/config")).then(() => {}), "leaves it out"],
     ["the address in a setting", () => git(repository, "config", "remote.origin.url", other).then(() => {}), "leaves it out"],
   ];
+
+  it("work when the list of borrowed object folders names a file, and then borrow nothing", async () => {
+    const file = path.join(company, "project/file");
+    await fs.writeFile(file, "made up\n");
+    await fs.writeFile(path.join(repository, ".git/objects/info/alternates"), `${file}\n${file}/inner\n`);
+    expect(await server(repository, "rev-parse", "HEAD")).toBe(`${await git(repository, "rev-parse", "HEAD")}\n`);
+    expect(messages).toEqual([]);
+  });
+
+  it.each([
+    ["ENOENT", "opendir", null], ["EMFILE", "opendir", "workspace_repository_busy"], ["EACCES", "opendir", "workspace_repository_not_writable"], ["EIO", "lstat", "workspace_repository_not_writable"],
+  ] as const)("a file error during the checks (%s from %s) never looks like a Git command that failed", async (code, name, expected) => {
+    const original = fs[name] as (...args: unknown[]) => Promise<unknown>;
+    let isRaised = false;
+    vi.spyOn(fs, name).mockImplementation((async (file: string, ...rest: unknown[]) => {
+      if (isRaised || !String(file).endsWith(".git/logs")) return await original(file, ...rest);
+      isRaised = true;
+      throw Object.assign(new Error(`${code}: made up`), { code, syscall: name });
+    }) as never);
+    const outcome = await server(repository, "rev-parse", "HEAD").then(() => null, ifGitFails(() => "the fallback value")).catch((error: { code: string }) => error.code);
+    vi.restoreAllMocks();
+    expect(isRaised).toBe(true);
+    expect(outcome).toBe(expected);
+  });
+
+  describe.each([true, false])("a fallback value (restricted: %s)", (isRestricted) => {
+    const start = (command: string, args: string[], options: object = {}) => withServerGit({ args: ["-C", repository, ...args], cwd: repository, ...options },
+      async (prepared, env) => (await run(command, prepared, { env, cwd: repository, ...options })).stdout);
+    const raise = (code: string) => withServerGit({ args: ["-C", repository, "rev-parse", "HEAD"], cwd: repository },
+      async () => { throw Object.assign(new Error(`spawn git ${code}`), { code, syscall: "spawn git" }); });
+    const slow = ["-c", "alias.wait=!sleep 20", "wait"];
+    const stopped = async (signal: NodeJS.Signals) => await withServerGit({ args: ["-C", repository, "status"], cwd: repository }, async () => await run("sh", ["-c", `kill -${signal.slice(3)} $$`]));
+    const cases: Array<[string, () => Promise<unknown>, string]> = [
+      ["a branch that does not exist", () => start("git", ["rev-parse", "--verify", "-q", "refs/heads/none"]), "fallback"],
+      ["a folder that does not exist", () => start("git", ["status"], { cwd: path.join(home, "none") }), "fallback"],
+      ["a timeout", () => start("git", slow, { timeout: 300, killSignal: "SIGKILL" }), "workspace_repository_busy"],
+      ["SIGKILL", () => stopped("SIGKILL"), "workspace_repository_busy"],
+      ["SIGTERM", () => stopped("SIGTERM"), "workspace_repository_busy"],
+      ["too many open files at the start", () => raise("EMFILE"), "workspace_repository_busy"],
+      ["no free process at the start", () => raise("EAGAIN"), "workspace_repository_busy"],
+      ["a server without Git", () => raise("ENOENT"), isRestricted ? "workspace_repository_busy" : "fallback"],
+      ["too much output", () => start("git", ["rev-parse", "HEAD"], { maxBuffer: 5 }), "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"],
+      ["a cancelled command", () => start("git", slow, { signal: AbortSignal.timeout(300) }), "ABORT_ERR"],
+    ];
+
+    it.each(cases)("%s", async (_name, work, expected) => {
+      endRestriction();
+      endRestriction = setHostProcessRestriction(() => isRestricted);
+      expect(await work().then(() => "done", ifGitFails(() => "fallback")).catch((error: { code: string }) => error.code)).toBe(expected);
+    });
+  });
+
+  it("a file error while reading the .git file of a worktree stops the command", async () => {
+    const worktree = path.join(repository, "worktree");
+    await git(repository, "worktree", "add", "-q", "-b", "task", worktree);
+    const open = fs.open;
+    vi.spyOn(fs, "open").mockImplementation((async (file: string, ...rest: never[]) => {
+      if (String(file) === path.join(worktree, ".git")) throw Object.assign(new Error("EMFILE: made up"), { code: "EMFILE", syscall: "open" });
+      return await open(file, ...rest);
+    }) as never);
+    const outcome = await server(worktree, "rev-parse", "HEAD").then(() => "done", (error: { code: string }) => error.code);
+    vi.restoreAllMocks();
+    expect(outcome).toBe("workspace_repository_busy");
+  });
 
   it.each(ways.flatMap(([way, reach, atOther]) => [["the same company", "company-a"], ["another company", "company-b"]].map(([whose, owner]) => ({ way, reach, atOther, whose: whose!, owner: owner! }))))(
     "through $way is used for $whose only if it belongs to the company of the task", async ({ way, reach, atOther, owner }) => {
@@ -579,6 +649,32 @@ describe("a repository that a command reaches from a task", () => {
       expect(outcome, way).toBe(atOther === "stops" ? "workspace_repository_unreadable" : "leaves it out");
       expect(await stateOf(other)).toEqual(before);
     });
+
+  it("uses a working folder only if it belongs to the same company", async () => {
+    for (const [folder, isUsed] of [["instances/default/projects/company-a/files", true], ["instances/default/projects/company-b/files", false], ["files", false]] as const) {
+      const place = path.join(home, folder);
+      await fs.mkdir(place, { recursive: true });
+      await fs.writeFile(path.join(place, "made.txt"), "made up\n");
+      await nameWorkingFolder(place);
+      const before = await stateOf(place);
+      expect((await server(repository, "status", "--porcelain")).includes("made.txt"), folder).toBe(isUsed);
+      await server(repository, "checkout", "--force", "HEAD");
+      if (!isUsed) expect(await stateOf(place)).toEqual(before);
+      expect((await settingsOf(repository)).includes("worktree = "), folder).toBe(isUsed);
+      await git(repository, "config", "core.worktree", repository);
+    }
+  });
+
+  it("keeps the working folder of a repository outside Paperclip's folders", async () => {
+    const [outside, files] = [path.join(home, "outside"), path.join(home, "outside-files")];
+    await makeRepository(outside);
+    await fs.mkdir(files);
+    await fs.writeFile(path.join(files, "made.txt"), "made up\n");
+    await fs.writeFile(path.join(files, ".git"), `gitdir: ${outside}/.git\n`);
+    await git(outside, "config", "core.worktree", files);
+    expect(await server(outside, "status", "--porcelain")).toContain("made.txt");
+    expect(await settingsOf(outside)).toContain("worktree = ");
+  });
 
   it("is stopped by a link that was added after an earlier check", async () => {
     const folder = path.join(repository, ".git/refs/heads/team");
@@ -602,14 +698,28 @@ describe("a repository that a command reaches from a task", () => {
     expect(most).toBe(32);
   });
 
-  it("is not used when its Git folder has more than 500,000 entries", async () => {
+  it("is used with 1,000,000 entries in its Git folder, and is not used above the limit", async () => {
     const opendir = fs.opendir;
+    await fs.mkdir(path.join(repository, ".git/logs"), { recursive: true });
     const spy = vi.spyOn(fs, "opendir").mockImplementation(async (...args) => {
       if (args[0] !== path.join(repository, ".git/logs")) return await opendir(...args);
-      return (function* () { for (let count = 0; count <= 500_000; count += 1) yield { name: `${count}`, isSymbolicLink: () => false, isDirectory: () => false }; })() as unknown as Awaited<ReturnType<typeof opendir>>;
+      return (function* () { for (let count = 0; count < 1_000_000; count += 1) yield { name: `${count}`, isSymbolicLink: () => false, isDirectory: () => false }; })() as unknown as Awaited<ReturnType<typeof opendir>>;
     });
-    await fs.mkdir(path.join(repository, ".git/logs"), { recursive: true });
-    await expect(server(repository, "status").finally(() => spy.mockRestore())).rejects.toThrow("too many entries to check");
+    const usual = { ...LINK_CHECK_LIMITS };
+    try {
+      expect(await server(repository, "status", "--porcelain")).toBe("");
+      LINK_CHECK_LIMITS.entries = 900_000;
+      await expect(server(repository, "status")).rejects.toThrow("too many entries to check");
+    } finally {
+      Object.assign(LINK_CHECK_LIMITS, usual);
+      spy.mockRestore();
+    }
+  });
+
+  it("is used with the settings of 20,000 branches", async () => {
+    const branches = Array.from({ length: 20_000 }, (_, count) => `[branch "team/some-long-name-of-a-branch-${count}"]\n\tremote = origin\n\tmerge = refs/heads/team/some-long-name-of-a-branch-${count}\n`).join("");
+    await fs.appendFile(path.join(repository, ".git/config"), branches);
+    expect(await server(repository, "status", "--porcelain")).toBe("");
   });
 
   it.each([["the same company", "company-a", ""], ["another company", "company-b", "?? made.log\n"]])("is the only place whose files a setting can name (%s)", async (_whose, owner, expected) => {

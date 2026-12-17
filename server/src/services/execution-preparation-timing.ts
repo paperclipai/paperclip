@@ -18,7 +18,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "configuration_connector_skills" | "configuration_connector_delivery"
   | "configuration_mcp_skills" | "configuration_mcp_skill_bundles" | "configuration_mcp_app_context"
   | "configuration_connection_instructions" | "configuration_agent_identity"
-  | "workspace_source_resolution" | "workspace_verification"
+  | "workspace_source_resolution" | "workspace_verification" | "workspace_plugin_prepare"
   | "workspace_provision_policy"
   | "workspace_base_validation"
   | "workspace_source_authorization"
