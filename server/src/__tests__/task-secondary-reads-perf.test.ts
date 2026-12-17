@@ -20,6 +20,7 @@ import { describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/error-handler.js";
 import { chatChannelRoutes } from "../routes/chat-channels.js";
 import * as chatChannelBinding from "../services/chat-channel-binding.js";
+import { chatChannelService } from "../services/chat-channels.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
 import { workProductService } from "../services/work-products.js";
 
@@ -204,7 +205,7 @@ describe("chat-channel-binding single-query optimization", () => {
     });
   });
 
-  it("serves GET /api/issues/:issueId/chat-binding in 1 binding query on the default path and enforces cross-company denial", async () => {
+  it("serves GET /api/issues/:issueId/chat-binding in 1 binding query with injected chatChannelService and enforces cross-company denial", async () => {
     const boardActor: Express.Request["actor"] = {
       type: "board",
       source: "session",
@@ -277,10 +278,13 @@ describe("chat-channel-binding single-query optimization", () => {
         req.actor = actor;
         next();
       });
+      const heartbeat = { wakeup: vi.fn() };
+      const chatChannels = chatChannelService(db, { heartbeat });
       instance.use(
         "/api",
         chatChannelRoutes(db, {
-          heartbeat: { wakeup: vi.fn() },
+          heartbeat,
+          service: chatChannels,
         }),
       );
       instance.use(errorHandler);
