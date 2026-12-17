@@ -411,7 +411,7 @@ export function ProjectDetail() {
   const canReuseTasksTabForWorkspaceProbe = activeTab === "list" && showAgentCreatedTasks;
   const workspaceTabExecutionWorkspacesQuery = useQuery<Array<ExecutionWorkspace | ExecutionWorkspaceSummary>>({
     queryKey: resolvedProjectId && resolvedCompanyId
-      ? (needsFullWorkspaceSummaries ? queryKeys.executionWorkspaces.list : queryKeys.executionWorkspaces.summaryList)(resolvedCompanyId, { projectId: resolvedProjectId })
+      ? (needsFullWorkspaceSummaries ? queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }) : ([...queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }), "summary"] as const))
       : ["execution-workspaces", "__workspace-tab__", "disabled"],
     queryFn: () => (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(resolvedCompanyId!, { projectId: resolvedProjectId! }),
     staleTime: needsFullWorkspaceSummaries ? 0 : 30_000,

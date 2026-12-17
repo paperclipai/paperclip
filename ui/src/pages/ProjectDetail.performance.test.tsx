@@ -693,7 +693,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     const noMatch = makeTrackedList(false);
     await act(async () => {
       client.setQueryData(
-        queryKeys.executionWorkspaces.summaryList(COMPANY_ID, { projectId: PROJECT_ID }),
+        [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary"],
         noMatch.items,
       );
     });
@@ -845,7 +845,6 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       } satisfies ExecutionWorkspace,
     ]);
 
-    // 1. Configuration tab probes via lightweight summaryList, never full list.
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -860,14 +859,12 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(COMPANY_ID, { projectId: PROJECT_ID });
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
 
-    const summaryQuery = client.getQueryCache().find({
-      queryKey: queryKeys.executionWorkspaces.summaryList(COMPANY_ID, { projectId: PROJECT_ID }),
-    });
+    const summaryKey = [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary"];
+    const summaryQuery = client.getQueryCache().find({ queryKey: summaryKey });
     expect(summaryQuery).toBeDefined();
     expect(summaryQuery?.observers[0]?.options.staleTime).toBe(30_000);
     expect(summaryQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
 
-    // 2. Switching to Workspaces tab fetches full executionWorkspacesApi.list.
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -882,5 +879,31 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
     expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(COMPANY_ID, { projectId: PROJECT_ID });
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
+    api.listExecutionWorkspaces.mockResolvedValue([]);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }) });
+    });
+
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(2);
+      expect(container.textContent).not.toContain("Workspaces");
+    });
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID) });
+    });
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(3);
+    });
   });
 });

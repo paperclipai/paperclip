@@ -624,7 +624,6 @@ describe("durable subscription reporting", () => {
     });
     const unrestrictedId = await verifiedConnection(await connection(c, token("ws-open", "org-2"), "openai", null));
 
-    // Create 5 distinct agents with metered_api events + 1 agent with attributed subscription event
     const apiAgentIds = Array.from({ length: 5 }, () => randomUUID());
     await db.insert(agents).values(
       apiAgentIds.map((id, i) => ({ id, companyId: c, name: `API Agent ${i}`, role: "engineer", adapterType: "codex_local" })),
@@ -678,7 +677,6 @@ describe("durable subscription reporting", () => {
     ]);
     await db.execute(sql`analyze ai_subscriptions, ai_subscription_prices, ai_subscription_connections, connection_grants, connection_grant_members, company_memberships, "user", agents, cost_events`);
 
-    // 1. Exact JSON semantics for alice (personal + unrestricted shared) and bob (restricted + unrestricted shared)
     const aliceReport = await subscriptionCostReport(db, c, { userId: aliceId, canManage: false }, { allTime: true });
     expect(aliceReport.accounts.map((a) => a.id).sort()).toEqual([personalId, unrestrictedId].sort());
     expect(aliceReport.accounts.find((a) => a.id === personalId)?.ownerName).toBe("Alice Owner");
@@ -695,7 +693,6 @@ describe("durable subscription reporting", () => {
     expect(bobReport.subscription.eventCount).toBe(2);
     expect(bobReport.unattributedSubscription.eventCount).toBe(1);
 
-    // 2. Plan & execution assertions: single connection_grant_members scan, scoped owner_rows, collapsed metered_api groups
     const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
       out.push(node);
       if (Array.isArray(node.Plans)) {
@@ -715,8 +712,6 @@ describe("durable subscription reporting", () => {
       const grantMemberScans = rawNodes.filter((node) => node["Relation Name"] === "connection_grant_members");
       expect(grantMemberScans).toHaveLength(1);
 
-      // Verify executed query returns only 1 owner row (Alice), not all 22 company members,
-      // and collapses the 5 metered_api events across 5 agents into a single group row.
       const executed = await planDb.$client.unsafe(captured.queries[0]!.query, captured.queries[0]!.params as never[]);
       const row = executed[0] as unknown as { owners: Array<{ id: string; name: string }>; groups: Array<{ billingType: string; agentId: string | null }> };
       expect(row.owners).toEqual([{ id: aliceId, name: "Alice Owner" }]);
@@ -724,7 +719,6 @@ describe("durable subscription reporting", () => {
       expect(apiGroups).toHaveLength(1);
       expect(apiGroups[0]!.agentId).toBeNull();
 
-      // When a viewer only sees shared accounts (no personal accounts), owner_rows emits 0 rows.
       const bobCaptured = await captureClientQueries(planDb, () =>
         subscriptionCostReport(planDb, c, { userId: bobId, canManage: false }, { allTime: true }),
       );
