@@ -180,6 +180,7 @@ import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
   OVERVIEW_RECENT_TASKS_LIMIT,
+  agentDetailCompanyAgentsQueryOptions,
   agentDetailHeartbeatsQueryOptions,
   agentOverviewActivitySummaryQueryOptions,
   agentOverviewCompanySkillsCacheQueryOptions,
@@ -190,6 +191,12 @@ import {
   selectAgentOverviewRecentIssues,
   selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
+import {
+  resolveAgentDetailPageContentReady,
+  resolveInitialInstructionEntryFile,
+  resolvePromptsTabPageContentReady,
+} from "./agent-detail/agent-detail-readiness";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
 import {
@@ -602,27 +609,32 @@ export function AgentDetail() {
     [agent, agentAiBinding, headerAiAccounts?.connections, headerAiAccounts?.pluginProviders],
   );
 
-  const { data: heartbeats } = useQuery(
+  const heartbeatsQuery = useQuery(
     agentDetailHeartbeatsQueryOptions({
       companyId: resolvedCompanyId,
       agentId: agent?.id,
       enabled: shouldLoadHeartbeats,
     }),
   );
+  const { data: heartbeats } = heartbeatsQuery;
+  const heartbeatsView = useQueryView(heartbeatsQuery);
 
-  const { data: allIssues } = useQuery(
+  const allIssuesQuery = useQuery(
     agentOverviewRecentIssuesQueryOptions({
       companyId: resolvedCompanyId,
       agentId: resolvedAgentId,
       enabled: needsOverviewData,
     }),
   );
+  const { data: allIssues } = allIssuesQuery;
+  const allIssuesView = useQueryView(allIssuesQuery);
 
-  const { data: allAgents } = useQuery({
-    queryKey: queryKeys.agents.list(resolvedCompanyId!),
-    queryFn: () => agentsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId && needsOverviewData,
-  });
+  const { data: allAgents } = useQuery(
+    agentDetailCompanyAgentsQueryOptions({
+      companyId: resolvedCompanyId,
+      enabled: needsOverviewData,
+    }),
+  );
 
   const { data: skillSnapshot } = useQuery(
     agentOverviewSkillsSnapshotQueryOptions({
@@ -923,6 +935,21 @@ export function AgentDetail() {
     window.addEventListener("popstate", handlePopState, true);
     return () => window.removeEventListener("popstate", handlePopState, true);
   }, [configDirty, prepareAgentNavigation]);
+
+  usePageContentReady(
+    resolveAgentDetailPageContentReady({
+      canFetchAgent,
+      agentViewKind: agentView.kind,
+      agentLoading: isLoading,
+      hasAgent: Boolean(agent),
+      isRedirectingToDefaultTab,
+      activeView,
+      overviewIssuesViewKind: allIssuesView.kind,
+      overviewHeartbeatsViewKind: heartbeatsView.kind,
+    }),
+    null,
+    { enabled: Boolean(routeAgentRef) },
+  );
 
   if (isLoading || agentView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
   if (agentView.kind === "error") {
@@ -2099,11 +2126,15 @@ export function PromptsTab({
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const { isMobile } = useSidebar();
-  const initialEntryFile = useMemo(() => {
-    const configured = (agent.adapterConfig as Record<string, unknown> | undefined)?.instructionsEntryFile;
-    return typeof configured === "string" && configured.trim().length > 0 ? configured.trim() : "AGENTS.md";
-  }, [agent.adapterConfig]);
-  const [selectedFile, setSelectedFileState] = useState<string>(initialEntryFile);
+  const initialEntryFile = useMemo(
+    () => resolveInitialInstructionEntryFile(asRecord(agent.adapterConfig)),
+    [agent.adapterConfig],
+  );
+  const [selectedFileState, setSelectedFileState] = useState<{ agentId: string; path: string }>(() => ({
+    agentId: agent.id,
+    path: initialEntryFile,
+  }));
+  const selectedFile = selectedFileState.agentId === agent.id ? selectedFileState.path : initialEntryFile;
   const [instructionMode, setInstructionMode] = useState<InstructionViewMode>("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
   const [draft, setDraft] = useState<{ path: string; content: string } | null>(null);
@@ -2157,8 +2188,8 @@ export function PromptsTab({
     draftBaseRevisionRef.current = undefined;
     draftBaseHashRef.current = undefined;
     setCandidateRunId(null);
-    setSelectedFileState(filePath);
-  }, [changeInstructionMode]);
+    setSelectedFileState({ agentId: agent.id, path: filePath });
+  }, [agent.id, changeInstructionMode]);
 
   const initialEntryFileRef = useRef(initialEntryFile);
   initialEntryFileRef.current = initialEntryFile;
@@ -2244,6 +2275,7 @@ export function PromptsTab({
       preliminaryFileKind === "pdf");
   const optimisticInitialEntryFetch =
     !bundle &&
+    !bundleError &&
     selectedOrEntryFile === initialEntryFile &&
     !pendingFiles.includes(selectedOrEntryFile);
 
@@ -2264,6 +2296,20 @@ export function PromptsTab({
       return failureCount < 2;
     },
   });
+
+  usePageContentReady(
+    resolvePromptsTabPageContentReady({
+      isLocal,
+      hasBundle: Boolean(bundle),
+      bundleLoading,
+      hasBundleError: Boolean(bundleError),
+      selectedFileExists,
+      isDirectMediaFile,
+      hasSelectedFileDetail: selectedFileDetail !== undefined,
+      fileLoading,
+      hasFileError: Boolean(fileError),
+    }),
+  );
 
   const candidates = useQuery({
     queryKey: queryKeys.agents.instructionCandidates(agent.id),

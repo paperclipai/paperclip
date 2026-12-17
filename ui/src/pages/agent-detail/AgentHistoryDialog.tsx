@@ -21,6 +21,7 @@ import { useNavigate } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { formatDate } from "@/lib/utils";
 import { syncAgentRouteAfterRename } from "./agent-route";
+import { agentDetailCompanyAgentsQueryOptions } from "./overview-queries";
 
 const KEY_LABELS: Record<string, string> = {
   name: "name",
@@ -44,14 +45,19 @@ export function revisionSummary(revision: Pick<AgentConfigRevision, "changedKeys
   return `Changed ${sentence}`;
 }
 
-function useRevisionAuthor(agent: AgentDetailRecord, companyId: string | undefined) {
-  const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(companyId ?? agent.companyId),
-    queryFn: () => agentsApi.list(companyId ?? agent.companyId),
-  });
+function useRevisionAuthor(agent: AgentDetailRecord, companyId: string | undefined, enabled: boolean) {
+  const { data: agents } = useQuery(
+    agentDetailCompanyAgentsQueryOptions({
+      companyId: companyId ?? agent.companyId,
+      enabled,
+    }),
+  );
   const { data: directory } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(agent.companyId),
     queryFn: () => accessApi.listUserDirectory(agent.companyId),
+    enabled,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   return (revision: AgentConfigRevision) => {
     if (revision.createdByAgentId) {
@@ -79,7 +85,7 @@ export function AgentHistoryDialog({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [pending, setPending] = useState<AgentConfigRevision | null>(null);
-  const authorOf = useRevisionAuthor(agent, companyId);
+  const authorOf = useRevisionAuthor(agent, companyId, open);
   const { data: revisions, isLoading, error } = useQuery({
     queryKey: queryKeys.agents.configRevisions(agent.id),
     queryFn: () => agentsApi.listConfigRevisions(agent.id, companyId),

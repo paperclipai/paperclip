@@ -12,6 +12,7 @@ import {
   lowercaseUuidTextCondition,
   PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD,
   PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING,
+  PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
   supportsPgInputIsValid,
   type ParticipationSortDir,
   type ParticipationSortField,
@@ -66,7 +67,7 @@ export function agentParticipationIssueIdsSubquery(
       AND _pa_i.created_by_agent_id = ${agentId}
       AND _pa_i.created_by_agent_id IS NOT NULL
     UNION
-    SELECT _pa_ic.issue_id
+    SELECT DISTINCT _pa_ic.issue_id
     FROM ${issueComments} _pa_ic
     WHERE _pa_ic.company_id = ${companyId}
       AND _pa_ic.author_agent_id = ${agentId}
@@ -76,12 +77,15 @@ export function agentParticipationIssueIdsSubquery(
       WHEN ${validUuid}
       THEN _pa_al.entity_id::uuid
     END
-    FROM ${activityLog} _pa_al
-    WHERE _pa_al.company_id = ${companyId}
-      AND _pa_al.entity_type = 'issue'
-      AND _pa_al.agent_id = ${agentId}
-      AND _pa_al.agent_id IS NOT NULL
-      AND ${validUuid}
+    FROM (
+      SELECT DISTINCT entity_id
+      FROM ${activityLog}
+      WHERE company_id = ${companyId}
+        AND entity_type = 'issue'
+        AND agent_id = ${agentId}
+        AND agent_id IS NOT NULL
+    ) _pa_al
+    WHERE ${validUuid}
   `;
 }
 
@@ -288,7 +292,9 @@ export async function selectAgentParticipationCandidates(
             FROM eligible e
             WHERE e.id NOT IN (SELECT s.id FROM seed_top s WHERE s.id IS NOT NULL)
           ),
-          ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter)},
+          ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
+            scanCap: PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
+          })},
           remaining_probed AS (
             SELECT
               e.id,
@@ -309,8 +315,8 @@ export async function selectAgentParticipationCandidates(
               ON (SELECT use_recent_logs FROM recent_cutoff_flags)
               AND rl.entity_id = e.id::text
             ${buildLatestActivityLaterals(companyId, canonicalLogFilter, {
-              commentGateSql: sql`NOT (SELECT use_recent_comments FROM recent_cutoff_flags)`,
-              logGateSql: sql`NOT (SELECT use_recent_logs FROM recent_cutoff_flags)`,
+              commentGateSql: sql`((SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD} OR (SELECT t_cutoff FROM cutoff) IS NULL) AND NOT (SELECT use_recent_comments FROM recent_cutoff_flags)`,
+              logGateSql: sql`((SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD} OR (SELECT t_cutoff FROM cutoff) IS NULL) AND NOT (SELECT use_recent_logs FROM recent_cutoff_flags)`,
               minCreatedAtSql: sql`COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)`,
             })}
             WHERE (
@@ -555,7 +561,7 @@ export async function selectAgentParticipationCandidates(
               sql`GREATEST(${pageWindow} - (SELECT cnt FROM higher_stats), 0)`,
             )}
           ),
-          boundary_cutoff AS MATERIALIZED (
+          cutoff AS MATERIALIZED (
             SELECT CASE
               WHEN s.cnt >= GREATEST(${pageWindow} - (SELECT cnt FROM higher_stats), 0)
                 AND s.min_at > to_timestamp(0)
@@ -567,28 +573,46 @@ export async function selectAgentParticipationCandidates(
               FROM boundary_seed
             ) s
           ),
+          remaining_eligible AS MATERIALIZED (
+            SELECT e.id, e.parent_id, e.updated_at, e.priority_rank
+            FROM boundary_bucket e
+            WHERE e.id NOT IN (SELECT s.id FROM boundary_seed s WHERE s.id IS NOT NULL)
+          ),
+          ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
+            enforceUpperBound: false,
+            scanCap: PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
+          })},
           boundary_remaining AS (
             SELECT
               e.id,
               e.parent_id,
               e.updated_at,
               e.priority_rank,
-              lc.latest_comment_at,
-              ll.latest_log_at,
+              COALESCE(rc.latest_comment_at, lc.latest_comment_at) AS latest_comment_at,
+              COALESCE(rl.latest_log_at, ll.latest_log_at) AS latest_log_at,
               GREATEST(
                 e.updated_at,
-                COALESCE(lc.latest_comment_at, to_timestamp(0)),
-                COALESCE(ll.latest_log_at, to_timestamp(0))
+                COALESCE(rc.latest_comment_at, lc.latest_comment_at, to_timestamp(0)),
+                COALESCE(rl.latest_log_at, ll.latest_log_at, to_timestamp(0))
               ) AS canonical_at
-            FROM boundary_bucket e
+            FROM remaining_eligible e
+            LEFT JOIN recent_comments_agg rc
+              ON (SELECT use_recent_comments FROM recent_cutoff_flags)
+              AND rc.issue_id = e.id
+            LEFT JOIN recent_logs_agg rl
+              ON (SELECT use_recent_logs FROM recent_cutoff_flags)
+              AND rl.entity_id = e.id::text
             ${buildLatestActivityLaterals(companyId, canonicalLogFilter, {
-              minCreatedAtSql: sql`COALESCE((SELECT t_cutoff FROM boundary_cutoff), '-infinity'::timestamptz)`,
+              commentGateSql: sql`NOT (SELECT use_recent_comments FROM recent_cutoff_flags)`,
+              logGateSql: sql`NOT (SELECT use_recent_logs FROM recent_cutoff_flags)`,
+              minCreatedAtSql: sql`COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)`,
             })}
-            WHERE e.id NOT IN (SELECT s.id FROM boundary_seed s WHERE s.id IS NOT NULL)
-              AND (
-                (SELECT t_cutoff FROM boundary_cutoff) IS NULL
-                OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM boundary_cutoff)
+            WHERE (
+                (SELECT t_cutoff FROM cutoff) IS NULL
+                OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM cutoff)
+                OR rc.latest_comment_at IS NOT NULL
                 OR lc.latest_comment_at IS NOT NULL
+                OR rl.latest_log_at IS NOT NULL
                 OR ll.latest_log_at IS NOT NULL
               )
           ),
