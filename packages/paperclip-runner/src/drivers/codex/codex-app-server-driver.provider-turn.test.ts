@@ -465,7 +465,7 @@ describe("Codex app-server driver after a controller restart during a wait for t
     }
   }
 
-  async function turnsChangeDuringTheRead(reported: ReportedTurn[], changes: ReportedTurn[], threadId = "thread-1") {
+  async function turnsChangeDuringTheRead(reported: ReportedTurn[], changes: ReportedTurn[], threadId = "thread-1", afterChanges?: (transport: FakeCodexTransport) => void) {
     let lists = 0;
     return restartedDuringActiveTurn([], second => {
       const thread = (id: string) => ({ thread: { id, sessionId: "provider-session-1", cwd: WORKSPACE, turns: reported.map(turn => ({ ...turn, items: [] })) } });
@@ -478,6 +478,7 @@ describe("Codex app-server driver after a controller restart during a wait for t
         lists += 1;
         if (lists !== RECONCILIATION_LIST) return response;
         pushChanges(second, changes);
+        afterChanges?.(second);
         await new Promise(done => setTimeout(done, 20));
         return response;
       };
@@ -520,6 +521,21 @@ describe("Codex app-server driver after a controller restart during a wait for t
     const seen = await streamUntil(session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>, () => false);
     expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
     for (const turn of reported.filter(turn => turn.status === "completed")) expect(seen.filter(completedTurn(turn.id))).toHaveLength(1);
+  });
+
+  it("keeps a turn active that started and gave its result during the read of an older list", async () => {
+    const { recovery, transport } = await turnsChangeDuringTheRead([running("turn-1")], [ended("turn-1"), running("provider-1")], "thread-1", second =>
+      second.push("paperclip/runResult", { threadId: "thread-1", turnId: "provider-1", result }));
+    expect(recovery.reason).toBeUndefined();
+    const session = recovery.session!;
+    expect((await session.snapshot()).activeTurnId).toBe("provider-1");
+    transport.push("item/completed", { threadId: "thread-1", turnId: "provider-1", item: agentMessage("provider-1") });
+    pushChanges(transport, [ended("provider-1", false)]);
+    const seen = await streamUntil(session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>, completedTurn("provider-1"));
+    expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
+    expect(itemTurns(seen)).toEqual(["provider-1"]);
+    expect(seen.filter(completedTurn("provider-1"))).toHaveLength(1);
+    await session.close({ reason: "fixture complete" });
   });
 
   it.each([
