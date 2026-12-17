@@ -51,7 +51,7 @@ export async function fetchCachedTerminalRunRead<T>(
       queryFn: ({ signal: querySignal }) => read(querySignal),
       staleTime: Infinity,
       gcTime: TERMINAL_RUN_READ_GC_TIME_MS,
-      retry: false,
+      retry: false, // query-error-ok: caller (useResilientFetch / events loop) owns retries
     });
   } finally {
     signal.removeEventListener("abort", onAbort);
