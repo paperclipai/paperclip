@@ -508,18 +508,7 @@ export const issueExecutionMonitorTargetSchema = z.object({
         && segments.every((segment) => MONITOR_TARGET_REPO_SEGMENT.test(segment) && segment !== "." && segment !== "..");
     }, "repo must be owner/name (GitLab may nest groups)"),
   pr: z.number().int().positive(),
-  baseUrl: z
-    .string()
-    .url()
-    .max(500)
-    .refine((url) => /^https?:\/\//i.test(url), "baseUrl must be an http(s) URL")
-    .optional()
-    .nullable(),
-}).strict().superRefine((target, ctx) => {
-  if (target.forge === "forgejo" && !target.baseUrl) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Forgejo targets need a baseUrl", path: ["baseUrl"] });
-  }
-});
+}).strict();
 
 export const monitorTargetFingerprintSchema = z.object({
   head: z.string().nullable(),
@@ -649,6 +638,7 @@ export const issueExecutionMonitorStateSchema = z.object({
   clearReason: z.enum(ISSUE_EXECUTION_MONITOR_CLEAR_REASONS).nullable(),
   changeSnapshot: z.record(z.string(), monitorTargetFingerprintSchema).nullable().optional(),
   scheduledAt: z.string().datetime().nullable().optional(),
+  skipCount: z.number().int().nonnegative().nullable().optional(),
 });
 
 export const issueReviewRequestSchema = z

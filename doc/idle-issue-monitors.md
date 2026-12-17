@@ -48,37 +48,87 @@ safety checks remain in place; an in-process timer cannot wake a suspended host.
 ## Change gate
 
 A monitor can list the pull or merge requests it watches in
-`executionPolicy.monitor.targets`:
+`executionPolicy.monitor.targets`, up to 20 of them:
 
 ```json
 { "forge": "github", "repo": "owner/name", "pr": 42 }
 { "forge": "gitlab", "repo": "group/sub/project", "pr": 7 }
-{ "forge": "forgejo", "repo": "owner/name", "pr": 3, "baseUrl": "https://forge.example" }
+{ "forge": "forgejo", "repo": "owner/name", "pr": 3 }
 ```
 
-`baseUrl` defaults to `https://api.github.com` (GitHub API root) and
-`https://gitlab.com`. Forgejo targets must set it.
+A target names only the forge, the repository path and the PR number. It cannot
+name a host. The server reads each forge only at the origin the operator
+configured, so an agent cannot point the server at another address. `repo`
+segments may contain only letters, digits, `_`, `.` and `-`.
 
-On a scheduled tick, the server reads each target's head SHA, state, combined
-CI result, review/comment count and base branch SHA. It skips the wake when
-nothing changed since the last run that woke the agent. A skip starts no run,
-uses no attempt, records `issue.monitor_skipped_unchanged`, and reschedules the
-check after the same interval the agent chose (capped at `timeoutAt`). The
-agent still wakes on the first check, on the last allowed attempt, at the
-timeout, while an open target's CI fails, and when the base moved while CI is
-not pending. A forge read that fails wakes the agent. "Check now" is never
-gated. Monitors without targets behave as before.
+### What a check reads
+
+On a scheduled tick, the server reads each target's head SHA, state, combined CI
+result, review and comment count, and base branch SHA:
+
+- GitHub CI combines every page of check runs with the commit statuses
+  (`/commits/{sha}/status`). A skipped check run does not count.
+- Forgejo CI reads every page of the commit status.
+- GitLab CI reads the head pipeline status.
+
+A list with more than 10 pages fails the read. Each request has a 10 second
+timeout and never follows a redirect.
+
+The server reads the targets of all due monitors before it dispatches them, at
+most 4 monitors at a time. The reads share one 30 second limit. A read that has
+not finished, or has not started, at that limit fails. A slow forge therefore
+delays a tick by at most 30 seconds.
+
+### When a check is skipped
+
+The server skips the wake when nothing changed since the last run that woke the
+agent. A skip starts no run, uses no attempt, and records
+`issue.monitor_skipped_unchanged` with the new `skipCount`.
+
+The agent still wakes:
+
+- on the first check of a new monitor or a new target,
+- on the last allowed attempt,
+- at `timeoutAt`,
+- while an open target's CI fails,
+- when the base moved while CI is not pending,
+- when every target is merged or closed (`targets_closed`),
+- after 24 consecutive skips (`skip_limit`),
+- when a forge read fails or does not finish in time.
+
+"Check now" is never gated. Monitors without targets behave as before.
+
+### Stop condition and backoff
+
+Each skip doubles the interval to the next check, up to 1 hour. The first skip
+doubles the interval the agent armed; an interval shorter than 1 minute counts
+as 1 minute, and a check with no armed interval counts as 15 minutes. An armed
+interval longer than 1 hour does not change. The next check is never later than
+`timeoutAt`.
+
+A watch on an unchanged PR therefore ends with a wake after at most 24 skips,
+about one day at the 1 hour cap. A watch on a merged or closed PR ends at its
+next check. When the agent arms a new check, `skipCount` starts again at 0.
+
+Skips do not poll. Each one registers its next deadline with the monitor
+scheduler, and the worker stays idle between deadlines. A host can sleep
+between checks; a check that was due while it slept runs when the scheduler
+reconstructs it.
 
 The fingerprints from the last wake are stored in
-`executionState.monitor.changeSnapshot`.
+`executionState.monitor.changeSnapshot`, and the skip count in
+`executionState.monitor.skipCount`.
 
-Forge credentials come from the server environment:
+### Server configuration
 
 | Variable | Use |
 | --- | --- |
+| `PAPERCLIP_MONITOR_GITHUB_BASE_URL` | GitHub API origin. Default `https://api.github.com`. |
+| `PAPERCLIP_MONITOR_GITLAB_BASE_URL` | GitLab origin. Default `https://gitlab.com`. |
+| `PAPERCLIP_MONITOR_FORGEJO_BASE_URL` | Forgejo origin. No default: Forgejo targets fail, and so wake the agent, until it is set. |
 | `PAPERCLIP_MONITOR_GITHUB_TOKEN` | GitHub token, sent as `Authorization: Bearer` |
 | `PAPERCLIP_MONITOR_GITLAB_TOKEN` | GitLab token, sent as `PRIVATE-TOKEN` |
 | `PAPERCLIP_MONITOR_FORGEJO_TOKEN` | Forgejo token, sent as `Authorization: token` |
-| `PAPERCLIP_MONITOR_<FORGE>_BASE_URL` | The only origin that forge's token is sent to. Defaults to the public GitHub/GitLab URLs; Forgejo has no default, so set it to send the Forgejo token. |
 
-A target on any other origin, or with no token set, is read unauthenticated.
+A base URL must use `http` or `https` and must not contain credentials, a query
+or a fragment. A forge with no token set is read unauthenticated.

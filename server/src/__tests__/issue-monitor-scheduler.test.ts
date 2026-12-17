@@ -1,40 +1,28 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME, type MonitorTargetFingerprint } from "@paperclipai/shared";
+import { eq } from "drizzle-orm";
+import { beforeAll, expect, it, vi } from "vitest";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import {
-  costEvents,
   activityLog,
-  agentRuntimeState,
   agentWakeupRequests,
   agents,
   companies,
-  companySkills,
-  createDb,
-  documentRevisions,
-  documents,
-  environmentLeases,
-  heartbeatRunEvents,
   heartbeatRuns,
-  issueComments,
   issueRelations,
   issueRecoveryActions,
-  issueDocuments,
   issues,
-  workspaceRuntimeServices,
 } from "@paperclipai/db";
 import {
-  getEmbeddedPostgresTestSupport,
-  startEmbeddedPostgresTestDatabase,
-} from "./helpers/embedded-postgres.js";
+  describeIssueMonitorDatabase,
+  useIssueMonitorSchedulerDatabase,
+  type IssueMonitorTestDb,
+} from "./helpers/issue-monitor-scheduler-fixture.js";
 import { heartbeatService } from "../services/heartbeat.ts";
-import { monitorTargetKey } from "../services/heartbeat/issue-monitor-change-gate.ts";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resolveAndRetainRunTrustPreset } from "../services/run-trust-preset.js";
 
-import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 // These process fixtures do not consume skills. Keep the real scheduler,
 // execution lifecycle and selection snapshot, without a cold catalog expansion
 // competing with the monitor's existing three-second settlement assertion.
@@ -50,228 +38,14 @@ vi.mock("../services/company-skills.js", async importOriginal => {
     } };
   } };
 });
-const external = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSUE_MONITOR_TEST_DATABASE_URL");
-const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-if (!embeddedPostgresSupport.supported) {
-  console.warn(
-    `Skipping embedded Postgres issue monitor scheduler tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
-  );
-}
-
-describeEmbeddedPostgres("issue monitor scheduler", () => {
-  let db!: ReturnType<typeof createDb>;
-  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
-  const seededAgentIds = new Set<string>();
-
-  beforeAll(async () => {
-    if (!external) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-monitor-");
-    db = createDb(external ?? tempDb!.connectionString);
-  }, 20_000);
-
-  async function waitForHeartbeatIdle(timeoutMs = 3_000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const active = await db
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`);
-      if (active.length === 0) return;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    throw new Error("Timed out waiting for issue monitor heartbeat runs to settle");
-  }
-
-  async function heartbeatSideEffectFingerprint() {
-    const [active, events, activity, leases, runtimeServices] = await Promise.all([
-      db
-        .select({ count: sql<number>`count(*)` })
-        .from(heartbeatRuns)
-        .where(sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`),
-      db.select({ count: sql<number>`count(*)` }).from(heartbeatRunEvents),
-      db.select({ count: sql<number>`count(*)` }).from(activityLog),
-      db.select({ count: sql<number>`count(*)` }).from(environmentLeases),
-      db.select({ count: sql<number>`count(*)` }).from(workspaceRuntimeServices),
-    ]);
-
-    return [
-      active[0]?.count ?? 0,
-      events[0]?.count ?? 0,
-      activity[0]?.count ?? 0,
-      leases[0]?.count ?? 0,
-      runtimeServices[0]?.count ?? 0,
-    ].join(":");
-  }
-
-  async function waitForHeartbeatSideEffectsSettled(timeoutMs = 5_000, quietMs = 500) {
-    const deadline = Date.now() + timeoutMs;
-    let previous = "";
-    let stableSince = Date.now();
-    while (Date.now() < deadline) {
-      const current = await heartbeatSideEffectFingerprint();
-      const activeCount = Number(current.split(":")[0] ?? 0);
-      if (current !== previous || activeCount > 0) {
-        previous = current;
-        stableSince = Date.now();
-      } else if (Date.now() - stableSince >= quietMs) {
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    throw new Error("Timed out waiting for issue monitor heartbeat side effects to settle");
-  }
-
-  async function cleanupRows() {
-    await waitForHeartbeatSideEffectsSettled();
-    await db.delete(heartbeatRunEvents);
-    await db.delete(issueRecoveryActions);
-    await db.delete(issueComments);
-    await db.delete(documentRevisions);
-    await db.delete(issueDocuments);
-    await db.delete(documents);
-    await db.delete(activityLog);
-    await db.delete(environmentLeases);
-    await db.delete(workspaceRuntimeServices);
-    await db.delete(issues);
-    await db.delete(costEvents);
-    await db.delete(heartbeatRuns);
-    await db.delete(agentWakeupRequests);
-    await db.delete(agentRuntimeState);
-    await db.delete(agents);
-    await db.delete(companySkills);
-    await db.delete(companies);
-  }
-
-  afterEach(async () => {
-    // The no-op process fixtures deliberately leave no task disposition. The
-    // real lifecycle can now leave a bounded, scheduled repair after the
-    // monitor assertions. Cancel that remaining work only during teardown.
-    const heartbeat = heartbeatService(db);
-    await heartbeat.drainActiveRunExecutions();
-    const pending = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-      .where(sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`);
-    for (const run of pending) await heartbeat.cancelRun(run.id, "Monitor fixture teardown", { suppressImmediateRecovery: true });
-    await heartbeat.drainActiveRunExecutions();
-    seededAgentIds.clear();
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        await cleanupRows();
-        return;
-      } catch (error) {
-        lastError = error;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    }
-    throw lastError;
+describeIssueMonitorDatabase("issue monitor scheduler", () => {
+  const fixture = useIssueMonitorSchedulerDatabase();
+  const { seededAgentIds, seedFixture, waitForHeartbeatIdle } = fixture;
+  let db!: IssueMonitorTestDb;
+  beforeAll(() => {
+    db = fixture.db;
   });
-
-  afterAll(async () => {
-    await tempDb?.cleanup();
-  });
-
-  async function seedFixture(input?: {
-    agentStatus?: "active" | "paused";
-    issueStatus?: "in_progress" | "in_review";
-    monitorAttemptCount?: number;
-    monitor?: Record<string, unknown>;
-    monitorState?: Record<string, unknown>;
-  }) {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    const issueId = randomUUID();
-    const nextCheckAt = new Date("2026-04-11T12:30:00.000Z");
-    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
-
-    const monitorAttemptCount = input?.monitorAttemptCount ?? 0;
-    const monitor: Record<string, unknown> = {
-      nextCheckAt: nextCheckAt.toISOString(),
-      notes: "Check deploy",
-      scheduledBy: "assignee",
-      ...(input?.monitor ?? {}),
-    };
-
-    await db.insert(companies).values({
-      id: companyId,
-      name: "Paperclip",
-      issuePrefix,
-      requireBoardApprovalForNewAgents: false,
-      defaultResponsibleUserId: "responsible-user",
-    });
-
-    await db.insert(agents).values({
-      id: agentId,
-      companyId,
-      name: "Monitor Bot",
-      role: "engineer",
-      status: input?.agentStatus ?? "active",
-      adapterType: "process",
-      adapterConfig: {
-        command: process.execPath,
-        args: ["-e", ""],
-        cwd: process.cwd(),
-      },
-      runtimeConfig: {
-        heartbeat: {
-          enabled: false,
-          wakeOnDemand: true,
-        },
-      },
-      permissions: {},
-    });
-    seededAgentIds.add(agentId);
-
-    await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      title: "Watch external deploy",
-      status: input?.issueStatus ?? "in_progress",
-      priority: "medium",
-      assigneeAgentId: agentId,
-      issueNumber: 1,
-      identifier: `${issuePrefix}-1`,
-      executionPolicy: {
-        mode: "normal",
-        commentRequired: true,
-        stages: [],
-        monitor,
-      },
-      executionState: {
-        status: "idle",
-        currentStageId: null,
-        currentStageIndex: null,
-        currentStageType: null,
-        currentParticipant: null,
-        returnAssignee: null,
-        completedStageIds: [],
-        lastDecisionId: null,
-        lastDecisionOutcome: null,
-        monitor: {
-          status: "scheduled",
-          nextCheckAt: nextCheckAt.toISOString(),
-          lastTriggeredAt: null,
-          attemptCount: monitorAttemptCount,
-          notes: "Check deploy",
-          scheduledBy: "assignee",
-          serviceName: typeof monitor.serviceName === "string" ? monitor.serviceName : null,
-          externalRef: typeof monitor.externalRef === "string" ? monitor.externalRef : null,
-          timeoutAt: typeof monitor.timeoutAt === "string" ? monitor.timeoutAt : null,
-          maxAttempts: typeof monitor.maxAttempts === "number" ? monitor.maxAttempts : null,
-          recoveryPolicy: typeof monitor.recoveryPolicy === "string" ? monitor.recoveryPolicy : null,
-          clearedAt: null,
-          clearReason: null,
-          ...(input?.monitorState ?? {}),
-        },
-      },
-      monitorNextCheckAt: nextCheckAt,
-      monitorAttemptCount,
-      monitorNotes: "Check deploy",
-      monitorScheduledBy: "assignee",
-    });
-
-    return { companyId, agentId, issueId, nextCheckAt };
-  }
 
   it("triggers due issue monitors once and clears the one-shot schedule", async () => {
     const { issueId, agentId } = await seedFixture();
@@ -707,108 +481,6 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue).toMatchObject({ status: "blocked", monitorNextCheckAt: nextCheckAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
-  });
-
-  describe("change gate", () => {
-    const target = { forge: "github", repo: "acme/app", pr: 7 } as const;
-    const fingerprint: MonitorTargetFingerprint = { head: "h1", state: "open", ci: "pending", reviews: 1, base: "b1" };
-    const tickAt = new Date("2026-04-11T12:31:00.000Z");
-
-    function provider(result: () => Promise<MonitorTargetFingerprint>) {
-      return { fingerprint: vi.fn(result) };
-    }
-
-    async function seedGatedFixture(changeSnapshot: Record<string, unknown> = { [monitorTargetKey(target)]: fingerprint }) {
-      return seedFixture({
-        monitorAttemptCount: 1,
-        monitor: { targets: [target] },
-        // The agent armed this check at 12:00 for 12:30: a 30 minute interval.
-        monitorState: { scheduledAt: "2026-04-11T12:00:00.000Z", lastTriggeredAt: "2026-04-11T11:00:00.000Z", changeSnapshot },
-      });
-    }
-
-    async function monitorActivity(issueId: string) {
-      return db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
-    }
-
-    it("skips an unchanged target without a run or an attempt and reschedules the next check", async () => {
-      const { issueId } = await seedGatedFixture();
-      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: provider(async () => fingerprint) });
-
-      const result = await heartbeat.tickIssueMonitors(tickAt);
-
-      expect(result).toMatchObject({ triggered: 0, skipped: 1 });
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      const nextCheckAt = "2026-04-11T13:01:00.000Z";
-      expect(issue).toMatchObject({ monitorAttemptCount: 1, monitorWakeRequestedAt: null });
-      expect(issue.monitorNextCheckAt?.toISOString()).toBe(nextCheckAt);
-      expect(normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor).toMatchObject({ nextCheckAt, targets: [target] });
-      expect(parseIssueExecutionState(issue.executionState)?.monitor).toMatchObject({
-        status: "scheduled", nextCheckAt, attemptCount: 1,
-        changeSnapshot: { [monitorTargetKey(target)]: fingerprint },
-      });
-      expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
-      expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
-      const activity = await monitorActivity(issueId);
-      expect(activity.map(row => row.action)).toEqual(["issue.monitor_skipped_unchanged"]);
-      expect(activity[0]!.details).toMatchObject({ reason: "unchanged", nextCheckAt: "2026-04-11T12:30:00.000Z",
-        rescheduledAt: nextCheckAt, attemptCount: 1, source: "scheduled" });
-    });
-
-    it("stores the fresh snapshot when a changed target wakes the agent", async () => {
-      const { issueId } = await seedGatedFixture();
-      const changed = { ...fingerprint, head: "h2" };
-      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: provider(async () => changed) });
-
-      expect(await heartbeat.tickIssueMonitors(tickAt)).toMatchObject({ triggered: 1, skipped: 0 });
-
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      expect(issue.monitorAttemptCount).toBe(2);
-      expect(parseIssueExecutionState(issue.executionState)?.monitor).toMatchObject({
-        status: "triggered", changeSnapshot: { [monitorTargetKey(target)]: changed },
-      });
-      const activity = await monitorActivity(issueId);
-      expect(activity.find(row => row.action === "issue.monitor_triggered")?.details).toMatchObject({ changeGate: "head_changed" });
-    });
-
-    it("wakes the agent when a forge call fails", async () => {
-      const { issueId, agentId } = await seedGatedFixture();
-      const heartbeat = heartbeatService(db, {
-        monitorFingerprintProvider: provider(async () => { throw new Error("GitHub returned HTTP 502"); }),
-      });
-
-      expect(await heartbeat.tickIssueMonitors(tickAt)).toMatchObject({ triggered: 1, skipped: 0 });
-
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      expect(issue.monitorAttemptCount).toBe(2);
-      expect(parseIssueExecutionState(issue.executionState)?.monitor?.changeSnapshot)
-        .toEqual({ [monitorTargetKey(target)]: fingerprint });
-      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
-      expect(wakes.map(wake => wake.reason)).toEqual(["issue_monitor_due"]);
-      const activity = await monitorActivity(issueId);
-      expect(activity.find(row => row.action === "issue.monitor_triggered")?.details)
-        .toMatchObject({ changeGate: "forge_error: GitHub returned HTTP 502" });
-    });
-
-    it("does not gate a human check-now request", async () => {
-      const { issueId } = await seedGatedFixture();
-      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: provider(async () => fingerprint) });
-
-      expect(await heartbeat.triggerIssueMonitor(issueId, { now: tickAt, actorType: "user", actorId: "local-board" }))
-        .toMatchObject({ outcome: "triggered" });
-    });
-
-    it("dispatches a monitor without targets as before, without reading any forge", async () => {
-      const { issueId } = await seedFixture();
-      const fingerprintProvider = provider(async () => fingerprint);
-      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: fingerprintProvider });
-
-      expect(await heartbeat.tickIssueMonitors(tickAt)).toMatchObject({ triggered: 1, skipped: 0 });
-
-      expect(fingerprintProvider.fingerprint).not.toHaveBeenCalled();
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      expect(parseIssueExecutionState(issue.executionState)?.monitor).not.toHaveProperty("changeSnapshot");
-    });
   });
 
   it("clears due monitors that cannot be dispatched and records a skip", async () => {

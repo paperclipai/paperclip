@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { IssueExecutionMonitorTarget, MonitorTargetFingerprint } from "@paperclipai/shared";
 import {
-  combineMonitorCiStates,
-  createForgeMonitorFingerprintProvider,
+  DEFAULT_MONITOR_RECHECK_INTERVAL_MS,
+  MAX_MONITOR_CONSECUTIVE_SKIPS,
   decideMonitorGate,
   monitorTargetKey,
+  nextUnchangedMonitorCheckAt,
+  prefetchMonitorTargetReads,
 } from "./issue-monitor-change-gate.js";
 
 const target: IssueExecutionMonitorTarget = { forge: "github", repo: "acme/app", pr: 7 };
@@ -20,6 +22,7 @@ function decide(current: Partial<MonitorTargetFingerprint>, overrides: Partial<P
     nextAttemptCount: 1,
     maxAttempts: null,
     timeoutAt: null,
+    skipCount: 0,
     now,
     ...overrides,
   });
@@ -66,7 +69,7 @@ describe("decideMonitorGate", () => {
     const failing = { ...fp, ci: "failure" as const };
     expect(decideMonitorGate({
       targets: [target], current: { [key]: failing }, previous: { [key]: failing },
-      nextAttemptCount: 1, maxAttempts: null, timeoutAt: null, now,
+      nextAttemptCount: 1, maxAttempts: null, timeoutAt: null, skipCount: 0, now,
     })).toEqual({ action: "wake", reason: "ci_failing" });
   });
 
@@ -78,78 +81,115 @@ describe("decideMonitorGate", () => {
     const pending = { ...fp, ci: "pending" as const };
     expect(decideMonitorGate({
       targets: [target], current: { [key]: { ...pending, base: "b2" } }, previous: { [key]: pending },
-      nextAttemptCount: 1, maxAttempts: null, timeoutAt: null, now,
+      nextAttemptCount: 1, maxAttempts: null, timeoutAt: null, skipCount: 0, now,
+    })).toEqual({ action: "skip", reason: "unchanged" });
+  });
+
+  it("wakes once the skip limit is reached", () => {
+    expect(decide({}, { skipCount: MAX_MONITOR_CONSECUTIVE_SKIPS - 1 })).toEqual({ action: "skip", reason: "unchanged" });
+    expect(decide({}, { skipCount: MAX_MONITOR_CONSECUTIVE_SKIPS })).toEqual({ action: "wake", reason: "skip_limit" });
+  });
+
+  it("wakes instead of skipping when every target is merged or closed", () => {
+    const merged = { ...fp, state: "merged" as const };
+    expect(decideMonitorGate({
+      targets: [target], current: { [key]: merged }, previous: { [key]: merged },
+      nextAttemptCount: 1, maxAttempts: null, timeoutAt: null, skipCount: 0, now,
+    })).toEqual({ action: "wake", reason: "targets_closed" });
+  });
+
+  it("keeps skipping while one target is still open and unchanged", () => {
+    const other: IssueExecutionMonitorTarget = { forge: "github", repo: "acme/app", pr: 8 };
+    const merged = { ...fp, state: "merged" as const };
+    const snapshot = { [key]: merged, [monitorTargetKey(other)]: fp };
+    expect(decideMonitorGate({
+      targets: [target, other], current: snapshot, previous: snapshot,
+      nextAttemptCount: 1, maxAttempts: null, timeoutAt: null, skipCount: 0, now,
     })).toEqual({ action: "skip", reason: "unchanged" });
   });
 });
 
-describe("combineMonitorCiStates", () => {
-  it("combines check states with the ported rule", () => {
-    expect(combineMonitorCiStates([])).toBe("none");
-    expect(combineMonitorCiStates(["success", "timed_out", "pending"])).toBe("failure");
-    expect(combineMonitorCiStates(["success", null])).toBe("pending");
-    expect(combineMonitorCiStates(["success", "in_progress"])).toBe("pending");
-    expect(combineMonitorCiStates(["success", "neutral"])).toBe("success");
+describe("nextUnchangedMonitorCheckAt", () => {
+  const minutes = (count: number) => count * 60_000;
+  const at = (offsetMs: number) => new Date(now.getTime() + offsetMs);
+
+  it("doubles the armed interval", () => {
+    expect(nextUnchangedMonitorCheckAt({
+      now, nextCheckAt: now, scheduledAt: at(-minutes(10)), lastTriggeredAt: null, timeoutAt: null,
+    })).toEqual(at(minutes(20)));
+  });
+
+  it("stops doubling at one hour", () => {
+    expect(nextUnchangedMonitorCheckAt({
+      now, nextCheckAt: now, scheduledAt: at(-minutes(40)), lastTriggeredAt: null, timeoutAt: null,
+    })).toEqual(at(minutes(60)));
+  });
+
+  it("keeps an armed interval longer than one hour", () => {
+    expect(nextUnchangedMonitorCheckAt({
+      now, nextCheckAt: now, scheduledAt: at(-minutes(180)), lastTriggeredAt: null, timeoutAt: null,
+    })).toEqual(at(minutes(180)));
+  });
+
+  it("falls back to the last trigger when the check has no scheduledAt", () => {
+    expect(nextUnchangedMonitorCheckAt({
+      now, nextCheckAt: now, scheduledAt: null, lastTriggeredAt: at(-minutes(5)), timeoutAt: null,
+    })).toEqual(at(minutes(10)));
+  });
+
+  it("uses the 15 minute default when there is no anchor", () => {
+    expect(nextUnchangedMonitorCheckAt({
+      now, nextCheckAt: now, scheduledAt: null, lastTriggeredAt: null, timeoutAt: null,
+    })).toEqual(at(DEFAULT_MONITOR_RECHECK_INTERVAL_MS * 2));
+  });
+
+  it("clamps a very short interval to one minute before doubling", () => {
+    expect(nextUnchangedMonitorCheckAt({
+      now, nextCheckAt: now, scheduledAt: at(-5_000), lastTriggeredAt: null, timeoutAt: null,
+    })).toEqual(at(minutes(2)));
+  });
+
+  it("caps the next check at timeoutAt", () => {
+    expect(nextUnchangedMonitorCheckAt({
+      now, nextCheckAt: now, scheduledAt: at(-minutes(30)), lastTriggeredAt: null, timeoutAt: at(minutes(7)),
+    })).toEqual(at(minutes(7)));
   });
 });
 
-describe("createForgeMonitorFingerprintProvider", () => {
-  function fakeFetch(routes: Record<string, unknown>, seen: Array<{ url: string; headers: Record<string, string> }> = []) {
-    return async (url: string, init: { headers: Record<string, string> }) => {
-      seen.push({ url, headers: init.headers });
-      if (!(url in routes)) return { ok: false, status: 404, json: async () => ({}) };
-      return { ok: true, status: 200, json: async () => routes[url] };
+describe("prefetchMonitorTargetReads", () => {
+  it("reads at most the given number of monitors at once", async () => {
+    let active = 0;
+    let peak = 0;
+    const provider = {
+      fingerprint: vi.fn(async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active -= 1;
+        return fp;
+      }),
     };
-  }
-
-  it("fingerprints a Forgejo pull request", async () => {
-    const seen: Array<{ url: string; headers: Record<string, string> }> = [];
-    const api = "https://forge.example/api/v1/repos/acme/app";
-    const provider = createForgeMonitorFingerprintProvider({
-      PAPERCLIP_MONITOR_FORGEJO_TOKEN: "fj", PAPERCLIP_MONITOR_FORGEJO_BASE_URL: "https://forge.example",
-    }, fakeFetch({
-      [`${api}/pulls/5`]: { head: { sha: "h" }, base: { ref: "main" }, state: "closed", merged: true, comments: 2 },
-      [`${api}/commits/h/status`]: { statuses: [{ status: "success" }, { status: "pending" }] },
-      [`${api}/pulls/5/reviews`]: [{}, {}, {}],
-      [`${api}/branches/main`]: { commit: { id: "b" } },
-    }, seen));
-    await expect(provider.fingerprint({ forge: "forgejo", repo: "acme/app", pr: 5, baseUrl: "https://forge.example" }))
-      .resolves.toEqual({ head: "h", state: "merged", ci: "pending", reviews: 5, base: "b" });
-    expect(seen[0]!.headers.Authorization).toBe("token fj");
+    const rows = Array.from({ length: 6 }, (_, index) => ({ id: `issue-${index}`, targets: [target] }));
+    const reads = prefetchMonitorTargetReads(provider, rows, { concurrency: 2 });
+    const results = await Promise.all([...reads.values()].map((entry) => entry.read));
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect(peak).toBe(2);
   });
 
-  it("fingerprints a GitHub pull request", async () => {
-    const api = "https://api.github.com/repos/acme/app";
-    const provider = createForgeMonitorFingerprintProvider({ PAPERCLIP_MONITOR_GITHUB_TOKEN: "gh" }, fakeFetch({
-      [`${api}/pulls/7`]: { head: { sha: "h" }, base: { ref: "main" }, state: "open", merged: false, comments: 1, review_comments: 2 },
-      [`${api}/commits/h/check-runs?per_page=100`]: { check_runs: [
-        { status: "completed", conclusion: "success" },
-        { status: "completed", conclusion: "skipped" },
-        { status: "completed", conclusion: "failure" },
-      ] },
-      [`${api}/pulls/7/reviews?per_page=100`]: [{}],
-      [`${api}/branches/main`]: { commit: { sha: "b" } },
-    }));
-    await expect(provider.fingerprint(target))
-      .resolves.toEqual({ head: "h", state: "open", ci: "failure", reviews: 4, base: "b" });
+  it("does not read monitors without targets", () => {
+    const provider = { fingerprint: vi.fn(async () => fp) };
+    expect(prefetchMonitorTargetReads(provider, [{ id: "plain", targets: [] }]).size).toBe(0);
+    expect(provider.fingerprint).not.toHaveBeenCalled();
   });
 
-  it("fingerprints a GitLab merge request", async () => {
-    const api = "https://gitlab.com/api/v4/projects/group%2Fsub%2Fapp";
-    const provider = createForgeMonitorFingerprintProvider({}, fakeFetch({
-      [`${api}/merge_requests/9`]: { sha: "h", state: "opened", target_branch: "release/1", user_notes_count: 4,
-        head_pipeline: { status: "running" } },
-      [`${api}/repository/branches/release%2F1`]: { commit: { id: "b" } },
-    }));
-    await expect(provider.fingerprint({ forge: "gitlab", repo: "group/sub/app", pr: 9 }))
-      .resolves.toEqual({ head: "h", state: "open", ci: "pending", reviews: 4, base: "b" });
-  });
-
-  it("only sends a forge token to that forge's configured base URL", async () => {
-    const seen: Array<{ url: string; headers: Record<string, string> }> = [];
-    const provider = createForgeMonitorFingerprintProvider({ PAPERCLIP_MONITOR_FORGEJO_TOKEN: "fj" }, fakeFetch({}, seen));
-    await expect(provider.fingerprint({ forge: "forgejo", repo: "acme/app", pr: 5, baseUrl: "https://elsewhere.example" }))
-      .rejects.toThrow(/404/);
-    expect(seen[0]!.headers.Authorization).toBeUndefined();
+  it("fails a forge read that outlasts the read stage, so the monitor wakes", async () => {
+    const provider = { fingerprint: vi.fn(() => new Promise<MonitorTargetFingerprint>(() => undefined)) };
+    const reads = prefetchMonitorTargetReads(provider, [
+      { id: "slow", targets: [target] },
+      { id: "queued", targets: [target] },
+    ], { concurrency: 1, stageMs: 20 });
+    await expect(reads.get("slow")!.read).resolves.toMatchObject({ ok: false });
+    await expect(reads.get("queued")!.read).resolves.toMatchObject({ ok: false });
+    expect(provider.fingerprint).toHaveBeenCalledTimes(1);
   });
 });

@@ -114,17 +114,15 @@ function monitorMetadataFromState(state: IssueExecutionMonitorState | null | und
   };
 }
 
-/**
- * Change-gate fields carried between monitor states. They are only written
- * when present, so monitors without targets keep their existing shape.
- */
 function monitorChangeGateFields(
   changeSnapshot: IssueExecutionMonitorState["changeSnapshot"],
   scheduledAt?: string | null,
+  skipCount?: number | null,
 ) {
   return {
     ...(changeSnapshot ? { changeSnapshot } : {}),
     ...(scheduledAt ? { scheduledAt } : {}),
+    ...(skipCount ? { skipCount } : {}),
   };
 }
 
@@ -197,6 +195,7 @@ function derivePersistedMonitorState(input: {
       ...monitorChangeGateFields(
         fromState?.changeSnapshot,
         fromState?.status === "scheduled" ? fromState.scheduledAt : null,
+        fromState?.status === "scheduled" ? fromState.skipCount : null,
       ),
     };
   }
@@ -234,8 +233,6 @@ function buildScheduledMonitorState(
   previous: IssueExecutionMonitorState | null,
   monitor: IssueExecutionMonitorPolicy,
 ): IssueExecutionMonitorState {
-  // The gate reuses the agent's chosen interval after a skip, so record when
-  // this check was armed. Re-saving the same check keeps the original anchor.
   const sameCheck =
     previous?.status === "scheduled" &&
     previous.nextCheckAt != null &&
@@ -253,7 +250,7 @@ function buildScheduledMonitorState(
     ...monitorMetadataFromPolicy(monitor),
     clearedAt: null,
     clearReason: null,
-    ...monitorChangeGateFields(previous?.changeSnapshot, scheduledAt),
+    ...monitorChangeGateFields(previous?.changeSnapshot, scheduledAt, sameCheck ? previous?.skipCount : null),
   };
 }
 
@@ -424,14 +421,7 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
       timeoutAt: parsed.data.monitor.timeoutAt ?? null,
       maxAttempts: parsed.data.monitor.maxAttempts ?? null,
       recoveryPolicy: parsed.data.monitor.recoveryPolicy ?? null,
-      ...(parsed.data.monitor.targets?.length
-        ? {
-          targets: parsed.data.monitor.targets.map((target) => ({
-            ...target,
-            ...(target.baseUrl ? { baseUrl: target.baseUrl.replace(/\/+$/, "") } : {}),
-          })),
-        }
-        : {}),
+      ...(parsed.data.monitor.targets?.length ? { targets: parsed.data.monitor.targets } : {}),
     }
     : null;
 
@@ -1290,7 +1280,6 @@ export function buildIssueMonitorTriggeredPatch(input: {
   issue: IssueLike;
   policy: IssueExecutionPolicy | null;
   triggeredAt: Date;
-  /** Fresh change-gate fingerprints to store for the run this trigger starts. */
   changeSnapshot?: IssueExecutionMonitorState["changeSnapshot"];
 }) {
   const existingState = parseIssueExecutionState(input.issue.executionState);

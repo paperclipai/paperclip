@@ -72,6 +72,7 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
     const queue = createHeartbeatQueue(db, deps);
     const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as typeof heartbeatRuns.$inferSelect);
     const scheduling = createHeartbeatScheduling(db, {
+      monitorFingerprintProvider: { fingerprint: async () => { throw new Error("Unexpected forge read"); } },
       getRun: deps.getRun, getAgent: deps.getAgent, getWorktreeExecutionCutoff: deps.getWorktreeExecutionCutoff,
       getSchedulingSuppression: deps.getSchedulingSuppression, toAgentOrgRow: preparation.toAgentOrgRow,
       groupAgentOrgRowsByCompany: preparation.groupAgentOrgRowsByCompany, issuesSvc: issueService(db),

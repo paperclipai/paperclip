@@ -22,6 +22,20 @@ export const setTaskMonitorInputSchema = {
         timeoutAt: { type: ["string", "null"], description: "Optional deadline later than nextCheckAt." },
         maxAttempts: { type: ["integer", "null"], minimum: 1, maximum: 100, description: "Optional cumulative attempt limit for this task's monitor." },
         recoveryPolicy: { type: ["string", "null"], enum: ["wake_owner", "create_recovery_issue", "escalate_to_board", null] },
+        targets: {
+          type: "array",
+          description: "Optional PRs this check waits on; an unchanged check is skipped.",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["forge", "repo", "pr"],
+            properties: {
+              forge: { type: "string", enum: ["forgejo", "github", "gitlab"] },
+              repo: { type: "string", pattern: "^[\\w.-]+(/[\\w.-]+)+$" },
+              pr: { type: "integer", minimum: 1 },
+            },
+          },
+        },
       },
     },
   },

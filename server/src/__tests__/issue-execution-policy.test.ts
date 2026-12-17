@@ -185,7 +185,7 @@ describe("monitor change-gate targets", () => {
 
   it("keeps valid targets through normalization", () => {
     const targets = [
-      { forge: "forgejo", repo: "owner/name", pr: 123, baseUrl: "https://forge.example" },
+      { forge: "forgejo", repo: "owner/name", pr: 123 },
       { forge: "gitlab", repo: "group/sub/project", pr: 4 },
     ];
     expect(normalizeIssueExecutionPolicy({ monitor: { ...monitor, targets } })?.monitor?.targets).toEqual(targets);
@@ -193,11 +193,11 @@ describe("monitor change-gate targets", () => {
 
   it.each([
     ["an unknown forge", { forge: "bitbucket", repo: "a/b", pr: 1 }],
-    ["a Forgejo target without baseUrl", { forge: "forgejo", repo: "a/b", pr: 1 }],
+    ["a target that names its own host", { forge: "forgejo", repo: "a/b", pr: 1, baseUrl: "http://127.0.0.1:8080/admin?x=" }],
     ["a repo without an owner", { forge: "github", repo: "name", pr: 1 }],
     ["a dot-segment repo", { forge: "github", repo: "a/..", pr: 1 }],
     ["a non-positive pr", { forge: "github", repo: "a/b", pr: 0 }],
-    ["a non-http baseUrl", { forge: "gitlab", repo: "a/b", pr: 1, baseUrl: "file:///etc" }],
+    ["a query in the repo", { forge: "github", repo: "a/b?x=1", pr: 1 }],
   ])("rejects %s", (_label, target) => {
     expect(() => normalizeIssueExecutionPolicy({ monitor: { ...monitor, targets: [target] } })).toThrow();
   });
@@ -1940,7 +1940,7 @@ describe("issue execution policy transitions", () => {
     });
 
     it("keeps the change-gate snapshot when the agent re-arms a monitor with targets", () => {
-      const changeSnapshot = { "github|https://api.github.com|acme/app|7": {
+      const changeSnapshot = { "github|acme/app|7": {
         head: "h", state: "open" as const, ci: "pending" as const, reviews: 0, base: "b" } };
       const policy = normalizeIssueExecutionPolicy({
         monitor: { nextCheckAt: "2026-04-11T13:00:00.000Z", targets: [{ forge: "github", repo: "acme/app", pr: 7 }] },
@@ -1970,6 +1970,39 @@ describe("issue execution policy transitions", () => {
       const monitorState = (result.patch.executionState as IssueExecutionState).monitor!;
       expect(monitorState).toMatchObject({ status: "scheduled", attemptCount: 1, changeSnapshot });
       expect(Date.parse(monitorState.scheduledAt!)).not.toBeNaN();
+    });
+
+    it("resets the skip count when the agent arms a new check", () => {
+      const target = { forge: "github", repo: "acme/app", pr: 7 };
+      const policy = normalizeIssueExecutionPolicy({
+        monitor: { nextCheckAt: "2026-04-11T15:00:00.000Z", targets: [target] },
+      })!;
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: { ...policy, monitor: { ...policy.monitor!, nextCheckAt: "2026-04-11T14:00:00.000Z" } },
+          executionState: {
+            status: "idle", currentStageId: null, currentStageIndex: null, currentStageType: null,
+            currentParticipant: null, returnAssignee: null, completedStageIds: [], lastDecisionId: null,
+            lastDecisionOutcome: null,
+            monitor: { status: "scheduled", nextCheckAt: "2026-04-11T14:00:00.000Z", lastTriggeredAt: null,
+              attemptCount: 1, notes: null, scheduledBy: "assignee", clearedAt: null, clearReason: null,
+              scheduledAt: "2026-04-11T13:00:00.000Z", skipCount: 5 },
+          },
+          monitorAttemptCount: 1,
+          monitorLastTriggeredAt: null,
+        },
+        policy,
+        previousPolicy: null,
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        monitorExplicitlyUpdated: true,
+      });
+      const monitorState = (result.patch.executionState as IssueExecutionState).monitor!;
+      expect(monitorState).toMatchObject({ status: "scheduled", nextCheckAt: "2026-04-11T15:00:00.000Z" });
+      expect(monitorState).not.toHaveProperty("skipCount");
     });
 
     it("auto-clears a scheduled monitor when the issue moves to done", () => {
