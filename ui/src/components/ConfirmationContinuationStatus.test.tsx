@@ -109,3 +109,11 @@ it("shows status for confirmations that wake the assignee on acceptance", () => 
     </QueryClientProvider>,
   )).toContain(notice);
 });
+
+it.each([
+  ["timed_out", "Response received · run timed out"],
+  ["interrupted", "Response received · run interrupted"],
+])("keeps an ended label when the continuation run is %s", (status, text) => {
+  expect(confirmationContinuation({ ...input, runs: [{ ...run, status }], liveRuns: [] }).get(card.id)).toBe(text);
+  expect(confirmationContinuation({ ...input, runs: [{ ...run, status }] })).toEqual(new Map());
+});

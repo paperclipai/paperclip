@@ -39,6 +39,8 @@ export function confirmationContinuation(input: {
     else if (run.status === "succeeded") text = "Response received · run completed";
     else if (run.status === "failed") text = "Response received · run failed";
     else if (run.status === "cancelled") text = "Response received · run cancelled";
+    else if (run.status === "timed_out") text = "Response received · run timed out";
+    else if (run.status === "interrupted") text = "Response received · run interrupted";
     else continue;
     status.set(card.id, text);
   }
