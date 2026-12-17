@@ -11,13 +11,27 @@ export const AI_PROVIDER_PLUGIN_HARNESSES = [
 ] as const;
 export type AiProviderPluginHarness = (typeof AI_PROVIDER_PLUGIN_HARNESSES)[number];
 
+const aiProviderPluginLogoUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .regex(/^\/[a-zA-Z0-9._/-]+$/)
+  .refine((value) => !value.includes("..") && !value.startsWith("//"), {
+    message: "Logo URL must be a root-relative path without traversal.",
+  });
+
 export const aiProviderPluginDescriptorSchema = z.object({
   name: z.string().trim().min(1).max(100),
   description: z.string().trim().min(1).max(500),
   protocol: z.enum(AI_PROVIDER_PLUGIN_PROTOCOLS),
-  logoUrl: z.string().trim().min(1).max(256).regex(/^\/[a-zA-Z0-9._/-]+$/).optional(),
+  logoUrl: aiProviderPluginLogoUrlSchema.optional(),
+  darkLogoUrl: aiProviderPluginLogoUrlSchema.optional(),
   harnesses: z.array(z.enum(AI_PROVIDER_PLUGIN_HARNESSES)).min(1).max(8).optional(),
-}).strict();
+}).strict().refine((value) => !value.darkLogoUrl || Boolean(value.logoUrl), {
+  message: "logoUrl is required when darkLogoUrl is set.",
+  path: ["darkLogoUrl"],
+});
 export type AiProviderPluginDescriptor = z.infer<typeof aiProviderPluginDescriptorSchema>;
 
 export const aiProviderCatalogModelSchema = z.object({
@@ -69,6 +83,8 @@ export interface AiProviderPluginSummary {
   name: string;
   description: string;
   protocol: AiProviderPluginProtocol;
+  logoUrl?: string;
+  darkLogoUrl?: string;
   harnesses?: AiProviderPluginHarness[];
   available: boolean;
   reason?: string;
@@ -92,7 +108,10 @@ export function aiProviderPluginAppDefinition(
     name: descriptor.name,
     description: descriptor.description,
     categories: ["ai"],
-    branding: { logoUrl: descriptor.logoUrl ?? "/brands/apps/api-key-generic.svg" },
+    branding: {
+      logoUrl: descriptor.logoUrl ?? "/brands/apps/api-key-generic.svg",
+      ...(descriptor.darkLogoUrl ? { darkLogoUrl: descriptor.darkLogoUrl } : {}),
+    },
     urlPatterns: [],
     aiProvider: { pluginKey, protocol: descriptor.protocol },
     availability,

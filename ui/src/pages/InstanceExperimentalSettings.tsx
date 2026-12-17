@@ -250,6 +250,8 @@ export function InstanceExperimentalSettings() {
   const statusCardsBlockedByManagedSummaries = summariesManaged && !enableSummaries;
   const summariesRequiredByManagedStatusCards = statusCardsManaged && enableStatusCards;
   const enableDecisions = experimentalQuery.data?.enableDecisions === true;
+  const enableInteractiveDecisionViews =
+    experimentalQuery.data?.enableInteractiveDecisionViews === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
@@ -261,6 +263,7 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableFirstTaskPlanProposal === true;
   const enableCloudTrialInference =
     experimentalQuery.data?.enableCloudTrialInference === true;
+  const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
   const enableSmokeLab = experimentalQuery.data?.enableSmokeLab === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
   const isVisible = (key: InstanceFeatureKey) => !hiddenSettings.has(experimentalSettingKey(key));
@@ -378,6 +381,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableCloudTrialInference"
           managed={managedKeys.enableCloudTrialInference}
           ariaLabel="Toggle Cloud starter inference experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Code Mode"
+          description="Expose the sandboxed run_paperclip_script tool to Paperclip Runner agents so they can compose multiple Paperclip and connector tool calls, filter payloads, and reduce results in a single JavaScript step."
+          footnote="Turning this off hides run_paperclip_script from agent tool definitions and refuses new script executions."
+          checked={enableCodeMode}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableCodeMode: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableCodeMode"
+          managed={managedKeys.enableCodeMode}
+          ariaLabel="Toggle Code Mode experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -652,6 +667,20 @@ export function InstanceExperimentalSettings() {
           settingKey="enableSimplifiedEnglishInteractions"
           managed={managedKeys.enableSimplifiedEnglishInteractions}
           ariaLabel="Toggle simplified english interactions experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Interactive Decision Views"
+          description="Allow agents to attach sandboxed interactive HTML/JS review and decision surfaces (request_decision_view) to task decisions. Agents only receive the decision view tool when enabled."
+          footnote="Turning this off hides the tool and blocks new decision views while keeping existing cards readable and resolvable."
+          checked={enableInteractiveDecisionViews}
+          onCheckedChange={(checked) =>
+            toggleMutation.mutate({ enableInteractiveDecisionViews: checked })
+          }
+          disabled={toggleMutation.isPending}
+          settingKey="enableInteractiveDecisionViews"
+          managed={managedKeys.enableInteractiveDecisionViews}
+          ariaLabel="Toggle interactive decision views experimental setting"
         />
 
         <ExperimentalToggleCard

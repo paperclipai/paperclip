@@ -307,6 +307,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
+      enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,
+      enableCodeMode: parsed.data.enableCodeMode ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -370,6 +372,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableOwnerInstanceAdmin: false,
     enableSandboxDuplexBridge: false,
     enableMcpTasks: false,
+    enableInteractiveDecisionViews: false,
+    enableCodeMode: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,

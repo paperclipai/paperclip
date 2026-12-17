@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { environmentTaskOperationSchema, environmentTaskResultSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult, type PluginEnvironmentTaskCredential } from "@paperclipai/plugin-sdk";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
-import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
+import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, acpxProfileSupportsHostParking, runnerHarnessSupportsHostParking, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type AcpxHostParkingProfileInput, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
   type DurablePrpControlPlane, type RunnerExecutionDriver, type RunnerReleaseResumeOutcome, type RunnerLaunchPreparer, type DurableRecoveryIdentity, type PrpEvent,
 } from "../../vendor/paperclip-runner/index.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
@@ -101,6 +101,16 @@ export async function verifyPluginRunnerTaskReattachment(
   }
 }
 
+export function pluginRunnerHarnessSupportsReleaseResume(
+  harness: string,
+  acpxProfile?: AcpxHostParkingProfileInput | null,
+): boolean {
+  if (acpxProfile !== undefined) {
+    return acpxProfileSupportsHostParking(harness, acpxProfile);
+  }
+  return runnerHarnessSupportsHostParking(harness);
+}
+
 /** Adapts a lease-bound task provider to the existing native process owner.
  * No provider pid is treated as a local pid. Only executionStopped settles it.
  */
@@ -110,6 +120,7 @@ export function createPluginRunnerTaskOwner(input: {
   task: (operation: unknown, options?: { expectedTaskId?: string }) => Promise<unknown>;
   projectIds: readonly string[];
   harness: string;
+  acpxProfile?: AcpxHostParkingProfileInput | null;
   projectAuthCheckVersion?: 1;
   resumeFrom?: string;
   priorIdentity?: DurableRecoveryIdentity;
@@ -593,9 +604,14 @@ export function createPluginRunnerTaskOwner(input: {
     },
     signal: async () => { stopRequested = true; await stopAndConfirm(); return true; },
   };
+  const supportsReleaseResume = () =>
+    input.releaseResumeVersion === 1 &&
+    input.warmTaskVersion === 1 &&
+    Boolean(input.accountIdentity) &&
+    pluginRunnerHarnessSupportsReleaseResume(input.harness, input.acpxProfile);
   const driver: RunnerExecutionDriver = {
     get releaseResume() {
-      if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) return undefined;
+      if (!supportsReleaseResume()) return undefined;
       return {
         releasedSource: input.releasedSource,
         releasedSourceRunner: input.releasedSourceRunner,
@@ -666,7 +682,7 @@ export function createPluginRunnerTaskOwner(input: {
   };
   const requireReleaseResume = () => {
     if (released || stopRequested || detached) throw new Error("Plugin Runner lifecycle operation cancelled");
-    if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) {
+    if (!supportsReleaseResume()) {
       throw new Error("Plugin Runner release/resume unavailable");
     }
   };

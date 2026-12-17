@@ -1,6 +1,6 @@
 {
-  "id": "8426ecd4-e005-47fc-9c3d-ffadb950d041",
-  "prevId": "926b33da-5c88-4689-a0a4-58bf8674619d",
+  "id": "e0561cf1-87ad-4085-9782-44d57033ad2e",
+  "prevId": "4e227cf7-6e48-4d32-bb50-a4a5b351cb66",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1711,6 +1711,40 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"action\" = 'attention.transferred'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_log_company_source_issue_created_idx": {
+          "name": "activity_log_company_source_issue_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"details\" ->> 'sourceIssueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"activity_log\".\"details\" ->> 'sourceIssueId') IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
