@@ -788,6 +788,14 @@ function TaskSidePanelForScope({
     if (viewer.state || viewer.browse) viewer.close();
   }
 
+  function openConversationAttachment({ id }: TaskPanelFileSource, attachmentId: string, title: string) {
+    markInteracted();
+    const tab = taskPanelAttachmentTab(attachmentId, title, id);
+    controller.openTab(tab);
+    controller.updateTab(tab.id, { payload: tab.payload });
+    if (viewer.state || viewer.browse) viewer.close();
+  }
+
   function openConversationFolder({ id, companyId }: TaskPanelFileSource, folder: FileViewerFolderState) {
     markInteracted();
     const tab = taskPanelFilesTab(folder, { id, companyId });
@@ -984,6 +992,7 @@ function TaskSidePanelForScope({
         onResponse={onConversationResponse}
         onOpenFile={fileTabsEnabled ? file => openConversationFile(conversation.issue, file) : undefined}
         onOpenFolder={fileTabsEnabled ? folder => openConversationFolder(conversation.issue, folder) : undefined}
+        onOpenTextAttachment={(attachmentId, title) => openConversationAttachment(conversation.issue, attachmentId, title)}
       />
     ) : null;
   } else if (activeTab.payload.kind === "plugin-panel") {
@@ -1063,7 +1072,7 @@ function TaskSidePanelForScope({
       </div>
     ) : documentBody;
   } else if (activeTab.payload.kind === "attachment") {
-    content = <TaskAttachmentPanel key={activeTab.payload.attachmentId} issueId={issue.id} attachmentId={activeTab.payload.attachmentId} />;
+    content = <TaskAttachmentPanel key={activeTab.payload.attachmentId} issueId={activeTab.payload.attachmentIssueId ?? issue.id} attachmentId={activeTab.payload.attachmentId} />;
   } else if (activeTab.payload.kind === "skill") {
     content = <TaskSkillPanel companyId={issue.companyId} skillId={activeTab.payload.skillId} />;
   } else if (activeTab.payload.kind === "files-browser") {

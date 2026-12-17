@@ -43,7 +43,7 @@ export type TaskSidePanelTabPayload =
   | { kind: "subtasks" }
   | { kind: "artifacts" }
   | { kind: "agent-tasks" }
-  | { kind: "attachment"; attachmentId: string }
+  | { kind: "attachment"; attachmentId: string; attachmentIssueId?: string }
   | { kind: "skill"; skillId: string }
   | { kind: "issue-document"; documentKey: string; revisionId?: string; documentIssueId?: string }
   | {
@@ -110,7 +110,9 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
   if (kind === "artifacts") return { kind };
   if (kind === "agent-tasks") return { kind };
   if (kind === "attachment") {
-    return typeof input.attachmentId === "string" && input.attachmentId.length > 0 ? { kind, attachmentId: input.attachmentId } : null;
+    return typeof input.attachmentId === "string" && input.attachmentId.length > 0
+      ? { kind, attachmentId: input.attachmentId, ...(typeof input.attachmentIssueId === "string" && input.attachmentIssueId ? { attachmentIssueId: input.attachmentIssueId } : {}) }
+      : null;
   }
   if (kind === "skill") {
     return typeof input.skillId === "string" && input.skillId.length > 0 ? { kind, skillId: input.skillId } : null;
@@ -324,8 +326,9 @@ export function taskPanelWorkspaceFileTab(input: {
   };
 }
 
-export function taskPanelAttachmentTab(attachmentId: string, title: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
-  return { id: `attachment:${attachmentId}`, type: "attachment", label: title, closable: true, contentMode: "full-bleed", payload: { kind: "attachment", attachmentId } };
+/** `attachmentIssueId` names the task that owns the file when it is not the panel's own task. */
+export function taskPanelAttachmentTab(attachmentId: string, title: string, attachmentIssueId?: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  return { id: `attachment:${attachmentId}`, type: "attachment", label: title, closable: true, contentMode: "full-bleed", payload: { kind: "attachment", attachmentId, ...(attachmentIssueId ? { attachmentIssueId } : {}) } };
 }
 
 export function taskPanelBrowserTab(browserId: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
