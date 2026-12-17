@@ -231,8 +231,14 @@ describe("task navigation prefetch", () => {
       resetIssueChatBootstrapsForTest();
       return issue;
     }
-    /** A task opened before has some chat reads cached; they refresh one by one. */
-    const seenBefore = (client: QueryClient, ref: string) => client.setQueryData(queryKeys.issues.attachments(ref), []);
+    /** A task opened before has all five chat-history reads cached in-session; they refresh one by one. */
+    const seenBefore = (client: QueryClient, ref: string) => {
+      client.setQueryData(recentIssueActivityQueryKey(ref), [], { updatedAt: 1 });
+      client.setQueryData(recentIssueRunWindowQueryKey(ref), { runs: [], hasEarlierRuns: false }, { updatedAt: 1 });
+      client.setQueryData(queryKeys.issues.interactions(ref), [], { updatedAt: 1 });
+      client.setQueryData(queryKeys.issues.attachments(ref), [], { updatedAt: 1 });
+      client.setQueryData(queryKeys.issues.liveRuns(ref), [], { updatedAt: 1 });
+    };
 
     it("warms a task with no chat history cached in one bootstrap request", async () => {
       vi.clearAllMocks();
@@ -341,7 +347,8 @@ describe("task navigation prefetch", () => {
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const issue = { ...mockHistoryReads(), conversationAgentId: "agent-1" };
       const ref = issue.identifier!;
-      // A run watched earlier is still running, but has left the recent window.
+      // A task opened earlier has all five history keys cached, and a watched run left the recent window.
+      seenBefore(client, ref);
       client.setQueryData(recentIssueRunWindowQueryKey(ref), { runs: [run("run-0", "running")], hasEarlierRuns: false });
       client.getQueryCache().find({ queryKey: recentIssueRunWindowQueryKey(ref) })!.invalidate();
       vi.mocked(activityApi.runsByIdsForIssue).mockResolvedValue([run("run-2", "failed"), run("run-0", "succeeded")] as never);
@@ -349,6 +356,28 @@ describe("task navigation prefetch", () => {
         await prefetchIssueDetailForNavigation(client, ref, { issue, history: true });
         expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith(ref, ["run-0", "run-2", "run-1"], { signal: expect.any(AbortSignal) });
         expect(activityApi.runsForIssue).not.toHaveBeenCalled();
+      } finally { client.clear(); }
+    });
+
+    it("bootstraps a partially cached task in one request instead of fanning out per-key prefetch reads", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = mockHistoryReads();
+      const ref = issue.identifier!;
+      const recentComments = { comments: [], latestCommentId: null, oldestCommentId: null, hasMore: false };
+      // Only 1 of 5 history keys is cached (e.g. after classic-history mode).
+      client.setQueryData(recentIssueActivityQueryKey(ref), [{ id: "event-old" }], { updatedAt: 1 });
+      vi.mocked(issuesApi.chatBootstrap).mockResolvedValue({ items: [{
+        ref, issue, recentComments, commentInputFacts: [], recentActivity: [{ id: "event-1" }] as never,
+        recentRuns: [run("run-2", "failed"), run("run-1", "succeeded")] as never,
+        interactions: [], attachments: [], liveRuns: [], activeRun: null,
+      }] });
+      try {
+        await prefetchIssueDetailForNavigation(client, ref, { issue, history: true });
+        expect(issuesApi.chatBootstrap).toHaveBeenCalledWith(issue.companyId, [ref]);
+        expect(activityApi.recentRunsForIssue).not.toHaveBeenCalled();
+        expect(issuesApi.listInteractions).not.toHaveBeenCalled();
+        expect(heartbeatsApi.liveRunsForIssue).not.toHaveBeenCalled();
       } finally { client.clear(); }
     });
 

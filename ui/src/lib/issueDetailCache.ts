@@ -308,13 +308,15 @@ export function prefetchIssueDetailForNavigation(
   if (isCompleteIssueSnapshot(options?.issue)) {
     seedIssueDetailCache(queryClient, options.issue, { issueRef });
   }
-  // A task with none of its verified in-session chat history cached (including
-  // keys restored from localStorage saved reads) warms it in one bootstrap
-  // request; the core and recent-comments reads below share it. A task seen
-  // earlier in this session refreshes and reconciles its cached reads one by one.
-  const isUnverifiedOrMissing = (key: readonly unknown[]) =>
-    queryClient.getQueryData(key) === undefined || isRestoredSavedRead(queryClient, key);
-  const coldChat = !!options?.history && chatHistoryReadKeys(issueRef).every(isUnverifiedOrMissing);
+  // A task missing any verified in-session chat history read (including keys
+  // restored from localStorage saved reads) warms it in one bootstrap request;
+  // the core and recent-comments reads below share it. A task with all five
+  // history reads already cached in-session refreshes and reconciles them one by one.
+  const coldChat = !!options?.history && isColdIssueChat(queryClient, [
+    issueRef,
+    options?.issue?.id,
+    options?.issue?.identifier,
+  ]);
   const bootstrap = coldChat
     ? startIssueChatBootstrap(queryClient, options?.issue?.companyId, issueRef, [
         options?.issue?.id,
