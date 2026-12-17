@@ -14,6 +14,7 @@ const NOTE_WORDS = new Set((
   + "identity inactive incomplete ingestion ingress input interrupted invalid item journal large lease lifecycle limit lost malformed memory message missing mismatch model new "
   + "notification opencode operation outbox output owned owner park pending permission pipe poll preparation preserved process protocol provider read receipt reconciliation reconnect recovery refused rejected remains renewal replay request required reset response restart restored result revoked root run running runner runtime "
   + "saved scheduled secure sequence server session shutdown signal size socket source space start started startup state status stopped storage store stream suffix suspended suspension "
+  + "available commands compacted fingerprint non non-p0 only operator p0 pre prior reached reconciling reexecutable remain reserve semantic soft "
   + "task terminal terminated thread timed timeout tool transition transport turn unacknowledged unavailable unknown unreadable unsupported upgrade usage version warm websocket write"
 ).split(" "));
 /** A Runner note can quote a provider, so only words from the fixed list above leave it. Everything else becomes "*". */

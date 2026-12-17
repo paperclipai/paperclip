@@ -18,6 +18,7 @@ import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
 import { probePluginRunnerEnvironment } from "./plugin-runner-probe.js";
 import { logger } from "../../middleware/logger.js";
 
+const ingress = vi.hoisted(() => ({ onAuthority: null as ((authority: any) => void) | null, stop: [] as (() => void)[] }));
 // Provider ingress TLS/reconnect is tested separately. This fixture connects
 // the real PRP authority and Runner over loopback without a provider account.
 vi.mock("../../realtime/runner-prp-outbound.js", async importOriginal => {
@@ -25,6 +26,7 @@ vi.mock("../../realtime/runner-prp-outbound.js", async importOriginal => {
   return { ...actual, connectRunnerPrpIngress: ({ authority, endpoint, onStateChange }: any) => {
     const socket = new WebSocket(endpoint.websocketUrl.replace("wss:", "ws:"), { perMessageDeflate: false });
     const wire = new actual.WsJsonWireConnection(socket);
+    ingress.onAuthority?.(authority);
     const attachment = authority.attachWireConnection(wire);
     let closed = false, reconnecting: ReturnType<typeof setInterval> | undefined;
     const ready = new Promise<void>((resolve, reject) => {
@@ -35,6 +37,7 @@ vi.mock("../../realtime/runner-prp-outbound.js", async importOriginal => {
         if (!closed) reconnecting = setInterval(() => onStateChange?.("reconnecting"), 50); });
     });
     void ready.catch(() => {});
+    ingress.stop.push(() => clearInterval(reconnecting));
     return { ready, failure: new Promise(() => {}), close: async () => { closed = true; clearInterval(reconnecting); wire.close(); } };
   } };
 });
@@ -127,7 +130,7 @@ describe("plugin Runner setup", () => {
     expect(result).toMatchObject({ status: "fail", checks: [{ code: "runner_account_selection_required" }] });
     expect(task).not.toHaveBeenCalled();
   });
-  it.each(["wrong-model", "changed-policy", "resume", "crash", "runner-lost", "managed-account", "unsafe-project", "unsafe-installed-account"])("requires the actual Runner/provider hello through the task API (%s)", async mode => {
+  it.each(["wrong-model", "changed-policy", "resume", "crash", "lost-before-turn", "lost-during-turn-start", "lost-after-turn-start", "lost-while-closing", "managed-account", "unsafe-project", "unsafe-installed-account"])("requires the actual Runner/provider hello through the task API (%s)", async mode => {
     const root = await mkdtemp(join(tmpdir(), "plugin-probe-fixture-"));
     const workspace = join(root, "workspace");
     // Provider-selected locations share no prescribed runtime root or directory names.
@@ -139,7 +142,7 @@ describe("plugin Runner setup", () => {
     const runnerBinary = resolve("packages/paperclip-runner/runner/target/release/paperclip-runnerd");
     const fakeCodex = resolve("packages/paperclip-runner/runner/target/release/fake-codex-app-server");
     const codexCommand = join(root, "codex");
-    await writeFile(codexCommand, `#!/bin/sh\nexec '${fakeCodex.replace(/'/g, "'\\''")}' "$@" --state-file '${join(root, "fake-state.json")}' ${mode === "wrong-model" ? "--returned-model wrong-model" : mode === "runner-lost" ? "--linger-after-turn-start" : ""}\n`);
+    await writeFile(codexCommand, `#!/bin/sh\nexec '${fakeCodex.replace(/'/g, "'\\''")}' "$@" --state-file '${join(root, "fake-state.json")}' ${mode === "wrong-model" ? "--returned-model wrong-model" : mode.startsWith("lost-") && mode !== "lost-while-closing" ? "--linger-after-turn-start" : ""}\n`);
     await chmod(codexCommand, 0o700);
     const accountHome = join(root, "controller-account");
     await mkdir(accountHome, { recursive: true });
@@ -152,6 +155,26 @@ describe("plugin Runner setup", () => {
     let handle: ReturnType<typeof spawnRunner> | undefined;
     let stopped = false;
     let lostAt = 0;
+    let turnObserved: ReturnType<typeof setInterval> | undefined;
+    const loseRunner = () => { lostAt ||= Date.now(); handle!.child.kill("SIGKILL"); };
+    ingress.onAuthority = authority => {
+      const queue = authority.queueCommand.bind(authority);
+      const loseOn = mode === "lost-during-turn-start" ? ["turn.start"] : mode === "lost-while-closing" ? ["runner.drain", "runner.suspend"] : [];
+      authority.queueCommand = (type: string, ...rest: unknown[]) => {
+        // The Runner is gone before it can answer this command.
+        if (loseOn.includes(type)) loseRunner();
+        return queue(type, ...rest);
+      };
+      if (mode === "lost-after-turn-start") turnObserved = setInterval(() => {
+        // Core already has the answer to its turn start and the turn's first event.
+        const { commands, committedEvents } = authority.store.state;
+        if (!commands.some((command: any) => command.type === "turn.start" && command.status === "completed")
+          || !committedEvents.some((event: any) => event.eventType === "turn.started")) return;
+        clearInterval(turnObserved);
+        turnObserved = undefined;
+        setTimeout(loseRunner, 250);
+      }, 10);
+    };
     const task = async (operation: unknown): Promise<PluginEnvironmentTaskResult> => {
       const op = operation as PluginEnvironmentTaskOperation;
       operations.push(op);
@@ -227,6 +250,7 @@ describe("plugin Runner setup", () => {
             };
             connect();
           });
+          if (mode === "lost-before-turn") loseRunner();
           return { kind: "accepted", taskId: "task" };
         }
         case "connection": return { kind: "connection", taskId: "task", endpoint: {
@@ -299,13 +323,6 @@ describe("plugin Runner setup", () => {
         expect(operations.filter(op => op.kind === "submit")[1]).toMatchObject({ resumeFrom: "task" });
         return;
       }
-      // The Runner process dies while the model is still answering.
-      if (mode === "runner-lost") void (async () => {
-        const saved = () => readFile(join(resources.runner_state!, "codex-provider-state.json"), "utf8").then(JSON.parse, () => ({}));
-        while (!(await saved()).activeProviderTurnId) await new Promise(next => setTimeout(next, 20));
-        lostAt = Date.now();
-        handle!.child.kill("SIGKILL");
-      })();
       const result = await probePluginRunnerEnvironment({ companyId: "fixture", adapterType: "paperclip_runner",
         config: { provider: "codex", model: "gpt-6.1-sol", env: ["managed-account", "unsafe-project"].includes(mode)
             ? { OPENAI_API_KEY: "core-secret-not-transferred", CODEX_HOME: accountHome } : {},
@@ -328,8 +345,11 @@ describe("plugin Runner setup", () => {
         expect(handle).toBeUndefined();
         return;
       }
-      if (mode === "runner-lost") {
-        expect(result).toMatchObject({ status: "fail", checks: [{ code: "runner_hello_probe_interrupted", retryable: true }] });
+      if (mode.startsWith("lost-")) {
+        expect(lostAt).toBeGreaterThan(0);
+        // An account that already answered keeps its result.
+        expect(result).toMatchObject(mode === "lost-while-closing" ? { status: "pass" }
+          : { status: "fail", checks: [{ code: "runner_hello_probe_interrupted", retryable: true }] });
         expect(Date.now() - lostAt).toBeLessThan(5_000);
         expect(operations.some(op => op.kind === "complete")).toBe(true);
         return;
@@ -346,6 +366,9 @@ describe("plugin Runner setup", () => {
       expect(operations.some(op => op.kind === "stop")).toBe(true);
       expect(stopped).toBe(true);
       expect(operations.some(op => op.kind === "complete")).toBe(true);
-    } finally { handle?.child.kill("SIGTERM"); await handle?.completion; await rm(root, { recursive: true, force: true }); }
+    } finally {
+      ingress.onAuthority = null; clearInterval(turnObserved); for (const stop of ingress.stop.splice(0)) stop();
+      handle?.child.kill("SIGTERM"); await handle?.completion; await rm(root, { recursive: true, force: true });
+    }
   }, 65_000);
 });

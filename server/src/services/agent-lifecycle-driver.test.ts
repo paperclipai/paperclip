@@ -29,6 +29,9 @@ describe("agent verification whose test has not shut down yet", () => {
   it("keeps setting up when the test's Runner ended early", async () => {
     verify.mockRejectedValue(Object.assign(new Error("failed"), { code: "runner_hello_probe_interrupted" }));
     expect(await driver.runHost(agent)).toEqual({ pending: "runner_hello_probe_interrupted" });
+    const after = (pendingPasses: number) => driver.runHost({ ...agent, lifecycleOperation: { ...agent.lifecycleOperation!, pendingPasses } as never });
+    expect(await after(1)).toEqual({ pending: "runner_hello_probe_interrupted" });
+    expect(await after(2)).toEqual({ pending: "runner_hello_probe_interrupted", problem: "harness_test_interrupted" });
   });
 
   it("still reports every other failure at once", async () => {

@@ -1,15 +1,7 @@
-import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { NativeEnvironmentProbeInterruptedError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import type { AdapterEnvironmentCheck } from "@paperclipai/adapter-utils";
 
 export const RUNNER_PROBE_INTERRUPTED_CODE = "runner_hello_probe_interrupted";
-
-function runnerEndedEarly(error: unknown): boolean {
-  let current = error;
-  for (let depth = 0; depth < 8 && current instanceof Error; depth++, current = current.cause) {
-    if (current.message.startsWith("native_runner_process_exited")) return true;
-  }
-  return false;
-}
 
 export function setupProbeFailure(error: unknown): AdapterEnvironmentCheck {
   const failure = providerFailureFromError(error);
@@ -28,7 +20,7 @@ export function setupProbeFailure(error: unknown): AdapterEnvironmentCheck {
       level: "error", message: messages[category] };
   }
   // The Runner process itself ended during the test. That says nothing about the account.
-  if (runnerEndedEarly(error)) {
+  if (error instanceof NativeEnvironmentProbeInterruptedError) {
     return { code: RUNNER_PROBE_INTERRUPTED_CODE, level: "error", retryable: true,
       message: "The test stopped before it finished. Your account was not checked. Please try again." };
   }

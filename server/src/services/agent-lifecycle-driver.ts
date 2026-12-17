@@ -16,6 +16,8 @@ import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
 
+const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
+
 export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
   const { verify } = agentHarnessVerificationService(db, manager);
   const heartbeat = heartbeatService(db, { pluginWorkerManager: manager });
@@ -81,7 +83,10 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
           if (!pending) throw error;
           logger.warn({ agentId: agent.id, companyId: agent.companyId, attempts: agent.lifecycleOperation?.attempts, reason: pending },
             "agent verification continues because its last test did not finish");
-          return { pending };
+          const passes = (agent.lifecycleOperation as { pendingPasses?: unknown } | null)?.pendingPasses;
+          // One early end is a hiccup. A Runner that never gets through a test is something to show.
+          return pending === RUNNER_PROBE_INTERRUPTED_CODE && typeof passes === "number" && passes >= INTERRUPTED_TESTS_BEFORE_NOTICE - 1
+            ? { pending, problem: "harness_test_interrupted" } : { pending };
         }
       }
       if (["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)) {
