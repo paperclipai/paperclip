@@ -87,11 +87,17 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     expect(command.status).toBe(7);
     if (process.platform === "linux") {
       const parentScore = await fs.readFile("/proc/self/oom_score_adj", "utf8");
+      const probeEnv = { ...process.env };
+      delete probeEnv.BASH_ENV;
+      const expectedScore = execFileSync("bash", ["-c",
+        "{ printf '1000\\n' > /proc/self/oom_score_adj; } 2>/dev/null || true; cat /proc/self/oom_score_adj",
+      ], { env: probeEnv, encoding: "utf8" }).trim();
+      expect(await fs.readFile(hookEnv.child.BASH_ENV, "utf8")).toContain("/proc/self/oom_score_adj");
       for (const shellLevel of ["0", "1"]) {
         expect(execFileSync("bash", ["-c", "cat /proc/self/oom_score_adj"], {
           env: { ...process.env, ...hookEnv.child, SHLVL: shellLevel }, encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
-        }).trim()).toBe("1000");
+        }).trim()).toBe(expectedScore);
         expect(await fs.readFile("/proc/self/oom_score_adj", "utf8")).toBe(parentScore);
       }
     }
