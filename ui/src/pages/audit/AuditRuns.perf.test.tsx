@@ -371,7 +371,56 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     });
   });
 
-  it("does not poll in background when unfocused and guards Load more while runs are actively refetching", async () => {
+  it("polls while focused and stops polling when unfocused for both runs and routine runs", async () => {
+    vi.mocked(heartbeatsApi.list).mockResolvedValue([makeRun(0)]);
+    vi.mocked(routinesApi.listRuns).mockResolvedValue([makeRoutineRun(0, "Alpha")]);
+
+    vi.useFakeTimers();
+    try {
+      focusManager.setFocused(true);
+      const { unmount } = await renderAuditRuns();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(heartbeatsApi.list).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(heartbeatsApi.list).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        focusManager.setFocused(false);
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(heartbeatsApi.list).toHaveBeenCalledTimes(2);
+      await unmount();
+
+      focusManager.setFocused(true);
+      const routineRender = await renderAuditRuns({ routineId: "routine-1" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(routinesApi.listRuns).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(routinesApi.listRuns).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        focusManager.setFocused(false);
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(routinesApi.listRuns).toHaveBeenCalledTimes(2);
+      await routineRender.unmount();
+    } finally {
+      focusManager.setFocused(true);
+      vi.useRealTimers();
+    }
+  });
+
+  it("guards Load more while runs are actively refetching", async () => {
     const allRuns = Array.from({ length: 100 }, (_, idx) => makeRun(idx));
     let resolveRefetch: ((rows: HeartbeatRun[]) => void) | undefined;
     let callCount = 0;
@@ -398,18 +447,6 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       (runsQuery?.options as { refetchIntervalInBackground?: boolean } | undefined)
         ?.refetchIntervalInBackground,
     ).toBe(false);
-
-    vi.useFakeTimers();
-    try {
-      await act(async () => {
-        focusManager.setFocused(false);
-        await vi.advanceTimersByTimeAsync(16_000);
-      });
-      expect(heartbeatsApi.list).toHaveBeenCalledTimes(1);
-    } finally {
-      focusManager.setFocused(true);
-      vi.useRealTimers();
-    }
 
     const findLoadMore = () =>
       Array.from(container.querySelectorAll("button")).find((btn) =>
@@ -450,7 +487,7 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     });
   });
 
-  it("disables background polling and guards Load more while routine runs are actively refetching", async () => {
+  it("guards Load more while routine runs are actively refetching", async () => {
     const allRoutineRuns = Array.from({ length: 100 }, (_, idx) => makeRoutineRun(idx, "Alpha"));
     let resolveRefetch: ((rows: RoutineRunSummary[]) => void) | undefined;
     let callCount = 0;
@@ -477,18 +514,6 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       (routineRunsQuery?.options as { refetchIntervalInBackground?: boolean } | undefined)
         ?.refetchIntervalInBackground,
     ).toBe(false);
-
-    vi.useFakeTimers();
-    try {
-      await act(async () => {
-        focusManager.setFocused(false);
-        await vi.advanceTimersByTimeAsync(16_000);
-      });
-      expect(routinesApi.listRuns).toHaveBeenCalledTimes(1);
-    } finally {
-      focusManager.setFocused(true);
-      vi.useRealTimers();
-    }
 
     const findLoadMore = () =>
       Array.from(container.querySelectorAll("button")).find((btn) =>
