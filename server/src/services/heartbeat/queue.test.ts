@@ -1611,6 +1611,75 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
+
+  it("settles deferred comment recovery on a terminal issue without looping issue_state_guard_mismatch", async () => {
+    const { user, company, agent, issue, deps, queue } = await waitingConversationFixture();
+    await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null, status: "in_progress" })
+      .where(eq(issues.id, issue.id));
+    const [interruptedRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: agent.id, status: "interrupted", runtimeMode: "legacy",
+      startedAt: new Date(Date.now() - 10_000), finishedAt: new Date(),
+      contextSnapshot: { issueId: issue.id },
+    }).returning();
+    const actionId = randomUUID();
+    await db.insert(issueRecoveryActions).values({
+      id: actionId, companyId: company.id, sourceIssueId: issue.id, kind: "active_run_watchdog",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: actionId, status: "active", ownerType: "agent",
+      ownerAgentId: agent.id, evidence: { runId: interruptedRun.id }, nextAction: "Wait for recovery.",
+    });
+    const [firstComment] = await db.insert(issueComments).values({
+      companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: user.id, body: "First comment",
+    }).returning();
+    const [secondComment] = await db.insert(issueComments).values({
+      companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: user.id, body: "Second comment",
+    }).returning();
+    const [deferred] = await db.insert(agentWakeupRequests).values({
+      companyId: company.id, agentId: agent.id, source: "on_demand", status: "deferred_issue_execution",
+      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: user.id,
+      payload: {
+        issueId: issue.id, commentId: secondComment.id,
+        [DEFERRED_WAKE_CONTEXT_KEY]: { wakeCommentIds: [firstComment.id, secondComment.id] },
+        executionWait: { reason: "execution_recovery", recoveryActionId: actionId },
+      },
+    }).returning();
+
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issue.id));
+
+    const controlDeps = runControlCallbacks(db);
+    vi.mocked(controlDeps.enqueueWakeup).mockImplementation(queue.enqueueWakeup);
+    const control = createHeartbeatRunControl(db, controlDeps);
+    const sweepQueue = createHeartbeatQueue(db, {
+      ...deps,
+      resumeSavedLegacyComments: control.resumeSavedLegacyComments,
+      releaseIssueExecutionAndPromote: control.releaseIssueExecutionAndPromote,
+    });
+
+    for (let i = 0; i < 3; i++) {
+      deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
+      await sweepQueue.resumeQueuedRuns();
+    }
+
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, company.id));
+    expect(wakes.filter(row => row.reason === "issue_state_guard_mismatch")).toEqual([]);
+    const [settledWake] = wakes.filter(row => row.id === deferred.id);
+    expect(settledWake).toMatchObject({ status: "cancelled", error: "issue_terminal_status" });
+
+    const [resolvedRecovery] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
+    expect(resolvedRecovery).toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: "source_terminal" });
+
+    const savedComments = await db.select().from(issueComments).where(eq(issueComments.issueId, issue.id));
+    expect(savedComments.map(c => c.id).sort()).toEqual([firstComment.id, secondComment.id].sort());
+
+    await db.update(issues).set({ status: "todo", completedAt: null }).where(eq(issues.id, issue.id));
+    const [reopenedComment] = await db.insert(issueComments).values({
+      companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: user.id, body: "Reopen task",
+    }).returning();
+    await expect(queue.enqueueWakeup(agent.id, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: user.id,
+      payload: { issueId: issue.id, commentId: reopenedComment.id },
+    })).resolves.toMatchObject({ status: "queued" });
+  });
 });
 
 describe("a /swarm request survives wake coalescing", () => {
