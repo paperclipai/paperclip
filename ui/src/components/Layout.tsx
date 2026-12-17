@@ -35,6 +35,7 @@ import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
+import { OverlayVisibilityProvider } from "./ui/overlay-visibility";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
 import { SidebarConnectApps } from "./SidebarConnectApps";
@@ -74,6 +75,35 @@ import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 function getCompanyRouteSegment(pathname: string, companyPrefix: string | undefined): string | null {
   return getCompanyPathSegments(pathname, companyPrefix)[0]?.toLowerCase() ?? null;
+}
+
+function PrimarySidebarSlot({
+  showContextual,
+  secondarySidebar,
+  visibleClassName,
+  children,
+}: {
+  showContextual: boolean;
+  secondarySidebar: ReactNode;
+  visibleClassName: string;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      {showContextual ? (
+        <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
+      ) : null}
+      <div
+        className={showContextual ? "hidden" : visibleClassName}
+        inert={showContextual}
+        aria-hidden={showContextual || undefined}
+      >
+        <OverlayVisibilityProvider visible={!showContextual}>
+          {children}
+        </OverlayVisibilityProvider>
+      </div>
+    </>
+  );
 }
 
 const RESERVED_APP_SUBPATHS = new Set([
@@ -278,6 +308,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const defaultMobileDrawerPane: "workspace" | "contextual" =
     hasSecondarySidebar && mobileContextualNav == null ? "contextual" : "workspace";
   const [mobileDrawerPane, setMobileDrawerPane] = useState<"workspace" | "contextual">(defaultMobileDrawerPane);
+  const showMobileContextualSidebar = hasSecondarySidebar && mobileDrawerPane === "contextual";
   const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && (
     isAgentChatRoute
     || shellRoute.builtInContextualSurface === "agent"
@@ -571,11 +602,13 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           >
             {designSandbox ? <DesignSandboxSidebar /> : <>
               <div className="flex flex-1 min-h-0">
-                {replacesPrimarySidebar ? (
-                  <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-                ) : (
+                <PrimarySidebarSlot
+                  showContextual={replacesPrimarySidebar}
+                  secondarySidebar={secondarySidebar}
+                  visibleClassName="flex flex-1 min-h-0"
+                >
                   <Sidebar>{sidebarSections}</Sidebar>
-                )}
+                </PrimarySidebarSlot>
               </div>
               {sidebarOpen ? (
                 <AnnouncementWell health={health} placement="sidebar" />
@@ -747,11 +780,13 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           ) : null}
           <div className="flex flex-1 min-h-0 overflow-hidden">
             <div className="w-60 shrink-0 overflow-hidden">
-              {hasSecondarySidebar && mobileDrawerPane === "contextual" ? (
-                <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-              ) : (
+              <PrimarySidebarSlot
+                showContextual={showMobileContextualSidebar}
+                secondarySidebar={secondarySidebar}
+                visibleClassName="h-full w-full min-h-0"
+              >
                 <Sidebar>{sidebarSections}</Sidebar>
-              )}
+              </PrimarySidebarSlot>
             </div>
           </div>
           <SidebarConnectApps paused={!sidebarOpen} />

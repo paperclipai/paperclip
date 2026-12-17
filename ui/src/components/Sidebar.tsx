@@ -40,8 +40,10 @@ import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { SidebarRecentTasks } from "./SidebarRecentTasks";
 import { useDialogActions } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
-import { heartbeatsApi } from "../api/heartbeats";
-import { instanceSettingsApi } from "../api/instanceSettings";
+import {
+  experimentalSettingsQueryOptions,
+  liveRunsQueryOptions,
+} from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
 import { useAttentionBadge } from "../hooks/useAttentionViews";
 import { useInboxBadge } from "../hooks/useInboxBadge";
@@ -71,10 +73,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const inboxBadge = useInboxBadge(selectedCompanyId);
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions);
   const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
   const sharedLiveRuns = useSharedPollingQuery({
     companyId: selectedCompanyId,
@@ -88,8 +87,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
     leaderOnly: true,
   });
   const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+    ...liveRunsQueryOptions(selectedCompanyId!),
     enabled: sharedLiveRuns.enabled,
     refetchInterval: sharedLiveRuns.refetchInterval,
   });
