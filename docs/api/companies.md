@@ -55,7 +55,7 @@ PATCH /api/companies/{companyId}
 }
 ```
 
-`issuePrefix` is optional. It must contain 1 to 10 letters. The server stores it in upper case.
+`issuePrefix` is optional. It must contain 1 to 10 letters. The server stores it in upper case. Changing it requires the company `owner` or `admin` role, and the request returns `403` without that role.
 
 When the prefix changes, the server also moves the existing issue identifiers of the company to the new prefix. For example, `ACM-12` becomes `ROBO-12`. Links that contain the old prefix stop resolving.
 

@@ -101,10 +101,12 @@ export function CompanySettings() {
       issuePrefix?: string;
     }) => companiesApi.update(selectedCompanyId!, data),
     onSuccess: async (company, data) => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
       if (data.issuePrefix !== undefined) {
+        await queryClient.invalidateQueries();
         navigate(`/${company.issuePrefix}/company/settings`, { replace: true });
+        return;
       }
+      await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     }
   });
 
@@ -350,13 +352,14 @@ export function CompanySettings() {
           {!isCloudManaged && (
             <Field
               label="Task ID prefix"
-              hint="The short code at the start of task IDs and organization URLs."
+              hint="The short code at the start of task IDs and organization URLs. Only an organization owner or admin can change it."
             >
               <input
-                className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
                 type="text"
                 value={issuePrefix}
                 maxLength={10}
+                disabled={lifecycleAccess.isKnown && !canArchive}
                 onChange={(e) => setIssuePrefix(e.target.value.toUpperCase().replace(/[^A-Z]/g, ""))}
               />
             </Field>

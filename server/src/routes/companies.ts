@@ -1330,7 +1330,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     // A status change into or out of "archived" is the archive action.
     const needsArchiveRole = body.status !== undefined
       && (body.status === "archived" || existingCompany.status === "archived");
-    if (needsArchiveRole) {
+    const changesIssuePrefix = body.issuePrefix !== undefined && body.issuePrefix !== existingCompany.issuePrefix;
+    if (needsArchiveRole || changesIssuePrefix) {
       await assertCompanyLifecycleAccess(req, companyId, "company:archive");
     }
 
