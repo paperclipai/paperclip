@@ -11,7 +11,6 @@ const models = [
   { id: "spark-x2.6-4b", label: "Spark-X2.6-4B" },
 ];
 const endpoint = "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions";
-const leaseMs = 60 * 60 * 1000;
 
 async function chat(req: IncomingMessage, res: ServerResponse, model: string, key: string) {
   if (req.method !== "POST" || req.url !== "/v1/chat/completions") return res.writeHead(404).end();
@@ -74,10 +73,9 @@ const plugin = definePlugin({
     const leaseId = randomUUID();
     const token = randomUUID();
     const server = createServer();
-    const expiresAt = new Date(Date.now() + leaseMs).toISOString();
-    const timer = setTimeout(close, leaseMs);
+    // The host prepares once per run and revokes on cleanup. A wall-clock
+    // deadline here would cut off long runs without a way to renew.
     function close() {
-      clearTimeout(timer);
       leases.delete(leaseId);
       server.close();
       server.closeAllConnections();
@@ -106,7 +104,6 @@ const plugin = definePlugin({
       if (!address || typeof address === "string") throw new Error("No local endpoint");
       return {
         model, leaseId, apiKey: token, baseUrl: `http://127.0.0.1:${address.port}/v1`,
-        expiresAt,
       };
     } catch {
       close();

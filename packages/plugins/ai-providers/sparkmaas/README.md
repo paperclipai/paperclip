@@ -13,7 +13,7 @@ plugin from the repository root. The build bundles the checkout's plugin SDK.
 ```sh
 cd packages/plugins/ai-providers/sparkmaas
 npm run build
-npm test
+node --test test.mjs
 cd ../../../..
 node cli/node_modules/tsx/dist/cli.mjs cli/src/index.ts plugin install "$PWD/packages/plugins/ai-providers/sparkmaas"
 ```
@@ -33,8 +33,9 @@ Each authorized preparation creates a local bearer credential for one model.
 The worker forwards only Chat Completions requests to the fixed iFlytek HTTPS
 endpoint. It keeps the company key in the worker and streams responses through
 without decoding the events. A request can contain up to 16 MiB of JSON.
-Revocation, a company configuration change, shutdown or the one-hour lease
-deadline closes the endpoint and interrupts outstanding requests.
+The endpoint remains available for the run. Host cleanup revokes the lease.
+Explicit revocation, a company configuration change or worker shutdown also
+closes the endpoint and interrupts outstanding requests.
 
 Thinking defaults to disabled. The plugin sets temperature to 1 and top_p to
 0.95. An explicit `max_completion_tokens` takes precedence over `max_tokens`.

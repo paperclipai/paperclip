@@ -166,3 +166,16 @@ test("a revoked preparation cannot issue credentials after secret resolution", a
   key.resolve(secret);
   await assert.rejects(pending, /Could not prepare/);
 });
+
+test("long runs keep the same endpoint until the host releases it", async t => {
+  await provider.setup(context);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const lease = await prepare();
+  t.mock.timers.tick(2 * 60 * 60 * 1000);
+  t.mock.timers.reset();
+  assert.equal(lease.expiresAt, undefined);
+  // A mismatched model reaches the authenticated route but never leaves the worker.
+  assert.equal((await send(lease, { model: "other" })).status, 400);
+  await provider.onRevokeAiProviderRuntime({ ...scope, leaseId: lease.leaseId });
+  await assert.rejects(send(lease, {}));
+});
