@@ -4946,10 +4946,23 @@ export function createToolGatewayService(
     const now = new Date();
     // Every successful call reports the same healthy state. Rewriting it each
     // time locks the shared connection row (serializing concurrent calls) and
-    // wakes the health/recovery delivery queues for a non-change. The caller's
-    // row was read for this call, so only refresh an unchanged healthy state
-    // after the heartbeat interval; any status or message change still writes.
-    if (isUnchangedRecentHealthyState(connection, status, message, now)) return;
+    // wakes the health/recovery delivery queues for a non-change. Skip only
+    // when both the caller's snapshot and a fresh unlocked read show the same
+    // recent healthy state, so a sibling call's failure recorded while this
+    // call ran is still overwritten by this later success.
+    if (isUnchangedRecentHealthyState(connection, status, message, now)) {
+      const [current] = await db
+        .select({
+          healthStatus: toolConnections.healthStatus,
+          healthMessage: toolConnections.healthMessage,
+          lastError: toolConnections.lastError,
+          healthCheckedAt: toolConnections.healthCheckedAt,
+        })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, connection.id))
+        .limit(1);
+      if (current && isUnchangedRecentHealthyState(current, status, message, now)) return;
+    }
     await writeToolConnectionHealthChange(db, connection, async tx => {
       const [current] = await tx
         .select({ healthStatus: toolConnections.healthStatus })

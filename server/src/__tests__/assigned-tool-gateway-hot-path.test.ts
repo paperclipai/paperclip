@@ -58,6 +58,9 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
     vi.unstubAllGlobals();
   });
 
+  /** Runs while the fixture answers a tools/call, as a concurrent sibling would. */
+  let onToolsCall: (() => Promise<void>) | null = null;
+
   function stubRemoteMcp() {
     const realFetch = globalThis.fetch;
     const methods: string[] = [];
@@ -69,6 +72,7 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
       const json = (payload: unknown) => new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
       if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
       if (rpc.method === "initialize") return json({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } } });
+      if (rpc.method === "tools/call" && onToolsCall) await onToolsCall();
       return json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "ok" }] } });
     }));
     return methods;
@@ -120,7 +124,16 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
       .where(eq(toolConnections.id, fixture.connection.id));
     await call();
     expect(await connectionHealth()).toMatchObject({ healthStatus: "ok", lastError: null });
-    expect(methods.filter((method) => method === "tools/call")).toHaveLength(4);
+
+    // A sibling call's failure recorded while this call runs is overwritten by
+    // this later success, even though this call's snapshot was healthy.
+    onToolsCall = () => db.update(toolConnections)
+      .set({ healthStatus: "error", healthMessage: "Remote MCP server returned an HTTP error.", lastError: "Remote MCP server returned an HTTP error.", healthCheckedAt: new Date() })
+      .where(eq(toolConnections.id, fixture.connection.id)).then(() => undefined);
+    await call();
+    onToolsCall = null;
+    expect(await connectionHealth()).toMatchObject({ healthStatus: "ok", lastError: null, healthMessage: "Remote MCP server responded to tools/call." });
+    expect(methods.filter((method) => method === "tools/call")).toHaveLength(5);
   });
 
   it("refreshes a named token's last-used time at most once per interval", async () => {

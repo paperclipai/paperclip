@@ -528,8 +528,10 @@ async function loadAssignedCatalog(input: {
     }
     return { listing: entries, reviewPublicationTools: reviewTools };
   });
+  // The connection id is part of the identity so a shared catalog never
+  // carries another listing's connection hints.
   const identity = JSON.stringify([input.companyId ?? null, listing.map(entry =>
-    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
+    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest, entry.tool.connectionId ?? null])]);
   const resolved = await measureRunPhase("assigned_mcp.resolve_catalog", () =>
     acquireOrBuildAssignedCatalog(
       {
