@@ -60,7 +60,7 @@ export function canonicalIssueActivityLogFilter(companyId: string): SQL {
 export const PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD = 3000;
 export const PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING = 300;
 export const PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP = 2500;
-export const PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP = 25000;
+export const PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP = 10000;
 
 const pgInputIsValidSupportByDb = new WeakMap<object, Promise<boolean>>();
 
@@ -111,14 +111,15 @@ export function lowercaseUuidTextCondition(expr: SQL, usePgInputIsValid: boolean
 export function buildBoundedRecentCutoffCtes(
   companyId: string,
   canonicalLogFilter: SQL,
-  options?: { enforceUpperBound?: boolean },
+  options?: { enforceUpperBound?: boolean; scanCap?: number },
 ): SQL {
   const adaptiveThresholdSql = positiveIntSqlLiteral(PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD);
   const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
   const rowCapSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP);
   const rowCapProbeLimitSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP + 1);
-  const scanCapSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP);
-  const scanCapProbeLimitSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1);
+  const scanCap = options?.scanCap ?? PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP;
+  const scanCapSql = positiveIntSqlLiteral(scanCap);
+  const scanCapProbeLimitSql = positiveIntSqlLiteral(scanCap + 1);
   const upperBoundClause = options?.enforceUpperBound === false
     ? sql``
     : sql`AND (SELECT cnt FROM remaining_stats) <= ${adaptiveThresholdSql}`;
@@ -709,7 +710,12 @@ export async function selectParticipationCandidates(
           ${priorityRangeGuard}
           ${remainingVisibilityGuard}
       ),
-      ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, { enforceUpperBound: false })},
+      ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
+        enforceUpperBound: false,
+        scanCap: useUpdatedCutoff
+          ? PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP
+          : PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP,
+      })},
       remaining_probed AS (
         SELECT
           e.id,
