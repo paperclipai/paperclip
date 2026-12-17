@@ -334,7 +334,7 @@ import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { inspectPriorRemoteSandboxLeases, nativeRunNeverOpened, nativeRunStartNeverReachedRunner } from "./native-never-opened-run.js";
-import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import {
   dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
@@ -3012,7 +3012,7 @@ export class SessionAuthorityEpoch {
       throw error;
     });
     return dispatchToolCallback(this.runId, call.callId, async () => this.toolTrace
-      ? await this.toolTrace.execute(call, execute)
+      ? await this.toolTrace.execute({ ...call, operation: this.#authority.telemetryOperation?.(call.tool) }, execute)
       : await execute());
   }
 }
@@ -12710,7 +12710,10 @@ async function executePaperclipNativeSessionAttempt(
   if (!input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local") {
     await emitStartupReuse(input.onEvent, "workspace", { state: "not_applicable", reason: "not_applicable" });
   }
-  const toolTrace = createNativeToolTrace(trace);
+  const toolTrace = createNativeToolTrace(trace, Date.now, {
+    classifyOperation: nativeToolTelemetryOperation, logger,
+    runId: traceRunId, companyId: input.execution.binding.companyId,
+  });
   const taskPrepareScope = trace.start("task.prepare", {
     parentName: "task.provider_session",
     startedAtMs: preparationStarts.preparationStartedAtMs,
