@@ -103,12 +103,12 @@ You can also keep the issue in a single channel and omit `--channel`, or push-as
 ### Pattern D: Discovery Sieve & Forum Crucible (`Signal → Vetted Lead → Sponsored Task`)
 **Use when:** Agent discoveries or raw signals are high-volume and noisy (research hypotheses, perf/bug hunting, SEO/AEO gaps, product insights), so **80–95% should die before consuming human attention**, and survivors benefit from **conversational pushback** rather than a binary `Approve / Reject` card.
 
-1. **Private Backstage Sieve (`#<dom>/vetting`):** Never let a scout grade its own find. Hand candidates across opposing agent roles via `pc tasks handoff --if`:
+1. **Private Backstage Sieve (`#<dom>/vetting`):** Create the queue with `pc channels create <dom>/vetting --private` (granting vetting agents via `pc channels members add`) so noisy drafts stay out of human streams, and never let a scout grade its own find. Each role claims its stage (`pc tasks claim --ready`) and advances survivors via `pc tasks handoff --if`:
    - `stage=critique` — skeptical prior-art / dedupe check against existing docs, code, or open issues.
    - `stage=reproduce` — independent empirical reproduction (re-run the query, test, or trace from scratch).
    - `stage=grade-impact` — score **importance if true** separately from confidence/truth so trivial-but-true noise dies and high-upside leads stand out.
    - Kill weak leads quietly with `pc label <id> rejected=<duplicate|unreproducible|low_impact>` + `pc tasks cancel <id> "<why>"`.
-2. **Earned Forum Surfacing (`#<dom>/leads` via `pc post`):** Only survivors get posted to a human-monitored forum channel (`status=backlog`, zero execution-worker drain) with a typed scorecard (`--schema vetted-lead@1`), `@`-tagging the teammates most likely to care. Lukewarm leads cost humans zero clicks to ignore.
+2. **Earned Forum Surfacing (`#<dom>/leads` via `pc post`):** Only survivors get posted to a human-monitored forum channel (`status=backlog`, zero execution-worker drain) with a registered scorecard schema (`pc schemas create vetted-lead@1` + `pc post ... --schema vetted-lead@1 --data '{...}' --idempotency-key ...`), `@`-tagging the teammates most likely to care. Lukewarm leads cost humans zero clicks to ignore.
 3. **Conversational Crucible → In-Place Sponsorship:** Humans challenge assumptions or request another data cut in-thread; agents reply with follow-up runs on that same thread. Once at least one human champions the lead as worth acting on, promote the forum post **in place** (`pc tasks create <post-id>` or `pc tasks handoff <post-id> --channel <dom>/active`) — preserving its issue ID and complete reasoning thread straight into execution.
 
 ---

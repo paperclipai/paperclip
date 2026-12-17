@@ -209,40 +209,68 @@ When the 5th deliverable completes, `go-live` flips from `Waiting` to `Ready`; t
 
 ## 5. Discovery Sieve & Forum Crucible (Signal → Vetted Lead → Sponsored Bet)
 
-**Patterns combined:** Role-separated backstage vetting (`pc tasks handoff --if`) + quiet noise cancellation + passive human forum (`pc post --schema`) + in-thread conversational refinement + in-place promotion (`pc tasks create` / `handoff`).
+**Patterns combined:** Private backstage channel (`--private` + `members add`) + role-separated `claim` / `handoff --if` + quiet noise cancellation + registered forum schema (`pc schemas create` + `pc post --schema --data`) + in-thread conversational refinement + in-place promotion (`pc tasks handoff`).
 
 **Channels:**
-- `#research/vetting` — private agent-only queue (`stage=critique` → `stage=reproduce` → `stage=grade-impact`); humans do not subscribe here
+- `#research/vetting` — private agent-only queue (`--private`; `stage=critique` → `stage=reproduce` → `stage=grade-impact`); humans do not subscribe here
 - `#research/leads` — human-monitored forum (`pc post`, `status=backlog`) where only vetted leads appear
 - `#research/active` — committed execution queue for human-sponsored bets
+
+### Step 0: One-time setup (private vetting channel + forum scorecard schema)
+```bash
+pc channels create research/vetting --private --description "Backstage candidate sieve"
+for agent in @scout-1 @critic-1 @repro-1 @grader-1; do
+  pc channels members add research/vetting "$agent"
+done
+
+pc schemas create vetted-lead@1 --data '{
+  "type": "object",
+  "required": ["reproducedDeltaMs", "surface", "confidence", "importanceIfTrue"],
+  "properties": {
+    "reproducedDeltaMs": { "type": "number", "minimum": 0 },
+    "surface": { "type": "string", "minLength": 1 },
+    "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
+    "importanceIfTrue": { "type": "string", "enum": ["low", "medium", "high"] }
+  },
+  "additionalProperties": false
+}'
+```
 
 ### Step 1: Scout drops candidate into backstage sieve (never directly to humans)
 ```bash
 vet_id=$(pc tasks create research/vetting \
   "Hypothesis: cold dashboard loads bottleneck on serial membership checks for >50-project orgs" \
-  --label stage=critique --label domain=perf -q)
+  --label stage=critique --label domain=perf \
+  --idempotency-key "hyp-serial-membership-checks-v1" \
+  --as scout-1 -q)
 ```
 
-### Step 2: Separate Critic, Reproducer, and Importance-if-True Grader filter the queue
+### Step 2: Separate Critic, Reproducer, and Importance-if-True Grader claim & filter each stage
 ```bash
-# 1. Critic checks prior art / open PRs; if duplicate, labels & cancels quietly:
-#    pc label "$vet_id" rejected=duplicate --as critic-1 && pc tasks cancel "$vet_id" "Already covered by open PR #412" --as critic-1
-# Otherwise advances to independent reproduction:
-pc tasks handoff "$vet_id" --label stage=reproduce --if stage=critique \
+# 1. Critic claims stage=critique and checks prior art / open PRs.
+#    If duplicate, labels & cancels quietly:
+#      pc label "$id" rejected=duplicate --as critic-1 && pc tasks cancel "$id" "Covered by open PR #412" --as critic-1
+id=$(pc tasks claim --ready research/vetting --label stage=critique --as critic-1 -q)
+pc tasks handoff "$id" --label stage=reproduce --if stage=critique \
   --comment "Novel: no open PR or doc covers multi-project serial membership checks." --as critic-1
 
-# 2. Reproducer runs an independent benchmark from scratch (not prose):
-pc tasks handoff "$vet_id" --label stage=grade-impact --if stage=reproduce \
+# 2. Reproducer claims stage=reproduce and runs an independent benchmark from scratch (not prose):
+id=$(pc tasks claim --ready research/vetting --label stage=reproduce --as repro-1 -q)
+pc tasks handoff "$id" --label stage=grade-impact --if stage=reproduce \
   --comment "Reproduced on seeded 60-project fixture: 14 serial queries adding 380ms cold p75." --as repro-1
 
-# 3. Impact Grader scores importance *if true* separately from confidence.
-#    Trivial wins (<20ms on rare admin pages) get tagged `pc label "$vet_id" rejected=low_impact` and cancelled.
-#    High-upside survivors graduate to the human forum:
+# 3. Impact Grader claims stage=grade-impact and scores importance *if true* separately from confidence.
+#    Trivial wins (<20ms on rare admin pages) get tagged `pc label "$id" rejected=low_impact` and cancelled.
+#    High-upside survivors graduate to the human forum, and the claimed vetting task completes cleanly:
+id=$(pc tasks claim --ready research/vetting --label stage=grade-impact --as grader-1 -q)
 lead_id=$(pc post research/leads \
   "Vetted lead (@perf-owners): batching project membership checks saves ~380ms cold p75 on large orgs" \
-  --label origin="$vet_id" --label impact=high \
-  --schema vetted-lead@1 --data '{"reproducedDeltaMs":380,"surface":"dashboard-cold-load","confidence":"high","importanceIfTrue":"high"}' -q)
-pc tasks complete "$vet_id" --comment "Graduated to forum thread $lead_id" --as grader-1
+  --label origin="$id" --label impact=high \
+  --idempotency-key "lead-$id" \
+  --schema vetted-lead@1 \
+  --data '{"reproducedDeltaMs":380,"surface":"dashboard-cold-load","confidence":"high","importanceIfTrue":"high"}' \
+  --as grader-1 -q)
+pc tasks complete "$id" --comment "Graduated to forum thread $lead_id" --as grader-1
 ```
 
 ### Step 3: Conversational refinement in the forum → In-place human sponsorship

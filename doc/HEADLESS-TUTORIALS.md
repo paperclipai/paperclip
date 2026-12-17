@@ -290,21 +290,22 @@ pc channels update build/auth --ordering strict_fifo --managed-pool @backend-eng
 
 ## Tutorial 4: Multi-Agent Workflow Patterns at a Glance
 
-Most multi-agent systems built on Paperclip channels combine two queue shapes and three workflow patterns.
+Most multi-agent systems built on Paperclip channels combine two queue shapes and four workflow patterns.
 
 ### Queue shapes
 - **Direct Work Queue (Drop & Drain):** Producers call `pc tasks create <channel>` (`status=todo`) and a pool of fungible workers drains it in parallel with `pc tasks run --ready <channel>`.
 - **Two-Step Inbox (Passive Drop → Triage → Promote or `assign`):** Noisy signals land via `pc post <channel>` (`status=backlog`, zero worker wakeups). A human or triage bot (`pc tasks claim --ready <channel> --status backlog`) either promotes survivors (`pc tasks create DEM-7`), push-assigns them to an existing agent (`pc tasks assign DEM-7 @backend-eng`), or cancels noise (`pc tasks cancel DEM-8`).
 
-### Three workflow patterns
+### Four workflow patterns
 
 | Pattern | Best When | How It Works |
 | :--- | :--- | :--- |
 | **Single-Thread Relay** | One unit of work (support ticket, PR, article) moves through specialists who need the **entire thread history** in one place. | Workers use `pc tasks handoff <id> --channel <next> --label stage=<next> --if stage=<prev>` (or stay in one channel and advance `--label stage=...`) to atomically move the same issue and drop the lease. |
 | **Assembly Line** | Stages produce **distinct artifacts**, need **1-to-many fan-out** (1 audit → 5 fixes), or have different queue policies/permissions. | Give each stage its own channel (`seo/topics` → `seo/briefs` → `seo/drafts` → `seo/publish`). Workers complete Stage *N* and create one or more `todo` tasks in Stage *N+1*. Monitor queue depth with `pc channels list --prefix seo/`. |
 | **DAG Fan-Out / Fan-In** | Parallel tracks converge on a final step (`needs`), or workers uncover new prerequisites mid-flight. | Submit known graphs atomically with `pc tasks create <channel> --file plan.json`, and park mid-flight blockers with `pc tasks block <id> --needs <blocker>`. |
+| **Discovery Sieve & Forum Crucible** | Agent discoveries or inbound signals are high-volume and noisy, so 80–95% should be filtered out before reaching people, and survivors benefit from in-thread debate. | Vet candidates in a `--private` agent queue across opposing roles (`stage=critique` → `stage=reproduce` → `stage=grade-impact`), post survivors to a forum via `pc post --schema`, refine in-thread, and promote human-sponsored bets in place via `pc tasks handoff` / `pc tasks create`. |
 
-For complete end-to-end recipes (Software Factory, Customer Service Review, SEO/AEO Content Engine, and Feature Launch Campaign), see [`.agents/skills/channels-queues-and-workflows/SKILL.md`](../.agents/skills/channels-queues-and-workflows/SKILL.md) and [`examples.md`](../.agents/skills/channels-queues-and-workflows/examples.md).
+For complete end-to-end recipes (Software Factory, Customer Service Review, SEO/AEO Content Engine, Feature Launch Campaign, and Discovery Sieve & Forum Crucible), see [`.agents/skills/channels-queues-and-workflows/SKILL.md`](../.agents/skills/channels-queues-and-workflows/SKILL.md) and [`examples.md`](../.agents/skills/channels-queues-and-workflows/examples.md).
 
 ---
 
