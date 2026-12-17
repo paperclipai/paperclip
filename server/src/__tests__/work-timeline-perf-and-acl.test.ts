@@ -713,24 +713,28 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityRunsQuery).toBeDefined();
     expect(contextRunsQuery!.query).toMatch(/union all/i);
     expect(contextRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
-    expect(activityRunsQuery!.query).not.toMatch(/union all/i);
-    expect(activityRunsQuery!.query).toMatch(/select\s+distinct/i);
+    expect(activityRunsQuery!.query).toMatch(/select\s+distinct\s+on/i);
+    expect(activityRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
     expect(activityRunsQuery!.query).toMatch(/"activity_log"\."run_id" is not null/i);
+    // activity_log is joined once after the indexed overlapping-run union instead of 3x per arm.
+    expect(activityRunsQuery!.query.match(/inner join\s+"activity_log"/gi)?.length).toBe(1);
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
-    const contextExplain = await db.$client.unsafe(
-      `explain (analyze, format json) ${contextRunsQuery!.query}`,
-      contextRunsQuery!.parameters as any[],
-    );
-    const contextRunScans = collectNodes(contextExplain[0]!["QUERY PLAN"][0].Plan).filter(
-      (node) => node["Relation Name"] === "heartbeat_runs",
-    );
-    const contextScannedRows = contextRunScans.reduce(
-      (sum, node) =>
-        sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
-      0,
-    );
-    expect(contextScannedRows).toBeLessThan(100);
+    for (const captured of [contextRunsQuery!, activityRunsQuery!]) {
+      const explain = await db.$client.unsafe(
+        `explain (analyze, format json) ${captured.query}`,
+        captured.parameters as any[],
+      );
+      const runScans = collectNodes(explain[0]!["QUERY PLAN"][0].Plan).filter(
+        (node) => node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "activity_log",
+      );
+      const totalScannedRows = runScans.reduce(
+        (sum, node) =>
+          sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
+        0,
+      );
+      expect(totalScannedRows).toBeLessThan(100);
+    }
   });
 
   it("resolves inline native_issue_id and issue_id without unconditional context_snapshot detoasting and pre-filters ownership activity_log actions", async () => {

@@ -21,7 +21,6 @@ import {
   runHasIssueIdCondition,
   runIssueIdExpr,
   runMatchesIssueIdsCondition,
-  runOverlapsWindow,
   timelineOwnershipProjection,
 } from "./work-timeline-sql.js";
 
@@ -581,21 +580,28 @@ export function workTimelineService(db: Db) {
         .from(heartbeatRuns)
         .where(and(armCondition, runMatchesReadableIssues));
 
-    const distinctActivityRuns = db
-      .selectDistinct({
-        issueId: activityLog.entityId,
-        runId: activityLog.runId,
-      })
-      .from(activityLog)
-      .where(
-        and(
-          eq(activityLog.companyId, input.companyId),
-          eq(activityLog.entityType, "issue"),
-          isNotNull(activityLog.runId),
-          inArray(activityLog.entityId, readableIssueIds),
-        ),
-      )
-      .as("activity_run_pairs");
+    const selectOverlappingRunArm = (armCondition: SQL) =>
+      db
+        .select({
+          runId: heartbeatRuns.id,
+          agentId: heartbeatRuns.agentId,
+          status: heartbeatRuns.status,
+          startedAt: heartbeatRuns.startedAt,
+          finishedAt: heartbeatRuns.finishedAt,
+          createdAt: heartbeatRuns.createdAt,
+          retryOfRunId: heartbeatRuns.retryOfRunId,
+          continuationAttempt: heartbeatRuns.continuationAttempt,
+          invocationSource: heartbeatRuns.invocationSource,
+          usageJson: heartbeatRuns.usageJson,
+        })
+        .from(heartbeatRuns)
+        .where(armCondition);
+
+    const overlappingRuns = unionAll(
+      selectOverlappingRunArm(finishedRunArm),
+      selectOverlappingRunArm(liveRunArm),
+      selectOverlappingRunArm(otherUnfinishedRunArm),
+    ).as("overlapping_runs");
 
     const [contextRunRows, activityRunRows, commentRows, approvalRows, interactionRows, logRows] = await runBounded([
       () =>
@@ -606,27 +612,30 @@ export function workTimelineService(db: Db) {
         ),
       () =>
         db
-          .select({
-            runId: heartbeatRuns.id,
-            agentId: heartbeatRuns.agentId,
-            issueId: distinctActivityRuns.issueId,
-            status: heartbeatRuns.status,
-            startedAt: heartbeatRuns.startedAt,
-            finishedAt: heartbeatRuns.finishedAt,
-            createdAt: heartbeatRuns.createdAt,
-            retryOfRunId: heartbeatRuns.retryOfRunId,
-            continuationAttempt: heartbeatRuns.continuationAttempt,
-            invocationSource: heartbeatRuns.invocationSource,
-            usageJson: heartbeatRuns.usageJson,
+          .selectDistinctOn([overlappingRuns.runId, activityLog.entityId], {
+            runId: overlappingRuns.runId,
+            agentId: overlappingRuns.agentId,
+            issueId: activityLog.entityId,
+            status: overlappingRuns.status,
+            startedAt: overlappingRuns.startedAt,
+            finishedAt: overlappingRuns.finishedAt,
+            createdAt: overlappingRuns.createdAt,
+            retryOfRunId: overlappingRuns.retryOfRunId,
+            continuationAttempt: overlappingRuns.continuationAttempt,
+            invocationSource: overlappingRuns.invocationSource,
+            usageJson: overlappingRuns.usageJson,
           })
-          .from(distinctActivityRuns)
-          .innerJoin(heartbeatRuns, eq(distinctActivityRuns.runId, heartbeatRuns.id))
+          .from(overlappingRuns)
+          .innerJoin(activityLog, eq(activityLog.runId, overlappingRuns.runId))
           .where(
             and(
-              eq(heartbeatRuns.companyId, input.companyId),
-              runOverlapsWindow(from, to),
+              eq(activityLog.companyId, input.companyId),
+              eq(activityLog.entityType, "issue"),
+              isNotNull(activityLog.runId),
+              inArray(activityLog.entityId, readableIssueIds),
             ),
-          ),
+          )
+          .orderBy(overlappingRuns.runId, activityLog.entityId),
       () =>
         db
           .select({
