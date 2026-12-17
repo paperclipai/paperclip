@@ -10,6 +10,7 @@ import { companyAgentsQuery } from "../lib/company-agents-query";
 import { queryKeys } from "../lib/queryKeys";
 import { Agents } from "./Agents";
 import { Agents as ProductionAgents } from "./Agents.production";
+import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 const mockAgentsList = vi.hoisted(() => vi.fn());
 const mockAgentsOrg = vi.hoisted(() => vi.fn());
@@ -533,5 +534,94 @@ describe.each([
     expect(mockBuiltInAgentsList).toHaveBeenCalledTimes(1);
     expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
     expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(1);
+  });
+
+  it("never flashes Local when /agents resolves before cold /instance/settings/experimental and surfaces experimental-settings errors", async () => {
+    let resolveExperimental!: (value: { enableBuiltInAgents: boolean; enableEnvironments: boolean }) => void;
+    mockInstanceSettingsGetExperimental.mockReturnValue(
+      new Promise<{ enableBuiltInAgents: boolean; enableEnvironments: boolean }>((resolve) => {
+        resolveExperimental = resolve;
+      }),
+    );
+    mockEnvironmentsList.mockResolvedValue([
+      { ...makeEnvironment("env-1", "Remote Sandbox"), driver: "sandbox", config: { provider: "daytona" } },
+      makeEnvironment("env-2", "Secondary Host"),
+    ]);
+    let resolveSettings!: (value: { defaultEnvironmentId: string | null; experimental: Record<string, boolean> }) => void;
+    mockInstanceSettingsGet.mockReturnValue(
+      new Promise<{ defaultEnvironmentId: string | null; experimental: Record<string, boolean> }>((resolve) => {
+        resolveSettings = resolve;
+      }),
+    );
+
+    const observedStatuses: InstanceDefaultEnvironmentStatus[] = [];
+    function StatusProbe() {
+      const { instanceDefaultEnvironmentStatus } = useAgentsPageQueries(COMPANY_ID, "list");
+      observedStatuses.push(instanceDefaultEnvironmentStatus);
+      return null;
+    }
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <StatusProbe />
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    // /agents resolved while /instance/settings/experimental is still in flight:
+    // status must stay "loading" (never prematurely "resolved") and never show Local.
+    expect(observedStatuses.at(-1)).toBe("loading");
+    expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
+
+    await act(async () => {
+      resolveExperimental({ enableBuiltInAgents: false, enableEnvironments: true });
+    });
+    await flush();
+
+    expect(observedStatuses.at(-1)).toBe("loading");
+    expect(container.textContent).toContain("Loading environment");
+    expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
+
+    await act(async () => {
+      resolveSettings({
+        defaultEnvironmentId: "env-1",
+        experimental: { enableBuiltInAgents: false, enableEnvironments: true },
+      });
+    });
+    await flush();
+
+    expect(observedStatuses.at(-1)).toBe("resolved");
+    expect(container.textContent).toContain("Remote Sandbox");
+  });
+
+  it("reports error status for inherited environments when cold /instance/settings/experimental fails", async () => {
+    mockInstanceSettingsGetExperimental.mockRejectedValue(new Error("experimental settings failed"));
+
+    let lastStatus: InstanceDefaultEnvironmentStatus | undefined;
+    function StatusProbe() {
+      const { instanceDefaultEnvironmentStatus } = useAgentsPageQueries(COMPANY_ID, "list");
+      lastStatus = instanceDefaultEnvironmentStatus;
+      return null;
+    }
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <StatusProbe />
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(lastStatus).toBe("error");
+    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(0);
+    expect(mockEnvironmentsList).toHaveBeenCalledTimes(0);
+    expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
   });
 });

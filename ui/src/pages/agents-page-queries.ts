@@ -3,16 +3,14 @@ import type { InstanceSettings } from "@paperclipai/shared";
 import { agentsApi } from "../api/agents";
 import { builtInAgentsApi } from "../api/builtInAgents";
 import { environmentsApi } from "../api/environments";
-import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
-import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
+import { useCompanyLiveRunsQuery } from "../hooks/useCompanyLiveRunsQuery";
 import { companyAgentsQuery } from "../lib/company-agents-query";
 import { LIVE_EVENT_FREE_STALE_TIME_MS } from "../lib/live-reconcile";
 import { queryKeys } from "../lib/queryKeys";
 
 /** Page metadata reads stay fresh for 60s; mutations and live events invalidate immediately. */
 export const AGENTS_PAGE_METADATA_STALE_TIME_MS = 60_000;
-const SHARED_LIVE_RUNS_STALE_TIME_MS = 30_000;
 
 export type InstanceDefaultEnvironmentStatus = "resolved" | "loading" | "error";
 
@@ -24,7 +22,7 @@ export function useAgentsPageQueries(
   const cachedInstanceSettings = queryClient.getQueryData<InstanceSettings>(queryKeys.instance.settings);
 
   // Share boot-warmed experimental settings so wave-1 queries never wait on /api/instance/settings.
-  const { data: experimentalSettings } = useQuery({
+  const experimentalSettingsQuery = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () =>
       typeof instanceSettingsApi.getExperimental === "function"
@@ -35,7 +33,13 @@ export function useAgentsPageQueries(
     refetchOnWindowFocus: false,
   });
 
-  const experimental = experimentalSettings ?? cachedInstanceSettings?.experimental;
+  const experimental = experimentalSettingsQuery.data ?? cachedInstanceSettings?.experimental;
+  const experimentalStatus: InstanceDefaultEnvironmentStatus =
+    !selectedCompanyId || experimental !== undefined
+      ? "resolved"
+      : experimentalSettingsQuery.status === "error"
+        ? "error"
+        : "loading";
   const builtInAgentsEnabled = experimental?.enableBuiltInAgents === true;
   const environmentsEnabled = experimental?.enableEnvironments === true;
 
@@ -48,11 +52,13 @@ export function useAgentsPageQueries(
   });
   const resolvedInstanceSettings = instanceSettingsQuery.data ?? cachedInstanceSettings;
   const instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus =
-    !environmentsEnabled || resolvedInstanceSettings !== undefined
-      ? "resolved"
-      : instanceSettingsQuery.status === "error"
-        ? "error"
-        : "loading";
+    experimentalStatus !== "resolved"
+      ? experimentalStatus
+      : !environmentsEnabled || resolvedInstanceSettings !== undefined
+        ? "resolved"
+        : instanceSettingsQuery.status === "error"
+          ? "error"
+          : "loading";
 
   const { data: builtInAgents } = useQuery({
     queryKey: queryKeys.builtInAgents.list(selectedCompanyId!),
@@ -91,24 +97,7 @@ export function useAgentsPageQueries(
     refetchOnWindowFocus: false,
   });
 
-  const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
-  const sharedRuns = useSharedPollingQuery({
-    companyId: selectedCompanyId,
-    resourceKey: "live-runs",
-    queryKey: liveRunsQueryKey,
-    enabled: !!selectedCompanyId,
-    refetchInterval: false,
-    leaderOnly: true,
-  });
-  const { data: runs, dataUpdatedAt: runsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
-    enabled: sharedRuns.enabled,
-    refetchInterval: sharedRuns.refetchInterval,
-    staleTime: SHARED_LIVE_RUNS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
-  usePublishSharedQueryData(sharedRuns, runs, runsUpdatedAt);
+  const { data: runs } = useCompanyLiveRunsQuery(selectedCompanyId);
 
   return {
     agentsQuery, builtInAgentsEnabled, builtInAgents, environmentsEnabled, environments,
