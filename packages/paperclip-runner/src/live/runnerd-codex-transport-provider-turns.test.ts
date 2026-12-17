@@ -10,8 +10,7 @@ import * as durableControlPlane from "../control-plane/durable-prp-control-plane
 import {
   createCapabilityRunnerdCodexTransport,
   createRunnerdTurnStartCursor,
-  runnerdLastStoppedTurnId,
-  runnerdProviderRestartedAfterLatestTurn,
+  runnerdRestoredStopTerminal,
   runnerdTurnOutcome,
   rehydrateRunnerdItemNotification,
   rehydrateRunnerdTurnNotification,
@@ -203,14 +202,100 @@ const command = (type: string, providerTurnId: string, result: Record<string, un
   ({ type, status, result: status === "pending" ? null : { result: { providerTurnId, ...result } } });
 const confirmedStop = (turnId: string) => command("turn.stop", turnId, { status: "stopped", providerExitConfirmed: true });
 
-it("names the stopped turn only from a confirmed stop that no later turn followed", () => {
-  expect(runnerdLastStoppedTurnId([command("turn.start", "turn-1"), confirmedStop("provider-2")])).toBe("provider-2");
-  expect(runnerdLastStoppedTurnId([confirmedStop("provider-2"), { type: "turn.stop", status: "completed", result: { result: { status: "stopped", providerTurnId: null, providerExitConfirmed: true } } }])).toBe("provider-2");
-  expect(runnerdLastStoppedTurnId([command("turn.start", "turn-1")])).toBeNull();
-  expect(runnerdLastStoppedTurnId([command("turn.start", "turn-1"), command("turn.stop", "provider-2", {}, "pending")])).toBeNull();
-  expect(runnerdLastStoppedTurnId([command("turn.stop", "provider-2", { status: "stopped", providerExitConfirmed: false })])).toBeNull();
-  expect(runnerdLastStoppedTurnId([confirmedStop("provider-2"), command("turn.start", "turn-3")])).toBeNull();
+it("ends a turn only from a confirmed stop of an earlier attempt that no later controller turn followed", () => {
+  const events = [loggedEvent(1, "turn.started", providerTurnStart("provider-2")), loggedEvent(2, "session.resumed", {})];
+  const end = (commands: Array<ReturnType<typeof command>>, options: { own?: boolean; turnId?: string; events?: typeof events; nextTurnStarts?: boolean } = {}) =>
+    runnerdRestoredStopTerminal({ commands: commands.map((entry, index) => ({ ...entry, controllerSeq: index + 1 })), committedEvents: options.events ?? events, identity: { runId: "run-1" } },
+      options.turnId ?? "provider-2", { restoredThroughControllerSeq: options.own ? 0 : 10, nextTurnStarts: options.nextTurnStarts ?? false })?.status ?? null;
+  const emptyStop = { type: "turn.stop", status: "completed" as const, result: { result: { status: "stopped", providerTurnId: null as unknown as string, providerExitConfirmed: true } } };
+  expect(end([command("turn.start", "turn-1"), confirmedStop("provider-2")])).toBe("failed");
+  expect(end([confirmedStop("provider-2"), emptyStop])).toBe("failed");
+  expect(end([confirmedStop("provider-2")], { own: true })).toBeNull();
+  expect(end([confirmedStop("provider-2")], { turnId: "provider-3" })).toBeNull();
+  expect(end([command("turn.stop", "provider-2", {}, "pending")])).toBeNull();
+  expect(end([command("turn.stop", "provider-2", { status: "stopped", providerExitConfirmed: false })])).toBeNull();
+  expect(end([confirmedStop("provider-2"), command("turn.start", "turn-3")])).toBeNull();
+  expect(end([confirmedStop("provider-2")], { events: events.slice(0, 1) })).toBeNull();
+  expect(end([confirmedStop("provider-2")], { events: events.slice(0, 1), nextTurnStarts: true })).toBe("failed");
+  expect(end([confirmedStop("provider-2")], { events: [events[0]!, loggedEvent(2, "turn.completed", providerTurnTerminal("provider-2"))], nextTurnStarts: true })).toBeNull();
 });
+
+const CRASH = "crash";
+const stopOrders = [
+  ["turn start", "stop requested", "stop confirmed", "resumed", "next turn start"],
+  ["turn start", "stop requested", "resumed", "stop confirmed", "next turn start"],
+].flatMap(order => Array.from({ length: order.length + 1 }, (_, at) => [...order.slice(0, at), CRASH, ...order.slice(at)]))
+  .flatMap(steps => [true, false].flatMap(acknowledged => [true, false].map(together => ({ steps, acknowledged, together }))))
+  .filter(({ steps, acknowledged }) => !acknowledged || steps[0] !== CRASH);
+
+it("ends a stopped turn once and before the next turn in every order of start, stop, crash and resume (a next turn needs a resumed provider and a processed stop, so it is never earlier)", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-stopped-turn-orders-"));
+  const OriginalCore = durableControlPlane.DurablePrpControlPlane;
+  let core!: DurablePrpControlPlane;
+  const coreSpy = vi.spyOn(durableControlPlane, "DurablePrpControlPlane").mockImplementation(function (options) { return core = new OriginalCore(options); });
+  const bundle = createCapabilityRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex, codexArgs: fakeCodexArgs(stateDirectory), stateDirectory });
+  const delivered: Array<{ method: string; params: Record<string, any> }> = [];
+  try {
+    await bundle.transport.request("thread/start", { cwd: tmpdir() });
+    const reader = bundle.transport.notifications()[Symbol.asyncIterator]();
+    void (async () => { for (let next = await reader.next(); !next.done; next = await reader.next()) delivered.push(next.value); })().catch(() => undefined);
+    await new Promise(done => setTimeout(done, 100));
+    const transport = bundle.transport as unknown as { options: Record<string, unknown> };
+    transport.options = { ...transport.options, ...optedInClaude };
+    const { state } = core.store, window = state.committedEvents;
+    const commands = state.commands as unknown as Array<Record<string, unknown>>;
+    const changed = () => (core.store as unknown as { onChange: (() => void) | null }).onChange?.();
+    const stored = (eventType: string, payload: Record<string, unknown>) =>
+      ({ eventType, envelope: { runId: state.identity.runId, turnId: state.identity.turnId, payload: { eventType, turnId: state.identity.turnId, payload } } });
+    const commit = (eventType: string, payload: Record<string, unknown>) => {
+      const sourceSeq = window.at(-1)!.sourceSeq + 1;
+      window.push({ ...stored(eventType, payload), sourceSeq, sourceEventId: `stopped-turn-${sourceSeq}`, priority: 1, deliveryCount: 1, logicalEffectCount: 1 });
+      changed();
+    };
+    const deliverAll = async (marker: string) => {
+      for (const name of [`${marker}-1`, `${marker}-2`]) {
+        commit("item.completed", providerTurnItem(name));
+        await vi.waitFor(() => expect(JSON.stringify(delivered)).toContain(`message-${name}`), { timeout: 5_000, interval: 2 });
+      }
+    };
+    await deliverAll("ready");
+    const actual: Record<string, string[]> = {}, expected: Record<string, string[]> = {};
+    for (const [index, { steps, acknowledged, together }] of stopOrders.entries()) {
+      const stopped = `stopped-${index}`, next = `next-${index}`, crashAt = steps.indexOf(CRASH);
+      const restoredStop = steps.indexOf("stop requested") < crashAt;
+      const events: Record<string, [string, Record<string, unknown>]> = { "turn start": ["turn.started", providerTurnStart(stopped)], resumed: ["session.resumed", {}], "next turn start": ["turn.started", providerTurnStart(next)] };
+      const stop: Record<string, unknown> = { commandId: `stop-${index}`, controllerSeq: restoredStop ? 0 : 1_000_000, type: "turn.stop", payload: {}, status: "pending", result: null };
+      const apply = (step: string) => {
+        if (step === "stop requested") restoredStop ? commands.unshift(stop) : commands.push(stop);
+        if (step === "stop confirmed") Object.assign(stop, { status: "completed", result: { result: { providerTurnId: stopped, status: "stopped", providerExitConfirmed: true } } });
+      };
+      const before = steps.slice(0, crashAt), from = delivered.length;
+      const acknowledgedEvents = acknowledged ? before.filter(step => step in events) : [];
+      acknowledgedEvents.forEach((step, at) => Object.assign(window[window.length - acknowledgedEvents.length + at]!, stored(...events[step]!)));
+      before.forEach(apply);
+      if (!acknowledged) for (const step of before) if (step in events) commit(...events[step]!);
+      for (const step of steps.slice(crashAt + 1)) {
+        if (!together) await new Promise(done => setTimeout(done, 5));
+        if (step in events) commit(...events[step]!);
+        else { apply(step); changed(); }
+      }
+      await deliverAll(`after-${index}`);
+      commands.splice(commands.indexOf(stop), 1);
+      const order = `${steps.join(", ")} (${acknowledged ? "acknowledged" : "not acknowledged"}, ${together ? "together" : "one at a time"})`;
+      const turns = delivered.slice(from).filter(({ method }) => method === "turn/started" || method === "turn/completed").map(({ method, params }) => `${method} ${params.turnId}`);
+      const endedEarlier = acknowledged && before.includes("next turn start");
+      const ends = restoredStop && !endedEarlier;
+      actual[order] = ends ? turns : turns.filter(turn => turn.startsWith("turn/completed"));
+      expected[order] = ends ? [`turn/started ${stopped}`, `turn/completed ${stopped}`, `turn/started ${next}`] : [];
+    }
+    expect(Object.keys(actual)).toHaveLength(44);
+    expect(actual).toEqual(expected);
+  } finally {
+    coreSpy.mockRestore();
+    await bundle.transport.close().catch(() => undefined);
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 60_000);
 
 it("keeps the recorded end of a stopped turn and creates an end only when there is none", () => {
   const state = (...committedEvents: ReturnType<typeof loggedEvent>[]) => ({ commands: [confirmedStop("provider-2")], committedEvents, identity: { runId: "run-1" } });
@@ -218,13 +303,6 @@ it("keeps the recorded end of a stopped turn and creates an end only when there 
   expect(runnerdTurnOutcome(state(start, loggedEvent(2, "turn.completed", providerTurnTerminal("provider-2"))), "provider-2")).toEqual({ recorded: true, terminal: { status: "completed", error: null } });
   expect(runnerdTurnOutcome(state(start), "provider-2")).toMatchObject({ recorded: false, terminal: { status: "failed", error: { code: "provider_turn_lost_on_restore" } } });
   expect(runnerdTurnOutcome(state(start), "provider-3")).toBeNull();
-});
-
-it("treats a stopped turn as over only when the provider restarted after the latest turn start", () => {
-  const [start, resumed] = [{ eventType: "turn.started" }, { eventType: "session.resumed" }];
-  expect(runnerdProviderRestartedAfterLatestTurn([start])).toBe(false);
-  expect(runnerdProviderRestartedAfterLatestTurn([start, resumed, { eventType: "session.capabilities.updated" }])).toBe(true);
-  expect(runnerdProviderRestartedAfterLatestTurn([start, resumed, start])).toBe(false);
 });
 
 it("never removes the latest turn start from the event window", () => {
