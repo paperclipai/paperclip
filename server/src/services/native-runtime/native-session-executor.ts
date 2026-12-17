@@ -8888,7 +8888,8 @@ export async function resolveResumedIncompleteHarnessRecovery(input: {
   takeProvenBootstrapRestart: () => Promise<boolean>;
   retiredSourceBackupAuthorized: () => Promise<boolean>;
   claimUntouchedRemoteSession: () => Promise<boolean>;
-}): Promise<"proven_restart" | "restore_retired_source" | "untouched_session" | "fail_closed"> {
+  interruptedStartAwaitsRestore?: () => Promise<boolean>;
+}): Promise<"proven_restart" | "restore_retired_source" | "restore_interrupted_start" | "untouched_session" | "fail_closed"> {
   let resumedBackupAvailable = input.backupAvailable;
   if (!resumedBackupAvailable) {
     // A warm fast path may have skipped eager failover backup prefetch when a
@@ -8908,6 +8909,8 @@ export async function resolveResumedIncompleteHarnessRecovery(input: {
     && resumedBackupAvailable && input.reusableLeaseConfigured === true
     && await input.retiredSourceBackupAuthorized();
   if (restoresRetiredSource) return "restore_retired_source";
+  if (!provenRestart && input.incompleteReason === "unavailable" && resumedBackupAvailable
+    && await input.interruptedStartAwaitsRestore?.()) return "restore_interrupted_start";
   if ((input.incompleteReason !== "unavailable" && !provenRestart) || resumedBackupAvailable
     || !(await input.claimUntouchedRemoteSession())) {
     return "fail_closed";
@@ -20536,6 +20539,47 @@ async function createRunnerdBackendWithinSessionClaim(
     return moved.exitCode === 0 && !moved.timedOut;
   };
 
+  /**
+   * Without lease reuse, a run restores its saved session into its own new
+   * sandbox. A restart before that restore hands the same run that sandbox
+   * back, so the restore is still due. Only the same-run bootstrap claim and a
+   * sandbox in which no Runner was ever launched prove this.
+   */
+  const interruptedStartAwaitsRestore = async (): Promise<boolean> => {
+    if (!remoteCommandRunner || !remoteRuntimeRoot || !remoteSessionRoot
+      || input.restartRecovery?.kind !== "bootstrap_incomplete" || input.restartRecovery.runId !== input.execution.binding.runId
+      || !shouldRestoreNativeHarnessBackupIntoSandbox({ acquisitionOutcome: "created", backupAvailable: true,
+        reusableLeaseConfigured: remoteTarget?.transport === "sandbox" ? remoteTarget.reusableLeaseConfigured : undefined })
+      || !await verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: input.runnerInstanceId })) return false;
+    const absent = await remoteCommandRunner.execute({
+      command: "sh",
+      args: ["-c", 'set -eu; test -d "$1" && test ! -L "$1" && test -r "$1" && test -x "$1"; test ! -e "$2" && test ! -L "$2"',
+        "paperclip-runner-session-absent", remoteRuntimeRoot, remoteSessionRoot],
+      bypassSession: true,
+      timeoutMs: 10_000,
+    }).catch(() => null);
+    if (absent?.exitCode === 0 && !absent.timedOut) return true;
+    return await remoteBootstrapNeverLaunchedRunner() && await moveInterruptedBootstrapSessionAside();
+  };
+
+  /** Names what a refused sandbox lacks, so the next failure does not need a guess. Fixed names only. */
+  const logMissingHarnessState = async (): Promise<void> => {
+    if (!remoteCommandRunner || !remoteSessionRoot || !remoteStateDirectory) return;
+    const probe = await remoteCommandRunner.execute({
+      command: "sh",
+      args: ["-c", 'test -d "$1" || echo session_directory; test -f "$2" || echo runner_state; test -f "$3" || echo provider_state; if test -e "$4"; then echo runner_was_launched; fi',
+        "paperclip-runner-missing-state", remoteSessionRoot, posix.join(remoteStateDirectory, "runner-state.json"),
+        posix.join(remoteStateDirectory, runnerProviderStateFilename(input.execution)), posix.join(remoteStateDirectory, "runner-process.identity")],
+      bypassSession: true,
+      timeoutMs: 10_000,
+    }).catch(() => null);
+    const names = new Set((probe?.stdout ?? "").split(/\s+/));
+    const missing = ["session_directory", "runner_state", "provider_state"].filter(name => names.has(name));
+    const detail = !probe || probe.timedOut ? "check_timed_out" : probe.exitCode !== 0 ? "check_failed"
+      : `missing=${missing.join(",") || "none"},runner_launched=${names.has("runner_was_launched")}`;
+    await input.onLog?.("stderr", `[paperclip-runner] The reused sandbox has no usable saved state (${detail},restart=${input.restartRecovery?.kind ?? "none"}).\n`);
+  };
+
   const recordInPlaceHarnessReuse = async (
     providerSessionIdentity: Record<string, unknown>,
     startedAtMs = Date.now(),
@@ -20838,13 +20882,21 @@ async function createRunnerdBackendWithinSessionClaim(
                           && takeRemoteBootstrapRestartProof(input.execution.binding.runId),
                         retiredSourceBackupAuthorized,
                         claimUntouchedRemoteSession,
+                        interruptedStartAwaitsRestore,
                       });
                       if (decision === "restore_retired_source") {
                         await measureNativeRunnerSpan(input.trace, "sandbox.lease.replacement", restoreVerifiedHarnessBackup, {
                           attributes: { provider: remoteTarget.providerKey ?? "sandbox", harness: input.execution.session.driverKind,
                             lifecycleMode: input.execution.session.lifecyclePolicy.mode, outcome: "resumed", reason: "state_absent" },
                         });
+                      } else if (decision === "restore_interrupted_start") {
+                        await input.onLog?.("stdout", "[paperclip-runner] The interrupted start never started its runner; restoring the saved session.\n");
+                        await measureNativeRunnerSpan(input.trace, "sandbox.lease.replacement", restoreVerifiedHarnessBackup, {
+                          attributes: { provider: remoteTarget.providerKey ?? "sandbox", harness: input.execution.session.driverKind,
+                            lifecycleMode: input.execution.session.lifecyclePolicy.mode, outcome: "resumed", reason: "start_interrupted" },
+                        });
                       } else if (decision === "fail_closed") {
+                        await logMissingHarnessState();
                         throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
                       }
                     } else {
