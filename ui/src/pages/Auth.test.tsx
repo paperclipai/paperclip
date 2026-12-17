@@ -474,6 +474,36 @@ describe("AuthPage", () => {
       root.unmount();
     });
   });
+
+  it("shows an error with retry when passkey sign-in options fail to load", async () => {
+    getSignInOptionsMock
+      .mockRejectedValueOnce(new Error("Sign-in options unavailable"))
+      .mockResolvedValueOnce({ passkeyOrigin: window.location.origin });
+    const { root } = await mount();
+
+    expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
+    const retryButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent?.includes("Retry"),
+    );
+    expect(retryButton).toBeDefined();
+
+    await act(async () => {
+      retryButton?.click();
+    });
+    await flushReact();
+    await flushReact();
+
+    expect(container.querySelector('[data-query-view="error"]')).toBeNull();
+    expect(
+      Array.from(container.querySelectorAll("button")).some((button) =>
+        button.textContent?.includes("Sign in with a passkey"),
+      ),
+    ).toBe(true);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });
 
 describe("CliAuthPage rate-limit recovery", () => {

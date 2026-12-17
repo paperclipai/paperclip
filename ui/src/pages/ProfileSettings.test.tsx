@@ -111,4 +111,38 @@ describe("ProfileSettings", () => {
     expect(container.querySelector('[data-testid="account-security"]') !== null).toBe(expected);
     await act(async () => root.unmount());
   });
+
+  it("shows an error with retry when health fails to load sign-in security", async () => {
+    mockHealthGet
+      .mockRejectedValueOnce(new Error("Health unavailable"))
+      .mockResolvedValueOnce({ status: "ok", deploymentMode: "authenticated" });
+    const root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><ProfileSettings /></QueryClientProvider>);
+    });
+    await flushReact();
+    await flushReact();
+
+    const findSecurityError = () =>
+      Array.from(container.querySelectorAll('[data-query-view="error"]')).find((el) =>
+        el.textContent?.includes("load sign-in security settings"),
+      );
+    const securityError = findSecurityError();
+    expect(securityError).toBeDefined();
+    const retryButton = Array.from(securityError!.querySelectorAll("button")).find(
+      (button) => button.textContent?.includes("Retry"),
+    );
+    expect(retryButton).toBeDefined();
+
+    await act(async () => {
+      retryButton?.click();
+    });
+    await flushReact();
+    await flushReact();
+
+    expect(findSecurityError()).toBeUndefined();
+    expect(container.querySelector('[data-testid="account-security"]')).not.toBeNull();
+    await act(async () => root.unmount());
+  });
 });

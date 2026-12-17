@@ -47,6 +47,7 @@ export function ProfileSettings() {
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
   });
+  const healthView = useQueryView(healthQuery);
   const showAccountSecurity =
     healthQuery.data?.deploymentMode === "authenticated" && !healthQuery.data.cloud;
 
@@ -298,7 +299,17 @@ export function ProfileSettings() {
 
         <InboxAgentPolicyControl companyId={selectedCompanyId} />
 
-        {showAccountSecurity ? <AccountSecuritySettings /> : null}
+        {showAccountSecurity ? (
+          <AccountSecuritySettings />
+        ) : healthView.kind === "error" ? (
+          <QueryErrorState
+            size="panel"
+            error={healthQuery.error}
+            action="load sign-in security settings"
+            onRetry={healthView.retry}
+            retrying={healthView.isFetching}
+          />
+        ) : null}
       </section>
     </div>
   );

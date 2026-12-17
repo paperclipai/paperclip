@@ -58,6 +58,7 @@ export function AuthPage() {
     queryFn: () => authApi.getSignInOptions(),
     enabled: healthQuery.isSuccess && !healthQuery.data.cloud,
   });
+  const signInOptionsView = useQueryView(signInOptionsQuery);
 
   useEffect(() => {
     if (session) {
@@ -292,6 +293,14 @@ export function AuthPage() {
                   <KeyRound className="size-4" />
                   {passkeyMutation.isPending ? "Waiting for passkey…" : "Sign in with a passkey"}
                 </Button>
+              ) : mode === "sign_in" && signInOptionsView.kind === "error" ? (
+                <QueryErrorState
+                  size="inline"
+                  error={signInOptionsQuery.error}
+                  action="check passkey sign-in availability"
+                  onRetry={signInOptionsView.retry}
+                  retrying={signInOptionsView.isFetching}
+                />
               ) : null}
             </form>
 
