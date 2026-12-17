@@ -358,4 +358,39 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).not.toContain("Implement the accepted plan");
     expect(markdown).not.toContain("old-approved-revision");
   });
+
+  it("renders the Code Mode directive only for eligible nativeRunner runs with codeModeEnabled", () => {
+    const standard = buildPaperclipTaskMarkdown({
+      issue: { ...issue, workMode: "standard" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(standard).toContain("Code Mode directive:");
+    expect(standard).toContain("Code Mode (`run_paperclip_script`) is enabled.");
+    expect(standard).toContain("`await paperclip.<toolName>(...)`");
+    expect(standard).toContain("`Promise.all`");
+
+    const chat = buildPaperclipTaskMarkdown({
+      issue: { ...issue, conversationAgentId: "agent-1" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(chat).toContain("Code Mode directive:");
+
+    for (const omitted of [
+      { issue, nativeRunner: true },
+      { issue, nativeRunner: true, codeModeEnabled: false },
+      { issue, nativeRunner: false, codeModeEnabled: true },
+      { issue, codeModeEnabled: true },
+      { issue: { ...issue, workMode: "skill_test" }, nativeRunner: true, codeModeEnabled: true },
+      {
+        issue: { ...issue, conversationAgentId: "agent-1" },
+        nativeRunner: true,
+        codeModeEnabled: true,
+        onboardingGreeting: true,
+      },
+    ]) {
+      expect(buildPaperclipTaskMarkdown(omitted)).not.toContain("Code Mode directive:");
+    }
+  });
 });

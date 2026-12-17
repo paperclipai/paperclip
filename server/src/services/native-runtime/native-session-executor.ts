@@ -1023,6 +1023,7 @@ type WarmAttachReusableState = {
   managedAiAccountIdentity?: string;
   managedAiCredentialIdentity?: string;
   hasManagedAiCredentialWriteback?: boolean;
+  codeModeEnabled?: boolean;
   isNativeReview: boolean;
   isReleased: () => boolean;
   claim: () => boolean;
@@ -1059,6 +1060,7 @@ export function explainFastPathWarmSessionAttach(input: {
   managedAiAccountIdentity?: string;
   managedAiCredentialIdentity?: string;
   hasManagedAiCredentialWriteback?: boolean;
+  currentCodeModeEnabled?: boolean;
   warmAttachState?: {
     assignedMcpKey: string;
     providerKind: NativeExecutionInput["provider"]["kind"];
@@ -1082,6 +1084,7 @@ export function explainFastPathWarmSessionAttach(input: {
     managedAiAccountIdentity?: string;
     managedAiCredentialIdentity?: string;
     hasManagedAiCredentialWriteback?: boolean;
+    codeModeEnabled?: boolean;
     isNativeReview: boolean;
     isReleased: () => boolean;
   };
@@ -1106,6 +1109,7 @@ export function explainFastPathWarmSessionAttach(input: {
   if (!state) return "no_warm_attach_state";
   if (state.isReleased()) return "warm_state_released";
   if (state.isNativeReview) return "native_review";
+  if (Boolean(state.codeModeEnabled) !== Boolean(input.currentCodeModeEnabled)) return "code_mode_mismatch";
   if (state.assignedMcpKey !== input.currentAssignedMcpKey) return "assigned_mcp_key_mismatch";
   if (state.providerKind !== input.currentProviderKind || state.providerAgent !== input.currentProviderAgent) {
     return "provider_mismatch";
@@ -4447,6 +4451,13 @@ export async function verifyStoppedNativeSessionForContinuation(
   } catch { return null; }
 }
 
+function isCurrentLocalCodexToolContractFingerprint(fingerprint: unknown): boolean {
+  return [false, true].some(
+    (codeModeEnabled) =>
+      fingerprint === nativeToolContractFingerprintForTarget("local", "codex", { codeModeEnabled }),
+  );
+}
+
 /** Prove that a crashed local Codex turn ended without external effects. No provider
  * is launched and no retained state is rewritten. The successor must use a fresh
  * normalized session; the old directory remains available for investigation. */
@@ -4462,7 +4473,7 @@ export async function verifyStoppedNativeSessionForReplacement(
         execution.binding.runId !== run.id || execution.binding.companyId !== run.companyId ||
         execution.binding.agentId !== run.agentId || execution.binding.issueId !== run.nativeIssueId ||
         nativeSessionKey(execution) !== run.nativeSessionId ||
-        record(run.runnerProfileJson).nativeToolContractFingerprint !== nativeToolContractFingerprintForTarget("local")) return null;
+        !isCurrentLocalCodexToolContractFingerprint(record(run.runnerProfileJson).nativeToolContractFingerprint)) return null;
     const scope = nativeSessionScopeKey(execution);
     const idle = () => !activeNativeSessions.has(run.id) && !executingRunnerdSessionScopes.has(scope) &&
       !initializingSessionToolAuthorities.has(scope) && !warmNativeSessions.has(scope);
@@ -4842,8 +4853,9 @@ async function inspectRetainedNativeSessionCleanup(
         nativeSessionKey(execution) !== run.nativeSessionId ||
         execution.provider.kind !== "codex" ||
         execution.session.driverKind !== "codex_app_server" ||
-        record(run.runnerProfileJson).nativeToolContractFingerprint !==
-          nativeToolContractFingerprintForTarget("local")
+        !isCurrentLocalCodexToolContractFingerprint(
+          record(run.runnerProfileJson).nativeToolContractFingerprint,
+        )
       )
         return null;
       const scope = nativeSessionScopeKey(execution);
@@ -8606,6 +8618,7 @@ function nativeSessionConfigDigest(
   executionTargetKind: "local" | "remote" = "local",
   legacyProjectlessRunId?: string,
   recordedToolContractFingerprint?: string,
+  codeModeEnabled = false,
 ): string {
   const executionLocation = {
     executionKind: "local_process",
@@ -8641,7 +8654,11 @@ function nativeSessionConfigDigest(
         // changes so an older thread is rotated instead of falsely resuming
         // without newly required tools.
         nativeToolContractFingerprint:
-          recordedToolContractFingerprint ?? nativeToolContractFingerprintForTarget(executionTargetKind, execution.provider.kind),
+          recordedToolContractFingerprint ?? nativeToolContractFingerprintForTarget(
+            executionTargetKind,
+            execution.provider.kind,
+            { codeModeEnabled },
+          ),
         runtimeContract: nativeRuntimeContractForProvider(execution.provider),
       }),
     )
@@ -8652,13 +8669,15 @@ function matchesRemoteWarmExecution(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
+  codeModeEnabled = false,
+  recordedPreviousToolContractFingerprint?: string,
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
-  const currentDigest = nativeSessionConfigDigest(current, "remote");
-  if (nativeSessionConfigDigest(previous, "remote") === currentDigest) return true;
+  const currentDigest = nativeSessionConfigDigest(current, "remote", undefined, undefined, codeModeEnabled);
+  if (nativeSessionConfigDigest(previous, "remote", undefined, recordedPreviousToolContractFingerprint, codeModeEnabled) === currentDigest) return true;
   return toolRefreshOnResume === true && "runtimeContext" in previous && "runtimeContext" in current &&
     nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
-    nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext }, "remote") === currentDigest;
+    nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext }, "remote", undefined, recordedPreviousToolContractFingerprint, codeModeEnabled) === currentDigest;
 }
 
 function matchesStagedAttachmentExecution(
@@ -12001,6 +12020,7 @@ export function resolveNativeCancellationStatus(input: {
 
 export async function executePaperclipNativeSession(input: {
   responsibilitiesEnabled?: boolean;
+  codeModeEnabled?: boolean;
   getFreshSessionHandoff?: () => Promise<string | null>;
   /** Retire a retained transport so recovery can replace provider tool declarations. */
   refreshTools?: boolean;
@@ -12874,10 +12894,38 @@ async function executePaperclipNativeSessionAttempt(
         readControlState: () => record(JSON.parse(readBoundedNativeFile(
           resolve(root, "control-plane", "control-plane-state.json"), NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
           "runner_durable_identity_too_large").toString("utf8"))),
-        matchesExecution: previous => matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume),
-        loadCheckpoint: previous => loadWarmNativeCheckpoint(previous, nativeSessionConfigDigest(previous, "remote"), "remote"),
-        canReuseProcess: previous => !portableSource && !needsCoreGitHubAccess(input) &&
-          nativeSessionConfigDigest(previous, "remote") === nativeSessionConfigDigest(input.execution, "remote") && canReuseNativeProcess(input,
+        matchesExecution: (previous, previousProfile) => matchesRemoteWarmExecution(
+          previous,
+          input.execution,
+          input.toolRefreshOnResume,
+          input.codeModeEnabled === true,
+          typeof previousProfile?.nativeToolContractFingerprint === "string"
+            ? previousProfile.nativeToolContractFingerprint
+            : undefined,
+        ),
+        loadCheckpoint: (previous, previousProfile) => loadWarmNativeCheckpoint(
+          previous,
+          nativeSessionConfigDigest(
+            previous,
+            "remote",
+            undefined,
+            typeof previousProfile?.nativeToolContractFingerprint === "string"
+              ? previousProfile.nativeToolContractFingerprint
+              : undefined,
+            input.codeModeEnabled === true,
+          ),
+          "remote",
+        ),
+        canReuseProcess: (previous, previousProfile) => !portableSource && !needsCoreGitHubAccess(input) &&
+          nativeSessionConfigDigest(
+            previous,
+            "remote",
+            undefined,
+            typeof previousProfile?.nativeToolContractFingerprint === "string"
+              ? previousProfile.nativeToolContractFingerprint
+              : undefined,
+            input.codeModeEnabled === true,
+          ) === nativeSessionConfigDigest(input.execution, "remote", undefined, undefined, input.codeModeEnabled === true) && canReuseNativeProcess(input,
           record(JSON.parse(readBoundedNativeFile(nativeSessionCheckpointPath(previous),
             NATIVE_WARM_CHECKPOINT_MAX_BYTES, "native_session_supervisor_checkpoint_too_large").toString("utf8"))).processConfigDigest),
       }) ?? undefined;
@@ -13281,7 +13329,13 @@ async function executePaperclipNativeSessionAttempt(
     assertControllerActive();
   };
   const controllerCompatibility = {
-    configDigest: nativeSessionConfigDigest(input.execution, input.runnerExecutionTarget?.kind ?? "local"),
+    configDigest: nativeSessionConfigDigest(
+      input.execution,
+      input.runnerExecutionTarget?.kind ?? "local",
+      undefined,
+      undefined,
+      input.codeModeEnabled === true,
+    ),
     processConfigDigest: nativeProcessReuseKey(input) ?? null,
   };
   const lifecyclePolicy = input.execution.session?.lifecyclePolicy ?? {
@@ -14378,6 +14432,7 @@ async function executePaperclipNativeSessionAttempt(
         managedAiAccountIdentity: input.managedAiAccountIdentity,
         managedAiCredentialIdentity: input.managedAiCredentialIdentity,
         hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
+        currentCodeModeEnabled: input.codeModeEnabled === true,
         warmAttachState: warmState
           ? {
               ...warmState,
@@ -14565,6 +14620,7 @@ async function executePaperclipNativeSessionAttempt(
         apiUrl: resolveLocalRuntimeApiUrl(),
         runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
         responsibilitiesEnabled: input.responsibilitiesEnabled === true,
+        codeModeEnabled: input.codeModeEnabled === true,
         connectorAssignments,
         assignedMcpTools: reboundAssignedMcp ?? undefined,
         assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
@@ -14752,7 +14808,13 @@ async function executePaperclipNativeSessionAttempt(
           remoteWarmRecovery.previousExecution.binding, scopedRunnerdStateRoot(input.execution),
           nativeSessionKey(input.execution));
         if (!suspendedController) throw new Error("native_runner_checkpoint_missing_after_suspension");
-        const verifiedConfigDigest = nativeSessionConfigDigest(remoteWarmRecovery.previousExecution, "remote");
+        const verifiedConfigDigest = nativeSessionConfigDigest(
+          remoteWarmRecovery.previousExecution,
+          "remote",
+          undefined,
+          undefined,
+          input.codeModeEnabled === true,
+        );
         persistWarmNativeCheckpoint(remoteWarmRecovery.previousExecution, verifiedConfigDigest, await recovered.session.snapshot());
         persistedWarmSession = loadWarmNativeCheckpoint(input.execution, verifiedConfigDigest, "remote");
         runnerdBackend = await createRunnerdBackend({
@@ -19076,6 +19138,7 @@ export function remoteCheckpointIncompleteFailure(
 export async function createRunnerdBackend(input: {
   executionContext?: NativeExecutionContext;
   responsibilitiesEnabled?: boolean;
+  codeModeEnabled?: boolean;
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
   db: Db;
@@ -19499,6 +19562,7 @@ async function createRunnerdBackendWithinSessionClaim(
     apiUrl: resolveLocalRuntimeApiUrl(),
     runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
     responsibilitiesEnabled: input.responsibilitiesEnabled === true,
+    codeModeEnabled: input.codeModeEnabled === true,
     ...(nativeReview ? { nativeReview } : {}),
     connectorAssignments,
     assignedMcpTools: assignedMcpHandle.forInitialAuthority,
@@ -19940,6 +20004,7 @@ async function createRunnerdBackendWithinSessionClaim(
       pluginTaskOwnerInputBase: ownerInput,
       pluginTaskLiveWriteback,
       pluginWorkspaceBindings,
+      codeModeEnabled: input.codeModeEnabled === true,
       isNativeReview: Boolean(nativeReview),
       isReleased: () => assignedMcpHandle.isClosed(),
       claim: () => assignedMcpHandle.claimForWarmSession(),
@@ -22332,6 +22397,7 @@ async function createRunnerdBackendWithinSessionClaim(
     managedAiAccountIdentity: input.managedAiAccountIdentity,
     managedAiCredentialIdentity: input.managedAiCredentialIdentity,
     hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
+    codeModeEnabled: input.codeModeEnabled === true,
     isNativeReview: Boolean(nativeReview),
     isReleased: () => assignedMcpHandle.isClosed(),
     claim: () => assignedMcpHandle.claimForWarmSession(),

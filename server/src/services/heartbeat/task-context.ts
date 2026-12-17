@@ -45,7 +45,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -514,6 +514,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     conferenceRoomEnabled: experimentalInstanceSettings.enableConferenceRoomChat === true,
     statusCardsEnabled: experimentalInstanceSettings.enableStatusCards === true,
     responsibilitiesEnabled: experimentalInstanceSettings.enableResponsibilities === true,
+    codeModeEnabled: experimentalInstanceSettings.enableCodeMode === true,
     // Work a routine created, the onboarding task, bar and automation conversations and status update requests are never offered as routines.
     routineSuggestionsEnabled: experimentalInstanceSettings.enableResponsibilities === true
       && issueContext?.originKind !== "routine_execution"
@@ -581,6 +582,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // must also reach resumed turns. Rebuild it from server records each wake.
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
+  context.paperclipCodeModeEnabled = experimentalInstanceSettings.enableCodeMode === true;
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.

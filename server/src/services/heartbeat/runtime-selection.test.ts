@@ -1321,4 +1321,25 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await coordinators(f.run.id)).toHaveLength(1);
   });
 
+  it.each([false, true] as const)(
+    "records codeModeEnabled=%s in runnerProfileJson.nativeToolContractFingerprint",
+    async (codeModeEnabled) => {
+      const f = await fixture();
+      await claimPreparation(f);
+      f.input.config.codeModeEnabled = codeModeEnabled;
+      const selected = await selectHeartbeatRuntime(db, f.input);
+      expect(selected.selected).toBe(true);
+      const saved = await read(f.run.id);
+      const profile = saved.runnerProfileJson as Record<string, unknown>;
+      expect(profile.nativeToolContractFingerprint).toBeTypeOf("string");
+      expect(profile.nativeToolContractFingerprint).toBe(
+        (await import("../native-runtime/native-session-resume.js")).nativeToolContractFingerprintForTarget(
+          "local",
+          "codex",
+          { codeModeEnabled },
+        ),
+      );
+    },
+  );
+
 });

@@ -267,6 +267,10 @@ const idSimilarity = (left: string, right: string) => {
 };
 const toolCallKey = (callId: string) => createHash("sha256").update(callId).digest("hex");
 const toolInputDigest = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
+const codeModeDisabledError = () =>
+  forbidden(
+    "Code Mode is not enabled on this instance. Enable Code Mode in Experimental settings to use run_paperclip_script.",
+  );
 
 type NativeIssueDocument = NonNullable<Awaited<ReturnType<ReturnType<typeof documentService>["getIssueDocumentByKey"]>>>;
 type NativeDocumentContent = { id: string | null; documentId: string; body: string; changeSummary?: string | null };
@@ -296,6 +300,8 @@ type Binding = {
   workMode?: "standard" | "planning" | "ask" | "skill_test";
   /** Instance `enableResponsibilities`, pinned when the turn opens; the routes still enforce it. */
   responsibilitiesEnabled?: boolean;
+  /** Instance `enableCodeMode`, pinned when the turn opens. */
+  codeModeEnabled?: boolean;
   workspaceRoot?: string;
   workspaceBridge?: boolean;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
@@ -555,7 +561,7 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
-    definitions.push(RUN_PAPERCLIP_SCRIPT_DEFINITION);
+    if (this.binding.codeModeEnabled === true) definitions.push(RUN_PAPERCLIP_SCRIPT_DEFINITION);
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
@@ -4337,7 +4343,10 @@ export class PaperclipRunnerToolAuthority {
     issue: { workMode: string },
   ): Promise<{ result: unknown; isError?: boolean } | null> {
     const input = runPaperclipScriptSchema.safeParse(call.arguments);
-    if (!input.success) return null;
+    if (!input.success) {
+      if (this.binding.codeModeEnabled !== true) throw codeModeDisabledError();
+      return null;
+    }
     const digest = scriptInputDigest(input.data);
     const receipts = record(record(run.resultJson).scriptToolReceipts);
     const idempotencyKey = input.data.idempotencyKey?.trim();
@@ -4358,6 +4367,7 @@ export class PaperclipRunnerToolAuthority {
       // even if issue.workMode later moved to planning/ask.
       return null;
     }
+    if (this.binding.codeModeEnabled !== true) throw codeModeDisabledError();
     const effectiveReadOnly = Boolean(input.data.readOnly) || issue.workMode !== "standard";
     if (effectiveReadOnly) {
       return this.#recoverRead(call, () => this.#execute(call, { forceScriptReadOnly: true }));
@@ -4369,6 +4379,7 @@ export class PaperclipRunnerToolAuthority {
     call: { tool: string; callId: string; arguments: unknown },
     options?: { forceReadOnly?: boolean },
   ): Promise<unknown> {
+    if (this.binding.codeModeEnabled !== true) throw codeModeDisabledError();
     const parsed = runPaperclipScriptSchema.safeParse(call.arguments);
     if (!parsed.success) {
       throw badRequest("Invalid run_paperclip_script arguments", { issues: parsed.error.issues });

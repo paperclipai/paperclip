@@ -43,11 +43,13 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
+  options?: { codeModeEnabled?: boolean },
 ): string {
+  const codeModeEnabled = options?.codeModeEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: "paperclip.native-tool-contract.v21",
+        schema: "paperclip.native-tool-contract.v22",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -64,7 +66,8 @@ export function nativeToolContractFingerprintForTarget(
           structuredHumanInput:
             "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
-          runPaperclipScript: "always_advertised_standard_planning_ask.v1",
+          runPaperclipScript: "experimental_enable_code_mode_gated.v1",
+          codeModeEnabled,
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -98,7 +101,7 @@ export function nativeToolContractFingerprintForTarget(
             version: 1,
           },
           { name: "request_human_input", version: 1 },
-          { name: "run_paperclip_script", version: 1 },
+          ...(codeModeEnabled ? [{ name: "run_paperclip_script", version: 1 }] : []),
         ],
       }),
     )
@@ -611,6 +614,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  codeModeEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -638,6 +642,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        codeModeEnabled: input.codeModeEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -649,6 +654,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        codeModeEnabled: input.codeModeEnabled,
       })
     : null;
   if (checkpoint)
@@ -698,6 +704,7 @@ export function rebindNativeSessionCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  codeModeEnabled?: boolean;
 }): PersistedNativeSession | null {
   if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
   // The source is still the progress barrier. Its provider session cannot be
@@ -723,7 +730,11 @@ export function rebindNativeSessionCheckpoint(input: {
   if (isNativeProviderStateUnsaved(previousProfile)) return null;
   if (
     previousProfile.nativeToolContractFingerprint !==
-    nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind)
+    nativeToolContractFingerprintForTarget(
+      input.executionTargetKind ?? "local",
+      input.currentExecution.provider.kind,
+      { codeModeEnabled: input.codeModeEnabled === true },
+    )
   ) {
     return null;
   }

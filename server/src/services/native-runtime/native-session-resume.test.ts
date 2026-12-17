@@ -2792,6 +2792,12 @@ describe("rebindNativeSessionCheckpoint", () => {
       retainedFingerprint:
         "sha256:1ab8753aa806daf932b5058ee79046f024966566c5253f97bc9e31f11abae160",
     },
+    {
+      contract: "Code Mode experimental enableCodeMode gate",
+      // Deployed v21 threads unconditionally advertised run_paperclip_script.
+      retainedFingerprint:
+        "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445",
+    },
   ])(
     "refreshes retained $contract without changing the Paperclip task or prior history",
     ({ contract, retainedFingerprint }) => {
@@ -2924,6 +2930,50 @@ describe("rebindNativeSessionCheckpoint", () => {
         executionTargetKind: "remote",
       }),
     ).toBeNull();
+  });
+
+  it("rotates checkpoints when enableCodeMode toggles in either direction", () => {
+    for (const [prevEnabled, nextEnabled] of [
+      [false, true],
+      [true, false],
+    ] as const) {
+      const priorFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+        codeModeEnabled: prevEnabled,
+      });
+      const currentFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+        codeModeEnabled: nextEnabled,
+      });
+      expect(currentFingerprint).not.toBe(priorFingerprint);
+      const prior = previousRun({ nativeToolContractFingerprint: priorFingerprint });
+      const modes: boolean[] = [];
+      const rotated = buildNativeExecutionWithCheckpoint({
+        previousRun: prior,
+        normalizedSessionId,
+        codeModeEnabled: nextEnabled,
+        buildExecution: (options) => {
+          modes.push(options.resumedSession);
+          const current = execution(currentRunId);
+          return {
+            ...current,
+            session: { ...current.session, normalizedSessionId: options.normalizedSessionId },
+          };
+        },
+      });
+      expect(modes).toEqual([true, false]);
+      expect(rotated.checkpoint).toBeNull();
+      expect(rotated.normalizedSessionId).not.toBe(normalizedSessionId);
+    }
+
+    const enabledFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+      codeModeEnabled: true,
+    });
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: enabledFingerprint }),
+        currentExecution: execution(currentRunId),
+        codeModeEnabled: true,
+      }),
+    ).not.toBeNull();
   });
 
 
