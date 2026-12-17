@@ -959,6 +959,19 @@ export async function listRecordDocumentRevisions(
   };
 }
 
+function buildDocumentRevisionRefCondition(decodedRef: string) {
+  if (isUuid(decodedRef)) {
+    return eq(documentRevisions.id, decodedRef);
+  }
+  if (/^[1-9]\d*$/.test(decodedRef)) {
+    const revNum = Number(decodedRef);
+    if (Number.isSafeInteger(revNum) && revNum > 0) {
+      return eq(documentRevisions.revisionNumber, revNum);
+    }
+  }
+  return null;
+}
+
 export async function getRecordDocumentRevision(
   db: Db,
   companyId: string,
@@ -975,7 +988,8 @@ export async function getRecordDocumentRevision(
   await assertDatabasePermission(db, databaseRow, actor, "read");
 
   const decodedRevId = decodeRefParam(revisionId);
-  if (!recordRow.documentId || !isUuid(decodedRevId)) {
+  const revRefCond = buildDocumentRevisionRefCondition(decodedRevId);
+  if (!recordRow.documentId || !revRefCond) {
     throw notFound("Document revision not found");
   }
 
@@ -1003,7 +1017,7 @@ export async function getRecordDocumentRevision(
       and(
         eq(documentRevisions.companyId, companyId),
         eq(documentRevisions.documentId, recordRow.documentId),
-        eq(documentRevisions.id, decodedRevId),
+        revRefCond,
       ),
     )
     .limit(1);
@@ -1069,7 +1083,8 @@ export async function restoreRecordDocumentRevision(
     }
 
     const decodedRevId = decodeRefParam(revisionId);
-    if (!recordRow.documentId || !isUuid(decodedRevId)) {
+    const revRefCond = buildDocumentRevisionRefCondition(decodedRevId);
+    if (!recordRow.documentId || !revRefCond) {
       throw notFound("Document revision not found");
     }
 
@@ -1098,7 +1113,7 @@ export async function restoreRecordDocumentRevision(
         and(
           eq(documentRevisions.companyId, companyId),
           eq(documentRevisions.documentId, docRow.id),
-          eq(documentRevisions.id, decodedRevId),
+          revRefCond,
         ),
       )
       .limit(1);

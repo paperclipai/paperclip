@@ -311,4 +311,129 @@ describe("RecordHistorySection & RecordDocumentSection history", () => {
     expect(historyTrigger).not.toBeNull();
     expect(historyTrigger.textContent).toContain("v2");
   });
+
+  it("paginates 300 document revisions with linear author-lookup work and keeps history mounted when notes are cleared", async () => {
+    const TOTAL_REVISIONS = 300;
+    const PAGE_SIZE = 30;
+    const PAGES = TOTAL_REVISIONS / PAGE_SIZE;
+
+    mockListDocumentRevisions.mockImplementation(
+      async (_companyId: string, _recordId: string, params?: { cursor?: string; limit?: number }) => {
+        const pageIndex = params?.cursor ? Number(params.cursor) : 0;
+        const startRev = TOTAL_REVISIONS - pageIndex * PAGE_SIZE;
+        const endRev = Math.max(1, startRev - PAGE_SIZE + 1);
+        const revisions = [];
+        for (let revNum = startRev; revNum >= endRev; revNum -= 1) {
+          revisions.push({
+            id: `rev-${revNum}`,
+            documentId: "doc-1",
+            revisionNumber: revNum,
+            title: "Spec",
+            format: "markdown",
+            bodyLength: 100 + revNum,
+            changeSummary: `Edit #${revNum}`,
+            createdByAgentId: null,
+            createdByUserId: `user-${revNum % 5}`,
+            createdByRunId: null,
+            createdAt: "2026-01-02T00:00:00.000Z",
+            isLatest: revNum === TOTAL_REVISIONS,
+          });
+        }
+        return {
+          documentId: "doc-1",
+          latestRevisionId: `rev-${TOTAL_REVISIONS}`,
+          latestRevisionNumber: TOTAL_REVISIONS,
+          revisions,
+          nextCursor: pageIndex + 1 < PAGES ? String(pageIndex + 1) : null,
+        } satisfies ListRecordDocumentRevisionsResponse;
+      },
+    );
+
+    // Deterministic work-bound counter for O(N) author lookups across all rendered pages
+    const MAX_LOOKUPS = 6000;
+    let lookupCount = 0;
+    const baseUserMap = new Map<string, string>([
+      ["user-0", "Alice"],
+      ["user-1", "Bob"],
+      ["user-2", "Carol"],
+      ["user-3", "Dave"],
+      ["user-4", "Eve"],
+    ]);
+    const trackedUserLabels: ReadonlyMap<string, string> = {
+      ...baseUserMap,
+      size: baseUserMap.size,
+      entries: () => baseUserMap.entries(),
+      keys: () => baseUserMap.keys(),
+      values: () => baseUserMap.values(),
+      forEach: (cb) => baseUserMap.forEach(cb),
+      has: (k) => baseUserMap.has(k),
+      [Symbol.iterator]: () => baseUserMap[Symbol.iterator](),
+      get: (key: string) => {
+        lookupCount += 1;
+        if (lookupCount > MAX_LOOKUPS) {
+          throw new Error(`Author lookup work exceeded linear bound (${MAX_LOOKUPS})`);
+        }
+        return baseUserMap.get(key);
+      },
+    };
+
+    const clearedDoc: RecordDocumentSummary = {
+      ...SAMPLE_DOC,
+      body: "",
+      latestRevisionId: `rev-${TOTAL_REVISIONS}`,
+      latestRevisionNumber: TOTAL_REVISIONS,
+    };
+
+    root = renderWithProviders(
+      container,
+      <RecordDocumentSection
+        companyId="company-1"
+        recordId="rec-1"
+        body=""
+        document={clearedDoc}
+        userLabels={trackedUserLabels}
+        onSaveBody={vi.fn()}
+        onRestoreRevision={vi.fn()}
+      />,
+    );
+
+    // History trigger stays mounted even when notes body is cleared
+    const historyTrigger = container.querySelector(
+      'button[aria-label="Document history"]',
+    ) as HTMLButtonElement;
+    expect(historyTrigger).not.toBeNull();
+    expect(historyTrigger.textContent).toContain(`v${TOTAL_REVISIONS}`);
+
+    // Open dropdown menu via keyboard Enter (supported cleanly by Radix DropdownMenu in jsdom)
+    await act(async () => {
+      historyTrigger.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain(`v${TOTAL_REVISIONS}`);
+      expect(document.body.textContent).toContain("Load older revisions");
+    });
+
+    // Page through all 10 pages (300 revisions total)
+    for (let page = 1; page < PAGES; page += 1) {
+      const loadMoreBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Load older revisions"),
+      );
+      expect(loadMoreBtn).toBeDefined();
+      await act(async () => {
+        loadMoreBtn!.click();
+      });
+      const expectedMinRev = TOTAL_REVISIONS - (page + 1) * PAGE_SIZE + 1;
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain(`v${expectedMinRev}`);
+      });
+    }
+
+    expect(mockListDocumentRevisions).toHaveBeenCalledTimes(PAGES);
+    expect(document.body.textContent).toContain("v1");
+    expect(lookupCount).toBeGreaterThanOrEqual(TOTAL_REVISIONS);
+    expect(lookupCount).toBeLessThanOrEqual(MAX_LOOKUPS);
+  });
 });

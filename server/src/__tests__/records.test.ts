@@ -3006,13 +3006,20 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       expect(rev.body).toBe(expectedBodies.get(rev.revisionNumber));
     }
 
-    // Single revision GET reconstructs an intermediate delta revision (rev 5)
+    // Single revision GET reconstructs an intermediate delta revision (rev 5) by UUID and by revisionNumber
     const rev5Meta = revFullList.body.revisions.find((r: { revisionNumber: number }) => r.revisionNumber === 5);
     const rev5Res = await request(app)
       .get(`/api/companies/${companyId}/records/${recordId}/document/revisions/${rev5Meta.id}`)
       .set("x-test-user-id", ownerUserId)
       .expect(200);
     expect(rev5Res.body.body).toBe(expectedBodies.get(5));
+
+    const rev5ByNumberRes = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/document/revisions/5`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(rev5ByNumberRes.body.id).toBe(rev5Meta.id);
+    expect(rev5ByNumberRes.body.body).toBe(expectedBodies.get(5));
 
     // Restoring the latest revision returns 409
     const latestMeta = revFullList.body.revisions[0];
