@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { eq, ne } from "drizzle-orm";
+import { eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -135,6 +135,17 @@ suite("retained orphan sandbox on the shared ownership path", () => {
     expect(await expireAbandonedWorkspaceFileHoldsWhenDue(db, new Date(abandonedAt.getTime() + 30 * DAY + 1_000))).toEqual({ expired: 1 });
     await pass();
     expect(await row(leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "retained_orphan_sandbox_released" });
+  });
+
+  it("uses the same 30-day deadline when the database timezone changes its clock", async () => {
+    const runId = await run("failed"), leaseId = await retainedOrphan(runId);
+    const abandonedAt = new Date("2027-03-01T12:00:00.000Z");
+    await setAsideFiles(leaseId, runId, abandonedAt, 7);
+    const next = await db.transaction(async tx => {
+      await tx.execute(sql`set local timezone to 'America/New_York'`);
+      return nextAbandonedWorkspaceFileHoldExpiryAt(tx);
+    });
+    expect(next).toBe(abandonedAt.getTime() + 30 * DAY);
   });
 
   it("marks the lease when the orphaned-run-lease settle stops and keeps its sandbox", async () => {

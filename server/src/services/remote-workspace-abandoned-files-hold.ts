@@ -216,7 +216,7 @@ async function deferAbandonedWorkspaceFilesExpiry(db: Db, companyId: string, wor
 function receiptExpirySql() {
   return sql`greatest(case when receipt->>'retainUntil' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' then (receipt->>'retainUntil')::timestamptz end,
     case when receipt->>'abandonedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
-      then (receipt->>'abandonedAt')::timestamptz + ${`${ABANDONED_WORKSPACE_FILES_RETENTION_DAYS} days`}::interval end,
+      then (receipt->>'abandonedAt')::timestamptz + ${`${ABANDONED_WORKSPACE_FILES_RETENTION_DAYS * 24} hours`}::interval end,
     'epoch'::timestamptz)`;
 }
 
