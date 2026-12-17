@@ -434,7 +434,7 @@ async function restartFixture(tokens: string, sidecarArgs = "", optIn = true, ba
     server.closeAllConnections(); await new Promise<void>(done => server.close(() => done()));
     await rm(root, { recursive: true, force: true });
   };
-  return { root, identity, nativeIdentity, execution, diagnostics, calls, backend, first, restarted, relaunched, atRestart, fail, dispose, waitedForTurnStart: () => backlogControl?.waitedForTurnStart() ?? false };
+  return { controller: () => authority, root, identity, nativeIdentity, execution, diagnostics, calls, backend, first, restarted, relaunched, atRestart, fail, dispose, waitedForTurnStart: () => backlogControl?.waitedForTurnStart() ?? false };
 }
 
 async function runRestartScenario(tokens: string, options: { waitMs: number; lastTurnId: string; detachDelayMs?: number; holdFirstToolCall?: boolean; snapshotAtProviderTurn?: boolean; backlog?: BacklogAtReattach }) {
@@ -480,7 +480,7 @@ const replyResult: PrpStructuredRunResult = { schema: "paperclip.run_result.v1",
   evidence: [], verification: [], attentionRequests: [], artifacts: [] };
 
 async function runConsumerRestartScenario(tokens: string, options: { at: "wait" | "provider-turn" | "turn"; waitMs: number; replyResult?: boolean; holdFirstToolCall?: boolean; sidecarArgs?: string; optIn?: boolean;
-  slowAppend?: (event: PrpEvent) => boolean; holdWaitCheckpoint?: boolean; backlog?: BacklogAtReattach; retryAfterRefusal?: boolean; externalCheckpoint?: boolean }) {
+  slowAppend?: (event: PrpEvent) => boolean; holdWaitCheckpoint?: boolean; backlog?: BacklogAtReattach; retryAfterRefusal?: boolean; crashRetryOnce?: boolean; externalCheckpoint?: boolean }) {
   const fixture = await restartFixture(tokens, options.sidecarArgs, options.optIn ?? true, options.backlog, options.externalCheckpoint);
   const { identity, execution } = fixture;
   const appended: PrpEvent[] = [], committed: PrpEvent[] = [], appendedAt: number[] = [], checkpoints: PersistedNativeSession[] = [];
@@ -557,7 +557,15 @@ async function runConsumerRestartScenario(tokens: string, options: { at: "wait" 
     if (options.retryAfterRefusal) {
       await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 10_000, interval: 20 });
       const retryCheckpoint = checkpoints.at(-1)!;
-      const third = await fixture.relaunched(retryCheckpoint);
+      let third = await fixture.relaunched(retryCheckpoint);
+      if (options.crashRetryOnce) {
+        const crashed = await fixture.backend(third).recoverSession!(retryCheckpoint, { signal: new AbortController().signal });
+        expect(crashed.recovered, crashed.reason ?? "").toBe(true);
+        await vi.waitFor(() => expect(fixture.controller()!.store.state.committedEvents.some(event => event.eventType === "session.resumed")).toBe(true), { timeout: 10_000, interval: 20 });
+        const reattach = fixture.restarted(third, retryCheckpoint, { resumeActiveTurnId: retryCheckpoint.activeTurnId ?? null });
+        await crashed.session!.detachControllerForRestart!();
+        third = reattach().second;
+      }
       retryOutcome = await execute(fixture.backend(third), false, { persistedSession: retryCheckpoint, resumeInterruptedTurn: true, providerTurnWait: { startedAtMs: awaitingAt } });
       retryClose = await third.transport.close().then(() => "closed", (error: unknown) => String(error instanceof Error ? error.message : error));
     }
@@ -750,10 +758,12 @@ it.skipIf(process.platform === "win32").each([
 }, 60_000);
 
 it.skipIf(process.platform === "win32").each([
-  ["a local Runner", false],
-  ["a Runner whose control state is saved outside the process, as for a remote Runner", true],
-] as const)("finishes the run on the next recovery after a refused recovery stopped a later provider turn of %s", async (_case, externalCheckpoint) => {
-  const run = await runConsumerRestartScenario("live provider-turn provider-turns=live/resolved provider-goal-at-terminal provider-turn-delay-ms=300 provider-turn-gap-ms=2500", { at: "provider-turn", waitMs: 3_500, backlog: "after-turn-stop", retryAfterRefusal: true, externalCheckpoint });
+  ["a local Runner", false, false],
+  ["a Runner whose control state is saved outside the process, as for a remote Runner", true, false],
+  ["a local Runner, when the controller of the next recovery also stops", false, true],
+  ["a Runner whose control state is saved outside the process, when the controller of the next recovery also stops", true, true],
+] as const)("finishes the run after a refused recovery stopped a later provider turn of %s", async (_case, externalCheckpoint, crashRetryOnce) => {
+  const run = await runConsumerRestartScenario("live provider-turn provider-turns=live/resolved provider-goal-at-terminal provider-turn-delay-ms=300 provider-turn-gap-ms=2500", { at: "provider-turn", waitMs: 3_500, backlog: "after-turn-stop", retryAfterRefusal: true, externalCheckpoint, crashRetryOnce });
   expect(run.outcome).toContain("thread/read exposed active turn provider-2 instead of persisted active turn provider-1");
   const settled = run.appendedAfterRestart.filter(event => ["turn.started", "turn.failed", "turn.completed", "run.result.proposed"].includes(event.eventType));
   const continuation = settled.at(-1)!.turnId!;

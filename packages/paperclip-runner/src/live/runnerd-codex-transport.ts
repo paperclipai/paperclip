@@ -1175,6 +1175,36 @@ function runnerdStoppedTurnTerminal(
   };
 }
 
+export function runnerdTurnOutcome(
+  state: {
+    commands: readonly RunnerdStoppedTurnCommand[];
+    committedEvents: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[];
+    identity: { runId: string };
+  },
+  turnId: string,
+): { terminal: RunnerdRecoveredTurnTerminal; recorded: boolean } | null {
+  const recorded = runnerdRecoveredTurnTerminal(state.committedEvents, turnId);
+  if (recorded !== null) return { terminal: recorded, recorded: true };
+  const stopped = runnerdStoppedTurnTerminal(state.commands, turnId, state.committedEvents, state.identity.runId);
+  return stopped === null ? null : { terminal: stopped, recorded: false };
+}
+
+export function runnerdLastStoppedTurnId(commands: readonly RunnerdStoppedTurnCommand[]): string | null {
+  for (const command of [...commands].reverse()) {
+    if (command.status !== "completed") continue;
+    if (command.type === "turn.start") return null;
+    const result = record(record(command.result).result);
+    if (command.type === "turn.stop" && result.status === "stopped" && result.providerExitConfirmed === true
+      && typeof result.providerTurnId === "string" && result.providerTurnId.length > 0) return result.providerTurnId;
+  }
+  return null;
+}
+
+export function runnerdProviderRestartedAfterLatestTurn(events: readonly { eventType: string }[]): boolean {
+  const latest = events.findLast(event => event.eventType === "turn.started" || event.eventType === "session.resumed");
+  return latest?.eventType === "session.resumed";
+}
+
 /** The provider turn a durable terminal names, when it names one explicitly. */
 function runnerdTerminalProviderTurnId(eventType: string, payload: unknown): string | null {
   const named = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
@@ -4546,9 +4576,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   } | null = null;
   #checkpointProviderIdentityConfirmed = false;
   #turnId = "";
-  #openProviderTurn: { turnId: string; sourceSeq: number } | null = null;
-  #sessionResumedSourceSeq = 0;
-  #restoredControllerSeq = 0;
+  #restoredStoppedTurnId: string | null = null;
   readonly #deliveredProviderTurnStarts = new Set<string>();
   #turnStartResponsePending = false;
   #turnStartResponseSettled: Promise<void> = Promise.resolve();
@@ -4993,15 +5021,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         while (Date.now() < recoveryDeadline) {
           this.#throwIfFailed();
           this.#pumpEvents();
-          const committedEvents = this.#core?.store.state.committedEvents ?? [];
-          terminal =
-            runnerdRecoveredTurnTerminal(committedEvents, this.#turnId) ??
-            runnerdStoppedTurnTerminal(
-              this.#core?.store.state.commands ?? [],
-              this.#turnId,
-              committedEvents,
-              this.#core?.store.state.identity.runId,
-            );
+          terminal = this.#core ? runnerdTurnOutcome(this.#core.store.state, this.#turnId)?.terminal ?? null : null;
           if (terminal !== null) break;
           await new Promise((resolveWait) => setTimeout(resolveWait, 10));
         }
@@ -7655,7 +7675,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         : {}),
       connectionLeaseTtlMs: 60 * 60 * 1_000,
     });
-    this.#restoredControllerSeq = core.store.state.commands.at(-1)?.controllerSeq ?? 0;
+    const stoppedTurnId = runnerdLastStoppedTurnId(core.store.state.commands);
+    this.#restoredStoppedTurnId = stoppedTurnId === this.options.resumeActiveTurnId ? null : stoppedTurnId;
     this.#core = core;
     this.#followCommittedEvents(core);
     if (this.options.adoptExistingRunner) {
@@ -8381,7 +8402,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#turnId = start.turnId;
     if (this.#deliveredProviderTurnStarts.has(start.turnId)) return;
     this.#deliveredProviderTurnStarts.add(start.turnId);
-    this.#openProviderTurn = { turnId: start.turnId, sourceSeq };
     this.#queue.push({ method: "turn/started", params: rehydrateRunnerdTurnNotification(start.payload, this.#threadId, start.turnId, "turn/started") });
   }
 
@@ -8950,7 +8970,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         if (this.#deferredTurnStartEvents.length > 0) return "held";
-        this.#settleStoppedProviderTurn(core);
+        this.#settleRestoredStoppedTurn(core);
         return "none";
       }
       const fromDeferredQueue = deferredEvent !== undefined;
@@ -9281,13 +9301,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (typeof providerTurnId === "string" && providerTurnId.length > 0) {
             this.#turnId = providerTurnId;
             this.#deliveredProviderTurnStarts.add(providerTurnId);
-            this.#openProviderTurn = { turnId: providerTurnId, sourceSeq: event.sourceSeq };
             if (this.#turnStartResponsePending) {
               this.#observedTurnStartEpoch = this.#turnStartResponseEpoch;
             }
           }
         }
-        if (method === "turn/completed") this.#openProviderTurn = null;
         this.#queue.push({
           method,
           params,
@@ -9343,17 +9361,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  #settleStoppedProviderTurn(core: DurablePrpControlPlane): void {
-    const open = this.#openProviderTurn;
-    if (open === null || open.turnId !== this.#turnId || this.#turnStartResponsePending
-      || this.#sessionResumedSourceSeq <= open.sourceSeq) return;
-    const { commands, committedEvents, identity } = core.store.state;
-    const terminal = runnerdStoppedTurnTerminal(
-      commands.filter(command => command.controllerSeq <= this.#restoredControllerSeq), open.turnId, committedEvents, identity.runId);
-    if (terminal === null) return;
-    this.#openProviderTurn = null;
+  #settleRestoredStoppedTurn(core: DurablePrpControlPlane): void {
+    const turnId = this.#restoredStoppedTurnId;
+    if (turnId === null || this.#turnStartResponsePending) return;
+    const { state } = core.store;
+    if (!runnerdProviderRestartedAfterLatestTurn(state.committedEvents)) return;
+    this.#restoredStoppedTurnId = null;
+    if (this.#providerStartedTurns()) this.#deliverProviderTurnStart(state.committedEvents, this.#eventSourceSeq + 1);
+    const outcome = runnerdTurnOutcome(state, turnId);
+    if (this.#turnId !== turnId || outcome === null || outcome.recorded) return;
     this.#queue.push({ method: "turn/completed", params: {
-      threadId: this.#threadId, turnId: open.turnId, turn: { id: open.turnId, items: [], ...terminal },
+      threadId: this.#threadId, turnId, turn: { id: turnId, items: [], ...outcome.terminal },
     } });
   }
 
@@ -9366,7 +9384,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return;
     }
     this.#providerIdentityEventType = event.eventType;
-    if (event.eventType === "session.resumed") this.#sessionResumedSourceSeq = event.sourceSeq;
     const started = record(record(event.envelope.payload).payload);
     const runtimeIdentity = record(started.runtimeIdentity);
     const descriptor = record(started.providerDescriptor);

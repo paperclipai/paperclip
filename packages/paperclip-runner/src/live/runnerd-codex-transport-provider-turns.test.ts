@@ -10,6 +10,9 @@ import * as durableControlPlane from "../control-plane/durable-prp-control-plane
 import {
   createCapabilityRunnerdCodexTransport,
   createRunnerdTurnStartCursor,
+  runnerdLastStoppedTurnId,
+  runnerdProviderRestartedAfterLatestTurn,
+  runnerdTurnOutcome,
   rehydrateRunnerdItemNotification,
   rehydrateRunnerdTurnNotification,
 } from "./runnerd-codex-transport.js";
@@ -194,4 +197,43 @@ it("reads each replayed event once while it waits for the active turn's start", 
   }
   expect(reads).toBe(9_999);
   expect(cursor.behind([...events, loggedEvent(10_001, "turn.started", providerTurnStart("turn-2"))])).toBe(false);
+});
+
+const command = (type: string, providerTurnId: string, result: Record<string, unknown> = {}, status: "completed" | "pending" = "completed") =>
+  ({ type, status, result: status === "pending" ? null : { result: { providerTurnId, ...result } } });
+const confirmedStop = (turnId: string) => command("turn.stop", turnId, { status: "stopped", providerExitConfirmed: true });
+
+it("names the stopped turn only from a confirmed stop that no later turn followed", () => {
+  expect(runnerdLastStoppedTurnId([command("turn.start", "turn-1"), confirmedStop("provider-2")])).toBe("provider-2");
+  expect(runnerdLastStoppedTurnId([confirmedStop("provider-2"), { type: "turn.stop", status: "completed", result: { result: { status: "stopped", providerTurnId: null, providerExitConfirmed: true } } }])).toBe("provider-2");
+  expect(runnerdLastStoppedTurnId([command("turn.start", "turn-1")])).toBeNull();
+  expect(runnerdLastStoppedTurnId([command("turn.start", "turn-1"), command("turn.stop", "provider-2", {}, "pending")])).toBeNull();
+  expect(runnerdLastStoppedTurnId([command("turn.stop", "provider-2", { status: "stopped", providerExitConfirmed: false })])).toBeNull();
+  expect(runnerdLastStoppedTurnId([confirmedStop("provider-2"), command("turn.start", "turn-3")])).toBeNull();
+});
+
+it("keeps the recorded end of a stopped turn and creates an end only when there is none", () => {
+  const state = (...committedEvents: ReturnType<typeof loggedEvent>[]) => ({ commands: [confirmedStop("provider-2")], committedEvents, identity: { runId: "run-1" } });
+  const start = loggedEvent(1, "turn.started", providerTurnStart("provider-2"));
+  expect(runnerdTurnOutcome(state(start, loggedEvent(2, "turn.completed", providerTurnTerminal("provider-2"))), "provider-2")).toEqual({ recorded: true, terminal: { status: "completed", error: null } });
+  expect(runnerdTurnOutcome(state(start), "provider-2")).toMatchObject({ recorded: false, terminal: { status: "failed", error: { code: "provider_turn_lost_on_restore" } } });
+  expect(runnerdTurnOutcome(state(start), "provider-3")).toBeNull();
+});
+
+it("treats a stopped turn as over only when the provider restarted after the latest turn start", () => {
+  const [start, resumed] = [{ eventType: "turn.started" }, { eventType: "session.resumed" }];
+  expect(runnerdProviderRestartedAfterLatestTurn([start])).toBe(false);
+  expect(runnerdProviderRestartedAfterLatestTurn([start, resumed, { eventType: "session.capabilities.updated" }])).toBe(true);
+  expect(runnerdProviderRestartedAfterLatestTurn([start, resumed, start])).toBe(false);
+});
+
+it("never removes the latest turn start from the event window", () => {
+  const event = (sourceSeq: number, eventType: string) => ({ sourceSeq, sourceEventId: `event-${sourceSeq}`, eventType, priority: 1 as const, envelope: {}, deliveryCount: 1, logicalEffectCount: 1 });
+  const identity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "run-1", normalizedSessionId: "session", turnId: "turn", itemId: "item" };
+  const committedEvents = [event(1, "turn.started"), event(2, "turn.started")];
+  for (let seq = 3; seq < 5_000; seq += 1) {
+    committedEvents.push(event(seq, "item.delta"));
+    if (committedEvents.length > 64) committedEvents.splice(durableControlPlane.evictionCandidate({ committedEvents, commands: [], identity }), 1);
+  }
+  expect(committedEvents.filter(item => item.eventType === "turn.started").map(item => item.sourceSeq)).toEqual([2]);
 });
