@@ -661,9 +661,14 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         }
         const SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS = 120;
         const SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS = 360;
-        const truncateAutocompleteDescription = (raw: string | null, sqlTruncated: boolean): string | null => {
+        const truncateAutocompleteDescription = (raw: string | null): string | null => {
           if (raw == null) return null;
-          const collapsed = raw.replace(/\s+/g, " ").trim();
+          const rawChars = Array.from(raw);
+          const sqlTruncated = rawChars.length > SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS;
+          const bounded = sqlTruncated
+            ? rawChars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS).join("")
+            : raw;
+          const collapsed = bounded.replace(/\s+/g, " ").trim();
           if (collapsed.length === 0) return null;
           const chars = Array.from(collapsed);
           if (chars.length <= SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS) {
@@ -683,8 +688,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
               key: companySkills.key,
               name: companySkills.name,
               slug: companySkills.slug,
-              description: sql<string | null>`left(btrim(${companySkills.description}, E' \\t\\r\\n'), ${SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS})`,
-              descriptionTruncated: sql<boolean>`coalesce(char_length(btrim(${companySkills.description}, E' \\t\\r\\n')) > ${SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS}, false)`,
+              description: sql<string | null>`left(${companySkills.description}, ${SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS + 1})`,
               currentVersionId: companySkills.currentVersionId,
             })
             .from(companySkills)
@@ -712,12 +716,12 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
         );
         res.json(
-          rows.map(({ id, key, name, slug, description, descriptionTruncated }) => ({
+          rows.map(({ id, key, name, slug, description }) => ({
             id,
             key,
             name,
             slug,
-            description: truncateAutocompleteDescription(description, Boolean(descriptionTruncated)),
+            description: truncateAutocompleteDescription(description),
           })),
         );
         return;
