@@ -106,8 +106,6 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
       initialProvider={preset?.provider}
       initialProtocol={preset?.protocol ?? pluginProvider?.protocol}
       initialPluginKey={pluginProvider?.pluginKey}
-      initialBaseUrl={preset?.baseUrl}
-      initialModels={preset?.models}
       providerLabel={preset?.label ?? pluginProvider?.name}
       onCancel={() => navigate("/apps")}
       onComplete={binding => navigate(`/apps/${binding.connectionId}/permissions`)}

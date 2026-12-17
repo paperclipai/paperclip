@@ -1739,7 +1739,7 @@
     {
       "slug": "sparkmaas",
       "provider": "SparkMaaS",
-      "catalogVisible": true,
+      "catalogVisible": false,
       "localAsset": "/brands/apps/sparkmaas.svg"
     },
     {

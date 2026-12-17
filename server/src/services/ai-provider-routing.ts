@@ -1,7 +1,4 @@
 import { OPENROUTER_ATTRIBUTION_HEADERS, isOpenRouterUrl, openRouterClaudeHeaders, openRouterCodexHeaders } from "@paperclipai/shared/openrouter-attribution";
-import { sparkMaaSHermesConfig, sparkMaaSModel, sparkMaaSOpenCodeModel } from "./sparkmaas-provider.js";
-import { mkdir, writeFile } from "node:fs/promises";
-import path from "node:path";
 import {
   aiRoutingBaseUrl,
   aiRoutingModel,
@@ -19,10 +16,8 @@ export function managedProviderRouting(
   const config: Record<string, unknown> = {};
   let codexConfig = "";
   let hermesConfig = "";
-  let extraFiles: { path: string; content: string }[] = [];
   const baseUrl = aiRoutingBaseUrl(route, harness);
   const openrouter = isOpenRouterUrl(baseUrl);
-  const sparkModel = route.protocol === "chat" ? sparkMaaSModel(baseUrl, model) : undefined;
   if (route.kind === "bedrock") {
     env.CLAUDE_CODE_USE_BEDROCK = "1";
     env.AWS_REGION = route.region!;
@@ -67,7 +62,7 @@ export function managedProviderRouting(
             ? { npm: "@ai-sdk/openai-compatible", name: "Paperclip connection" }
             : {}),
           options: { baseURL: baseUrl, apiKey: credential, ...(openrouter ? { headers: OPENROUTER_ATTRIBUTION_HEADERS } : {}) },
-          models: id ? { [id]: { name: id, ...(sparkModel ? sparkMaaSOpenCodeModel : {}) } } : {},
+          models: id ? { [id]: { name: id } } : {},
         },
       },
       enabled_providers: [provider],
@@ -82,25 +77,8 @@ export function managedProviderRouting(
     // Hermes now reads custom endpoint routing from config.yaml, not OPENAI_BASE_URL.
     // Hermes strips OPENAI_API_KEY from terminal children. A custom variable
     // would expose the reusable gateway key to task-controlled shell commands.
-    if (sparkModel) {
-      const projected = sparkMaaSHermesConfig(sparkModel);
-      Object.assign(env, projected.env);
-      hermesConfig = projected.hermesConfig;
-      extraFiles = projected.extraFiles;
-    } else {
-      hermesConfig = `model:\n  provider: ${route.kind === "openrouter" ? '"openrouter"' : '"custom"'}\n  default: ${JSON.stringify(model)}\n  base_url: ${JSON.stringify(baseUrl)}\n  api_mode: "chat_completions"\n${route.auth === "none" ? "" : '  api_key: "${OPENAI_API_KEY}"\n'}`;
-    }
+    hermesConfig = `model:\n  provider: ${route.kind === "openrouter" ? '"openrouter"' : '"custom"'}\n  default: ${JSON.stringify(model)}\n  base_url: ${JSON.stringify(baseUrl)}\n  api_mode: "chat_completions"\n${route.auth === "none" ? "" : '  api_key: "${OPENAI_API_KEY}"\n'}`;
   }
   if (openrouter && hermesConfig) hermesConfig += `  default_headers: ${JSON.stringify(OPENROUTER_ATTRIBUTION_HEADERS)}\n`;
-  return { env, config, codexConfig, hermesConfig, extraFiles };
-}
-
-export async function writeManagedProviderConfig(home: string, projected: ReturnType<typeof managedProviderRouting>) {
-  for (const file of projected.extraFiles) {
-    const target = path.join(home, file.path);
-    await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(target, file.content, { mode: 0o600 });
-  }
-  if (projected.hermesConfig) await writeFile(path.join(home, "config.yaml"), projected.hermesConfig, { mode: 0o600 });
-  if (projected.codexConfig) await writeFile(path.join(home, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
+  return { env, config, codexConfig, hermesConfig };
 }
