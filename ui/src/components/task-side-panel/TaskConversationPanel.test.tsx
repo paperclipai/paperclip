@@ -159,3 +159,19 @@ it("polls the related task's work products when its company has no live connecti
     vi.useRealTimers();
   }
 });
+
+it("refreshes the related task's status when its company has no live connection", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    await renderPanel();
+    expect(thread.props?.issueStatus).toBe("todo");
+    const reopened = responses.find(([pattern]) => pattern.source === /\/issues\/source$/.source)!;
+    reopened[1] = { ...source, status: "in_progress" };
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+    expect(thread.props?.issueStatus).toBe("in_progress");
+  } finally {
+    responses.find(([pattern]) => pattern.source === /\/issues\/source$/.source)![1] = source;
+    vi.useRealTimers();
+  }
+});
