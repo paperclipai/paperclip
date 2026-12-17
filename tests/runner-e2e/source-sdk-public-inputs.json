@@ -708,7 +708,7 @@
     "packages/shared/src/types/issue.ts": "e8d71117be25e54ee1b7b748781d565576a9199e",
     "packages/shared/src/types/live.ts": "b90e55e4de8600c6fc17d7fa8d89079d4ae655ec",
     "packages/shared/src/types/native-finalization.ts": "c026a73003ae232fea4f7624d561493b383df358",
-    "packages/shared/src/types/plugin.ts": "64295c4a15ade6f36782118c0ec395ec7bd94442",
+    "packages/shared/src/types/plugin.ts": "2d71a843e7ab1a0a02ab03d92933262ea21d0d78",
     "packages/shared/src/types/project.ts": "5d90cf596d6e63fd5ae5232d7217bc2e499b0e69",
     "packages/shared/src/types/quota.ts": "a0686a9afb3111a4de093f66200dc0c9152e883e",
     "packages/shared/src/types/recent-tasks.ts": "03125eb32ba60dfb07cec1ebb064f412286938f6",

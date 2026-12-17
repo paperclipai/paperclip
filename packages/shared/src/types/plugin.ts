@@ -523,14 +523,8 @@ export interface PluginUiSlotDeclaration {
   entityTypes?: PluginUiSlotEntityType[];
   /** Only show this agent detail tab when the agent uses this plugin environment driver key. */
   agentEnvironmentDriver?: string;
-  /**
-   * Offer this detail tab in the task side panel.
-   * Agent tabs use the running or assigned agent. Issue-only tabs open manually.
-   * A Board GET route scoped to the matching entity returns { available: boolean }.
-   */
   taskSidePanel?: {
     availabilityPath: string;
-    /** Optional launcher label for an issue-only tab. */
     launcherLabel?: string;
     closePath?: string;
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
