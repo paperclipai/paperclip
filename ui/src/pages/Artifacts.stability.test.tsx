@@ -11,6 +11,7 @@ import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore }
 import { Artifacts } from "./Artifacts";
 
 let initialSearchParams = new URLSearchParams("groupBy=none");
+let v1Enabled = false;
 const setBreadcrumbsMock = vi.hoisted(() => vi.fn());
 
 vi.mock("../context/CompanyContext", () => ({
@@ -22,7 +23,7 @@ vi.mock("../context/BreadcrumbContext", () => ({
 }));
 
 vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
-  useArtifactsV1Enabled: () => ({ enabled: false }),
+  useArtifactsV1Enabled: () => ({ enabled: v1Enabled }),
 }));
 
 vi.mock("@/lib/router", () => ({
@@ -110,6 +111,7 @@ describe("Artifacts infinite query stability", () => {
 
   beforeEach(() => {
     initialSearchParams = new URLSearchParams("groupBy=none");
+    v1Enabled = false;
     MockIntersectionObserver.instances = [];
     vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
     container = document.createElement("div");
@@ -249,5 +251,51 @@ describe("Artifacts infinite query stability", () => {
       nextCursor: "cursor-2",
     });
     await flushReact();
+  });
+
+  it("performs a single atomic kind=image fetch in V1 mode without aborting on non-cancelling invalidation", async () => {
+    v1Enabled = true;
+    let resolveImages!: (value: unknown) => void;
+    const imagesPending = new Promise((resolve) => {
+      resolveImages = resolve;
+    });
+    const getSpy = vi
+      .spyOn(api, "get")
+      .mockResolvedValueOnce({
+        artifacts: [sampleArtifact("all-1")],
+        nextCursor: null,
+      })
+      .mockImplementationOnce(() => imagesPending);
+
+    const client = await renderArtifacts();
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?limit=30");
+
+    const imagesButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Images",
+    );
+    expect(imagesButton).toBeTruthy();
+
+    await act(async () => {
+      imagesButton!.click();
+    });
+    await flushReact();
+
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    const [imagesPath, imagesOptions] = getSpy.mock.calls[1]!;
+    expect(imagesPath).toBe("/companies/company-1/artifacts?kind=image&limit=30");
+    expect(imagesOptions?.signal?.aborted).toBe(false);
+
+    void client.invalidateQueries({ queryKey: ["artifacts", "company-1"] }, { cancelRefetch: false });
+    await flushReact();
+    expect(imagesOptions?.signal?.aborted).toBe(false);
+    expect(getSpy).toHaveBeenCalledTimes(2);
+
+    resolveImages({
+      artifacts: [sampleArtifact("img-1")],
+      nextCursor: null,
+    });
+    await flushReact();
+    expect(getSpy).toHaveBeenCalledTimes(2);
   });
 });
