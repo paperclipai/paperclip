@@ -56,6 +56,13 @@ function SignInActionButton({ preconfiguredHome, agentConfigHref }: { preconfigu
   return <Button variant="outline" size="sm" asChild><Link to="/apps">Sign in to AI account</Link></Button>;
 }
 
+function deriveAgentSkillsHref(agentConfigHref: string | undefined): string | undefined {
+  if (!agentConfigHref) return undefined;
+  const match = agentConfigHref.match(/^((?:\/[^/?#]+)?\/agents\/[^/?#]+)(?:\/[^/?#]+)?(\?.*)?$/);
+  if (match) return `${match[1]}/skills${match[2] ?? ""}`;
+  return agentConfigHref.includes("?") ? `${agentConfigHref}&tab=skills` : `${agentConfigHref}?tab=skills`;
+}
+
 /** One ordinary interruption surface. Technical records remain in diagnostics. */
 export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers }: {
   presentation: TaskInterruptionPresentation | null | undefined;
@@ -84,6 +91,29 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   const seconds = Math.max(0, Math.ceil((Date.parse(presentation?.nextRetryAt ?? "") - Date.now()) / 1000));
   const retryIn = `Trying again in ${seconds > 60 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`}…`;
   if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") return null;
+  if (!optimistic && !presentation?.retryWait && presentation?.configurationLimitFailure && presentation.state === "failed") {
+    const skillsHref = presentation.configurationLimitFailure.manageSkills !== false
+      ? deriveAgentSkillsHref(agentConfigHref)
+      : undefined;
+    return (
+      <div className={cn("pt-4", className)}>
+        <div role="status" aria-label="Task status" className="flex items-center justify-between gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground">
+          <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+          <span className="min-w-0 flex-1">{presentation.configurationLimitFailure.message}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {skillsHref && (
+              <Button variant="outline" size="sm" asChild data-testid="task-execution-manage-skills">
+                <Link to={skillsHref}>Manage agent skills</Link>
+              </Button>
+            )}
+            {canRetry && presentation.canRetry && (
+              <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
   const needsSignIn = presentation?.userAction === "reconnect";
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
     const retryingAutomatically =

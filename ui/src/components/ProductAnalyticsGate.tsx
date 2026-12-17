@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
+import { usePluginSlots } from "@/plugins/slots";
 import { whenPageSettles } from "@/lib/when-page-settles";
 import {
   cancelPendingProductAnalytics,
@@ -25,7 +26,13 @@ export function ProductAnalyticsGate() {
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
-  const config = session?.browserAnalytics ?? null;
+  const overlaySlotsResult = usePluginSlots({
+    slotTypes: ["appShellOverlay"],
+  });
+  const handledByPlugin =
+    !overlaySlotsResult?.errorMessage &&
+    (overlaySlotsResult?.slots ?? []).some((slot) => slot.id === "cloud-analytics");
+  const config = handledByPlugin ? null : (session?.browserAnalytics ?? null);
   const configKey = config ? JSON.stringify(config) : null;
   // The authenticated actor's user id, verbatim (for example
   // "paperclip-id:..."): the server copies `req.actor.userId` into

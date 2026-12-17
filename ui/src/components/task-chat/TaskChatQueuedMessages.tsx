@@ -41,6 +41,7 @@ import {
 } from "@/components/CommentStructuredMeta";
 import { deriveInitials } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   Tooltip,
@@ -300,7 +301,11 @@ function SortableQueuedMessage({
         >{label}</MarkdownBody> : null}
         {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
           {images.slice(0, 3).map(image => <img
-            key={image.url} src={image.url} alt={image.name} loading="lazy"
+            key={image.url}
+            src={withArtifactThumbnailSize(image.url, 64) ?? image.url}
+            alt={image.name}
+            loading="lazy"
+            decoding="async"
             className="size-8 shrink-0 rounded-md border border-border object-cover"
           />)}
           {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}

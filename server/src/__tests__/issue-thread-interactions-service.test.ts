@@ -460,7 +460,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const fixture = await seedChatQuestion();
     const scope = { id: fixture.issueId, companyId: fixture.companyId };
     const created = await interactionsSvc.create(scope, {
-      ...questionCreateInput(fixture.runId), resolverPolicy: "human_only",
+      ...questionCreateInput(fixture.runId),
     }, { agentId: fixture.agentId });
     expect(created.addresseeUserId).toBe(fixture.userId);
     const answer = { answers: [{ questionId: "scope", optionIds: ["phase-1"] }] };
@@ -535,7 +535,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
   it("keeps ordinary task addressing optional and enforces valid explicit recipients", async () => {
     const fixture = await seedSourceQuestionFixture({});
     const scope = { id: fixture.issueId, companyId: fixture.companyId };
-    const input = { ...questionCreateInput(fixture.runId), resolverPolicy: "human_only" as const };
+    const input = { ...questionCreateInput(fixture.runId) };
     const actor = { agentId: fixture.agentId };
     const open = await interactionsSvc.create(scope, input, actor);
     expect(open.addresseeUserId).toBeNull();
@@ -546,6 +546,75 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const answer = { answers: [{ questionId: "scope", optionIds: ["phase-1"] }] };
     await expect(interactionsSvc.answerQuestions(scope, addressed.id, answer, { userId: "other-user" })).rejects.toMatchObject({ status: 403 });
     expect(await interactionsSvc.answerQuestions(scope, addressed.id, answer, { userId })).toMatchObject({ status: "answered", resolvedByUserId: userId });
+  });
+
+  it("disallows agents from setting human_only or board_only on ask_user_questions while preserving human callers, governance, confirmations, and internal bridges", async () => {
+    const fixture = await seedSourceQuestionFixture({});
+    const scope = { id: fixture.issueId, companyId: fixture.companyId };
+    const agentActor = { agentId: fixture.agentId, runId: fixture.runId };
+
+    for (const resolverPolicy of ["human_only", "board_only"] as const) {
+      await expect(
+        interactionsSvc.create(
+          scope,
+          { ...questionCreateInput(fixture.runId), resolverPolicy },
+          agentActor,
+        ),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: "interaction_agent_human_only_disallowed" },
+      });
+    }
+
+    const openQuestion = await interactionsSvc.create(
+      scope,
+      questionCreateInput(fixture.runId),
+      agentActor,
+    );
+    expect(openQuestion.effectiveResolverPolicy).toBe("anyone");
+
+    const humanQuestion = await interactionsSvc.create(
+      scope,
+      { ...questionCreateInput(fixture.runId), resolverPolicy: "human_only" },
+      { userId: "board-user" },
+    );
+    expect(humanQuestion.effectiveResolverPolicy).toBe("human_only");
+
+    const agentConfirmation = await interactionsSvc.create(
+      scope,
+      {
+        kind: "request_confirmation",
+        resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee",
+        title: "Confirm deploy",
+        payload: { version: 1, prompt: "Deploy now?" },
+      },
+      agentActor,
+    );
+    expect(agentConfirmation.effectiveResolverPolicy).toBe("human_only");
+
+    const bridgeQuestion = await interactionsSvc.create(
+      scope,
+      { ...questionCreateInput(fixture.runId), resolverPolicy: "human_only" },
+      agentActor,
+      { supersedePendingSiblingInteractions: false, allowAgentHumanOnlyQuestion: true },
+    );
+    expect(bridgeQuestion.effectiveResolverPolicy).toBe("human_only");
+
+    await db
+      .update(companies)
+      .set({
+        interactionResolverGovernance: {
+          ask_user_questions: { cap: "human_only" },
+        },
+      })
+      .where(eq(companies.id, fixture.companyId));
+    const cappedQuestion = await interactionsSvc.create(
+      scope,
+      questionCreateInput(fixture.runId),
+      agentActor,
+    );
+    expect(cappedQuestion.effectiveResolverPolicy).toBe("human_only");
   });
 
   it.each(["unknown", "prefix-dropped", "cross-company", "inactive", "viewer"])("rejects %s explicit task recipients before saving", async (kind) => {
@@ -1080,7 +1149,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         resolverPolicy: "board_only",
         idempotencyKey: "addressed:board-only",
       },
-      { agentId: creatorAgentId },
+      { userId: "board-user" },
     );
     await expect(interactionsSvc.answerQuestions(
       { id: issueId, companyId },

@@ -1049,6 +1049,38 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       await svc.summary(companyId, { userId: ownerUserId, actor: customScopeActor });
       expect(sqlCount).toBeGreaterThan(0);
 
+      // High-frequency run streaming telemetry events must NOT wipe the warm cache.
+      publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId: "run-stream-1", chunk: "stdout" } });
+      publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: { runId: "run-stream-1", seq: 1 } });
+      publishLiveEvent({ companyId, type: "heartbeat.run.progress", payload: { runId: "run-stream-1", phase: "running" } });
+      publishLiveEvent({ companyId, type: "heartbeat.run.tool_progress", payload: { runId: "run-stream-1" } });
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBe(0);
+
+      // Streaming telemetry arriving mid-flight must NOT discard the freshly computed warm cache entry.
+      publishLiveEvent({ companyId, type: "activity.logged", payload: { entityType: "issue" } });
+      let firedMidFlightStreamTelemetry = false;
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        sqlCount += 1;
+        if (!firedMidFlightStreamTelemetry) {
+          firedMidFlightStreamTelemetry = true;
+          publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId: "run-stream-1", chunk: "mid" } });
+          publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: { runId: "run-stream-1", seq: 2 } });
+        }
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(firedMidFlightStreamTelemetry).toBe(true);
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        sqlCount += 1;
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBe(0);
+
       // Pre-mutation in-flight read must NOT populate warm cache if a live event fires mid-read!
       publishLiveEvent({ companyId, type: "activity.logged", payload: { entityType: "issue" } });
       let firedMidFlightInvalidation = false;

@@ -49,9 +49,9 @@ export function AttentionViewSwitch({
           <TabsTrigger key={view} value={view} data-attention-view={view}>
             {ATTENTION_VIEW_LABELS[view]}
             {view === "mine" ? (
-              counts.mine > 0 ? <Badge data-attention-view-count={view}>{counts.mine > 99 ? "99+" : counts.mine}</Badge> : null
+              counts.mine > 0 ? <Badge className="count-unread" data-attention-view-count={view}>{counts.mine > 99 ? "99+" : counts.mine}</Badge> : null
             ) : (
-              <span data-attention-view-count={view} className="text-xs tabular-nums text-muted-foreground">{counts[view]}</span>
+              <span data-attention-view-count={view} className="count-badge text-xs tabular-nums text-muted-foreground">{counts[view]}</span>
             )}
           </TabsTrigger>
         ))}
