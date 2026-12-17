@@ -23,6 +23,7 @@ const api = vi.hoisted(() => ({
   listCompactIssues: vi.fn(),
   listLabels: vi.fn(),
   listExecutionWorkspaces: vi.fn(),
+  listExecutionWorkspaceSummaries: vi.fn(),
   listAgents: vi.fn(),
   liveRuns: vi.fn(),
   experimentalSettings: vi.fn(),
@@ -53,7 +54,10 @@ vi.mock("@/api/issues", () => ({
   },
 }));
 vi.mock("@/api/execution-workspaces", () => ({
-  executionWorkspacesApi: { list: api.listExecutionWorkspaces },
+  executionWorkspacesApi: {
+    list: api.listExecutionWorkspaces,
+    listSummaries: api.listExecutionWorkspaceSummaries,
+  },
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.listAgents } }));
 vi.mock("@/api/heartbeats", () => ({ heartbeatsApi: { liveRunsForCompany: api.liveRuns } }));
@@ -229,6 +233,7 @@ beforeEach(() => {
   api.listCompactIssues.mockResolvedValue([]);
   api.listLabels.mockResolvedValue([]);
   api.listExecutionWorkspaces.mockResolvedValue([]);
+  api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
   api.listAgents.mockResolvedValue([]);
   api.liveRuns.mockResolvedValue([]);
   api.experimentalSettings.mockResolvedValue({ enableIsolatedWorkspaces: false, enableExternalObjects: false });

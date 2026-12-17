@@ -4,7 +4,7 @@ import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef, type MouseEvent } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type Issue, type Project } from "@paperclipai/shared";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type ExecutionWorkspaceSummary, type Issue, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -82,7 +82,7 @@ function resolveProjectTab(pathname: string, projectId: string): ProjectTab | nu
 
 const DEFAULT_PROJECT_ICON = "folder";
 const EMPTY_PROJECT_ISSUES: Issue[] = [];
-const EMPTY_PROJECT_EXECUTION_WORKSPACES: ExecutionWorkspace[] = [];
+const EMPTY_PROJECT_EXECUTION_WORKSPACES: Array<ExecutionWorkspace | ExecutionWorkspaceSummary> = [];
 
 function ProjectTilePicker({
   color,
@@ -409,14 +409,14 @@ export function ProjectDetail() {
   const needsFallbackWorkspaceProbe =
     Boolean(project) && isolatedWorkspacesEnabled && !intrinsicWorkspaceTab && activeTab !== "workspaces";
   const canReuseTasksTabForWorkspaceProbe = activeTab === "list" && showAgentCreatedTasks;
-  const workspaceTabExecutionWorkspacesQuery = useQuery({
+  const workspaceTabExecutionWorkspacesQuery = useQuery<Array<ExecutionWorkspace | ExecutionWorkspaceSummary>>({
     queryKey: resolvedProjectId && resolvedCompanyId
-      ? queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId })
+      ? (needsFullWorkspaceSummaries ? queryKeys.executionWorkspaces.list : queryKeys.executionWorkspaces.summaryList)(resolvedCompanyId, { projectId: resolvedProjectId })
       : ["execution-workspaces", "__workspace-tab__", "disabled"],
-    queryFn: () => executionWorkspacesApi.list(resolvedCompanyId!, { projectId: resolvedProjectId! }),
-    enabled: Boolean(
-      resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe),
-    ),
+    queryFn: () => (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(resolvedCompanyId!, { projectId: resolvedProjectId! }),
+    staleTime: needsFullWorkspaceSummaries ? 0 : 30_000,
+    refetchOnWindowFocus: needsFullWorkspaceSummaries,
+    enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe)),
   });
   const {
     data: workspaceTabExecutionWorkspaces = EMPTY_PROJECT_EXECUTION_WORKSPACES,
@@ -444,7 +444,7 @@ export function ProjectDetail() {
     return buildProjectWorkspaceSummaries({
       project,
       issues: candidateWorkspaceIssues,
-      executionWorkspaces: workspaceTabExecutionWorkspaces,
+      executionWorkspaces: workspaceTabExecutionWorkspaces as ExecutionWorkspace[],
     });
   }, [project, isolatedWorkspacesEnabled, candidateWorkspaceIssues, workspaceTabExecutionWorkspaces]);
   const showWorkspacesTab = isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0);
