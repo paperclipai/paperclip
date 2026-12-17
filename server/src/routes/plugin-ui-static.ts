@@ -378,6 +378,7 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
               const contentType = upstream.headers.get("content-type");
               if (contentType) res.set("Content-Type", contentType);
               res.set("Cache-Control", "no-cache, no-store, must-revalidate");
+              res.set("X-Content-Type-Options", "nosniff");
 
               const body = await upstream.arrayBuffer();
               res.send(Buffer.from(body));
@@ -424,6 +425,13 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
 
     // Step 4: Resolve the requested file path and prevent traversal (including symlinks)
     const resolvedFilePath = path.resolve(uiDir, rawFilePath);
+    if (
+      process.env.NODE_ENV === "production" &&
+      path.extname(resolvedFilePath).toLowerCase() === ".map"
+    ) {
+      res.status(404).json({ error: "File not found" });
+      return;
+    }
 
     // Step 5: Check that the file exists and is a regular file
     let fileStat: fs.Stats;
@@ -462,6 +470,7 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
     const isContentHashed = CONTENT_HASH_PATTERN.test(basename);
 
     // Step 7: Set cache headers
+    res.set("X-Content-Type-Options", "nosniff");
     if (isContentHashed) {
       res.set("Cache-Control", CACHE_CONTROL_IMMUTABLE);
     } else {
@@ -486,8 +495,10 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
       res.set("Content-Type", contentType);
     }
 
-    // Step 9: Set CORS headers (plugin UI may be loaded from different origin in dev)
-    res.set("Access-Control-Allow-Origin", "*");
+    // Step 9: Set CORS headers only outside production (plugin UI may be loaded from different origin in dev)
+    if (process.env.NODE_ENV !== "production") {
+      res.set("Access-Control-Allow-Origin", "*");
+    }
 
     // Step 10: Send the file
     // The plugin source can live in Git worktrees (e.g. ".worktrees/...").

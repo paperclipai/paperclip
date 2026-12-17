@@ -95,6 +95,10 @@ import {
   parseTrustProxyEnv,
 } from "./middleware/trust-proxy.js";
 import {
+  apiDefaultSecurityHeadersMiddleware,
+  applyBaselineSecurityHeaders,
+} from "./middleware/security-headers.js";
+import {
   resolveDefaultImportTransferSpoolRoot,
 } from "./services/company-import-transfers.js";
 import { registerImportSpoolCleanupWork } from "./services/import-spool-cleanup-work.js";
@@ -555,6 +559,13 @@ export async function createApp(
   },
 ) {
   const app = express();
+  // Respect the operator's `TRUST_PROXY` env var (see middleware/trust-proxy.ts)
+  // before baseline security headers inspect `req.secure` / `req.protocol`.
+  // Default is unset → Express trusts nothing, which is the only safe choice
+  // when the server may be reachable without a known reverse proxy in front.
+  applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
+  applyBaselineSecurityHeaders(app);
+  app.use("/api", apiDefaultSecurityHeadersMiddleware());
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
@@ -586,10 +597,6 @@ export async function createApp(
     (req as unknown as { rawBody: Buffer }).rawBody = buf;
   };
 
-  // Respect the operator's `TRUST_PROXY` env var (see middleware/trust-proxy.ts).
-  // Default is unset → Express trusts nothing, which is the only safe choice
-  // when the server may be reachable without a known reverse proxy in front.
-  applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
   // Browser analytics on Paperclip Cloud only. Mounted before every body
   // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
   const posthogProxy = resolvePostHogProxyMount(process.env);
@@ -834,9 +841,10 @@ export async function createApp(
 
   // Mount API routes
   const api = Router();
+  api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
   api.use("/health", health);
-  api.use(openApiRoutes());
+  api.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
   api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());

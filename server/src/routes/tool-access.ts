@@ -11,7 +11,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { loadPluginAppCatalog } from "../services/plugin-app-catalog.js";
 import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema } from "@paperclipai/shared";
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
 import { and, eq, or } from "drizzle-orm";
@@ -81,7 +81,9 @@ import { filterConnectionManagementRows, filterConnectionManagementPolicies, con
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
-import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { badRequest, forbidden, HttpError, notFound, tooManyRequests, unprocessable } from "../errors.js";
+import { createInviteRateLimiter, type InviteRateLimiter } from "../services/invite-rate-limit.js";
+import { buildStandaloneHtmlContentSecurityPolicy } from "../ui-content-security-policy.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
 import { filterPoliciesForAgent } from "../services/tool-access-policy.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
@@ -360,6 +362,7 @@ export function toolAccessRoutes(
     paperclipCloudConnector?: PaperclipCloudConnector | null;
     connectionIntentHeartbeat?: Pick<Heartbeat, "wakeup">;
     pluginWorkerManager?: PluginWorkerManager;
+    oauthCallbackRateLimiter?: InviteRateLimiter;
   } = {},
 ) {
   const router = Router();
@@ -401,6 +404,41 @@ export function toolAccessRoutes(
     }
     const sourceTemplateKey = application.metadata?.sourceTemplateKey;
     return typeof sourceTemplateKey === "string" && hiddenSlugs.has(sourceTemplateKey);
+  }
+
+  const oauthCallbackRateLimiter =
+    options.oauthCallbackRateLimiter ?? createInviteRateLimiter({ maxRequests: 30 });
+  const limitOAuthCallback: RequestHandler = (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => {
+    const result = oauthCallbackRateLimiter.consume(
+      req.ip || req.socket?.remoteAddress || "unknown",
+    );
+    res.setHeader("X-RateLimit-Limit", String(result.limit));
+    res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+    if (!result.allowed) {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+      next(
+        tooManyRequests("Too many OAuth callback requests", {
+          retryAfterSeconds: result.retryAfterSeconds,
+        }),
+      );
+      return;
+    }
+    next();
+  };
+
+  function sendHardenedOAuthHtml(res: Response, html: string) {
+    res
+      .set("Content-Security-Policy", buildStandaloneHtmlContentSecurityPolicy(html))
+      .set("X-Frame-Options", "DENY")
+      .set("X-Content-Type-Options", "nosniff")
+      .set("Referrer-Policy", "no-referrer")
+      .set("Cache-Control", "no-store")
+      .type("html")
+      .send(html);
   }
 
   async function isConnectionIntent(interactionId: string | null | undefined) {
@@ -458,7 +496,7 @@ export function toolAccessRoutes(
       recovery?: { installationUrl: string | null; managementUrl: string | null } | null;
     },
   ) {
-    res.type("html").send(connectionIntentOAuthOutcomeHtml(input));
+    sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml(input));
   }
 
   function configuredPublicBaseUrl() {
@@ -616,6 +654,35 @@ export function toolAccessRoutes(
     } catch {
       return null;
     }
+  }
+
+  function sanitizeOAuthReturnTo(req: Request, rawReturnTo: unknown): string | undefined {
+    const browserOrigin = oauthBrowserOrigin(req);
+    if (typeof rawReturnTo !== "string") return browserOrigin ?? undefined;
+    const trimmed = rawReturnTo.trim();
+    if (!trimmed || trimmed.length > 2_048) return browserOrigin ?? undefined;
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.includes("\\")) {
+      if (!browserOrigin) return undefined;
+      try {
+        return new URL(trimmed, browserOrigin).toString();
+      } catch {
+        return browserOrigin;
+      }
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        browserOrigin !== null
+        && parsed.origin === browserOrigin
+        && !parsed.username
+        && !parsed.password
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      // Ignore malformed or untrusted external returnTo values.
+    }
+    return browserOrigin ?? undefined;
   }
 
   async function oauthAppPath(
@@ -994,7 +1061,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       runId: req.actor.runId,
       subjectUserId: req.body.subjectUserId,
       scopes: req.body.scopes,
-      returnTo: req.body.returnTo,
+      returnTo: sanitizeOAuthReturnTo(req, req.body.returnTo),
       redirectUri: oauthRedirectUri(req),
       managementContext: connectionRequestContext(req),
     });
@@ -1378,7 +1445,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
         actor: connectionRequestActor(req),
         subjectUserId: req.body.subjectUserId,
         scopes: req.body.scopes,
-        returnTo: req.body.returnTo,
+        returnTo: sanitizeOAuthReturnTo(req, req.body.returnTo),
       });
       res.json({ ...requiredConnectionUserAction(req, { type: "connection", id: existing.id, companyId: existing.companyId }, result.authorizationUrl, "Authenticate the selected account and consent to the requested provider access."), url: result.authorizationUrl, ...(result.handoff ? { handoff: result.handoff } : {}) });
     },
@@ -1460,7 +1527,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.status(201).json(status);
   });
 
-  router.get("/tools/oauth/cloud-connector/enrollment-callback", async (req, res) => {
+  router.get("/tools/oauth/cloud-connector/enrollment-callback", limitOAuthCallback, async (req, res) => {
     assertInstanceAdmin(req);
     const enrollmentId = typeof req.query.enrollment_id === "string" ? req.query.enrollment_id : "";
     const approvalCode = typeof req.query.approval_code === "string" ? req.query.approval_code : "";
@@ -1525,9 +1592,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
           eq(issueThreadInteractions.addresseeUserId, req.actor.userId ?? ""),
           eq(issueThreadInteractions.kind, "connection_intent"),
         )).limit(1) : [];
-      res.type("html").send(cloudConnectorEnrollmentOutcomeHtml(company.issuePrefix, returnTo, interaction?.issueId));
+      sendHardenedOAuthHtml(res, cloudConnectorEnrollmentOutcomeHtml(company.issuePrefix, returnTo, interaction?.issueId));
       return;
     }
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
     res.redirect(303, cloudConnectorEnrollmentReturnPath(company.issuePrefix, returnTo));
   });
 
@@ -1538,7 +1607,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const error = typeof req.query.error === "string" ? req.query.error : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1684,16 +1753,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       ));
     }
   };
-  router.get("/tools/oauth/cloud-connector/callback", handlePaperclipCloudConnectorCallback);
-  router.get("/tools/oauth/paperclip-id/callback", handlePaperclipCloudConnectorCallback);
+  router.get("/tools/oauth/cloud-connector/callback", limitOAuthCallback, handlePaperclipCloudConnectorCallback);
+  router.get("/tools/oauth/paperclip-id/callback", limitOAuthCallback, handlePaperclipCloudConnectorCallback);
 
-  router.get("/tools/vercel-connect/callback", async (req, res) => {
+  router.get("/tools/vercel-connect/callback", limitOAuthCallback, async (req, res) => {
     assertBoard(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const error = typeof req.query.error === "string" ? req.query.error : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1791,7 +1860,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     }
   });
 
-  router.get("/tools/oauth/callback", async (req, res) => {
+  router.get("/tools/oauth/callback", limitOAuthCallback, async (req, res) => {
     assertBoard(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const code = typeof req.query.code === "string" ? req.query.code : null;
@@ -1803,7 +1872,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const relayClaimId = typeof req.query.relay_claim_id === "string" ? req.query.relay_claim_id : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1829,9 +1898,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const acceptsHtml = req.get("accept")?.includes("text/html") === true;
     if (acceptsHtml && isCrossSiteOAuthCallbackNavigation(req)) {
       // State is only peeked above, so the same-origin repeat still owns it.
-      res.set("Cache-Control", "no-store");
-      res.set("Referrer-Policy", "no-referrer");
-      res.type("html").send(oauthCallbackInterstitialHtml(req.originalUrl));
+      sendHardenedOAuthHtml(res, oauthCallbackInterstitialHtml(req.originalUrl));
       return;
     }
     let result: Awaited<ReturnType<typeof svc.completeOAuthCallback>>;
@@ -1958,6 +2025,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.post(
     "/tools/oauth/:connectionId/complete-code",
+    limitOAuthCallback,
     validate(completeToolOAuthCodeSchema),
     async (req, res) => {
       assertBoard(req);

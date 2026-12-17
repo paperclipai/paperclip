@@ -391,12 +391,14 @@ import { shouldWakeAssigneeOnCheckout } from "./issues-checkout-wakeup.js";
 import {
   formatAttachmentSize,
   GENERIC_ATTACHMENT_CONTENT_TYPES,
+  isAllowedContentType,
   isInlineAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
+import { sanitizeSvgBuffer } from "./assets.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "../services/issue-responsible-user.js";
@@ -22843,10 +22845,27 @@ export function issueRoutes(
       const contentType = normalizeUploadAttachmentContentType({
         contentType: file.mimetype,
         originalFilename: file.originalname,
+        isAllowedContentType: (candidate) =>
+          candidate === SVG_CONTENT_TYPE || isAllowedContentType(candidate),
       });
+      if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
+        res.status(422).json({
+          error: `Unsupported file type: ${contentType || "unknown"}`,
+        });
+        return;
+      }
       if (file.buffer.length <= 0) {
         res.status(422).json({ error: "Attachment is empty" });
         return;
+      }
+      let fileBody = file.buffer;
+      if (contentType === SVG_CONTENT_TYPE) {
+        const sanitized = sanitizeSvgBuffer(file.buffer);
+        if (!sanitized || sanitized.length <= 0) {
+          res.status(422).json({ error: "SVG could not be sanitized" });
+          return;
+        }
+        fileBody = sanitized;
       }
 
       const parsedMeta = createIssueAttachmentMetadataSchema.safeParse(
@@ -22866,7 +22885,7 @@ export function issueRoutes(
         namespace: `issues/${issueId}`,
         originalFilename: file.originalname || null,
         contentType,
-        body: file.buffer,
+        body: fileBody,
       });
 
       let attachment: Awaited<ReturnType<typeof svc.createAttachment>>;
@@ -23030,17 +23049,11 @@ export function issueRoutes(
     );
     res.setHeader("Cache-Control", "private, max-age=60");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    if (responseContentType === SVG_CONTENT_TYPE) {
-      res.setHeader(
-        "Content-Security-Policy",
-        "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
-      );
+    const inlineSafe = isInlineAttachmentContentType(responseContentType);
+    if (!inlineSafe) {
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
     }
-    const disposition = forceDownload
-      ? "attachment"
-      : isInlineAttachmentContentType(responseContentType)
-        ? "inline"
-        : "attachment";
+    const disposition = forceDownload || !inlineSafe ? "attachment" : "inline";
     res.setHeader(
       "Content-Disposition",
       String(res.getHeader("Content-Disposition")).replace(/^attachment;/, `${disposition};`),
