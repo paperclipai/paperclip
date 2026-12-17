@@ -6,8 +6,33 @@ import {
   scheduleBackgroundIssueChatBootstrap,
 } from "@/lib/issue-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame } from "@/lib/issueChatBootstrapCache";
+import { extractCompanyPrefixFromPath } from "@/lib/company-routes";
 import { queryKeys } from "@/lib/queryKeys";
 import { useWarmTaskDetailCode } from "./useWarmTaskDetailCode";
+
+const TASK_FOCUSED_WARMUP_ROUTE_ROOTS = new Set([
+  "issues",
+  "tasks",
+  "inbox",
+  "chats",
+  "dashboard",
+  "decisions",
+]);
+
+/**
+ * Automatic background warming of Recent Tasks should only run on task-focused
+ * surfaces. Non-task destinations (agents, skills, settings, records, activity,
+ * costs, artifacts, apps, routines, org) still warm individual tasks on hover
+ * or focus via `RecentTaskNavItem`.
+ */
+export function isTaskFocusedWarmupRoute(pathname: string): boolean {
+  const cleanPath = pathname.split(/[?#]/, 1)[0] ?? "";
+  const segments = cleanPath.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+  const hasCompanyPrefix = extractCompanyPrefixFromPath(cleanPath) !== null;
+  const routeRoot = (hasCompanyPrefix ? segments[1] : segments[0])?.toLowerCase();
+  return routeRoot ? TASK_FOCUSED_WARMUP_ROUTE_ROOTS.has(routeRoot) : false;
+}
 
 export type RecentTaskOpenWarmupTask = { id: string; identifier: string | null };
 
@@ -46,15 +71,19 @@ export function useRecentTaskOpenWarmup({
   userId,
   tasks,
   navigationKey,
+  enabled,
 }: {
   companyId: string | null | undefined;
   userId: string | null | undefined;
   tasks: readonly RecentTaskOpenWarmupTask[];
   navigationKey?: string;
+  enabled?: boolean;
 }) {
+  const effectiveEnabled =
+    enabled ?? (navigationKey !== undefined ? isTaskFocusedWarmupRoute(navigationKey) : true);
   const queryClient = useQueryClient();
   const hasTasks = tasks.length > 0;
-  useWarmTaskDetailCode(hasTasks);
+  useWarmTaskDetailCode(effectiveEnabled && hasTasks);
   const topTasks = tasks.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
   const topTasksKey = JSON.stringify(topTasks.map(task => [task.id, task.identifier]));
   const scopeKey = `${companyId ?? ""}|${userId ?? ""}|${topTasksKey}`;
@@ -71,7 +100,7 @@ export function useRecentTaskOpenWarmup({
   const cleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    if (!companyId || !hasTasks || typeof window.requestAnimationFrame !== "function") {
+    if (!effectiveEnabled || !companyId || !hasTasks || typeof window.requestAnimationFrame !== "function") {
       cleanupRef.current?.();
       cleanupRef.current = null;
       scheduledRef.current = null;
@@ -114,7 +143,7 @@ export function useRecentTaskOpenWarmup({
         return currentTargets;
       },
     });
-  }, [companyId, hasTasks, queryClient, scopeKey, navigationKey]);
+  }, [companyId, effectiveEnabled, hasTasks, queryClient, scopeKey, navigationKey]);
 
   useEffect(() => {
     return () => {

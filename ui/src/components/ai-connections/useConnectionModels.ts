@@ -14,6 +14,8 @@ export function useConnectionModelsState(
     queryKey: ["ai-connections", companyId],
     queryFn: () => aiConnectionsApi.list(companyId!),
     enabled: Boolean(companyId && binding),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const connection = accounts.data?.connections.find((c) =>
     binding?.mode === "responsible_user"
