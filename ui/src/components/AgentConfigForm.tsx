@@ -717,7 +717,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     commitSecretEnvBinding(binding.envKey, binding.secretId, binding.version, flushedEnv);
   }, [isCreate, overlay.adapterConfig, !isCreate ? props.agent : undefined, commitSecretEnvBinding]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const pendingConnectionModelSyncRef = useRef<string | null>(null);
+  const pendingConnectionModelSyncRef = useRef<{
+    bindingKey: string;
+    snapshot: AiConnectionList | undefined;
+  } | null>(null);
 
   /** Build accumulated patch and send to parent */
   const handleCancel = useCallback(() => {
@@ -1206,31 +1209,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const selectedHarness = aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent);
   const selectedConnectionModel = isCreate ? undefined : String(eff("adapterConfig", "model", config.model) ?? "");
-  useEffect(() => {
-    if (isCreate || !pendingConnectionModelSyncRef.current) return;
-    const binding = aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
-    if (!binding || hashKey([binding]) !== pendingConnectionModelSyncRef.current) {
-      pendingConnectionModelSyncRef.current = null;
-      return;
-    }
-    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
-    const resolution = resolveModelForAiConnectionChange({
-      binding,
-      harness: selectedHarness,
-      currentModel: selectedConnectionModel ?? "",
-      accounts,
-    });
-    if (resolution.status === "pending") {
-      if (aiAccounts.data && !aiAccounts.isFetching) {
-        pendingConnectionModelSyncRef.current = null;
-      }
-      return;
-    }
-    pendingConnectionModelSyncRef.current = null;
-    if (resolution.status === "update") {
-      mark("adapterConfig", "model", resolution.model || undefined);
-    }
-  }, [isCreate, currentAiConnection, aiAccounts.data, aiAccounts.isFetching, queryClient, selectedCompanyId, selectedHarness, selectedConnectionModel]);
   useEffect(() => {
     if (isCreate || agentHarnessType(props.agent.adapterType, props.agent.adapterConfig)
       === agentHarnessType(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent })) return;
@@ -1786,6 +1764,46 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     && adapterType !== "gemini_local"
     && harnessType !== "cursor_cloud"
     && (adapterType !== "paperclip_runner" || isRunnerHarness);
+  const applyReconciledConnectionModel = (nextModel: string) => {
+    mark("adapterConfig", "model", nextModel || undefined);
+    const effectiveEffortHarness = isRunnerHarness ? harnessType : adapterType;
+    const supportedEfforts = setupEfforts(effectiveEffortHarness, nextModel);
+    const clearUnsupportedEffort =
+      ["codex_local", "claude_local", "grok_local"].includes(effectiveEffortHarness)
+      && Boolean(currentThinkingEffort)
+      && !supportedEfforts.includes(String(currentThinkingEffort));
+    if (clearUnsupportedEffort) {
+      for (const key of ["modelReasoningEffort", "reasoningEffort", "effort"]) {
+        mark("adapterConfig", key, undefined);
+      }
+    }
+  };
+  useEffect(() => {
+    const pending = pendingConnectionModelSyncRef.current;
+    if (isCreate || !pending) return;
+    const binding = aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
+    if (!binding || hashKey([binding]) !== pending.bindingKey) {
+      pendingConnectionModelSyncRef.current = null;
+      return;
+    }
+    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+    const resolution = resolveModelForAiConnectionChange({
+      binding,
+      harness: selectedHarness,
+      currentModel: selectedConnectionModel ?? "",
+      accounts,
+    });
+    if (resolution.status === "pending") {
+      if (aiAccounts.data && aiAccounts.data !== pending.snapshot && !aiAccounts.isFetching) {
+        pendingConnectionModelSyncRef.current = null;
+      }
+      return;
+    }
+    pendingConnectionModelSyncRef.current = null;
+    if (resolution.status === "update") {
+      applyReconciledConnectionModel(resolution.model);
+    }
+  }, [isCreate, currentAiConnection, aiAccounts.data, aiAccounts.isFetching, queryClient, selectedCompanyId, selectedHarness, selectedConnectionModel, isRunnerHarness, harnessType, adapterType, currentThinkingEffort]);
   const codexSearchEnabled = adapterType === "codex_local"
     ? (isCreate ? Boolean(val!.search) : eff("adapterConfig", "search", Boolean(config.search)))
     : false;
@@ -2321,19 +2339,14 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 accounts,
               });
               if (resolution.status === "pending") {
-                pendingConnectionModelSyncRef.current = hashKey([binding]);
+                pendingConnectionModelSyncRef.current = {
+                  bindingKey: hashKey([binding]),
+                  snapshot: accounts,
+                };
               } else {
                 pendingConnectionModelSyncRef.current = null;
                 if (resolution.status === "update") {
-                  const nextModel = resolution.model;
-                  mark("adapterConfig", "model", nextModel || undefined);
-                  const supportedEfforts = setupEfforts(isRunnerHarness ? harnessType : adapterType, nextModel);
-                  const clearUnsupportedEffort = ["codex_local", "claude_local", "grok_local"].includes(isRunnerHarness ? harnessType : adapterType)
-                    && Boolean(currentThinkingEffort)
-                    && !supportedEfforts.includes(String(currentThinkingEffort));
-                  if (clearUnsupportedEffort) {
-                    for (const key of ["modelReasoningEffort", "reasoningEffort", "effort"]) mark("adapterConfig", key, undefined);
-                  }
+                  applyReconciledConnectionModel(resolution.model);
                 }
               }
               if (accountBoundCatalog && hashKey([modelAiBinding ?? null]) === hashKey([binding ?? null])) void refreshConnectionModels();
