@@ -286,7 +286,7 @@ export function UserProfile() {
       <section className="flex flex-col gap-7 border-b border-border pb-8">
         <div className="flex flex-wrap items-center gap-5">
           <Avatar className="size-16 border border-border" size="lg">
-            {data.user.image ? <AvatarImage src={data.user.image} alt={displayName} /> : null}
+            {data.user.image ? <AvatarImage src={data.user.image} alt={displayName} thumbnailSize={128} /> : null}
             <AvatarFallback className="text-lg font-semibold">{initials(displayName)}</AvatarFallback>
           </Avatar>
           <div className="min-w-0 flex-1">

@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Avatar as AvatarPrimitive } from "radix-ui"
-import { withAssetThumbnailSize } from "@paperclipai/shared"
 
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url"
 import { cn } from "@/lib/utils"
 import { useAvatarInitials } from "./avatar-initials"
 
@@ -53,7 +53,7 @@ function AvatarImage({
   const avatarSize = React.useContext(AvatarSizeContext)
   const resolvedSrc =
     typeof src === "string" && thumbnailSize !== false
-      ? withAssetThumbnailSize(src, thumbnailSize ?? AVATAR_THUMBNAIL_SIZES[avatarSize])
+      ? (withArtifactThumbnailSize(src, thumbnailSize ?? AVATAR_THUMBNAIL_SIZES[avatarSize]) ?? src)
       : src
 
   return (

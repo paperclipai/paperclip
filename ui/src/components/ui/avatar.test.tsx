@@ -104,9 +104,10 @@ describe("AvatarImage thumbnail sizing", () => {
     expect(img?.hasAttribute("thumbnailSize")).toBe(false);
   });
 
-  it("preserves already-sized local asset URLs, external URLs, and data URLs", async () => {
+  it("preserves already-sized local asset URLs, download URLs, external URLs, and data URLs", async () => {
     const passthroughUrls = [
       "/api/assets/user-1/content?size=128",
+      "/api/assets/user-1/content?download=1",
       "https://cdn.example.test/alex.png",
       "data:image/png;base64,iVBORw0KGgo=",
     ];
