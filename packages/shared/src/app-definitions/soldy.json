@@ -51,7 +51,7 @@
     }
   ],
   "reviewedTools": {
-    "reviewedAt": "2026-12-14",
+    "reviewedAt": "2026-12-17",
     "sourceUrl": "https://github.com/solgers/soldy-mcp/tree/main/server/tools",
     "read": [
       "get_avatars",
@@ -59,6 +59,7 @@
       "get_marketing_quote",
       "get_marketing_templates",
       "get_quick_models",
+      "get_quick_quote",
       "get_quick_tasks",
       "get_recast_quote",
       "get_recast_reference",
@@ -92,7 +93,9 @@
       "create_marketing_video",
       "create_recast_video",
       "create_video",
-      "delete_quick_task"
+      "delete_quick_task",
+      "finalize_quick_draft",
+      "retry_quick_task"
     ],
     "unlisted": "write",
     "quarantineNewEntries": true

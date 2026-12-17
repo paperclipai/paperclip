@@ -1482,9 +1482,11 @@ describe("AppDefinition catalog", () => {
       defaults: { serverUrl: "https://mcp.soldy.ai/mcp", scopesHint: ["soldy:workspace", "offline_access"] },
     });
     expect(app.reviewedTools?.read).toContain("get_workspaces");
+    expect(app.reviewedTools?.read).toContain("get_quick_quote");
     expect(app.reviewedTools?.write).toContain("upload_ticket");
     expect(app.reviewedTools?.destructive).toEqual([
       "create_image", "create_marketing_video", "create_recast_video", "create_video", "delete_quick_task",
+      "finalize_quick_draft", "retry_quick_task",
     ]);
     expect(app.reviewedTools?.quarantineNewEntries).toBe(true);
     const review = app.reviewedTools!;
