@@ -2367,6 +2367,78 @@ it("fails closed when checkpoint storage keeps failing before a reconnect authen
 });
 
 it.each([
+  { code: "native_runner_checkpoint_owner_lost" },
+  { code: "native_runner_checkpoint_retired" },
+])("closes the connection without escalating $code into runner_event_commit_stalled", async ({ code }) => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-owner-lost-"));
+  const onProtocolIntegrityError = vi.fn();
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: vi.fn(async () => undefined), onProtocolIntegrityError });
+  let checkpointOwned = true;
+  core.setCheckpointPersistence(async () => {
+    if (!checkpointOwned) throw Object.assign(new Error(code), { code });
+  });
+  const now = vi.spyOn(Date, "now");
+  let clock = 1_000_000;
+  now.mockImplementation(() => clock);
+  try {
+    await core.start();
+    const tickets = Array.from({ length: 25 }, () => core.issueBootstrapTicket(60_000));
+    await core.flushCheckpoint();
+    checkpointOwned = false;
+    for (const ticket of tickets) {
+      const client = await authenticate(core, ticket);
+      await vi.waitFor(() => expect(core.activeRunnerConnectionCount()).toBe(0));
+      client?.socket.destroy();
+      clock += 2_400;
+    }
+    expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+  } finally {
+    now.mockRestore();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("still fails closed with bounded cause code on repeated native_runner_checkpoint_binding_mismatch", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-binding-mismatch-"));
+  const onProtocolIntegrityError = vi.fn();
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: vi.fn(async () => undefined), onProtocolIntegrityError });
+  let mismatch = false;
+  core.setCheckpointPersistence(async () => {
+    if (mismatch) {
+      throw Object.assign(new Error("native_runner_checkpoint_binding_mismatch"), {
+        code: "native_runner_checkpoint_binding_mismatch",
+      });
+    }
+  });
+  const now = vi.spyOn(Date, "now");
+  let clock = 1_000_000;
+  now.mockImplementation(() => clock);
+  try {
+    await core.start();
+    const tickets = Array.from({ length: 20 }, () => core.issueBootstrapTicket(60_000));
+    await core.flushCheckpoint();
+    mismatch = true;
+    for (const ticket of tickets) {
+      const client = await authenticate(core, ticket);
+      client?.socket.destroy();
+      clock += 3_000;
+      if (onProtocolIntegrityError.mock.calls.length > 0) break;
+    }
+    expect(onProtocolIntegrityError).toHaveBeenCalledOnce();
+    const failure = onProtocolIntegrityError.mock.calls[0]![0] as Error & { reason: string; detail: string };
+    expect(failure.reason).toBe("runner_event_commit_stalled");
+    expect(failure.detail).toBe("checkpoint_flush_failed:native_runner_checkpoint_binding_mismatch at source seq 1");
+  } finally {
+    now.mockRestore();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.each([
   { label: "an out-of-order event", seq: 5, failCommit: false, stepMs: 3_000, failsClosed: true,
     detail: "event_sequence_mismatch at source seq 5" },
   { label: "20 failures inside 45 s", seq: 1, failCommit: true, stepMs: 1_000, failsClosed: false, detail: null },

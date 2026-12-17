@@ -93,6 +93,10 @@ class CommandJournalLimitError extends Error {
 const maxCommittedEventWindow = 4_096;
 const EVENT_DELIVERY_STALL_FAILURES = 20;
 const EVENT_DELIVERY_STALL_MS = 45_000;
+const CHECKPOINT_OWNERSHIP_LOSS_CODES = new Set([
+  "native_runner_checkpoint_owner_lost",
+  "native_runner_checkpoint_retired",
+]);
 const maxStateBytes = 256 * 1024 * 1024;
 const authChallengeTtlMs = 5_000;
 const stableIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,239}$/;
@@ -830,7 +834,9 @@ export function captureLegacyDurablePrpCheckpoint(contents: string, expected: {
     || value.identity.normalizedSessionId !== expected.normalizedSessionId
     || checkpointRunId(value) !== expected.runId || value.warmTransition
     || value.stagedRunAttachment && !stagedTargetActivated(value)) {
-    throw new Error("native_runner_checkpoint_binding_mismatch");
+    throw Object.assign(new Error("native_runner_checkpoint_binding_mismatch"), {
+      code: "native_runner_checkpoint_binding_mismatch",
+    });
   }
   const artifacts: Array<{ runnerVersion: string; runnerDigest: string }> = value.completedWarmTransition
     ? [value.completedWarmTransition.receipt]
@@ -3510,7 +3516,7 @@ export class DurablePrpControlPlane {
       .then(() => connection.sendJson(frame))
       .catch(() => {
         if (checkpointFailure !== null && this.#protocolIntegrityError === null) {
-          this.#eventCommitFailed(connection, `checkpoint_flush_failed:${safeErrorCauseCode(checkpointFailure)}`);
+          this.#checkpointFlushFailed(connection, checkpointFailure);
         } else connection.close();
       });
     this.#sendQueues.set(connection, sending);
@@ -5698,13 +5704,26 @@ export class DurablePrpControlPlane {
       await this.flushCheckpoint();
     } catch (error) {
       if (this.#eventOwner === connection && this.#identity === identity) {
-        this.#eventCommitFailed(connection, `checkpoint_flush_failed:${safeErrorCauseCode(error)}`);
+        this.#checkpointFlushFailed(connection, error);
       }
       return;
     }
     if (this.#eventOwner !== connection || this.#identity !== identity || this.#protocolIntegrityError !== null || connection.replayOnly) return;
     this.#sendJson(connection, this.#controlEnvelope(connection, `ack_${this.#store.state.ackedSourceSeq}`, "ack",
       { ackedSourceSeq: this.#store.state.ackedSourceSeq }));
+  }
+
+  #checkpointFlushFailed(connection: AuthorityConnection, error: unknown, sourceSeq?: number): void {
+    const cause = safeErrorCauseCode(error);
+    if (CHECKPOINT_OWNERSHIP_LOSS_CODES.has(cause)) {
+      // Losing checkpoint ownership or hitting a retired checkpoint is a
+      // controller fence change, not a runner event replay conflict. Close
+      // the connection without tripping terminal protocol integrity so
+      // recovery or fresh attachment can proceed.
+      connection.close();
+      return;
+    }
+    this.#eventCommitFailed(connection, `checkpoint_flush_failed:${cause}`, sourceSeq);
   }
 
   #eventCommitFailed(connection: AuthorityConnection, cause: string, sourceSeq?: number, now = Date.now()): void {
@@ -5991,7 +6010,7 @@ export class DurablePrpControlPlane {
         await this.flushCheckpoint();
       } catch (error) {
         if (this.#eventOwner === connection && this.#identity === identity) {
-          this.#eventCommitFailed(connection, `checkpoint_flush_failed:${safeErrorCauseCode(error)}`, sourceSeq);
+          this.#checkpointFlushFailed(connection, error, sourceSeq);
         }
         return;
       }

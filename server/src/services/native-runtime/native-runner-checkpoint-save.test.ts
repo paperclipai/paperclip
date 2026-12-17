@@ -6,6 +6,7 @@ import { agents, checkpointDb, closeCheckpointDb, companies, completionContracts
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
 import { nativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
+import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 
@@ -334,5 +335,44 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(
       retiredFixture.write(retiredFixture.checkpoint(new Map([["header", "{\"v\":2}"]]), true)),
     ).rejects.toThrow("native_runner_checkpoint_retired");
+  });
+
+  it("attaches bounded error codes to checkpoint writer failures so safeErrorCauseCode preserves the real cause", async () => {
+    const expired = await fixture(new Date(Date.now() - 60_000));
+    const ownerLost = await expired.write(expired.checkpoint(new Map([["header", "{}"]]), true)).catch(error => error);
+    expect(ownerLost).toBeInstanceOf(Error);
+    expect(String(ownerLost)).toBe("Error: native_runner_checkpoint_owner_lost");
+    expect((ownerLost as { code?: unknown }).code).toBe("native_runner_checkpoint_owner_lost");
+    expect(safeErrorCauseCode(ownerLost)).toBe("native_runner_checkpoint_owner_lost");
+
+    const active = await fixture(new Date(Date.now() + 3_600_000));
+    const mismatched = await active.write({
+      ...active.checkpoint(new Map([["header", "{}"]]), true),
+      runId: randomUUID(),
+    }).catch(error => error);
+    expect(mismatched).toBeInstanceOf(Error);
+    expect(String(mismatched)).toBe("Error: native_runner_checkpoint_binding_mismatch");
+    expect((mismatched as { code?: unknown }).code).toBe("native_runner_checkpoint_binding_mismatch");
+    expect(safeErrorCauseCode(mismatched)).toBe("native_runner_checkpoint_binding_mismatch");
+
+    const sessionId = randomUUID();
+    const retirement = nativeCheckpointRetirement({
+      companyId: active.companyId,
+      agentId: active.agentId,
+      sessionId,
+      runIds: [active.runId],
+    });
+    await db.insert(nativeRunnerCheckpoints).values({
+      companyId: active.companyId,
+      issueId: active.issueId,
+      runId: active.runId,
+      part: "header",
+      material: retirement,
+    });
+    const retired = await active.write(active.checkpoint(new Map([["header", "{\"v\":2}"]]), true)).catch(error => error);
+    expect(retired).toBeInstanceOf(Error);
+    expect(String(retired)).toBe("Error: native_runner_checkpoint_retired");
+    expect((retired as { code?: unknown }).code).toBe("native_runner_checkpoint_retired");
+    expect(safeErrorCauseCode(retired)).toBe("native_runner_checkpoint_retired");
   });
 });
