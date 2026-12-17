@@ -4706,46 +4706,51 @@ export function toolAccessService(
         }
       };
 
-      const failedConnectionIds = new Set<string>();
-      const reusedManagedTasks: GrantCatalogTask[] = [];
-      const applyOutcomes = (outcomes: readonly GrantCatalogOutcome[], collectReused: boolean) => {
-        for (const outcome of outcomes) {
-          if (outcome.failed) {
-            failedConnectionIds.add(outcome.task.connection.id);
-            if (outcome.unavailable) unavailable.push(outcome.unavailable);
-            continue;
-          }
-          if (collectReused && outcome.reusedPersisted) {
-            reusedManagedTasks.push(outcome.task);
-          }
-          for (const row of outcome.rows) {
-            mergeProjectRepository(
-              repositories,
-              row,
-              outcome.task.connection.name,
-              outcome.task.connection.id,
-            );
-          }
-        }
-      };
-
-      const firstPassOutcomes = await mapWithBoundedConcurrency(
+      const outcomes = await mapWithBoundedConcurrency(
         grantTasks,
         GITHUB_CATALOG_FETCH_CONCURRENCY,
         (task) => loadGrantCatalog(task, preferPersistedCatalog),
       );
-      applyOutcomes(firstPassOutcomes, true);
+
+      const firstPassRepoIds = new Set<string>();
+      const reusedIndices: number[] = [];
+      for (let i = 0; i < outcomes.length; i += 1) {
+        const outcome = outcomes[i]!;
+        if (outcome.reusedPersisted) reusedIndices.push(i);
+        if (!outcome.failed) {
+          for (const row of outcome.rows) firstPassRepoIds.add(row.id);
+        }
+      }
 
       if (
-        reusedManagedTasks.length > 0 &&
-        options?.requiredRepositoryIds?.some((id) => !repositories.has(id))
+        reusedIndices.length > 0 &&
+        options?.requiredRepositoryIds?.some((id) => !firstPassRepoIds.has(id))
       ) {
         const refreshOutcomes = await mapWithBoundedConcurrency(
-          reusedManagedTasks,
+          reusedIndices,
           GITHUB_CATALOG_FETCH_CONCURRENCY,
-          (task) => loadGrantCatalog(task, false),
+          (taskIndex) => loadGrantCatalog(grantTasks[taskIndex]!, false),
         );
-        applyOutcomes(refreshOutcomes, false);
+        for (let i = 0; i < reusedIndices.length; i += 1) {
+          outcomes[reusedIndices[i]!] = refreshOutcomes[i]!;
+        }
+      }
+
+      const failedConnectionIds = new Set<string>();
+      for (const outcome of outcomes) {
+        if (outcome.failed) {
+          failedConnectionIds.add(outcome.task.connection.id);
+          if (outcome.unavailable) unavailable.push(outcome.unavailable);
+          continue;
+        }
+        for (const row of outcome.rows) {
+          mergeProjectRepository(
+            repositories,
+            row,
+            outcome.task.connection.name,
+            outcome.task.connection.id,
+          );
+        }
       }
 
       const failedConnectionCount = failedConnectionIds.size;

@@ -508,7 +508,19 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
     await toolAccessService(bindingDebtDb, { now }).listProjectRepositories("company-1", "user-1", false);
     expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(4);
 
-    // 5. Missing requiredRepositoryIds falls through to refresh
+    // 5. Missing requiredRepositoryIds falls through to refresh and replaces stale persisted snapshot
+    continuityMocks.refreshManagedGitHubGrantAccess.mockResolvedValueOnce({
+      id: "grant-req",
+      connectionId: "conn-1",
+      providerTenant: {
+        github: {
+          repositories: [
+            { id: "203", fullName: "acme/new-repo", installationId: "101", private: true },
+          ],
+          lastAccessRefreshAt: new Date(baseMs).toISOString(),
+        },
+      },
+    });
     const missingReqDb = createManagedGitHubDb({
       connections: [{ id: "conn-1", name: "GitHub App" }],
       grants: [
@@ -531,7 +543,8 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
       { requiredRepositoryIds: ["203"] },
     );
     expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(5);
-    expect(missingReqRes.repositories.map((repo) => repo.id)).toEqual(["201", "203"]);
+    // Removed repo 201 must not survive from the stale persisted snapshot
+    expect(missingReqRes.repositories.map((repo) => repo.id)).toEqual(["203"]);
   });
 
   it("refreshes multiple connections and grants concurrently while preserving deterministic output and failedConnectionCount", async () => {
@@ -666,5 +679,53 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
       "org-105/repo-105",
       "org-106/repo-106",
     ]);
+  });
+
+  it("aborts sibling installation fetches and stops pagination promptly when one installation fails", async () => {
+    let siblingSignalAborted = false;
+    let siblingPage2Requested = false;
+    const request = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/user") {
+        return Response.json({ id: 42, login: "octocat" });
+      }
+      if (url.pathname === "/user/installations") {
+        return Response.json({
+          installations: [
+            { id: 101, repository_selection: "selected", account: { login: "org-101" } },
+            { id: 102, repository_selection: "selected", account: { login: "org-102" } },
+          ],
+        });
+      }
+      if (url.pathname === "/user/installations/101/repositories") {
+        return new Response("Unavailable", { status: 503 });
+      }
+      if (url.pathname === "/user/installations/102/repositories") {
+        if (url.searchParams.get("page") === "2") {
+          siblingPage2Requested = true;
+          return Response.json({ repositories: [{ id: 1022, full_name: "org-102/repo-2" }] });
+        }
+        return await new Promise<Response>((resolve) => {
+          init?.signal?.addEventListener("abort", () => {
+            siblingSignalAborted = true;
+            resolve(
+              new Response(JSON.stringify({ repositories: [{ id: 1021, full_name: "org-102/repo-1" }] }), {
+                headers: {
+                  "content-type": "application/json",
+                  link: '<https://api.github.com/next>; rel="next"',
+                },
+              }),
+            );
+          });
+        });
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    });
+
+    await expect(loadGitHubGrantMetadata("ghu_token", request, "paperclip-test")).rejects.toMatchObject({
+      details: expect.objectContaining({ code: "github_access_check_failed" }),
+    });
+    expect(siblingSignalAborted).toBe(true);
+    expect(siblingPage2Requested).toBe(false);
   });
 });
