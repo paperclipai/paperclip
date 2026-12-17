@@ -159,6 +159,18 @@ function buildMatchedRunsUnionSql(input: {
   if (limitPerIssue !== undefined && !hasSelectedRunIds) {
     const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
     const activityScanLimitLiteral = sqlPositiveIntLiteral(Math.max(limitPerIssue * 32, 100));
+    const eligibleActivityRunFilter = sql`
+      hr2.issue_id is distinct from ${issueIdUuidExpr}
+      and (
+        not (${isConversationExpr})
+        or coalesce(
+          hr2.native_issue_id::text,
+          hr2.issue_id::text,
+          hr2.context_snapshot ->> 'issueId',
+          hr2.context_snapshot ->> 'taskId'
+        ) = ${issueIdTextExpr}
+      )
+    `;
     return sql`
       with direct_runs as (
         select hr2.id as run_id, hr2.created_at
@@ -177,6 +189,29 @@ function buildMatchedRunsUnionSql(input: {
       direct_bounds as (
         select count(*)::int as direct_count, min(created_at) as min_created_at
         from direct_runs
+      ),
+      recent_activity_rows as (
+        select al.run_id
+        from ${activityLog} al
+        cross join direct_bounds db
+        where db.direct_count < ${limitLiteral}
+          and al.company_id = ${companyId}::uuid
+          and al.entity_type = 'issue'
+          and al.entity_id = ${issueIdTextExpr}
+          and al.run_id is not null
+        order by al.created_at desc
+        limit ${activityScanLimitLiteral}
+      ),
+      recent_activity_runs as (
+        select hr2.id as run_id, hr2.created_at
+        from (select distinct run_id from recent_activity_rows) al_runs
+        inner join ${heartbeatRuns} hr2
+          on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
+        inner join ${agents} ag2
+          on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+        where ${eligibleActivityRunFilter}
+        order by hr2.created_at desc, hr2.id desc
+        limit ${limitLiteral}
       )
       select combined_runs.run_id
       from (
@@ -189,38 +224,47 @@ function buildMatchedRunsUnionSql(input: {
           select hr2.id as run_id, hr2.created_at
           from (
             select distinct al.run_id
-            from (
-              select al.run_id
-              from ${activityLog} al
-              cross join direct_bounds db
-              where al.company_id = ${companyId}::uuid
-                and al.entity_type = 'issue'
-                and al.entity_id = ${issueIdTextExpr}
-                and al.run_id is not null
-                and al.created_at >= (
-                  case
-                    when db.direct_count >= ${limitLiteral} then db.min_created_at
-                    else '-infinity'::timestamptz
-                  end
-                )
-              order by al.created_at desc
-              limit ${activityScanLimitLiteral}
-            ) al
+            from ${activityLog} al
+            cross join direct_bounds db
+            where db.direct_count >= ${limitLiteral}
+              and al.company_id = ${companyId}::uuid
+              and al.entity_type = 'issue'
+              and al.entity_id = ${issueIdTextExpr}
+              and al.run_id is not null
+              and al.created_at >= db.min_created_at
           ) al_runs
           inner join ${heartbeatRuns} hr2
             on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
           inner join ${agents} ag2
             on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
-          where hr2.issue_id is distinct from ${issueIdUuidExpr}
-            and (
-              not (${isConversationExpr})
-              or coalesce(
-                hr2.native_issue_id::text,
-                hr2.issue_id::text,
-                hr2.context_snapshot ->> 'issueId',
-                hr2.context_snapshot ->> 'taskId'
-              ) = ${issueIdTextExpr}
-            )
+          where ${eligibleActivityRunFilter}
+          order by hr2.created_at desc, hr2.id desc
+          limit ${limitLiteral}
+        )
+        union
+        (
+          select rar.run_id, rar.created_at
+          from recent_activity_runs rar
+        )
+        union
+        (
+          select hr2.id as run_id, hr2.created_at
+          from (
+            select distinct al.run_id
+            from ${activityLog} al
+            where (select direct_count from direct_bounds) < ${limitLiteral}
+              and (select count(*) from recent_activity_rows) >= ${activityScanLimitLiteral}
+              and (select count(*) from recent_activity_runs) < ${limitLiteral}
+              and al.company_id = ${companyId}::uuid
+              and al.entity_type = 'issue'
+              and al.entity_id = ${issueIdTextExpr}
+              and al.run_id is not null
+          ) al_runs
+          inner join ${heartbeatRuns} hr2
+            on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
+          inner join ${agents} ag2
+            on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+          where ${eligibleActivityRunFilter}
           order by hr2.created_at desc, hr2.id desc
           limit ${limitLiteral}
         )

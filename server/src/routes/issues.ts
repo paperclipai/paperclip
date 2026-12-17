@@ -4116,6 +4116,12 @@ export function issueRoutes(
   >({
     shouldCache: (issue) => issue !== null,
   });
+  const memoizeConversationAccessContext = createRequestPromiseMemo<
+    Request,
+    Awaited<ReturnType<ReturnType<typeof conversationDecisionReceiptsService>["getConversationAccessContext"]>>
+  >({
+    shouldCache: (issue) => issue !== null,
+  });
   const memoizeIssueReadDecision = createRequestPromiseMemo<
     Request,
     Awaited<ReturnType<typeof decideIssueAccess>>
@@ -8403,6 +8409,24 @@ export function issueRoutes(
           return context.id;
         }
         return rawId;
+      }
+      if (
+        req.method === "GET"
+        && /^\/issues\/[^/]+\/(?:chat-handoffs|pending-questions|decision-receipts)\/?$/.test(req.path)
+      ) {
+        const receiptsSvc = conversationDecisionReceiptsService(db);
+        if (typeof receiptsSvc.getConversationAccessContext === "function") {
+          const context = await memoizeConversationAccessContext(
+            req,
+            identifier,
+            () => receiptsSvc.getConversationAccessContext(identifier),
+          );
+          if (context) {
+            void memoizeConversationAccessContext(req, context.id, () => Promise.resolve(context));
+            return context.id;
+          }
+          return rawId;
+        }
       }
       const issue = req.method === "GET"
         ? await memoizeIssueRead(req, identifier, () => svc.getByIdentifier(identifier))
@@ -19731,9 +19755,12 @@ export function issueRoutes(
 
   const getConversationIssue = (req: Request, id: string) => {
     const receiptsSvc = conversationDecisionReceiptsService(db);
-    return typeof receiptsSvc.getConversationAccessContext === "function"
-      ? receiptsSvc.getConversationAccessContext(id)
-      : getIssueById(req, id);
+    if (typeof receiptsSvc.getConversationAccessContext !== "function") {
+      return getIssueById(req, id);
+    }
+    return req.method === "GET"
+      ? memoizeConversationAccessContext(req, id, () => receiptsSvc.getConversationAccessContext(id))
+      : receiptsSvc.getConversationAccessContext(id);
   };
 
   router.get("/issues/:id/chat-handoffs", async (req, res) => {

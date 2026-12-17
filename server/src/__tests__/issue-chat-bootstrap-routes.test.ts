@@ -998,7 +998,8 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     const taskB = await seedTask(f.companyId, { userId: f.userId });
 
     // Task A: remove direct run link and attach 2 activity-only runs where the newest
-    // run logged 40 duplicate activity_log rows before the second-newest run.
+    // run logged 110 duplicate activity_log rows (exceeding the 100-row fast window)
+    // before the second-newest run.
     await ctx.db.update(issues).set({ executionRunId: null }).where(eq(issues.id, taskA.issueId));
     await ctx.db.update(heartbeatRuns).set({ issueId: null, createdAt: new Date("2026-11-09T10:00:00.000Z") }).where(eq(heartbeatRuns.id, taskA.runId));
     const runOlder = randomUUID();
@@ -1015,9 +1016,9 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
         companyId: f.companyId, actorType: "agent", actorId: taskA.agentId, agentId: taskA.agentId, runId: runMid,
         action: "issue.updated", entityType: "issue", entityId: taskA.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 1, idx)),
       })),
-      ...Array.from({ length: 40 }, (_, idx) => ({
+      ...Array.from({ length: 110 }, (_, idx) => ({
         companyId: f.companyId, actorType: "agent", actorId: taskA.agentId, agentId: taskA.agentId, runId: runNewest,
-        action: "issue.updated", entityType: "issue", entityId: taskA.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 31, idx)),
+        action: "issue.updated", entityType: "issue", entityId: taskA.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 31, Math.floor(idx / 2), (idx % 2) * 500)),
       })),
     ]);
 
@@ -1101,6 +1102,16 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(observed.statements.filter((s) => /\bfrom "approvals"/i.test(s))).toHaveLength(0);
     expect(observed.statements.filter((s) => /\bfrom "join_requests"/i.test(s))).toHaveLength(0);
     expect(observed.statements.filter((s) => /\bfrom "budget_incidents"/i.test(s))).toHaveLength(0);
+
+    // Identifier-based request resolves narrowly once and reuses the memoized context.
+    const byIdentifier = await recordStatements(() =>
+      request(ownerServer).get(`/api/issues/${conversation.identifier}/pending-questions`).expect(200),
+    );
+    expect(byIdentifier.result.body).toHaveLength(1);
+    const identifierLookups = byIdentifier.statements.filter((s) => /\bfrom "issues"\s+where\s+"issues"\."(?:identifier|id)"\s*=/i.test(s));
+    expect(identifierLookups).toHaveLength(1);
+    expect(identifierLookups[0]).not.toMatch(/"description"/i);
+    expect(byIdentifier.statements.filter((s) => /\bfrom "issue_labels"/i.test(s))).toHaveLength(0);
   });
 });
 
