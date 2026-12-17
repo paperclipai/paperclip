@@ -598,6 +598,8 @@ export function environmentRunOrchestrator(
    * target spec that the adapter needs to run.
    */
   async function realizeForRun(input: {
+    /** The placement check already described the task of this lease. */
+    taskDescribed?: boolean;
     environment: Environment;
     lease: EnvironmentLease;
     sandboxLeaseAcquisition?: SandboxLeaseAcquisition;
@@ -870,6 +872,7 @@ export function environmentRunOrchestrator(
         lease,
         environmentRuntime,
         ...(supportsTasksResult !== undefined ? { supportsTasks: supportsTasksResult } : {}),
+        taskDescribed: input.taskDescribed,
         signal: input.signal,
         duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       })));

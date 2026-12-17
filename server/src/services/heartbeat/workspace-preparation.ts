@@ -2036,6 +2036,7 @@ async function prepareHeartbeatWorkspaceLocked(
       environment: selectedEnvironment,
       lease: activeEnvironmentLease.lease,
       sandboxLeaseAcquisition: acquiredEnvironment.sandboxLeaseAcquisition,
+      taskDescribed: acquiredEnvironment.pluginTaskDescription !== undefined,
       adapterType: agent.adapterType,
       companyId: agent.companyId,
       issueId: issueId ?? null,

@@ -15,6 +15,7 @@ import {
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import {
   DEFAULT_SANDBOX_REMOTE_CWD,
+  describeNewTaskFirst,
   resolveEnvironmentExecutionTarget,
 } from "../services/environment-execution-target.js";
 
@@ -113,6 +114,49 @@ describe("resolveEnvironmentExecutionTarget", () => {
     if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask) throw new Error("Plugin task target unavailable");
     await target.runnerTask({ kind: "stop" }, { expectedTaskId: "physical-task" });
     expect(task).toHaveBeenCalledWith({ companyId: "company", leaseId: "lease", operation: { kind: "stop" }, expectedTaskId: "physical-task" });
+  });
+
+  // A new task is admitted by its description and may refuse every earlier operation.
+  it.each([
+    { task: "new", metadata: {}, asked: ["read_state", "status"], sent: ["describe", "read_state", "status"] },
+    { task: "new", metadata: {}, asked: ["read_state", "describe", "describe"], sent: ["describe", "read_state", "describe"] },
+    { task: "new", metadata: {}, asked: ["describe", "read_state"], sent: ["describe", "read_state"] },
+    { task: "new", metadata: {}, asked: ["stop"], sent: ["stop"] },
+    { task: "already described", metadata: {}, taskDescribed: true, asked: ["read_state"], sent: ["read_state"] },
+    { task: "kept", metadata: { runnerTaskReused: true }, asked: ["read_state"], sent: ["read_state"] },
+    // Describing a task that already ran could replace it.
+    { task: "already started", metadata: { runnerTaskDispatched: true }, asked: ["read_state"], sent: ["read_state"] },
+    { task: "stopped", metadata: { runnerTaskDispatched: false, runnerTaskExecutionStopped: true }, asked: ["read_state"], sent: ["read_state"] },
+  ])("sends $sent for $asked to a task that is $task", async ({ metadata, taskDescribed, asked, sent }) => {
+    const operations: string[] = [];
+    const identity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "run", normalizedSessionId: "session", turnId: "turn", itemId: "item" };
+    const target = await resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company", adapterType: "paperclip_runner",
+      environment: { id: "environment", driver: "plugin", config: {} }, leaseMetadata: {}, ...(taskDescribed ? { taskDescribed } : {}),
+      lease: { id: "lease", companyId: "company", environmentId: "environment", providerLeaseId: "physical-task", metadata } as never,
+      environmentRuntime: { supportsTasks: async () => true, task: async ({ operation }: { operation: { kind: string } }) => {
+        operations.push(operation.kind);
+        return operation.kind === "describe" ? { kind: "description", taskId: "replacement-task" } : { kind: "accepted", taskId: "physical-task" };
+      } } as never });
+    if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask) throw new Error("Plugin task target unavailable");
+    for (const kind of asked) {
+      const result = await target.runnerTask(kind === "read_state" ? { kind, identity } : { kind });
+      if (kind === "describe") expect(result).toMatchObject({ kind: "description" });
+    }
+    expect(operations).toEqual(sent);
+    if (sent.includes("describe")) expect(target.sandboxLeaseAcquisition).toEqual({ outcome: "replacement", providerLeaseId: "replacement-task" });
+  });
+
+  it("describes once for concurrent requests and again after a failed description", async () => {
+    const operations: string[] = [];
+    let fail = true;
+    const task = describeNewTaskFirst(async operation => {
+      operations.push((operation as { kind: string }).kind);
+      if (operations.length === 1 && fail) { fail = false; throw new Error("not ready"); }
+      return {};
+    }, false);
+    await expect(task({ kind: "status" })).rejects.toThrow("not ready");
+    await Promise.all([task({ kind: "status" }), task({ kind: "status" })]);
+    expect(operations).toEqual(["describe", "describe", "status", "status"]);
   });
 
   it("uses a bounded default cwd for sandbox targets when lease metadata omits remoteCwd", async () => {

@@ -224,6 +224,38 @@ function setSandboxExecSpanFailure(
   span.setStatus({ code: SPAN_STATUS_CODE_ERROR });
 }
 
+type RunnerTask = NonNullable<Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>["runnerTask"]>;
+
+/**
+ * A new task is admitted only by its description and may refuse every earlier
+ * operation. So the first other request sends one `describe` before it, and the
+ * next caller that asks for the description gets that answer. Pass `described`
+ * for a task that does not need this: one that already ran, or was described.
+ */
+export function describeNewTaskFirst(task: RunnerTask, described: boolean): RunnerTask {
+  let admitted: Promise<unknown> | true | undefined = described || undefined;
+  let unread: { result: unknown } | undefined;
+  return async (operation, context) => {
+    const { kind } = operation as { kind?: unknown };
+    if (kind === "describe") {
+      if (admitted !== true && admitted) await admitted;
+      const answer = unread;
+      unread = undefined;
+      if (answer) return answer.result;
+      const result = await task(operation, context);
+      admitted = true;
+      return result;
+    }
+    // A task that was never admitted has nothing to stop.
+    if (admitted !== true && kind !== "stop") {
+      admitted ??= task({ kind: "describe" }, context?.executionContext ? { executionContext: context.executionContext } : undefined)
+        .then(result => { unread = { result }; admitted = true; }, error => { admitted = undefined; throw error; });
+      await admitted;
+    }
+    return task(operation, context);
+  };
+}
+
 export async function resolveEnvironmentExecutionTarget(input: {
   db: Db;
   companyId: string;
@@ -239,6 +271,8 @@ export async function resolveEnvironmentExecutionTarget(input: {
   environmentRuntime?: EnvironmentRuntimeService | null;
   /** Pre-verified result of `environmentRuntime.supportsTasks({ lease })` from the caller. */
   supportsTasks?: boolean;
+  /** The caller already described the task of this lease. */
+  taskDescribed?: boolean;
   signal?: AbortSignal;
   // The startup tracer for the provider-exec span. Defaults to the endpoint-
   // gated server tracer, which is a no-op when tracing is off. Tests inject a
@@ -283,7 +317,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
         concurrentSyncOperations: false, duplexCommandStream: false, runnerWebSocketIngress: true },
       sandboxLeaseAcquisition:acquisition,
       ...(lease.metadata?.runnerTaskProbe ? { runnerTaskProbe: lease.metadata.runnerTaskProbe as { runId: string; sessionId: string } } : {}),
-      runnerTask: async (operation, context) => {
+      runnerTask: describeNewTaskFirst(async (operation, context) => {
         const result = await runtime.task({ companyId: input.companyId, leaseId: lease.id,
           operation: environmentTaskOperationSchema.parse(operation),
           ...(context?.executionContext ? { executionContext: context.executionContext } : {}),
@@ -294,7 +328,8 @@ export async function resolveEnvironmentExecutionTarget(input: {
           acquisition.providerLeaseId = result.taskId;
         }
         return result;
-      },
+      }, input.taskDescribed === true || acquisition.outcome === "resumed" || lease.metadata?.runnerTaskDispatched === true
+        || lease.metadata?.runnerTaskExecutionStopped === true),
     };
     return target;
   }

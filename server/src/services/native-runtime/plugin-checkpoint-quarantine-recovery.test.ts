@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { describeNewTaskFirst } from "../environment-execution-target.js";
 import type { Db } from "@paperclipai/db";
 import * as environmentTaskRuntime from "../environment-task-runtime.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -215,13 +216,11 @@ describe("recoverPluginRunnerCheckpoint on quarantined prior roots", () => {
       if (operations[0] !== "describe") throw new Error("Sandbox Launcher has not been admitted");
       throw environmentTaskRuntime.createUnconfirmedPluginCheckpointError({ executionStopped: true, sessionStateAvailable: false });
     });
-    const onPluginTaskDescribed = vi.fn();
-    const target = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: ".", leaseId: "next-lease", runnerTask,
-      sandboxLeaseAcquisition: { outcome, providerLeaseId: "next-task" } };
-    const recovered = await recoverPluginRunnerCheckpoint({ db, execution, runnerExecutionTarget: target as never, onPluginTaskDescribed }, scoped);
+    const target = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: ".", leaseId: "next-lease",
+      runnerTask: describeNewTaskFirst(runnerTask as never, outcome === "resumed"), sandboxLeaseAcquisition: { outcome, providerLeaseId: "next-task" } };
+    const recovered = await recoverPluginRunnerCheckpoint({ db, execution, runnerExecutionTarget: target as never }, scoped);
     expect(recovered).toEqual(expected.length ? { checkpointUnavailable: true, quarantinedOwnerRetired: true } : undefined);
     expect(operations).toEqual(expected);
-    expect(onPluginTaskDescribed).toHaveBeenCalledTimes(expected.length ? 1 : 0);
   });
 
   it("propagates quarantined retirement to priorOwnerRetired in migrateRunnerdStateRootForExecution and expires retired evidence after retention window", async () => {

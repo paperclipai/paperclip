@@ -21,7 +21,7 @@ import { executePaperclipNativeSession, closeIdleWarmNativeSessionsForRestart, r
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
 import { environmentService } from "../../services/environments.js";
-import { resolveEnvironmentExecutionTarget } from "../../services/environment-execution-target.js";
+import { describeNewTaskFirst, resolveEnvironmentExecutionTarget } from "../../services/environment-execution-target.js";
 import { executeEnvironmentTask, isSettledReadyRunnerState } from "../../services/environment-task-runtime.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../../services/native-runtime/native-session-resume.js";
@@ -322,7 +322,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
         lease: await environmentService(db).getLeaseById(leaseId), leaseMetadata: metadata,
         environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workers }) }) : {
           kind: "remote" as const, transport: "sandbox" as const, remoteCwd: workspace, environmentId, leaseId, providerKey,
-          runnerTask: (operation: unknown, options?: { executionContext?: unknown; expectedTaskId?: string }) => dispatch(leaseId, operation as PluginEnvironmentTaskOperation, options),
+          runnerTask: describeNewTaskFirst((operation, options) => dispatch(leaseId, operation as PluginEnvironmentTaskOperation, options), false),
           sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: leaseId === leaseA ? taskA : taskB } };
       if (!target) throw new Error("Fixture execution target unavailable");
       return executePaperclipNativeSession({ db, execution: current, runnerInstanceId: native.runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true,

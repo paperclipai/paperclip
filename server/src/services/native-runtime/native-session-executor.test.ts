@@ -18,6 +18,7 @@ import * as pluginTaskOwnership from "../plugin-task-ownership.js";
 import { createReusableLeaseHandoff } from "../environment-lease-handoff.js";
 import { DurablePrpControlPlane, dispatchToolCallback } from "../../vendor/paperclip-runner/index.js";
 import * as environmentTaskRuntime from "../environment-task-runtime.js";
+import { describeNewTaskFirst } from "../environment-execution-target.js";
 import * as pluginCredentialWriteback from "../plugin-task-credential-writeback.js";
 import * as pluginTaskRuntime from "./plugin-runner-task.js";
 import * as completionFeedback from "./native-completion-feedback.js";
@@ -24956,11 +24957,12 @@ describe("runnerd provider runtime wiring", () => {
     state.createBackend.mockClear();
     try {
       const backend = createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
-        runnerIngressAuthorized: true, runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: ".", leaseId: "new-task-lease", runnerTask: task },
+        runnerIngressAuthorized: true, runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: ".", leaseId: "new-task-lease", runnerTask: describeNewTaskFirst(task as never, false) },
         ...(mode.startsWith("disposition-") ? {} : { restartRecovery: { kind: "resume_dead_runner" as const, runId: current.binding.runId, leaseOwner: "controller", controllerGeneration: 2,
           providerAttempt: 2, restartKind: "hard" as const, recoveryRequestId: null } }) });
       if (mode === "verified" || mode === "disposition-retry") {
         await expect(backend).resolves.toBeDefined();
+        expect(task.mock.calls.map(([operation]) => operation.kind)).toEqual(["describe", "read_state"]);
         expect(state.createBackend).toHaveBeenCalledOnce();
         expect(JSON.parse(await readFile(join(root, "plugin-runner-state.json"), "utf8"))).toMatchObject({ ...identity, lifecycle: "ready" });
       } else {
