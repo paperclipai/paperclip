@@ -45,7 +45,7 @@ import {
   liveRunsQueryOptions,
 } from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
-import { useAttentionBadge } from "../hooks/useAttentionViews";
+import { useCoordinatorAttentionCount } from "../hooks/useCoordinatorAttentionCount";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useInboxMinePrefetchHandlers } from "../hooks/useInboxMineIssues";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
@@ -109,10 +109,9 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   // item is hidden entirely until the flag is enabled (same no-flash pattern as
   // showWorkspacesLink — it defaults hidden, so no placeholder is needed).
   const showDecisions = experimentalSettings?.enableDecisions === true;
-  // The shared "For you" badge (PAP-749 Rule 5): same query as the Decisions
-  // page and the coordinator navigation, with no midnight reset.
-  const { count: attentionCount } = useAttentionBadge(selectedCompanyId, {
-    enabled: showDecisions,
+  // The shared "For you" badge: reuses cached feed counts on Decisions /
+  // Needs Attention and uses the lightweight summary endpoint off-surface.
+  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, showDecisions, {
     refetchInterval: 60_000,
   });
   // Conference Room Chat flag (PAP-136/PAP-137): the Conference Room nav item
