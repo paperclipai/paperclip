@@ -139,6 +139,7 @@ import { conflict, forbidden, HttpError, notFound, unprocessable } from "../erro
 import {
   ghFetch,
   gitHubApiBase,
+  gitHubBodyReadError,
   readGitHubResponseJson,
   readGitHubResponseText,
   resolveRawGitHubUrl,
@@ -7514,14 +7515,21 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         const reader = response.body.getReader();
         const chunks: Uint8Array[] = [];
         try {
-          while (true) {
-            const part = await reader.read();
-            if (part.done) break;
-            bytes += part.value.byteLength;
-            if (bytes > MAX_SKILL_SNAPSHOT_BYTES) throw unprocessable("Skill exceeds package limits.");
-            chunks.push(part.value);
-          }
-        } finally { await reader.cancel(); reader.releaseLock(); }
+          try {
+            while (true) {
+              const part = await reader.read();
+              if (part.done) break;
+              bytes += part.value.byteLength;
+              if (bytes > MAX_SKILL_SNAPSHOT_BYTES) throw unprocessable("Skill exceeds package limits.");
+              chunks.push(part.value);
+            }
+          } finally { await reader.cancel(); reader.releaseLock(); }
+        } catch (err) {
+          // ghFetch's timeout stays armed while the body streams; report a stall
+          // or dropped connection as the same 422 as the other GitHub readers.
+          if (err instanceof HttpError) throw err;
+          throw gitHubBodyReadError(url);
+        }
         files.push(snapshotFile(entry.path, entry.kind, Buffer.concat(chunks)));
       }
       snapshots.set(skill.key, files);

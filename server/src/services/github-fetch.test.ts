@@ -133,6 +133,15 @@ describe("ghFetch", () => {
     await expect(readGitHubResponseJson(await ghFetch(jsonUrl), jsonUrl)).resolves.toEqual({ ok: true });
   });
 
+  it("drops a leading UTF-8 BOM like response.text() and response.json()", async () => {
+    process.env.PAPERCLIP_GITHUB_MAX_RESPONSE_BYTES = "1048576";
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    const withBom = (body: string) => new Response(Buffer.concat([bom, Buffer.from(body)]));
+
+    await expect(readGitHubResponseText(withBom("---\nname: x\n---\n"), okUrl)).resolves.toBe("---\nname: x\n---\n");
+    await expect(readGitHubResponseJson(withBom('{"ok":true}'), okUrl)).resolves.toEqual({ ok: true });
+  });
+
   it("rejects a body whose declared content-length exceeds the limit", async () => {
     process.env.PAPERCLIP_GITHUB_MAX_RESPONSE_BYTES = "100";
 

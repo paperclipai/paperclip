@@ -52,6 +52,10 @@ function maxResponseBytes() {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_GITHUB_MAX_RESPONSE_BYTES;
 }
 
+export function gitHubBodyReadError(url: string) {
+  return unprocessable(`Could not read the response from ${new URL(url).hostname} — the connection ended before the body was complete`);
+}
+
 function tooLarge(url: string, limit: number) {
   return unprocessable(`Response from ${new URL(url).hostname} exceeds the ${limit} byte limit for GitHub requests`);
 }
@@ -98,12 +102,14 @@ export async function readGitHubResponseBytes(response: Response, url: string): 
     return Buffer.concat(chunks);
   } catch (err) {
     if (err instanceof HttpError) throw err;
-    throw unprocessable(`Could not read the response from ${new URL(url).hostname} — the connection ended before the body was complete`);
+    throw gitHubBodyReadError(url);
   }
 }
 
 export async function readGitHubResponseText(response: Response, url: string): Promise<string> {
-  return (await readGitHubResponseBytes(response, url)).toString("utf8");
+  // TextDecoder drops a leading UTF-8 BOM, as response.text() and json() do;
+  // Buffer#toString would keep it and break frontmatter and JSON parsing.
+  return new TextDecoder().decode(await readGitHubResponseBytes(response, url));
 }
 
 export async function readGitHubResponseJson<T>(response: Response, url: string): Promise<T> {

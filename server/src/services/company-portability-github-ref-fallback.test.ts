@@ -56,6 +56,21 @@ describe("resolveSource GitHub ref fallback", () => {
     expect(requested.some((url) => url.includes("/master/"))).toBe(true);
   });
 
+  it("reads COMPANY.md frontmatter that starts with a UTF-8 BOM", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("COMPANY.md")) {
+        return new Response(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("---\nname: Bom Co\n---\n\n# Bom Co\n")]));
+      }
+      return notFound();
+    }) as typeof fetch;
+
+    const portability = companyPortabilityService({} as never);
+    const preview = await portability.previewImport({ source: SOURCE, target: TARGET } as never);
+
+    expect(preview.manifest.company?.name).toBe("Bom Co");
+  });
+
   it("does not retry master when the main request fails for a transport reason", async () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
