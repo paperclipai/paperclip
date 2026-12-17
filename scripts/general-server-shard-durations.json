@@ -1552,6 +1552,7 @@
     "server/src/services/native-runtime/plugin-runner-release-resume-cached.integration.test.ts": 86000,
     "server/src/services/native-runtime/plugin-runner-task-warm.integration.test.ts": 3047,
     "server/src/services/native-runtime/plugin-runner-task.test.ts": 7276,
+    "server/src/services/native-runtime/plugin-runner-warm-to-per-turn.integration.test.ts": 78000,
     "server/src/services/native-runtime/provider-api-placement.test.ts": 7041,
     "server/src/services/native-runtime/provider-pack-archive.test.ts": 109677,
     "server/src/services/native-runtime/provider-pack-selection-harness.test.ts": 10769,

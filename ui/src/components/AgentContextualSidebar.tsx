@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   FileCode2,
@@ -18,9 +18,8 @@ import {
 } from "lucide-react";
 import { useAgentEnvironmentSlots } from "@/plugins/useAgentEnvironmentSlots";
 import { usePluginSlots } from "@/plugins/slots";
-import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
-import { queryKeys } from "@/lib/queryKeys";
+import { AGENT_DETAIL_STALE_TIME_MS, agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { MobileContextualNav, type MobileContextualNavGroup } from "./MobileContextualNav";
 import { SidebarNavItem } from "./SidebarNavItem";
@@ -62,12 +61,14 @@ function useAgentContextualNavigation({
   agentName,
   labels,
 }: AgentContextualNavigationProps) {
+  const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const shouldResolveAgent = !agentId || !agentName;
   const { data: resolvedAgent } = useQuery({
-    queryKey: [...queryKeys.agents.detail(agentRef), selectedCompanyId ?? null, "contextual-sidebar"],
-    queryFn: () => agentsApi.get(agentRef, selectedCompanyId ?? undefined),
+    queryKey: agentDetailQueryKey(agentRef, selectedCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, agentRef, selectedCompanyId),
     enabled: shouldResolveAgent && Boolean(agentRef && selectedCompanyId),
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
   });
   const resolvedId = agentId ?? resolvedAgent?.id;
   const { slots: declaredTabs } = usePluginSlots({

@@ -311,4 +311,84 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(document.body.querySelector('[aria-label="Zoom controls"]')).toBeNull();
     expect(document.body.querySelector("[data-gallery-zoom-stage]")).toBeNull();
   });
+
+  it("uses ?size=1600 preview thumbnails at zoom <= 1, switches to full-res at zoom > 1, and preserves original Open/Download links", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+    expect(img.getAttribute("decoding")).toBe("async");
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      width: 1600,
+      height: 1000,
+      top: 0,
+      left: 0,
+      bottom: 1000,
+      right: 1600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const openLink = document.body.querySelector<HTMLAnchorElement>('a[title="Open original"]')!;
+    const downloadLink = document.body.querySelector<HTMLAnchorElement>('a[title="Download"]')!;
+    expect(openLink.getAttribute("href")).toBe("/api/attachments/1/content");
+    expect(downloadLink.getAttribute("href")).toBe("/api/attachments/1/content?download=1");
+
+    // Zoom in (> 100%) switches preview image to full-resolution original URL while locking fitted base dimensions.
+    const zoomInBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    await act(() => {
+      zoomInBtn.click();
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+    expect(img.style.width).toBe("1600px");
+    expect(img.style.height).toBe("1000px");
+
+    // Resetting zoom back to 100% returns to the ?size=1600 preview URL and clears the base size lock.
+    await act(() => {
+      getResetButton().click();
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+    expect(img.style.width).toBe("");
+    expect(img.style.height).toBe("");
+
+    // Zooming out to 80% then crossing above 100% via wheel divides out currentZoom so base size stays 1600x1000.
+    const zoomOutBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom out"]')!;
+    await act(() => {
+      zoomOutBtn.click();
+    });
+    expect(getResetButton().textContent).toBe("80%");
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      width: 1280,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1280,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const stage = getZoomStage();
+    await act(() => {
+      stage.dispatchEvent(new WheelEvent("wheel", {
+        deltaY: -200,
+        ctrlKey: true,
+        clientX: 100,
+        clientY: 100,
+        bubbles: true,
+        cancelable: true,
+      }));
+    });
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+    expect(img.style.width).toBe("1600px");
+    expect(img.style.height).toBe("1000px");
+  });
 });

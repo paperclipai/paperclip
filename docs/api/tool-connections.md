@@ -20,10 +20,23 @@ The caller needs company access and `connections:read`. The `200` response retur
 
 ```
 GET /api/companies/{companyId}/tools/connections
+GET /api/companies/{companyId}/tools/connections?view=permissions
 ```
 
 The caller needs company access and `connections:read`. The `200` response has
 a `connections` array containing the connections visible to the caller.
+
+Pass `view=permissions` to request the slim projection used by Agent Detail
+Overview and Permissions views. Each returned connection includes only `id`,
+`companyId`, `applicationId`, `name`, `uid`, `connectionKind`,
+`connectionPurpose`, `ownership`, `transport`, `authKind`, `credentialSource`,
+`credentialPolicy`, `status`, `enabled`, `healthStatus`, `config` and
+`transportConfig` containing only `sourceTemplateKey` when present,
+`createdByUserId`, and `installs`. It omits `agentInstructions`,
+`externalCredential`, `credentialRefs`, `credentialSecretRefs`, `healthMessage`,
+`lastError`, `lastUsedAt`, and grant-derived annotations, while preserving
+plugin availability filtering, draft-owner visibility, agent capability checks,
+and `hiddenCount` for board readers. Any unsupported `view` value returns `400`.
 
 For board users, the response also has `hiddenCount`, a nonnegative integer
 that counts company connections omitted from the array. This includes another
@@ -36,6 +49,24 @@ unknown; callers must not treat it as zero. In particular, the session replay
 source check keeps work content masked when the count is missing or positive.
 The count and the connection list are separate queries, so concurrent changes
 can temporarily make them differ.
+
+## List Tool Policies
+
+```
+GET /api/companies/{companyId}/tools/policies
+GET /api/companies/{companyId}/tools/policies?agentId={agentId}
+```
+
+The caller needs company access and `connections:profiles`. The `200` response
+has a `policies` array of non-trust company policies visible to the caller,
+ordered by `priority` ascending and `updatedAt` descending.
+
+Pass `agentId` (a UUID) to filter the response to enabled visible policies that
+govern that agent (policies that name the agent in `selectors.agentId` or
+`selectors.agentIds`, or carry no agent/actor restriction excluding `"agent"`).
+Each returned policy includes `order`, its 1-based position in the caller's
+full visible company policy list before agent filtering. Passing a non-UUID
+`agentId` returns `400`.
 
 ## Change a Connection's Address
 
@@ -166,11 +197,13 @@ Errors: `404` when the connection does not exist or is not accessible, and `422`
 ```
 GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}
 GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=summary
+GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=connections
 ```
 
-The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId`.
+The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId` (or the compact connection-only projection when `view=connections`).
 
-`view` is optional (`full` or `summary`, default `full`):
+`view` is optional (`full`, `summary`, or `connections`, default `full`):
 
 - `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
-- `summary` (`?view=summary`): returns scalar `ToolCatalogEntry` metadata (`id`, `companyId`, `applicationId`, `connectionId`, `entryKind`, `name`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`, `status`, `addedAt`, `version`, `versionHash`, `schemaHash`, review/quarantine fields, and timestamps) with lightweight defaults (`description: null`, `inputSchema: {}`, `outputSchema: null`, `annotations: {}`, `icons: null`) so UI callers avoid transferring large tool schemas.
+- `summary` (`?view=summary`): returns compact `ToolCatalogSummaryEntry` rows (`id`, `connectionId`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`) and stripped profile `entries`/`bindings` so Permissions UI callers avoid transferring large tool schemas.
+- `connections` (`?view=connections`): skips per-tool catalog hydration and returns only four fields — `agentId`, `profileIds` (effective active profile IDs), `allowedConnectionIds` (sorted distinct connection IDs with at least one allowed active tool under the effective profile rules and install boundaries), and `installedConnections` — for surfaces such as Agent Identity widgets that do not render individual tools.
