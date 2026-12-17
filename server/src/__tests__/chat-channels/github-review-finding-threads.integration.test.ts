@@ -24,7 +24,12 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
-import { buildPaperclipRuntimeMcpServers } from "../../services/heartbeat/run-preparation.js";
+import { buildPaperclipRuntimeMcpServers, buildPaperclipWakePayload } from "../../services/heartbeat/run-preparation.js";
+import { buildExecutionContinuation } from "../../services/execution-continuation.js";
+import { buildNativeExecutionInput } from "../../services/native-runtime/native-execution-input.js";
+import { readCurrentWakeComments, resolveCurrentWakeCommentsBinding } from "../../services/native-runtime/current-wake-comments.js";
+import { nativeRuntimeContextFixture } from "../../services/native-runtime/runtime-context.test-fixture.js";
+import { buildNativeModelEnvelope } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools } from "../../services/native-runtime/assigned-mcp-tools.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
@@ -270,7 +275,7 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
       });
     });
 
-    it("does not leave a running review row when a correction run ends with comment or rejected submission", async () => {
+    it("replies on a resumed finding thread after reading the bound comment and leaves the review settled", async () => {
       const f = await publicationRetryFixture();
       const original = await f.service.execute(f.session, "submit_review", {
         ...f.assessment,
@@ -278,20 +283,68 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
           severity: "error", category: "correctness", body: "This result is wrong at the boundary." }],
       }) as { reviewId: string; status: string; score: number };
       expect(original).toMatchObject({ status: "processed", score: 3 });
-      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+      const issueId = f.conversation.issueId!;
+      const [issue] = await readIssuesById(issueId);
+      const bindingInput = { db, companyId: f.companyId, issueId, agentId: f.assignedAgentId };
+      const historicalReview = "HISTORICAL_REVIEW_NOTE ".repeat(1500);
+      await db.insert(issueComments).values({
+        companyId: f.companyId, issueId, authorType: "agent", authorAgentId: f.assignedAgentId, body: historicalReview,
+      });
+      const prior = await buildExecutionContinuation({
+        ...bindingInput, context: f.run.contextSnapshot ?? {}, summary: null, exposeLowTrustRaw: false,
+      });
+      await db.update(heartbeatRuns).set({ status: "succeeded",
+        contextSnapshot: { ...f.run.contextSnapshot, issueId, executionContinuation: prior },
+      }).where(eq(heartbeatRuns.id, f.run.id));
 
       const thread = makeThread({ channelId: "paperclipai/paperclip",
         id: `github:paperclipai/paperclip:418:rc:${f.inline[0].id}` }).thread;
+      const latest = "Are you sure about that boundary check?";
       await deliverMessage({
         callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "subscribed_message",
-        message: makeMessage({ id: "41806", text: "Are you sure about that boundary check?",
+        message: makeMessage({ id: "41806", text: `${latest}\n\n${"Context. ".repeat(520)}`,
           userId: "42", userName: "octocat" }),
       });
+      const contextSnapshot = { ...await h.chatWakeContext({ endpointId: f.endpoint.id, issueId,
+        provider: "github", providerMessageId: "41806" }), paperclipHarnessCheckedOut: true,
+        wakeReason: "External chat message received" };
       const [commentOnlyRun] = await db.insert(heartbeatRuns).values({
         companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
-        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId,
-          provider: "github", providerMessageId: "41806" }),
+        nativeIssueId: issueId, contextSnapshot,
       }).returning();
+      await db.update(issues).set({ executionRunId: commentOnlyRun.id }).where(eq(issues.id, issueId));
+      const continuation = await buildExecutionContinuation({ ...bindingInput, context: contextSnapshot,
+        runId: commentOnlyRun.id, previousContextRunId: f.run.id, summary: null, exposeLowTrustRaw: false });
+      const wake = await buildPaperclipWakePayload({ ...bindingInput, contextSnapshot, runId: commentOnlyRun.id,
+        executionContinuationPromise: Promise.resolve(continuation) });
+      expect(wake.fallbackFetchNeeded).toBe(true);
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...contextSnapshot, paperclipWake: wake } })
+        .where(eq(heartbeatRuns.id, commentOnlyRun.id));
+      const execution = buildNativeExecutionInput({
+        companyId: f.companyId, runId: commentOnlyRun.id, agentId: f.assignedAgentId,
+        issue, taskPrompt: "Respond to the current finding thread.", wakePayload: wake,
+        resumedSession: true, previousTurn: { runId: f.run.id, task: issue },
+        workspace: { id: randomUUID(), cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId: randomUUID(), provider: "opencode", model: "openrouter/test-model",
+        completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Respond on GitHub", criteria: [{ id: "objective", requirement: "Reply to the finding." }] } },
+        runtimeContext: nativeRuntimeContextFixture(),
+      });
+      const resumed = JSON.stringify(buildNativeModelEnvelope(execution, { resumedSession: true }));
+      expect(JSON.stringify(buildNativeModelEnvelope(execution))).toContain("HISTORICAL_REVIEW_NOTE");
+      expect(resumed).not.toContain("HISTORICAL_REVIEW_NOTE");
+      expect(resumed).toContain("read_current_wake_comments");
+      const binding = await resolveCurrentWakeCommentsBinding(db, { ...bindingInput, runId: commentOnlyRun.id });
+      expect(binding).not.toBeNull();
+      let page = await readCurrentWakeComments(db, binding!, {});
+      const chunks = [...page.comments];
+      while (page.nextCursor) {
+        page = await readCurrentWakeComments(db, binding!, { cursor: page.nextCursor });
+        chunks.push(...page.comments);
+      }
+      expect(page).toMatchObject({ requestedCount: 1, complete: true });
+      expect([...new Set(chunks.map((chunk) => chunk.id))]).toEqual([contextSnapshot.wakeCommentId]);
+      expect(chunks.map((chunk) => chunk.bodyChunk).join("")).toContain(latest);
       const session = { ...f.session, runId: commentOnlyRun.id };
 
       // Calling begin_review, hitting a rejected submit_review, and replying with
@@ -306,10 +359,21 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         score: 4,
         coverage: { reviewedPaths: ["src/other.ts"], omittedPaths: [], limitations: [] },
       }, "rejected-before-comment")).rejects.toMatchObject({ status: 409 });
+      const replies: string[] = [];
+      const receiptUrl = "https://github.com/paperclipai/paperclip/pull/418#discussion_r800003";
+      f.setSupplementalProviderFetch(async (input, init) => {
+        if (init?.method === "POST" && String(input).endsWith(`/pulls/418/comments/${f.inline[0].id}/replies`)) {
+          const body = JSON.parse(String(init.body)).body;
+          replies.push(body);
+          return Response.json({ id: 800003, body, html_url: receiptUrl, user: { login: f.endpoint.botUsername } });
+        }
+        return f.provider(input, init);
+      });
       expect(await f.service.execute(session, "comment", {
         body: "The boundary finding still applies.",
         idempotencyKey: "comment-only-correction",
-      })).toMatchObject({ status: "processed" });
+      })).toMatchObject({ status: "processed", receipt: { url: receiptUrl } });
+      expect(replies).toEqual([expect.stringContaining("The boundary finding still applies.")]);
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, commentOnlyRun.id));
 
       const reviews = await readChatGitHubReviewsByEndpointId(f.endpoint.id);

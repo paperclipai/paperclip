@@ -239,6 +239,8 @@ export interface NativeExecutionInputV4 extends Omit<NativeExecutionInputV3, "sc
   provider: NativeProviderConfigV4;
   /** Used only after the runtime proves provider-session recovery succeeded. */
   continuationPrompt?: string | null;
+  /** A wake that needs the full model envelope but can omit previously delivered history. */
+  resumedTaskPrompt?: string;
   /** Restored only when starting a fresh provider session, never on a resume. */
   initialCommunicationGuidance?: string | null;
 }
@@ -463,7 +465,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     "credentialBindings",
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
-    ...(isV4 ? ["continuationPrompt", "initialCommunicationGuidance"] : []),
+    ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
     ...(isV5 ? ["completionSources"] : []),
     ...(isV7 ? ["homeMode"] : []),
   ], "input");
@@ -955,6 +957,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   const withPermissions = {
     ...withRuntimeContext,
     ...(input.continuationPrompt !== undefined ? { continuationPrompt: nullableText(input.continuationPrompt, "input.continuationPrompt") } : {}),
+    ...(input.resumedTaskPrompt !== undefined ? { resumedTaskPrompt: text(input.resumedTaskPrompt, "input.resumedTaskPrompt") } : {}),
     ...(input.initialCommunicationGuidance !== undefined ? { initialCommunicationGuidance: nullableText(input.initialCommunicationGuidance, "input.initialCommunicationGuidance") } : {}),
     provider: parsedProvider as NativeProviderConfigV4,
   };
@@ -1024,6 +1027,9 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
     };
   }
+  const taskPrompt = options?.resumedSession && "resumedTaskPrompt" in input
+    ? input.resumedTaskPrompt ?? input.task.prompt
+    : input.task.prompt;
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
     return {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V1,
@@ -1038,7 +1044,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10) {
     const sourceBinding = input.completionSources;
     const references = sourceBinding?.contractRevision === input.completionContract.contract.revision
-      && sourceBinding.promptSha256 === createHash("sha256").update(input.task.prompt).digest("hex")
+      && sourceBinding.promptSha256 === createHash("sha256").update(taskPrompt).digest("hex")
       ? new Map(sourceBinding.criteria.map((criterion) => [criterion.id, criterion.source]))
       : new Map<string, NativeCompletionSource>();
     return {
@@ -1049,7 +1055,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
         title: input.task.title,
         prompt: !options?.resumedSession && input.initialCommunicationGuidance
           ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-          : input.task.prompt,
+          : taskPrompt,
         workMode: input.task.workMode,
       },
       ...(input.provider.kind === "acpx" && "swarmRequest" in input.provider && input.provider.swarmRequest !== undefined
@@ -1075,7 +1081,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       ...structuredClone(input.task),
       prompt: !options?.resumedSession && "initialCommunicationGuidance" in input && input.initialCommunicationGuidance
         ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-        : input.task.prompt,
+        : taskPrompt,
     },
     executionMode: input.executionMode,
     planningContext: structuredClone(input.planningContext),
