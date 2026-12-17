@@ -51,39 +51,40 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     return false;
   }
 
+  // Start record-actor resolution concurrently with wave-1 binding lookups for records assets,
+  // but await it only when a downstream branch actually consumes the record actor so early
+  // denials and unbound board checks do not wait on an unused lookup.
   const prefetchedRecordActorPromise =
     ns === "records"
       ? resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId).then(
           (value) => ({ ok: true as const, value }),
           (error: unknown) => ({ ok: false as const, error }),
         )
-      : Promise.resolve(null);
+      : null;
 
-  const [sourceIssueRows, captures, attachments, recBindings, prefetchedRecordActor] =
-    await Promise.all([
-      needsSourceIssueCheck
-        ? db.select({ id: issues.id }).from(issues)
-            .where(and(eq(issues.id, sourceIssueId!), eq(issues.companyId, asset.companyId))).limit(1)
-        : Promise.resolve<Array<{ id: string }>>([]),
-      db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
-        .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
-        .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId))),
-      db.select({ issueId: issueAttachments.issueId }).from(issueAttachments)
-        .where(and(eq(issueAttachments.assetId, asset.id), eq(issueAttachments.companyId, asset.companyId))),
-      db
-        .select({
-          database: recordDatabases,
-        })
-        .from(recordAttachments)
-        .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
-        .where(
-          and(
-            eq(recordAttachments.assetId, asset.id),
-            eq(recordAttachments.companyId, asset.companyId),
-          ),
+  const [sourceIssueRows, captures, attachments, recBindings] = await Promise.all([
+    needsSourceIssueCheck
+      ? db.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.id, sourceIssueId!), eq(issues.companyId, asset.companyId))).limit(1)
+      : Promise.resolve<Array<{ id: string }>>([]),
+    db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
+      .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
+      .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId))),
+    db.select({ issueId: issueAttachments.issueId }).from(issueAttachments)
+      .where(and(eq(issueAttachments.assetId, asset.id), eq(issueAttachments.companyId, asset.companyId))),
+    db
+      .select({
+        database: recordDatabases,
+      })
+      .from(recordAttachments)
+      .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+      .where(
+        and(
+          eq(recordAttachments.assetId, asset.id),
+          eq(recordAttachments.companyId, asset.companyId),
         ),
-      prefetchedRecordActorPromise,
-    ]);
+      ),
+  ]);
 
   if (needsSourceIssueCheck && !sourceIssueRows[0]) return false;
   if (ns === "runner-api" && !captures.length) return false;
@@ -134,12 +135,13 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
   }
 
   if (needsRecordCheck) {
-    const getRecordActor = () => {
-      if (prefetchedRecordActor) {
-        if (!prefetchedRecordActor.ok) {
-          throw prefetchedRecordActor.error;
+    const getRecordActor = async () => {
+      if (prefetchedRecordActorPromise) {
+        const settled = await prefetchedRecordActorPromise;
+        if (!settled.ok) {
+          throw settled.error;
         }
-        return Promise.resolve(prefetchedRecordActor.value);
+        return settled.value;
       }
       return resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId);
     };

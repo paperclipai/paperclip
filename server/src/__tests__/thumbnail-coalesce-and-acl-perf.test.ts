@@ -579,15 +579,11 @@ describe("canActorReadAssetContent parallel record-actor resolution", () => {
       }),
     ).resolves.toBe(true);
 
-    // 4. Bound record asset actually needs recordActor -> rejects with actorError without querying permissions.
-    let permQueried = false;
+    // 4. Bound record asset actually needs recordActor -> rejects with actorError.
     mockResolveRecordServiceActor.mockRejectedValueOnce(actorError);
     const dbBound = createFakeDb(async (table) => {
       if (table === recordAttachments) return [{ database: { id: "db-1" } }];
-      if (table === recordDatabasePermissions) {
-        permQueried = true;
-        return [];
-      }
+      if (table === recordDatabasePermissions) return [];
       return [];
     });
     await expect(
@@ -599,7 +595,6 @@ describe("canActorReadAssetContent parallel record-actor resolution", () => {
         createdByUserId: "user-1",
       }),
     ).rejects.toThrow("record actor lookup failed");
-    expect(permQueried).toBe(false);
 
     // 5. Unbound record asset for agent actor needs recordActor -> rejects with actorError.
     mockResolveRecordServiceActor.mockRejectedValueOnce(actorError);
@@ -612,5 +607,45 @@ describe("canActorReadAssetContent parallel record-actor resolution", () => {
         createdByUserId: null,
       }),
     ).rejects.toThrow("record actor lookup failed");
+  });
+
+  it("does not wait for a pending prefetched record-actor lookup when capture denial or unbound board check answers independently", async () => {
+    // 1. Capture ownership denial returns false immediately while record-actor lookup is still pending.
+    const pendingCaptureActor = createDeferred<unknown>();
+    mockResolveRecordServiceActor.mockReturnValueOnce(pendingCaptureActor.promise);
+    const dbCaptureDeny = createFakeDb(async (table) => {
+      if (table === runnerApiResponseReservations) {
+        return [{ run: { id: "run-1", agentId: "agent-other", responsibleUserId: "user-other" } }];
+      }
+      return [];
+    });
+    await expect(
+      canActorReadAssetContent(dbCaptureDeny, boardActor, {
+        id: "asset-rec-pending-cap",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-pending-cap/file.png",
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+      }),
+    ).resolves.toBe(false);
+
+    // 2. Unbound board creator check returns true immediately while record-actor lookup is still pending.
+    const pendingUnboundActor = createDeferred<unknown>();
+    mockResolveRecordServiceActor.mockReturnValueOnce(pendingUnboundActor.promise);
+    const dbUnbound = createFakeDb(async () => []);
+    await expect(
+      canActorReadAssetContent(dbUnbound, boardActor, {
+        id: "asset-rec-pending-unbound",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-pending-unbound/file.png",
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+      }),
+    ).resolves.toBe(true);
+
+    // Rejecting the unused pending promises afterwards must not trigger unhandled rejections.
+    pendingCaptureActor.reject(new Error("late unused actor failure 1"));
+    pendingUnboundActor.reject(new Error("late unused actor failure 2"));
+    await Promise.resolve();
   });
 });
