@@ -5,9 +5,11 @@ import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import {
   collectKnownBootstrapAliases,
+  refKey,
   resolveCanonicalIssueId,
 } from "@/lib/issue-alias-cache";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { ISSUE_DETAIL_STALE_TIME_MS } from "@/lib/issueDetailCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -49,8 +51,8 @@ function readIssueRefs(value: unknown): { id?: string; identifier?: string } | n
 
 /**
  * Resolve `issueId` to its canonical UUID when known in cache (`issues.detail`,
- * `agent-chat`, or `agent-chats`) while avoiding any cache scan when a direct
- * `issues.detail` entry is already cached or in flight.
+ * `agent-chat`, or `agent-chats`) so identifier and UUID callers converge onto
+ * one canonical query key even while `issues.detail` / `core` is in flight.
  */
 function resolvePlanIssueId(
   queryClient: QueryClient,
@@ -64,7 +66,6 @@ function resolvePlanIssueId(
   const cachedAlias = knownIssueAliasesByClient.get(queryClient)?.get(trimmed);
   if (cachedAlias && isUuidLike(cachedAlias)) return cachedAlias;
 
-  let hasDirectInFlight = false;
   for (const key of [
     queryKeys.issues.detail(trimmed),
     [...queryKeys.issues.detail(trimmed), "core"],
@@ -76,9 +77,7 @@ function resolvePlanIssueId(
       recordIssueAlias(queryClient, parsed.id, parsed.identifier);
       return parsed.id;
     }
-    if (state.fetchStatus === "fetching") hasDirectInFlight = true;
   }
-  if (hasDirectInFlight) return trimmed;
 
   const resolved = resolveCanonicalIssueId(queryClient, trimmed);
   if (resolved && resolved !== trimmed) {
@@ -131,15 +130,122 @@ function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string
   return refs;
 }
 
-function isFreshLiveQuery(queryClient: QueryClient, key: readonly unknown[], now: number): boolean {
-  const state = queryClient.getQueryState(key);
-  return Boolean(
-    state &&
-    state.data !== undefined &&
-    !state.isInvalidated &&
-    !isRestoredSavedRead(queryClient, key) &&
-    now - state.dataUpdatedAt < PLAN_DOCUMENT_STALE_TIME_MS,
-  );
+type AgentChatIndexState = {
+  refOwners: Map<string, Set<string>>;
+  queryRefs: Map<string, Set<string>>;
+  indexedListByHash: Map<string, readonly unknown[]>;
+};
+
+const agentChatIndexes = new WeakMap<QueryClient, AgentChatIndexState>();
+
+function isAgentChatQueryKey(queryKey: readonly unknown[]): boolean {
+  return queryKey.length >= 1 && (queryKey[0] === "agent-chats" || queryKey[0] === "agent-chat");
+}
+
+function removeAgentChatQueryEntry(state: AgentChatIndexState, queryHash: string): void {
+  state.indexedListByHash.delete(queryHash);
+  const ownedRefs = state.queryRefs.get(queryHash);
+  if (!ownedRefs) return;
+  state.queryRefs.delete(queryHash);
+  for (const normalized of ownedRefs) {
+    const owners = state.refOwners.get(normalized);
+    if (!owners) continue;
+    owners.delete(queryHash);
+    if (owners.size === 0) state.refOwners.delete(normalized);
+  }
+}
+
+function addAgentChatRefs(
+  state: AgentChatIndexState,
+  queryHash: string,
+  ownedRefs: Set<string>,
+  value: unknown,
+): void {
+  const parsed = readIssueRefs(value);
+  if (!parsed) return;
+  for (const raw of [parsed.id, parsed.identifier]) {
+    if (!raw) continue;
+    const normalized = refKey(raw);
+    ownedRefs.add(normalized);
+    let owners = state.refOwners.get(normalized);
+    if (!owners) {
+      owners = new Set();
+      state.refOwners.set(normalized, owners);
+    }
+    owners.add(queryHash);
+  }
+}
+
+function indexAgentChatQuery(
+  state: AgentChatIndexState,
+  queryHash: string,
+  queryKey: readonly unknown[],
+  data: unknown,
+): void {
+  if (!isAgentChatQueryKey(queryKey)) return;
+  if (queryKey[0] === "agent-chats") {
+    if (Array.isArray(data) && state.indexedListByHash.get(queryHash) === data) return;
+    removeAgentChatQueryEntry(state, queryHash);
+    if (!Array.isArray(data)) return;
+    state.indexedListByHash.set(queryHash, data);
+    const ownedRefs = new Set<string>();
+    for (const item of data) addAgentChatRefs(state, queryHash, ownedRefs, item);
+    if (ownedRefs.size > 0) state.queryRefs.set(queryHash, ownedRefs);
+    return;
+  }
+  removeAgentChatQueryEntry(state, queryHash);
+  if (data === undefined || data === null) return;
+  const ownedRefs = new Set<string>();
+  addAgentChatRefs(state, queryHash, ownedRefs, data);
+  if (ownedRefs.size > 0) state.queryRefs.set(queryHash, ownedRefs);
+}
+
+function getAgentChatIndex(queryClient: QueryClient): AgentChatIndexState {
+  const existing = agentChatIndexes.get(queryClient);
+  if (existing) return existing;
+
+  const state: AgentChatIndexState = {
+    refOwners: new Map(),
+    queryRefs: new Map(),
+    indexedListByHash: new Map(),
+  };
+  agentChatIndexes.set(queryClient, state);
+
+  const cache = queryClient.getQueryCache();
+  for (const query of cache.getAll()) {
+    indexAgentChatQuery(state, query.queryHash, query.queryKey, query.state.data);
+  }
+
+  cache.subscribe((event) => {
+    if (event.type === "removed") {
+      removeAgentChatQueryEntry(state, event.query.queryHash);
+      return;
+    }
+    if (event.type === "added" || event.type === "updated") {
+      indexAgentChatQuery(state, event.query.queryHash, event.query.queryKey, event.query.state.data);
+    }
+  });
+
+  return state;
+}
+
+function isKnownAgentChatIssue(queryClient: QueryClient, refs: ReadonlySet<string>): boolean {
+  for (const ref of refs) {
+    for (const key of [
+      queryKeys.issues.detail(ref),
+      [...queryKeys.issues.detail(ref), "core"],
+    ]) {
+      const cached = queryClient.getQueryData<Pick<Issue, "conversationAgentId">>(key);
+      if (typeof cached?.conversationAgentId === "string" && cached.conversationAgentId.length > 0) {
+        return true;
+      }
+    }
+  }
+  const index = getAgentChatIndex(queryClient);
+  for (const ref of refs) {
+    if (index.refOwners.has(refKey(ref))) return true;
+  }
+  return false;
 }
 
 function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): boolean {
@@ -161,9 +267,11 @@ function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): bo
 
 /**
  * True when a fresh, non-invalidated live query for this issue already proves
- * no `"plan"` document exists, so a cold first read does not need a 404 round
- * trip to `GET /issues/:id/documents/plan`. Explicit invalidations (such as
- * live document events) and stale revalidations always hit the server.
+ * no `"plan"` document exists (or a previously confirmed live `null` belongs to
+ * a known agent-chat thread with no newer metadata reporting a plan), so reads
+ * do not need a 404 round trip to `GET /issues/:id/documents/plan`. Explicit
+ * invalidations (such as live document events) and metadata that reports a plan
+ * always hit the server.
  */
 function hasLiveKnownMissingPlan(
   queryClient: QueryClient,
@@ -172,7 +280,8 @@ function hasLiveKnownMissingPlan(
 ): boolean {
   const planState = queryClient.getQueryState(planKey);
   if (planState?.isInvalidated) return false;
-  if (planState?.data !== undefined && !isRestoredSavedRead(queryClient, planKey)) return false;
+  const isRestoredPlan = isRestoredSavedRead(queryClient, planKey);
+  if (planState?.data != null && !isRestoredPlan) return false;
 
   const now = Date.now();
   let sawFreshAbsence = false;
@@ -183,29 +292,61 @@ function hasLiveKnownMissingPlan(
       queryKeys.issues.documents(ref),
       [...queryKeys.issues.documents(ref), "list"],
     ]) {
-      if (!isFreshLiveQuery(queryClient, docsKey, now)) continue;
-      const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
+      const state = queryClient.getQueryState(docsKey);
+      if (
+        !state ||
+        state.data === undefined ||
+        state.isInvalidated ||
+        isRestoredSavedRead(queryClient, docsKey)
+      ) {
+        continue;
+      }
+      const docs = state.data as readonly Pick<IssueDocumentSummary, "key">[];
       if (!Array.isArray(docs)) continue;
-      if (docs.some((doc) => doc.key === "plan")) return false;
-      sawFreshAbsence = true;
+      const isFresh = now - state.dataUpdatedAt < PLAN_DOCUMENT_STALE_TIME_MS;
+      const isNewerThanPlan = planState != null && state.dataUpdatedAt > planState.dataUpdatedAt;
+      if ((isFresh || isNewerThanPlan) && docs.some((doc) => doc.key === "plan")) {
+        return false;
+      }
+      if (isFresh) sawFreshAbsence = true;
     }
 
-    for (const detailKey of [
-      queryKeys.issues.detail(ref),
-      [...queryKeys.issues.detail(ref), "core"],
-    ]) {
-      if (!isFreshLiveQuery(queryClient, detailKey, now)) continue;
-      const cached = queryClient.getQueryData<
-        Pick<Issue, "documentSummaries" | "planDocument">
-      >(detailKey);
-      if (cached?.planDocument != null) return false;
-      if (!Array.isArray(cached?.documentSummaries)) continue;
-      if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
-      sawFreshAbsence = true;
+    for (const [detailKey, maxAgeMs] of [
+      [queryKeys.issues.detail(ref), ISSUE_DETAIL_STALE_TIME_MS],
+      [[...queryKeys.issues.detail(ref), "core"], PLAN_DOCUMENT_STALE_TIME_MS],
+    ] as const) {
+      const state = queryClient.getQueryState(detailKey);
+      if (
+        !state ||
+        state.data === undefined ||
+        state.isInvalidated ||
+        isRestoredSavedRead(queryClient, detailKey)
+      ) {
+        continue;
+      }
+      const cached = state.data as Pick<Issue, "documentSummaries" | "planDocument"> | null;
+      const isFresh = now - state.dataUpdatedAt < maxAgeMs;
+      const isNewerThanPlan = planState != null && state.dataUpdatedAt > planState.dataUpdatedAt;
+      if (isFresh || isNewerThanPlan) {
+        if (cached?.planDocument != null) return false;
+        if (
+          Array.isArray(cached?.documentSummaries) &&
+          cached.documentSummaries.some((doc) => doc.key === "plan")
+        ) {
+          return false;
+        }
+      }
+      if (isFresh && Array.isArray(cached?.documentSummaries)) {
+        sawFreshAbsence = true;
+      }
     }
   }
 
-  return sawFreshAbsence;
+  if (sawFreshAbsence) return true;
+  if (planState?.data === null && !isRestoredPlan && isKnownAgentChatIssue(queryClient, refs)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -225,7 +366,7 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
   const shouldDeferWhileMetadataFetching =
     baseEnabled &&
     !planState?.isInvalidated &&
-    (planState?.data === undefined || isRestoredSavedRead(queryClient, queryKey));
+    (planState?.data == null || isRestoredSavedRead(queryClient, queryKey));
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
