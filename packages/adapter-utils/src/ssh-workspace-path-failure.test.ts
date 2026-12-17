@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildSshWorkspaceProbeCommand,
   ensureSshWorkspaceReady,
   isSshTransportFailure,
   readSshWorkspacePathRefusal,
@@ -87,15 +89,38 @@ describe("readSshWorkspacePathRefusal", () => {
     expect(readSshWorkspacePathRefusal(await probe(path.join(file, "workspace")))).toMatch(/mkdir/);
   });
 
-  // What the probe prints when the host's `mkdir` refuses the path in
-  // another language: the shell's own line, then the probe's marker.
-  const probeRefusal = (message: string) => ({ stderr: `${message}\npaperclip:ssh-workspace-path-unavailable`, code: 73 });
+  /**
+   * Run the real probe script in a local shell whose `mkdir` is a stand-in
+   * that prints `stderr` and fails, as a host with that file system error would.
+   */
+  async function probeWithFailingMkdir(stderr: string) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-workspace-mkdir-"));
+    fixtureDirs.push(dir);
+    await writeFile(path.join(dir, "mkdir"), `#!/bin/sh\nprintf '%s\\n' ${JSON.stringify(stderr)} >&2\nexit 1\n`);
+    await chmod(path.join(dir, "mkdir"), 0o755);
+    const result = spawnSync("sh", ["-c", buildSshWorkspaceProbeCommand("/srv/paperclip/workspace")], {
+      encoding: "utf8", env: { ...process.env, PATH: `${dir}${path.delimiter}${originalPath ?? ""}` },
+    });
+    return { code: result.status, stderr: result.stderr, stdout: result.stdout, killed: false };
+  }
 
-  it("recognizes a refusal in any language", async () => {
-    await installFakeSsh({ failure: probeRefusal("mkdir: Verzeichnis »/srv/workspace« kann nicht angelegt werden: Keine Berechtigung") });
+  it.each([
+    "mkdir: /srv/paperclip: Permission denied",
+    "mkdir: /srv/paperclip/workspace: Read-only file system",
+  ])("recognizes the BSD and macOS spelling of a refusal: %j", async (stderr) => {
+    expect(readSshWorkspacePathRefusal(await probeWithFailingMkdir(stderr))).toBe(stderr);
+  });
 
-    expect(readSshWorkspacePathRefusal(await probe("/srv/workspace")))
-      .toBe("mkdir: Verzeichnis »/srv/workspace« kann nicht angelegt werden: Keine Berechtigung");
+  it.each([
+    "mkdir: cannot create directory '/srv/paperclip/workspace': Input/output error",
+    "mkdir: cannot create directory '/srv/paperclip/workspace': Stale file handle",
+    "mkdir: cannot create directory '/srv/paperclip/workspace': No space left on device",
+    "mkdir: /srv/paperclip/workspace: Disk quota exceeded",
+  ])("keeps a host file system error an unexpected failure: %j", async (stderr) => {
+    const failure = await probeWithFailingMkdir(stderr);
+    expect(failure).toMatchObject({ code: 1 });
+    expect(failure.stderr).toContain(stderr);
+    expect(readSshWorkspacePathRefusal(failure)).toBeNull();
   });
 
   it("still prepares a workspace path the SSH user can create", async () => {
@@ -103,14 +128,6 @@ describe("readSshWorkspacePathRefusal", () => {
     const workspace = path.join(dir, "home", "workspace");
 
     await expect(ensureSshWorkspaceReady(config(workspace))).resolves.toEqual({ remoteCwd: workspace });
-  });
-
-  it.each([
-    "mkdir: cannot create directory '/srv/workspace': No space left on device",
-    "mkdir: /srv/workspace: Disk quota exceeded",
-  ])("does not treat a full disk or quota as a workspace path problem: %j", async (message) => {
-    await installFakeSsh({ failure: probeRefusal(message) });
-    expect(readSshWorkspacePathRefusal(await probe("/srv/workspace"))).toBeNull();
   });
 
   it.each([
