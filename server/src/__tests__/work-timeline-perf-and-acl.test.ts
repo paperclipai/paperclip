@@ -191,8 +191,12 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const returnedIssueIds = new Set(res.body.events.map((event: { issueId: string }) => event.issueId));
     expect(returnedIssueIds.has(privateIssueId)).toBe(false);
     expect(returnedIssueIds.size).toBe(visibleIds.length);
-    // Fixed O(1) query count independent of issue count instead of N per-issue ACL queries.
-    expect(queries.length).toBeLessThanOrEqual(20);
+    // Fixed O(1) query count independent of issue count, with 1 unified candidate discovery query.
+    const candidateDiscoveryQueries = queries.filter(
+      (query) => query.includes('"heartbeat_runs"') && query.includes('"issues"') && /\blimit\s+\$/i.test(query),
+    );
+    expect(candidateDiscoveryQueries).toHaveLength(1);
+    expect(queries.length).toBeLessThanOrEqual(16);
   });
 
   it("preserves per-issue low_trust_review restrictions for agent callers on GET /timeline", async () => {
@@ -423,11 +427,10 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(result.spans.map((span) => span.runId)).toEqual(expect.arrayContaining([longRunId, activeRunId]));
     expect(result.spans.map((span) => span.issueId)).not.toContain(historicalIssueId);
 
-    const candidateRunQuery = queries.find(
-      (entry) =>
-        entry.query.includes('"heartbeat_runs"')
-        && !entry.query.includes("join")
-        && /\blimit\b/i.test(entry.query),
+    const candidateQueries = queries.filter((entry) => /\blimit\s+\$/i.test(entry.query));
+    expect(candidateQueries).toHaveLength(1);
+    const candidateRunQuery = candidateQueries.find(
+      (entry) => entry.query.includes('"heartbeat_runs"') && entry.query.includes('"issues"'),
     );
     expect(candidateRunQuery).toBeDefined();
     // Outer union preserves global created_at DESC ordering before applying LIMIT 5000,
@@ -519,25 +522,38 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(queries.length).toBeLessThanOrEqual(8);
   });
 
-  it("uses 3-arm indexed unionAll for contextRunRows and deduplicated single-pass activityRunRows with exact parity", async () => {
+  it("uses 3-arm indexed unionAll for contextRunRows and activity_log-driven PK join for activityRunRows without GROUP BY usage_json", async () => {
     const { companyId, agentAId } = await seedBase();
     const issueId = randomUUID();
+    const otherIssueId = randomUUID();
     const finishedContextRunId = randomUUID();
     const liveContextRunId = randomUUID();
     const unfinishedOtherContextRunId = randomUUID();
     const finishedActivityRunId = randomUUID();
     const liveActivityRunId = randomUUID();
 
-    await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      title: "Busy issue with historical runs",
-      status: "in_progress",
-      priority: "medium",
-      assigneeAgentId: agentAId,
-      createdAt: new Date("2026-01-01T00:00:00Z"),
-      updatedAt: new Date("2026-03-01T12:00:00Z"),
-    });
+    await db.insert(issues).values([
+      {
+        id: issueId,
+        companyId,
+        title: "Busy issue with historical runs",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: agentAId,
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+        updatedAt: new Date("2026-03-01T12:00:00Z"),
+      },
+      {
+        id: otherIssueId,
+        companyId,
+        title: "Unrelated busy issue in same 7-day window",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: agentAId,
+        createdAt: new Date("2026-03-01T00:00:00Z"),
+        updatedAt: new Date("2026-03-01T12:00:00Z"),
+      },
+    ]);
 
     const historicalRunIds = Array.from({ length: 1200 }, () => randomUUID());
     const historicalRuns = historicalRunIds.map((id, index) => {
@@ -555,9 +571,18 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         contextSnapshot: { issueId },
       };
     });
+    const otherWindowRunIds = Array.from({ length: 1200 }, () => randomUUID());
+    const otherWindowRuns = otherWindowRunIds.map((id, index) => {
+      const ts = new Date(Date.parse("2026-03-01T00:00:00Z") + index * 30_000);
+      return {
+        id, companyId, agentId: agentAId, status: "succeeded", invocationSource: "on_demand",
+        startedAt: ts, finishedAt: new Date(ts.getTime() + 15_000), createdAt: ts, updatedAt: ts, contextSnapshot: {},
+      };
+    });
 
     await db.insert(heartbeatRuns).values([
       ...historicalRuns,
+      ...otherWindowRuns,
       {
         id: finishedContextRunId,
         companyId,
@@ -605,6 +630,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         finishedAt: new Date("2026-03-01T02:00:00Z"),
         createdAt: new Date("2026-02-20T00:00:00Z"),
         updatedAt: new Date("2026-03-01T02:00:00Z"),
+        usageJson: { inputTokens: 120, cachedInputTokens: 30, outputTokens: 50 },
         contextSnapshot: {},
       },
       {
@@ -622,7 +648,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     ]);
 
     await db.insert(activityLog).values([
-      ...historicalRunIds.map((runId, index) => ({
+      ...historicalRunIds.slice(0, 10).map((runId, index) => ({
         companyId,
         actorType: "agent",
         actorId: agentAId,
@@ -632,6 +658,17 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         agentId: agentAId,
         runId,
         createdAt: new Date(Date.parse("2026-01-01T00:00:10Z") + index * 60_000),
+      })),
+      ...otherWindowRunIds.map((runId, index) => ({
+        companyId,
+        actorType: "agent",
+        actorId: agentAId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: otherIssueId,
+        agentId: agentAId,
+        runId,
+        createdAt: new Date(Date.parse("2026-03-01T00:00:05Z") + index * 30_000),
       })),
       // Historical activity row with null runId
       {
@@ -645,7 +682,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         runId: null,
         createdAt: new Date("2026-01-15T00:00:00Z"),
       },
-      // Activity row written before window start for a long-running run finishing inside [from, to]
+      // Duplicate activity rows written before window start for a long-running run finishing inside [from, to]
       {
         companyId,
         actorType: "agent",
@@ -656,6 +693,17 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         agentId: agentAId,
         runId: finishedActivityRunId,
         createdAt: new Date("2026-02-20T00:05:00Z"),
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentAId,
+        action: "issue.comment_added",
+        entityType: "issue",
+        entityId: issueId,
+        agentId: agentAId,
+        runId: finishedActivityRunId,
+        createdAt: new Date("2026-02-20T00:06:00Z"),
       },
       {
         companyId,
@@ -696,6 +744,12 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         liveActivityRunId,
       ]),
     );
+    expect(result.spans.find((span) => span.runId === finishedActivityRunId)?.usage).toEqual({
+      inputTokens: 120,
+      cachedInputTokens: 30,
+      outputTokens: 50,
+      totalTokens: 200,
+    });
 
     const contextRunsQuery = queries.find(
       (entry) =>
@@ -713,28 +767,39 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityRunsQuery).toBeDefined();
     expect(contextRunsQuery!.query).toMatch(/union all/i);
     expect(contextRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
-    expect(activityRunsQuery!.query).toMatch(/group by/i);
-    expect(activityRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    // activityRunRows deduplicates (run_id, entity_id) on activity_log first, then PK-joins heartbeat_runs
+    // without a second 3-arm heartbeat_runs scan or GROUP BY usage_json.
+    expect(activityRunsQuery!.query).not.toMatch(/group by/i);
+    expect(activityRunsQuery!.query).not.toMatch(/union all/i);
+    expect(activityRunsQuery!.query).toMatch(/select distinct[\s\S]*"activity_log"\."run_id"[\s\S]*"activity_log"\."entity_id"/i);
     expect(activityRunsQuery!.query).toMatch(/"activity_log"\."run_id" is not null/i);
-    // activity_log is joined once after the indexed overlapping-run union instead of 3x per arm.
-    expect(activityRunsQuery!.query.match(/inner join\s+"activity_log"/gi)?.length).toBe(1);
+    expect(activityRunsQuery!.query).toMatch(/"activity_log"\."entity_id"\s*=\s*any\(/i);
+    expect(activityRunsQuery!.query).toMatch(/inner join\s+"heartbeat_runs"/i);
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
-    for (const captured of [contextRunsQuery!, activityRunsQuery!]) {
-      const explain = await db.$client.unsafe(
-        `explain (analyze, format json) ${captured.query}`,
-        captured.parameters as any[],
-      );
-      const runScans = collectNodes(explain[0]!["QUERY PLAN"][0].Plan).filter(
-        (node) => node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "activity_log",
-      );
-      const totalScannedRows = runScans.reduce(
+    // activityRunRows drives from activity_log filtered by readableIssueIds and PK-joins heartbeat_runs,
+    // so 1,200 in-window runs on other issues and 1,200 historical runs are completely skipped.
+    const activityExplain = await db.$client.unsafe(
+      `explain (analyze, format json) ${activityRunsQuery!.query}`,
+      activityRunsQuery!.parameters as any[],
+    );
+    const activityNodes = collectNodes(activityExplain[0]!["QUERY PLAN"][0].Plan);
+    const activityScannedRows = activityNodes
+      .filter((node) => node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "activity_log")
+      .reduce(
         (sum, node) =>
           sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
         0,
       );
-      expect(totalScannedRows).toBeLessThan(100);
-    }
+    expect(activityScannedRows).toBeLessThan(100);
+    expect(activityNodes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          "Relation Name": "heartbeat_runs",
+          "Index Name": "heartbeat_runs_pkey",
+        }),
+      ]),
+    );
   });
 
   it("resolves inline native_issue_id and issue_id without unconditional context_snapshot detoasting and pre-filters ownership activity_log actions", async () => {
@@ -897,7 +962,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const candidateRunQuery = queries.find(
       (entry) =>
         entry.query.includes('"heartbeat_runs"')
-        && !entry.query.includes("join")
+        && entry.query.includes('"issues"')
         && /\blimit\b/i.test(entry.query),
     );
     expect(candidateRunQuery).toBeDefined();
