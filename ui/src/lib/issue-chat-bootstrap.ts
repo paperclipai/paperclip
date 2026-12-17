@@ -656,6 +656,14 @@ function createAbortError(reason?: unknown): Error {
   return error;
 }
 
+function isAbortError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "name" in error && (error as { name?: unknown }).name === "AbortError";
+}
+
+function shouldCoalesceFallbackKey(key: QueryKey): boolean {
+  return key.length >= 3 && key[0] === "issues" && (key[1] === "live-runs" || key[1] === "active-run");
+}
+
 function fallbackSliceKey(key: QueryKey, aliasKeys: ReadonlySet<string>): string {
   const normalized = key.map((part) => (typeof part === "string" && aliasKeys.has(refKey(part)) ? "__ref__" : part));
   return JSON.stringify(normalized);
@@ -670,12 +678,29 @@ function getFallbackMap(queryClient: QueryClient): Map<string, InFlightFallback>
   return map;
 }
 
-function coalesceFallbackRead<T>(
+function invokeFallbackRead<T>(
   queryClient: QueryClient,
   key: QueryKey,
   ref: string,
   read: (options?: { signal?: AbortSignal }) => Promise<T>,
   signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  if (!shouldCoalesceFallbackKey(key)) {
+    return signal ? read({ signal }) : read();
+  }
+  return coalesceFallbackRead(queryClient, key, ref, read, signal, false);
+}
+
+function coalesceFallbackRead<T>(
+  queryClient: QueryClient,
+  key: QueryKey,
+  ref: string,
+  read: (options?: { signal?: AbortSignal }) => Promise<T>,
+  signal: AbortSignal | undefined,
+  retriedAfterPeerAbort: boolean,
 ): Promise<T> {
   if (signal?.aborted) {
     return Promise.reject(createAbortError(signal.reason));
@@ -702,6 +727,7 @@ function coalesceFallbackRead<T>(
     }
   };
 
+  const startedByCaller = !inFlight;
   if (!inFlight) {
     const controller = new AbortController();
     const created: InFlightFallback<T> = {
@@ -732,12 +758,22 @@ function coalesceFallbackRead<T>(
   }
 
   inFlight.subscribers += 1;
+  const activeEntry = inFlight;
+
+  const recoverIfPeerAborted = (error: unknown): Promise<T> => {
+    // If a joined peer's own closure signal aborted the shared fetch while this
+    // subscriber is still active, retry once with this subscriber's own read.
+    if (!startedByCaller && !retriedAfterPeerAbort && !signal?.aborted && isAbortError(error)) {
+      cleanupEntry(activeEntry);
+      return coalesceFallbackRead(queryClient, key, ref, read, signal, true);
+    }
+    return Promise.reject(error);
+  };
 
   if (!signal) {
-    return inFlight.promise;
+    return activeEntry.promise.catch(recoverIfPeerAborted);
   }
 
-  const activeEntry = inFlight;
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const onAbort = () => {
@@ -768,6 +804,49 @@ function coalesceFallbackRead<T>(
         if (settled) return;
         settled = true;
         signal.removeEventListener("abort", onAbort);
+        recoverIfPeerAborted(error).then(resolve, reject);
+      },
+    );
+  });
+}
+
+function awaitBootstrapEntry(
+  promise: Promise<ChatBootstrapItem | undefined>,
+  signal?: AbortSignal,
+): Promise<ChatBootstrapItem | undefined | "stalled"> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  return new Promise<ChatBootstrapItem | undefined | "stalled">((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError(signal?.reason));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve("stalled");
+    }, CHAT_BOOTSTRAP_SHARE_DEADLINE_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(error);
       },
     );
@@ -782,9 +861,10 @@ function coalesceFallbackRead<T>(
  * it always asks the server. Data restored from the saved read cache has not
  * been read yet: its first revalidation shares the bootstrap like an empty key.
  * Falls back to the normal read when there is no bootstrap, or it lacks the task.
- * Concurrent fallback reads for the same slice and task (across identifier and
- * UUID aliases) coalesce onto a single in-flight request with shared abort
- * reference counting.
+ * Concurrent fallback reads for `live-runs` and `active-run` (across identifier
+ * and UUID aliases) coalesce onto a single in-flight request with shared abort
+ * reference counting; receipt-sensitive slices (such as `comment-inputs` and
+ * `work-products`) always bypass coalescing.
  */
 export async function readFromIssueChatBootstrap<T>(
   queryClient: QueryClient,
@@ -798,28 +878,22 @@ export async function readFromIssueChatBootstrap<T>(
     throw createAbortError(options.signal.reason);
   }
   if (queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key)) {
-    return coalesceFallbackRead(queryClient, key, ref, read, options?.signal);
+    return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
   }
   const entry = currentEntry(queryClient, ref);
   // Only share an answer that is still loading or a moment old.
   if (entry && (entry.settledAt === undefined || Date.now() - entry.settledAt < SHARE_WINDOW_MS)) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const stalled = new Promise<"stalled">((resolve) => { timer = setTimeout(() => resolve("stalled"), CHAT_BOOTSTRAP_SHARE_DEADLINE_MS); });
-    const answer = await Promise.race([entry.promise, stalled]);
-    clearTimeout(timer);
-    if (options?.signal?.aborted) {
-      throw createAbortError(options.signal.reason);
-    }
+    const answer = await awaitBootstrapEntry(entry.promise, options?.signal);
     if (answer === "stalled") {
       // Later reads (and Retry) go to the server instead of the stuck request.
       forget(entry);
-      return coalesceFallbackRead(queryClient, key, ref, read, options?.signal);
+      return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
     }
     const item = answer;
     const value = item ? pick(item) : undefined;
     if (value !== undefined) return value;
   }
-  return coalesceFallbackRead(queryClient, key, ref, read, options?.signal);
+  return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
 }
 
 /** Whether two sorted id lists are the same set. */

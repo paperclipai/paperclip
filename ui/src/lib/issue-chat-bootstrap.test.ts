@@ -581,4 +581,70 @@ describe("readFromIssueChatBootstrap in-flight fallback coalescing", () => {
     ).resolves.toEqual([{ id: "run-125-next" }]);
     expect(read).toHaveBeenCalledTimes(2);
   });
+
+  it("does not coalesce receipt-sensitive slices like comment-inputs or work-products", async () => {
+    let resolveFirst!: (value: Array<{ id: string }>) => void;
+    const readFirst = vi.fn(() => new Promise<Array<{ id: string }>>((resolve) => { resolveFirst = resolve; }));
+    const readFresh = vi.fn().mockResolvedValue([{ id: "post-steer-fact" }]);
+
+    const commentInputsKey = ["issues", "comment-inputs", "ABC-126", "batch", ["c-1"]] as const;
+    const p1 = readFromIssueChatBootstrap(client, commentInputsKey, "ABC-126", (b) => b.commentInputFacts as unknown as Array<{ id: string }>, readFirst);
+    const p2 = readFromIssueChatBootstrap(client, commentInputsKey, "ABC-126", (b) => b.commentInputFacts as unknown as Array<{ id: string }>, readFresh);
+
+    expect(readFirst).toHaveBeenCalledTimes(1);
+    expect(readFresh).toHaveBeenCalledTimes(1);
+    await expect(p2).resolves.toEqual([{ id: "post-steer-fact" }]);
+    resolveFirst([{ id: "pre-steer-fact" }]);
+    await expect(p1).resolves.toEqual([{ id: "pre-steer-fact" }]);
+  });
+
+  it("recovers an active subscriber if a peer caller with a closure-bound signal aborts", async () => {
+    const issueUuid = idFor(127);
+    client.setQueryData(queryKeys.issues.detail(issueUuid), {
+      id: issueUuid,
+      identifier: "ABC-127",
+      companyId: "company-1",
+    });
+
+    const peerController = new AbortController();
+    const peerRead = vi.fn(() => new Promise<Array<{ id: string }>>((_resolve, reject) => {
+      peerController.signal.addEventListener("abort", () => {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      }, { once: true });
+    }));
+    const activeRead = vi.fn().mockResolvedValue([{ id: "run-127" }]);
+    const activeController = new AbortController();
+
+    const pPeer = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, peerRead);
+    const pActive = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-127"), "ABC-127", (b) => b.liveRuns as unknown as Array<{ id: string }>, activeRead, { signal: activeController.signal });
+
+    expect(peerRead).toHaveBeenCalledTimes(1);
+    expect(activeRead).not.toHaveBeenCalled();
+
+    peerController.abort();
+    await expect(pPeer).rejects.toMatchObject({ name: "AbortError" });
+    await expect(pActive).resolves.toEqual([{ id: "run-127" }]);
+    expect(activeRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects promptly when aborted while waiting on an in-flight bootstrap", async () => {
+    chatBootstrap.mockImplementationOnce(() => new Promise(() => {}));
+    void loadIssueChatBootstraps(client, "company-1", ["ABC-128"]);
+    await Promise.resolve();
+
+    const controller = new AbortController();
+    const ownRead = vi.fn();
+    const pending = readFromIssueChatBootstrap(
+      client,
+      queryKeys.issues.liveRuns("ABC-128"),
+      "ABC-128",
+      (b) => b.liveRuns,
+      ownRead,
+      { signal: controller.signal },
+    );
+
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(ownRead).not.toHaveBeenCalled();
+  });
 });
