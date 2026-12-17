@@ -181,14 +181,15 @@ export function describeIssueWriteDenial(
         title: "An access policy blocks this write",
         description:
           `An authorization policy that applies to ${issue} refused this write by ${actor}. ` +
-          `The policy does not depend on the agent's trust level, so a different agent or a ` +
-          `wider scope does not change the answer. The policy said: ${policyDetail}`,
+          `Repeating the same write will get the same answer; what changes it is the policy ` +
+          `or the agent it is applied to. The policy said: ${policyDetail}`,
         whoCanAct:
-          `A user who administers this company, or an agent the policy allows.`,
+          `A user who administers this company, or an agent the policy does not restrict.`,
         sanctionedPath:
           `Stop retrying and report the policy's reason to a user. If the reason names a policy ` +
           `source in a different company, a user moves ${issue} to a project this company owns. ` +
-          `Otherwise a user changes the policy that fired.`,
+          `If it names the low-trust scope of ${actor}, a user fixes that scope or an agent ` +
+          `outside it makes the write. Otherwise a user changes the policy that fired.`,
       };
 
     case "issue_write_responsible_user_ceiling": {
