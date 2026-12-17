@@ -1,0 +1,415 @@
+// @vitest-environment jsdom
+import { act, type ComponentProps, type ReactElement, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  BulkMutationSummaryCard,
+  CleanupArchiveCard,
+  CreatedRecordsTableCard,
+  RecordEdgeNoticeCard,
+  SingleRecordCard,
+  UpdatedRecordDiffCard,
+} from "./ChatRecordCards";
+
+vi.mock("@/lib/router", () => ({
+  Link: ({
+    to,
+    children,
+    ...props
+  }: { to: string; children: ReactNode } & ComponentProps<"a">) => (
+    <a href={to} {...props}>
+      {children}
+    </a>
+  ),
+}));
+import type {
+  ChatRecordBulkGroup,
+  ChatRecordDatabaseRef,
+  ChatRecordSummary,
+  ChatRecordTableColumn,
+  ChatRecordTableRow,
+} from "./chat-record-card-types";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const DB: ChatRecordDatabaseRef = {
+  path: "marketing/deliverables",
+  name: "Deliverables",
+  singularName: "Deliverable",
+  href: "/records/marketing/deliverables",
+};
+
+const COLUMNS: ChatRecordTableColumn[] = [
+  { key: "wave", label: "Wave", kind: "text" },
+  { key: "channel", label: "Channel", kind: "select" },
+];
+
+const ROWS: ChatRecordTableRow[] = Array.from({ length: 5 }, (_, idx) => ({
+  id: `rec-${idx + 1}`,
+  recordKey: `deliv-${idx + 1}`,
+  title: `Launch Deliverable ${idx + 1}`,
+  href: `/records/item/rec-${idx + 1}`,
+  mutation: idx === 0 ? "created" : "updated",
+  status: { id: "ready", key: "ready", label: "Ready", tone: "success", group: "done" },
+  cells: {
+    wave: { text: "Wave 1" },
+    channel: { text: "X / Twitter" },
+  },
+}));
+
+const RECORD: ChatRecordSummary = {
+  id: "rec-1",
+  recordKey: "slack-campaign",
+  title: "Slack in Paperclip",
+  href: "/records/item/rec-1",
+  database: DB,
+  status: { id: "ready", key: "ready", label: "Ready", tone: "success", group: "done" },
+  generation: 2,
+  updatedAt: "1:24 PM",
+  excerpt: "Talk to any agent through Slack.",
+  properties: [
+    { key: "wave", label: "Wave", kind: "text", value: "Wave 1" },
+  ],
+};
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+function mount(element: ReactElement) {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(element);
+  });
+  return container;
+}
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  if (container) {
+    container.remove();
+    container = null;
+  }
+});
+
+describe("ChatRecordCards", () => {
+  it("renders SingleRecordCard composing shared Card with link and properties", () => {
+    const el = mount(<SingleRecordCard record={RECORD} />);
+    const card = el.querySelector('[data-testid="chat-record-single"]');
+    expect(card).not.toBeNull();
+    expect(card?.getAttribute("data-slot")).toBe("card");
+    expect(el.textContent).toContain("Slack in Paperclip");
+    expect(el.textContent).toContain("Wave 1");
+  });
+
+  it("renders CreatedRecordsTableCard with both mobile stacked list and expand toggle", () => {
+    const el = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={ROWS}
+        totalCreated={5}
+        initialVisible={3}
+      />,
+    );
+    expect(el.querySelector('[data-testid="chat-record-mobile-list"]')).not.toBeNull();
+    expect(el.textContent).toContain("Showing 3 of 5");
+    const button = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Show 2 more"),
+    );
+    expect(button).toBeDefined();
+    act(() => {
+      button!.click();
+    });
+    expect(el.textContent).toContain("Showing 5 of 5");
+  });
+
+  it("renders UpdatedRecordDiffCard with changed fields and notes summary", () => {
+    const el = mount(
+      <UpdatedRecordDiffCard
+        record={RECORD}
+        diffs={[
+          {
+            key: "wave",
+            label: "Wave",
+            kind: "text",
+            before: { text: "Demo" },
+            after: { text: "Wave 1" },
+          },
+        ]}
+        notesSummary="Page body updated"
+      />,
+    );
+    expect(el.querySelector('[data-testid="chat-record-updated-diff"]')).not.toBeNull();
+    expect(el.textContent).toContain("Demo");
+    expect(el.textContent).toContain("Wave 1");
+    expect(el.textContent).toContain("Page body updated");
+  });
+
+  it("switches database tabs with shared Tabs/TabBar and keyboard navigation in BulkMutationSummaryCard", async () => {
+    const groups: ChatRecordBulkGroup[] = [
+      {
+        id: "g1",
+        database: DB,
+        createdCount: 2,
+        updatedCount: 0,
+        archivedCount: 0,
+        columns: COLUMNS,
+        rows: ROWS.slice(0, 2),
+        totalCount: 2,
+      },
+      {
+        id: "g2",
+        database: {
+          path: "marketing/assets",
+          name: "Assets",
+          singularName: "Asset",
+          href: "/records/marketing/assets",
+        },
+        createdCount: 1,
+        updatedCount: 1,
+        archivedCount: 0,
+        columns: COLUMNS,
+        rows: [
+          {
+            ...ROWS[0]!,
+            id: "asset-1",
+            title: "Hero Banner",
+          },
+        ],
+        totalCount: 2,
+      },
+      {
+        id: "g3",
+        database: {
+          path: "marketing/waves",
+          name: "Waves",
+          singularName: "Wave",
+          href: "/records/marketing/waves",
+        },
+        createdCount: 1,
+        updatedCount: 0,
+        archivedCount: 0,
+        columns: COLUMNS,
+        rows: [
+          {
+            ...ROWS[0]!,
+            id: "wave-1",
+            title: "Wave 1 Launch",
+          },
+        ],
+        totalCount: 1,
+      },
+    ];
+    const el = mount(<BulkMutationSummaryCard headline="Launch plan" groups={groups} />);
+    const tabs = Array.from(el.querySelectorAll('[role="tab"]')) as HTMLButtonElement[];
+    const activePanel = () => el.querySelector('[role="tabpanel"][data-state="active"]');
+    expect(tabs).toHaveLength(3);
+    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Launch Deliverable 1");
+
+    await act(async () => {
+      tabs[0]!.focus();
+      tabs[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tabs[1]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Hero Banner");
+    expect(activePanel()?.textContent).toContain("Limited preview (latest 1 of 2)");
+
+    await act(async () => {
+      tabs[1]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Launch Deliverable 1");
+
+    await act(async () => {
+      tabs[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tabs[2]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Wave 1 Launch");
+
+    await act(async () => {
+      tabs[2]!.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Launch Deliverable 1");
+  });
+
+  it("invokes onToggleRestore in CleanupArchiveCard and surfaces errors on failure", async () => {
+    const onToggleRestore = vi.fn().mockRejectedValueOnce(new Error("Permission denied"));
+    const el = mount(
+      <CleanupArchiveCard
+        items={[
+          {
+            id: "old-1",
+            title: "Old Demo Stub",
+            databasePath: "marketing/campaigns",
+            reason: "Replaced",
+            archivedAt: "1:20 PM",
+          },
+        ]}
+        onToggleRestore={onToggleRestore}
+      />,
+    );
+    const button = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Restore"),
+    );
+    expect(button).toBeDefined();
+    await act(async () => {
+      button!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(onToggleRestore).toHaveBeenCalledWith("old-1", true);
+    expect(el.querySelector('[role="alert"]')).not.toBeNull();
+    // Button stays "Restore" when the request fails
+    expect(button!.textContent).toContain("Restore");
+  });
+
+  it("labels CreatedRecordsTableCard as a limited preview when totalCreated exceeds hydrated rows", () => {
+    const el = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={ROWS}
+        totalCreated={45}
+        initialVisible={3}
+      />,
+    );
+    expect(el.textContent).toContain("Showing 3 of 45");
+    expect(el.textContent).toContain("Limited preview (latest 5)");
+  });
+
+  it("shows total archived count and limited-preview footer in CleanupArchiveCard when totalCount exceeds items", () => {
+    const el = mount(
+      <CleanupArchiveCard
+        totalCount={45}
+        items={[
+          {
+            id: "old-1",
+            title: "Old Demo Stub",
+            databasePath: "marketing/campaigns",
+            reason: "Archived during this run",
+            archivedAt: "1:20 PM",
+          },
+        ]}
+      />,
+    );
+    expect(el.textContent).toContain("45 records archived");
+    expect(el.textContent).toContain("Limited preview (latest 1 of 45 archived)");
+  });
+
+  it("renders a limited-preview message in BulkMutationSummaryCard when a database group has 0 hydrated rows", () => {
+    const el = mount(
+      <BulkMutationSummaryCard
+        headline="Updated 45 records across 2 databases"
+        groups={[
+          {
+            id: "g-unhydrated",
+            database: {
+              path: "marketing/assets",
+              name: "Assets",
+              singularName: "Asset",
+              href: "/records/marketing/assets",
+            },
+            createdCount: 5,
+            updatedCount: 0,
+            archivedCount: 0,
+            columns: [],
+            rows: [],
+            totalCount: 5,
+          },
+        ]}
+      />,
+    );
+    expect(el.textContent).toContain("Limited preview: 5 records updated in this database");
+    expect(el.textContent).toContain("Limited preview (0 of 5 loaded)");
+  });
+
+  it("renders Re-archive for already-restored records on mount and passes restore=false on click", async () => {
+    const onToggleRestore = vi.fn().mockResolvedValue(undefined);
+    const el = mount(
+      <CleanupArchiveCard
+        items={[
+          {
+            id: "restored-1",
+            title: "Restored Launch Draft",
+            databasePath: "marketing/campaigns",
+            reason: "Archived during this run",
+            archivedAt: "1:20 PM",
+            archived: false,
+          },
+          {
+            id: "archived-1",
+            title: "Still Archived Stub",
+            databasePath: "marketing/campaigns",
+            reason: "Archived during this run",
+            archivedAt: "1:21 PM",
+            archived: true,
+          },
+        ]}
+        onToggleRestore={onToggleRestore}
+      />,
+    );
+    const buttons = Array.from(el.querySelectorAll("button"));
+    expect(buttons[0]?.textContent).toContain("Re-archive");
+    expect(buttons[1]?.textContent).toContain("Restore");
+    expect(el.textContent).toContain("Restored to active database.");
+
+    await act(async () => {
+      buttons[0]!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(onToggleRestore).toHaveBeenCalledWith("restored-1", false);
+    expect(buttons[0]?.textContent).toContain("Restore");
+  });
+
+  it("renders redacted RecordEdgeNoticeCard", () => {
+    const el = mount(
+      <RecordEdgeNoticeCard
+        notice={{
+          kind: "redacted",
+          databasePath: "finance/budgets",
+          message: "Restricted record",
+          detail: "No read access.",
+        }}
+      />,
+    );
+    expect(el.querySelector('[data-testid="chat-record-edge-redacted"]')).not.toBeNull();
+    expect(el.textContent).toContain("Restricted record");
+  });
+
+  it("renders error RecordEdgeNoticeCard with a Retry button", async () => {
+    const onRetry = vi.fn();
+    const el = mount(
+      <RecordEdgeNoticeCard
+        notice={{
+          kind: "error",
+          databasePath: "marketing/deliverables",
+          message: "Couldn’t load record",
+          detail: "Temporary server failure.",
+        }}
+        onRetry={onRetry}
+      />,
+    );
+    expect(el.querySelector('[data-testid="chat-record-edge-error"]')).not.toBeNull();
+    expect(el.textContent).toContain("Couldn’t load record");
+    const retryButton = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Retry"),
+    );
+    expect(retryButton).toBeDefined();
+    await act(async () => {
+      retryButton!.click();
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+});

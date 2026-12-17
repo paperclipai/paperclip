@@ -171,7 +171,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       // so even generic plans select the index instead of scanning historical issues.
       // Cap the fast-path fetch so large company-wide backlogs stay bounded in memory
       // and parameter size, falling back to an in-SQL EXISTS check above the cap.
-      const loadPendingQuestionIssueIds = () =>
+      const loadPendingQuestionIssueIds = async () =>
         db
           .select({ issueId: issueThreadInteractions.issueId })
           .from(issueThreadInteractions)
@@ -194,10 +194,14 @@ export function conversationDecisionReceiptsService(db: Db) {
         ]);
       } else {
         readable = await issueReadSqlCondition(db, options.actor);
-        // Verify conversation access before querying company-wide pending interactions
-        // so unauthorized or missing conversations always fail closed with 404.
-        conversation = await source(companyId, conversationId, { ...options, readable });
-        pendingRows = await loadPendingQuestionIssueIds();
+        // Start pending-question ID lookup concurrently with conversation access
+        // verification; await source() first so unauthorized or missing
+        // conversations always fail closed with 404 before any rows are used.
+        const sourcePromise = source(companyId, conversationId, { ...options, readable });
+        const pendingRowsPromise = loadPendingQuestionIssueIds();
+        pendingRowsPromise.catch(() => {});
+        conversation = await sourcePromise;
+        pendingRows = await pendingRowsPromise;
       }
 
       const overflowedFastPath = pendingRows.length > PENDING_QUESTION_FAST_PATH_LIMIT;

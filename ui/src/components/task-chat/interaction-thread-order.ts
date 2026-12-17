@@ -41,6 +41,7 @@ const CONFIRMATION_KINDS = new Set([
   "request_confirmation",
   "request_checkbox_confirmation",
   "request_item_verdicts",
+  "request_decision_view",
 ]);
 
 // Terminal outcomes that mean "this confirmation was retracted or replaced": it

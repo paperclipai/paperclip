@@ -52,6 +52,12 @@ import {
   onRecordPatchedInTx,
   runRecordWriteWithCoordinationFlush,
 } from "../coordination/index.js";
+import {
+  appendRecordChangeInTx,
+  computeRecordCreationChanges,
+  computeRecordPatchChanges,
+  extractRelationTargetIdsByColId,
+} from "./records-history.js";
 
 async function loadAllColumnsForDatabase(
   tx: DbOrTx,
@@ -242,6 +248,8 @@ async function insertAndFinalizeRecordInTx(params: {
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, activeColumns, title, normalized, actor } = params;
   let documentId: string | null = null;
+  let createdDocRevisionId: string | null = null;
+  let createdDocRevisionNumber: number | null = null;
   if (typeof params.body === "string" && params.body.length > 0) {
     const createdDoc = await upsertRecordDocumentInTx({
       tx,
@@ -252,6 +260,8 @@ async function insertAndFinalizeRecordInTx(params: {
       actor,
     });
     documentId = createdDoc.documentId;
+    createdDocRevisionId = createdDoc.revisionId;
+    createdDocRevisionNumber = createdDoc.revisionNumber;
   }
   const position = params.position ?? (await computeNextRecordPosition(tx, companyId, database.id));
   const now = new Date();
@@ -294,6 +304,7 @@ async function insertAndFinalizeRecordInTx(params: {
     clearedColumnIds: normalized.clearedColumnIds,
     actor,
   });
+  let createdRelations: Awaited<ReturnType<typeof loadOneHopRelationsInTx>> | undefined;
   if (Object.keys(normalized.relations).length > 0) {
     await applyRelationOperationsInTx({
       tx,
@@ -303,16 +314,45 @@ async function insertAndFinalizeRecordInTx(params: {
       relations: normalized.relations,
       actor,
     });
-  }
-  if (params.issueIds && params.issueIds.length > 0) {
-    await linkIssuesToRecordInTx({
+    createdRelations = await loadOneHopRelationsInTx(
       tx,
       companyId,
-      recordId: recordRow.id,
-      items: params.issueIds.map((issueRef) => ({ issueRef })),
-      actor,
-    });
+      recordRow.id,
+      activeColumns,
+    );
   }
+  const createdIssueLinks =
+    params.issueIds && params.issueIds.length > 0
+      ? await linkIssuesToRecordInTx({
+          tx,
+          companyId,
+          recordId: recordRow.id,
+          items: params.issueIds.map((issueRef) => ({ issueRef })),
+          actor,
+        })
+      : undefined;
+  await appendRecordChangeInTx({
+    tx,
+    companyId,
+    databaseId: database.id,
+    recordId: recordRow.id,
+    generation: recordRow.generation,
+    eventKind: "created",
+    changes: computeRecordCreationChanges({
+      title: recordRow.title,
+      values: recordRow.values ?? {},
+      columns: activeColumns,
+      recordKey: recordRow.recordKey,
+      documentRevisionNumber: createdDocRevisionNumber,
+      relations: createdRelations
+        ? extractRelationTargetIdsByColId(createdRelations, activeColumns)
+        : undefined,
+      addedIssues: createdIssueLinks?.added,
+    }),
+    documentRevisionId: createdDocRevisionId,
+    actor,
+    createdAt: now,
+  });
   const createdCoord = await onRecordCreatedInTx({
     tx,
     companyId,
@@ -484,6 +524,11 @@ async function applyRecordPatchToExistingInTx(params: {
   const beforeDocMeta = await loadRecordDocumentMetaInTx(tx, companyId, existingRecord.documentId);
 
   let nextDocumentId = existingRecord.documentId;
+  let docRevisionChange: {
+    revisionId: string | null;
+    fromRevisionNumber: number | null;
+    toRevisionNumber: number;
+  } | null = null;
   if (patch.body !== undefined && patch.body !== null) {
     if (existingRecord.documentId !== null || patch.body.length > 0) {
       const updatedDoc = await upsertRecordDocumentInTx({
@@ -495,6 +540,13 @@ async function applyRecordPatchToExistingInTx(params: {
         actor,
       });
       nextDocumentId = updatedDoc.documentId;
+      if (updatedDoc.changed) {
+        docRevisionChange = {
+          revisionId: updatedDoc.revisionId,
+          fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
+          toRevisionNumber: updatedDoc.revisionNumber,
+        };
+      }
     }
   } else if (patch.body === null && existingRecord.documentId !== null) {
     const updatedDoc = await upsertRecordDocumentInTx({
@@ -506,6 +558,13 @@ async function applyRecordPatchToExistingInTx(params: {
       actor,
     });
     nextDocumentId = updatedDoc.documentId;
+    if (updatedDoc.changed) {
+      docRevisionChange = {
+        revisionId: updatedDoc.revisionId,
+        fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
+        toRevisionNumber: updatedDoc.revisionNumber,
+      };
+    }
   } else if (nextDocumentId && nextTitle !== existingRecord.title) {
     await syncRecordDocumentTitleInTx(tx, companyId, nextDocumentId, nextTitle);
   }
@@ -601,6 +660,7 @@ async function applyRecordPatchToExistingInTx(params: {
   }
 
   let beforeRelations: Awaited<ReturnType<typeof loadOneHopRelationsInTx>> | undefined;
+  let afterRelations: Awaited<ReturnType<typeof loadOneHopRelationsInTx>> | undefined;
   if (Object.keys(relationOps).length > 0) {
     beforeRelations = await loadOneHopRelationsInTx(
       tx,
@@ -616,15 +676,55 @@ async function applyRecordPatchToExistingInTx(params: {
       relations: relationOps,
       actor,
     });
-  }
-
-  if (patch.issueIds && patch.issueIds.length > 0) {
-    await linkIssuesToRecordInTx({
+    afterRelations = await loadOneHopRelationsInTx(
       tx,
       companyId,
+      updatedRow.id,
+      activeColumns,
+    );
+  }
+
+  const issueLinkResult =
+    patch.issueIds && patch.issueIds.length > 0
+      ? await linkIssuesToRecordInTx({
+          tx,
+          companyId,
+          recordId: updatedRow.id,
+          items: patch.issueIds.map((issueRef) => ({ issueRef })),
+          actor,
+        })
+      : undefined;
+
+  const patchDiff = computeRecordPatchChanges({
+    beforeRow: existingRecord,
+    afterRow: updatedRow,
+    allColumns,
+    beforeRelations: beforeRelations
+      ? extractRelationTargetIdsByColId(beforeRelations, activeColumns)
+      : undefined,
+    afterRelations: afterRelations
+      ? extractRelationTargetIdsByColId(afterRelations, activeColumns)
+      : undefined,
+    issueChanges: issueLinkResult,
+    documentChange: docRevisionChange
+      ? {
+          fromRevisionNumber: docRevisionChange.fromRevisionNumber,
+          toRevisionNumber: docRevisionChange.toRevisionNumber,
+        }
+      : null,
+  });
+  if (patchDiff.changes.length > 0) {
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: database.id,
       recordId: updatedRow.id,
-      items: patch.issueIds.map((issueRef) => ({ issueRef })),
+      generation: updatedRow.generation,
+      eventKind: patchDiff.eventKind,
+      changes: patchDiff.changes,
+      documentRevisionId: docRevisionChange?.revisionId ?? null,
       actor,
+      createdAt: now,
     });
   }
 
