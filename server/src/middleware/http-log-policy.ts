@@ -93,6 +93,13 @@ export function isPrivateToolCallHttpRequest(url: string | undefined): boolean {
   return TOOL_CALL_HTTP_PATHS.some((pattern) => pattern.test(pathname));
 }
 
+/** TOTP and backup codes are login credentials; `code` is not a redacted key name. */
+export function isPrivateAuthTwoFactorHttpRequest(url: string | undefined): boolean {
+  if (!url) return false;
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
+  return /^\/api\/auth\/two-factor(?:\/|$)/i.test(pathname);
+}
+
 /** Destination credentials stay private even on malformed settings requests. */
 export function isPrivateAgentObservabilityHttpRequest(url: string | undefined): boolean {
   if (!url) return false;

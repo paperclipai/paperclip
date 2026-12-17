@@ -3,7 +3,14 @@ export { companies } from "./companies.js";
 export { companyLogos } from "./company_logos.js";
 export { companyTransferRuns } from "./company_transfer_runs.js";
 export { companyOnboardingSeeds } from "./company_onboarding_seeds.js";
-export { authUsers, authSessions, authAccounts, authVerifications } from "./auth.js";
+export {
+  authUsers,
+  authSessions,
+  authAccounts,
+  authVerifications,
+  authTwoFactors,
+  authPasskeys,
+} from "./auth.js";
 export { instanceSettings } from "./instance_settings.js";
 export { controllerInstances } from "./controller_instances.js";
 export { instanceUserRoles } from "./instance_user_roles.js";
