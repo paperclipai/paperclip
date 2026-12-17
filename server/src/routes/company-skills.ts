@@ -129,6 +129,59 @@ type SkillPolicyResourceInput =
 
 const bundledAutocompleteSkillKeysCache = new Map<string, string[]>();
 const bundledAutocompleteSkillKeysInFlight = new Map<string, Promise<string[]>>();
+const BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS = 5 * 60_000;
+const bundledAutocompleteRefreshCooldowns = new WeakMap<
+  object,
+  Map<string, { missingKeys: Set<string>; attemptedAt: number }>
+>();
+
+function findMissingVersionedBundledKeys(
+  rows: ReadonlyArray<{ key: string; currentVersionId: string | null }>,
+  expectedBundledKeys: readonly string[],
+): string[] {
+  if (expectedBundledKeys.length === 0) return [];
+  const versionedKeys = new Set(
+    rows.filter((row) => Boolean(row.currentVersionId)).map((row) => row.key),
+  );
+  return expectedBundledKeys.filter((key) => !versionedKeys.has(key));
+}
+
+function isBundledRefreshCooledDown(
+  db: object,
+  companyId: string,
+  missingKeys: readonly string[],
+  nowMs: number,
+): boolean {
+  const companyMap = bundledAutocompleteRefreshCooldowns.get(db);
+  const entry = companyMap?.get(companyId);
+  if (!entry) return false;
+  if (nowMs - entry.attemptedAt >= BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS) {
+    companyMap?.delete(companyId);
+    return false;
+  }
+  return missingKeys.every((key) => entry.missingKeys.has(key));
+}
+
+function recordBundledRefreshCooldown(
+  db: object,
+  companyId: string,
+  remainingMissingKeys: readonly string[],
+  nowMs: number,
+): void {
+  let companyMap = bundledAutocompleteRefreshCooldowns.get(db);
+  if (remainingMissingKeys.length === 0) {
+    companyMap?.delete(companyId);
+    return;
+  }
+  if (!companyMap) {
+    companyMap = new Map();
+    bundledAutocompleteRefreshCooldowns.set(db, companyMap);
+  }
+  companyMap.set(companyId, {
+    missingKeys: new Set(remainingMissingKeys),
+    attemptedAt: nowMs,
+  });
+}
 
 async function readExpectedBundledSkillKeys(): Promise<string[]> {
   const cacheKey = process.cwd();
@@ -677,7 +730,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           res.json([]);
           return;
         }
-        const visibilityCondition = await skillAccess.condition(companyId);
+        const [visibilityCondition, expectedBundledKeys] = await Promise.all([
+          skillAccess.condition(companyId),
+          readExpectedBundledSkillKeys(),
+        ]);
         const loadAutocompleteSkills = () =>
           db
             .select({
@@ -691,22 +747,49 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
             .from(companySkills)
             .where(and(eq(companySkills.companyId, companyId), visibilityCondition))
             .orderBy(asc(companySkills.name), asc(companySkills.key));
-        let [rows, expectedBundledKeys] = await Promise.all([
-          loadAutocompleteSkills(),
-          readExpectedBundledSkillKeys(),
-        ]);
+        let rows = await loadAutocompleteSkills();
         let refreshDurationMs = 0;
-        const existingBundledWithVersion = new Set(
-          rows.filter((row) => Boolean(row.currentVersionId)).map((row) => row.key),
-        );
-        const needsBundledRefresh =
-          rows.length === 0
-          || expectedBundledKeys.some((key) => !existingBundledWithVersion.has(key));
-        if (needsBundledRefresh) {
-          const refreshStart = performance.now();
-          await svc.refreshInventory(companyId);
-          refreshDurationMs = performance.now() - refreshStart;
-          rows = await loadAutocompleteSkills();
+        const missingFromVisible = findMissingVersionedBundledKeys(rows, expectedBundledKeys);
+        if (missingFromVisible.length > 0) {
+          const loadCompanyBundledKeys = () =>
+            db
+              .select({
+                key: companySkills.key,
+                currentVersionId: companySkills.currentVersionId,
+              })
+              .from(companySkills)
+              .where(
+                and(
+                  eq(companySkills.companyId, companyId),
+                  inArray(companySkills.key, expectedBundledKeys),
+                ),
+              );
+          const unfilteredBundledRows = await loadCompanyBundledKeys();
+          const missingFromCompany = findMissingVersionedBundledKeys(
+            unfilteredBundledRows,
+            expectedBundledKeys,
+          );
+          if (
+            missingFromCompany.length > 0
+            && !isBundledRefreshCooledDown(db, companyId, missingFromCompany, Date.now())
+          ) {
+            const refreshStart = performance.now();
+            await svc.refreshInventory(companyId);
+            refreshDurationMs = performance.now() - refreshStart;
+            rows = await loadAutocompleteSkills();
+            const remainingVisibleMissing = findMissingVersionedBundledKeys(
+              rows,
+              expectedBundledKeys,
+            );
+            const remainingCompanyMissing =
+              remainingVisibleMissing.length === 0
+                ? []
+                : findMissingVersionedBundledKeys(
+                    await loadCompanyBundledKeys(),
+                    expectedBundledKeys,
+                  );
+            recordBundledRefreshCooldown(db, companyId, remainingCompanyMissing, Date.now());
+          }
         }
         const descriptionsById = await resolveSkillDescriptionPreviews(db, companyId, rows, {
           maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,

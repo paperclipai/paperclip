@@ -65,8 +65,9 @@ const AUTOCOMPLETE_STALE_TIME_MS = 5 * 60_000;
 /**
  * Slash-command options for Markdown editors. Most pages have no editor, so
  * the provider reads lightweight skill and routine autocomplete items only
- * after the first editor mounts. Once read they stay current through the
- * live-update invalidations for skills and routines.
+ * after the first editor mounts. Routines autocomplete uses an isolated query
+ * key prefix so background routine-run live invalidations (`["routines"]`) do
+ * not trigger redundant autocomplete refetches.
  */
 export function EditorAutocompleteProvider({ children }: { children: ReactNode }) {
   const { selectedCompanyId } = useCompany();
@@ -86,8 +87,8 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
   });
   const { data: routines = [] } = useQuery({
     queryKey: selectedCompanyId
-      ? [...queryKeys.routines.list(selectedCompanyId), "autocomplete"]
-      : ["routines", "__none__", "__all-projects__", "autocomplete"],
+      ? ["editor-autocomplete", "routines", selectedCompanyId]
+      : ["editor-autocomplete", "routines", "__none__"],
     queryFn: () => routinesApi.listAutocomplete(selectedCompanyId!),
     enabled: requested && Boolean(selectedCompanyId),
     staleTime: AUTOCOMPLETE_STALE_TIME_MS,
