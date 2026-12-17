@@ -498,8 +498,6 @@ export function environmentRunOrchestrator(
       if (mismatch || !lease) {
         throw remoteRecoveryLeaseMismatch("environment_acquire", mismatch ?? "lease");
       }
-      // SSH keeps a host and workspace, with no sandbox lifecycle to resume.
-      // Its runner identity is verified on that same target by the executor.
       if (expected.kind !== "plugin_task" && environment.driver === "sandbox") {
         // The provider may have archived this retained sandbox while its
         // controller was offline. Ready the exact lease under its lifecycle

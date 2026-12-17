@@ -67,7 +67,6 @@ interface TaskChatBubbleProps {
   animateEntry?: boolean;
   /** Action shown beside the queued state for an interruptible message. */
   queuedAction?: ReactNode;
-  /** Delivery status for a saved follow-up displayed in the conversation. */
   queuedLabel?: string;
   /**
    * The settled run turn rendered on this bubble's footer line (round 9):

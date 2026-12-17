@@ -217,7 +217,6 @@ export interface TaskChatQueuedMessagesProps {
   editingCommentId?: string | null;
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
-  /** Agent chat keeps pending messages inside the transcript scroller. */
   presentation?: "composer" | "conversation";
   attachments?: IssueAttachment[];
 }
@@ -460,7 +459,6 @@ function SortableQueuedMessage({
   );
 }
 
-/** Shared delivery controller for pending composer rows and Agent Chat bubbles. */
 export function TaskChatQueuedMessages({
   queue,
   currentUserId = null,
