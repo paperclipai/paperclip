@@ -383,6 +383,48 @@ export function mergeSchemaBlocksBounded(
   return dedupedReversed.reverse();
 }
 
+/** Returns existing issue schemaBlocks only when the issue itself is not quarantined. */
+export function trustedIssueSchemaBlocksBase(
+  existingSchemaBlocks: readonly SchemaBlock[] | null | undefined,
+  existingSourceTrust: SourceTrustMetadata | null | undefined,
+): SchemaBlock[] {
+  if (isLowTrustQuarantined(existingSourceTrust)) return [];
+  return Array.isArray(existingSchemaBlocks) ? [...existingSchemaBlocks] : [];
+}
+
+/**
+ * Computes updated `issues.schemaBlocks` when materializing trusted result blocks,
+ * discarding pre-existing quarantined blocks as a merge base.
+ */
+export function computeMaterializedIssueSchemaBlocks(input: {
+  existingSchemaBlocks: readonly SchemaBlock[] | null | undefined;
+  existingSourceTrust?: SourceTrustMetadata | null | undefined;
+  explicitNextSchemaBlocks?: readonly SchemaBlock[];
+  blocksToMaterialize: readonly SchemaBlock[];
+  maxBlocks?: number;
+}): SchemaBlock[] | null {
+  if (input.blocksToMaterialize.length === 0) {
+    return null;
+  }
+  const baseBlocks =
+    input.explicitNextSchemaBlocks !== undefined
+      ? input.explicitNextSchemaBlocks
+      : trustedIssueSchemaBlocksBase(
+          input.existingSchemaBlocks,
+          input.existingSourceTrust,
+        );
+  const merged = mergeSchemaBlocksBounded(baseBlocks, input.blocksToMaterialize, {
+    maxBlocks: input.maxBlocks,
+  });
+  if (
+    input.explicitNextSchemaBlocks === undefined &&
+    isDeepStrictEqual(merged, input.existingSchemaBlocks ?? [])
+  ) {
+    return null;
+  }
+  return merged;
+}
+
 export async function resolveValidatedIssueOutputBlock(
   dbOrTx: DbOrTx,
   args: {
@@ -707,11 +749,11 @@ export async function applyStructuredIssueCompletionInTransaction(
     args.validatedDescriptionOnlyFenceBlocks.length > 0 &&
     descriptionChanged
   ) {
-    const trustedBaseBlocks = isLowTrustQuarantined(args.lockedIssue.sourceTrust)
-      ? []
-      : args.lockedIssue.schemaBlocks;
     args.lockedPatch.schemaBlocks = mergeSchemaBlocksBounded(
-      trustedBaseBlocks,
+      trustedIssueSchemaBlocksBase(
+        args.lockedIssue.schemaBlocks,
+        args.lockedIssue.sourceTrust,
+      ),
       args.validatedDescriptionOnlyFenceBlocks,
     );
   }
@@ -810,22 +852,14 @@ export async function applyStructuredIssueCompletionInTransaction(
     )
     .map((candidate) => candidate.block);
 
-  if (blocksToMaterialize.length > 0) {
-    const baseBlocks =
-      args.lockedPatch.schemaBlocks !== undefined
-        ? args.lockedPatch.schemaBlocks
-        : isLowTrustQuarantined(args.lockedIssue.sourceTrust)
-          ? []
-          : Array.isArray(args.lockedIssue.schemaBlocks)
-            ? args.lockedIssue.schemaBlocks
-            : [];
-    const merged = mergeSchemaBlocksBounded(baseBlocks, blocksToMaterialize);
-    if (
-      args.lockedPatch.schemaBlocks !== undefined ||
-      !isDeepStrictEqual(merged, args.lockedIssue.schemaBlocks ?? [])
-    ) {
-      args.lockedPatch.schemaBlocks = merged;
-    }
+  const materializedSchemaBlocks = computeMaterializedIssueSchemaBlocks({
+    existingSchemaBlocks: args.lockedIssue.schemaBlocks,
+    existingSourceTrust: args.lockedIssue.sourceTrust,
+    explicitNextSchemaBlocks: args.lockedPatch.schemaBlocks,
+    blocksToMaterialize,
+  });
+  if (materializedSchemaBlocks !== null) {
+    args.lockedPatch.schemaBlocks = materializedSchemaBlocks;
   }
 
   return { lockedOutputBlock };

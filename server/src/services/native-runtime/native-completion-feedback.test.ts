@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { LOW_TRUST_REVIEW_PRESET, type SchemaBlock, type SourceTrustMetadata } from "@paperclipai/shared";
 import { activityLog, agents, approvals, companies, companySchemas, completionContracts, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
@@ -1033,6 +1033,8 @@ describe("native final-response feedback", () => {
       title: string;
       resultSchemaRef: string;
       summary: string;
+      sourceTrust?: SourceTrustMetadata | null;
+      schemaBlocks?: SchemaBlock[];
       executionPolicy?: Record<string, unknown>;
       beforeFinish?: (authority: PaperclipRunnerToolAuthority) => Promise<void>;
     }) => {
@@ -1051,6 +1053,8 @@ describe("native final-response feedback", () => {
         workMode: "standard",
         assigneeAgentId: childAgentId,
         resultSchemaRef: input.resultSchemaRef,
+        ...(input.sourceTrust !== undefined ? { sourceTrust: input.sourceTrust } : {}),
+        ...(input.schemaBlocks !== undefined ? { schemaBlocks: input.schemaBlocks } : {}),
         ...(input.executionPolicy ? { executionPolicy: input.executionPolicy } : {}),
       });
       await db.insert(heartbeatRuns).values({
@@ -1274,6 +1278,49 @@ describe("native final-response feedback", () => {
       { schema: "finding", version: 1, data: { severity: "low", title: "Trusted finding" } },
     ]);
 
+    // 3c. Trusted Native run finishing an already-quarantined issue discards stale quarantined issue.schemaBlocks
+    const quarantinedWithStoredBlocksId = randomUUID();
+    await finishChildRun({
+      childId: quarantinedWithStoredBlocksId,
+      identifier: "MAT-6",
+      title: "Re-verify quarantined issue with stored blocks",
+      resultSchemaRef: "finding@1",
+      summary: "Trusted verification replacing quarantined blocks.",
+      sourceTrust: buildLowTrustSourceTrust({
+        issueId: quarantinedWithStoredBlocksId,
+        agentId: childAgentId,
+      }),
+      schemaBlocks: [
+        { schema: "finding", version: 1, data: { severity: "high", title: "Legacy quarantined finding" } },
+        { schema: "test-report", version: 1, data: { passed: false, total: 2, failed: 2 } },
+      ],
+      beforeFinish: async (authority) => {
+        await authority.execute({
+          tool: "report_progress",
+          callId: "trusted-replacement-progress",
+          arguments: {
+            idempotencyKey: "trusted-replacement-progress",
+            body: "Verified replacement finding.",
+            schemaBlocks: [
+              {
+                schema: "finding",
+                version: 1,
+                dataJson: JSON.stringify({ severity: "low", title: "Trusted replacement finding" }),
+              },
+            ],
+          },
+        });
+      },
+    });
+    const [quarantinedReplacedRow] = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, quarantinedWithStoredBlocksId));
+    expect(quarantinedReplacedRow?.status).toBe("done");
+    expect(quarantinedReplacedRow?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
+    ]);
+
     // 4. Parent task's get_task_context (childTasks) and search_tasks immediately see materialized child schemaBlocks
     const parentAuthority = new PaperclipRunnerToolAuthority(db, {
       companyId,
@@ -1304,6 +1351,12 @@ describe("native final-response feedback", () => {
       status: "done",
       schemaBlocks: [],
     });
+    expect(parentContext.childTasks.find((c) => c.id === quarantinedWithStoredBlocksId)).toMatchObject({
+      status: "done",
+      schemaBlocks: [
+        { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
+      ],
+    });
 
     const searched = (await parentAuthority.execute({
       tool: "search_tasks",
@@ -1319,5 +1372,8 @@ describe("native final-response feedback", () => {
       { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
     ]);
     expect(searched.tasks.find((t) => t.id === lowTrustChildId)?.schemaBlocks).toEqual([]);
+    expect(searched.tasks.find((t) => t.id === quarantinedWithStoredBlocksId)?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
+    ]);
   });
 });

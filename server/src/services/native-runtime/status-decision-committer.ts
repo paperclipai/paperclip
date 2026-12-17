@@ -25,8 +25,7 @@ import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
-import { mergeSchemaBlocksBounded } from "../issue-structured-fields.js";
-import { isDeepStrictEqual } from "node:util";
+import { computeMaterializedIssueSchemaBlocks } from "../issue-structured-fields.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
@@ -2523,16 +2522,19 @@ export async function commitNativeStatusDecision(input: {
       if (reviewStage && reviewStage.kind !== "starts") throw new NativeStatusRaceError();
       const materializedSchemaBlocks =
         validatedResultSchemaBlock !== null
-          ? mergeSchemaBlocksBounded(issue.schemaBlocks, [validatedResultSchemaBlock])
+          ? computeMaterializedIssueSchemaBlocks({
+              existingSchemaBlocks: issue.schemaBlocks,
+              existingSourceTrust: issue.sourceTrust,
+              blocksToMaterialize: [validatedResultSchemaBlock],
+            })
           : null;
-      const shouldUpdateSchemaBlocks =
-        materializedSchemaBlocks !== null &&
-        !isDeepStrictEqual(materializedSchemaBlocks, issue.schemaBlocks ?? []);
       const projected = await issueService(tx as unknown as Db).update(
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
-          ...(shouldUpdateSchemaBlocks ? { schemaBlocks: materializedSchemaBlocks } : {}),
+          ...(materializedSchemaBlocks !== null
+            ? { schemaBlocks: materializedSchemaBlocks }
+            : {}),
           status: input.decision.toStatus,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
