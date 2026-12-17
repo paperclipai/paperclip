@@ -138,7 +138,7 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
     ];
   }
   return [
-    "Use only the assigned skills and provider-native tools.",
+    "Use the assigned skills and provider-native tools; when search_skills and load_skill are advertised, you may also discover and load additional company library skills on demand.",
     ...(input.runtimeContext.instructions.workingCopy ? [
       input.runtimeContext.instructions.workingCopy.kind === "agent_files"
         ? `For this turn, AGENT_HOME is ${input.runtimeContext.instructions.workingCopy.rootPath}. This replaces any prior turn's agent directory path. It contains your instructions and persistent personal files, separate from the task working directory. Changes save after the provider stops; check the save receipt.`

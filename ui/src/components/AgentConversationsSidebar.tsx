@@ -51,8 +51,10 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       .flatMap(chat => chat.conversationAgentId && !rosterIds.has(chat.conversationAgentId) ? [chat.conversationAgentId] : []))];
   }, [agents.isSuccess, chats.data, roster]);
   const historyAgents = useQueries({ queries: missingIds.map(id => ({
-    queryKey: queryKeys.agents.detail(id), queryFn: () => agentsApi.get(id, companyId!),
+    queryKey: queryKeys.agents.detail(id),
+    queryFn: ({ signal }: { signal?: AbortSignal }) => agentsApi.get(id, companyId!, { signal }),
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   })) });
   const historyAgentsSignature = historyAgents
     .map(result => `${result.data?.id ?? ""}:${String(result.data?.updatedAt ?? "")}`)
@@ -129,7 +131,12 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     }
     return topTaskTargets(orderedConversationChats(), (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
   }, [chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
-  usePreloadTaskChats(companyId, preloadTargets, Boolean(companyId && chats.isSuccess && preloadTargets.length > 0));
+  usePreloadTaskChats(
+    companyId,
+    preloadTargets,
+    Boolean(companyId && chats.isSuccess && preloadTargets.length > 0),
+    { cooldownScope: "agent-conversations" },
+  );
 
   const agentByEncodedRef = useMemo(
     () =>

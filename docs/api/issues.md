@@ -449,7 +449,7 @@ Supported `kind` values:
 - `request_checkbox_confirmation`: ask for one accept/reject decision over selected option ids
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
 
-Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` when an agent must not decide. Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
+Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` on confirmations or reviews when an agent must not decide (agents cannot set `human_only` or `board_only` on `ask_user_questions`; omit `resolverPolicy` for agent questions). Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
 
 The server snapshots immutable canonical `requestedResolverPolicy` and `effectiveResolverPolicy`, plus their provenance and source, when the interaction is created. `PATCH /api/companies/{companyId}` accepts `interactionResolverGovernance`, keyed by kind, with optional `defaultPolicy` and `cap`; governance may narrow but never widen the requested audience. Historical rows whose explicit-vs-default provenance cannot be proved retain their restrictions: legacy `board_or_agents` semantics migrate to `not_creator`, and legacy `board_only` semantics migrate to `human_only`.
 
@@ -624,6 +624,11 @@ GET /api/issues/{issueId}/attachments
 ```
 GET /api/attachments/{attachmentId}/content
 ```
+
+Optional query parameters:
+
+- `download=1`: Forces `Content-Disposition: attachment` and always serves the raw original bytes (bypassing thumbnail resizing even if `size` is also supplied).
+- `size=<px>`: Positive integer pixel bound for raster image thumbnails (`image/png`, `image/jpeg`, `image/webp`). Values snap upward to the nearest bucket in `32, 48, 64, 96, 128, 256, 512` (clamped to `512`). Non-positive or non-integer values return `400` after company and issue authorization checks. Sized thumbnails return `Accept-Ranges: none` and a size-qualified `ETag` (`"<sha256>-s<bucket>"`) supporting `If-None-Match` (`304`); SVG, non-raster attachments, oversized sources, and unreadable rasters fall back to the raw bytes.
 
 ### Delete
 

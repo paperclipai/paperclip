@@ -6081,6 +6081,9 @@ it.each([
     expect(recorded.members.map((member: [number, number]) => member[0])).toContain(jobPid);
     if (!journal) await rm(lineage, { recursive: true, force: true });
     process.kill(runnerPid!, "SIGKILL");
+    const runnerStatePath = join(stateDirectory, "runner", "runner-state.json");
+    const saved = JSON.parse(await readFile(runnerStatePath, "utf8"));
+    await writeFile(runnerStatePath, JSON.stringify({ ...saved, diagnostics: [...saved.diagnostics, "transport reconnect scheduled"] }), { mode: 0o600 });
     await expect(
       Promise.race([
         notifications.next(),
@@ -6138,6 +6141,13 @@ it.each([
       // Nothing was signalled without proof.
       expect(processAlive(jobPid)).toBe(true);
     }
+    // The close says how the Runner ended and what its own saved state holds.
+    const suspension = "runner did not prove durable suspension before checkpoint: ";
+    const unanswered = diagnostics.find((message) => message.startsWith(suspension));
+    expect(JSON.parse(unanswered!.slice(suspension.length))).toMatchObject({
+      runnerExited: true, runnerSignal: "SIGKILL", failureCode: "native_runner_process_exited",
+      runnerNotes: expect.arrayContaining(["transport reconnect scheduled"]),
+    });
   } finally {
     for (const pid of [jobPid, providerPid, orphanPid]) {
       if (pid && processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }

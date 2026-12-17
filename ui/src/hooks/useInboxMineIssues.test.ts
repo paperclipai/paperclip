@@ -13,9 +13,11 @@ import { inboxDismissalsApi } from "@/api/inboxDismissals";
 import { issuesApi } from "@/api/issues";
 import { TASK_VIEW_PREFETCH_HOVER_DWELL_MS, createTaskViewHoverPrefetcher } from "@/components/TaskViewsMenu";
 import { EARLY_MINE_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
+import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
+import { isRestoredSavedRead, startPersistedQueryCache } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import type { IssueNavigationPrefetchHandlers } from "./useIssueNavigationPrefetch";
-import { inboxMineContextKey, prefetchInboxMineIssues, useInboxMinePrefetchHandlers } from "./useInboxMineIssues";
+import { inboxMineContextKey, INBOX_MINE_STALE_TIME_MS, prefetchInboxMineIssues, useInboxMineIssues, useInboxMinePrefetchHandlers } from "./useInboxMineIssues";
 
 describe("prefetchInboxMineIssues", () => {
   afterEach(() => {
@@ -345,5 +347,177 @@ describe("useInboxMinePrefetchHandlers & TaskViewsMenu hover dwell", () => {
     prefetcher.clear();
     vi.advanceTimersByTime(100);
     expect(onPrefetchView).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useInboxMineIssues deduplication and persisted-cache revalidation", () => {
+  afterEach(() => {
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  function mountInboxMine(
+    client: QueryClient,
+    props: { companyId: string | null; userId: string | null; enabled: boolean },
+  ) {
+    let latest: ReturnType<typeof useInboxMineIssues> | undefined;
+    function Probe(p: { companyId: string | null; userId: string | null; enabled: boolean }) {
+      latest = useInboxMineIssues(p);
+      return null;
+    }
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const render = (nextProps: { companyId: string | null; userId: string | null; enabled: boolean }) => {
+      flushSync(() => {
+        root.render(createElement(QueryClientProvider, { client }, createElement(Probe, nextProps)));
+      });
+    };
+    render(props);
+    return {
+      latest: () => latest!,
+      rerender: render,
+      unmount: () => {
+        flushSync(() => root.unmount());
+        host.remove();
+      },
+    };
+  }
+
+  it("issues 1x /inbox/mine across in-flight prefetch, mount, remount, and initial healthy WS open", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const snapshot = {
+      companyId: "company-1",
+      userId: "user-1",
+      issues: [{ id: "issue-1", title: "Mine task" }],
+      contextIssues: [],
+      failureRuns: [],
+      failureIssueIds: [],
+    };
+    let resolveFetch!: (value: typeof snapshot) => void;
+    const spy = vi.spyOn(issuesApi, "inboxMine").mockImplementation(
+      () => new Promise((resolve) => { resolveFetch = resolve; }) as never,
+    );
+
+    const prefetched = prefetchInboxMineIssues(client, "company-1", "user-1");
+    await Promise.resolve();
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    const firstMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    resolveFetch(snapshot);
+    await prefetched;
+    await vi.waitFor(() => expect(firstMount.latest().issues).toHaveLength(1));
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    firstMount.unmount();
+    const secondMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
+    try {
+      await Promise.resolve();
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      const mineKey = queryKeys.issues.listMineByMeIndex("company-1", "user-1");
+      const query = client.getQueryCache().find({ queryKey: mineKey, exact: true })!;
+      expect(
+        shouldReconcileOnInitialHealthyOpen("company-1", query, {
+          now: Date.now() + 500,
+          isRestoredSavedRead: isRestoredSavedRead(client, mineKey),
+        }),
+      ).toBe(false);
+
+      spy.mockResolvedValueOnce(snapshot as never);
+      await client.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe("company-1") });
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      secondMount.unmount();
+    }
+
+    spy.mockResolvedValueOnce(snapshot as never);
+    client.removeQueries({ queryKey: inboxMineContextKey("company-1", "user-1"), exact: true });
+    const missingContextMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(3));
+      expect(client.getQueryData(inboxMineContextKey("company-1", "user-1"))).toEqual(snapshot);
+    } finally {
+      missingContextMount.unmount();
+    }
+
+    const mineKey = queryKeys.issues.listMineByMeIndex("company-1", "user-1");
+    client.setQueryData(mineKey, snapshot.issues, { updatedAt: Date.now() - INBOX_MINE_STALE_TIME_MS - 1_000 });
+    spy.mockResolvedValueOnce(snapshot as never);
+    const staleMount = mountInboxMine(client, { companyId: "company-1", userId: "user-1", enabled: true });
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(4));
+    } finally {
+      staleMount.unmount();
+    }
+  });
+
+  it("revalidates once when restored from persisted localStorage cache without duplicating", async () => {
+    const values = new Map<string, string>();
+    const storage = {
+      get length() { return values.size; },
+      key: (i: number) => [...values.keys()][i] ?? null,
+      getItem: (k: string) => values.get(k) ?? null,
+      setItem: (k: string, v: string) => { values.set(k, v); },
+      removeItem: (k: string) => { values.delete(k); },
+    };
+    const oldNow = Date.now() - 60_000;
+    const savedSnapshot = {
+      companyId: "company-1",
+      userId: "user-1",
+      issues: [{ id: "issue-old", title: "Saved task" }],
+      contextIssues: [],
+      failureRuns: [],
+      failureIssueIds: [],
+    };
+    const seedClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const seedHandle = startPersistedQueryCache(seedClient, {
+      storage,
+      now: () => oldNow,
+      buildId: "build-1",
+      eventTarget: null,
+      debounceMs: 100_000,
+    });
+    seedClient.setQueryData(queryKeys.auth.session, { session: { userId: "user-1" }, user: { id: "user-1", name: "Alice", email: "a@example.test", image: null } }, { updatedAt: oldNow });
+    seedClient.setQueryData(queryKeys.companies.list("user-1"), { companies: [{ id: "company-1", name: "Co" }], unauthorized: false }, { updatedAt: oldNow });
+    seedClient.setQueryData(queryKeys.issues.listMineByMeIndex("company-1", "user-1"), savedSnapshot.issues, { updatedAt: oldNow });
+    seedClient.setQueryData(inboxMineContextKey("company-1", "user-1"), savedSnapshot, { updatedAt: oldNow });
+    seedHandle.flush();
+    seedHandle.dispose();
+    seedClient.clear();
+
+    const restoredClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const restoredHandle = startPersistedQueryCache(restoredClient, {
+      storage,
+      now: () => Date.now(),
+      buildId: "build-1",
+      eventTarget: null,
+      debounceMs: 100_000,
+    });
+    const freshSnapshot = {
+      ...savedSnapshot,
+      issues: [{ id: "issue-fresh", title: "Fresh task" }],
+    };
+    const spy = vi.spyOn(issuesApi, "inboxMine").mockResolvedValue(freshSnapshot as never);
+
+    const probe = mountInboxMine(restoredClient, { companyId: "company-1", userId: "user-1", enabled: true });
+    try {
+      await vi.waitFor(() => expect(probe.latest().issues[0]?.id).toBe("issue-fresh"));
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      probe.unmount();
+      const secondProbe = mountInboxMine(restoredClient, { companyId: "company-1", userId: "user-1", enabled: true });
+      try {
+        await Promise.resolve();
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        secondProbe.unmount();
+      }
+    } finally {
+      restoredHandle.dispose();
+      restoredClient.clear();
+    }
   });
 });

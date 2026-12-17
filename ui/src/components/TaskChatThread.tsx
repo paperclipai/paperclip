@@ -3274,12 +3274,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       />
     )
   ) : null;
+  const isQuestion = selectedPendingInput?.kind === "durable"
+    ? selectedPendingInput.interaction.kind === "ask_user_questions"
+    : selectedPendingInput?.item.requestType === "input" && Boolean(selectedPendingInput.item.questionSet);
   const composerTakeover =
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
           id: selectedPendingInput.key,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
+          isQuestion,
           hideLabel:
             selectedPendingInput.kind === "durable" &&
             selectedPendingInput.interaction.kind === "request_confirmation" &&
@@ -3309,14 +3313,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           },
           onSkip: () => skipPendingInput(selectedPendingInput),
           onShowNext: showNextPendingInput,
-          inlineSkip:
-            selectedPendingInput.kind === "durable"
-              ? selectedPendingInput.interaction.kind ===
-                  "ask_user_questions" ||
-                selectedPendingInput.interaction.kind ===
-                  "request_item_verdicts"
-              : selectedPendingInput.item.requestType === "input" &&
-                Boolean(selectedPendingInput.item.questionSet),
+          inlineSkip: isQuestion || (
+            selectedPendingInput.kind === "durable" &&
+            selectedPendingInput.interaction.kind === "request_item_verdicts"
+          ),
           hideSkip:
             selectedPendingInput.kind === "durable"
               ? interactionReplacesComposerSkip(

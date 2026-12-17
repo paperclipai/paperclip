@@ -465,9 +465,17 @@ export function IssuePropertiesArtifactsTab({
     isError: documentsError,
     refetch: refetchDocuments,
   } = useIssueDocuments(issue.id);
+  const artifactRunIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const product of workProducts ?? []) {
+      if (product.createdByRunId) ids.add(product.createdByRunId);
+    }
+    return [...ids].sort();
+  }, [workProducts]);
   const { data: runs } = useQuery({
-    queryKey: queryKeys.issues.runs(issue.id),
-    queryFn: () => activityApi.runsForIssue(issue.id),
+    queryKey: [...queryKeys.issues.runs(issue.id), "by-ids", artifactRunIds],
+    queryFn: ({ signal }) => activityApi.runsByIdsForIssue(issue.id, artifactRunIds, { signal }),
+    enabled: artifactRunIds.length > 0,
   });
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(issue.companyId),

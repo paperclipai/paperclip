@@ -57,7 +57,15 @@ export function useTaskPluginPanels(
   });
   const { data: runs, isError: runsError, isPending: runsPending } = useQuery({
     queryKey: queryKeys.issues.liveRuns(resolvedQueryRef),
-    queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(resolvedQueryRef), resolvedQueryRef, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(resolvedQueryRef)),
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKeys.issues.liveRuns(resolvedQueryRef),
+        resolvedQueryRef,
+        (item) => item.liveRuns,
+        (readOptions) => heartbeatsApi.liveRunsForIssue(resolvedQueryRef, readOptions),
+        { signal },
+      ),
     enabled: savedTask && declaredPanels.length > 0 && !errorMessage,
     refetchInterval: connected ? false : 3000,
     retry: (failures: number, error: Error) => failures < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),

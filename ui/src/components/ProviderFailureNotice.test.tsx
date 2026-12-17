@@ -145,3 +145,46 @@ it("renders a calm info notice instead of a danger banner while a transient prov
   expect(exhaustedHtml).toContain("req_transient_123");
   expect(exhaustedHtml).toContain("destructive");
 });
+
+it("renders plain-language skill/configuration limit guidance with a Manage agent skills link", () => {
+  const presentation: TaskInterruptionPresentation = {
+    intentId: null,
+    responsibility: "system",
+    state: "failed",
+    userAction: null,
+    canRetry: true,
+    nextRetryAt: null,
+    configurationLimitFailure: {
+      message: "This agent has too many pinned skills for AWS AgentCore (maximum 49). Unpin skills this agent does not need every run, then press Retry.",
+      manageSkills: true,
+    },
+    sourceRunIds: ["run-skill-limit-1"],
+    observedRunId: "run-skill-limit-1",
+  };
+
+  const withHref = renderBlocker(presentation, { agentConfigHref: "/agents/codie/runtime" });
+  expect(withHref).toContain("AWS AgentCore (maximum 49)");
+  expect(withHref).toContain("Manage agent skills");
+  expect(withHref).toContain("/agents/codie/skills");
+  expect(withHref).toContain("Retry");
+  expect(withHref).not.toContain("Couldn’t finish this attempt. Your message is saved.");
+
+  const withoutHref = renderBlocker(presentation);
+  expect(withoutHref).toContain("AWS AgentCore (maximum 49)");
+  expect(withoutHref).not.toContain("Manage agent skills");
+  expect(withoutHref).toContain("Retry");
+
+  const instructionsOnly = renderBlocker(
+    {
+      ...presentation,
+      configurationLimitFailure: {
+        message: "This agent's instructions exceed the 1 MiB provider limit. Shorten the agent's instructions, then press Retry.",
+        manageSkills: false,
+      },
+    },
+    { agentConfigHref: "/agents/codie/runtime" },
+  );
+  expect(instructionsOnly).toContain("1 MiB provider limit");
+  expect(instructionsOnly).not.toContain("Manage agent skills");
+  expect(instructionsOnly).toContain("Retry");
+});

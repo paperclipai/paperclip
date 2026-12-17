@@ -428,13 +428,45 @@ export async function listIssueReviewAttentionMap(
       }
     }
 
-    const hasPreloadedEmptyActiveRuns =
-      preloaded?.activeRuns !== undefined &&
-      !preloaded.activeRuns.some(
-        (row) =>
-          row.companyId === companyId &&
-          (row.status === "queued" || row.status === "running"),
-      );
+    const preloadedActiveRunIds =
+      preloaded?.activeRuns !== undefined
+        ? preloaded.activeRuns
+            .filter(
+              (row) =>
+                row.companyId === companyId &&
+                (row.status === "queued" || row.status === "running"),
+            )
+            .map((row) => row.id)
+        : undefined;
+    const preloadedAgentAssignedReviewIds = !loadIssuesInBundle
+      ? reviewIssues
+          .filter((issue) => issue.assigneeAgentId !== null)
+          .map((issue) => issue.id)
+      : undefined;
+    const preloadedEligibleToolDeliveryAgentIds =
+      preloaded?.agents !== undefined
+        ? new Set(
+            preloaded.agents
+              .filter(
+                (agent) =>
+                  agent.companyId === companyId &&
+                  agent.status !== "paused" &&
+                  agent.status !== "terminated" &&
+                  agent.status !== "pending_approval",
+              )
+              .map((agent) => agent.id),
+          )
+        : null;
+    const preloadedUndeliveredToolDeliveryIssueIds = !loadIssuesInBundle
+      ? reviewIssues
+          .filter(
+            (issue) =>
+              issue.assigneeAgentId !== null &&
+              (!preloadedEligibleToolDeliveryAgentIds ||
+                preloadedEligibleToolDeliveryAgentIds.has(issue.assigneeAgentId)),
+          )
+          .map((issue) => issue.id)
+      : undefined;
 
     const bundlePromise = runSubPhase("consolidated_facts", async (setAttrs) => {
       const loaded = await loadConsolidatedReviewAttentionFacts(
@@ -448,7 +480,11 @@ export async function listIssueReviewAttentionMap(
           loadRecoveryActions: preloaded?.activeRecoveryActions === undefined,
           loadActiveRuns: preloaded?.activeRuns === undefined,
           loadActiveWakes: preloaded?.activeWakes === undefined,
-          loadRunLinkedToolWakes: !hasPreloadedEmptyActiveRuns,
+          loadRunLinkedToolWakes:
+            preloadedActiveRunIds === undefined || preloadedActiveRunIds.length > 0,
+          activeRunIds: preloadedActiveRunIds,
+          toolActionReviewIds: preloadedAgentAssignedReviewIds,
+          undeliveredToolDeliveryIssueIds: preloadedUndeliveredToolDeliveryIssueIds,
           loadInteractions: preloaded?.pendingInteractions === undefined,
           loadLivenessEscalations: preloaded?.livenessEscalationIssues === undefined,
           knownUserIds: loadIssuesInBundle ? undefined : collectReviewUserIds(reviewIssues),
@@ -523,22 +559,35 @@ export async function listIssueReviewAttentionMap(
               : Promise.resolve([]);
           })();
 
+    const agentAssignedReviewIds = reviewIssues
+      .filter((issue) => issue.assigneeAgentId !== null)
+      .map((issue) => issue.id);
+    const hasToolContinuationCandidates =
+      agentAssignedReviewIds.length > 0 &&
+      (bundle.undeliveredToolDeliveries.length > 0 ||
+        bundle.runLinkedToolWakes.length > 0 ||
+        resolvedActiveWakes.some(
+          (wake) => parseToolActionContinuationRequestId(wake.idempotencyKey) !== null,
+        ));
+
     const [resolvedWaits, resolvedToolContinuations] = await Promise.all([
       lateExternalWaitsPromise,
-      runSubPhase("tool_continuations", async (setAttrs) => {
-        const paths = await resolveToolReviewContinuationPaths(
-          dbOrTx,
-          companyId,
-          activeReviewIds,
-          reviewIdSet,
-          bundle.undeliveredToolDeliveries,
-          resolvedActiveRuns,
-          resolvedActiveWakes,
-          bundle.runLinkedToolWakes,
-        );
-        setAttrs({ "attention.read.review_liveness.row_count": paths.length });
-        return paths;
-      }),
+      hasToolContinuationCandidates
+        ? runSubPhase("tool_continuations", async (setAttrs) => {
+            const paths = await resolveToolReviewContinuationPaths(
+              dbOrTx,
+              companyId,
+              agentAssignedReviewIds,
+              reviewIdSet,
+              bundle.undeliveredToolDeliveries,
+              resolvedActiveRuns,
+              resolvedActiveWakes,
+              bundle.runLinkedToolWakes,
+            );
+            setAttrs({ "attention.read.review_liveness.row_count": paths.length });
+            return paths;
+          })
+        : Promise.resolve([]),
     ]);
 
     externalResponseWaits = resolvedWaits;

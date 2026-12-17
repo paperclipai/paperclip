@@ -88,6 +88,10 @@ import {
   type ObservedSubphaseRunner,
 } from "../services/issue-list-timing.js";
 import { createInboxMineTiming, type InboxMinePhaseDurations } from "../services/inbox-mine-timing.js";
+import {
+  parseAttachmentThumbnailSizeQuery,
+  tryServeAttachmentThumbnail,
+} from "../services/attachment-thumbnail.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
@@ -22827,6 +22831,30 @@ export function issueRoutes(
     }
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
 
+    const parsedThumbnailSize = parseAttachmentThumbnailSizeQuery(req.query.size);
+    if (!parsedThumbnailSize.ok) {
+      res.status(400).json({ error: "Invalid size query parameter" });
+      return;
+    }
+
+    const forceDownload = parseBooleanQuery(req.query.download);
+    const thumbnailOutcome = await tryServeAttachmentThumbnail({
+      req,
+      res,
+      next,
+      storage,
+      attachment,
+      requestedSize: parsedThumbnailSize.size,
+      forceDownload,
+      resolveResponseContentType: (objectContentType) =>
+        resolveAttachmentResponseContentType({
+          storedContentType: attachment.contentType,
+          objectContentType,
+          originalFilename: attachment.originalFilename,
+        }),
+    });
+    if (thumbnailOutcome === "handled") return;
+
     const contentLength = attachment.byteSize;
     const range = parseAttachmentRangeHeader(
       typeof req.headers.range === "string" ? req.headers.range : undefined,
@@ -22873,7 +22901,7 @@ export function issueRoutes(
         "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
       );
     }
-    const disposition = parseBooleanQuery(req.query.download)
+    const disposition = forceDownload
       ? "attachment"
       : isInlineAttachmentContentType(responseContentType)
         ? "inline"

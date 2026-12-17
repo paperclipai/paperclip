@@ -26,6 +26,7 @@ import {
   toolProfiles,
   toolRateLimitCounters,
 } from "@paperclipai/db";
+import { policyGovernsAgent } from "@paperclipai/shared";
 import type {
   ToolAccessDecision,
   ToolAccessDecisionInput,
@@ -1457,6 +1458,29 @@ function scopeAllowsTool(scope: Record<string, unknown> | null, ctx: ToolAccessC
     } else return false;
   }
   return selectorMatches(selectors, ctx);
+}
+
+export { policyGovernsAgent };
+
+/**
+ * Filters a company's ordered visible policy list to enabled policies governing
+ * `agentId`, preserving each policy's 1-based company-wide priority `order`.
+ */
+export function filterPoliciesForAgent<
+  T extends {
+    enabled: boolean;
+    selectors?: Record<string, unknown> | null;
+    conditions?: Record<string, unknown> | null;
+  },
+>(policies: T[], agentId: string): Array<T & { order: number }> {
+  const result: Array<T & { order: number }> = [];
+  for (let index = 0; index < policies.length; index += 1) {
+    const policy = policies[index]!;
+    if (policy.enabled && policyGovernsAgent(policy, agentId)) {
+      result.push({ ...policy, order: index + 1 });
+    }
+  }
+  return result;
 }
 
 export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {

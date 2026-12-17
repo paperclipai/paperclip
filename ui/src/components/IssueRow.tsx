@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { useState, type CSSProperties, type ReactNode } from "react";
 import type { ExternalObjectSummary, Issue, IssueRecoveryAction } from "@paperclipai/shared";
@@ -23,7 +24,7 @@ import { StatusIcon, getStatusIconLabel } from "./StatusIcon";
 import { hasAssignedBacklogBlocker } from "../lib/issue-blockers";
 import { ExternalObjectStatusSummary } from "./ExternalObjectStatusSummary";
 import { Badge } from "@/components/ui/badge";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { LazyHoverTooltip } from "@/components/ui/tooltip";
 import { TaskRowColumnCells, useTaskListColumns, type TaskRowColumnValues } from "./TaskListColumns";
 import { CellMarquee, HoveredCellContext, useCellMarqueeHover } from "./CellMarquee";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
@@ -214,14 +215,14 @@ export function IssueRow({
       }}
       className={cn(
         "inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors",
-        selected ? "hover:bg-muted/80" : "hover:bg-blue-500/20",
+        selected ? "hover:bg-muted/80" : uiStyle("hover:bg-blue-500/20", "hover:bg-selected"),
       )}
       aria-label="Mark as read"
     >
       <span
         className={cn(
           "block h-2 w-2 rounded-full transition-opacity duration-300",
-          selected ? "bg-muted-foreground/70" : "bg-blue-600 dark:bg-blue-400",
+          selected ? "bg-muted-foreground/70" : uiStyle("bg-blue-600 dark:bg-blue-400", "bg-interactive"),
           unreadState === "fading" ? "opacity-0" : "opacity-100",
         )}
       />
@@ -246,7 +247,7 @@ export function IssueRow({
   const parkedBlockerIndicator = hasAssignedBacklogBlocker(issue.blockedBy) ? (
     <Badge variant="outline"
       data-testid="issue-row-parked-blocker"
-      className="[&>svg]:size-2.5 ml-1.5 gap-0.5 border-amber-500/60 bg-amber-500/15 text-(length:--text-nano) text-amber-700 dark:text-amber-300"
+      className={`[&>svg]:size-2.5 ml-1.5 gap-0.5 ${uiStyle("border-amber-500/60 bg-amber-500/15 text-(length:--text-nano) text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-(length:--text-nano) text-warning")}`}
       title="Blocked by parked work — at least one assigned blocker is in backlog and will not wake its assignee."
     >
       <Flag className="h-2.5 w-2.5" aria-hidden />
@@ -268,23 +269,20 @@ export function IssueRow({
     const statusLabel = getStatusIconLabel(issue.status, issue.externalConversationState, issue.blockerAttention, issue.displayStatus);
     const statusIcon = <StatusIcon {...taskStatusIconProps(issue)} size="md" className={selectedStatusClass} />;
     const status = statusSlot ?? (refreshed ? (
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Link
-            to={createIssueDetailPath(issuePathId)}
-            state={detailState}
-            disableIssueQuicklook
-            issuePrefetch={issue}
-            onClickCapture={() => rememberIssueDetailLocationState(issuePathId, detailState)}
-            aria-label={`Open task ${identifier} (${statusLabel})`}
-            className="task-row-status-link"
-            data-slot="task-row-status"
-          >
-            {statusIcon}
-          </Link>
-        </TooltipTrigger>
-        <TooltipContent className="task-row-status-tooltip">{statusLabel}</TooltipContent>
-      </Tooltip>
+      <LazyHoverTooltip content={statusLabel} contentClassName="task-row-status-tooltip">
+        <Link
+          to={createIssueDetailPath(issuePathId)}
+          state={detailState}
+          disableIssueQuicklook
+          issuePrefetch={issue}
+          onClickCapture={() => rememberIssueDetailLocationState(issuePathId, detailState)}
+          aria-label={`Open task ${identifier} (${statusLabel})`}
+          className="task-row-status-link"
+          data-slot="task-row-status"
+        >
+          {statusIcon}
+        </Link>
+      </LazyHoverTooltip>
     ) : statusIcon);
     const taskLink = (
       <Link
@@ -410,14 +408,11 @@ export function IssueRow({
                 <span data-slot="task-row-recovery">
                   <span className="hidden sm:inline">{recoveryIndicator}</span>
                   {recoveryIndicator ? (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <span tabIndex={0} aria-label="Task recovery status" className="relative z-10 inline-flex text-muted-foreground sm:hidden">
-                          <CircleAlert className="h-4 w-4" />
-                        </span>
-                      </TooltipTrigger>
-                      <TooltipContent>{recoveryIndicator}</TooltipContent>
-                    </Tooltip>
+                    <LazyHoverTooltip content={recoveryIndicator}>
+                      <span tabIndex={0} aria-label="Task recovery status" className="relative z-10 inline-flex text-muted-foreground sm:hidden">
+                        <CircleAlert className="h-4 w-4" />
+                      </span>
+                    </LazyHoverTooltip>
                   ) : null}
                 </span>
               ) : recoveryIndicator}

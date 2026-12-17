@@ -888,4 +888,340 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
 
     await expect(service.overview(randomUUID())).rejects.toThrow("Company not found");
   });
+
+  it("prunes unrelated-scope unpriced_events and pending_runs, deduplicates lost_receipt_run probes, and skips unused MTD grouping sets", async () => {
+    const fixedNow = new Date("2026-08-20T15:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
+
+    const companyId = randomUUID();
+    const agentIds = Array.from({ length: 12 }, () => randomUUID());
+    const projectIds = Array.from({ length: 4 }, () => randomUUID());
+    await db.insert(companies).values({ id: companyId, name: "Prune Scans Co", issuePrefix: "PSC" });
+    await db.insert(agents).values(
+      agentIds.map((id, i) => ({ id, companyId, name: `Prune Agent ${i}`, role: "engineer", status: "active" })),
+    );
+    await db.insert(projects).values(
+      projectIds.map((id, i) => ({ id, companyId, name: `Prune Project ${i}`, status: "in_progress" })),
+    );
+
+    // Seed 60 heartbeat_runs: 1 pending on agent[0], 30 pending on unrelated agents[2..11], plus runs for `:final` unpriced events
+    const runIds = Array.from({ length: 60 }, () => randomUUID());
+    await db.insert(heartbeatRuns).values(
+      runIds.map((id, i) => {
+        const agentId = i < 2 ? agentIds[0]! : agentIds[2 + (i % 10)]!;
+        const isPending = i === 0 || (i >= 10 && i < 40);
+        const isLostReceipt = i >= 40;
+        return {
+          id,
+          companyId,
+          agentId,
+          status: isPending ? "running" : "succeeded",
+          costAccountingPending: isPending,
+          costAccountedAt: isPending ? null : fixedNow,
+          startedAt: new Date(fixedNow.getTime() - (i + 2) * 60_000),
+          finishedAt: isPending ? null : new Date(fixedNow.getTime() - (i + 1) * 60_000),
+          usageJson: {
+            ledgerScope: { projectId: projectIds[i % projectIds.length]! },
+            ...(isPending ? { budgetExposure: { sourceId: `src-${i}`, sequence: 1, costCents: "5.0000000" } } : {}),
+            ...(isLostReceipt ? { accountingReceiptUnavailable: true } : {}),
+          },
+        };
+      }),
+    );
+
+    // Seed priced events + unpriced `:final` events:
+    // - 1 in-window (2h ago) unpriced `:final` event on agent[0] (non-exempt)
+    // - 1 out-of-window (5d ago, outside rolling_24h) unpriced `:final` event on agent[0]
+    // - 20 unrelated-agent unpriced `:final` events in the current month (on agents[2..11])
+    await db.insert(costEvents).values([
+      {
+        companyId,
+        agentId: agentIds[0]!,
+        projectId: projectIds[0]!,
+        heartbeatRunId: runIds[0]!,
+        idempotencyKey: `heartbeat:${runIds[0]!}:final`,
+        provider: "openai",
+        biller: "openai",
+        billingType: "unknown",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        costCents: 0,
+        occurredAt: new Date(fixedNow.getTime() - 2 * 60 * 60_000),
+      },
+      {
+        companyId,
+        agentId: agentIds[0]!,
+        projectId: projectIds[0]!,
+        heartbeatRunId: runIds[1]!,
+        idempotencyKey: `heartbeat:${runIds[1]!}:final`,
+        provider: "openai",
+        biller: "openai",
+        billingType: "unknown",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        costCents: 0,
+        occurredAt: new Date(fixedNow.getTime() - 5 * 24 * 60 * 60_000),
+      },
+      ...Array.from({ length: 20 }, (_, i) => {
+        const runId = runIds[40 + i]!;
+        return {
+          companyId,
+          agentId: agentIds[2 + (i % 10)]!,
+          projectId: projectIds[1 + (i % 3)]!,
+          heartbeatRunId: runId,
+          idempotencyKey: `heartbeat:${runId}:final`,
+          provider: "openai",
+          biller: "openai",
+          billingType: "unknown",
+          costStatus: "unpriced",
+          model: "gpt-5",
+          inputTokens: 100,
+          cachedInputTokens: 0,
+          outputTokens: 50,
+          costCents: 0,
+          occurredAt: new Date(fixedNow.getTime() - (i + 1) * 60_000),
+        };
+      }),
+      {
+        companyId,
+        agentId: agentIds[1]!,
+        projectId: projectIds[0]!,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 200,
+        cachedInputTokens: 0,
+        outputTokens: 100,
+        costCents: 42,
+        occurredAt: new Date(fixedNow.getTime() - 3 * 60 * 60_000),
+      },
+      // NULL idempotency_key linked to a lost-receipt run must preserve 3-valued parity with computeObservedSpends
+      {
+        companyId,
+        agentId: agentIds[1]!,
+        projectId: projectIds[0]!,
+        heartbeatRunId: runIds[40]!,
+        idempotencyKey: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "unknown",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        costCents: 0,
+        occurredAt: new Date(fixedNow.getTime() - 4 * 60 * 60_000),
+      },
+    ]);
+
+    // Sub-scenario 1: Agent-only non-lifetime policies (no company or project policies).
+    // Agent[0] has rolling_24h (allow), Agent[1] has calendar_month_utc (block).
+    const agentOnlyPolicies = await db
+      .insert(budgetPolicies)
+      .values([
+        { companyId, scopeType: "agent", scopeId: agentIds[0]!, metric: "billed_cents", windowKind: "rolling_24h", amount: 5000, unpricedUsagePolicy: "allow" },
+        { companyId, scopeType: "agent", scopeId: agentIds[1]!, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 5000, unpricedUsagePolicy: "block" },
+      ])
+      .returning();
+    await db.execute(sql`ANALYZE companies, agents, projects, heartbeat_runs, cost_events, budget_policies`);
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const agentOnlyCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      const agentOnlyRefs = await computeObservedSpends(db, agentOnlyPolicies);
+      const byId = new Map(agentOnlyCapture.result.policies.map((p) => [p.policyId, p]));
+      for (const [idx, pol] of agentOnlyPolicies.entries()) {
+        const actual = byId.get(pol.id)!;
+        const expected = agentOnlyRefs[idx]!;
+        expect(actual.observedAmountExact).toBe(expected.totalExact);
+        expect(actual.unpricedEventCount).toBe(expected.unpricedEventCount);
+        expect(actual.pendingRunCount).toBe(expected.pendingRunCount);
+        expect(actual.unpricedUsageBlocked).toBe(
+          pol.unpricedUsagePolicy !== "allow" && (expected.unpricedEventCount > 0 || expected.unknownBrowserRunCount > 0),
+        );
+      }
+      // Agent[0] has allow policy but still reports unpricedEventCount = 1 (parity with computeObservedSpends)
+      expect(byId.get(agentOnlyPolicies[0]!.id)!.unpricedEventCount).toBe(1);
+      expect(byId.get(agentOnlyPolicies[0]!.id)!.unpricedUsageBlocked).toBe(false);
+
+      const agentOnlyRaw = flattenRawPlan(await explainGenericPlanTree(planDb, agentOnlyCapture.queries[0]!));
+      // Must NOT probe lost_receipt_run for the 20 unrelated agents or agent[0]'s out-of-window 5-day-old event
+      // (only agent[0]'s 1 in-window `:final` event + agent[1]'s 1 NULL-key lost-receipt parity event = 2 probes)
+      const lostReceiptLoops = agentOnlyRaw
+        .filter((n) => n["Alias"] === "lost_receipt_run")
+        .reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
+      expect(lostReceiptLoops).toBeLessThanOrEqual(2);
+      // Agent[1] has a NULL-key unpriced event on a lost-receipt run; both overview and computeObservedSpends exclude it
+      expect(byId.get(agentOnlyPolicies[1]!.id)!.unpricedEventCount).toBe(0);
+      expect(byId.get(agentOnlyPolicies[1]!.id)!.unpricedUsageBlocked).toBe(false);
+
+      // pending_runs must only materialize agent[0]'s 1 pending run, not the 30 unrelated agents' pending runs
+      const pendingCte = agentOnlyRaw.find((n) => String(n["Subplan Name"] ?? "").includes("pending_runs"));
+      expect(pendingCte).toBeDefined();
+      expect(Number(pendingCte!["Actual Rows"] ?? 0)).toBe(1);
+
+      // Sub-scenario 2: Overlapping company MTD + agent[0] lifetime + project[0] lifetime.
+      // The single in-window `:final` event on (agent[0], project[0]) must only probe lost_receipt_run once, not 3x.
+      await db.delete(budgetPolicies);
+      const overlapPolicies = await db
+        .insert(budgetPolicies)
+        .values([
+          { companyId, scopeType: "company", scopeId: companyId, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 50_000, unpricedUsagePolicy: "block" },
+          { companyId, scopeType: "agent", scopeId: agentIds[0]!, metric: "billed_cents", windowKind: "lifetime", amount: 5000, unpricedUsagePolicy: "block" },
+          { companyId, scopeType: "project", scopeId: projectIds[0]!, metric: "billed_cents", windowKind: "lifetime", amount: 8000, unpricedUsagePolicy: "block" },
+        ])
+        .returning();
+      await db.execute(sql`ANALYZE budget_policies`);
+
+      const overlapCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      const overlapRefs = await computeObservedSpends(db, overlapPolicies);
+      const overlapById = new Map(overlapCapture.result.policies.map((p) => [p.policyId, p]));
+      for (const [idx, pol] of overlapPolicies.entries()) {
+        expect(overlapById.get(pol.id)!.observedAmountExact).toBe(overlapRefs[idx]!.totalExact);
+        expect(overlapById.get(pol.id)!.unpricedEventCount).toBe(overlapRefs[idx]!.unpricedEventCount);
+      }
+
+      const overlapRaw = flattenRawPlan(await explainGenericPlanTree(planDb, overlapCapture.queries[0]!));
+      // 23 total unique candidate unpriced events exist across the company/lifetime scopes; deduplicating before
+      // lost_receipt_run ensures at most 23 probes (not 25+ from duplicate branch evaluations).
+      const overlapLostReceiptLoops = overlapRaw
+        .filter((n) => n["Alias"] === "lost_receipt_run")
+        .reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
+      expect(overlapLostReceiptLoops).toBeLessThanOrEqual(23);
+
+      // Sub-scenario 3: Company MTD + Agent MTD (NO project MTD) -> mtd_rollups must not compute a (project_id) grouping set
+      await db.delete(budgetPolicies);
+      const companyAgentMtdPolicies = await db
+        .insert(budgetPolicies)
+        .values([
+          { companyId, scopeType: "company", scopeId: companyId, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 50_000, unpricedUsagePolicy: "allow" },
+          { companyId, scopeType: "agent", scopeId: agentIds[1]!, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 5000, unpricedUsagePolicy: "allow" },
+        ])
+        .returning();
+      await db.execute(sql`ANALYZE budget_policies`);
+
+      const mtdCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      const mtdRefs = await computeObservedSpends(db, companyAgentMtdPolicies);
+      const mtdById = new Map(mtdCapture.result.policies.map((p) => [p.policyId, p]));
+      for (const [idx, pol] of companyAgentMtdPolicies.entries()) {
+        expect(mtdById.get(pol.id)!.observedAmountExact).toBe(mtdRefs[idx]!.totalExact);
+        expect(mtdById.get(pol.id)!.unpricedEventCount).toBe(mtdRefs[idx]!.unpricedEventCount);
+      }
+
+      const mtdRaw = flattenRawPlan(await explainGenericPlanTree(planDb, mtdCapture.queries[0]!));
+      const mtdCte = mtdRaw.find((n) => String(n["Subplan Name"] ?? "").includes("mtd_rollups"));
+      expect(mtdCte).toBeDefined();
+      const activeMtdGroupingNodes = flattenRawPlan(mtdCte!).filter(
+        (n) => Array.isArray(n["Grouping Sets"]) && Number(n["Actual Loops"] ?? 0) > 0 && Number(n["Actual Rows"] ?? 0) > 0,
+      );
+      expect(activeMtdGroupingNodes).toHaveLength(1);
+      const groupKeys = (activeMtdGroupingNodes[0]!["Grouping Sets"] as Array<{ "Group Keys"?: unknown[] }>).flatMap(
+        (gs) => gs["Group Keys"] ?? [],
+      );
+      expect(groupKeys).toHaveLength(2);
+      expect(JSON.stringify(groupKeys)).not.toContain("project_id");
+
+      // Sub-scenario 3b: Company MTD + Project MTD (NO agent MTD) -> mtd_rollups must skip the (agent_id) grouping set
+      // and run at most one company-wide cost_events_company_occurred_idx scan.
+      await db.delete(budgetPolicies);
+      const companyProjectMtdPolicies = await db
+        .insert(budgetPolicies)
+        .values([
+          { companyId, scopeType: "company", scopeId: companyId, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 50_000, unpricedUsagePolicy: "allow" },
+          { companyId, scopeType: "project", scopeId: projectIds[0]!, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 8000, unpricedUsagePolicy: "allow" },
+        ])
+        .returning();
+      await db.execute(sql`ANALYZE budget_policies`);
+
+      const projectMtdCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      const projectMtdRefs = await computeObservedSpends(db, companyProjectMtdPolicies);
+      const projectMtdById = new Map(projectMtdCapture.result.policies.map((p) => [p.policyId, p]));
+      for (const [idx, pol] of companyProjectMtdPolicies.entries()) {
+        expect(projectMtdById.get(pol.id)!.observedAmountExact).toBe(projectMtdRefs[idx]!.totalExact);
+        expect(projectMtdById.get(pol.id)!.unpricedEventCount).toBe(projectMtdRefs[idx]!.unpricedEventCount);
+      }
+
+      const projectMtdRaw = flattenRawPlan(await explainGenericPlanTree(planDb, projectMtdCapture.queries[0]!));
+      const projectMtdCte = projectMtdRaw.find((n) => String(n["Subplan Name"] ?? "").includes("mtd_rollups"));
+      expect(projectMtdCte).toBeDefined();
+      const activeProjectMtdGroupingNodes = flattenRawPlan(projectMtdCte!).filter(
+        (n) => Array.isArray(n["Grouping Sets"]) && Number(n["Actual Loops"] ?? 0) > 0 && Number(n["Actual Rows"] ?? 0) > 0,
+      );
+      expect(activeProjectMtdGroupingNodes).toHaveLength(1);
+      const projectGroupKeys = (
+        activeProjectMtdGroupingNodes[0]!["Grouping Sets"] as Array<{ "Group Keys"?: unknown[] }>
+      ).flatMap((gs) => gs["Group Keys"] ?? []);
+      expect(projectGroupKeys).toHaveLength(2);
+      expect(JSON.stringify(projectGroupKeys)).not.toContain("agent_id");
+      const projectMtdCompanyScans = projectMtdRaw
+        .filter((n) => n["Index Name"] === "cost_events_company_occurred_idx")
+        .reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
+      expect(projectMtdCompanyScans).toBeLessThanOrEqual(1);
+
+      // Sub-scenario 4: attempted_runs-only policy with an open incident preserves activeIncidents and skips
+      // billed_cents tables (cost_events, heartbeat_runs, browser_use_runs).
+      await db.delete(budgetPolicies);
+      const [runCapPolicy] = await db
+        .insert(budgetPolicies)
+        .values({ companyId, scopeType: "company", scopeId: companyId, metric: "attempted_runs", windowKind: "rolling_24h", amount: 50, unpricedUsagePolicy: "allow" })
+        .returning();
+      await db.insert(budgetIncidents).values({
+        companyId,
+        policyId: runCapPolicy!.id,
+        scopeType: "company",
+        scopeId: companyId,
+        metric: "attempted_runs",
+        windowKind: "rolling_24h",
+        windowStart: new Date("2026-08-19T15:00:00Z"),
+        windowEnd: new Date("2026-08-20T15:00:00Z"),
+        thresholdType: "soft",
+        amountLimit: 50,
+        amountObserved: 45,
+        status: "open",
+        approvalId: null,
+      });
+      await db.execute(sql`ANALYZE budget_policies, budget_incidents`);
+
+      const runCapOnlyCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      expect(runCapOnlyCapture.queries).toHaveLength(1);
+      expect(runCapOnlyCapture.result.policies).toHaveLength(1);
+      expect(runCapOnlyCapture.result.activeIncidents).toHaveLength(1);
+      const runCapOnlyRaw = flattenRawPlan(await explainGenericPlanTree(planDb, runCapOnlyCapture.queries[0]!));
+      const billableTableScans = runCapOnlyRaw.filter(
+        (n) =>
+          ["cost_events", "heartbeat_runs", "browser_use_runs"].includes(String(n["Relation Name"] ?? "")) &&
+          Number(n["Actual Loops"] ?? 0) > 0,
+      );
+      expect(billableTableScans).toHaveLength(0);
+
+      // Sub-scenario 5: Empty budget_policies skips all spend/run/browser/attempt table scans in 1 SQL statement.
+      await db.delete(budgetIncidents);
+      await db.delete(budgetPolicies);
+      await db.execute(sql`ANALYZE budget_policies, budget_incidents`);
+
+      const emptyCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      expect(emptyCapture.queries).toHaveLength(1);
+      expect(emptyCapture.result.policies).toEqual([]);
+      expect(emptyCapture.result.activeIncidents).toEqual([]);
+      const emptyRaw = flattenRawPlan(await explainGenericPlanTree(planDb, emptyCapture.queries[0]!));
+      const executedDataScans = emptyRaw.filter(
+        (n) =>
+          ["cost_events", "heartbeat_runs", "browser_use_runs", "budget_run_attempts"].includes(String(n["Relation Name"] ?? "")) &&
+          Number(n["Actual Loops"] ?? 0) > 0,
+      );
+      expect(executedDataScans).toHaveLength(0);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
 });
