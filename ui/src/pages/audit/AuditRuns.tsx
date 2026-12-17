@@ -161,6 +161,9 @@ export function AuditRuns({
 
   const agentId = lockedAgentId ?? searchParams.get("agentId") ?? ALL;
   const status = searchParams.get("runStatus") ?? ALL;
+  const runScopeKey = `${companyId}:${agentId}`;
+  const [olderRunsScope, setOlderRunsScope] = useState<string | null>(null);
+  const olderRunsEnabled = !routineId && olderRunsScope === runScopeKey;
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
@@ -168,9 +171,23 @@ export function AuditRuns({
     refetchOnWindowFocus: false,
     enabled: !routineId && !lockedAgentId,
   });
-  const runs = useInfiniteQuery({
+  // Keep the first page live on a single 50-row 15s poll so expanded history
+  // stays fresh without refetching every older page on each interval.
+  const latestRuns = useQuery({
     queryKey: queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId),
-    initialPageParam: 0,
+    queryFn: ({ signal }) =>
+      heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, RUN_PAGE_SIZE, {
+        summary: true,
+        signal,
+      }),
+    staleTime: RUNS_STALE_TIME_MS,
+    refetchInterval: 15_000,
+    refetchOnWindowFocus: false,
+    enabled: !routineId,
+  });
+  const olderRuns = useInfiniteQuery({
+    queryKey: [...queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId), "older"],
+    initialPageParam: RUN_PAGE_SIZE,
     queryFn: ({ pageParam, signal }) =>
       heartbeatsApi.list(companyId, agentId === ALL ? undefined : agentId, RUN_PAGE_SIZE, {
         summary: true,
@@ -179,14 +196,12 @@ export function AuditRuns({
       }),
     getNextPageParam: (lastPage, allPages) => {
       if (lastPage.length < RUN_PAGE_SIZE) return undefined;
-      const nextOffset = allPages.length * RUN_PAGE_SIZE;
+      const nextOffset = (allPages.length + 1) * RUN_PAGE_SIZE;
       return nextOffset < HEARTBEAT_RUN_LIST_MAX_LIMIT ? nextOffset : undefined;
     },
     staleTime: RUNS_STALE_TIME_MS,
-    refetchInterval: (query) =>
-      (query.state.data?.pages.length ?? 0) <= 1 ? 15_000 : false,
     refetchOnWindowFocus: false,
-    enabled: !routineId,
+    enabled: olderRunsEnabled,
   });
   const routineRuns = useQuery({
     queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit", routineLimit],
@@ -198,15 +213,20 @@ export function AuditRuns({
     refetchInterval: 15_000,
     refetchOnWindowFocus: false,
   });
-  const runsView = useQueryView(runs);
+  const runsView = useQueryView(latestRuns);
   const routineRunsView = useQueryView(routineRuns);
   const loadedRuns = useMemo(() => {
-    const pages = runs.data?.pages;
-    if (!pages) return [];
-    if (pages.length === 1) return pages[0] ?? [];
+    const firstPage = latestRuns.data ?? [];
+    const olderPages = olderRunsEnabled ? (olderRuns.data?.pages ?? []) : [];
+    if (olderPages.length === 0) return firstPage;
     const seen = new Set<string>();
     const merged: HeartbeatRun[] = [];
-    for (const page of pages) {
+    for (const run of firstPage) {
+      if (seen.has(run.id)) continue;
+      seen.add(run.id);
+      merged.push(run);
+    }
+    for (const page of olderPages) {
       for (const run of page) {
         if (seen.has(run.id)) continue;
         seen.add(run.id);
@@ -214,7 +234,19 @@ export function AuditRuns({
       }
     }
     return merged;
-  }, [runs.data?.pages]);
+  }, [latestRuns.data, olderRunsEnabled, olderRuns.data?.pages]);
+  const loadingMoreRuns =
+    olderRunsEnabled && (olderRuns.isPending || olderRuns.isFetchingNextPage);
+  const hasMoreRuns = olderRunsEnabled
+    ? olderRuns.isPending || Boolean(olderRuns.hasNextPage)
+    : (latestRuns.data?.length ?? 0) >= RUN_PAGE_SIZE;
+  const loadMoreRuns = () => {
+    if (!olderRunsEnabled) {
+      setOlderRunsScope(runScopeKey);
+      return;
+    }
+    void olderRuns.fetchNextPage();
+  };
   const agentById = useMemo(
     () => new Map((agents.data ?? []).map((agent) => [agent.id, agent])),
     [agents.data],
@@ -390,14 +422,14 @@ export function AuditRuns({
             <p className="text-xs text-muted-foreground">
               Showing {loadedRuns.length} most recent {loadedRuns.length === 1 ? "run" : "runs"}.
             </p>
-            {runs.hasNextPage ? (
+            {hasMoreRuns ? (
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void runs.fetchNextPage()}
-                disabled={runs.isFetchingNextPage}
+                onClick={loadMoreRuns}
+                disabled={loadingMoreRuns}
               >
-                {runs.isFetchingNextPage ? "Loading more…" : "Load more"}
+                {loadingMoreRuns ? "Loading more…" : "Load more"}
               </Button>
             ) : null}
           </div>

@@ -197,10 +197,13 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
 
     // Click Load more through all remaining pages.
     for (let pageIdx = 1; pageIdx < pageOffsets.length; pageIdx++) {
-      const loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
-        btn.textContent?.includes("Load more"),
-      );
-      expect(loadMoreButton).toBeDefined();
+      let loadMoreButton: HTMLButtonElement | undefined;
+      await vi.waitFor(() => {
+        loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+          btn.textContent?.includes("Load more"),
+        );
+        expect(loadMoreButton).toBeDefined();
+      });
       await act(async () => {
         loadMoreButton!.click();
       });
@@ -279,10 +282,13 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
     expect(issuesApi.listCompact).toHaveBeenCalledTimes(1);
 
     for (let step = 0; step < 2; step++) {
-      const loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
-        btn.textContent?.includes("Load more"),
-      );
-      expect(loadMoreButton).toBeDefined();
+      let loadMoreButton: HTMLButtonElement | undefined;
+      await vi.waitFor(() => {
+        loadMoreButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+          btn.textContent?.includes("Load more"),
+        );
+        expect(loadMoreButton).toBeDefined();
+      });
       await act(async () => {
         loadMoreButton!.click();
       });
