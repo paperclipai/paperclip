@@ -98,7 +98,8 @@ describe("authorizeUpgrade with board API keys", () => {
 
     const context = await run();
 
-    expect(context).toMatchObject({ actorType: "board", actorId: "admin-1", actor: { isInstanceAdmin: true } });
+    expect(context).toMatchObject({ actorType: "board", actorId: "admin-1" });
+    expect(context?.actor).not.toHaveProperty("isInstanceAdmin");
   });
 
   it("rejects a board key whose owner is not a member and not an instance admin", async () => {
@@ -142,8 +143,9 @@ describe("authorizeUpgrade with board API keys", () => {
     const context = await run();
 
     expect(context).toMatchObject({
-      actor: { companyIds: [COMPANY_ID], isInstanceAdmin: false, ignoreInstanceAdmin: true },
+      actor: { companyIds: [COMPANY_ID], ignoreInstanceAdmin: true },
     });
+    expect(context?.actor).not.toHaveProperty("isInstanceAdmin");
   });
 
   it("rejects a board key with scopes", async () => {

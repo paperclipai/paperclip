@@ -6,17 +6,19 @@ import { eq } from "drizzle-orm";
 import { WebSocket } from "ws";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, type Db,
+  agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceUserRoles, type Db,
 } from "@paperclipai/db";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { createAgentApiToken, createBoardApiToken, hashBearerToken } from "../services/board-auth.js";
+import { invalidateInstanceAdminReadCache } from "../services/membership-read-cache.js";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 describe("live-events websocket with board API keys", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: Db;
   let server: Server;
+  let wss: ReturnType<typeof setupLiveEventsWebSocketServer>;
   let port: number;
   const sockets: WebSocket[] = [];
 
@@ -24,7 +26,7 @@ describe("live-events websocket with board API keys", () => {
     temporary = await startRecoveryPostgres("live-events-ws-board-key-");
     db = createDb(temporary.connectionString);
     server = createServer();
-    setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated" });
+    wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated" });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     port = (server.address() as AddressInfo).port;
@@ -35,7 +37,8 @@ describe("live-events websocket with board API keys", () => {
   });
 
   afterAll(async () => {
-    server?.close();
+    wss?.close();
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
     await temporary?.cleanup();
   });
 
@@ -87,6 +90,19 @@ describe("live-events websocket with board API keys", () => {
     }
   }
 
+  async function receivedRecentTasks(companyId: string, userId: string, messages: Array<{ payload: Record<string, unknown> }>) {
+    const marker = randomUUID();
+    publishLiveEvent({ companyId, type: "activity.logged", payload: {
+      action: "recent_tasks.viewed", entityType: "issue", entityId: marker, details: { userId },
+    } });
+    try {
+      await expect.poll(() => messages.some(message => message.payload.entityId === marker), { timeout: 2_000 }).toBe(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   it("accepts a board key of a company member and delivers events", async () => {
     const companyId = await seedCompany();
     const userId = await seedUser([companyId]);
@@ -107,8 +123,25 @@ describe("live-events websocket with board API keys", () => {
     const { messages, outcome } = connect(companyId, token);
     expect(await outcome).toEqual({ opened: true });
     expect(await received(companyId, messages)).toBe(true);
+    expect(await receivedRecentTasks(companyId, userId, messages)).toBe(true);
 
     await db.update(boardApiKeys).set({ revokedAt: new Date() }).where(eq(boardApiKeys.id, keyId));
+
+    expect(await received(companyId, messages)).toBe(false);
+    expect(await receivedRecentTasks(companyId, userId, messages)).toBe(false);
+  });
+
+  it("stops delivery once instance admin rights are removed from an open socket", async () => {
+    const companyId = await seedCompany();
+    const userId = await seedUser([]);
+    await db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
+    const { token } = await seedBoardKey(userId);
+    const { messages, outcome } = connect(companyId, token);
+    expect(await outcome).toEqual({ opened: true });
+    expect(await received(companyId, messages)).toBe(true);
+
+    await db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, userId));
+    invalidateInstanceAdminReadCache(db, userId);
 
     expect(await received(companyId, messages)).toBe(false);
   });

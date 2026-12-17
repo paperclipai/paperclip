@@ -411,7 +411,6 @@ export async function authorizeUpgrade(
         userId: boardKey.userId,
         companyIds,
         memberships,
-        isInstanceAdmin,
         ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
         keyId: boardKey.id,
         source: "board_key",
@@ -494,6 +493,18 @@ export function setupLiveEventsWebSocketServer(
     const access = authorizationService(db);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case") return null;
+      if (context!.boardApiKeyId) {
+        const boardApiKeyId = context!.boardApiKeyId;
+        const boardKeyActive = await sharedDeliveryRead(reads, "board-key", async () => {
+          const active = supportsPreparedStatements(db)
+            ? await liveEventsActiveBoardApiKeyStatement(db).execute({ boardApiKeyId })
+            : await db.select({ id: boardApiKeys.id, expiresAt: boardApiKeys.expiresAt }).from(boardApiKeys)
+              .where(and(eq(boardApiKeys.id, boardApiKeyId), isNull(boardApiKeys.revokedAt))).limit(1);
+          const row = active[0];
+          return Boolean(row) && !(row.expiresAt && row.expiresAt.getTime() <= Date.now());
+        });
+        if (!boardKeyActive) return null;
+      }
       if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
         // Recents receipts are personal: only the owner's connections receive
         // them, with no details, so the owner's other clients refetch the list.
@@ -563,14 +574,6 @@ export function setupLiveEventsWebSocketServer(
             .where(eq(agents.id, activeKey.agentId))
             .limit(1);
           return isAgentRecordAuthenticable(activeAgent, activeKey.companyId);
-        }
-        if (context!.boardApiKeyId) {
-          const active = usePrepared
-            ? await liveEventsActiveBoardApiKeyStatement(db).execute({ boardApiKeyId: context!.boardApiKeyId })
-            : await db.select({ id: boardApiKeys.id, expiresAt: boardApiKeys.expiresAt }).from(boardApiKeys)
-              .where(and(eq(boardApiKeys.id, context!.boardApiKeyId), isNull(boardApiKeys.revokedAt))).limit(1);
-          const row = active[0];
-          if (!row || (row.expiresAt && row.expiresAt.getTime() <= Date.now())) return false;
         }
         const membership = await readCachedActiveMembership(
           db,
