@@ -975,6 +975,8 @@ type AttentionListOptions = AttentionFeedQuery & {
   countsOnly?: boolean;
   /** Optional request-scoped OTel + Server-Timing collector. */
   timing?: AttentionReadTiming;
+  /** Optional precomputed actor read predicate when the caller already built it. */
+  precomputedReadCondition?: SQL<boolean>;
 };
 
 type AttentionServiceOptions = {
@@ -2354,7 +2356,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         "bootstrap",
         () =>
           Promise.all([
-            options.actor ? issueReadSqlCondition(readDb, options.actor) : Promise.resolve(sql<boolean>`true`),
+            options.precomputedReadCondition
+              ? Promise.resolve(options.precomputedReadCondition)
+              : options.actor
+                ? issueReadSqlCondition(readDb, options.actor)
+                : Promise.resolve(sql<boolean>`true`),
             loadCompanyAttentionConfig(readDb, companyId),
             dismissalByKey(readDb, companyId, options.userId),
           ]),
@@ -3633,7 +3639,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
   }
   return {
     list: (companyId: string, options: AttentionListOptions = {}) => list(companyId, options),
-    taskQuestions: async (companyId: string, issueIds: readonly string[], options: { actor: AuthorizationActor; userId: string }): Promise<AttentionItem[]> => {
+    taskQuestions: async (companyId: string, issueIds: readonly string[], options: { actor: AuthorizationActor; userId: string; precomputedReadCondition?: SQL<boolean> }): Promise<AttentionItem[]> => {
       if (issueIds.length === 0) return [];
       const feed = await list(companyId, { ...options, all: true, allowUnscopedAll: true }, issueIds);
       return feed.items;
