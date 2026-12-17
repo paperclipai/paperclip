@@ -125,6 +125,30 @@ describe("network commands of the server", { timeout: 60_000 }, () => {
     expect(await separateFolders()).toEqual([]);
   });
 
+  it.each([
+    ["the main checkout", "true", true], ["a worktree", "true", true], ["the main checkout", "false", false],
+  ])("use the remote that only %s names, with extensions.worktreeConfig=%s", async (where, isOn, isUsed) => {
+    await prepare();
+    let folder = repository;
+    if (where === "a worktree") {
+      folder = path.join(path.dirname(repository), "task");
+      await git(repository, "worktree", "add", "-q", "--detach", folder);
+    }
+    await git(repository, "config", "extensions.worktreeConfig", "true");
+    await git(folder, "config", "--worktree", "remote.own.url", url);
+    await git(repository, "config", "extensions.worktreeConfig", isOn);
+    await commit(origin, "later");
+    const head = await git(origin, "rev-parse", "HEAD");
+    if (isUsed) {
+      await fetchAs(["fetch", "own", "+refs/heads/*:refs/remotes/own/*"], folder);
+      expect(await git(repository, "rev-parse", "refs/remotes/own/main")).toBe(head);
+    } else {
+      await expect(fetchAs(["fetch", "own", "+refs/heads/*:refs/remotes/own/*"], folder)).rejects.toThrow("own");
+    }
+    await fetchAs(fetchArgs, folder);
+    expect(await git(repository, "rev-parse", "refs/remotes/origin/main")).toBe(head);
+  });
+
   it("replace a branch by a folder of branches with the same name", async () => {
     await prepare();
     await git(origin, "branch", "-D", "old");

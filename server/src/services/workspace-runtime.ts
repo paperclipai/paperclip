@@ -11,7 +11,7 @@ import type { StorageService } from "../storage/types.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
-import { withServerGit, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { ownerFolderOf, withServerGit, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { withServerGitNetwork } from "@paperclipai/adapter-utils/server-git-network";
 import { serverGit } from "./server-git.js";
 import { prepareTaskRepository } from "./task-repository-preparation.js";
@@ -4413,7 +4413,7 @@ async function deleteGitBranchAtVerifiedTip(input: {
   const commonDir = path.isAbsolute(commonDirRaw)
     ? commonDirRaw
     : path.resolve(input.repoRoot, commonDirRaw);
-  const detachedGitDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-branch-delete-"));
+  const detachedGitDir = await fs.mkdtemp(path.join(await ownerFolderOf(commonDir) ?? os.tmpdir(), ".paperclip-branch-delete-"));
   const detachedWorktree = `${detachedGitDir}-worktree`;
 
   try {

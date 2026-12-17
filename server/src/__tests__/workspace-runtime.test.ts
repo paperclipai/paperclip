@@ -10,7 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseEnvContents } from "dotenv";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -10416,6 +10416,40 @@ describe("when the managed sandbox is required", () => {
       restore();
       if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
       if (previousInstance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID; else process.env.PAPERCLIP_INSTANCE_ID = previousInstance;
+      await fs.rm(root, { recursive: true, force: true });
+      await fs.rm(original, { recursive: true, force: true });
+    }
+  });
+
+  it.each([true, false])("deletes the finished branch of a worktree (required: %s)", async (required) => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-managed-sandbox-")));
+    vi.stubEnv("PAPERCLIP_HOME", root);
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
+    const original = await createTempRepo();
+    const repoRoot = path.join(root, "instances", "default", "projects", "company-1", "project-1", "repo");
+    await fs.cp(original, repoRoot, { recursive: true });
+    const restore = setManagedSandboxFloorSettings(required ? restricted : null);
+    try {
+      const workspace = await realizeExecutionWorkspace({
+        base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+        config: { workspaceStrategy: { type: "git_worktree" } }, issue, agent: actor,
+      });
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({
+        workspace: {
+          id: "execution-workspace-1", companyId: "company-1", cwd: workspace.cwd, providerType: "git_worktree",
+          providerRef: workspace.worktreePath, branchName: workspace.branchName, repoUrl: null, baseRef: workspace.repoRef,
+          projectId: "project-1", projectWorkspaceId: "workspace-1", sourceIssueId: "issue-1",
+          metadata: { createdByRuntime: true, gitBranchOwnershipVersion: 1 },
+        },
+        projectWorkspace: { cwd: repoRoot, cleanupCommand: null },
+        expectedBranchHeadSha: await readGit(workspace.cwd, ["rev-parse", "HEAD"]),
+      });
+      expect(cleanup).toMatchObject({ cleaned: true, warnings: [] });
+      expect(await readGit(repoRoot, ["branch", "--list", workspace.branchName!])).toBe("");
+      expect(await fs.readdir(path.join(root, "instances", "default", "projects", "company-1"))).toEqual(["project-1"]);
+    } finally {
+      restore();
+      vi.unstubAllEnvs();
       await fs.rm(root, { recursive: true, force: true });
       await fs.rm(original, { recursive: true, force: true });
     }

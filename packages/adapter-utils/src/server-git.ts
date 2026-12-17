@@ -20,6 +20,8 @@ const PROBLEMS = {
   objects: "it borrows files from outside this company's folders",
   location: "its settings are outside Paperclip's folders",
   submodules: "it has too many submodules",
+  links: "its Git folder has a link that leads outside this company's folders",
+  size: "its Git folder has too many entries to check",
 } as const;
 export type RepositoryProblem = keyof typeof PROBLEMS;
 
@@ -196,6 +198,14 @@ export async function companyOfFolder(folder: string): Promise<string | null> {
   return await lookUpAgentCompany?.(owner) ?? owner;
 }
 
+export async function ownerFolderOf(folder: string): Promise<string | null> {
+  const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
+  const actual = await fs.realpath(folder).catch(() => folder);
+  if (!root || !contains(root, actual)) return null;
+  const [kind, owner] = path.relative(root, actual).split(path.sep);
+  return kind && owner ? path.join(root, kind, owner) : null;
+}
+
 async function companyOfStart(directory: string): Promise<string | null> {
   const given = path.resolve(directory);
   const root = resolvePaperclipInstanceRootForAdapter();
@@ -211,18 +221,68 @@ async function isOwn(folder: string, company: string | null): Promise<boolean> {
   return company === null ? !contains(root, folder) : contains(root, folder) && await companyOfFolder(folder) === company;
 }
 
-const GIT_WRITES_INTO = ["objects", "objects/info", "objects/pack", "refs", "refs/heads", "refs/remotes", "refs/tags", "logs", "info", "worktrees", "modules"];
+const HOLDS_ONLY_OBJECTS = /(^|\/)objects\/[0-9a-f]{2}$/i;
+const MAX_CHECKED_ENTRIES = 500_000;
+const MAX_CHECKED_REPOSITORIES = 200;
 
-export async function assertOwnGitFolder(repository: ServerRepository): Promise<void> {
+async function isOwnTarget(link: string, company: string | null): Promise<boolean> {
+  const target = await fs.realpath(link).catch(() => null);
+  if (target) return await isOwn(target, company);
+  const missing = path.resolve(path.dirname(link), await fs.readlink(link));
+  const parent = await fs.realpath(path.dirname(missing)).catch(() => null);
+  return parent !== null && await isOwn(parent, company) && !await fs.lstat(missing).catch(() => null);
+}
+
+type CheckedFolder = { stamp: string; count: number; folders: string[] };
+const checkedFolders = new Map<string, Map<string, CheckedFolder>>();
+
+async function checkFolder(repository: ServerRepository, gitFolder: string, folder: string, known: CheckedFolder | undefined, limit: number): Promise<CheckedFolder> {
+  const full = path.join(gitFolder, folder);
+  const stats = await fs.lstat(full, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  });
+  if (!stats) return { stamp: "", count: 0, folders: [] };
+  const stamp = stampOf(stats);
+  if (known?.stamp === stamp) return known;
+  const found: CheckedFolder = { stamp: BigInt(Date.now()) * 1_000_000n - stats.mtimeNs < 2_000_000_000n ? "" : stamp, count: 0, folders: [] };
+  for await (const entry of await fs.opendir(full, { bufferSize: 1024 })) {
+    if ((found.count += 1) > limit) throw new RepositoryUnreadableError(repository, "size");
+    const name = folder ? `${folder}/${entry.name}` : entry.name;
+    if (entry.isSymbolicLink()) {
+      if (!await isOwnTarget(path.join(gitFolder, name), repository.company)) throw new RepositoryUnreadableError(repository, "links");
+      found.stamp = "";
+    }
+    if (entry.isDirectory() && !HOLDS_ONLY_OBJECTS.test(name)) found.folders.push(name);
+  }
+  return found;
+}
+
+async function assertOwnLinks(repository: ServerRepository, gitFolder: string): Promise<void> {
+  const known = checkedFolders.get(gitFolder);
+  const checked = new Map<string, CheckedFolder>();
+  let count = 0;
+  for (let folders = [""]; folders.length > 0;) {
+    const found = await Promise.all(folders.map((folder) => checkFolder(repository, gitFolder, folder, known?.get(folder), MAX_CHECKED_ENTRIES - count)));
+    folders.forEach((folder, index) => checked.set(folder, found[index]!));
+    for (const { count: more } of found) count += more;
+    if (count > MAX_CHECKED_ENTRIES) throw new RepositoryUnreadableError(repository, "size");
+    folders = found.flatMap((folder) => folder.folders);
+  }
+  checkedFolders.delete(gitFolder);
+  checkedFolders.set(gitFolder, checked);
+  if (checkedFolders.size > MAX_CHECKED_REPOSITORIES) checkedFolders.delete(checkedFolders.keys().next().value!);
+}
+
+async function assertOwnFolders(repository: ServerRepository): Promise<void> {
   const { top, gitFolder, commonFolder, company } = repository;
   const isInPlace = async (folder: string) => await fs.realpath(folder).catch(() => null) === folder && await isOwn(folder, company);
   for (const folder of new Set([top ?? gitFolder, gitFolder, commonFolder])) if (!await isInPlace(folder)) throw new RepositoryUnreadableError(repository, "folder");
-  const places = [...new Set([gitFolder, commonFolder])].flatMap((folder) => GIT_WRITES_INTO.map((name) => path.join(folder, name)));
-  const isElsewhere = await Promise.all(places.map(async (place) => {
-    const actual = await fs.realpath(place).catch(() => place);
-    return actual !== place && !await isOwn(actual, company);
-  }));
-  if (isElsewhere.includes(true)) throw new RepositoryUnreadableError(repository, "folder");
+}
+
+export async function assertOwnGitFolder(repository: ServerRepository): Promise<void> {
+  await assertOwnFolders(repository);
+  for (const folder of new Set([repository.gitFolder, repository.commonFolder])) await assertOwnLinks(repository, folder);
 }
 
 const MAX_STORE_LIST_BYTES = 64 * 1024;
@@ -666,7 +726,7 @@ export async function withServerGit<T>(
     return run(prepared.args, prepared.env);
   };
   if (!repository) return await start(FIXED_OVERRIDES);
-  await assertOwnGitFolder(repository);
+  await assertOwnFolders(repository);
   const waiting = { onWait: say, ...options };
   for (let attempt = 1; ; attempt += 1) {
     const repositories = LOOKS_INTO_SUBMODULES.has(command) ? await withSubmodules(repository, env) : [repository];
@@ -692,7 +752,7 @@ export async function serverRepositoryFor(input: ServerGitInput): Promise<{ repo
   const { directory, gitFolder } = splitArguments(input.args, input.cwd ?? process.cwd());
   const repository = gitFolder ? await repositoryAt(gitFolder, null, await companyOfStart(gitFolder)) : await findServerRepository(directory);
   if (repository) {
-    await assertOwnGitFolder(repository);
+    await assertOwnFolders(repository);
     await assertOwnObjects(repository);
   }
   return { repository, directory };
@@ -700,7 +760,9 @@ export async function serverRepositoryFor(input: ServerGitInput): Promise<{ repo
 
 export async function plainRepositorySettings(repository: ServerRepository): Promise<RepositorySetting[]> {
   const settings = await readSettings(repository, path.join(repository.commonFolder, "config"));
-  return settings.filter((setting) => judge(setting) === "keep");
+  const hasOwn = /^(true|yes|on|[1-9]\d*)$/i.test(settings.findLast(({ key }) => key === "extensions.worktreeconfig")?.value ?? "");
+  const own = hasOwn ? await readSettings(repository, path.join(repository.gitFolder, "config.worktree")) : [];
+  return [...settings, ...own].filter((setting) => judge(setting) === "keep");
 }
 
 export async function prepareSeparateGit(input: ServerGitInput, folder: string, objects: string): Promise<{ args: string[]; env: NodeJS.ProcessEnv }> {
