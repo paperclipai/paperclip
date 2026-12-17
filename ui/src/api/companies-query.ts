@@ -6,6 +6,7 @@ import { heartbeatsApi } from "./heartbeats";
 import { instanceSettingsApi } from "./instanceSettings";
 import { ApiError } from "./client";
 import { queryKeys } from "../lib/queryKeys";
+import { LIVE_EVENT_FREE_STALE_TIME_MS } from "../lib/live-reconcile";
 import { useBootstrapQuery } from "./bootstrap-query";
 import { hasUnverifiedSession } from "../lib/cached-session";
 
@@ -14,7 +15,7 @@ export type CompanyListResult = { companies: Company[]; unauthorized: boolean };
 /** Root-shell reads stay fresh for 2 minutes; mutations and live-reconcile invalidate immediately. */
 export const COMPANY_LIST_STALE_TIME_MS = 2 * 60_000;
 export const ACCOUNT_SESSION_STALE_TIME_MS = 2 * 60_000;
-export const EXPERIMENTAL_SETTINGS_STALE_TIME_MS = 60_000;
+export const EXPERIMENTAL_SETTINGS_STALE_TIME_MS = LIVE_EVENT_FREE_STALE_TIME_MS;
 export const LIVE_RUNS_STALE_TIME_MS = 30_000;
 
 // Single source of truth for the company-list query. Every consumer reads the

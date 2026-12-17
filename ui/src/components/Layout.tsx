@@ -77,6 +77,35 @@ function getCompanyRouteSegment(pathname: string, companyPrefix: string | undefi
   return getCompanyPathSegments(pathname, companyPrefix)[0]?.toLowerCase() ?? null;
 }
 
+function PrimarySidebarSlot({
+  showContextual,
+  secondarySidebar,
+  visibleClassName,
+  children,
+}: {
+  showContextual: boolean;
+  secondarySidebar: ReactNode;
+  visibleClassName: string;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      {showContextual ? (
+        <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
+      ) : null}
+      <div
+        className={showContextual ? "hidden" : visibleClassName}
+        inert={showContextual}
+        aria-hidden={showContextual || undefined}
+      >
+        <OverlayVisibilityProvider visible={!showContextual}>
+          {children}
+        </OverlayVisibilityProvider>
+      </div>
+    </>
+  );
+}
+
 const RESERVED_APP_SUBPATHS = new Set([
   "plugin",
   "category",
@@ -573,18 +602,13 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           >
             {designSandbox ? <DesignSandboxSidebar /> : <>
               <div className="flex flex-1 min-h-0">
-                {replacesPrimarySidebar ? (
-                  <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-                ) : null}
-                <div
-                  className={replacesPrimarySidebar ? "hidden" : "flex flex-1 min-h-0"}
-                  inert={replacesPrimarySidebar}
-                  aria-hidden={replacesPrimarySidebar || undefined}
+                <PrimarySidebarSlot
+                  showContextual={replacesPrimarySidebar}
+                  secondarySidebar={secondarySidebar}
+                  visibleClassName="flex flex-1 min-h-0"
                 >
-                  <OverlayVisibilityProvider visible={!replacesPrimarySidebar}>
-                    <Sidebar>{sidebarSections}</Sidebar>
-                  </OverlayVisibilityProvider>
-                </div>
+                  <Sidebar>{sidebarSections}</Sidebar>
+                </PrimarySidebarSlot>
               </div>
               {sidebarOpen ? (
                 <AnnouncementWell health={health} placement="sidebar" />
@@ -756,18 +780,13 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           ) : null}
           <div className="flex flex-1 min-h-0 overflow-hidden">
             <div className="w-60 shrink-0 overflow-hidden">
-              {showMobileContextualSidebar ? (
-                <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-              ) : null}
-              <div
-                className={showMobileContextualSidebar ? "hidden" : "h-full w-full min-h-0"}
-                inert={showMobileContextualSidebar}
-                aria-hidden={showMobileContextualSidebar || undefined}
+              <PrimarySidebarSlot
+                showContextual={showMobileContextualSidebar}
+                secondarySidebar={secondarySidebar}
+                visibleClassName="h-full w-full min-h-0"
               >
-                <OverlayVisibilityProvider visible={!showMobileContextualSidebar}>
-                  <Sidebar>{sidebarSections}</Sidebar>
-                </OverlayVisibilityProvider>
-              </div>
+                <Sidebar>{sidebarSections}</Sidebar>
+              </PrimarySidebarSlot>
             </div>
           </div>
           <SidebarConnectApps paused={!sidebarOpen} />
