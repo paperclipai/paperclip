@@ -42,6 +42,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -57,6 +58,18 @@ const subscriptionRefreshCooldownByCompany = new Map<string, number>();
 
 export function resetSubscriptionRefreshCooldownForTests(): void {
   subscriptionRefreshCooldownByCompany.clear();
+}
+
+function keepPreviousPeriodData(companyId: string) {
+  return <T,>(
+    previousData: T | undefined,
+    previousQuery: { queryKey: readonly unknown[] } | undefined,
+  ): T | undefined => {
+    if (!previousQuery) return undefined;
+    const key = previousQuery.queryKey;
+    const previousCompanyId = Array.isArray(key[0]) ? key[0][1] : key[1];
+    return previousCompanyId === companyId ? previousData : undefined;
+  };
 }
 
 export type CostsMainTab = "overview" | "budgets" | "providers" | "billers" | "finance" | "decisions" | "fast-responses";
@@ -300,8 +313,9 @@ export function Costs({
   const subscriptionKey = ["cost-subscriptions", companyId, reportQueryFrom, reportQueryTo];
   const { data: subscriptions, error: subscriptionError } = useQuery({
     queryKey: subscriptionKey,
-    queryFn: () => subscriptionsApi.report(companyId, from || undefined, to || undefined),
+    queryFn: ({ signal }) => subscriptionsApi.report(companyId, from || undefined, to || undefined, { signal }),
     enabled: !!selectedCompanyId && customReady && showSummaryChrome,
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
@@ -315,10 +329,10 @@ export function Costs({
     };
   }, []);
   const discoverSubscriptions = useMutation({
-    mutationFn: ({ id }: { id: string; manual?: boolean; hasStaleAccount?: boolean }) =>
-      subscriptionsApi.refresh(id),
-    onSuccess: (_data, { id, manual, hasStaleAccount }) => {
-      if (!manual && !hasStaleAccount) return;
+    mutationFn: ({ id, manual }: { id: string; manual?: boolean; hasStaleAccount?: boolean }) =>
+      subscriptionsApi.refresh(id, manual ? { manual: true } : undefined),
+    onSuccess: (data, { id, manual, hasStaleAccount }) => {
+      if (data?.status === "skipped" || (!manual && !hasStaleAccount)) return;
       if (subscriptionRecheckTimerRef.current != null) {
         clearTimeout(subscriptionRecheckTimerRef.current);
       }
@@ -395,6 +409,7 @@ export function Costs({
     queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "summary"],
     queryFn: ({ signal }) => costsApi.summary(companyId, from || undefined, to || undefined, { signal }),
     enabled: !!selectedCompanyId && customReady && showSummaryChrome,
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
@@ -409,6 +424,7 @@ export function Costs({
       return { byAgent, byProject };
     },
     enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
@@ -433,6 +449,7 @@ export function Costs({
       showSummaryChrome &&
       activeMainTab === "overview" &&
       expandedAgents.size > 0,
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
@@ -482,6 +499,7 @@ export function Costs({
     queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-user"],
     queryFn: ({ signal }) => costsApi.byUser(companyId, from || undefined, to || undefined, { signal }),
     enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
@@ -490,6 +508,7 @@ export function Costs({
     queryKey: queryKeys.financeSummary(companyId, reportQueryFrom, reportQueryTo),
     queryFn: ({ signal }) => costsApi.financeSummary(companyId, from || undefined, to || undefined, { signal }),
     enabled: !!selectedCompanyId && customReady && showSummaryChrome,
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
@@ -509,6 +528,7 @@ export function Costs({
       return { byBiller, byKind, events };
     },
     enabled: !!selectedCompanyId && customReady && activeMainTab === "finance",
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
@@ -526,18 +546,20 @@ export function Costs({
     return map;
   }, [agentModelList]);
 
-  const { data: providerData, error: providerError } = useQuery({
+  const { data: providerData, isLoading: providerLoading, error: providerError } = useQuery({
     queryKey: queryKeys.usageByProvider(companyId, reportQueryFrom, reportQueryTo),
     queryFn: ({ signal }) => costsApi.byProvider(companyId, from || undefined, to || undefined, { signal }),
     enabled: !!selectedCompanyId && customReady && (activeMainTab === "providers" || activeMainTab === "billers"),
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
-  const { data: billerData, error: billerError } = useQuery({
+  const { data: billerData, isLoading: billerLoading, error: billerError } = useQuery({
     queryKey: queryKeys.usageByBiller(companyId, reportQueryFrom, reportQueryTo),
     queryFn: ({ signal }) => costsApi.byBiller(companyId, from || undefined, to || undefined, { signal }),
     enabled: !!selectedCompanyId && customReady && activeMainTab === "billers",
+    placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
@@ -764,11 +786,26 @@ export function Costs({
     [budgetPolicies],
   );
 
+  const showCustomPrompt = preset === "custom" && !customReady;
+  const pageContentReady =
+    !selectedCompanyId ||
+    (activeMainTab === "budgets"
+      ? !budgetLoading
+      : activeMainTab === "overview"
+        ? showCustomPrompt || (!costSummaryLoading && !costOverviewLoading)
+        : activeMainTab === "finance"
+          ? showCustomPrompt || (!financeSummaryLoading && !financeBreakdownLoading)
+          : activeMainTab === "providers"
+            ? showCustomPrompt || (!costSummaryLoading && !providerLoading)
+            : activeMainTab === "billers"
+              ? showCustomPrompt || (!costSummaryLoading && !billerLoading)
+              : true);
+  usePageContentReady(pageContentReady);
+
   if (!selectedCompanyId) {
     return <EmptyState icon={DollarSign} message="Select an organization to view costs." />;
   }
 
-  const showCustomPrompt = preset === "custom" && !customReady;
   const showOverviewLoading = (costSummaryLoading || costOverviewLoading) && customReady;
   const overviewError = Boolean((!costSummary && costSummaryError) || (!costOverview && costOverviewError));
   const hasStaleSpendError = Boolean(
