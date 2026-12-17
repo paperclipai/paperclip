@@ -6299,8 +6299,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // A runnerd lost while the session was open can never answer. A queued
       // suspend would stay pending in the saved control-plane state and reach
       // the next runnerd on this root as a stale terminal command.
-      const lostLocalRunner = this.#handle !== null && this.#lostRunnerHandle === this.#handle
-        && !this.options.runnerProcessLauncher && !adoptedRunner;
+      const lostRunner = this.#handle !== null && this.#lostRunnerHandle === this.#handle && !adoptedRunner;
       // Quiesce before the authority acknowledges a completed suspend: the
       // Runner exits on that acknowledgement, possibly while the barrier is
       // still reading durable state, and a Core-dialed route would otherwise
@@ -6308,7 +6307,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const stopObservingExit = this.#core.onRunnerExitCommitted(() => this.#quiesceControlPlaneRoutes());
       const suspendStartedAt = Date.now();
       try {
-        runnerSuspended = !lostLocalRunner && await awaitRunnerSuspensionBarrier({
+        runnerSuspended = !lostRunner && await awaitRunnerSuspensionBarrier({
           commands: () => this.#core?.store.state.commands ?? [],
           queueSuspend: (commandId) => {
             timings.suspendQueuedAfterMs ??= Date.now() - closeStartedAt;
@@ -6357,8 +6356,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // Reuse the barrier's last observation. Diagnostic reads must not
         // extend the close deadline or depend on a now-unreachable remote root.
         let state = lastSuspensionState as Record<string, unknown> | null;
-        if (lostLocalRunner) {
-          // The barrier was skipped, so nothing read this Runner's saved state. It is a local file.
+        if (lostRunner) {
+          // The barrier was skipped, so nothing read this Runner's saved state.
           const read = await closeStepWithin(timings, "lateProofRead", () => this.#readDurableRunnerState().catch(() => null),
             Math.min(closeDeadline, Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS));
           if (read.answered) state = read.value;
@@ -10303,7 +10302,11 @@ export async function probeNativeRunnerEnvironment(options: {
         if (!registrationCleanupConfirmed) throw new Error("Native probe authority release remains unconfirmed");
         await awaitProbeCleanup(confirmCleanup(retry), deadline, "confirming credential handoff");
       });
-      throw new NativeEnvironmentProbeCleanupError(retained.retired, failure, teardownErrors, retained.retryCleanup);
+      // A Runner that ended on its own cannot suspend, so its close always fails.
+      // Once cleanup is confirmed, the test's own outcome is the useful answer.
+      const confirmed = Date.now() < teardownDeadline
+        && await awaitTeardown(retained.retired, "confirming retained cleanup").then(() => true, () => false);
+      if (!confirmed) throw new NativeEnvironmentProbeCleanupError(retained.retired, failure, teardownErrors, retained.retryCleanup);
     }
   }
   if (failure !== undefined) throw failure;

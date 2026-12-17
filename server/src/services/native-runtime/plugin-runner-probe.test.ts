@@ -22,17 +22,20 @@ import { logger } from "../../middleware/logger.js";
 // the real PRP authority and Runner over loopback without a provider account.
 vi.mock("../../realtime/runner-prp-outbound.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../realtime/runner-prp-outbound.js")>();
-  return { ...actual, connectRunnerPrpIngress: ({ authority, endpoint }: any) => {
+  return { ...actual, connectRunnerPrpIngress: ({ authority, endpoint, onStateChange }: any) => {
     const socket = new WebSocket(endpoint.websocketUrl.replace("wss:", "ws:"), { perMessageDeflate: false });
     const wire = new actual.WsJsonWireConnection(socket);
     const attachment = authority.attachWireConnection(wire);
+    let closed = false, reconnecting: ReturnType<typeof setInterval> | undefined;
     const ready = new Promise<void>((resolve, reject) => {
       const interval = setInterval(() => { if (attachment.isAuthenticated()) { clearInterval(interval); resolve(); } }, 10);
       socket.once("error", error => { clearInterval(interval); reject(error); });
-      socket.once("close", () => { clearInterval(interval); reject(new Error("fixture ingress closed")); });
+      socket.once("close", () => { clearInterval(interval); reject(new Error("fixture ingress closed"));
+        // The real ingress reports every reconnect attempt until it is closed.
+        if (!closed) reconnecting = setInterval(() => onStateChange?.("reconnecting"), 50); });
     });
     void ready.catch(() => {});
-    return { ready, failure: new Promise(() => {}), close: async () => { wire.close(); } };
+    return { ready, failure: new Promise(() => {}), close: async () => { closed = true; clearInterval(reconnecting); wire.close(); } };
   } };
 });
 
@@ -124,7 +127,7 @@ describe("plugin Runner setup", () => {
     expect(result).toMatchObject({ status: "fail", checks: [{ code: "runner_account_selection_required" }] });
     expect(task).not.toHaveBeenCalled();
   });
-  it.each(["wrong-model", "changed-policy", "resume", "crash", "managed-account", "unsafe-project", "unsafe-installed-account"])("requires the actual Runner/provider hello through the task API (%s)", async mode => {
+  it.each(["wrong-model", "changed-policy", "resume", "crash", "runner-lost", "managed-account", "unsafe-project", "unsafe-installed-account"])("requires the actual Runner/provider hello through the task API (%s)", async mode => {
     const root = await mkdtemp(join(tmpdir(), "plugin-probe-fixture-"));
     const workspace = join(root, "workspace");
     // Provider-selected locations share no prescribed runtime root or directory names.
@@ -136,7 +139,7 @@ describe("plugin Runner setup", () => {
     const runnerBinary = resolve("packages/paperclip-runner/runner/target/release/paperclip-runnerd");
     const fakeCodex = resolve("packages/paperclip-runner/runner/target/release/fake-codex-app-server");
     const codexCommand = join(root, "codex");
-    await writeFile(codexCommand, `#!/bin/sh\nexec '${fakeCodex.replace(/'/g, "'\\''")}' "$@" --state-file '${join(root, "fake-state.json")}' ${mode === "wrong-model" ? "--returned-model wrong-model" : ""}\n`);
+    await writeFile(codexCommand, `#!/bin/sh\nexec '${fakeCodex.replace(/'/g, "'\\''")}' "$@" --state-file '${join(root, "fake-state.json")}' ${mode === "wrong-model" ? "--returned-model wrong-model" : mode === "runner-lost" ? "--linger-after-turn-start" : ""}\n`);
     await chmod(codexCommand, 0o700);
     const accountHome = join(root, "controller-account");
     await mkdir(accountHome, { recursive: true });
@@ -148,6 +151,7 @@ describe("plugin Runner setup", () => {
     const operations: PluginEnvironmentTaskOperation[] = [];
     let handle: ReturnType<typeof spawnRunner> | undefined;
     let stopped = false;
+    let lostAt = 0;
     const task = async (operation: unknown): Promise<PluginEnvironmentTaskResult> => {
       const op = operation as PluginEnvironmentTaskOperation;
       operations.push(op);
@@ -295,6 +299,13 @@ describe("plugin Runner setup", () => {
         expect(operations.filter(op => op.kind === "submit")[1]).toMatchObject({ resumeFrom: "task" });
         return;
       }
+      // The Runner process dies while the model is still answering.
+      if (mode === "runner-lost") void (async () => {
+        const saved = () => readFile(join(resources.runner_state!, "codex-provider-state.json"), "utf8").then(JSON.parse, () => ({}));
+        while (!(await saved()).activeProviderTurnId) await new Promise(next => setTimeout(next, 20));
+        lostAt = Date.now();
+        handle!.child.kill("SIGKILL");
+      })();
       const result = await probePluginRunnerEnvironment({ companyId: "fixture", adapterType: "paperclip_runner",
         config: { provider: "codex", model: "gpt-6.1-sol", env: ["managed-account", "unsafe-project"].includes(mode)
             ? { OPENAI_API_KEY: "core-secret-not-transferred", CODEX_HOME: accountHome } : {},
@@ -315,6 +326,12 @@ describe("plugin Runner setup", () => {
         expect(operations.some(op => op.kind === "prepare")).toBe(true);
         expect(operations.some(op => op.kind === "submit")).toBe(false);
         expect(handle).toBeUndefined();
+        return;
+      }
+      if (mode === "runner-lost") {
+        expect(result).toMatchObject({ status: "fail", checks: [{ code: "runner_hello_probe_interrupted", retryable: true }] });
+        expect(Date.now() - lostAt).toBeLessThan(5_000);
+        expect(operations.some(op => op.kind === "complete")).toBe(true);
         return;
       }
       const submission = operations.find(op => op.kind === "submit");

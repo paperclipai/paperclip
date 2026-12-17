@@ -16,3 +16,9 @@ it("does not infer plan restrictions from arbitrary errors", () => {
   expect(setupProbeFailure(new Error("model_not_found https://private.example")))
     .toMatchObject({ code: "runner_hello_probe_failed" });
 });
+it("calls a test whose Runner ended early interrupted, not a failed account", () => {
+  const check = setupProbeFailure(new Error("turn start failed", {
+    cause: new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1: private output") }));
+  expect(check).toMatchObject({ code: "runner_hello_probe_interrupted", level: "error", retryable: true });
+  expect(check.message).not.toContain("private output");
+});
