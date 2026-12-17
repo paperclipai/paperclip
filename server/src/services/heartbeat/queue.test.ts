@@ -709,6 +709,54 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
+  it.each(["stage", "liveness continuation"])("adopts a former assignee's saved comments that share a wake with its %s", async (carried) => {
+    const { user, company, agent, issue, deps } = await waitingConversationFixture();
+    await db.update(issues).set({ conversationAgentId: null, conversationUserId: null,
+      conversationState: null, status: "todo" }).where(eq(issues.id, issue.id));
+    const [previousAgent] = await db.insert(agents).values({ companyId: company.id,
+      name: "Previous assignee", adapterType: "process" }).returning();
+    const [interruptedRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: previousAgent.id,
+      status: "cancelled", errorCode: "issue_reassigned", finishedAt: new Date(),
+      contextSnapshot: { issueId: issue.id } }).returning();
+    const [formerComment, ownComment] = await db.insert(issueComments).values(["For the former owner", "For the new owner"].map(body => ({
+      companyId: company.id, issueId: issue.id, authorType: "user" as const, authorUserId: user.id, body,
+    }))).returning();
+    // A comment merged last replaced the wake reason; the saved stage or continuation stays on the wake.
+    const extra = (owner: string) => carried === "stage"
+      ? { executionStage: { stageId: `${owner}-stage`, stageType: "review", wakeRole: "reviewer" } }
+      : { livenessContinuationSourceRunId: randomUUID() };
+    const carriedWake = (agentId: string, commentId: string, requestedAt: Date) => {
+      const fields = extra(agentId);
+      return {
+        companyId: company.id, agentId, source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
+        requestedAt, requestedByActorType: "user" as const, requestedByActorId: user.id,
+        payload: { issueId: issue.id, commentId, ...(carried === "stage" ? fields : {}),
+          _paperclipWakeContext: { issueId: issue.id, wakeReason: "issue_commented", wakeCommentId: commentId,
+            wakeCommentIds: [commentId], ...fields } },
+      };
+    };
+    const [handoff, own] = await db.insert(agentWakeupRequests).values([
+      carriedWake(previousAgent.id, formerComment.id, new Date(1)),
+      carriedWake(agent.id, ownComment.id, new Date(2)),
+    ]).returning();
+
+    const run = await createHeartbeatQueue(db, deps).enqueueWakeup(agent.id, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "system",
+      payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, interruptedRunId: interruptedRun.id },
+    });
+
+    // The verified handoff moves the former owner's comments to the new assignee and leaves its stage or continuation behind.
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: { wakeCommentIds: [formerComment.id],
+      queuedCommentSourceWakeIds: [handoff.id] } });
+    expect(run!.contextSnapshot).not.toHaveProperty("executionStage");
+    expect(run!.contextSnapshot).not.toHaveProperty("livenessContinuationSourceRunId");
+    const receipts = new Map((await db.select().from(agentWakeupRequests)).map(wake => [wake.id, wake]));
+    expect(receipts.get(handoff.id)).toMatchObject({ status: "coalesced", runId: run!.id, agentId: previousAgent.id });
+    // The new assignee's own wake keeps its stage or continuation and waits for the release drain.
+    expect(receipts.get(own.id)).toEqual(own);
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
   it("uses the routine run attribution visible in the admission transaction", async () => {
     const { company, agent, issue, deps, queue } = await waitingConversationFixture();
     const [routine] = await db.insert(routines).values({

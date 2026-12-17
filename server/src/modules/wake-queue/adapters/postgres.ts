@@ -1738,6 +1738,7 @@ export function createFreshIssueRunStore(
       const candidates = receiptScope
         ? await tx.select({
             id: agentWakeupRequests.id,
+            agentId: agentWakeupRequests.agentId,
             reason: agentWakeupRequests.reason,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
             payload: agentWakeupRequests.payload,

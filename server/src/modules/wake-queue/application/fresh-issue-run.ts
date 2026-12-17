@@ -34,6 +34,7 @@ type SaveWakeReceipt =
 
 type DeferredCommentCandidate = {
   id: string;
+  agentId: string;
   reason: string | null;
   idempotencyKey: string | null;
   payload: unknown;
@@ -84,14 +85,17 @@ type FreshIssueRunInput = {
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
-function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
+function isOrdinaryBoardComment(wake: DeferredCommentCandidate, agentId: string): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
   // Durable chat and interaction wakes carry their own actor, source, and session.
+  // The admitting agent's own stage or continuation waits for the release drain.
+  // A verified handoff adopts the former owner's comments and leaves its stage
+  // or continuation behind with the coalesced wake.
   return !wake.idempotencyKey?.startsWith("chat-inbound:") &&
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
-    !carriesWorkBeyondQueuedComments(payload) &&
+    !(wake.agentId === agentId && carriesWorkBeyondQueuedComments(payload)) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
@@ -140,7 +144,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake));
+      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake, agentId));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
