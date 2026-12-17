@@ -12,9 +12,16 @@ import { authApi } from "@/api/auth";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { issuesApi } from "@/api/issues";
 import { projectsApi } from "@/api/projects";
+import { queryKeys } from "@/lib/queryKeys";
 import { IssueProperties } from "./IssueProperties";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let mockPanelVisible = true;
+
+vi.mock("@/context/PanelContext", () => ({
+  usePanel: () => ({ panelVisible: mockPanelVisible }),
+}));
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
@@ -145,6 +152,7 @@ beforeEach(() => {
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
+  mockPanelVisible = true;
   vi.clearAllMocks();
   vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
     enableClassicTaskInterface: false,
@@ -246,30 +254,66 @@ describe("IssueProperties lazy query gating", () => {
     expect(agentsApi.runtimeState).not.toHaveBeenCalled();
   });
 
-  it("defers assignee runtime-state while hosted inside a collapsed inert aside and fetches once visible", async () => {
-    const renderInsideAside = (visible: boolean) => (
+  it("defers assignee runtime-state while panelVisible is false and fetches once visible", async () => {
+    mockPanelVisible = false;
+    const renderProps = () => (
       <QueryClientProvider client={queryClient}>
         <MemoryRouter>
-          <aside inert={!visible} aria-hidden={!visible}>
-            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} sidePanelContentOnly />
-          </aside>
+          <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} sidePanelContentOnly />
         </MemoryRouter>
       </QueryClientProvider>
     );
 
     await act(async () => {
-      root.render(renderInsideAside(false));
+      root.render(renderProps());
     });
     await flush();
 
     expect(agentsApi.runtimeState).not.toHaveBeenCalled();
 
+    mockPanelVisible = true;
     await act(async () => {
-      root.render(renderInsideAside(true));
+      root.render(renderProps());
     });
     await flush();
 
     expect(agentsApi.runtimeState).toHaveBeenCalledTimes(1);
     expect(agentsApi.runtimeState).toHaveBeenCalledWith("agent-1", "company-1");
+  });
+
+  it("fetches assignee runtime-state when rendered inline even if panelVisible is false", async () => {
+    mockPanelVisible = false;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} inline sidePanelContentOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(agentsApi.runtimeState).toHaveBeenCalledTimes(1);
+    expect(agentsApi.runtimeState).toHaveBeenCalledWith("agent-1", "company-1");
+  });
+
+  it("keeps the Plan tab reachable when cached accepted plan decompositions exist without a plan document", async () => {
+    queryClient.setQueryData(queryKeys.issues.acceptedPlanDecompositions("issue-uuid-1"), [
+      { id: "decomp-1", sourceIssueId: "issue-uuid-1", children: [] },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="plans-tab-stub"]')).not.toBeNull();
   });
 });

@@ -7,7 +7,7 @@ import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationCont
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { normalizeLegacyRunnerProvider } from "@paperclipai/adapter-utils";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { createPortal } from "react-dom";
 import { PROPERTIES_PANE_HEADER_SLOT_ID } from "../PropertiesPanel";
 import { issueStatusText } from "@/lib/status-colors";
@@ -33,6 +33,7 @@ import { useIssueDocuments } from "@/hooks/useIssueDocuments";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { selectArtifactAttachments } from "@/lib/issue-artifacts";
 import { useCompany } from "../../context/CompanyContext";
+import { usePanel } from "../../context/PanelContext";
 import { useSidebar } from "../../context/SidebarContext";
 import { queryKeys } from "../../lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "../../lib/native-model-catalog";
@@ -292,7 +293,9 @@ export function IssueProperties({
   const policyAvailable = policyResult.success;
   const executionPolicy = policyResult.success ? policyResult.data : null;
   const { selectedCompanyId } = useCompany();
+  const { panelVisible } = usePanel();
   const { isMobile } = useSidebar();
+  const isPanelSurfaceVisible = Boolean(inline) || panelVisible;
   const queryClient = useQueryClient();
   const companyId = issue.companyId ?? selectedCompanyId;
   const { data: experimentalSettings } = useQuery({
@@ -352,16 +355,22 @@ export function IssueProperties({
     || Boolean(issue.planDocument)
     || Boolean(issue.legacyPlanDocument)
     || Boolean(issueDocumentsList?.some((doc) => doc.key === "plan"));
+  const hasPlanOrStandaloneDoc =
+    Boolean(paneTabPlanDocument) || paneTabStandaloneDocuments.length > 0;
   const [paneTab, setPaneTab] = useState<IssuePaneTab>(() => (
-    ownsPaneTabs && (hasKnownPlanDocument || paneTabStandaloneDocuments.length > 0)
+    ownsPaneTabs && (hasKnownPlanDocument || hasPlanOrStandaloneDoc)
       ? "plans"
       : "properties"
   ));
   const [closedPaneTabs, setClosedPaneTabs] = useState<Set<IssuePaneTab>>(() => new Set());
+  const shouldFetchAcceptedPlans =
+    ownsPaneTabs
+    && isPanelSurfaceVisible
+    && (hasKnownPlanDocument || (hasPlanOrStandaloneDoc && paneTab === "plans" && !closedPaneTabs.has("plans")));
   const { data: paneTabAcceptedPlans } = useQuery({
     queryKey: queryKeys.issues.acceptedPlanDecompositions(issue.id),
     queryFn: () => issuesApi.listAcceptedPlanDecompositions(issue.id),
-    enabled: ownsPaneTabs && (paneTab === "plans" || hasKnownPlanDocument),
+    enabled: shouldFetchAcceptedPlans,
     staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
@@ -749,33 +758,6 @@ export function IssueProperties({
       ? "properties"
       : paneTab;
   const propertiesTabActive = !ownsPaneTabs || activePaneTab === "properties";
-  const propertiesBodyRef = useRef<HTMLDivElement | null>(null);
-  const [panelSurfaceVisible, setPanelSurfaceVisible] = useState(() => Boolean(inline));
-  useLayoutEffect(() => {
-    if (inline) {
-      setPanelSurfaceVisible(true);
-      return;
-    }
-    if (!propertiesTabActive) {
-      setPanelSurfaceVisible(false);
-      return;
-    }
-    const node = propertiesBodyRef.current;
-    if (!node) {
-      setPanelSurfaceVisible(false);
-      return;
-    }
-    const aside = node.closest("aside");
-    const isAsideVisible = () =>
-      !aside || (!aside.hasAttribute("inert") && aside.getAttribute("aria-hidden") !== "true");
-    setPanelSurfaceVisible(isAsideVisible());
-    if (!aside || typeof MutationObserver === "undefined") return;
-    const observer = new MutationObserver(() => {
-      setPanelSurfaceVisible(isAsideVisible());
-    });
-    observer.observe(aside, { attributes: true, attributeFilter: ["inert", "aria-hidden"] });
-    return () => observer.disconnect();
-  }, [inline, propertiesTabActive]);
   const assigneeRuntimeAgentId = issue.assigneeAgentId ?? null;
   const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery({
     queryKey: queryKeys.agents.runtimeState(assigneeRuntimeAgentId ?? ""),
@@ -783,7 +765,7 @@ export function IssueProperties({
     // Optional detail: a 403 for board users without agent management access
     // is not retried by the shared policy and simply hides the row. Defer
     // until the Properties body is actually visible to the user.
-    enabled: !!assigneeRuntimeAgentId && !!companyId && propertiesTabActive && panelSurfaceVisible,
+    enabled: !!assigneeRuntimeAgentId && !!companyId && propertiesTabActive && isPanelSurfaceVisible,
     staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
@@ -2318,7 +2300,7 @@ export function IssueProperties({
   );
 
   const propertiesBody = (
-    <div ref={propertiesBodyRef} className={cn(streamlinedPropertiesEnabled && "task-detail-properties pl-4")}>
+    <div className={cn(streamlinedPropertiesEnabled && "task-detail-properties pl-4")}>
       <PropertySection
         title={streamlinedPropertiesEnabled ? "Work" : "Triage"}
         first

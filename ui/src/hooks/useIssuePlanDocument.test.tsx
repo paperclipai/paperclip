@@ -364,3 +364,67 @@ it("fetches the plan when mounted with issue id and live detail cached under iss
     expect(host.textContent).toBe("Saved plan");
   });
 });
+
+it("bounds cache scans to O(1) after initial alias discovery across many cached issues and pending cache updates", async () => {
+  for (let i = 0; i < 250; i += 1) {
+    client.setQueryData(queryKeys.issues.detail(`other-task-${i}`), {
+      ...issue,
+      id: `other-task-${i}`,
+      identifier: `TASK-${i + 100}`,
+    });
+  }
+
+  const targetIssue = {
+    ...issue,
+    id: "issue-uuid-scale",
+    identifier: "ABC-500",
+  } as Issue;
+  client.setQueryData(queryKeys.issues.detail("ABC-500"), targetIssue);
+
+  let resolveDetail!: (value: Issue) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((resolve) => {
+    resolveDetail = resolve;
+  }));
+
+  const detailPromise = client.fetchQuery({
+    queryKey: queryKeys.issues.detail("ABC-500"),
+    queryFn: () => issuesApi.get("ABC-500"),
+  });
+
+  const maxAllowedScans = 1;
+  let scanCount = 0;
+  const originalFindAll = client.getQueryCache().findAll.bind(client.getQueryCache());
+  const findAllSpy = vi.spyOn(client.getQueryCache(), "findAll").mockImplementation((...args) => {
+    scanCount += 1;
+    if (scanCount > maxAllowedScans) {
+      throw new Error(`Exceeded cache scan budget: ${scanCount} > ${maxAllowedScans}`);
+    }
+    return originalFindAll(...args);
+  });
+
+  await mount("issue-uuid-scale");
+  expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+
+  await act(async () => {
+    for (let i = 0; i < 25; i += 1) {
+      client.setQueryData(queryKeys.issues.detail(`unrelated-update-${i}`), {
+        ...issue,
+        id: `unrelated-update-${i}`,
+        identifier: `OTH-${i}`,
+      });
+    }
+  });
+
+  await act(async () => {
+    resolveDetail({ ...targetIssue, documentSummaries: [], legacyPlanDocument: null } as Issue);
+    await detailPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(scanCount).toBeLessThanOrEqual(maxAllowedScans);
+  findAllSpy.mockRestore();
+});
