@@ -143,8 +143,7 @@ export function createAgentAvatarService(
   const maxResizeConcurrency = Math.max(1, options?.maxResizeConcurrency ?? DEFAULT_AGENT_AVATAR_RESIZE_CONCURRENCY);
   const maxResizeQueue = Math.max(0, options?.maxResizeQueue ?? DEFAULT_AGENT_AVATAR_RESIZE_MAX_QUEUE);
   const downscaleFn = options?.downscale ?? downscaleAvatarPng;
-  const memoryCache = new Map<string, AgentAvatarResult>();
-  const cacheMeta = new Map<string, { geometryKey: string; pixelSize: number }>();
+  const memoryCache = new Map<string, { result: AgentAvatarResult; geometryKey: string }>();
   const cachedByGeometry = new Map<string, Map<string, number>>();
   let cachedBytes = 0;
   const pending = new Map<string, Promise<AgentAvatarResult>>();
@@ -155,6 +154,7 @@ export function createAgentAvatarService(
   const limiter = createInviteRateLimiter({ maxRequests: 256 });
   let closed = false;
   let activeResizes = 0;
+  const activeResizePromises = new Set<Promise<void>>();
   const resizeQueue: Array<{
     sourceBytes: Buffer;
     targetPixelSize: number;
@@ -166,20 +166,22 @@ export function createAgentAvatarService(
     while (!closed && activeResizes < maxResizeConcurrency && resizeQueue.length > 0) {
       const job = resizeQueue.shift()!;
       activeResizes++;
-      void downscaleFn(job.sourceBytes, job.targetPixelSize)
+      const tracked = downscaleFn(job.sourceBytes, job.targetPixelSize)
         .then(
           (bytes) => {
-            activeResizes--;
             if (closed) job.reject(new Error("Avatar service closed"));
             else job.resolve(bytes);
-            drainResizeQueue();
           },
           (error) => {
-            activeResizes--;
             job.reject(error instanceof Error ? error : new Error(String(error)));
-            drainResizeQueue();
           },
-        );
+        )
+        .finally(() => {
+          activeResizes--;
+          activeResizePromises.delete(tracked);
+          drainResizeQueue();
+        });
+      activeResizePromises.add(tracked);
     }
   }
 
@@ -214,26 +216,23 @@ export function createAgentAvatarService(
     if (!hit) return undefined;
     memoryCache.delete(key);
     memoryCache.set(key, hit);
-    return hit;
+    return hit.result;
   }
 
-  function removeGeometryIndex(key: string): void {
-    const meta = cacheMeta.get(key);
-    if (!meta) return;
-    cacheMeta.delete(key);
-    const group = cachedByGeometry.get(meta.geometryKey);
+  function removeGeometryIndex(key: string, geometryKey: string): void {
+    const group = cachedByGeometry.get(geometryKey);
     if (group) {
       group.delete(key);
-      if (group.size === 0) cachedByGeometry.delete(meta.geometryKey);
+      if (group.size === 0) cachedByGeometry.delete(geometryKey);
     }
   }
 
   function writeMemoryCache(key: string, entry: AgentAvatarResult, request: AgentAvatarRequest): void {
     const existing = memoryCache.get(key);
     if (existing) {
-      cachedBytes -= existing.byteSize;
+      cachedBytes -= existing.result.byteSize;
       memoryCache.delete(key);
-      removeGeometryIndex(key);
+      removeGeometryIndex(key, existing.geometryKey);
     }
     if (maxCacheBytes <= 0 || entry.byteSize > maxCacheBytes) return;
     while (cachedBytes + entry.byteSize > maxCacheBytes && memoryCache.size > 0) {
@@ -241,14 +240,15 @@ export function createAgentAvatarService(
       if (oldestKey === undefined) break;
       const oldest = memoryCache.get(oldestKey);
       memoryCache.delete(oldestKey);
-      removeGeometryIndex(oldestKey);
-      if (oldest) cachedBytes -= oldest.byteSize;
+      if (oldest) {
+        removeGeometryIndex(oldestKey, oldest.geometryKey);
+        cachedBytes -= oldest.result.byteSize;
+      }
     }
-    memoryCache.set(key, entry);
-    cachedBytes += entry.byteSize;
     const geometryKey = avatarGeometryKey(request);
     const pixelSize = avatarPixelSize(request);
-    cacheMeta.set(key, { geometryKey, pixelSize });
+    memoryCache.set(key, { result: entry, geometryKey });
+    cachedBytes += entry.byteSize;
     let group = cachedByGeometry.get(geometryKey);
     if (!group) {
       group = new Map<string, number>();
@@ -267,7 +267,7 @@ export function createAgentAvatarService(
     for (const [candidateKey, candidatePixelSize] of group) {
       if (candidatePixelSize < targetPixelSize) continue;
       if (best && candidatePixelSize >= best.pixelSize) continue;
-      const candidate = memoryCache.get(candidateKey);
+      const candidate = memoryCache.get(candidateKey)?.result;
       if (!candidate || !isPngBuffer(candidate.bytes)) continue;
       best = { bytes: candidate.bytes, pixelSize: candidatePixelSize };
       if (candidatePixelSize === targetPixelSize) break;
@@ -404,7 +404,7 @@ export function createAgentAvatarService(
     async close() {
       closed = true;
       for (const job of resizeQueue.splice(0)) job.reject(new Error("Avatar service closed"));
-      await pool?.close();
+      await Promise.allSettled([...activeResizePromises, pool?.close()]);
     },
   };
 }

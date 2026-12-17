@@ -431,4 +431,48 @@ describe("agent avatar multi-size downscale, dedup, and sleep-safe pool lifecycl
     admissionReleases.splice(0).forEach((release) => release());
     await Promise.all([...activeDerived, otherClientPromise]);
   });
+
+  it("awaits in-flight resizes and rejects queued resizes on close()", async () => {
+    const render = vi.fn(async (req: AgentAvatarRequest) => makeSyntheticPng(req.size * req.scale));
+    let releaseActive!: () => void;
+    let activeFinished = false;
+    const downscale = vi.fn(async (sourceBytes: Buffer, targetPixelSize: number) => {
+      await new Promise<void>((resolve) => {
+        releaseActive = resolve;
+      });
+      const out = await sharp(sourceBytes)
+        .resize(targetPixelSize, targetPixelSize, { kernel: "lanczos3" })
+        .png({ compressionLevel: 2, adaptiveFiltering: false })
+        .toBuffer();
+      activeFinished = true;
+      return out;
+    });
+
+    const service = createAgentAvatarService(null, render, {
+      maxResizeConcurrency: 1,
+      maxResizeQueue: 4,
+      downscale,
+    });
+    await service.get(makeRequest({ size: 128, scale: 2 }));
+
+    const activeReq = service.get(makeRequest({ size: 64, scale: 1 }), "c1");
+    const queuedReq = service.get(makeRequest({ size: 96, scale: 1 }), "c2");
+    await vi.waitFor(() => expect(downscale).toHaveBeenCalledTimes(1));
+
+    let closeResolved = false;
+    const closePromise = service.close().then(() => {
+      closeResolved = true;
+    });
+
+    // Queued resize rejects immediately on close, while close() waits for the active resize to finish
+    await expect(queuedReq).rejects.toThrow("Avatar service closed");
+    expect(closeResolved).toBe(false);
+    expect(activeFinished).toBe(false);
+
+    releaseActive();
+    await expect(activeReq).rejects.toThrow("Avatar service closed");
+    await closePromise;
+    expect(activeFinished).toBe(true);
+    expect(closeResolved).toBe(true);
+  });
 });
