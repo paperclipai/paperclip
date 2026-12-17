@@ -5913,16 +5913,16 @@
         "offline_access"
       ],
       "capability": "write",
-      "supportedActions": "soldy:workspace grants access to one user-selected workspace. Agents can read templates, materials, models and task results, request quotes, upload media and save products and avatars. Four creation tools spend credits and delete_quick_task removes a terminal task. offline_access enables refresh. Soldy does not offer separate read and write scopes on this endpoint.",
+      "supportedActions": "soldy:workspace grants access to one user-selected workspace. Agents can read templates, materials, models and task results, request quotes, upload media and save products and avatars. Four creation tools, draft finalization and retries can spend credits. Deletion removes a terminal task. offline_access enables refresh. Soldy does not offer separate read and write scopes on this endpoint.",
       "evidence": [
         "https://github.com/solgers/soldy-mcp",
         "https://github.com/solgers/soldy-mcp/tree/main/server/tools",
         "https://mcp.soldy.ai/.well-known/oauth-protected-resource/mcp",
         "https://api.soldy.ai/.well-known/oauth-authorization-server"
       ],
-      "reviewedAt": "2026-12-14",
-      "liveProof": "not-run",
-      "evidenceLimit": "Checked the public challenge, resource metadata and issuer metadata. Classified the workspace-bound tool list using local SDK discovery. Paperclip sign-in, runtime permissions, refresh and revocation remain unverified."
+      "reviewedAt": "2026-12-17",
+      "liveProof": "verified",
+      "evidenceLimit": "Browser consent, discovery of 38 actions, workspace read, agent denial, declined approval, token rotation, reconnect, revocation and redaction checks passed in an isolated instance. Confirm the selected agents after reconnect. No paid actions, uploads or deletions were executed. See doc/connections/SOLDY.md."
     },
     {
       "app": "spreadjam",

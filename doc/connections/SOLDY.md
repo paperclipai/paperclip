@@ -36,8 +36,14 @@ The issuer advertises refresh at the same token endpoint and revocation at `http
 
 ## Action review and sources
 
-Created media consumes workspace credits. Four generation tools and `delete_quick_task` are classified as destructive. Recheck prices before approving generation and avoid resubmitting existing jobs. Uploads, saved products and avatars change the workspace. Tool arguments and supplied media go to Soldy.
+Created media consumes workspace credits. Four generation tools, `finalize_quick_draft`, `retry_quick_task` and `delete_quick_task` are classified as destructive. Use `get_quick_quote` to check the cost without starting a task. Recheck prices before approving generation and avoid resubmitting existing jobs. Uploads, saved products and avatars change the workspace. Tool arguments and supplied media go to Soldy.
 
 The [Soldy MCP repository](https://github.com/solgers/soldy-mcp) documents the hosted endpoint. Use the [published tool registrations](https://github.com/solgers/soldy-mcp/tree/main/server/tools) to review changes against workspace-bound discovery. Update the method permission record and catalog override together. Keep new entries quarantined until reviewed. The bundled 180 by 180 PNG is the [Soldy plugin mark](https://github.com/solgers/soldy-mcp/blob/main/plugins/soldy/assets/logo.png).
 
-Only public metadata and local fixtures have been checked. An isolated live test must cover browser consent, workspace access, a blocked action, approval cancellation, refresh, revocation and redacted audit events.
+## Live verification
+
+On 2026-12-17 an isolated Paperclip instance completed browser consent with Soldy production. The selected workspace was the only result of `get_workspaces` before and after token rotation and reconnection. The final catalog matched 24 reads, seven writes and seven destructive actions. The assigned agent could read the workspace. An unassigned agent received HTTP 403. Declining an image request made no provider call. Paid execution, uploads and deletion were not tested.
+
+After reconnecting, check the agent audience again. A reconnect request without an audience selected the default of all agents in the test instance. Save the intended agents under Permissions and review any quarantined actions. Catalog refresh retained that selection and the 14 approval requirements.
+
+The audit showed the run, actor, decision and outcome. The connection, catalog, grant, activity and profile responses and server logs contained neither of the active OAuth token values checked. Revoking the test tokens at Soldy returned HTTP 200 and the old access token received HTTP 401. Removing the Paperclip grant left no active test grant. See [the verification matrix](https://github.com/paperclipai/paperclip/pull/25063) for the setup and limitations.
