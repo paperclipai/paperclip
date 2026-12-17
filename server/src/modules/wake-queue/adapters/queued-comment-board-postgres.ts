@@ -196,19 +196,33 @@ export async function readBoardQueuedComments(input: {
     wake,
     response,
   )).filter((comment) => !claimedByFirstTurn.has(comment.id));
-  const assignedAgent = input.issue.assigneeAgentId
-    ? await input.executor
-        .select({ adapterType: agents.adapterType })
-        .from(agents)
-        .where(
-          and(
-            eq(agents.id, input.issue.assigneeAgentId),
-            eq(agents.companyId, input.issue.companyId),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null)
-    : null;
+  const hasPersistedRuntimeMode =
+    queueState?.state === "queued"
+      ? queueState.queueRun?.runtimeMode != null
+      : queueState?.state === "deferred"
+        ? input.activeRun?.runtimeMode != null
+        : false;
+  // Skip the agents lookup when there is no live queue, the thread is a
+  // conversation (steering is always unsupported), or the run already carries
+  // a persisted runtimeMode that determines the protocol without an agent read.
+  const assignedAgent =
+    input.issue.assigneeAgentId &&
+    queueState !== null &&
+    comments.length > 0 &&
+    !input.issue.conversationAgentId &&
+    !hasPersistedRuntimeMode
+      ? await input.executor
+          .select({ adapterType: agents.adapterType })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, input.issue.assigneeAgentId),
+              eq(agents.companyId, input.issue.companyId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : null;
   const steering = decideQueuedCommentQueueSteering({
     state: queueState?.state ?? null,
     queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,

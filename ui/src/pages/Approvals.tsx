@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { describeError } from "../api/errors";
 import { useEffect, useState } from "react";
 import { useNavigate, useLocation } from "@/lib/router";
@@ -111,7 +112,7 @@ export function Approvals() {
               { value: "pending", label: <>Pending{pendingCount > 0 && (
                 <Badge variant="ghost" className={cn(
                   "ml-1.5 px-1.5 text-(length:--text-nano)",
-                  "bg-yellow-500/20 text-yellow-500"
+                  uiStyle("bg-yellow-500/20 text-yellow-500", "bg-warning-surface text-warning")
                 )}>
                   {pendingCount}
                 </Badge>

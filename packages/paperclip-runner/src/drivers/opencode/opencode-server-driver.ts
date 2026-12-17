@@ -1375,7 +1375,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     const turnId = this.#activeTurnId;
     if (turnId === null)
       throw new Error("OpenCode tool call is not bound to an active turn");
-    this.#emit(
+    const toolStartedAt = this.#emit(
       "item.started",
       {
         kind: "dynamicToolCall",
@@ -1514,7 +1514,7 @@ class OpenCodeHarnessSession implements HarnessSession {
           },
         },
         { turnId, itemId: call.callId },
-        stopped ? { toolStop: { source: "dispatch", receipt: stopped.receipt } } : undefined,
+        stopped ? { toolStop: { source: "dispatch", receipt: stopped.receipt } } : { toolStartedAt },
       );
       return response;
     } catch (error) {
@@ -2582,8 +2582,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     eventType: PrpEvent["eventType"],
     payload: Record<string, unknown>,
     refs: { turnId?: string; itemId?: string } = {},
-    options?: { bypassTerminalTurnGate?: boolean; toolStop?: OpenCodeToolStop },
-  ): void {
+    options?: { bypassTerminalTurnGate?: boolean; toolStop?: OpenCodeToolStop; toolStartedAt?: string },
+  ): string | undefined {
     if (
       !options?.bypassTerminalTurnGate &&
       eventType !== "harness.diagnostic" &&
@@ -2644,9 +2644,10 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (this.#activeTraceFrameId !== null) {
       this.#activeTraceEmittedEventIds.push(event.sourceEventId);
     }
-    this.#companyObservability?.observe(event, options?.toolStop);
+    this.#companyObservability?.observe(event, options?.toolStop, options?.toolStartedAt);
     this.#transcript.push(structuredClone(event));
     this.#events.push(event);
+    return event.emittedAt;
   }
 }
 

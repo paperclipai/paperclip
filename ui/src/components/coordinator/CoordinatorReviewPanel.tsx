@@ -15,6 +15,7 @@ import { ApprovalResolver } from "@/components/AttentionQueueRow";
 import { Button } from "@/components/ui/button";
 import { useQueryView } from "@/components/QueryView";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { isImageFilename } from "@/components/task-chat/task-chat-attachments";
 
 /** The document a card asks you to review, when it has one (a plan approval today). */
@@ -212,10 +213,11 @@ const attachmentUrl = (assetId: string) => `/api/attachments/${encodeURIComponen
 
 function AttachmentArtifact({ assetId, name }: { assetId: string; name: string }) {
   const [previewFailed, setPreviewFailed] = useState(false);
+  const rawUrl = attachmentUrl(assetId);
   return <>
     <h2 className="mb-4 text-lg font-medium">{name}</h2>
     {previewFailed ? <p className="text-sm text-muted-foreground">This file cannot be previewed. Open the original file below.</p>
-      : <img src={attachmentUrl(assetId)} alt={name} onError={() => setPreviewFailed(true)} className="w-full rounded-md border border-border bg-muted object-contain" />}
+      : <img src={withArtifactThumbnailSize(rawUrl, 512) ?? rawUrl} alt={name} loading="lazy" decoding="async" onError={() => setPreviewFailed(true)} className="w-full rounded-md border border-border bg-muted object-contain" />}
   </>;
 }
 
@@ -224,8 +226,11 @@ function ImagesArtifact({ item }: { item: AttentionItem }) {
   return <>
     <h2 className="mb-4 text-lg font-medium">Attachments</h2>
     <div className="space-y-3">
-      {images.map((image, index) => <img key={`${image.assetId}-${index}`} src={attentionImageUrl(image.assetId)} alt={image.alt ?? ""} loading="lazy"
-        className="w-full rounded-md border border-border bg-muted object-contain" />)}
+      {images.map((image, index) => {
+        const rawUrl = attentionImageUrl(image.assetId);
+        return <img key={`${image.assetId}-${index}`} src={withArtifactThumbnailSize(rawUrl, 512) ?? rawUrl} alt={image.alt ?? ""} loading="lazy" decoding="async"
+          className="w-full rounded-md border border-border bg-muted object-contain" />;
+      })}
     </div>
   </>;
 }

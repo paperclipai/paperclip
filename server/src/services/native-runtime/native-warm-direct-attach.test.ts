@@ -19,6 +19,7 @@ import {
   computeWarmPluginCredentialKey,
   createTransferableAssignedMcpHandle,
   executePaperclipNativeSession,
+  explainFastPathWarmSessionAttach,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
 
@@ -181,10 +182,21 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     });
   }
 
-  it("fails closed when refreshTools or toolRefreshOnResume is requested", () => {
+  it("fails closed on explicit refreshTools or assignment mismatch, while admitting harnesses with toolRefreshOnResume capability", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[0]);
     expect(canFastPathWarmSessionAttach({ ...fixture.input, refreshTools: true })).toBe(false);
-    expect(canFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBe(false);
+    expect(explainFastPathWarmSessionAttach({ ...fixture.input, refreshTools: true })).toBe("refresh_tools");
+    // `toolRefreshOnResume` is a harness capability flag (true for Codex/Claude), not a per-run refresh request.
+    expect(canFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBe(true);
+    expect(explainFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBeNull();
+    // Any actual MCP/assignment change still fails closed on assigned_mcp_key_mismatch.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...fixture.input,
+        toolRefreshOnResume: true,
+        currentAssignedMcpKey: "different-assignment-key",
+      }),
+    ).toBe("assigned_mcp_key_mismatch");
   });
 
   it("allows per-run MCP token rotation via rebind while failing closed when gateway URL, workMode, pinnedMcpDigest, or skills change", () => {
@@ -320,7 +332,7 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     expect(canFastPathWarmSessionAttach(fixture.input)).toBe(false);
   });
 
-  it("fails closed for non-plugin warm sessions that use managed AI credential home or writeback", () => {
+  it("admits non-plugin warm sessions when managed AI credential identity matches and fails closed on mismatch", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[1]); // codex
     const nonPluginBase = {
       ...fixture.input,
@@ -329,30 +341,40 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       currentRetainedPluginTaskOwner: undefined,
       currentPluginCredentialKey: undefined,
       currentTargetKind: "local" as const,
+      managedAiCredentialHome: "/tmp/codex-home",
+      managedAiAccountIdentity: "acct-1",
+      managedAiCredentialIdentity: "cred-gen-1",
+      hasManagedAiCredentialWriteback: true,
       warmAttachState: {
         ...fixture.input.warmAttachState,
         usesPluginTask: false,
         targetKind: "local" as const,
         managedAiCredentialHome: "/tmp/codex-home",
+        managedAiAccountIdentity: "acct-1",
+        managedAiCredentialIdentity: "cred-gen-1",
+        hasManagedAiCredentialWriteback: true,
+        hasAntigravityOrGrokOrCursorCloud: false,
       },
     };
     expect(canFastPathWarmSessionAttach(nonPluginBase)).toBe(true);
+    // Disposable per-run temp home paths may rotate across managed turns when writeback + stable identities match.
+    expect(canFastPathWarmSessionAttach({ ...nonPluginBase, managedAiCredentialHome: "/tmp/codex-home-turn-2" })).toBe(true);
+    // Without writeback, a changed credential home still fails closed.
     expect(
-      canFastPathWarmSessionAttach({
+      explainFastPathWarmSessionAttach({
         ...nonPluginBase,
-        managedAiCredentialHome: "/tmp/codex-home",
+        hasManagedAiCredentialWriteback: false,
+        managedAiCredentialHome: "/tmp/codex-home-2",
+        warmAttachState: { ...nonPluginBase.warmAttachState, hasManagedAiCredentialWriteback: false },
       }),
-    ).toBe(false);
-    expect(
-      canFastPathWarmSessionAttach({
-        ...nonPluginBase,
-        hasManagedAiCredentialWriteback: true,
-      }),
-    ).toBe(false);
+    ).toBe("managed_ai_credential_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, managedAiAccountIdentity: "acct-2" })).toBe("managed_ai_credential_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, managedAiCredentialIdentity: "cred-gen-2" })).toBe("managed_ai_credential_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, hasManagedAiCredentialWriteback: false })).toBe("managed_ai_credential_mismatch");
   });
 
-  it("fails closed for non-plugin-task remote sandboxes so per-run backup and attachment callbacks run in full setup", () => {
-    const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[3]); // opencode
+  it("admits non-plugin-task remote sandboxes with managed AI credentials when guards match and fails closed otherwise", () => {
+    const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[0]); // codex
     const directSandboxInput = {
       ...fixture.input,
       currentUsesPluginTask: false,
@@ -360,24 +382,64 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       currentRetainedPluginTaskOwner: undefined,
       currentPluginCredentialKey: undefined,
       currentRemoteCwd: "/workspace",
+      currentRemoteTransport: "sandbox" as const,
+      currentRemoteEnvironmentId: "env-sandbox-1",
+      currentRemoteProviderKey: "paperclip-sandbox",
+      currentRemoteLeaseId: "lease-sandbox-1",
+      currentRemoteProviderLeaseId: "provider-sandbox-1",
       requiresRemoteOpencodeArtifactStorage: false,
+      managedAiAccountIdentity: "acct-codie-1",
+      managedAiCredentialIdentity: "cred-codie-gen-1",
+      hasManagedAiCredentialWriteback: true,
       warmAttachState: {
         ...fixture.input.warmAttachState,
         usesPluginTask: false,
         remoteCwd: "/workspace",
+        remoteTransport: "sandbox" as const,
+        remoteEnvironmentId: "env-sandbox-1",
+        remoteProviderKey: "paperclip-sandbox",
+        remoteLeaseId: "lease-sandbox-1",
+        remoteProviderLeaseId: "provider-sandbox-1",
+        hasRemoteCheckpoint: true,
+        hasRemoteCredentialTarget: true,
+        hasAntigravityOrGrokOrCursorCloud: false,
+        managedAiAccountIdentity: "acct-codie-1",
+        managedAiCredentialIdentity: "cred-codie-gen-1",
+        hasManagedAiCredentialWriteback: true,
       },
     };
-    expect(canFastPathWarmSessionAttach(directSandboxInput)).toBe(false);
+    expect(canFastPathWarmSessionAttach(directSandboxInput)).toBe(true);
+    expect(explainFastPathWarmSessionAttach(directSandboxInput)).toBeNull();
+    expect(canFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteLeaseId: "lease-sandbox-2" })).toBe(true);
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteLeaseId: "lease-sandbox-2" })).toBeNull();
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasRemoteCheckpoint: false } })).toBe("remote_checkpoint_missing");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasRemoteCredentialTarget: false } })).toBe("remote_credential_target_missing");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, requiresRemoteOpencodeArtifactStorage: true })).toBe("remote_opencode_artifact_storage");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasAntigravityOrGrokOrCursorCloud: true } })).toBe("remote_antigravity_grok_or_cursor_cloud");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteCwd: "/other-workspace" })).toBe("remote_cwd_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteTransport: "ssh" })).toBe("remote_transport_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteEnvironmentId: "env-sandbox-2" })).toBe("remote_environment_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteProviderKey: "other-sandbox" })).toBe("remote_provider_key_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteProviderLeaseId: "provider-sandbox-2" })).toBe("remote_provider_lease_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteProviderLeaseId: undefined })).toBe("remote_provider_lease_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, remoteProviderLeaseId: undefined } })).toBe("remote_provider_lease_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteLeaseId: undefined })).toBe("remote_lease_mismatch");
     expect(
-      canFastPathWarmSessionAttach({
+      explainFastPathWarmSessionAttach({
         ...directSandboxInput,
-        currentTargetKind: "local",
-        warmAttachState: {
-          ...directSandboxInput.warmAttachState,
-          targetKind: "local",
-        },
+        currentRemoteLeaseId: undefined,
+        warmAttachState: { ...directSandboxInput.warmAttachState, remoteLeaseId: undefined },
       }),
-    ).toBe(true);
+    ).toBe("remote_lease_mismatch");
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...directSandboxInput,
+        currentRemoteLeaseId: "lease-sandbox-2",
+        currentRemoteProviderLeaseId: undefined,
+        warmAttachState: { ...directSandboxInput.warmAttachState, remoteProviderLeaseId: undefined },
+      }),
+    ).toBe("remote_lease_mismatch");
+    expect(canFastPathWarmSessionAttach({ ...directSandboxInput, currentTargetKind: "local", warmAttachState: { ...directSandboxInput.warmAttachState, targetKind: "local", hasRemoteCheckpoint: false, hasRemoteCredentialTarget: false } })).toBe(true);
   });
 });
 
@@ -638,6 +700,7 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
       useRunnerd: true,
       runnerIngressAuthorized: true,
       managedGitHub: true,
+      toolRefreshOnResume: true,
       managedAiAccountIdentity: "grant-google:user-1:secret-1:0",
       managedAiCredentialIdentity: "grant-google:user-1:gen-1",
     };
@@ -851,6 +914,7 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
       useRunnerd: true,
       runnerIngressAuthorized: true,
       managedGitHub: true,
+      toolRefreshOnResume: true,
       managedAiAccountIdentity: "grant-google:user-1:secret-1:0",
       managedAiCredentialIdentity: "grant-google:user-1:gen-1",
     };

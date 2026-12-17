@@ -1395,6 +1395,58 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     );
   });
 
+  const antigravity = { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon-medium" };
+  it.each([
+    { name: "Antigravity saved as warm", adapterConfig: { ...antigravity, lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: false },
+    { name: "Antigravity without a saved lifecycle", adapterConfig: antigravity, environmentMode: undefined, warmAdapters: undefined, warm: false },
+    { name: "Antigravity in an environment saved as warm", adapterConfig: antigravity, environmentMode: "warm", warmAdapters: undefined, warm: false },
+    { name: "Antigravity where the driver declares it", adapterConfig: { ...antigravity, lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: true },
+    { name: "OpenCode saved as warm", adapterConfig: { provider: "opencode", model: "openrouter/x/y", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: false },
+    { name: "Claude", adapterConfig: { provider: "acpx", acpxAgent: "claude", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
+    { name: "Codex", adapterConfig: { provider: "codex", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
+    { name: "Grok", adapterConfig: { provider: "acpx", acpxAgent: "grok", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: false },
+    { name: "Copilot where the driver declares it", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["copilot_runtime"], warm: true },
+  ])("resolves the plugin task lifecycle and any kept warm task for $name", async ({ adapterConfig, environmentMode, warmAdapters, warm }) => {
+    const pluginId = randomUUID(), pluginKey = "paperclip.test-driver-warm";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks",
+      ...(environmentMode ? { runnerLifecycleMode: environmentMode } : {}) } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1, ...(warmAdapters ? { warmAdapters } : {}),
+    }] });
+    const issueId = randomUUID(), keptRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Saved warm", status: "in_progress" });
+    await db.insert(heartbeatRuns).values({ id: keptRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" });
+    let acquisitions = 0;
+    const call = vi.fn(async (_plugin: string, method: string, params?: { providerLeaseId?: string }) => {
+      if (method === "environmentAcquireLease") return { providerLeaseId: `task-${++acquisitions}`, metadata: {} };
+      if (method === "environmentResumeLease") return { providerLeaseId: params!.providerLeaseId!, metadata: {} };
+      if (method === "environmentReleaseLease") return { providerLeaseId: params!.providerLeaseId!, state: "stopped" };
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentResumeLease"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const input = { companyId: seeded.companyId, selectedEnvironmentId: seeded.environment.id, localEnvironmentId: randomUUID(),
+      adapterType: "paperclip_runner", adapterConfig, managedAiCredentialIdentity: "account:generation", issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, executionWorkspaceSettings: null };
+    const policy = warm ? { mode: "warm", idleTimeoutMs: 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
+
+    // A run admitted as warm before the upgrade keeps its policy and leaves a kept warm task.
+    const kept = await orchestrator.acquireForRun({ ...input, heartbeatRunId: keptRunId, admittedLifecycleMode: "warm" });
+    expect(kept.lease.metadata?.runnerTaskLifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 300_000 });
+    await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, kept.lease.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, keptRunId));
+
+    const next = await orchestrator.acquireForRun({ ...input, heartbeatRunId: seeded.runId });
+    expect(next.lease.metadata?.runnerTaskLifecyclePolicy).toEqual(policy);
+    expect(call.mock.calls.map(([, method]) => method)).toEqual(warm
+      ? ["environmentAcquireLease", "environmentResumeLease"]
+      : ["environmentAcquireLease", "environmentReleaseLease", "environmentAcquireLease"]);
+    const [settled] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, kept.lease.id));
+    if (!warm) expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+  });
+
   it.each(["handoff", "fresh", "legacy resume"] as const)("preserves the portable task placement on a run retry (%s)", async mode => {
     const resumeSession = mode !== "fresh";
     const pluginId = randomUUID();
