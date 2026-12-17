@@ -834,6 +834,15 @@ function createRuntimeEventStep(
       return;
     }
     const cursorDelegation = trackCursorTaskSubagents?.(event) ?? null;
+    if (cursorDelegation) {
+      try {
+        validateAcpxRichEvent(cursorDelegation);
+        emit("runtime.rich_event", { ...cursorDelegation }, currentTurnId);
+      } catch {
+        // Display-only delegation projection must never fail the provider turn.
+      }
+      return;
+    }
     const sanitized = sanitizeRuntimeEvent(
       normalizeMessage(normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)))),
     );
@@ -854,14 +863,6 @@ function createRuntimeEventStep(
       : null;
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
     emit("runtime.event", sanitized, currentTurnId);
-    if (cursorDelegation) {
-      try {
-        validateAcpxRichEvent(cursorDelegation);
-        emit("runtime.rich_event", { ...cursorDelegation }, currentTurnId);
-      } catch {
-        // Display-only delegation projection must never fail the provider turn.
-      }
-    }
     if (lineage?.paperclipSubagent) {
       emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
     }
