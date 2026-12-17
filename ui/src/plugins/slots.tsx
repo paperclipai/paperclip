@@ -766,25 +766,47 @@ function PluginWebComponentMount({
   tagName,
   slot,
   context,
+  componentProps,
   className,
 }: {
   tagName: string;
   slot: ResolvedPluginSlot;
   context: PluginSlotContext;
+  componentProps?: Record<string, unknown>;
   className?: string;
 }) {
   const ref = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!ref.current) return;
-    // Bridge manifest slot/context metadata onto the custom element instance.
+    // Bridge manifest slot/context metadata and host-specific props onto the custom element instance.
     const el = ref.current as HTMLElement & {
       pluginSlot?: ResolvedPluginSlot;
       pluginContext?: PluginSlotContext;
+      pluginComponentProps?: Record<string, unknown>;
+      [key: string]: unknown;
     };
     el.pluginSlot = slot;
     el.pluginContext = context;
-  }, [context, slot]);
+    el.pluginComponentProps = componentProps;
+    if (componentProps) {
+      for (const [key, value] of Object.entries(componentProps)) {
+        if (
+          key === "slot"
+          || key === "context"
+          || key === "pluginSlot"
+          || key === "pluginContext"
+          || key === "pluginComponentProps"
+          || key === "__proto__"
+          || key === "constructor"
+          || key === "prototype"
+        ) {
+          continue;
+        }
+        el[key] = value;
+      }
+    }
+  }, [componentProps, context, slot]);
 
   return createElement(tagName, { ref, className });
 }
@@ -798,6 +820,8 @@ type PluginSlotMountProps = {
   componentProps?: Record<string, unknown>;
   /** Preserve required host navigation if an optional component is unavailable. */
   fallback?: ReactNode;
+  /** Restrict mounting to React components (e.g., slots whose props include React render helpers). */
+  reactOnly?: boolean;
 };
 
 /**
@@ -837,6 +861,7 @@ export function PluginSlotMount({
   missingBehavior = "hidden",
   componentProps,
   fallback,
+  reactOnly = false,
 }: PluginSlotMountProps) {
   usePluginRegistrySubscription();
   const [, forceRerender] = useState(0);
@@ -880,14 +905,22 @@ export function PluginSlotMount({
     );
   }
 
-  if (componentProps && fallback !== undefined) return fallback;
+  if (reactOnly) {
+    return fallback !== undefined ? fallback : null;
+  }
 
   return (
-    <PluginSlotErrorBoundary slot={slot} className={className}>
+    <PluginSlotErrorBoundary
+      key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+      slot={slot}
+      className={className}
+      fallback={fallback}
+    >
       <PluginWebComponentMount
         tagName={component.tagName}
         slot={slot}
         context={context}
+        componentProps={componentProps}
         className={className}
       />
     </PluginSlotErrorBoundary>
