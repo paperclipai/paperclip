@@ -108,6 +108,7 @@ export const executionWorkspacesApi = {
       status?: string;
       reuseEligible?: boolean;
     },
+    options?: RequestOptions,
   ) => {
     const params = new URLSearchParams();
     if (filters?.projectId) params.set("projectId", filters.projectId);
@@ -116,7 +117,10 @@ export const executionWorkspacesApi = {
     if (filters?.status) params.set("status", filters.status);
     if (filters?.reuseEligible) params.set("reuseEligible", "true");
     const qs = params.toString();
-    return api.get<ExecutionWorkspace[]>(`/companies/${companyId}/execution-workspaces${qs ? `?${qs}` : ""}`);
+    const path = `/companies/${companyId}/execution-workspaces${qs ? `?${qs}` : ""}`;
+    return options
+      ? api.get<ExecutionWorkspace[]>(path, options)
+      : api.get<ExecutionWorkspace[]>(path);
   },
   get: (id: string) => api.get<ExecutionWorkspace>(`/execution-workspaces/${id}`),
   getCloseReadiness: (id: string) =>

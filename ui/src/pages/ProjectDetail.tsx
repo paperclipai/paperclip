@@ -302,6 +302,7 @@ function projectIssuesQueryOptions(
     queryFn: ({ signal }: { signal?: AbortSignal }) =>
       issuesApi.listAll(companyId!, { projectId: projectId!, includeRoutineExecutions: true, includeAgentCreatedTasks }, { signal }),
     staleTime: PROJECT_ISSUES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   };
 }
 
@@ -413,8 +414,9 @@ export function ProjectDetail() {
     queryKey: resolvedProjectId && resolvedCompanyId
       ? (needsFullWorkspaceSummaries ? queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }) : ([...queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }), "summary"] as const))
       : ["execution-workspaces", "__workspace-tab__", "disabled"],
-    queryFn: () => (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(resolvedCompanyId!, { projectId: resolvedProjectId! }),
-    staleTime: needsFullWorkspaceSummaries ? 0 : 30_000,
+    queryFn: ({ signal }) => (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(resolvedCompanyId!, { projectId: resolvedProjectId! }, { signal }),
+    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe)),
   });
   const {
