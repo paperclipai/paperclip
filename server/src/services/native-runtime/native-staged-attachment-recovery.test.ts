@@ -277,6 +277,33 @@ describe("resolveNativeStagedAttachmentRecovery", () => {
       currentFingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
       expectResolved: false,
     },
+    {
+      label: "v22(true) source + locked v22(true) current run survives mid-run disable",
+      sourceCodeMode: true,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      expectResolved: true,
+    },
+    {
+      label: "v22(false) source + locked v22(false) current run survives mid-run enable",
+      sourceCodeMode: false,
+      currentCodeMode: true,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: true,
+    },
+    {
+      label: "v22(true) source + locked v22(false) current run rejects",
+      sourceCodeMode: true,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: false,
+    },
   ] as ReadonlyArray<{
     label: string;
     sourceCodeMode: boolean;

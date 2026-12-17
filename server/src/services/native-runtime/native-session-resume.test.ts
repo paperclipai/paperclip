@@ -94,6 +94,7 @@ import {
   nativeSessionProviderEvidence,
   prepareNativeSessionBootstrapPersistence,
   rebindNativeSessionCheckpoint,
+  resolveValidLockedToolContractFingerprint,
   selectNativeSessionResumeRun,
 } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -2577,6 +2578,44 @@ describe("rebindNativeSessionCheckpoint", () => {
         lockedCurrentToolContractFingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
       }),
     ).toBeNull();
+
+    // Locked v22 runs retain their admitted v22 contract across mid-run enableCodeMode toggles,
+    // while unrecognized or foreign-provider fingerprints are rejected.
+    const remoteV22True = nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true });
+    const remoteV22False = nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false });
+    const remoteOpenCodeTrue = nativeToolContractFingerprintForTarget("remote", "opencode", { codeModeEnabled: true });
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: remoteV22True }),
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: remoteV22True,
+      }),
+    ).not.toBeNull();
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: remoteV22False }),
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: true,
+        lockedCurrentToolContractFingerprint: remoteV22False,
+      }),
+    ).not.toBeNull();
+    expect(
+      resolveValidLockedToolContractFingerprint({
+        executionTargetKind: "remote",
+        providerKind: "codex",
+        lockedFingerprint: remoteOpenCodeTrue,
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveValidLockedToolContractFingerprint({
+        executionTargetKind: "remote",
+        providerKind: "codex",
+        lockedFingerprint: "sha256:" + "0".repeat(64),
+      }),
+    ).toBeUndefined();
   });
 
   it("rotates a carried session id when no checkpoint source exists", () => {

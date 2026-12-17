@@ -180,6 +180,35 @@ export const LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT =
 export const LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT =
   legacyV21CodexToolContractFingerprintForTarget("remote");
 
+/**
+ * Returns `lockedFingerprint` when it is one of the server's valid native
+ * tool-contract fingerprints for `(executionTargetKind, providerKind)` — either
+ * `v22` (`codeModeEnabled: false | true`) or, for Codex, the previous-release
+ * `v21` contract. Rejects unrecognized, foreign-target, or foreign-provider
+ * fingerprints by returning `undefined`.
+ */
+export function resolveValidLockedToolContractFingerprint(input: {
+  executionTargetKind: NativeToolExecutionTargetKind;
+  providerKind: NativeExecutionInput["provider"]["kind"];
+  lockedFingerprint: unknown;
+}): string | undefined {
+  if (typeof input.lockedFingerprint !== "string" || input.lockedFingerprint.length === 0) {
+    return undefined;
+  }
+  const allowed = new Set<string>([
+    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+      codeModeEnabled: false,
+    }),
+    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+      codeModeEnabled: true,
+    }),
+  ]);
+  if (input.providerKind === "codex") {
+    allowed.add(legacyV21CodexToolContractFingerprintForTarget(input.executionTargetKind));
+  }
+  return allowed.has(input.lockedFingerprint) ? input.lockedFingerprint : undefined;
+}
+
 /** The runner proved that this run's saved provider session cannot be
  * restored by the current runner build. Its checkpoint is not resumable. */
 export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompatible";
@@ -798,16 +827,17 @@ export function rebindNativeSessionCheckpoint(input: {
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
   if (isNativeProviderStateUnsaved(previousProfile)) return null;
   const executionTargetKind = input.executionTargetKind ?? "local";
-  const legacyV21Fingerprint = legacyV21CodexToolContractFingerprintForTarget(executionTargetKind);
   const expectedToolContractFingerprint =
-    input.currentExecution.provider.kind === "codex" &&
-    input.lockedCurrentToolContractFingerprint === legacyV21Fingerprint
-      ? legacyV21Fingerprint
-      : nativeToolContractFingerprintForTarget(
-          executionTargetKind,
-          input.currentExecution.provider.kind,
-          { codeModeEnabled: input.codeModeEnabled === true },
-        );
+    resolveValidLockedToolContractFingerprint({
+      executionTargetKind,
+      providerKind: input.currentExecution.provider.kind,
+      lockedFingerprint: input.lockedCurrentToolContractFingerprint,
+    }) ??
+    nativeToolContractFingerprintForTarget(
+      executionTargetKind,
+      input.currentExecution.provider.kind,
+      { codeModeEnabled: input.codeModeEnabled === true },
+    );
   if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
     return null;
   }

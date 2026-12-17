@@ -355,12 +355,12 @@ import {
 } from "./native-runner-file-handoff.js";
 import {
   LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
-  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
   NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
   NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   nativeRuntimeContextsMatch,
   nativeRuntimeContractForProvider,
   nativeToolContractFingerprintForTarget,
+  resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
 } from "./native-session-resume.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
@@ -8549,7 +8549,7 @@ check: NativeStagedAttachmentCheck = "restart_proof"): Promise<NativeStagedAttac
       toolRefreshOnResume,
       codeModeEnabled,
       recordedPreviousToolContractFingerprint: recordedToolContractFingerprintFromProfile(previousProfile),
-      recordedCurrentToolContractFingerprint: lockedLegacyV21RemoteToolContractFingerprint(currentProfile, execution.provider.kind),
+      recordedCurrentToolContractFingerprint: lockedValidRemoteToolContractFingerprint(currentProfile, execution.provider.kind),
     }),
   });
   if (!verified) return deny(["recovery_unresolved"]);
@@ -8657,18 +8657,18 @@ function recordedToolContractFingerprintFromProfile(profile: unknown): string | 
   return typeof fingerprint === "string" && fingerprint.length > 0 ? fingerprint : undefined;
 }
 
-function lockedLegacyV21RemoteToolContractFingerprint(
+function lockedValidRemoteToolContractFingerprint(
   fingerprintOrProfile: unknown,
   providerKind: NativeExecutionInput["provider"]["kind"],
 ): string | undefined {
-  if (providerKind !== "codex") return undefined;
-  const fingerprint =
-    typeof fingerprintOrProfile === "string"
-      ? fingerprintOrProfile
-      : recordedToolContractFingerprintFromProfile(fingerprintOrProfile);
-  return fingerprint === LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT
-    ? LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT
-    : undefined;
+  return resolveValidLockedToolContractFingerprint({
+    executionTargetKind: "remote",
+    providerKind,
+    lockedFingerprint:
+      typeof fingerprintOrProfile === "string"
+        ? fingerprintOrProfile
+        : recordedToolContractFingerprintFromProfile(fingerprintOrProfile),
+  });
 }
 
 type NativeSessionConfigDigestOptions = {
@@ -19766,7 +19766,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 toolRefreshOnResume: stagedRecovery.toolRefreshOnResume,
                 codeModeEnabled,
                 recordedPreviousToolContractFingerprint,
-                recordedCurrentToolContractFingerprint: lockedLegacyV21RemoteToolContractFingerprint(
+                recordedCurrentToolContractFingerprint: lockedValidRemoteToolContractFingerprint(
                   stagedRecovery.currentToolContractFingerprint,
                   input.execution.provider.kind,
                 ),
