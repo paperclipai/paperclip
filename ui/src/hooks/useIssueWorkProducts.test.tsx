@@ -261,7 +261,6 @@ it("switches from identifier key to canonical UUID key when issues.detail resolv
     return null;
   }
 
-  // Cold cache: first render falls back to identifier key.
   await act(async () => {
     root.render(<QueryClientProvider client={client}><LateAliasHarness /></QueryClientProvider>);
   });
@@ -269,7 +268,6 @@ it("switches from identifier key to canonical UUID key when issues.detail resolv
   expect(fetchedPaths).toHaveLength(1);
   expect(fetchedPaths[0]).toContain(identifier);
 
-  // Once detail resolves and canonical UUID cache is seeded, rerendering with identifier switches to the UUID key without another fetch.
   client.setQueryData(queryKeys.issues.detail(identifier), { id: canonicalUuid, identifier });
   client.setQueryData(queryKeys.issues.workProducts(canonicalUuid), [product("art-canonical", { type: "artifact" })]);
   await act(async () => {

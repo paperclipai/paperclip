@@ -620,8 +620,6 @@ export function issueTreeControlService(db: Db) {
     companyId: string,
     issueId: string,
   ): Promise<ActiveIssueTreePauseHoldGate | null> {
-    // Tie-break on the same root (`created_at desc, id desc`) preserves the prior
-    // `new Map(activePauseHolds)` last-write-wins behavior over `created_at asc, id asc`.
     const result = await db.execute<{
       holdId: string;
       rootIssueId: string;
@@ -630,6 +628,13 @@ export function issueTreeControlService(db: Db) {
     }>(sql`
       with recursive chain(id, depth, path) as (
         select ${issueId}::uuid, 1, array[${issueId}::uuid]
+        where exists (
+          select 1
+          from issue_tree_holds hold
+          where hold.company_id = ${companyId}::uuid
+            and hold.status = 'active'
+            and hold.mode = 'pause'
+        )
         union all
         select parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
         from chain

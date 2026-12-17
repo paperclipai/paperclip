@@ -89,6 +89,13 @@ describePostgres("issue tree-control state performance and semantics", () => {
     const mid = chain[3]!;
     const leaf = chain[5]!;
 
+    const noHoldWalk = await captureClientQueries(db, () =>
+      treeSvc.getActivePauseHoldGate(companyId, leaf.id),
+    );
+    expect(noHoldWalk.queries).toHaveLength(1);
+    expect(noHoldWalk.queries[0]!.query.toLowerCase()).toContain("where exists");
+    expect(noHoldWalk.result).toBeNull();
+
     const rootHold = await treeSvc.createHold(companyId, root.id, {
       mode: "pause",
       reason: "root pause",
@@ -110,7 +117,6 @@ describePostgres("issue tree-control state performance and semantics", () => {
       releasePolicy: { strategy: "manual" },
     });
 
-    // Adding a closer pause hold on `mid` must win over `root` (nearest-ancestor precedence).
     const midHold = await treeSvc.createHold(companyId, mid.id, {
       mode: "pause",
       reason: "mid pause",
@@ -136,7 +142,6 @@ describePostgres("issue tree-control state performance and semantics", () => {
       isRoot: true,
     });
 
-    // Overlapping pause holds on the same root select the newest hold (matching prior Map last-write-wins semantics).
     const newerMidHold = await treeSvc.createHold(companyId, mid.id, {
       mode: "pause",
       reason: "newer mid pause",
@@ -165,7 +170,6 @@ describePostgres("issue tree-control state performance and semantics", () => {
     expect(cycleRes.queries).toHaveLength(1);
     expect(cycleRes.result).toBeNull();
 
-    // Cross-company hold must never leak.
     const otherRoot = await createIssue(otherCompanyId, { title: "Other root" });
     await treeSvc.createHold(otherCompanyId, otherRoot.id, {
       mode: "pause",
@@ -174,8 +178,6 @@ describePostgres("issue tree-control state performance and semantics", () => {
     });
     expect(await treeSvc.getActivePauseHoldGate(companyId, otherRoot.id)).toBeNull();
 
-    // Depth cap: 101-node chain (depth 1..101). Hold on node[0]:
-    // node[99] is at depth 100 (included), node[100] is at depth 101 (excluded by cap).
     let prevId: string | null = null;
     const nodes: string[] = [];
     for (let i = 0; i < 101; i++) {
@@ -221,7 +223,6 @@ describePostgres("issue tree-control state performance and semantics", () => {
       isInstanceAdmin: true,
     });
 
-    // Lookup by identifier (case-insensitive) must not cast to uuid or hydrate labels.
     const byIdentifier = await captureClientQueries(db, () =>
       request(app).get(`/api/issues/${prefix.toLowerCase()}-2/tree-control/state`),
     );
@@ -236,16 +237,13 @@ describePostgres("issue tree-control state performance and semantics", () => {
       byIdentifier.queries.some((q) => q.query.toLowerCase().includes("issue_labels")),
     ).toBe(false);
 
-    // Lookup by canonical UUID works identically.
     const byUuid = await request(app).get(`/api/issues/${child.id}/tree-control/state`);
     expect(byUuid.status).toBe(200);
     expect(byUuid.body.activePauseHold?.holdId).toBe(hold.hold.id);
 
-    // Invalid non-UUID ref returns 404 cleanly (no 500 uuid cast error).
     const invalidRef = await request(app).get("/api/issues/not-a-valid-ref-!!!/tree-control/state");
     expect(invalidRef.status).toBe(404);
 
-    // Cross-company actor receives 404.
     const foreignApp = createApp({
       type: "board",
       userId: "u-2",

@@ -211,8 +211,6 @@ describe("heartbeat run state module", () => {
       ) => Promise<Record<string, unknown> | null>
     )(agent.id, { preloadedAgent: agent });
 
-    // All 3 queries (runtime state, latest task session, accounting totals) must start before any resolves,
-    // and agents table must not be queried at all.
     expect(select).toHaveBeenCalledTimes(2);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(deferreds).toHaveLength(3);
@@ -581,15 +579,15 @@ describePostgres("heartbeat run state database wiring", () => {
       sessionDisplayId: "our-session", sessionParams: { sessionId: "our-session", cwd: "/saved-workspace" },
     });
     expect(await state.resolveSessionBeforeForWakeup(agent, issue.id)).toBe("our-session");
-    const withoutPreload = await state.getRuntimeStateWithSessions(agent.id);
-    expect(withoutPreload).toMatchObject({
-      companyId, sessionDisplayId: "our-session", sessionParamsJson: { sessionId: "our-session" },
-    });
-    const withPreload = await captureClientQueries(db, () =>
+    const preloadedFresh = await captureClientQueries(db, () =>
       state.getRuntimeStateWithSessions(agent.id, { preloadedAgent: agent }),
     );
-    expect(withPreload.result).toEqual(withoutPreload);
-    expect(withPreload.queries.some((q) => q.query.toLowerCase().includes('from "agents"'))).toBe(false);
+    expect(preloadedFresh.result).toMatchObject({
+      companyId, sessionDisplayId: "our-session", sessionParamsJson: { sessionId: "our-session" },
+    });
+    expect(preloadedFresh.queries.some((q) => q.query.toLowerCase().includes('from "agents"'))).toBe(false);
+    const withoutPreload = await state.getRuntimeStateWithSessions(agent.id);
+    expect(withoutPreload).toEqual(preloadedFresh.result);
     expect(await state.getRuntimeStateWithSessions(randomUUID(), { preloadedAgent: agent })).toBeNull();
     expect((await state.listRuns(companyId)).map((row) => row.id)).toEqual([run.id]);
   });

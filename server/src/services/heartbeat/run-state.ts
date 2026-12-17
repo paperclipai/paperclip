@@ -1525,6 +1525,21 @@ export function createHeartbeatRunState(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
+  async function readLatestTaskSession(companyId: string, agentId: string) {
+    return db
+      .select()
+      .from(agentTaskSessions)
+      .where(
+        and(
+          eq(agentTaskSessions.companyId, companyId),
+          eq(agentTaskSessions.agentId, agentId),
+        ),
+      )
+      .orderBy(desc(agentTaskSessions.updatedAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+  }
+
   async function getLatestAgentConfigRevision(
     companyId: string,
     agentId: string,
@@ -2394,46 +2409,32 @@ export function createHeartbeatRunState(db: Db) {
         opts?.preloadedAgent && opts.preloadedAgent.id === agentId
           ? opts.preloadedAgent
           : null;
-      const readLatestTaskSession = (companyId: string, id: string) =>
-        db
-          .select()
-          .from(agentTaskSessions)
-          .where(
-            and(
-              eq(agentTaskSessions.companyId, companyId),
-              eq(agentTaskSessions.agentId, id),
-            ),
-          )
-          .orderBy(desc(agentTaskSessions.updatedAt))
-          .limit(1)
-          .then((rows) => rows[0] ?? null);
+      let ensured: typeof agentRuntimeState.$inferSelect;
+      let latestTaskSession: typeof agentTaskSessions.$inferSelect | null;
+      let accountingTotals: Awaited<ReturnType<typeof readRuntimeAccountingTotals>>;
 
       if (preloadedAgent) {
-        const [state, latestTaskSession, accountingTotals] = await Promise.all([
+        const [state, session, totals] = await Promise.all([
           getRuntimeState(agentId),
           readLatestTaskSession(preloadedAgent.companyId, preloadedAgent.id),
           readRuntimeAccountingTotals(db, preloadedAgent.companyId, agentId),
         ]);
-        const ensured = state ?? (await ensureRuntimeState(preloadedAgent));
-        return {
-          ...ensured,
-          ...accountingTotals,
-          sessionDisplayId:
-            latestTaskSession?.sessionDisplayId ?? ensured.sessionId,
-          sessionParamsJson: latestTaskSession?.sessionParamsJson ?? null,
-        };
+        ensured = state ?? (await ensureRuntimeState(preloadedAgent));
+        latestTaskSession = session;
+        accountingTotals = totals;
+      } else {
+        const [state, agent] = await Promise.all([
+          getRuntimeState(agentId),
+          getAgent(agentId),
+        ]);
+        if (!agent) return null;
+        [ensured, latestTaskSession, accountingTotals] = await Promise.all([
+          state ? Promise.resolve(state) : ensureRuntimeState(agent),
+          readLatestTaskSession(agent.companyId, agent.id),
+          readRuntimeAccountingTotals(db, agent.companyId, agentId),
+        ]);
       }
 
-      const [state, agent] = await Promise.all([
-        getRuntimeState(agentId),
-        getAgent(agentId),
-      ]);
-      if (!agent) return null;
-      const [ensured, latestTaskSession, accountingTotals] = await Promise.all([
-        state ? Promise.resolve(state) : ensureRuntimeState(agent),
-        readLatestTaskSession(agent.companyId, agent.id),
-        readRuntimeAccountingTotals(db, agent.companyId, agentId),
-      ]);
       return {
         ...ensured,
         ...accountingTotals,
