@@ -461,4 +461,23 @@ describe("LogViewer persisted log polling", () => {
     await renderViewer(<div />);
     expect(capturedSignal?.aborted).toBe(true);
   });
+
+  it("does not nest React Query retries inside fetchCachedTerminalRunRead when QueryClient has retries enabled", async () => {
+    const retryingClient = new QueryClient({
+      defaultOptions: { queries: { retry: 3, retryDelay: 0 } },
+    });
+    client = retryingClient;
+
+    readLogMock.mockRejectedValue(new ApiError("Service unavailable", 503, { error: "Service unavailable" }));
+
+    await renderViewer(
+      <LogViewer
+        run={makeRun({ id: "run-term-no-nested-retry", status: "succeeded", logRef: "runs/run-term-no-nested-retry.ndjson", logBytes: 1024 })}
+        adapterType="process"
+      />,
+    );
+
+    // First attempt from useResilientFetch should invoke heartbeatsApi.log only once (not 4x via nested QueryClient retries).
+    expect(readLogMock).toHaveBeenCalledTimes(1);
+  });
 });

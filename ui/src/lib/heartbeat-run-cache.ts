@@ -1,5 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 
+export const TERMINAL_RUN_READ_GC_TIME_MS = 10 * 60_000;
+
 const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
   "succeeded",
   "failed",
@@ -28,6 +30,32 @@ export function runLogPageQueryKey(
   limitBytes: number,
 ) {
   return ["run-log-page", runId, logRef ?? null, logBytes ?? null, offset, limitBytes] as const;
+}
+
+export async function fetchCachedTerminalRunRead<T>(
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+  signal: AbortSignal,
+  read: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (signal.aborted) {
+    throw new DOMException("History read cancelled", "AbortError");
+  }
+  const onAbort = () => {
+    void queryClient.cancelQueries({ queryKey, exact: true });
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await queryClient.fetchQuery({
+      queryKey,
+      queryFn: ({ signal: querySignal }) => read(querySignal),
+      staleTime: Infinity,
+      gcTime: TERMINAL_RUN_READ_GC_TIME_MS,
+      retry: false,
+    });
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 const liveObservedRunsByClient = new WeakMap<QueryClient, Set<string>>();
