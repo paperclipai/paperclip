@@ -3,8 +3,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ANTIGRAVITY_API_KEY_DEFAULT_MODEL } from "@paperclipai/shared";
-import { AgentBasicsDialog } from "./AgentBasicsDialog";
+import { AI_CONNECTION_CAPABILITIES, AI_PROVIDERS, ANTIGRAVITY_API_KEY_DEFAULT_MODEL } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
+import { AgentBasicsDialog, isCoreProviderAdapter } from "./AgentBasicsDialog";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -53,6 +54,7 @@ vi.mock("@/api/agents", () => ({
     testEnvironment: mocks.testEnvironment,
     adapterModels: mocks.adapterModels,
     getAdapterAuthSignal: mocks.authSignal,
+    getClaudeOAuthTokenStatus: async () => null,
     getActiveAdapterAuthLoginSession: vi.fn().mockRejectedValue({ status: 404 }),
     getActiveClaudeSetupTokenLoginSession: vi.fn().mockRejectedValue({ status: 404 }),
   },
@@ -84,15 +86,8 @@ vi.mock("@/api/ai-connections", () => ({
   },
 }));
 vi.mock("@/api/health", () => ({ healthApi: { get: mocks.healthGet } }));
-vi.mock("../onboarding/SavedProviderKeySelect", () => ({
-  SavedProviderKeySelect: () => null,
-  useSavedProviderKeys: () => ({
-    options: [],
-    subscriptions: [],
-    loading: false,
-    error: false,
-    storedLogin: { data: undefined, isPending: false, isError: false, isFetching: false },
-  }),
+vi.mock("@/api/secrets", () => ({
+  secretsApi: { list: async () => [], listMyUserSecrets: async () => [] },
 }));
 
 let root: Root;
@@ -116,6 +111,8 @@ function findButton(label: string) {
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listAdapters.mockResolvedValue([
+    { type: "grok_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
+    { type: "codex_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     { type: "claude_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     { type: "opencode_local", loaded: true, disabled: false, supportedRunners: ["legacy"] },
     {
@@ -329,6 +326,63 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
         }),
       }),
     );
+  });
+
+  const subscriptionCases = AI_PROVIDERS.flatMap((provider) =>
+    (AI_CONNECTION_CAPABILITIES[provider].methods.subscription?.adapters ?? [])
+      .filter(isCoreProviderAdapter)
+      .map((adapterType) => ({ provider, adapterType })),
+  );
+
+  it.each(subscriptionCases)("reuses the default $provider subscription during setup", async ({ provider, adapterType }) => {
+    const draft = {
+      ...await mocks.getAgent("draft-saved"),
+      adapterType: adapterType === "antigravity_runtime" ? "paperclip_runner" : adapterType,
+    };
+    mocks.getAgent.mockResolvedValue({ ...draft, lifecycleState: "preparing" });
+    mocks.listAiConnections.mockResolvedValue({
+      currentUserId: "u1",
+      canManageConnections: true,
+      pluginProviders: [],
+      connections: [{
+        id: "connection-1", companyId: "company-1", grantId: "grant-1", name: "Default subscription",
+        provider, method: "subscription", status: "connected",
+        ownership: "personal", ownerUserId: "u1", isDefault: true,
+      }],
+    });
+    const client = makeClient();
+    const onComplete = vi.fn();
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentBasicsDialog
+            open
+            setupAgentId="draft-saved"
+            initialName="Nova"
+            initialAdapter={adapterType}
+            initialStep="connect"
+            onClose={() => {}}
+            onComplete={onComplete}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(false));
+    expect(document.querySelector("[data-login-card]")).toBeNull();
+    mocks.getAgent.mockResolvedValue({ ...draft, lifecycleState: "pausing" });
+    await client.refetchQueries({ queryKey: queryKeys.agents.detail(draft.id) });
+    await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(true));
+
+    mocks.getAgent.mockResolvedValue({ ...draft, lifecycleState: "preparing" });
+    await client.refetchQueries({ queryKey: queryKeys.agents.detail(draft.id) });
+    await vi.waitFor(() => expect(findButton("Use saved subscription")?.disabled).toBe(false));
+    flushSync(() => findButton("Use saved subscription")!.click());
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+    expect(mocks.hireAgent.mock.calls[0]![1].runtimeConfig.aiConnection).toMatchObject({
+      provider, method: "subscription", mode: "responsible_user",
+    });
+    expect(mocks.createAiConnection).not.toHaveBeenCalled();
   });
 
   it("preserves saved model, harness settings, and non-auth env vars when resuming a core-provider draft", async () => {
