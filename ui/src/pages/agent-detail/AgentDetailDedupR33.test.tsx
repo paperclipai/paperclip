@@ -297,9 +297,9 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
     expect(agentLifecycleRefetchInterval("cleaning_up")).toBe(2_000);
   });
 
-  it("refreshes slug-keyed AgentDetailPage plugin views when a live event invalidates only the UUID detail key", async () => {
+  it("refreshes slug-keyed AgentDetailPage plugin views by UUID when a live event invalidates only the UUID detail key (even if the rename changed urlKey)", async () => {
     const initial = makeAgent({ name: "Codie", urlKey: "codie" });
-    const renamed = makeAgent({ name: "Codie Renamed", urlKey: "codie" });
+    const renamed = makeAgent({ name: "Codie Renamed", urlKey: "codie-renamed" });
     mockAgentsApi.get
       .mockResolvedValueOnce(initial)
       .mockResolvedValueOnce(renamed);
@@ -340,13 +340,14 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain("Codie");
 
-    // Live event invalidates only the UUID detail key -> active slug query must refresh
+    // Live event invalidates only the UUID detail key -> refreshes by UUID (not stale slug)
     await act(async () => {
       await queryClient.invalidateQueries({ queryKey: ["agents", "detail", AGENT_ID] });
     });
     await flushReact();
 
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+    expect(mockAgentsApi.get).toHaveBeenLastCalledWith(AGENT_ID, COMPANY_ID);
     expect(container.textContent).toContain("Codie Renamed");
   });
 

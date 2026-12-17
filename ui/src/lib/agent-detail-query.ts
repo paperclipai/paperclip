@@ -137,14 +137,16 @@ function registerAgentSlugAlias(
     } finally {
       propagating = false;
     }
-    // Defer active slug refetch to a microtask so paired UUID+slug invalidations
+    // Defer active slug refresh to a microtask so paired UUID+slug invalidations
     // (which start a new slug fetch synchronously) are not duplicated, while
-    // UUID-only live-event invalidations refresh active slug-keyed views even if
-    // a slower pre-invalidation fetch was already in flight.
+    // UUID-only live-event invalidations refresh active slug-keyed views by UUID
+    // (avoiding 404s when an agent rename changes its slug) even if a slower
+    // pre-invalidation slug fetch was already in flight.
     queueMicrotask(() => {
       pendingUuidInvalidations.get(queryClient)?.delete(invalidatedRef);
       const pendingMap = getPendingSlugInvalidationMap(queryClient);
       const currentMap = inFlightAgentDetailFetches.get(queryClient);
+      const activeQueriesToSeed: Array<{ queryKey: readonly unknown[]; companyId: string | null }> = [];
       for (const slug of slugsToRefresh) {
         const preExisting = preExistingBySlug.get(slug);
         let hasNewFetch = false;
@@ -162,19 +164,42 @@ function registerAgentSlugAlias(
           queryKey: queryKeys.agents.detail(slug),
           type: "active",
         });
-        if (!matching.some((query) => query.state.isInvalidated)) continue;
-        pendingMap.set(slug, generation);
-        try {
-          void queryClient.refetchQueries(
-            { queryKey: queryKeys.agents.detail(slug), type: "active" },
-            { cancelRefetch: true },
-          );
-        } finally {
-          if (pendingMap.get(slug) === generation) {
-            pendingMap.delete(slug);
+        const invalidatedActive = matching.filter((query) => query.state.isInvalidated);
+        if (invalidatedActive.length === 0) continue;
+        void queryClient.cancelQueries({ queryKey: queryKeys.agents.detail(slug), type: "active" });
+        // Evict stale pre-invalidation slug promises from inFlightMap so the fresh UUID
+        // refresh does not coalesce onto them and their late resolution cannot overwrite cache.
+        if (currentMap && preExisting) {
+          for (const [k, promise] of [...currentMap.entries()]) {
+            if (preExisting.has(promise)) currentMap.delete(k);
           }
         }
+        for (const query of invalidatedActive) {
+          const keyCompanyId = typeof query.queryKey[3] === "string" ? query.queryKey[3] : known.companyId;
+          activeQueriesToSeed.push({ queryKey: query.queryKey, companyId: keyCompanyId ?? null });
+        }
       }
+      if (activeQueriesToSeed.length === 0) return;
+      const targetCompanyId = activeQueriesToSeed[0]!.companyId ?? known.companyId;
+      pendingMap.set(invalidatedRef, generation);
+      let refreshPromise: Promise<AgentDetail>;
+      try {
+        refreshPromise = fetchAgentDetailWithAliases(queryClient, invalidatedRef, targetCompanyId);
+      } finally {
+        if (pendingMap.get(invalidatedRef) === generation) {
+          pendingMap.delete(invalidatedRef);
+        }
+      }
+      void refreshPromise.then(
+        (data) => {
+          for (const entry of activeQueriesToSeed) {
+            queryClient.setQueryData(entry.queryKey, data);
+          }
+        },
+        () => {
+          // Swallow unhandled rejection; active observers handle errors if they refetch directly.
+        },
+      );
     });
   });
 }
@@ -301,6 +326,15 @@ function findSameGenerationLifecycleFetch(
 ): Promise<AgentDetail> | undefined {
   const lifecycleMap = inFlightLifecycleFetches.get(queryClient);
   if (!lifecycleMap || lifecycleMap.size === 0) return undefined;
+  const directCandidates = companyId
+    ? [inFlightKey(agentRef, companyId), inFlightKey(agentRef, null)]
+    : [inFlightKey(agentRef, null)];
+  for (const candidateKey of directCandidates) {
+    const pending = lifecycleMap.get(candidateKey);
+    if (pending && pending.generation === generation) {
+      return pending.promise;
+    }
+  }
   const aliasMap = agentSlugAliases.get(queryClient);
   if (!aliasMap) return undefined;
   for (const [knownId, entry] of aliasMap.entries()) {
