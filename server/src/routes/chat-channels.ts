@@ -39,6 +39,7 @@ import {
   type ChatChannelService,
   type ChatChannelServiceOptions,
 } from "../services/chat-channels.js";
+import { getExternalChannelBindingWithEndpointAuth } from "../services/chat-channel-binding.js";
 import { accessService } from "../services/access.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recordChatWebhookStage } from "../services/chat-webhook-diagnostics.js";
@@ -102,6 +103,7 @@ async function assertEndpointAccess(
 export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "chat");
+  const hasInjectedService = options.service !== undefined;
   const service = options.service ?? chatChannelService(db, options);
   const access = accessService(db);
   const github = githubChatManagementService(db, options.fetch);
@@ -747,23 +749,45 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (issueId !== issueId.trim() || !isUuidLike(issueId)) {
       throw badRequest("Task ID must be a UUID");
     }
-    const binding = await service.getIssueBinding(issueId);
-    if (binding) {
+    const resourceContext = connectionRequestContext(req)!.resource;
+    if (hasInjectedService) {
+      const binding = await service.getIssueBinding(issueId);
+      if (binding) {
+        const endpoint = await getAccessibleResource(
+          req,
+          res,
+          service.get(binding.endpointId).catch((error) => {
+            if (error instanceof HttpError && error.status === 404) return null;
+            throw error;
+          }),
+          "Issue not found",
+        );
+        if (!endpoint) return;
+        await connectionManagementService(db).authorize(req.actor, "connections:read", {
+          ...resourceContext, connectionId: endpoint.connectionId, targetAgentId: endpoint.assignedAgentId,
+        }, { mutation: false });
+      }
+      res.json(binding);
+      return;
+    }
+    const resolved = await getExternalChannelBindingWithEndpointAuth(
+      db,
+      issueId,
+      resourceContext.companyId || undefined,
+    );
+    if (resolved) {
       const endpoint = await getAccessibleResource(
         req,
         res,
-        service.get(binding.endpointId).catch((error) => {
-          if (error instanceof HttpError && error.status === 404) return null;
-          throw error;
-        }),
+        Promise.resolve(resolved.endpoint),
         "Issue not found",
       );
       if (!endpoint) return;
       await connectionManagementService(db).authorize(req.actor, "connections:read", {
-        ...connectionRequestContext(req)!.resource, connectionId: endpoint.connectionId, targetAgentId: endpoint.assignedAgentId,
+        ...resourceContext, connectionId: endpoint.connectionId, targetAgentId: endpoint.assignedAgentId,
       }, { mutation: false });
     }
-    res.json(binding);
+    res.json(resolved?.binding ?? null);
   });
 
   return router;
