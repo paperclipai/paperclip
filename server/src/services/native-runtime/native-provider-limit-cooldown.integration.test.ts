@@ -195,4 +195,112 @@ describe("native provider limit cooldown", () => {
       grantId,
     });
   });
+
+  it("scopes host-credential limits and clearing successes by harness", async () => {
+    const agentId = randomUUID();
+    const resetAt = new Date(Date.now() + 2 * HOUR_MS);
+    const codexFailedAt = new Date(Date.now() - 10 * 60_000);
+    const claudeSucceededAt = new Date(Date.now() - 5 * 60_000);
+
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: `Cross harness host ${agentId.slice(0, 8)}`,
+      status: "active",
+      adapterType: "claude_local",
+      adapterConfig: {},
+    });
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "failed",
+        startedAt: new Date(codexFailedAt.getTime() - 60_000),
+        finishedAt: codexFailedAt,
+        errorCode: "native_provider_usage_limit",
+        runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "openai",
+            phase: "turn",
+            category: "quota_exhausted",
+            message: "Codex usage limit exceeded.",
+            retryAt: resetAt.toISOString(),
+            retryability: "unknown",
+          },
+        },
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+        startedAt: new Date(claudeSucceededAt.getTime() - 60_000),
+        finishedAt: claudeSucceededAt,
+        runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
+      },
+    ]);
+
+    const now = new Date();
+    // Claude host run is not held by a Codex host limit.
+    expect(
+      await agentProviderLimitCooldown(db, {
+        companyId,
+        agentId,
+        credential: { kind: "host", harness: "claude_local" },
+        now,
+      }),
+    ).toBeNull();
+    // Claude host success does not clear the Codex host limit.
+    expect(
+      await agentProviderLimitCooldown(db, {
+        companyId,
+        agentId,
+        credential: { kind: "host", harness: "codex_local" },
+        now,
+      }),
+    ).toMatchObject({
+      category: "quota_exhausted",
+      resetAt,
+    });
+    // Codex limit on native runner matches codex_local, while an unscoped legacy row still holds both.
+    const runnerLimitRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runnerLimitRunId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "failed",
+      startedAt: new Date(Date.now() - 4 * 60_000),
+      finishedAt: new Date(Date.now() - 3 * 60_000),
+      errorCode: "native_provider_usage_limit",
+      runnerProfileJson: {
+        adapterDispatch: { adapterType: "paperclip_runner" },
+        nativeExecutionInput: { provider: { kind: "codex" } },
+      },
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "openai",
+          phase: "turn",
+          category: "rate_limit",
+          message: "Try again later.",
+          retryability: "unknown",
+        },
+      },
+    });
+    expect(
+      await agentProviderLimitCooldown(db, {
+        companyId,
+        agentId,
+        credential: { kind: "host", harness: "claude_local" },
+        now,
+      }),
+    ).toBeNull();
+  });
 });
