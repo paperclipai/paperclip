@@ -519,6 +519,7 @@ import {
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
+  readQueuedCommentsIssueContext,
 } from "../services/issue-queued-comment-queue.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
@@ -4122,6 +4123,12 @@ export function issueRoutes(
   >({
     shouldCache: (issue) => issue !== null,
   });
+  const memoizeQueuedCommentsIssueContext = createRequestPromiseMemo<
+    Request,
+    Awaited<ReturnType<typeof readQueuedCommentsIssueContext>>
+  >({
+    shouldCache: (issue) => issue !== null,
+  });
   const memoizeIssueReadDecision = createRequestPromiseMemo<
     Request,
     Awaited<ReturnType<typeof decideIssueAccess>>
@@ -4138,6 +4145,14 @@ export function issueRoutes(
     }
     if (req.method !== "GET") return svc.getReadAccessContextById(id);
     return memoizeIssueReadAccessContext(req, id, () => svc.getReadAccessContextById(id));
+  }
+
+  function getQueuedCommentsIssueContext(req: Request, id: string) {
+    if (typeof (db as { select?: unknown })?.select !== "function") {
+      return getIssueById(req, id);
+    }
+    if (req.method !== "GET") return readQueuedCommentsIssueContext(db, id);
+    return memoizeQueuedCommentsIssueContext(req, id, () => readQueuedCommentsIssueContext(db, id));
   }
 
   const issueDetailEtag = privateJsonEtag();
@@ -8396,7 +8411,7 @@ export function issueRoutes(
     if (identifier) {
       if (
         req.method === "GET"
-        && /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces)\/?$/.test(req.path)
+        && /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal)\/?$/.test(req.path)
         && typeof svc.getReadAccessContextById === "function"
       ) {
         const context = await memoizeIssueReadAccessContext(
@@ -8406,6 +8421,22 @@ export function issueRoutes(
         );
         if (context) {
           void memoizeIssueReadAccessContext(req, context.id, () => Promise.resolve(context));
+          return context.id;
+        }
+        return rawId;
+      }
+      if (
+        req.method === "GET"
+        && /^\/issues\/[^/]+\/queued-comments\/?$/.test(req.path)
+        && typeof (db as { select?: unknown })?.select === "function"
+      ) {
+        const context = await memoizeQueuedCommentsIssueContext(
+          req,
+          identifier,
+          () => readQueuedCommentsIssueContext(db, identifier),
+        );
+        if (context) {
+          void memoizeQueuedCommentsIssueContext(req, context.id, () => Promise.resolve(context));
           return context.id;
         }
         return rawId;
@@ -10330,7 +10361,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, id),
+      getIssueReadAccessContext(req, id),
       "Issue not found",
     );
     if (!issue) return;
@@ -10343,6 +10374,7 @@ export function issueRoutes(
       issue.companyId,
       issue.id,
       requestedAgentId,
+      { knownIssue: issue },
     );
     if (!goal) {
       res.status(404).json({ error: "Issue not found" });
@@ -19458,21 +19490,23 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, id),
+      getQueuedCommentsIssueContext(req, id),
       "Issue not found",
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const actor = getActorInfo(req);
-    let queue = await queuedCommentQueue.readBoardQueue({
-      executor: db,
-      issue,
-      activeRun: await resolveActiveIssueRun(issue, { queueStateOnly: true }),
-      actor,
-    });
-    // A chat message held by the agent's daily limit has no wake receipt yet:
-    // show it as saved and waiting, with the reason, instead of as sent.
-    const held = await heldConversationComments(db, issue);
+    let [queue, held] = await Promise.all([
+      queuedCommentQueue.readBoardQueue({
+        executor: db,
+        issue,
+        resolveActiveRun: () => resolveActiveIssueRun(issue, { queueStateOnly: true }),
+        actor,
+      }),
+      // A chat message held by the agent's daily limit has no wake receipt yet:
+      // show it as saved and waiting, with the reason, instead of as sent.
+      issue.conversationAgentId ? heldConversationComments(db, issue) : Promise.resolve(null),
+    ]);
     if (held && (queue.state !== null || queue.entries.length > 0)) {
       // Earlier queued work keeps its controls; held messages join it read-only.
       const queuedIds = new Set(queue.entries.map(entry => entry.comment.id));
@@ -19496,7 +19530,9 @@ export function issueRoutes(
       queue = { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, canEdit: false, canDiscard: false })) };
     }
     res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
+      queue.entries.length === 0 && !queue.executionWait
+        ? queue
+        : await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
     );
   });
 
