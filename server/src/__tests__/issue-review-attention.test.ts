@@ -1656,7 +1656,8 @@ describeEmbeddedPostgres("issue review attention", () => {
     ]);
 
     const invocationId = randomUUID();
-    const historicalToolRequestId = randomUUID();
+    const historicalToolRequestIds = Array.from({ length: 120 }, () => randomUUID());
+    const targetHistoricalToolRequestId = historicalToolRequestIds[historicalToolRequestIds.length - 1]!;
     await db.insert(toolInvocations).values({
       id: invocationId,
       companyId,
@@ -1666,15 +1667,17 @@ describeEmbeddedPostgres("issue review attention", () => {
       approvalState: "approved",
       status: "pending",
     });
-    await db.insert(toolActionRequests).values({
-      id: historicalToolRequestId,
-      companyId,
-      invocationId,
-      issueId: toolOnlyIssueId,
-      requestedByAgentId: agentId,
-      canonicalArgumentsHash: "hash-historical-tool",
-      canonicalArgumentsSummary: { type: "object" } as never,
-    });
+    await db.insert(toolActionRequests).values(
+      historicalToolRequestIds.map((id, idx) => ({
+        id,
+        companyId,
+        invocationId,
+        issueId: toolOnlyIssueId,
+        requestedByAgentId: agentId,
+        canonicalArgumentsHash: `hash-historical-tool-${idx}`,
+        canonicalArgumentsSummary: { type: "object" } as never,
+      })),
+    );
 
     const columnBoundRunId = randomUUID();
     const legacySnapshotRunId = randomUUID();
@@ -1712,46 +1715,127 @@ describeEmbeddedPostgres("issue review attention", () => {
       },
     ]);
 
-    const executedSql: string[] = [];
-    const origUnsafe = (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe;
-    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
-      if (typeof args[0] === "string") executedSql.push(args[0]);
-      return Reflect.apply(origUnsafe, this, args);
+    await db.$client.unsafe("VACUUM ANALYZE tool_action_requests, agent_wakeup_requests, heartbeat_runs");
+
+    type PlanNode = {
+      "Relation Name"?: string;
+      "Index Name"?: string;
+      "Actual Loops"?: number;
+      "Actual Rows"?: number;
+      "Rows Removed by Filter"?: number;
+      Plans?: PlanNode[];
+    };
+    const collectToolActionNodes = (node: PlanNode, out: PlanNode[] = []): PlanNode[] => {
+      if (node["Relation Name"] === "tool_action_requests") out.push(node);
+      for (const child of node.Plans ?? []) collectToolActionNodes(child, out);
+      return out;
+    };
+    const collectIndexNames = (node: PlanNode, out: string[] = []): string[] => {
+      if (node["Index Name"]) out.push(node["Index Name"]);
+      for (const child of node.Plans ?? []) collectIndexNames(child, out);
+      return out;
+    };
+    const formatExplainLiteral = (value: unknown) =>
+      Array.isArray(value)
+        ? `'{${value.map((item) => String(item).replaceAll('"', '\\"').replaceAll("'", "''")).join(",")}}'`
+        : `'${String(value).replaceAll("'", "''")}'`;
+    const explainCapturedQuery = async (capturedSql: string, capturedParams: unknown[]) => {
+      const rows = await db.$client.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL enable_seqscan = off");
+        await tx.unsafe(`PREPARE review_wake_explain AS ${capturedSql}`);
+        const plan = await tx.unsafe(
+          `EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE review_wake_explain(${capturedParams.map(formatExplainLiteral).join(", ")})`,
+        );
+        await tx.unsafe("DEALLOCATE review_wake_explain");
+        return plan as unknown as Array<{ "QUERY PLAN": Array<{ Plan: PlanNode }> }>;
+      });
+      return rows[0]!["QUERY PLAN"][0]!.Plan;
     };
 
-    let zeroWakeResult!: Awaited<ReturnType<typeof loadConsolidatedReviewAttentionFacts>>;
-    try {
-      zeroWakeResult = await loadConsolidatedReviewAttentionFacts(
-        db,
-        companyId,
-        [columnBoundIssueId, legacySnapshotIssueId, toolOnlyIssueId],
-        {
-          loadIssues: true,
-          loadAgents: false,
-          loadApprovals: false,
-          loadRecoveryActions: false,
-        },
-      );
-    } finally {
-      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = origUnsafe;
-    }
+    const runWithCapture = async () => {
+      let capturedSql = "";
+      let capturedParams: unknown[] = [];
+      let queryCount = 0;
+      const origUnsafe = (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe;
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        queryCount += 1;
+        if (typeof args[0] === "string") {
+          capturedSql = args[0];
+          capturedParams = Array.isArray(args[1]) ? args[1] : [];
+        }
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      try {
+        const result = await loadConsolidatedReviewAttentionFacts(
+          db,
+          companyId,
+          [columnBoundIssueId, legacySnapshotIssueId, toolOnlyIssueId],
+          {
+            loadIssues: true,
+            loadAgents: false,
+            loadApprovals: false,
+            loadRecoveryActions: false,
+            // Check wake matching separately from undelivered deliveries so tool_action_requests
+            // nodes in EXPLAIN ANALYZE reflect only active/run-linked wake lookups.
+            undeliveredToolDeliveryIssueIds: [],
+          },
+        );
+        return { result, capturedSql, capturedParams, queryCount };
+      } finally {
+        (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = origUnsafe;
+      }
+    };
 
-    // Active runs match both column-bound issue_id (without context_snapshot) and legacy context_snapshot.taskId, excluding scheduled_retry.
-    expect(zeroWakeResult.activeRuns.map((row) => ({ id: row.id, issueId: row.issueId })).sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+    // 1. Zero active wakes: column-bound + legacy snapshot runs match, scheduled_retry is excluded,
+    //    and EXPLAIN ANALYZE proves 0 loops / 0 rows scanned on tool_action_requests despite 20 historical rows.
+    const zeroWakeRun = await runWithCapture();
+    expect(
+      zeroWakeRun.result.activeRuns
+        .map((row) => ({ id: row.id, issueId: row.issueId }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    ).toEqual(
       [
         { id: columnBoundRunId, issueId: columnBoundIssueId },
         { id: legacySnapshotRunId, issueId: legacySnapshotIssueId },
       ].sort((a, b) => a.id.localeCompare(b.id)),
     );
-    expect(zeroWakeResult.activeWakes).toEqual([]);
-    expect(zeroWakeResult.runLinkedToolWakes).toEqual([]);
+    expect(zeroWakeRun.result.activeWakes).toEqual([]);
+    expect(zeroWakeRun.result.runLinkedToolWakes).toEqual([]);
+    expect(zeroWakeRun.queryCount).toBe(1);
+    expect(zeroWakeRun.capturedSql).toContain("_active_company_wakes");
+    expect(zeroWakeRun.capturedSql).not.toContain("_review_tool_action_keys");
 
-    // SQL scopes active company wakes in a CTE and never materializes an unconditional _review_tool_action_keys scan.
-    expect(executedSql).toHaveLength(1);
-    expect(executedSql[0]).toContain("_active_company_wakes");
-    expect(executedSql[0]).not.toContain("_review_tool_action_keys");
+    const zeroWakePlan = await explainCapturedQuery(zeroWakeRun.capturedSql, zeroWakeRun.capturedParams);
+    const zeroWakeToolNodes = collectToolActionNodes(zeroWakePlan);
+    for (const node of zeroWakeToolNodes) {
+      expect(node["Actual Loops"] ?? 0).toBe(0);
+      expect(node["Actual Rows"] ?? 0).toBe(0);
+    }
 
-    // Malformed tool-action-response idempotency key on an active wake must not fail UUID parsing.
+    // 2. Valid active tool-action wake: matches via bounded PK lookup (<= 1 row scanned across 20 historical requests).
+    const validToolWakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: validToolWakeId,
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      idempotencyKey: `tool-action-response:${targetHistoricalToolRequestId}`,
+      payload: {},
+    });
+
+    const oneWakeRun = await runWithCapture();
+    expect(oneWakeRun.result.activeWakes.map((row) => row.id)).toEqual([validToolWakeId]);
+    const oneWakePlan = await explainCapturedQuery(oneWakeRun.capturedSql, oneWakeRun.capturedParams);
+    const oneWakeToolNodes = collectToolActionNodes(oneWakePlan);
+    const executedToolNodes = oneWakeToolNodes.filter((node) => (node["Actual Loops"] ?? 0) > 0);
+    expect(executedToolNodes).toHaveLength(1);
+    expect(collectIndexNames(executedToolNodes[0]!)).toContain("tool_action_requests_pkey");
+    expect(executedToolNodes[0]!["Actual Rows"]).toBe(1);
+    expect(executedToolNodes[0]!["Actual Loops"]).toBe(1);
+    expect(executedToolNodes[0]!["Rows Removed by Filter"] ?? 0).toBe(0);
+
+    // 3. Malformed tool-action-response idempotency key on an active wake must not fail UUID parsing.
     const malformedWakeId = randomUUID();
     await db.insert(agentWakeupRequests).values({
       id: malformedWakeId,
@@ -1772,8 +1856,9 @@ describeEmbeddedPostgres("issue review attention", () => {
         loadAgents: false,
         loadApprovals: false,
         loadRecoveryActions: false,
+        undeliveredToolDeliveryIssueIds: [],
       },
     );
-    expect(malformedResult.activeWakes).toEqual([]);
+    expect(malformedResult.activeWakes.map((row) => row.id)).toEqual([validToolWakeId]);
   });
 });

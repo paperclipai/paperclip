@@ -596,13 +596,19 @@ export async function loadConsolidatedReviewAttentionFacts(
           select
             ${agentWakeupRequests.id} as "id",
             ${agentWakeupRequests.companyId} as "companyId",
+            coalesce(
+              ${agentWakeupRequests.payload} ->> 'issueId',
+              ${agentWakeupRequests.payload} ->> 'taskId',
+              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+            ) as "issueId",
             ${agentWakeupRequests.agentId} as "agentId",
             ${agentWakeupRequests.status} as "status",
             ${agentWakeupRequests.reason} as "reason",
             ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
             ${agentWakeupRequests.runId} as "runId",
             ${agentWakeupRequests.requestedAt} as "createdAt",
-            ${agentWakeupRequests.payload} as "payload"
+            ${toolActionRequestIdFromKeyExpr(sql`${agentWakeupRequests.idempotencyKey}`)} as "toolActionRequestId"
           from ${agentWakeupRequests}
           where ${agentWakeupRequests.companyId} = ${companyId}
             and ${activeWakeupRequestStatusCondition()}
@@ -633,35 +639,40 @@ export async function loadConsolidatedReviewAttentionFacts(
               w."runId",
               w."createdAt"
             from (
-              select
-                "id",
-                "companyId",
-                coalesce(
-                  "payload" ->> 'issueId',
-                  "payload" ->> 'taskId',
-                  "payload" -> '_paperclipWakeContext' ->> 'issueId',
-                  "payload" -> '_paperclipWakeContext' ->> 'taskId'
-                ) as "issueId",
-                "agentId",
-                "status",
-                "reason",
-                "idempotencyKey",
-                "runId",
-                "createdAt",
-                ${toolActionRequestIdFromKeyExpr(sql`"idempotencyKey"`)} as "toolActionRequestId"
-              from _active_company_wakes
+              (
+                select
+                  "id",
+                  "companyId",
+                  "issueId",
+                  "agentId",
+                  "status",
+                  "reason",
+                  "idempotencyKey",
+                  "runId",
+                  "createdAt"
+                from _active_company_wakes
+                where "issueId" = any(${sql.param(targetReviewIds)}::text[])
+              )
+              union
+              (
+                select
+                  w."id",
+                  w."companyId",
+                  w."issueId",
+                  w."agentId",
+                  w."status",
+                  w."reason",
+                  w."idempotencyKey",
+                  w."runId",
+                  w."createdAt"
+                from _active_company_wakes w
+                inner join tool_action_requests
+                  on tool_action_requests.id = w."toolActionRequestId"
+                  and tool_action_requests.company_id = ${companyId}
+                  and tool_action_requests.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
+                where w."toolActionRequestId" is not null
+              )
             ) w
-            where w."issueId" = any(${sql.param(targetReviewIds)}::text[])
-               or (
-                 w."toolActionRequestId" is not null
-                 and exists (
-                   select 1
-                   from tool_action_requests
-                   where tool_action_requests.id = w."toolActionRequestId"
-                     and tool_action_requests.company_id = ${companyId}
-                     and tool_action_requests.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
-                 )
-               )
             order by w."id"
           ) t
         )`
