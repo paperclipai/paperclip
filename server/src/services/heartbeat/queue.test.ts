@@ -709,7 +709,12 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
-  it.each(["stage", "liveness continuation"])("adopts a former assignee's saved comments that share a wake with its %s", async (carried) => {
+  it.each([
+    ["stage", "the comment", "issue_commented"],
+    ["liveness continuation", "the comment", "issue_commented"],
+    ["stage", "the stage", "execution_review_requested"],
+    ["liveness continuation", "the continuation", "run_liveness_continuation"],
+  ])("adopts a former assignee's saved comments that share a wake with its %s, %s merged last", async (carried, _mergedLast, wakeReason) => {
     const { user, company, agent, issue, deps } = await waitingConversationFixture();
     await db.update(issues).set({ conversationAgentId: null, conversationUserId: null,
       conversationState: null, status: "todo" }).where(eq(issues.id, issue.id));
@@ -721,17 +726,17 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const [formerComment, ownComment] = await db.insert(issueComments).values(["For the former owner", "For the new owner"].map(body => ({
       companyId: company.id, issueId: issue.id, authorType: "user" as const, authorUserId: user.id, body,
     }))).returning();
-    // A comment merged last replaced the wake reason; the saved stage or continuation stays on the wake.
+    // The wake merged last sets the reason; the saved stage or continuation stays on the wake either way.
     const extra = (owner: string) => carried === "stage"
       ? { executionStage: { stageId: `${owner}-stage`, stageType: "review", wakeRole: "reviewer" } }
       : { livenessContinuationSourceRunId: randomUUID() };
     const carriedWake = (agentId: string, commentId: string, requestedAt: Date) => {
       const fields = extra(agentId);
       return {
-        companyId: company.id, agentId, source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
+        companyId: company.id, agentId, source: "automation", reason: wakeReason, status: "deferred_issue_execution",
         requestedAt, requestedByActorType: "user" as const, requestedByActorId: user.id,
         payload: { issueId: issue.id, commentId, ...(carried === "stage" ? fields : {}),
-          _paperclipWakeContext: { issueId: issue.id, wakeReason: "issue_commented", wakeCommentId: commentId,
+          _paperclipWakeContext: { issueId: issue.id, wakeReason, wakeCommentId: commentId,
             wakeCommentIds: [commentId], ...fields } },
       };
     };
