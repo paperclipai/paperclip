@@ -20786,12 +20786,6 @@ async function createRunnerdBackendWithinSessionClaim(
     return backup;
   };
 
-  const restoreBackupIntoResumedSandbox = (reason: "state_absent" | "start_interrupted") =>
-    measureNativeRunnerSpan(input.trace, "sandbox.lease.replacement", restoreVerifiedHarnessBackup, {
-      attributes: { provider: (remoteTarget?.transport === "sandbox" ? remoteTarget.providerKey : null) ?? "sandbox", harness: input.execution.session.driverKind,
-        lifecycleMode: input.execution.session.lifecyclePolicy.mode, outcome: "resumed", reason },
-    });
-
   const ensureRemoteRunner = async (launchScope: "launch" | "recovery" | "none" = "launch") => {
     await measureNativeRunnerSpan(
       input.trace,
@@ -20903,54 +20897,47 @@ async function createRunnerdBackendWithinSessionClaim(
                       input.remoteWarmRecovery!.revalidate(),
                     );
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new warm runner from the saved state of the exited runner.\n");
-                  } else if (await interruptedStartAwaitsRestore()) {
-                    await input.onLog?.("stdout", "[paperclip-runner] The interrupted start never started its runner; restoring the saved session.\n");
-                    await restoreBackupIntoResumedSandbox("start_interrupted");
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed") {
-                    const reuseStartedAtMs = Date.now();
-                    const state = await measureNativeRunnerSpan(
-                      input.trace,
-                      "sandbox.lease.resume",
-                      () => inspectRemoteHarnessState("host_preparation"),
-                      {
-                        attributes: {
-                          provider: remoteTarget.providerKey ?? "sandbox",
-                          harness: input.execution.session.driverKind,
-                          lifecycleMode:
-                            input.execution.session.lifecyclePolicy.mode,
-                          outcome: "resumed",
-                        },
-                      },
-                    );
-                    if (
-                      !state.complete ||
-                      !state.runnerState ||
-                      !state.providerSessionIdentity
-                    ) {
-                      const decision = await resolveResumedIncompleteHarnessRecovery({
-                        root,
-                        backupAvailable,
-                        incompleteReason: state.incompleteReason,
-                        reusableLeaseConfigured: remoteTarget.reusableLeaseConfigured,
-                        restartableBootstrap: restartableBootstrapState(state),
-                        restoreDurableBackup: () => restoreDurableHarnessForExecution(input.db, input.execution, root),
-                        takeProvenBootstrapRestart: async () =>
-                          await moveInterruptedBootstrapSessionAside()
-                          && takeRemoteBootstrapRestartProof(input.execution.binding.runId),
-                        retiredSourceBackupAuthorized,
-                        claimUntouchedRemoteSession,
-                      });
-                      if (decision === "restore_retired_source") {
-                        await restoreBackupIntoResumedSandbox("state_absent");
-                      } else if (decision === "fail_closed") {
-                        await logMissingHarnessState();
-                        throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
-                      }
+                    // One decision: why the saved session must be restored here, or null to continue in place.
+                    let restoreReason: "start_interrupted" | "state_absent" | null = null;
+                    if (await interruptedStartAwaitsRestore()) {
+                      await input.onLog?.("stdout", "[paperclip-runner] The interrupted start never started its runner; restoring the saved session.\n");
+                      restoreReason = "start_interrupted";
                     } else {
-                      await recordInPlaceHarnessReuse(
-                        state.providerSessionIdentity,
-                        reuseStartedAtMs,
-                      );
+                      const reuseStartedAtMs = Date.now();
+                      const state = await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume",
+                        () => inspectRemoteHarnessState("host_preparation"), {
+                          attributes: { provider: remoteTarget.providerKey ?? "sandbox", harness: input.execution.session.driverKind,
+                            lifecycleMode: input.execution.session.lifecyclePolicy.mode, outcome: "resumed" },
+                        });
+                      if (state.complete && state.runnerState && state.providerSessionIdentity) {
+                        await recordInPlaceHarnessReuse(state.providerSessionIdentity, reuseStartedAtMs);
+                      } else {
+                        const decision = await resolveResumedIncompleteHarnessRecovery({
+                          root,
+                          backupAvailable,
+                          incompleteReason: state.incompleteReason,
+                          reusableLeaseConfigured: remoteTarget.reusableLeaseConfigured,
+                          restartableBootstrap: restartableBootstrapState(state),
+                          restoreDurableBackup: () => restoreDurableHarnessForExecution(input.db, input.execution, root),
+                          takeProvenBootstrapRestart: async () =>
+                            await moveInterruptedBootstrapSessionAside()
+                            && takeRemoteBootstrapRestartProof(input.execution.binding.runId),
+                          retiredSourceBackupAuthorized,
+                          claimUntouchedRemoteSession,
+                        });
+                        if (decision === "fail_closed") {
+                          await logMissingHarnessState();
+                          throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
+                        }
+                        if (decision === "restore_retired_source") restoreReason = "state_absent";
+                      }
+                    }
+                    if (restoreReason) {
+                      await measureNativeRunnerSpan(input.trace, "sandbox.lease.replacement", restoreVerifiedHarnessBackup, {
+                        attributes: { provider: remoteTarget.providerKey ?? "sandbox", harness: input.execution.session.driverKind,
+                          lifecycleMode: input.execution.session.lifecyclePolicy.mode, outcome: "resumed", reason: restoreReason },
+                      });
                     }
                   } else if (
                     sandboxLeaseAcquisition?.outcome === "replacement"
