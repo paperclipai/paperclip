@@ -222,6 +222,7 @@ it("searches full descriptions via ?view=list&q on a realistic-size gallery, sur
 it("unblocks skill detail from skillsQuery, renders SKILL.md without /files?path=SKILL.md, and lazy-loads versions on tab open", async () => {
   const detailSkill = {
     ...skill,
+    sourceType: "managed",
     markdown: "---\nname: Example\n---\n\n# Direct Skill Body\n\nLoaded directly from detail markdown.",
     currentVersionId: "ver-2",
     currentVersion: {
@@ -351,6 +352,67 @@ it("unblocks skill detail from skillsQuery, renders SKILL.md without /files?path
   expect(requestedUrls.filter((u) => u.includes("/versions"))).toEqual([
     "/api/companies/company-1/skills/skill-1/versions",
   ]);
+
+  await act(async () => root.unmount());
+}, 60_000);
+
+it("keeps disk-backed local_path SKILL.md reads live via /files?path=SKILL.md instead of serving stale detail.markdown", async () => {
+  const localSkill = {
+    ...skill,
+    sourceType: "local_path",
+    markdown: "# Stale DB Markdown\n",
+  };
+  const requestedUrls: string[] = [];
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("fetch", async (input: string) => {
+    const url = new URL(input, "http://localhost");
+    requestedUrls.push(`${url.pathname}${url.search}`);
+    const reply = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (url.pathname === "/api/companies/company-1/skills") return reply([localSkill]);
+    if (url.pathname === "/api/companies/company-1/skills/example" || url.pathname === "/api/companies/company-1/skills/skill-1") {
+      return reply(localSkill);
+    }
+    if (url.pathname === "/api/companies/company-1/skills/skill-1/files") {
+      return reply({
+        skillId: "skill-1",
+        versionId: null,
+        path: "SKILL.md",
+        kind: "skill",
+        content: "# Fresh Disk Markdown\n",
+        language: "markdown",
+        markdown: true,
+        editable: true,
+      });
+    }
+    if (url.pathname.endsWith("/folders")) return reply({ folders: [], unfiledCount: 0, allCount: 1 });
+    return reply([]);
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/skills/example/files/SKILL.md?tab=files"]}>
+          <TooltipProvider>
+            <Routes><Route path="/skills/*" element={<CompanySkills />} /></Routes>
+          </TooltipProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  );
+
+  await vi.waitFor(
+    async () => {
+      await act(async () => {});
+      expect(host.textContent).toContain("Fresh Disk Markdown");
+    },
+    { timeout: 5000 },
+  );
+  expect(requestedUrls).toContain("/api/companies/company-1/skills/skill-1/files?path=SKILL.md");
 
   await act(async () => root.unmount());
 }, 60_000);

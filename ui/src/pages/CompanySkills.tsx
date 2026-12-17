@@ -4330,21 +4330,48 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const matchingDetail = activeDetail && (!selectedSkillId || activeDetail.id === selectedSkillId)
     ? activeDetail
     : null;
+  const matchingDetailId = matchingDetail?.id ?? null;
+  const matchingDetailVersionId = matchingDetail?.currentVersionId ?? null;
+  const matchingDetailMarkdown = matchingDetail?.markdown;
+  const matchingDetailEditable = matchingDetail?.editable ?? false;
+  const isDiskBackedLocalSkill = Boolean(
+    matchingDetail
+    && (matchingDetail.sourceType === "local_path" || matchingDetail.sourceType === "catalog")
+    && !(
+      matchingDetail.currentVersionId
+      && (
+        matchingDetail.metadata?.skillSourceId
+        || matchingDetail.metadata?.sourceKind === "paperclip_bundled"
+      )
+    ),
+  );
   const syntheticSkillMarkdownFile = useMemo<CompanySkillFileDetail | null>(() => {
-    if (selectedPath !== "SKILL.md" || !matchingDetail || typeof matchingDetail.markdown !== "string") {
+    if (
+      selectedPath !== "SKILL.md"
+      || !matchingDetailId
+      || isDiskBackedLocalSkill
+      || typeof matchingDetailMarkdown !== "string"
+    ) {
       return null;
     }
     return {
-      skillId: matchingDetail.id,
-      versionId: matchingDetail.currentVersionId ?? null,
+      skillId: matchingDetailId,
+      versionId: matchingDetailVersionId,
       path: "SKILL.md",
       kind: "skill",
-      content: matchingDetail.markdown,
+      content: matchingDetailMarkdown,
       language: "markdown",
       markdown: true,
-      editable: matchingDetail.editable,
+      editable: matchingDetailEditable,
     };
-  }, [matchingDetail, selectedPath]);
+  }, [
+    isDiskBackedLocalSkill,
+    matchingDetailEditable,
+    matchingDetailId,
+    matchingDetailMarkdown,
+    matchingDetailVersionId,
+    selectedPath,
+  ]);
 
   const skipFileQueryForSkillMd = selectedPath === "SKILL.md"
     && (Boolean(syntheticSkillMarkdownFile) || detailQuery.isLoading || !matchingDetail);
@@ -4452,10 +4479,17 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     }
   }, [detailQuery.data]);
 
+  const lastSyncedFileKeyRef = useRef<string | null>(null);
   const resolvedFile = syntheticSkillMarkdownFile ?? fileQuery.data ?? null;
   useEffect(() => {
-    if (resolvedFile) {
-      setDisplayedFile(resolvedFile);
+    if (!resolvedFile) {
+      lastSyncedFileKeyRef.current = null;
+      return;
+    }
+    setDisplayedFile(resolvedFile);
+    const nextFileKey = `${resolvedFile.skillId}\0${resolvedFile.path}\0${resolvedFile.content}`;
+    if (lastSyncedFileKeyRef.current !== nextFileKey) {
+      lastSyncedFileKeyRef.current = nextFileKey;
       setDraft(resolvedFile.markdown ? splitFrontmatter(resolvedFile.content).body : resolvedFile.content);
     }
   }, [resolvedFile]);
