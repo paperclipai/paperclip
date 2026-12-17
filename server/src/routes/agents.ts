@@ -5772,10 +5772,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       await pipelineToResponse(download.stream, res); return;
     }
     if (agentInstructionsBundleMode(existing) !== "external" && instructionPath(relativePath) === deriveBundleState(existing).entryFile) {
-      const snapshot = await instructionRevisions.readCurrent(
+      const snapshot = await instructionRevisions.readCurrentAuthorized(
         { companyId: existing.companyId, agentId: existing.id },
         req.actor,
-        { agent: existing, alreadyAuthorized: true },
       );
       if (snapshot) { res.json(await instructionFileDetail(existing, snapshot)); return; }
     }

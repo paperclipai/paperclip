@@ -29,7 +29,6 @@ import {
   agentInstructionsBundleMode,
   deriveBundleState,
   resolveManagedInstructionsRoot,
-  type AgentLike,
 } from "./agent-instructions.js";
 import {
   instructionBytes,
@@ -242,33 +241,14 @@ export function agentInstructionRevisionService(db: Db) {
     }
     return { ...saveRevision(saved, entryFile, current), contentBase64: current.contentBase64 };
   }
-  async function readCurrent(
+  async function readCurrentInternal(
     target: InstructionTarget,
     actor: AuthorizationActor,
-    options?: {
-      /**
-       * Set only by HTTP route handlers that already ran `authorizeInstructionRead`
-       * for this `(target, actor)` in the same request. Direct service callers must
-       * omit this so `readCurrent` enforces read authorization itself.
-       */
-      alreadyAuthorized?: boolean;
-      /**
-       * Pre-loaded agent snapshot from the caller so cold durable reads can skip
-       * re-fetching `agents` under `FOR SHARE` when no local projection exists.
-       */
-      agent?: AgentLike;
-    },
+    enforceReadAuthz: boolean,
   ): Promise<AgentInstructionSnapshot | null> {
     if (actor.type === "agent" && actor.companyId !== target.companyId) {
       throw notFound("Agent not found");
     }
-    const alreadyAuthorized = options?.alreadyAuthorized === true;
-    const preloadedAgent =
-      options?.agent
-      && options.agent.id === target.agentId
-      && options.agent.companyId === target.companyId
-        ? options.agent
-        : undefined;
     return withSharedAgentFileProjectionRead(
       db,
       { companyId: target.companyId, id: target.agentId },
@@ -282,7 +262,7 @@ export function agentInstructionRevisionService(db: Db) {
         return resolveManagedInstructionsRoot(agent);
       },
       async (tx, agent, root) => {
-        if (!alreadyAuthorized) {
+        if (enforceReadAuthz) {
           await authorizeRead(tx, actor, target);
         }
         const entryFile = instructionPath(deriveBundleState(agent).entryFile);
@@ -292,14 +272,14 @@ export function agentInstructionRevisionService(db: Db) {
       },
       () => withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
         const lockedState = await lockTarget(tx, target, actor);
-        if (!alreadyAuthorized) {
+        if (enforceReadAuthz) {
           await authorizeRead(tx, actor, target);
         }
         const row = await currentFile(tx, target, lockedState);
         return row ? snapshot(await withSaveRecord(tx, row)) : null;
       }), { singleflight: true }),
       async (connection, agent, _root, durableHead) => {
-        if (!alreadyAuthorized) {
+        if (enforceReadAuthz) {
           await authorizeRead(connection, actor, target);
         }
         const resolved = resolveDurableAgentFileEntry(durableHead, deriveBundleState(agent).entryFile, {
@@ -320,8 +300,32 @@ export function agentInstructionRevisionService(db: Db) {
           return snapshot(applySaveRecord(currentRow(target, entryFile, bytes), saved));
         };
       },
-      preloadedAgent ? { agent: preloadedAgent } : undefined,
+      {
+        coldRoot: resolveManagedInstructionsRoot({
+          id: target.agentId,
+          companyId: target.companyId,
+          name: "",
+          adapterConfig: {},
+        }),
+      },
     );
+  }
+  async function readCurrent(
+    target: InstructionTarget,
+    actor: AuthorizationActor,
+  ): Promise<AgentInstructionSnapshot | null> {
+    return readCurrentInternal(target, actor, true);
+  }
+  /**
+   * Read the current entry snapshot for an HTTP route that already ran
+   * `authorizeInstructionRead` for `(target, actor)` in the same request.
+   * Direct service callers must use `readCurrent` so read authorization runs.
+   */
+  async function readCurrentAuthorized(
+    target: InstructionTarget,
+    actor: AuthorizationActor,
+  ): Promise<AgentInstructionSnapshot | null> {
+    return readCurrentInternal(target, actor, false);
   }
   /** Trusted orchestration read for the already authorized run target. This
    * never seeds or writes, and is not exposed through HTTP or model tools. */
@@ -562,6 +566,7 @@ export function agentInstructionRevisionService(db: Db) {
   return {
     readCommittedForRuntime,
     readCurrent,
+    readCurrentAuthorized,
     readForPluginReset,
     commitPluginReset: (input: Omit<InstructionCommitInput, "source"> & { configuredEntryFile: string }, actor: PluginResetActor) =>
       commitInternal({ ...input, source: "api" }, actor, input.configuredEntryFile),

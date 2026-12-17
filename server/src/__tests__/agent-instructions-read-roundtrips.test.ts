@@ -195,10 +195,7 @@ describe("agent instructions read DB roundtrips", () => {
     };
 
     const { result: coldCurrent, queries } = await captureQueries(async (liveQueries) => {
-      const pending = revisions.readCurrent(target(), board(), {
-        agent: agentRow!,
-        alreadyAuthorized: true,
-      });
+      const pending = revisions.readCurrentAuthorized(target(), board());
       await downloadStartedPromise;
       await vi.waitFor(() => {
         expect(liveQueries.some((q) => /activity_log/i.test(q))).toBe(true);
@@ -248,6 +245,14 @@ describe("agent instructions read DB roundtrips", () => {
     expect(warmQueries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(true);
     expect(warmQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
 
+    // Warm single-file read must probe only generation (never transfer the entries JSONB manifest).
+    const { result: warmTools, queries: warmFileQueries } = await captureQueries(() => instructions.readFile(agentRow!, "docs/TOOLS.md"));
+    expect(warmTools.content).toBe("## Tools\n");
+    expect(warmFileQueries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(true);
+    const warmFileHeadQueries = warmFileQueries.filter((q) => /agent_file_roots/i.test(q));
+    expect(warmFileHeadQueries).toHaveLength(1);
+    expect(warmFileHeadQueries[0]).not.toMatch(/"entries"/i);
+
     // Stale local projection (dir exists, marker removed): must hold FOR SHARE and query agent_file_roots only once.
     await fs.rm(path.join(path.dirname(root), "file-sync", "durable-generation"), { force: true });
     const { result: staleBundle, queries: staleQueries } = await captureQueries(() => instructions.getBundle(agentRow!));
@@ -289,12 +294,9 @@ describe("agent instructions read DB roundtrips", () => {
     expect(bundleQueries).toHaveLength(1);
     expect(bundleQueries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(false);
 
-    // Cold readCurrent with the stale preloaded agent must return the renamed ROOT.md snapshot, not null.
+    // Cold readCurrentAuthorized must return the renamed ROOT.md snapshot, not null.
     const { result: current, queries: currentQueries } = await captureQueries(() =>
-      revisions.readCurrent(target(), board(), {
-        agent: stalePreloadedAgent!,
-        alreadyAuthorized: true,
-      }),
+      revisions.readCurrentAuthorized(target(), board()),
     );
     expect(current?.revision.entryFile).toBe("ROOT.md");
     expect(current?.content).toBe("# Renamed Policy\n");

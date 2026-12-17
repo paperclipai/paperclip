@@ -1109,6 +1109,7 @@ export function agentInstructionsService(db?: Db) {
     operation: (current: AgentLike, connection?: Pick<Db, "select">, head?: DurableAgentFileHead) => Promise<T>,
     managedDestination = false,
     durableRead?: (current: AgentLike, connection: Pick<Db, "select">, head: DurableAgentFileHead) => Promise<(() => Promise<T>) | null>,
+    prefetchHeadForWarmRead = false,
   ) {
     if (!db) return operation(agent);
     const runExclusive = () => withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
@@ -1130,7 +1131,12 @@ export function agentInstructionsService(db?: Db) {
       (tx, current, _root, head) => operation(current, tx, head),
       runExclusive,
       durableRead ? (connection, current, _root, head) => durableRead(current, connection, head) : undefined,
-      durableRead ? { agent } : undefined,
+      durableRead
+        ? {
+          coldRoot: resolveManagedInstructionsRoot(agent),
+          prefetchHeadForWarmRead,
+        }
+        : undefined,
     );
   }
 
@@ -1192,7 +1198,7 @@ export function agentInstructionsService(db?: Db) {
     getManagedEntryFingerprint,
     getFileDates: (agent: AgentLike, relativePath: string, hash?: string) => getFileDates(agent, relativePath, hash, db),
     getBundleLocation: (agent: AgentLike) => withProjection(agent, false, getBundleLocation),
-    getBundle: (agent: AgentLike) => withProjection(agent, false, (current, connection, head) => getBundle(current, connection, head), false, readDurableBundle),
+    getBundle: (agent: AgentLike) => withProjection(agent, false, (current, connection, head) => getBundle(current, connection, head), false, readDurableBundle, true),
     readFile: (agent: AgentLike, relativePath: string) => withProjection(
       agent,
       false,
