@@ -30,6 +30,12 @@ import { abandonedInvocationSql, listSql, openInvocationSql, settledRunSql, UNSE
 import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
 import { forgetRunSessions, RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import {
+  forgetRunInteractions,
+  runInteractionsRemainSql,
+  taintedContinuationForConnectionSql,
+  taintedContinuationForIssueSql,
+} from "./interaction-content-deletion.js";
+import {
   initialContentDeletionProgress,
   nextPhase,
   requestConnectionContentDeletion,
@@ -158,7 +164,8 @@ function runsCallingConnectionSql(scope: Scope & { connectionId: string; cutoff:
       or (${heartbeatRuns.issueId} in (select ${toolActionRequests.issueId} from ${toolActionRequests}
             join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId} where ${calls})
         and ${heartbeatRuns.contextSnapshot}->'toolActionRequestIds' ?| array(select ${toolActionRequests.id}::text from ${toolActionRequests}
-            join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId} where ${calls})))`;
+            join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId} where ${calls}))
+      or ${taintedContinuationForConnectionSql(scope.connectionId)})`;
 }
 
 export function runUsedToolsSql(companyId: string): SQL {
@@ -170,9 +177,12 @@ export function runUsedToolsSql(companyId: string): SQL {
 export function runsWithStoredContentSql(scope: Scope): SQL {
   const resultText = sql.join(RESULT_TEXT_KEYS.map((key) =>
     sql.raw(`jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.**.${key} ? (@.type() == "string" && @ != "" && @ != "${DELETED_TEXT}")')`)), sql` or `);
+  const taintedContinuationSql = scope.connectionId
+    ? taintedContinuationForConnectionSql(scope.connectionId)
+    : taintedContinuationForIssueSql(scope.issueId);
   const inScope = scope.connectionId && scope.cutoff
     ? runsCallingConnectionSql({ ...scope, connectionId: scope.connectionId, cutoff: scope.cutoff })
-    : sql`${heartbeatRuns.id} = any(${uuidList(scope.runIds)}) and ${runUsedToolsSql(scope.companyId)}`;
+    : sql`((${heartbeatRuns.id} = any(${uuidList(scope.runIds)}) and ${runUsedToolsSql(scope.companyId)}) or ${taintedContinuationForIssueSql(scope.issueId)})`;
   const answerCopiesRemainSql = sql`((jsonb_path_exists(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), 'lax $.** ? (@.schema == "paperclip.run_result.v1")')
       and not coalesce(${heartbeatRuns.resultJson} ? ${RUN_ANSWER_COPIES_DELETED_MARKER}, false))
     or (jsonb_typeof(${heartbeatRuns.runnerProfileJson} -> 'sessionCheckpoint') = 'object'
@@ -183,7 +193,9 @@ export function runsWithStoredContentSql(scope: Scope): SQL {
       or ${heartbeatRuns.stdoutExcerpt} is not null or ${heartbeatRuns.stderrExcerpt} is not null
       or ${resultText}
       or ${answerCopiesRemainSql}
+      or (${taintedContinuationSql} and not coalesce(${heartbeatRuns.resultJson} ? ${RUN_CONTENT_DELETED_MARKER}, false))
       or ${runCopiesRemainSql({ id: sql`${heartbeatRuns.id}`, companyId: sql`${heartbeatRuns.companyId}`, issueId: sql`${heartbeatRuns.issueId}`, error: sql`${heartbeatRuns.error}` })}
+      or ${runInteractionsRemainSql(sql`${heartbeatRuns.id}`, sql`${heartbeatRuns.companyId}`)}
       or exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
         and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id} and ${contentEventSql()}))`;
 }
@@ -616,7 +628,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
     return saved.length > 0;
   }
 
-  async function finishRun(tx: Db, companyId: string, run: RunInProgress) {
+  async function finishRun(tx: Db, scope: Scope, progress: Progress, run: RunInProgress) {
+    const companyId = scope.companyId;
     const [row] = await tx
       .select({
         agentId: heartbeatRuns.agentId,
@@ -638,6 +651,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
     const result = withoutRunAnswers(text.value);
     const checkpoint = withoutCheckpointAnswers(row.runnerProfileJson);
     if (row.stdoutExcerpt !== null || row.stderrExcerpt !== null || row.error !== null || text.changed || result.changed || checkpoint.changed) run.changed = true;
+    const deletedAt = new Date().toISOString();
     await tx
       .update(heartbeatRuns)
       .set({
@@ -645,12 +659,25 @@ export function createConnectionContentDeletion(db: Db, deps: {
         stderrExcerpt: null,
         error: null,
         resultJson: { ...(result.value && typeof result.value === "object" ? result.value as Record<string, unknown> : {}),
-          [RUN_CONTENT_DELETED_MARKER]: new Date().toISOString(), [RUN_ANSWER_COPIES_DELETED_MARKER]: new Date().toISOString() },
+          [RUN_CONTENT_DELETED_MARKER]: deletedAt, [RUN_ANSWER_COPIES_DELETED_MARKER]: deletedAt },
         ...(checkpoint.changed ? { runnerProfileJson: checkpoint.value } : {}),
       })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)));
     await forgetRunInTrainingExamples(tx, companyId, run);
     await forgetRunCopies(tx, companyId, run, row);
+    const { unsettledContinuationCount, newlyMarkedSettledRunIds } = await forgetRunInteractions(
+      tx,
+      scope,
+      run,
+      row,
+      deletedAt,
+    );
+    progress.counts.runsInProgress += unsettledContinuationCount;
+    for (const continuationRunId of newlyMarkedSettledRunIds) {
+      if (!progress.pendingRuns.includes(continuationRunId)) {
+        progress.pendingRuns.push(continuationRunId);
+      }
+    }
     if (await forgetRunSessions(tx, companyId, run.id, row)) run.changed = true;
   }
 
@@ -706,7 +733,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       return false;
     }
     if (!(await runEventPage(tx, scope.companyId, run))) return false;
-    await finishRun(tx, scope.companyId, run);
+    await finishRun(tx, scope, progress, run);
     run.stage = "log";
     return false;
   }
@@ -798,7 +825,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       where ${toolActionRequests.companyId} = ${scope.companyId} and ${calls})`;
     const runsInScope = scope.connectionId && scope.cutoff
       ? runsCallingConnectionSql({ ...scope, connectionId: scope.connectionId, cutoff: scope.cutoff })
-      : sql`${heartbeatRuns.id} = any(${uuidList(scope.runIds)})`;
+      : sql`(${heartbeatRuns.id} = any(${uuidList(scope.runIds)}) or ${taintedContinuationForIssueSql(scope.issueId)})`;
     const [open] = await tx.execute<{ count: number }>(sql`select (
       (select count(*) from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${scope.companyId}
         and ${runsInScope} and not ${settledRunSql(sql`${heartbeatRuns.id}`)})
