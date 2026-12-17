@@ -769,6 +769,8 @@ export class CodexHarnessSession
   async #reconcile(): Promise<Record<string, unknown>> {
     this.assertProtocolIntegrity();
     this.requireCapability("reconciliation");
+    const activeBeforeRead = this.activeTurnId;
+    const terminalBeforeRead = new Set(this.terminalTurns.keys());
     const snapshot = await this.read();
     const thread = record(snapshot.thread);
     if (text(thread.id) !== this.opened.threadId) {
@@ -815,10 +817,12 @@ export class CodexHarnessSession
         this.usageSnapshot = reconciledUsage;
       }
     }
+    const endedDuringRead = (turnId: string) => this.terminalTurns.has(turnId) && !terminalBeforeRead.has(turnId);
     const activeTurns = turns.filter(
-      (turn) => text(turn.status) === "inProgress",
+      (turn) => text(turn.status) === "inProgress" && !endedDuringRead(text(turn.id)),
     );
     const expectedTurnId = this.activeTurnId;
+    const startedDuringRead = expectedTurnId !== null && expectedTurnId !== activeBeforeRead;
     const unexpectedActive = activeTurns.find(
       (turn) => text(turn.id) !== expectedTurnId,
     );
@@ -849,11 +853,11 @@ export class CodexHarnessSession
         // mapTerminalTurn.)
         reconciledTerminalTurnId = expectedTurnId;
         mapTerminalTurn(this, { id: expectedTurnId, status: "completed", items: [] }, expectedTurnId, true);
-      } else if (expectedTurn === undefined) {
+      } else if (expectedTurn === undefined && !startedDuringRead) {
         throw new HarnessReconciliationError(
           `persisted active turn ${expectedTurnId} is missing from thread/read`,
         );
-      } else {
+      } else if (expectedTurn !== undefined) {
         const status = text(expectedTurn.status);
         if (status === "inProgress") {
           this.activeTurnId = expectedTurnId;
@@ -873,7 +877,7 @@ export class CodexHarnessSession
 
     for (const [turnId, fingerprint] of this.terminalTurns) {
       const reported = turns.find((turn) => text(turn.id) === turnId);
-      if (reported === undefined) continue;
+      if (reported === undefined || (endedDuringRead(turnId) && text(reported.status) === "inProgress")) continue;
       // A turn settled from its held result keeps that outcome when the
       // restored runner later reports the same turn lost on restore.
       const observed = settleRestoreLostTurnWithHeldResult(this, reported, turnId);

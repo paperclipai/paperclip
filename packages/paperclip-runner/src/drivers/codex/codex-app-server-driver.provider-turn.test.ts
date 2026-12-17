@@ -453,6 +453,59 @@ describe("Codex app-server driver after a controller restart during a wait for t
     await session.close({ reason: "fixture complete" });
   });
 
+  type ReportedTurn = { id: string; status: string; awaitingProviderTurn?: boolean };
+  const ended = (id: string, awaitingProviderTurn = true): ReportedTurn => ({ id, status: "completed", ...(awaitingProviderTurn ? { awaitingProviderTurn } : {}) });
+  const running = (id: string): ReportedTurn => ({ id, status: "inProgress" });
+  const RECONCILIATION_LIST = 2;
+
+  async function turnsChangeDuringTheRead(reported: ReportedTurn[], changes: Array<ReportedTurn>, threadId = "thread-1") {
+    let lists = 0;
+    return restartedDuringActiveTurn([], second => {
+      const thread = (id: string) => ({ thread: { id, sessionId: "provider-session-1", cwd: WORKSPACE, turns: reported.map(turn => ({ ...turn, items: [] })) } });
+      second.readResponse = thread("thread-1");
+      const request = second.request.bind(second);
+      second.request = async (method: string, params: Record<string, unknown>) => {
+        if (method === "thread/read" && lists === RECONCILIATION_LIST - 1) second.readResponse = thread(threadId);
+        const response = await request(method, params);
+        if (method !== "thread/turns/list") return response;
+        lists += 1;
+        if (lists !== RECONCILIATION_LIST) return response;
+        for (const { id, status, awaitingProviderTurn } of changes) {
+          if (status === "inProgress") second.push("turn/started", { threadId: "thread-1", turn: { id, status }, origin: "provider" });
+          else second.push("turn/completed", { threadId: "thread-1", turn: { id, status, items: [] }, ...(awaitingProviderTurn ? { awaitingProviderTurn } : {}) });
+        }
+        await new Promise(done => setTimeout(done, 20));
+        return response;
+      };
+    });
+  }
+
+  it.each([
+    ["the active turn ends", [running("turn-1")], [ended("turn-1")], [], null],
+    ["the active turn ends and the provider's turn starts", [running("turn-1")], [ended("turn-1"), running("provider-1")], ["provider-1"], "provider-1"],
+    ["the provider's reported turn starts and ends", [ended("turn-1"), running("provider-1")], [ended("turn-1"), running("provider-1"), ended("provider-1", false)], ["provider-1"], null],
+    ["three turns end one after another", [running("turn-1")], [ended("turn-1"), running("provider-1"), ended("provider-1"), running("provider-2"), ended("provider-2", false)], ["provider-1", "provider-2"], null],
+  ])("recovers when the list of turns is old because %s during the read", async (_case, reported, changes, started, activeTurnId) => {
+    const { recovery } = await turnsChangeDuringTheRead(reported, changes);
+    expect(recovery.reason).toBeUndefined();
+    const session = recovery.session!;
+    const events = session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>;
+    const seen = await streamUntil(events, event => event.eventType === "session.reconciled");
+    expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
+    expect(startedTurns(seen)).toEqual(started.map(turnId => ({ turnId, origin: "provider" })));
+    for (const turn of changes.filter(change => change.status === "completed")) expect(seen.filter(completedTurn(turn.id))).toHaveLength(1);
+    expect(seen.at(-1)).toMatchObject({ payload: { activeTurnId } });
+    await session.close({ reason: "fixture complete" });
+  });
+
+  it.each([
+    ["reports an active turn that no event started", [ended("turn-1"), running("foreign-turn")], "thread-1", "thread/read exposed active turn foreign-turn instead of persisted active turn none"],
+    ["belongs to another session", [ended("turn-1"), running("provider-1")], "thread-2", "thread/read returned a different driver session"],
+  ])("still refuses a list that %s when a turn also ends during the read", async (_case, reported, threadId, reason) => {
+    const { recovery } = await turnsChangeDuringTheRead(reported, [ended("turn-1"), running("provider-1"), ended("provider-1", false)], threadId);
+    expect(recovery).toMatchObject({ recovered: false, reason: expect.stringContaining(reason) });
+  });
+
   it.each([
     ["two turns are in progress", [
       { id: "turn-1", status: "completed", items: [], awaitingProviderTurn: true },
