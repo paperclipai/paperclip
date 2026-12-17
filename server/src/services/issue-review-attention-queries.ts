@@ -353,6 +353,27 @@ export async function loadCombinedRecoveryIssues(
   }));
 }
 
+const TOOL_ACTION_RESPONSE_UUID_REGEX =
+  "^tool-action-response:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+function toolActionRequestIdFromKeyExpr(idempotencyKeyExpr: SQL): SQL {
+  return sql`case
+    when ${idempotencyKeyExpr} ~ ${sql.raw(`'${TOOL_ACTION_RESPONSE_UUID_REGEX}'`)}
+    then substring(${idempotencyKeyExpr} from 22)::uuid
+  end`;
+}
+
+// Prefer indexed run-binding columns (`native_issue_id`, `issue_id`) in the same
+// precedence order as `boundRunIssueId`, while preserving exact SQL
+// `coalesce(context_snapshot->>'issueId', context_snapshot->>'taskId')` semantics
+// (an explicit empty string `issueId: ""` does not fall through to `taskId`).
+const activeRunIssueIdExpr = sql`coalesce(
+  ${heartbeatRuns.nativeIssueId}::text,
+  ${heartbeatRuns.issueId}::text,
+  ${heartbeatRuns.contextSnapshot} ->> 'issueId',
+  ${heartbeatRuns.contextSnapshot} ->> 'taskId'
+)`;
+
 export async function loadSharedAttentionLivenessFacts(
   dbOrTx: ReviewAttentionDb,
   companyId: string,
@@ -390,15 +411,14 @@ export async function loadSharedAttentionLivenessFacts(
             select
               ${heartbeatRuns.id} as "id",
               ${heartbeatRuns.companyId} as "companyId",
-              coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') as "issueId",
+              ${activeRunIssueIdExpr} as "issueId",
               ${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' as "recoveryActionId",
               ${heartbeatRuns.agentId} as "agentId",
               ${heartbeatRuns.status} as "status",
               ${heartbeatRuns.createdAt} as "createdAt"
             from ${heartbeatRuns}
             where ${heartbeatRuns.companyId} = ${companyId}
-              and ${heartbeatRuns.status} IN ('queued', 'running', 'scheduled_retry')
-              and ${heartbeatRuns.status} <> 'scheduled_retry'
+              and ${heartbeatRuns.status} IN ('queued', 'running')
           ) t
         ) as "activeRuns",
         (
@@ -565,24 +585,39 @@ export async function loadConsolidatedReviewAttentionFacts(
           select
             ${heartbeatRuns.id} as "id",
             ${heartbeatRuns.companyId} as "companyId",
-            coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') as "issueId",
+            ${activeRunIssueIdExpr} as "issueId",
             ${heartbeatRuns.agentId} as "agentId",
             ${heartbeatRuns.status} as "status",
             ${heartbeatRuns.createdAt} as "createdAt"
           from ${heartbeatRuns}
           where ${heartbeatRuns.companyId} = ${companyId}
-            and ${heartbeatRuns.status} IN ('queued', 'running', 'scheduled_retry')
-            and ${heartbeatRuns.status} <> 'scheduled_retry'
-            and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = any(${sql.param(targetReviewIds)}::text[])
+            and ${heartbeatRuns.status} IN ('queued', 'running')
+            and ${activeRunIssueIdExpr} = any(${sql.param(targetReviewIds)}::text[])
         )`);
   }
-  if ((loadActiveWakes || loadRunLinkedToolWakes) && toolActionKeyIssueIds.length > 0) {
-    ctes.push(sql`_review_tool_action_keys as materialized (
+  if (loadActiveWakes) {
+    ctes.push(sql`_active_tool_action_wakes as materialized (
           select
-            'tool-action-response:' || tool_action_requests.id::text as "idempotencyKey"
-          from tool_action_requests
-          where tool_action_requests.company_id = ${companyId}
-            and tool_action_requests.issue_id = any(${sql.param(toolActionKeyIssueIds)}::uuid[])
+            ${agentWakeupRequests.id} as "id",
+            ${agentWakeupRequests.companyId} as "companyId",
+            coalesce(
+              ${agentWakeupRequests.payload} ->> 'issueId',
+              ${agentWakeupRequests.payload} ->> 'taskId',
+              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+            ) as "issueId",
+            ${agentWakeupRequests.agentId} as "agentId",
+            ${agentWakeupRequests.status} as "status",
+            ${agentWakeupRequests.reason} as "reason",
+            ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+            ${agentWakeupRequests.runId} as "runId",
+            ${agentWakeupRequests.requestedAt} as "createdAt",
+            ${toolActionRequestIdFromKeyExpr(sql`${agentWakeupRequests.idempotencyKey}`)} as "toolActionRequestId"
+          from ${agentWakeupRequests}
+          where ${agentWakeupRequests.companyId} = ${companyId}
+            and ${activeWakeupRequestStatusCondition()}
+            and ${agentWakeupRequests.idempotencyKey} LIKE 'tool-action-response:%'
+            and ${agentWakeupRequests.status} NOT IN ('skipped', 'failed', 'cancelled')
         )`);
   }
   const withClause = ctes.length > 0 ? sql`with ${sql.join(ctes, sql`, `)}` : sql``;
@@ -600,7 +635,6 @@ export async function loadConsolidatedReviewAttentionFacts(
     ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
     ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
   )`;
-  const wakeIssueIdExpr = sql`coalesce(${agentWakeupRequests.payload} ->> 'issueId', ${fallbackWakeIssueIdExpr})`;
   const activeWakeColumns = (issueIdExpr: SQL) => sql`
     ${agentWakeupRequests.id} as "id",
     ${agentWakeupRequests.companyId} as "companyId",
@@ -617,8 +651,15 @@ export async function loadConsolidatedReviewAttentionFacts(
           select coalesce(json_agg(t), '[]'::json)
           from (
             select distinct on (w."id")
-              w."id", w."companyId", w."issueId", w."agentId", w."status",
-              w."reason", w."idempotencyKey", w."runId", w."createdAt"
+              w."id",
+              w."companyId",
+              w."issueId",
+              w."agentId",
+              w."status",
+              w."reason",
+              w."idempotencyKey",
+              w."runId",
+              w."createdAt"
             from (
               (
                 select ${activeWakeColumns(sql`${agentWakeupRequests.payload} ->> 'issueId'`)}
@@ -638,14 +679,22 @@ export async function loadConsolidatedReviewAttentionFacts(
               )
               union all
               (
-                select ${activeWakeColumns(wakeIssueIdExpr)}
-                from _review_tool_action_keys
-                inner join ${agentWakeupRequests}
-                  on ${agentWakeupRequests.companyId} = ${companyId}
-                  and ${agentWakeupRequests.idempotencyKey} = _review_tool_action_keys."idempotencyKey"
-                  and ${agentWakeupRequests.idempotencyKey} LIKE 'tool-action-response:%'
-                  and ${agentWakeupRequests.status} NOT IN ('skipped', 'failed', 'cancelled')
-                  and ${activeWakeupRequestStatusCondition()}
+                select
+                  w."id",
+                  w."companyId",
+                  w."issueId",
+                  w."agentId",
+                  w."status",
+                  w."reason",
+                  w."idempotencyKey",
+                  w."runId",
+                  w."createdAt"
+                from _active_tool_action_wakes w
+                inner join tool_action_requests
+                  on tool_action_requests.id = w."toolActionRequestId"
+                  and tool_action_requests.company_id = ${companyId}
+                  and tool_action_requests.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
+                where w."toolActionRequestId" is not null
               )
             ) w
             order by w."id"
@@ -659,37 +708,55 @@ export async function loadConsolidatedReviewAttentionFacts(
           select coalesce(json_agg(t), '[]'::json)
           from (
             select
-              agent_wakeup_requests.id as "id",
-              agent_wakeup_requests.run_id as "runId",
-              agent_wakeup_requests.idempotency_key as "idempotencyKey"
-            from _review_tool_action_keys
-            inner join agent_wakeup_requests
-              on agent_wakeup_requests.company_id = ${companyId}
-              and agent_wakeup_requests.idempotency_key = _review_tool_action_keys."idempotencyKey"
-              and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
-              and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
-              and agent_wakeup_requests.run_id = any(${sql.param(options.activeRunIds)}::uuid[])
+              w."id",
+              w."runId",
+              w."idempotencyKey"
+            from (
+              select
+                agent_wakeup_requests.id as "id",
+                agent_wakeup_requests.run_id as "runId",
+                agent_wakeup_requests.idempotency_key as "idempotencyKey",
+                ${toolActionRequestIdFromKeyExpr(sql`agent_wakeup_requests.idempotency_key`)} as "toolActionRequestId"
+              from agent_wakeup_requests
+              where agent_wakeup_requests.company_id = ${companyId}
+                and agent_wakeup_requests.run_id = any(${sql.param(options.activeRunIds)}::uuid[])
+                and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
+                and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
+            ) w
+            inner join tool_action_requests
+              on tool_action_requests.id = w."toolActionRequestId"
+              and tool_action_requests.company_id = ${companyId}
+              and tool_action_requests.issue_id = any(${sql.param(toolActionKeyIssueIds)}::uuid[])
+            where w."toolActionRequestId" is not null
           ) t
         )`
       : sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
             select
-              agent_wakeup_requests.id as "id",
-              agent_wakeup_requests.run_id as "runId",
-              agent_wakeup_requests.idempotency_key as "idempotencyKey"
-            from _review_tool_action_keys
-            inner join agent_wakeup_requests
-              on agent_wakeup_requests.company_id = ${companyId}
-              and agent_wakeup_requests.idempotency_key = _review_tool_action_keys."idempotencyKey"
-              and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
-              and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
-              and agent_wakeup_requests.run_id is not null
-            inner join heartbeat_runs
-              on heartbeat_runs.id = agent_wakeup_requests.run_id
-              and heartbeat_runs.company_id = ${companyId}
-              and heartbeat_runs.status IN ('queued', 'running', 'scheduled_retry')
-              and heartbeat_runs.status <> 'scheduled_retry'
+              w."id",
+              w."runId",
+              w."idempotencyKey"
+            from (
+              select
+                agent_wakeup_requests.id as "id",
+                agent_wakeup_requests.run_id as "runId",
+                agent_wakeup_requests.idempotency_key as "idempotencyKey",
+                ${toolActionRequestIdFromKeyExpr(sql`agent_wakeup_requests.idempotency_key`)} as "toolActionRequestId"
+              from heartbeat_runs
+              inner join agent_wakeup_requests
+                on agent_wakeup_requests.company_id = ${companyId}
+                and agent_wakeup_requests.run_id = heartbeat_runs.id
+                and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
+                and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
+              where heartbeat_runs.company_id = ${companyId}
+                and heartbeat_runs.status IN ('queued', 'running')
+            ) w
+            inner join tool_action_requests
+              on tool_action_requests.id = w."toolActionRequestId"
+              and tool_action_requests.company_id = ${companyId}
+              and tool_action_requests.issue_id = any(${sql.param(toolActionKeyIssueIds)}::uuid[])
+            where w."toolActionRequestId" is not null
           ) t
         )`
     : emptyJson;
