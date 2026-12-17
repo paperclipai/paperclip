@@ -515,4 +515,109 @@ describe("Timeline progressive loading and abort handling", () => {
     expect(timelineApi.get).toHaveBeenCalledTimes(1);
     expect(signals[0]?.aborted).toBe(false);
   });
+
+  it("aborts an in-flight request when switching back to a fresh cached scope", async () => {
+    routeState.streamlined = true;
+    routeState.streamlinedLoaded = true;
+    routeState.search = "?projectId=project-1";
+
+    let secondSignal: AbortSignal | undefined;
+    timelineApi.get.mockImplementation(
+      (_companyId, params, options?: { signal?: AbortSignal }) => {
+        if (params.projectId === "project-1") {
+          return Promise.resolve(
+            makePage({
+              offset: 0,
+              limit: 200,
+              totalIssues: 1,
+              hasMore: false,
+              spans: [makeSpan("run-1", "issue-1")],
+            }),
+          );
+        }
+        secondSignal = options?.signal;
+        return new Promise<WorkTimelineResult>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+    expect(timelineApi.get).toHaveBeenCalledTimes(1);
+
+    routeState.search = "?projectId=project-2";
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(secondSignal).toBeDefined();
+    });
+    expect(secondSignal!.aborted).toBe(false);
+    expect(timelineApi.get).toHaveBeenCalledTimes(2);
+
+    routeState.search = "?projectId=project-1";
+    await render(<Timeline />);
+
+    expect(secondSignal!.aborted).toBe(true);
+    expect(timelineApi.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts an in-flight Load older request when clearing the start date input", async () => {
+    let page2Signal: AbortSignal | undefined;
+    let callIndex = 0;
+    timelineApi.get.mockImplementation(
+      (_companyId, params, options?: { signal?: AbortSignal }) => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return Promise.resolve(
+            makePage({
+              offset: 0,
+              limit: 200,
+              totalIssues: 450,
+              hasMore: true,
+              spans: [makeSpan("run-1", "issue-1")],
+            }),
+          );
+        }
+        if ((params.offset ?? 0) === 200) {
+          page2Signal = options?.signal;
+        }
+        return new Promise<WorkTimelineResult>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+
+    const loadOlderButton = [...container.querySelectorAll("button")].find((btn) =>
+      /Load older/i.test(btn.textContent ?? ""),
+    );
+    await act(async () => {
+      loadOlderButton!.click();
+    });
+    await vi.waitFor(() => {
+      expect(page2Signal).toBeDefined();
+    });
+    expect(page2Signal!.aborted).toBe(false);
+
+    const startInput = container.querySelector<HTMLInputElement>('input[aria-label="Timeline start date"]');
+    expect(startInput).not.toBeNull();
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      nativeInputValueSetter.call(startInput!, "");
+      startInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    expect(page2Signal!.aborted).toBe(true);
+    expect(timelineApi.get).toHaveBeenCalledTimes(2);
+  });
 });

@@ -1,6 +1,5 @@
 import { withAgentAppearance } from "@paperclipai/shared";
 import { and, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
-import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -21,12 +20,12 @@ import {
   isStraddlingRun,
   loadOverlappingRunSummaries,
   loadOverlappingRuns,
-  overlappingRunArmConditions,
+  loadStraddlingRunIds,
   ownershipActivityActionCondition,
   runOverlapsWindow,
   timelineOwnershipProjection,
   type OverlappingRunRow,
-  type OverlappingRunSummary,
+  type OverlappingRunSummaryResult,
 } from "./work-timeline-sql.js";
 
 // DTO types are shared with the UI via @paperclipai/shared so both sides consume
@@ -197,7 +196,8 @@ function maybeUuidList(ids: Iterable<string>) {
   return Array.from(new Set(Array.from(ids).filter((id) => id.length > 0)));
 }
 
-export function workTimelineService(db: Db) {
+export function workTimelineService(db: Db, options?: { maxSourceRows?: number }) {
+  const maxSourceRows = options?.maxSourceRows ?? MAX_SOURCE_ROWS;
   async function filterReadableIssues(
     rows: IssueRow[],
     canReadIssue: NonNullable<WorkTimelineQuery["canReadIssue"]> | undefined,
@@ -381,16 +381,16 @@ export function workTimelineService(db: Db) {
     const offset = normalizeOffset(input.offset);
 
     let candidateIssueIds: string[];
-    let prefetchedRuns: OverlappingRunSummary[] | null = null;
+    let prefetchedRuns: OverlappingRunSummaryResult | null = null;
     if (input.issueId) {
       candidateIssueIds = [input.issueId];
     } else {
       const [nonRunIds, overlappingRuns] = await runBounded([
-        () => collectNonRunCandidateIssueIds(db, input, from, to, MAX_SOURCE_ROWS),
-        () => loadOverlappingRunSummaries(db, input.companyId, from, to, MAX_SOURCE_ROWS),
+        () => collectNonRunCandidateIssueIds(db, input, from, to, maxSourceRows),
+        () => loadOverlappingRunSummaries(db, input.companyId, from, to, maxSourceRows),
       ] as const);
       prefetchedRuns = overlappingRuns;
-      candidateIssueIds = maybeUuidList([...nonRunIds, ...extractRunCandidateIssueIds(overlappingRuns, MAX_SOURCE_ROWS)]);
+      candidateIssueIds = maybeUuidList([...nonRunIds, ...extractRunCandidateIssueIds(overlappingRuns.rows, maxSourceRows)]);
     }
 
     const loadedIssues = await loadIssues(input, candidateIssueIds);
@@ -578,109 +578,65 @@ export function workTimelineService(db: Db) {
           ),
         );
 
-    let contextRunRows: OverlappingRunRow[];
-    let activityRunRows: Array<Omit<OverlappingRunRow, "issueId"> & { issueId: string }>;
-    let commentRows: Awaited<ReturnType<typeof queryComments>>;
-    let approvalRows: Awaited<ReturnType<typeof queryApprovals>>;
-    let interactionRows: Awaited<ReturnType<typeof queryInteractions>>;
-    let logRows: Awaited<ReturnType<typeof queryOwnershipLogs>>;
-
-    if (prefetchedRuns !== null) {
+    const useCompletePrefetch = prefetchedRuns !== null && !prefetchedRuns.truncated;
+    const contextIssueByRunId = new Map<string, string>();
+    const prefetchedStraddlingRunIds: string[] = [];
+    if (prefetchedRuns !== null && !prefetchedRuns.truncated) {
       const readableIssueIdSet = new Set(readableIssueIds);
-      const contextIssueByRunId = new Map<string, string>();
-      const straddlingRunIdList: string[] = [];
-      for (const run of prefetchedRuns) {
+      for (const run of prefetchedRuns.rows) {
         if (run.issueId !== null && readableIssueIdSet.has(run.issueId)) {
           contextIssueByRunId.set(run.runId, run.issueId);
         }
         if (isStraddlingRun(run, from, to)) {
-          straddlingRunIdList.push(run.runId);
+          prefetchedStraddlingRunIds.push(run.runId);
         }
       }
-      const straddlingRunIds = maybeUuidList(straddlingRunIdList);
-
-      const [inWindowPairs, straddlingPairs, comments, approvalResults, interactions, logs] = await runBounded([
-        queryInWindowPairs,
-        () => queryStraddlingPairs(straddlingRunIds),
-        queryComments,
-        queryApprovals,
-        queryInteractions,
-        queryOwnershipLogs,
-      ] as const);
-
-      commentRows = comments;
-      approvalRows = approvalResults;
-      interactionRows = interactions;
-      logRows = logs;
-
-      const pairs = [...inWindowPairs, ...straddlingPairs];
-      const selectedRunIds = maybeUuidList([
-        ...contextIssueByRunId.keys(),
-        ...pairs.map((pair) => pair.runId ?? ""),
-      ]);
-      const loadedRuns = selectedRunIds.length > 0 ? await queryRunsByIds(selectedRunIds) : [];
-      const runById = new Map(loadedRuns.map((run) => [run.runId, run]));
-
-      contextRunRows = [];
-      for (const [runId, issueId] of contextIssueByRunId) {
-        const run = runById.get(runId);
-        if (run) contextRunRows.push({ ...run, issueId });
-      }
-      activityRunRows = pairs.flatMap((pair) => {
-        if (!pair.runId) return [];
-        const run = runById.get(pair.runId);
-        return run ? [{ ...run, issueId: pair.issueId }] : [];
-      });
-    } else {
-      const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(input.companyId, from, to);
-      const fromIso = from.toISOString();
-      const toIso = to.toISOString();
-      const finishedOutsideWindow = sql`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
-
-      const [
-        loadedContextRuns,
-        inWindowPairs,
-        straddlingRuns,
-        comments,
-        approvalResults,
-        interactions,
-        logs,
-      ] = await runBounded([
-        () => loadOverlappingRuns(db, input.companyId, from, to, readableIssueIds),
-        queryInWindowPairs,
-        () =>
-          unionAll(
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, finishedOutsideWindow)),
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
-          ),
-        queryComments,
-        queryApprovals,
-        queryInteractions,
-        queryOwnershipLogs,
-      ] as const);
-
-      contextRunRows = loadedContextRuns;
-      commentRows = comments;
-      approvalRows = approvalResults;
-      interactionRows = interactions;
-      logRows = logs;
-
-      const straddlingRunIds = maybeUuidList(straddlingRuns.map((row) => row.runId));
-      const straddlingPairs = await queryStraddlingPairs(straddlingRunIds);
-      const pairs = [...inWindowPairs, ...straddlingPairs];
-      const runIds = maybeUuidList(pairs.map((pair) => pair.runId ?? ""));
-      if (runIds.length === 0) {
-        activityRunRows = [];
-      } else {
-        const runs = await queryRunsByIds(runIds);
-        const runById = new Map(runs.map((run) => [run.runId, run]));
-        activityRunRows = pairs.flatMap((pair) => {
-          const run = pair.runId ? runById.get(pair.runId) : undefined;
-          return run ? [{ ...run, issueId: pair.issueId }] : [];
-        });
-      }
     }
+
+    const [
+      scopedContextRuns,
+      inWindowPairs,
+      prefetchedStraddlingPairs,
+      loadedStraddlingRuns,
+      commentRows,
+      approvalRows,
+      interactionRows,
+      logRows,
+    ] = await runBounded([
+      () => (useCompletePrefetch ? Promise.resolve([] as OverlappingRunRow[]) : loadOverlappingRuns(db, input.companyId, from, to, readableIssueIds)),
+      queryInWindowPairs,
+      () => (useCompletePrefetch ? queryStraddlingPairs(maybeUuidList(prefetchedStraddlingRunIds)) : Promise.resolve([])),
+      () => (useCompletePrefetch ? Promise.resolve([]) : loadStraddlingRunIds(db, input.companyId, from, to)),
+      queryComments,
+      queryApprovals,
+      queryInteractions,
+      queryOwnershipLogs,
+    ] as const);
+
+    const straddlingPairs = useCompletePrefetch
+      ? prefetchedStraddlingPairs
+      : await queryStraddlingPairs(maybeUuidList(loadedStraddlingRuns.map((row) => row.runId)));
+
+    const pairs = [...inWindowPairs, ...straddlingPairs];
+    const selectedRunIds = maybeUuidList([
+      ...(useCompletePrefetch ? contextIssueByRunId.keys() : []),
+      ...pairs.map((pair) => pair.runId ?? ""),
+    ]);
+    const loadedRuns = selectedRunIds.length > 0 ? await queryRunsByIds(selectedRunIds) : [];
+    const runById = new Map(loadedRuns.map((run) => [run.runId, run]));
+
+    const contextRunRows: OverlappingRunRow[] = useCompletePrefetch
+      ? Array.from(contextIssueByRunId.entries()).flatMap(([runId, issueId]) => {
+        const run = runById.get(runId);
+        return run ? [{ ...run, issueId }] : [];
+      })
+      : scopedContextRuns;
+
+    const activityRunRows = pairs.flatMap((pair) => {
+      if (!pair.runId) return [];
+      const run = runById.get(pair.runId);
+      return run ? [{ ...run, issueId: pair.issueId }] : [];
+    });
 
     const spanByRunId = new Map<string, WorkTimelineSpan>();
     for (const row of [...contextRunRows, ...activityRunRows]) {

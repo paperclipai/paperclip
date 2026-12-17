@@ -211,14 +211,30 @@ export function extractRunCandidateIssueIds(runs: OverlappingRunSummary[], maxSo
     .map(([issueId]) => issueId);
 }
 
-export function loadOverlappingRunSummaries(db: Db, companyId: string, from: Date, to: Date, maxSourceRows: number) {
+export type OverlappingRunSummaryResult = {
+  rows: OverlappingRunSummary[];
+  truncated: boolean;
+};
+
+export async function loadOverlappingRunSummaries(
+  db: Db,
+  companyId: string,
+  from: Date,
+  to: Date,
+  maxSourceRows: number,
+): Promise<OverlappingRunSummaryResult> {
   const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
   const runIssueId = runIssueIdExpr();
   const maxSourceRowsLimit = sqlPositiveIntLiteral(maxSourceRows) as unknown as number;
 
-  const selectSummaryArm = (armCondition: SQL, orderCol: typeof heartbeatRuns.finishedAt | typeof heartbeatRuns.createdAt) =>
+  const selectSummaryArm = (
+    armIndex: 0 | 1 | 2,
+    armCondition: SQL,
+    orderCol: typeof heartbeatRuns.finishedAt | typeof heartbeatRuns.createdAt,
+  ) =>
     db
       .select({
+        armIndex: sql<number>`${sql.raw(String(armIndex))}`.as("arm_index"),
         runId: heartbeatRuns.id,
         issueId: runIssueId,
         startedAt: heartbeatRuns.startedAt,
@@ -230,10 +246,44 @@ export function loadOverlappingRunSummaries(db: Db, companyId: string, from: Dat
       .orderBy(desc(orderCol))
       .limit(maxSourceRowsLimit);
 
+  const rawRows = await unionAll(
+    selectSummaryArm(0, finishedRunArm, heartbeatRuns.finishedAt),
+    selectSummaryArm(1, liveRunArm, heartbeatRuns.createdAt),
+    selectSummaryArm(2, otherUnfinishedRunArm, heartbeatRuns.createdAt),
+  );
+
+  const armCounts = [0, 0, 0];
+  const rows: OverlappingRunSummary[] = [];
+  for (const row of rawRows) {
+    const idx = Number(row.armIndex);
+    if (idx === 0 || idx === 1 || idx === 2) {
+      armCounts[idx] = (armCounts[idx] ?? 0) + 1;
+    }
+    rows.push({
+      runId: row.runId,
+      issueId: row.issueId,
+      startedAt: row.startedAt,
+      finishedAt: row.finishedAt,
+      createdAt: row.createdAt,
+    });
+  }
+
+  return {
+    rows,
+    truncated: armCounts[0]! >= maxSourceRows || armCounts[1]! >= maxSourceRows || armCounts[2]! >= maxSourceRows,
+  };
+}
+
+export function loadStraddlingRunIds(db: Db, companyId: string, from: Date, to: Date) {
+  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const fromIso = from.toISOString();
+  const toIso = to.toISOString();
+  const finishedOutsideWindow = sql`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
+
   return unionAll(
-    selectSummaryArm(finishedRunArm, heartbeatRuns.finishedAt),
-    selectSummaryArm(liveRunArm, heartbeatRuns.createdAt),
-    selectSummaryArm(otherUnfinishedRunArm, heartbeatRuns.createdAt),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, finishedOutsideWindow)),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
   );
 }
 

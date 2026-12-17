@@ -333,6 +333,11 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
 
   useEffect(() => {
     mountedRef.current = true;
+    const existing = requestControllerRef.current;
+    if (existing && existing.key !== timelineRequestKey) {
+      existing.controller.abort();
+      requestControllerRef.current = null;
+    }
     const key = timelineRequestKey;
     return () => {
       mountedRef.current = false;
