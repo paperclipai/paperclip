@@ -732,25 +732,30 @@ async function upsertRecord(ctx: RecordToolContext) {
 }
 
 /**
- * Expresses `update_record` relation deltas as relation patch objects
- * (`{ add, remove }`) in the PATCH properties, so the record route applies the
- * field patch and every relation change in one transaction and one loopback
- * request instead of one request (and full record reload) per delta.
+ * Expresses the `add` half of `update_record` relation deltas as relation patch
+ * objects (`{ add }`) in the PATCH properties, so the record route applies the
+ * field patch and the links in one transaction and one loopback request
+ * instead of one request (and full record reload) per delta.
  *
- * Returns null, keeping the sequential relation requests, whenever folding
- * could change the outcome: a column named twice, a target both added and
- * removed (sequential calls end with it removed), a column also set in
+ * Removals stay on the dedicated relation endpoint, after the PATCH, exactly
+ * as before: that endpoint also re-evaluates requirements that watch the
+ * unlinked targets, and running removals after additions keeps the previous
+ * add-then-remove outcome when an add and a remove name the same record
+ * through different references.
+ *
+ * Returns null, keeping every relation request sequential, when folding could
+ * change the outcome: a column named twice, a column also set in
  * `properties`, or a UUID column reference that cannot be matched against
  * key-named properties client-side.
  */
-function foldRelationDeltasIntoProperties(
+function foldRelationAddsIntoProperties(
   properties: Record<string, unknown> | undefined,
   relations: ReadonlyArray<{ column: string; add?: string[]; remove?: string[] }> | undefined,
 ): Record<string, unknown> | null {
   const deltas = (relations ?? []).filter(
     (rel) => (rel.add?.length ?? 0) > 0 || (rel.remove?.length ?? 0) > 0,
   );
-  if (deltas.length === 0) return null;
+  if (!deltas.some((rel) => (rel.add?.length ?? 0) > 0)) return null;
   const propertyKeys = Object.keys(properties ?? {}).map((key) => key.trim().toLowerCase());
   const usesUuidRefs =
     propertyKeys.some((key) => RECORD_TOOL_UUID_RE.test(key)) ||
@@ -763,12 +768,10 @@ function foldRelationDeltasIntoProperties(
     const normalized = columnRef.toLowerCase();
     if (seen.has(normalized)) return null;
     seen.add(normalized);
-    const removed = new Set((rel.remove ?? []).map((target) => target.trim().toLowerCase()));
-    if ((rel.add ?? []).some((target) => removed.has(target.trim().toLowerCase()))) return null;
-    folded[columnRef] = {
-      ...(rel.add?.length ? { add: rel.add } : {}),
-      ...(rel.remove?.length ? { remove: rel.remove } : {}),
-    };
+    if (!rel.add?.length) continue;
+    // Column keys are lowercase slugs; the relation endpoint matches them
+    // case-insensitively, while property lookup is exact. UUIDs stay as-is.
+    folded[RECORD_TOOL_UUID_RE.test(columnRef) ? columnRef : normalized] = { add: rel.add };
   }
   return folded;
 }
@@ -785,8 +788,8 @@ async function updateRecord(ctx: RecordToolContext) {
   for (const field of ["title", "recordKey", "properties", "body", "externalRef", "archived"] as const) {
     if (parsed[field] !== undefined) patchPayload[field] = parsed[field];
   }
-  const foldedRelations = foldRelationDeltasIntoProperties(parsed.properties, parsed.relations);
-  if (foldedRelations) patchPayload.properties = foldedRelations;
+  const foldedProperties = foldRelationAddsIntoProperties(parsed.properties, parsed.relations);
+  if (foldedProperties) patchPayload.properties = foldedProperties;
   if (Object.keys(patchPayload).length > 0) {
     if (expectedGen !== undefined) patchPayload.expectedGeneration = expectedGen;
     latest = await ctx.call<CompanyRecordDetail>(
@@ -797,8 +800,8 @@ async function updateRecord(ctx: RecordToolContext) {
     if (expectedGen !== undefined) expectedGen = latest.generation;
   }
 
-  for (const rel of foldedRelations ? [] : (parsed.relations ?? [])) {
-    if (rel.add && rel.add.length > 0) {
+  for (const rel of parsed.relations ?? []) {
+    if (!foldedProperties && rel.add && rel.add.length > 0) {
       latest = await ctx.call<CompanyRecordDetail>(
         "POST",
         recordApiPath(ctx.companyId, recordId, "/relations"),

@@ -624,13 +624,14 @@ describe("record tools", () => {
     expect(result.record.generation).toBe(3);
   });
 
-  it("keeps sequential relation requests when folding into properties could change the outcome", async () => {
+  it("folds relation adds into the PATCH, keeps removals on the relation endpoint, and keeps everything sequential when folding could change the outcome", async () => {
     const api = fakeApi({
       [`PATCH /companies/${COMPANY}/records/${RECORD_ID}`]: { body: recDetail({ generation: 3 }) },
-      [`POST /companies/${COMPANY}/records/${RECORD_ID}/relations`]: { body: recDetail({ generation: 4 }) },
-      [`DELETE /companies/${COMPANY}/records/${RECORD_ID}/relations`]: { body: recDetail({ generation: 5 }) },
+      [`DELETE /companies/${COMPANY}/records/${RECORD_ID}/relations`]: { body: recDetail({ generation: 4 }) },
     });
-    // The same target is both added and removed: sequential calls end with it removed.
+    // Adds ride in the PATCH (mixed-case key normalized); the removal runs after
+    // it on the relation endpoint, so add-then-remove of one record still ends
+    // unlinked and requirements watching the unlinked target are re-evaluated.
     await callRecordTool(
       {
         ...base,
@@ -638,7 +639,7 @@ describe("record tools", () => {
         arguments: {
           record: RECORD_ID,
           properties: { status: "active" },
-          relations: [{ column: "assets", add: ["Hero"], remove: ["hero"] }],
+          relations: [{ column: "Assets", add: ["Hero"], remove: ["hero"] }],
           expectedGeneration: 2,
         },
       },
@@ -646,12 +647,13 @@ describe("record tools", () => {
     );
     expect(api.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
       `PATCH /companies/${COMPANY}/records/${RECORD_ID}`,
-      `POST /companies/${COMPANY}/records/${RECORD_ID}/relations`,
       `DELETE /companies/${COMPANY}/records/${RECORD_ID}/relations`,
     ]);
-    expect(api.calls[0]?.body).toEqual({ properties: { status: "active" }, expectedGeneration: 2 });
-    expect(api.calls[1]?.body).toMatchObject({ column: "assets", targetRecords: ["Hero"], expectedGeneration: 3 });
-    expect(api.calls[2]?.body).toMatchObject({ column: "assets", targetRecords: ["hero"], expectedGeneration: 4 });
+    expect(api.calls[0]?.body).toEqual({
+      properties: { status: "active", assets: { add: ["Hero"] } },
+      expectedGeneration: 2,
+    });
+    expect(api.calls[1]?.body).toEqual({ column: "Assets", targetRecords: ["hero"], expectedGeneration: 3 });
 
     // The relation column is also named in properties.
     const second = fakeApi({
