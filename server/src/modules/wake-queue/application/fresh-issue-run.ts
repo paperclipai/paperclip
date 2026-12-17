@@ -6,7 +6,12 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
+import {
+  hasInteractionContinuationWakeContext,
+  isInteractionResolutionWakePayload,
+  RUN_LIVENESS_CONTINUATION_WAKE_REASON,
+} from "../domain/context.js";
+import { carriesWorkBeyondQueuedComments, EXECUTION_STAGE_WAKE_REASONS } from "../domain/execution-wake-freshness.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
 
@@ -31,8 +36,9 @@ type SaveWakeReceipt =
   | { kind: "insert"; seed: WakeReceiptSeed & Partial<DurableWakeAdmissionReceipt> }
   | { kind: "promote"; wakeId: string; agentId: string; payload: WakeReceiptSeed["payload"] };
 
-type DeferredCommentCandidate = {
+export type DeferredCommentCandidate = {
   id: string;
+  agentId: string;
   reason: string | null;
   idempotencyKey: string | null;
   payload: unknown;
@@ -83,14 +89,24 @@ type FreshIssueRunInput = {
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
-function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
+const COMMENT_WAKE_REASONS = ["issue_commented", "issue_reopened_via_comment"];
+const HANDOFF_ADOPTABLE_WAKE_REASONS = [
+  ...COMMENT_WAKE_REASONS,
+  ...EXECUTION_STAGE_WAKE_REASONS,
+  RUN_LIVENESS_CONTINUATION_WAKE_REASON,
+];
+
+export function isOrdinaryBoardComment(wake: DeferredCommentCandidate, handoffAgentId: string | null): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+  const fromHandoff = handoffAgentId !== null && wake.agentId === handoffAgentId;
+  const reasons = fromHandoff ? HANDOFF_ADOPTABLE_WAKE_REASONS : COMMENT_WAKE_REASONS;
   // Durable chat and interaction wakes carry their own actor, source, and session.
   return !wake.idempotencyKey?.startsWith("chat-inbound:") &&
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
-    ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
+    (fromHandoff || !carriesWorkBeyondQueuedComments(payload)) &&
+    reasons.includes(String(context.wakeReason ?? wake.reason)) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -138,7 +154,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake));
+      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake, handoffAgentId));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 

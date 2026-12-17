@@ -12,7 +12,7 @@ const PAPERCLIP_WAKE_COMMENT_KEY = "paperclipWakeComment";
 const PAPERCLIP_TASK_MARKDOWN_KEY = "paperclipTaskMarkdown";
 const PAPERCLIP_TASK_MARKDOWN_COMPACT_KEY = "paperclipTaskMarkdownCompact";
 
-const INTERACTION_CONTINUATION_CONTEXT_KEYS = [
+export const INTERACTION_CONTINUATION_CONTEXT_KEYS = [
   "interactionId",
   "interactionKind",
   "interactionStatus",
@@ -67,6 +67,32 @@ function mergeWakeCommentIds(...values: Array<unknown>): string[] {
 
 export function hasInteractionContinuationWakeContext(contextSnapshot: Record<string, unknown>): boolean {
   return INTERACTION_CONTINUATION_CONTEXT_KEYS.some((key) => readNonEmptyString(contextSnapshot[key]));
+}
+
+export const RUN_LIVENESS_CONTINUATION_WAKE_REASON = "run_liveness_continuation";
+
+export function carriesRunLivenessContinuation(seed: Record<string, unknown>) {
+  return readNonEmptyString(seed.wakeReason) === RUN_LIVENESS_CONTINUATION_WAKE_REASON ||
+    readNonEmptyString(seed.livenessContinuationSourceRunId) !== null;
+}
+
+const COMMENT_ONLY_WAKE_REASONS = ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"];
+
+export function isCommentOnlyWakeReason(reason: string | null) {
+  return reason === null || COMMENT_ONLY_WAKE_REASONS.includes(reason);
+}
+
+export function deferredWakePreservesIndependentContinuation(input: {
+  rowReason: string | null;
+  deferredContextSeed: Record<string, unknown>;
+  commentOnly?: boolean;
+}) {
+  const queuedReason = readNonEmptyString(input.deferredContextSeed.wakeReason) ?? readNonEmptyString(input.rowReason);
+  return (
+    hasInteractionContinuationWakeContext(input.deferredContextSeed) ||
+    input.deferredContextSeed.resumeIntent === true ||
+    !(input.commentOnly || isCommentOnlyWakeReason(queuedReason))
+  );
 }
 
 /**

@@ -1,5 +1,12 @@
+import { isUuidLike } from "@paperclipai/shared";
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
+import {
+  DEFERRED_WAKE_CONTEXT_KEY,
+  queuedCommentIdsFromRunContext,
+  queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInRunContext,
+  withQueuedCommentIdsInWakePayload,
+} from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
 import {
@@ -9,6 +16,14 @@ import {
   decideWakeOutcome,
   deriveImmediateRecoveryContextLabels,
 } from "../domain/policy.js";
+import { carriesRunLivenessContinuation } from "../domain/context.js";
+import {
+  carriesCurrentExecutionStage,
+  decideExecutionWakeFreshness,
+  STALE_EXECUTION_WAKE_REASON,
+  withExecutionWakeReasonRestored,
+  withoutStaleExecutionContext,
+} from "../domain/execution-wake-freshness.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -33,6 +48,7 @@ import type {
   WakeQueueHost,
   WakeQueueTransaction,
 } from "./ports.js";
+import { isOrdinaryBoardComment } from "./fresh-issue-run.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
 
@@ -181,6 +197,18 @@ async function runReleaseDrain(
       continue;
     }
 
+    const stageFreshness = decideExecutionWakeFreshness({ wake: candidate, issue });
+    if (stageFreshness === "stale") {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: STALE_EXECUTION_WAKE_REASON,
+        now: input.now,
+      });
+      continue;
+    }
+
     // A lead can post its closing comment before committing Done. Check
     // again when the source run releases its queue, using every original
     // comment ID so coalesced human or unrelated input is never hidden.
@@ -276,7 +304,9 @@ async function runReleaseDrain(
       liveNonSelfCommentIdsLength: liveness.liveNonSelfCommentIds.length,
       liveCommentIdsDiffer,
       containedSelfAuthoredComment: liveness.containedSelfAuthoredComment,
-      preservesIndependentContinuation: candidate.preservesIndependentContinuation,
+      preservesIndependentContinuation: candidate.preservesIndependentContinuation ||
+        carriesCurrentExecutionStage({ wake: candidate, issue }) ||
+        carriesRunLivenessContinuation(candidate.deferredContextSeed),
     });
 
     if (commentAction.kind === "cancel_empty") {
@@ -297,6 +327,7 @@ async function runReleaseDrain(
     }
 
     let workingCandidate = candidate;
+    let storedPayload = candidate.payload;
     if (commentAction.kind === "normalize") {
       const normalized = await ports.transaction.normalizeDeferredWakeCommentIds({
         companyId: run.companyId,
@@ -307,7 +338,23 @@ async function runReleaseDrain(
       });
       if (!normalized) continue;
       workingCandidate = normalized;
+      storedPayload = normalized.payload;
     }
+
+    if (stageFreshness === "stale_part") {
+      if (decideExecutionWakeFreshness({ wake: workingCandidate, issue }) === "stale") {
+        await ports.transaction.cancelDeferredWake({
+          companyId: run.companyId,
+          wakeId: workingCandidate.id,
+          agentId: workingCandidate.agentId,
+          reason: STALE_EXECUTION_WAKE_REASON,
+          now: input.now,
+        });
+        continue;
+      }
+      workingCandidate = withoutStaleExecutionContext(workingCandidate, issue);
+    }
+    workingCandidate = withExecutionWakeReasonRestored(workingCandidate, issue);
 
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
@@ -321,6 +368,16 @@ async function runReleaseDrain(
     }
 
     if (wakeOutcome.kind === "defer_agent_pause") {
+      if (workingCandidate.payload !== storedPayload) {
+        const stored = await ports.transaction.normalizeDeferredWakeCommentIds({
+          companyId: run.companyId,
+          wakeId: workingCandidate.id,
+          payload: workingCandidate.payload,
+          liveCommentIds: workingCandidate.queuedCommentIds,
+          now: input.now,
+        });
+        if (!stored) continue;
+      }
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }
@@ -348,6 +405,40 @@ async function runReleaseDrain(
   if (locked.handoffAssigneeAgentId) return { outcome: { kind: "released" }, postCommitEffects };
 
   return runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
+}
+
+async function readHandoffComments(
+  transaction: WakeQueueTransaction,
+  issue: IssueSnapshot,
+  candidate: DeferredWakeCandidate,
+): Promise<{ wakeIds: string[]; commentIds: string[] } | null> {
+  const handoffRunId = readNonEmptyString(candidate.deferredContextSeed.interruptedRunId);
+  if (
+    candidate.source !== "assignment" ||
+    (candidate.wakeReason ?? candidate.reason) !== "issue_assigned" ||
+    issue.assigneeAgentId !== candidate.agentId ||
+    !handoffRunId ||
+    !isUuidLike(handoffRunId)
+  ) return null;
+  const { handoffAgentId, candidates } = await transaction.readHandoffCommentCandidates({
+    companyId: candidate.companyId,
+    issueId: issue.id,
+    agentId: candidate.agentId,
+    handoffRunId,
+  });
+  if (!handoffAgentId) return null;
+  const adopted = candidates.filter((wake) => wake.agentId === handoffAgentId && isOrdinaryBoardComment(wake, handoffAgentId));
+  if (!adopted.length) return null;
+  const commentIds = await transaction.readUndeliveredLegacyCommentIds({
+    companyId: candidate.companyId,
+    issueId: issue.id,
+    agentId: candidate.agentId,
+    commentIds: [...new Set([
+      ...adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)),
+      ...queuedCommentIdsFromRunContext(candidate.deferredContextSeed),
+    ])],
+  });
+  return { wakeIds: adopted.map((wake) => wake.id), commentIds };
 }
 
 /**
@@ -489,7 +580,10 @@ async function promoteDeferredWake(
   delete promotedPayload["_paperclipWakeContext"];
   delete promotedPayload["queuedCommentInterrupt"];
 
-  const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
+  const handoff = await readHandoffComments(ports.transaction, currentIssue, workingCandidate);
+  const promotedContextSeed: Record<string, unknown> = handoff
+    ? withQueuedCommentIdsInRunContext(workingCandidate.deferredContextSeed, handoff.commentIds, handoff.wakeIds)
+    : { ...workingCandidate.deferredContextSeed };
   if (pauseHold.activePauseHold) {
     promotedContextSeed.treeHoldInteraction = true;
     promotedContextSeed.activeTreeHold = {
@@ -556,6 +650,12 @@ async function promoteDeferredWake(
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
+    ...(handoff ? {
+      adopted: {
+        wakeIds: handoff.wakeIds,
+        payload: withQueuedCommentIdsInWakePayload(workingCandidate.payload, handoff.commentIds),
+      },
+    } : {}),
     now: input.now,
   });
 
