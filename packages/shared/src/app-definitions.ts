@@ -29,6 +29,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "linear",
   "linkedin",
   "buffer",
+  "dreamdata",
   "okara",
   "spreadjam",
   "google-sheets",

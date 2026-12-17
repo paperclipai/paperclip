@@ -7030,6 +7030,50 @@
       "reviewedAt": "2026-12-13",
       "liveProof": "verified",
       "keyPermissions": "Copy your ZeroBounce API key from ZeroBounce Dashboard -> API. Paperclip invokes only read-only credit, usage, validation, format, activity, and AI scoring endpoints."
+    },
+    {
+      "app": "dreamdata",
+      "method": "managed",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read",
+        "reports:write",
+        "audiences:write",
+        "dashboards:write"
+      ],
+      "capability": "write",
+      "supportedActions": "List accessible Dreamdata accounts, check account currency, list and run saved Analytics Hub reports and metric drilldowns, query and inspect audiences and company journeys, build and run ad-hoc reports, and create new saved audiences, reports, and dashboards via Paperclip Cloud's managed dreamdata.mcp OAuth broker profile. All three save actions are additive create-only; no destructive delete tools exist in the documented MCP toolset. Undocumented administrative scopes (configuration:write, configuration:delete, activation:write) are intentionally omitted.",
+      "evidence": [
+        "https://developer.dreamdata.io/mcp/mcp-server/",
+        "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
+        "https://authenticate.dreamdata.io/.well-known/oauth-authorization-server/oauth/2.1"
+      ],
+      "reviewedAt": "2026-12-10",
+      "liveProof": "not-run",
+      "evidenceLimit": "Added on 2026-12-10 behind the default-off experimentalFeatureKey enableDreamdataConnector with companion Paperclip Cloud broker profile dreamdata.mcp (fixed callbacks https://my-staging.paperclip.app/v1/connector/oauth/dreamdata/callback and https://my.paperclip.app/v1/connector/oauth/dreamdata/callback) so hosted deployments satisfy Dreamdata's OAuth client allowlist. Public MCP 401 WWW-Authenticate, RFC 9728 protected-resource metadata, and RFC 8414 authorization-server metadata verified live on 2026-12-10; managed method also remains withheld by appWithPaperclipCloudConnectorAvailability until Dreamdata allowlists the Cloud callbacks (via mcp-feedback@dreamdata.io) and Paperclip Cloud enables dreamdata.mcp. Account-bound live OAuth, catalog discovery, read/save, refresh, and revocation proof pending allowlist approval."
+    },
+    {
+      "app": "dreamdata",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read",
+        "reports:write",
+        "audiences:write",
+        "dashboards:write"
+      ],
+      "capability": "write",
+      "supportedActions": "List accessible Dreamdata accounts, check account currency, list and run saved Analytics Hub reports and metric drilldowns, query and inspect audiences and company journeys, build and run ad-hoc reports, and create new saved audiences, reports, and dashboards using RFC 7591 dynamic client registration or a Dreamdata-allowlisted customer OAuth client ID (and optional client secret) under Advanced. Undocumented administrative scopes (configuration:write, configuration:delete, activation:write) are intentionally omitted.",
+      "evidence": [
+        "https://developer.dreamdata.io/mcp/mcp-server/",
+        "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
+        "https://authenticate.dreamdata.io/.well-known/oauth-authorization-server/oauth/2.1"
+      ],
+      "reviewedAt": "2026-12-10",
+      "liveProof": "not-run",
+      "evidenceLimit": "Acts as the automatic fallback method when Paperclip Cloud's dreamdata.mcp profile is not advertised, supporting RFC 7591 dynamic client registration on Dreamdata-allowlisted self-hosted callbacks and customer-supplied OAuth client credentials under Advanced (from mcp-feedback@dreamdata.io). Dreamdata's OAuth server uses a closed client/redirect-URI allowlist and does not support CIMD (client_id_metadata_document_supported: false). Public MCP and OAuth 2.1 metadata verified live on 2026-12-10; account-bound live OAuth proof pending allowlist approval."
     }
   ]
 }

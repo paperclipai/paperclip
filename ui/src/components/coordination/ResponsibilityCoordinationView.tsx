@@ -52,6 +52,8 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import {
   DatabaseCoordinationDrawerContent,
   RecordCoordinationDrawerContent,
@@ -698,7 +700,7 @@ export function ResponsibilityCoordinationView({
                               <span className="font-mono text-xs text-muted-foreground">
                                 {task.identifier ?? task.id.slice(0, 8)}
                               </span>
-                              <span className="truncate">{task.title}</span>
+                              <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
                             </Link>
                             {task.waitingReasons.length > 0 ? (
                               <span className="pl-6 text-xs text-muted-foreground">

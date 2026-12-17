@@ -36,7 +36,8 @@ import {
   Search,
 } from "lucide-react";
 import { Identity } from "./Identity";
-import { agentUrl, projectUrl } from "../lib/utils";
+import { agentUrl, cn, projectUrl } from "../lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
   SEARCH_OPERATOR_QUICK_FILTERS,
   buildSearchPathFromQuery,
@@ -472,7 +473,7 @@ export function CommandPalette() {
                   <span className="text-muted-foreground mr-2 font-mono text-xs">
                     {issue.identifier ?? issue.id.slice(0, 8)}
                   </span>
-                  <span className="flex-1 truncate">{issue.title}</span>
+                  <span className={cn("flex-1 truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                   {issue.assigneeAgentId && (() => {
                     const name = agentName(issue.assigneeAgentId);
                     return name ? <AgentIdentity agent={agents?.find((agent) => agent.id === issue.assigneeAgentId) ?? { id: issue.assigneeAgentId, name }} size="sm" className="ml-2 hidden sm:inline-flex" /> : null;
