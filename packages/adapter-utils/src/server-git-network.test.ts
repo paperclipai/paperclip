@@ -7,6 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "./host-process-policy.js";
+import { RECORD_LIMITS } from "./repository-records.js";
 import { LEFT_SHALLOW_LOCK_MS, withServerGitNetwork } from "./server-git-network.js";
 
 const run = promisify(execFile);
@@ -314,6 +315,22 @@ describe("network commands of the server", { timeout: 60_000 }, () => {
     await fetchAs();
     expect(read.mock.calls.filter(([name]) => name === file)).toEqual([]);
     read.mockRestore();
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
+  });
+
+  it.each([["below", false], ["over", true]])("also work when the references in the form reftable are %s the limit, and over it they are not listed", async (_name, isOver) => {
+    await prepare();
+    await fs.rm(path.join(repository, ".git/logs"), { recursive: true });
+    await git(repository, "refs", "migrate", "--ref-format=reftable");
+    await commit(origin, "later");
+    const usual = RECORD_LIMITS.reftableBytes;
+    if (isOver) RECORD_LIMITS.reftableBytes = 100;
+    const folders: Array<string | undefined> = [];
+    await withServerGitNetwork({ args: [...auth.args, "-C", repository, "fetch", "origin"], env: auth.env }, (args, env) => {
+      folders.push(env?.GIT_DIR);
+      return run("git", args, { env });
+    }).finally(() => { RECORD_LIMITS.reftableBytes = usual; });
+    expect(folders).toEqual([isOver ? undefined : expect.any(String)]);
     expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
   });
 

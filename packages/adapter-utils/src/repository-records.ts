@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 
-export const RECORD_LIMITS = { entries: 100_000, depth: 40, fileBytes: 32 * 1024 * 1024, totalBytes: 64 * 1024 * 1024 };
+export const RECORD_LIMITS = { entries: 100_000, depth: 40, fileBytes: 32 * 1024 * 1024, reftableBytes: 8 * 1024 * 1024, totalBytes: 64 * 1024 * 1024 };
 export const MAX_POINTER_BYTES = 8 * 1024;
 const OBJECT_NAME = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const HEADS = ["HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"];
@@ -101,6 +101,10 @@ export class RepositoryRecords {
     };
     if (!await isFileWithin("shallow", maxShallowBytes) || !await isFileWithin("packed-refs", RECORD_LIMITS.fileBytes)) return false;
     await this.list(this.commonFolder, "refs");
+    let tableBytes = 0;
+    for (const name of await this.list(this.commonFolder, "reftable")) {
+      if ((tableBytes += (await lstat(path.join(this.commonFolder, name)))?.size ?? 0) > RECORD_LIMITS.reftableBytes) return false;
+    }
     return this.entries <= RECORD_LIMITS.entries;
   }
 
