@@ -574,19 +574,20 @@ describe("Browse progressive render and aggregator poll stability", () => {
     });
   });
 
-  it("skips aggregator/apps queries on non-aggregator plugin detail pages like GitHub and Notion", async () => {
+  it("skips irrelevant aggregator/apps queries on plugin detail pages not served by those gateways", async () => {
     vi.mocked(toolsApi.listConnections).mockResolvedValue({
       connections: [activeComposioGateway(), activeArcadeGateway()],
     } as never);
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [
-        getConnectableAppDefinition("github"),
-        getConnectableAppDefinition("notion"),
+        getConnectableAppDefinition("anthropic"),
+        getConnectableAppDefinition("speko"),
+        getConnectableAppDefinition("slack"),
         getConnectableAppDefinition("composio"),
       ].filter(Boolean),
     } as never);
 
-    await renderBrowse("/APP/apps/plugin/gallery%3Agithub");
+    await renderBrowse("/APP/apps/plugin/gallery%3Aanthropic");
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
@@ -599,18 +600,94 @@ describe("Browse progressive render and aggregator poll stability", () => {
     });
     root = createRoot(host);
 
-    await renderBrowse("/APP/apps/plugin/gallery%3Anotion");
+    await renderBrowse("/APP/apps/plugin/gallery%3Aspeko");
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
 
     expect(toolsApi.listAggregatorApps).not.toHaveBeenCalled();
     expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
+
+    // Slack is offered by Arcade, not Composio — only the Arcade gateway is queried.
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(host);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "arcade",
+      apps: [],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+        error: null,
+      },
+    } as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps/plugin/gallery%3Aslack");
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+    expect(toolsApi.listAggregatorApps).toHaveBeenCalledWith("conn-arcade-1", expect.anything());
+  });
+
+  it("loads aggregator-backed accounts on native plugin detail pages like gallery:github with an empty query cache", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway()],
+    } as never);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [getConnectableAppDefinition("github")].filter(Boolean),
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "composio",
+      apps: [
+        {
+          provider: "composio",
+          connectionId: "conn-composio-1",
+          connectionName: "Work Composio",
+          toolkit: "github",
+          appSlug: "github",
+          appName: "GitHub",
+          accounts: [
+            {
+              id: "acct-gh-1",
+              alias: "octocat-work",
+              status: "active",
+              externalId: "ext-gh-1",
+              isDefault: true,
+              connectedAt: new Date(Date.now() - 60_000).toISOString(),
+            },
+          ],
+          freshness: "fresh",
+        },
+      ],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+        error: null,
+      },
+    } as unknown as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps/plugin/gallery%3Agithub");
+
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+      expect(host.textContent).toContain("octocat-work");
+    });
   });
 
   it("still loads aggregator/apps on aggregator gateway and aggregator-backed app detail pages without refetching on window focus", async () => {
     vi.mocked(toolsApi.listConnections).mockResolvedValue({
-      connections: [activeComposioGateway()],
+      connections: [activeComposioGateway(), activeArcadeGateway()],
     } as never);
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [getConnectableAppDefinition("composio")].filter(Boolean),
@@ -630,10 +707,12 @@ describe("Browse progressive render and aggregator poll stability", () => {
       },
     } as AggregatorAppsResponse);
 
+    // Viewing gallery:composio only queries the Composio gateway (not Arcade).
     await renderBrowse("/APP/apps/plugin/gallery%3Acomposio");
     await vi.waitFor(() => {
       expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
     });
+    expect(toolsApi.listAggregatorApps).toHaveBeenCalledWith("conn-composio-1", expect.anything());
 
     // Window focus must not refire listAggregatorApps while staleTime has not elapsed
     await act(async () => {
@@ -650,7 +729,7 @@ describe("Browse progressive render and aggregator poll stability", () => {
 
     await renderBrowse("/APP/apps/plugin/aggregator%3Asalesforce");
     await vi.waitFor(() => {
-      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(2);
     });
   });
 });

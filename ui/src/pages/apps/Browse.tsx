@@ -108,7 +108,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity, findComposioCatalogApp, type AggregatorAppCatalogEntry } from "@paperclipai/shared/aggregator-app-catalog";
+import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity, findComposioCatalogApp, type AggregatorAppCatalogEntry, type AppCatalogAggregator } from "@paperclipai/shared/aggregator-app-catalog";
 import { AggregatorConnectDialog, aggregatorAppConnectHref } from "./AggregatorConnectDialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
@@ -174,6 +174,54 @@ const BROWSE_QUERY_STALE_TIME_MS = 30_000;
 const AGGREGATOR_ACCOUNTS_POLL_MS = 60_000;
 const AGGREGATOR_WARM_SYNC_INTERVAL_MS = 5 * 60_000;
 const aggregatorSyncRetry = retryTransientOnly(0);
+
+const AGGREGATOR_PROVIDERS_BY_IDENTITY: Map<string, Set<AppCatalogAggregator>> = (() => {
+  const map = new Map<string, Set<AppCatalogAggregator>>();
+  for (const app of AGGREGATOR_APP_CATALOG) {
+    for (const alias of [app.name, app.slug, ...app.aliases]) {
+      const identity = aggregatorAppIdentity(alias);
+      let providers = map.get(identity);
+      if (!providers) {
+        providers = new Set();
+        map.set(identity, providers);
+      }
+      for (const route of app.routes) providers.add(route.provider);
+    }
+  }
+  return map;
+})();
+
+function isAggregatorGatewayRelevantToPlugin(
+  connection: ToolConnection,
+  pluginKey: string | undefined,
+  openRowSlug: string | undefined,
+  openEntryName: string | undefined,
+): boolean {
+  if (!pluginKey) return true;
+  const provider = appConnectionSourceSlug(connection);
+  if (isAppAggregator(openRowSlug ?? "")) {
+    return provider === openRowSlug;
+  }
+  if (pluginKey.startsWith("application:")) {
+    return connection.applicationId === pluginKey.slice("application:".length);
+  }
+  if (pluginKey.startsWith("network:")) {
+    return false;
+  }
+  // Custom Executor integrations are discovered dynamically from observed accounts,
+  // so an active Executor gateway can back any gallery or aggregator plugin page.
+  if (provider === "executor") {
+    return true;
+  }
+  if (!provider) return false;
+  const lookupKeys = [
+    pluginKey.startsWith("aggregator:") ? pluginKey.slice("aggregator:".length) : openRowSlug,
+    openEntryName,
+  ].filter((value): value is string => Boolean(value));
+  return lookupKeys.some((value) =>
+    AGGREGATOR_PROVIDERS_BY_IDENTITY.get(aggregatorAppIdentity(value))?.has(provider as AppCatalogAggregator) === true,
+  );
+}
 
 function aggregatorAccountsRefetchInterval(query: { state: { data?: AggregatorAppsResponse } }): number {
   return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_ACCOUNTS_POLL_MS;
@@ -573,18 +621,20 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const connectionsView = useQueryView(connectionsQuery);
   const chatEndpointsView = useQueryView(chatEndpointsQuery);
   const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
+  const openEntryName = useMemo(() => {
+    if (!openRowSlug) return undefined;
+    const galleryEntry = (galleryQuery.data?.apps ?? []).find((entry) => appDefinitionSlug(entry) === openRowSlug);
+    if (galleryEntry) return appDefinitionName(galleryEntry);
+    const definition = getConnectableAppDefinition(openRowSlug);
+    return definition ? appDefinitionName(definition) : undefined;
+  }, [galleryQuery.data, openRowSlug]);
   const aggregatorGateways = useMemo(() => (connectionsQuery.data?.connections ?? []).filter(connection =>
     isAppAggregator(appConnectionSourceSlug(connection)) && connection.transport === "mcp_remote" &&
     connection.status !== "archived" && !isRetiredComposioConnection(connection)), [connectionsQuery.data]);
-  const shouldLoadAggregatorAccounts =
-    !pluginKey
-    || pluginKey.startsWith("aggregator:")
-    || isAppAggregator(openRowSlug ?? "")
-    || (pluginKey.startsWith("application:")
-      && aggregatorGateways.some((connection) => connection.applicationId === pluginKey.slice("application:".length)));
   const aggregatorAccountQueryConfigs = useMemo(() => aggregatorGateways.map(connection => {
     const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
     const syncKey = [...accountsKey, "sync"] as const;
+    const relevant = isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName);
     return {
       queryKey: accountsKey,
       queryFn: async ({ signal }: { signal: AbortSignal }) => {
@@ -600,19 +650,19 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         }
         return data;
       },
-      enabled: identitySettled && shouldLoadAggregatorAccounts,
+      enabled: identitySettled && relevant,
       staleTime: AGGREGATOR_ACCOUNTS_POLL_MS,
       refetchOnWindowFocus: false as const,
       refetchInterval: aggregatorAccountsRefetchInterval,
     };
-  }), [aggregatorGateways, viewingUserId, identitySettled, shouldLoadAggregatorAccounts, queryClient]);
+  }), [aggregatorGateways, viewingUserId, identitySettled, pluginKey, openRowSlug, openEntryName, queryClient]);
   const aggregatorAccountsQueries = useQueries({ queries: aggregatorAccountQueryConfigs });
   const aggregatorSyncReadyMeta = useShallowStableItems(
-    aggregatorGateways.map((_, index) => {
+    aggregatorGateways.map((connection, index) => {
       const accountQuery = aggregatorAccountsQueries[index];
       const data = accountQuery?.data;
       const enabled =
-        shouldLoadAggregatorAccounts
+        isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
         && identitySettled
         && accountQuery?.isSuccess === true
         && data?.discovery.availability === "available"
