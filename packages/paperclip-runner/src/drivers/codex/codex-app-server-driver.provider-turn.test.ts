@@ -458,7 +458,14 @@ describe("Codex app-server driver after a controller restart during a wait for t
   const running = (id: string): ReportedTurn => ({ id, status: "inProgress" });
   const RECONCILIATION_LIST = 2;
 
-  async function turnsChangeDuringTheRead(reported: ReportedTurn[], changes: Array<ReportedTurn>, threadId = "thread-1") {
+  function pushChanges(transport: FakeCodexTransport, changes: ReportedTurn[]) {
+    for (const { id, status, awaitingProviderTurn } of changes) {
+      if (status === "inProgress") transport.push("turn/started", { threadId: "thread-1", turn: { id, status }, origin: "provider" });
+      else transport.push("turn/completed", { threadId: "thread-1", turn: { id, status, items: [] }, ...(awaitingProviderTurn ? { awaitingProviderTurn } : {}) });
+    }
+  }
+
+  async function turnsChangeDuringTheRead(reported: ReportedTurn[], changes: ReportedTurn[], threadId = "thread-1") {
     let lists = 0;
     return restartedDuringActiveTurn([], second => {
       const thread = (id: string) => ({ thread: { id, sessionId: "provider-session-1", cwd: WORKSPACE, turns: reported.map(turn => ({ ...turn, items: [] })) } });
@@ -470,10 +477,7 @@ describe("Codex app-server driver after a controller restart during a wait for t
         if (method !== "thread/turns/list") return response;
         lists += 1;
         if (lists !== RECONCILIATION_LIST) return response;
-        for (const { id, status, awaitingProviderTurn } of changes) {
-          if (status === "inProgress") second.push("turn/started", { threadId: "thread-1", turn: { id, status }, origin: "provider" });
-          else second.push("turn/completed", { threadId: "thread-1", turn: { id, status, items: [] }, ...(awaitingProviderTurn ? { awaitingProviderTurn } : {}) });
-        }
+        pushChanges(second, changes);
         await new Promise(done => setTimeout(done, 20));
         return response;
       };
@@ -496,6 +500,26 @@ describe("Codex app-server driver after a controller restart during a wait for t
     for (const turn of changes.filter(change => change.status === "completed")) expect(seen.filter(completedTurn(turn.id))).toHaveLength(1);
     expect(seen.at(-1)).toMatchObject({ payload: { activeTurnId } });
     await session.close({ reason: "fixture complete" });
+  });
+
+  it.each([
+    ["the active turn ended", [ended("turn-1", false)], [], [ended("turn-1", false)], null],
+    ["the active turn ended and the provider's turn runs", [ended("turn-1"), running("provider-1")], [], [ended("turn-1"), running("provider-1")], "provider-1"],
+    ["the provider's turn ended, and only its start arrived", [ended("turn-1"), ended("provider-1", false)], [ended("turn-1"), running("provider-1")], [ended("provider-1", false)], null],
+    ["the provider's next turn runs, and only the start of the one before arrived", [ended("turn-1"), ended("provider-1"), running("provider-2")], [ended("turn-1"), running("provider-1")], [ended("provider-1"), running("provider-2")], "provider-2"],
+  ])("does not continue with an old turn when the list already shows that %s", async (_case, reported, changes, late, activeTurnId) => {
+    const { recovery, transport } = await turnsChangeDuringTheRead(reported, changes);
+    expect(recovery.reason).toBeUndefined();
+    const session = recovery.session!;
+    const beforeLate = (await session.snapshot()).activeTurnId;
+    expect(reported.filter(turn => turn.status === "completed").map(turn => turn.id)).not.toContain(beforeLate);
+    pushChanges(transport, late);
+    await new Promise(done => setTimeout(done, 20));
+    expect((await session.snapshot()).activeTurnId).toBe(activeTurnId);
+    await session.close({ reason: "fixture complete" });
+    const seen = await streamUntil(session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>, () => false);
+    expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
+    for (const turn of reported.filter(turn => turn.status === "completed")) expect(seen.filter(completedTurn(turn.id))).toHaveLength(1);
   });
 
   it.each([
