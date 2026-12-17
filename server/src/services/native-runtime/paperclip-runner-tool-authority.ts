@@ -4119,8 +4119,11 @@ export class PaperclipRunnerToolAuthority {
     };
     return measureToolPhase("receipt", () => this.db.transaction(async tx => {
       if (operationId === "create_task") {
-        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, this.binding.companyId)).for("no key update");
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${this.binding.companyId}`}, 0))`);
+        // Company serialization waits are lock time, not receipt persistence.
+        await measureToolPhase("authorize", async () => {
+          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, this.binding.companyId)).for("no key update");
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${this.binding.companyId}`}, 0))`);
+        });
       }
       return mutate(tx);
     }));

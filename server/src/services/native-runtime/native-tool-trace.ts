@@ -1,17 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { CAPABILITY_SEMANTIC_TOOL_CATALOG } from "../../vendor/paperclip-runner/index.js";
 import type { NativeRunSpanScope, NativeRunTrace } from "./native-run-trace.js";
-
-const DEFAULT_SAFE_OPERATIONS = new Set<string>([
-  ...CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId),
-  "paperclip_finish", "paperclip_block",
-]);
-
-/** Fallback when the owning tool authority does not supply its closed operation vocabulary. */
-export function defaultNativeToolOperation(value: unknown): string {
-  const name = typeof value === "string" ? value.replace(/^mcp__paperclip__/, "") : "";
-  return DEFAULT_SAFE_OPERATIONS.has(name) ? name : "other";
-}
 
 /**
  * Timed phases inside `tool.execute`. `authorize` is run/actor/scope binding,
@@ -105,8 +93,8 @@ export function resolveSlowToolThresholdMs(value: string | undefined = process.e
 }
 
 export interface NativeToolTraceOptions {
-  /** The owning tool authority's closed operation vocabulary. */
-  classifyOperation?: (tool: unknown) => string;
+  /** The owning tool authority's closed operation vocabulary (`nativeToolTelemetryOperation`). */
+  classifyOperation: (tool: unknown) => string;
   runId?: string;
   companyId?: string;
   slowToolMs?: number;
@@ -114,8 +102,8 @@ export interface NativeToolTraceOptions {
 }
 
 /** Provider stream IDs and MCP request IDs are separate namespaces. Never join by name or order. */
-export function createNativeToolTrace(trace: NativeRunTrace, now: () => number = Date.now, options: NativeToolTraceOptions = {}) {
-  const operation = options.classifyOperation ?? defaultNativeToolOperation;
+export function createNativeToolTrace(trace: NativeRunTrace, now: () => number, options: NativeToolTraceOptions) {
+  const operation = options.classifyOperation;
   const slowToolMs = options.slowToolMs ?? resolveSlowToolThresholdMs();
   let firstCompletion = false;
   const announced = new Map<string, { startedAtMs: number; lastInputAtMs?: number; operation: string }>();

@@ -3,7 +3,7 @@ import { createNativeRunTrace } from "./native-run-trace.js";
 import { createNativeToolTrace, measureToolPhase, resolveSlowToolThresholdMs } from "./native-tool-trace.js";
 import { nativeToolTelemetryOperation } from "./paperclip-runner-tool-authority.js";
 
-function phaseFixture(options: Parameters<typeof createNativeToolTrace>[2] = {}) {
+function phaseFixture(options: Partial<Parameters<typeof createNativeToolTrace>[2]> = {}) {
   let now = 1_000;
   const spans: Record<string, unknown>[] = [];
   const otel: Array<{ name: string; parent: string | null }> = [];
@@ -25,7 +25,7 @@ function phaseFixture(options: Parameters<typeof createNativeToolTrace>[2] = {})
   });
   trace.start("agent.turn");
   const tick = (ms: number) => { now += ms; };
-  return { spans, otel, tick, timing: createNativeToolTrace(trace, () => now, options) };
+  return { spans, otel, tick, timing: createNativeToolTrace(trace, () => now, { classifyOperation: nativeToolTelemetryOperation, ...options }) };
 }
 
 describe("tool.execute phases", () => {
