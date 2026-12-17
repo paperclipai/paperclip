@@ -8,6 +8,7 @@ export function tokenAccountingProvenance(usage: unknown): typeof PER_RUN_MARKER
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return undefined;
   const row = usage as Record<string, unknown>;
   if (row.usageSource !== "per_run" || row.accountingReceiptReady !== true || row.accountingCaptureFailed === true) return undefined;
+  if (inferredLateUsage(row)) return undefined;
   if (![row.inputTokens, row.cachedInputTokens, row.outputTokens]
     .every(value => typeof value === "number" && Number.isFinite(value) && value >= 0)) return undefined;
   if (typeof row.accountingReceiptId === "string") {
@@ -15,6 +16,11 @@ export function tokenAccountingProvenance(usage: unknown): typeof PER_RUN_MARKER
     if (row.accountingReceiptOwner === "native_producer") return PER_RUN_MARKER;
   }
   return row.accountingVersion === "per-run/v1" && row.usageCompleteness === "complete" ? PER_RUN_MARKER : undefined;
+}
+
+function inferredLateUsage(row: Record<string, unknown>): boolean {
+  const deltas = row.accountingLateDeltas;
+  return !!deltas && typeof deltas === "object" && (deltas as Record<string, unknown>).inferred === true;
 }
 
 function receiptUsageLost(row: Record<string, unknown>): boolean {

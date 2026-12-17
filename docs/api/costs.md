@@ -87,7 +87,7 @@ The server sets the marker on a run's cost events from the usage it saved for th
 
 A receipt whose usage is only a lower bound, because a provider turn was lost on restore and never reported its usage, counts as `false`. A receipt the adapter marks incomplete, such as session-delta usage whose baseline is missing, whose counter was reset, or whose value is a default 0, is not ready, so its events count as `false`. So does session-cumulative usage.
 
-The marker goes only on the run's own charge (and its per-model parts). A late usage increment, which the server posts as a separate cost event when a provider reports more usage after the run was charged, is only a part of a run, so it has no marker and makes any row that counts it `false`.
+The marker goes only on the run's own charge (and its per-model parts). A late usage increment, which the server posts as a separate cost event when a provider reports more usage after the run was charged, is only a part of a run, so it has no marker and makes any row that counts it `false`. When a late report does not prove which run it belongs to, the server adds it as an inferred increment to the session's latest finished run, or to the reporting run when there is none. That run's usage record then has no marker, so its timeline span is `false`.
 
 ## Subscriptions and Provider Quota
 
