@@ -25,11 +25,11 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
   const restore = (options: { conflictPolicy?: "reject" } = {}) => mergeDirectoryWithBaseline({
     baseline, sourceDir: incoming, targetDir: local, checkRepositories: true, onFilesNotWritten: (message) => { notices.push(message); }, ...options,
   });
-  const refuse = (work: "rename" | "rm" | "symlink" | "mkdir" | "access", names: string[], code = "EPERM") => {
+  const refuse = (work: "rename" | "rm" | "symlink" | "mkdir" | "access" | "open", names: string[], code = "EPERM") => {
     const original = fs[work] as (file: unknown, ...rest: unknown[]) => Promise<void>;
     vi.spyOn(fs, work).mockImplementation((async (file: unknown, ...rest: unknown[]) => {
       if (names.some((name) => String(work === "rename" || work === "symlink" ? rest[0] : file).endsWith(name))) throw Object.assign(new Error(code), { code });
-      await original(file, ...rest);
+      return await original(file, ...rest);
     }) as never);
   };
   const journals = async () => (await fs.readdir(root, { recursive: true })).filter((name) => name.includes(".folders"));
@@ -217,6 +217,34 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
       expect(await Promise.all([".git/HEAD", "a/open", "z"].map(read))).toEqual(["ref: refs/heads/other\n", "before", "after"]);
     });
 
+    it.each(["docs/HEAD", "docs/commondir"])("adds %s as an ordinary file when another file was skipped", async (name) => {
+      await setUp({ "docs/one": "before" }, { [name]: "Some text", "a/open": "after" });
+      refuse("rename", ["a/open"]);
+      await restore();
+      expect(await Promise.all([name, "a/open", "z"].map(read))).toEqual(["Some text", "before", "after"]);
+      expect(notices).toEqual([expect.stringContaining('"a/open"')]);
+    });
+
+    it("does not complete a repository when a link that sorts after its HEAD cannot be made", async () => {
+      await setUp({ "zz/one": "" }, { "x/HEAD": head, "x/objects/info/packs": "", "x/refs/heads/main": "", "x/config": plain });
+      await fs.symlink("one", path.join(incoming, "zz/link"));
+      const { symlink } = fs;
+      vi.spyOn(fs, "symlink").mockImplementation(async (target, file) => {
+        if (path.dirname(String(file)) === path.join(local, "zz")) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+        await symlink(target, file);
+      });
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(await Promise.all(["x/HEAD", "x/config", "zz/link"].map(read))).toEqual(["ENOENT", plain, "ENOENT"]);
+    });
+
+    it("treats a new HEAD that cannot be read as a file of a repository", async () => {
+      await setUp({ "docs/one": "before" }, { "docs/HEAD": "Some text", "a/open": "after" });
+      refuse("rename", ["a/open"]);
+      refuse("open", ["incoming/docs/HEAD"], "EACCES");
+      await expect(restore()).rejects.toMatchObject({ code: "EPERM" });
+      expect(await Promise.all(["docs/HEAD", "z"].map(read))).toEqual(["ENOENT", "after"]);
+    });
+
     it("keeps the other files when the folder has an ordinary file named HEAD", async () => {
       await setUp({ "docs/HEAD": "Some text", "docs/one": "before" }, { "docs/one": "after" });
       refuse("rename", ["docs/one"]);
@@ -307,6 +335,102 @@ describe.skipIf(!isRestricted)("a restore into read-only folders", () => {
     expect(await Promise.all(["a/locked/mine", "a/locked/zz/mine", "z"].map(read))).toEqual(["mine", "mine", "after"]);
     expect(notices).toEqual([expect.stringContaining('"a/locked"')]);
   });
+
+  it.each(["file", "link"])("keeps the saved files of a folder that has to become a %s when a local folder in it cannot be emptied", async (kind) => {
+    await put(local, "a/locked/mine/one", "mine");
+    await fs.rm(path.join(incoming, "a/locked"), { recursive: true });
+    if (kind === "file") await put(incoming, "a/locked", "after");
+    else await fs.symlink("open", path.join(incoming, "a/locked"));
+    refuse("access", ["a/locked/mine"]);
+    await restore();
+    expect(await Promise.all(["a/locked/one", "a/locked/deep/three", "a/locked/mine/one", "z"].map(read))).toEqual(["before", "before", "mine", "after"]);
+    expect(notices).toEqual([expect.stringContaining('"a/locked"')]);
+  });
+
+  it("keeps the saved files of a folder that is not replaced because it has excluded files", async () => {
+    await put(local, "a/locked/node_modules/keep", "mine");
+    baseline = await captureDirectorySnapshot(local, { exclude: ["*/node_modules"] });
+    await fs.rm(path.join(incoming, "a/locked"), { recursive: true });
+    await put(incoming, "a/locked", "after");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await restore();
+    expect(await Promise.all(["a/locked/one", "a/locked/deep/three", "a/locked/node_modules/keep", "z"].map(read))).toEqual(["before", "before", "mine", "after"]);
+    expect(notices).toEqual([expect.stringMatching(/did not replace.*"a\/locked"/)]);
+  });
+
+  it("names a local folder that is not replaced by a new file because it has excluded files", async () => {
+    await put(local, "new/node_modules/keep", "mine");
+    baseline = await captureDirectorySnapshot(local, { exclude: ["*/node_modules", "new"] });
+    baseline.exclude.pop();
+    await put(incoming, "new", "after");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await restore();
+    expect(await Promise.all(["new/node_modules/keep", "z"].map(read))).toEqual(["mine", "after"]);
+    expect(notices).toEqual([expect.stringMatching(/did not replace.*"new"/)]);
+  });
+
+  it("deletes the saved files of a deleted folder and keeps its excluded files", async () => {
+    await put(local, "a/locked/node_modules/keep", "mine");
+    baseline = await captureDirectorySnapshot(local, { exclude: ["*/node_modules"] });
+    await fs.rm(path.join(incoming, "a/locked"), { recursive: true });
+    await restore();
+    expect(await Promise.all(["a/locked/one", "a/locked/two", "a/locked/deep/three", "a/locked/node_modules/keep", "z"].map(read))).toEqual(["ENOENT", "ENOENT", "ENOENT", "mine", "after"]);
+    expect(notices).toEqual([]);
+  });
+
+  it("replaces a folder completely or leaves it as it was, in 150 random trees", async () => {
+    const outcomes = { replaced: 0, kept: 0 };
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (let seed = 1; seed <= 150; seed += 1) {
+      let state = seed * 2654435761 % 2 ** 32;
+      const pick = (count: number) => (state = (state * 1664525 + 1013904223) % 2 ** 32, Math.floor(state / 65536) % count);
+      const folders = ["p", "p/a", "p/a/b", "p/a/c", "p/d", "q", "q/a"];
+      const describeFolder = async (directory: string): Promise<string[]> => {
+        const found = await fs.readdir(directory, { recursive: true, withFileTypes: true });
+        return (await Promise.all(found.map(async (entry) => {
+          const file = path.join(entry.parentPath, entry.name);
+          return `${path.relative(directory, file)} ${entry.isFile() ? await fs.readFile(file, "utf8") : "folder"}`;
+        }))).sort();
+      };
+      for (const directory of [local, incoming]) {
+        await fs.rm(directory, { recursive: true, force: true });
+        await fs.mkdir(directory);
+      }
+      for (const folder of folders) for (let index = 0; index <= pick(3); index += 1) await put(local, `${folder}/f${index}`, "before");
+      await fs.cp(local, incoming, { recursive: true });
+      baseline = await captureDirectorySnapshot(local, { exclude: ["*/node_modules"] });
+      for (const folder of folders) {
+        if (pick(3) === 0) await put(local, `${folder}/mine`, "mine");
+        if (pick(8) === 0) await put(local, `${folder}/node_modules/keep`, "mine");
+      }
+      const replaced = [folders[pick(5)]!, folders[5 + pick(2)]!];
+      for (const name of replaced) {
+        await fs.rm(path.join(incoming, name), { recursive: true });
+        if (pick(2) === 0) await put(incoming, name, "after");
+        else await fs.symlink("nowhere", path.join(incoming, name));
+      }
+      const stuck = folders.filter(() => pick(5) === 0);
+      if (pick(2) === 0) {
+        stuck.push("q/a/local");
+        await put(local, "q/a/local/mine", "mine");
+      }
+      const before = await Promise.all(replaced.map((name) => describeFolder(path.join(local, name))));
+      const { access } = fs;
+      const refused = vi.spyOn(fs, "access").mockImplementation(async (file, mode) => {
+        if (stuck.some((folder) => String(file) === path.join(local, folder))) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+        await access(file, mode);
+      });
+      await restore();
+      refused.mockRestore();
+      for (const [index, name] of replaced.entries()) {
+        const isKept = (await fs.lstat(path.join(local, name))).isDirectory();
+        if (isKept) expect(await describeFolder(path.join(local, name)), `seed ${seed}, ${name}`).toEqual(before[index]);
+        outcomes[isKept ? "kept" : "replaced"] += 1;
+      }
+    }
+    expect(outcomes.kept).toBeGreaterThan(50);
+    expect(outcomes.replaced).toBeGreaterThan(50);
+  }, 60_000);
 
   it.each(["link", "folder"])("keeps a local file when the %s that replaces it cannot be made", async (kind) => {
     await fs.rm(path.join(incoming, "a/open"));

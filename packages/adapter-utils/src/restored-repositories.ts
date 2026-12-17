@@ -93,7 +93,8 @@ const isUnchanged = async (entry: Entry) => (await readEntry(entry.file, entry.i
 async function isRepositoryHead(entry: Entry): Promise<boolean> {
   if (entry.kind === "symlink") return (await fs.readlink(entry.file)).startsWith("refs/");
   if (entry.kind !== "file") return false;
-  const handle = await fs.open(entry.file);
+  const handle = await fs.open(entry.file).catch(() => null);
+  if (!handle) return true;
   try {
     const { buffer, bytesRead } = await handle.read(Buffer.alloc(256), 0, 256, 0);
     return /^(ref:\s*refs\/|[0-9a-f]{40})/i.test(buffer.toString("utf8", 0, bytesRead));
@@ -923,7 +924,7 @@ async function planOnce(input: PlanInput, isCaseSensitive: boolean): Promise<Res
 }
 
 export function opensRepository(relative: string, kind: string): boolean {
-  return kind === "symlink" || kind !== "dir" && ["head", "commondir", ".git"].includes(baseName(relative).toLowerCase());
+  return kind !== "dir" && ["head", "commondir", ".git"].includes(baseName(relative).toLowerCase());
 }
 
 export function completesRepository(relative: string, localKind: string | undefined): boolean {

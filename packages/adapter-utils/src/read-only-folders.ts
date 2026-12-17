@@ -96,7 +96,10 @@ export class ReadOnlyFolders {
   }
 }
 
-export function describeUnwrittenFiles(entries: readonly string[]): string | null {
-  if (entries.length === 0) return null;
-  return `[paperclip] Paperclip could not change some files in the workspace, because it has no permission: ${nameSome(entries)}. The local versions stay. It copied all other files.\n`;
+export function describeUnwrittenFiles(entries: readonly string[], unreplaced: readonly string[] = []): string | null {
+  const reasons = [
+    ...entries.length > 0 ? [`could not change some files in the workspace, because it has no permission: ${nameSome(entries)}.`] : [],
+    ...unreplaced.length > 0 ? [`did not replace some folders with the file or link from the run, because they have files that Paperclip does not copy, for example installed packages: ${nameSome(unreplaced)}.`] : [],
+  ];
+  return reasons.length === 0 ? null : `[paperclip] ${reasons.map((reason) => `Paperclip ${reason}`).join(" ")} The local versions stay. It copied all other files.\n`;
 }
