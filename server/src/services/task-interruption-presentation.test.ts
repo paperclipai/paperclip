@@ -322,6 +322,13 @@ it("preserves the actual workspace preparation error without changing retry auth
     .not.toHaveProperty("workspaceFailure");
 });
 
+it("says in the task that its saved commits could not be restored", () => {
+  const failedRun = { ...run, errorCode: "setup_failed", error: "made-up private text", resultJson: { savedCommitsNotRestored: true } };
+  const shown = projectTaskInterruption(issue, { run: failedRun, agent, paused: false, approval: false });
+  expect(shown?.workspaceFailure?.message).toBe("Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save.");
+  expect(projectTaskInterruption(issue, { run: { ...failedRun, resultJson: { savedCommitsNotRestored: false } }, agent, paused: false, approval: false })).not.toHaveProperty("workspaceFailure");
+});
+
 describe("setup command failure presentation (CF1)", () => {
   const setupError = "Execution workspace provision command \"bash ./scripts/provision-worktree.sh\" failed: bash: ./scripts/provision-worktree.sh: No such file or directory";
   const setupRun = { ...run, errorCode: "setup_failed", error: setupError, resultJson: { setupCommandFailure: {

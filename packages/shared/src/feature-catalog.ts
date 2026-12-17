@@ -184,6 +184,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableDreamdataConnector: {
+    title: "Dreamdata connector",
+    description: "Show and allow the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableGoogleWorkspaceSelfManagedConnector: {
     title: "Google Workspace Paperclip Closed Beta",
     description: "Show and allow the self-managed Google Workspace Closed Beta connector using your own Google OAuth client while Paperclip's official Google connector is in review.",

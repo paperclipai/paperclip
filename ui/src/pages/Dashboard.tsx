@@ -42,6 +42,7 @@ import { InlineBanner } from "../components/InlineBanner";
 import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { SmokeLabDashboardCard } from "../components/SmokeLabDashboardCard";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const DASHBOARD_ACTIVITY_LIMIT = 10;
@@ -625,7 +626,7 @@ export function Dashboard() {
                           timestamp={issue.updatedAt}
                           metadata={agent && <AgentIdentity agent={agent} size="sm" className="w-1/5 max-w-24 shrink-0" />}
                         >
-                          {issue.title}
+                          <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
                         </DashboardListRow>
                       );
                     })}
@@ -645,7 +646,7 @@ export function Dashboard() {
                         </span>
                         <span className="flex min-w-0 flex-1 flex-col gap-1 @xl:contents">
                           <span className="flex min-w-0 items-baseline gap-2 @xl:contents">
-                            <span className="min-w-0 flex-1 truncate text-sm leading-6" title={issue.title}>
+                            <span className={cn("min-w-0 flex-1 truncate text-sm leading-6", ANALYTICS_WORK_CONTENT_CLASS)} title={issue.title}>
                               {issue.title}
                             </span>
                             <span className="ml-auto shrink-0 truncate text-right font-mono text-(length:--text-micro) text-muted-foreground @xl:col-start-4 @xl:row-start-1 @xl:w-(--dashboard-list-id-width)">

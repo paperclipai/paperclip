@@ -2111,6 +2111,12 @@
       "provider": "ZeroBounce",
       "catalogVisible": true,
       "localAsset": "/brands/apps/zerobounce.png"
+    },
+    {
+      "slug": "dreamdata",
+      "provider": "Dreamdata",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/dreamdata.png"
     }
   ]
 }
