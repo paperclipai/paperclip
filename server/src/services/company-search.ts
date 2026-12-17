@@ -39,6 +39,12 @@ import {
   type CompanySearchUpdatedWithinOption,
 } from "@paperclipai/shared";
 import { companyArtifactsService } from "./company-artifacts.js";
+import {
+  attachmentArtifactSearchCondition,
+  dedupeWorkProductTextMatchCondition,
+  documentArtifactSearchCondition,
+  workProductArtifactSearchCondition,
+} from "./company-artifact-search.js";
 import { companySearchExtractService } from "./company-search-extract.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore, taskSearchFieldMatch, taskSearchTermMatch } from "./task-search.js";
@@ -1066,24 +1072,14 @@ export function companySearchService(db: Db) {
           eq(documents.companyId, companyId),
           or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
           notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
-          sql<boolean>`(
-            ${documents.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR ${documents.latestBody} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR ${issues.identifier} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-          )`,
+          documentArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
         const workProductConditions = [
           eq(issueWorkProducts.companyId, companyId),
           eq(issueWorkProducts.type, "artifact"),
           eq(issueWorkProducts.provider, "paperclip"),
-          sql<boolean>`(
-            ${issueWorkProducts.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR ${issueWorkProducts.summary} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR ${issues.identifier} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-          )`,
+          workProductArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
         const attachmentConditions = [
@@ -1098,18 +1094,9 @@ export function companySearchService(db: Db) {
               AND "dedupe_work_product"."type" = 'artifact'
               AND "dedupe_work_product"."provider" = 'paperclip'
               AND "dedupe_work_product"."metadata"->>'attachmentId' = ${issueAttachments.id}::text
-              AND (
-                "dedupe_work_product"."title" ILIKE ${artifactContainsPattern} ESCAPE '\\'
-                OR "dedupe_work_product"."summary" ILIKE ${artifactContainsPattern} ESCAPE '\\'
-                OR ${issues.identifier} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-                OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-              )
+              AND ${dedupeWorkProductTextMatchCondition(artifactContainsPattern)}
           )`,
-          sql<boolean>`(
-            ${assets.originalFilename} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR ${issues.identifier} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-          )`,
+          attachmentArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
         const [documentRows, workProductRows, attachmentRows] = await Promise.all([
@@ -1162,8 +1149,12 @@ export function companySearchService(db: Db) {
         const result = await companyArtifactsService(db).list(companyId, {
           q: artifactQuery,
           limit: artifactFetchLimit,
-        }, { issueConditions: issueFilters, readCondition: options?.issueReadCondition });
-        const count = result.nextCursor === null ? result.artifacts.length : await countArtifacts(query);
+        }, {
+          issueConditions: issueFilters,
+          readCondition: options?.issueReadCondition,
+          includeTotalCount: true,
+        });
+        const count = result.totalCount ?? result.artifacts.length;
         return { rows: result.artifacts, count };
       }
 
