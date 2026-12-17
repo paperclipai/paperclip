@@ -4,6 +4,7 @@ import { AgentObservabilitySettingsSection } from "../components/observability/A
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  type AiBillingPolicy,
   type InteractionResolverGovernance,
   type IssueThreadInteractionKind,
 } from "@paperclipai/shared";
@@ -11,6 +12,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
 import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
 import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
@@ -35,6 +37,8 @@ import {
   ToggleField,
 } from "../components/agent-config-primitives";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
+import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
+import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
 
 export function CompanySettings() {
   const {
@@ -48,6 +52,8 @@ export function CompanySettings() {
   const navigate = useNavigate();
   const toastActions = useOptionalToastActions();
   const cloud = useCloudInstance();
+  const lifecycleAccess = useCompanyLifecycleAccess();
+  const canArchive = lifecycleAccess.accessFor(selectedCompanyId).canArchive;
   // Managed instances derive the task ID prefix from the company name, so a
   // rename here also renumbers the existing task IDs.
   const isCloudManaged = Boolean(cloud);
@@ -102,6 +108,37 @@ export function CompanySettings() {
     }
   });
 
+  const aiBillingPolicyMutation = useMutation({
+    mutationFn: (aiBillingPolicy: AiBillingPolicy) =>
+      companiesApi.update(selectedCompanyId!, { aiBillingPolicy }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
+  const stopStatusQuery = useQuery({
+    queryKey: ["companies", selectedCompanyId, "stop-status"],
+    queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+    staleTime: (query) =>
+      query.state.data?.emergencyStopped && !query.state.data.verifiedStopped ? 0 : 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const emergencyStopMutation = useMutation({
+    mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
+  const emergencyResumeMutation = useMutation({
+    mutationFn: () => companiesApi.emergencyResume(selectedCompanyId!),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
   // Members populate the default decision owner and budget owner pickers.
   // Ownerless "Needs You" cards route to the default decision owner's "For
   // you" list; clearing it sends them to the claimable Unassigned pool
@@ -111,6 +148,8 @@ export function CompanySettings() {
     queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
     queryFn: () => accessApi.listMembers(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   // Each owner saves on change with only its own field, so neither belongs to
@@ -453,6 +492,34 @@ export function CompanySettings() {
       </div>
       <AgentObservabilitySettingsSection companyId={selectedCompanyId!} />
 
+      <CompanyAiBillingPolicyCard
+        companyName={selectedCompany.name}
+        policy={selectedCompany.aiBillingPolicy ?? "allow_paid"}
+        onChangePolicy={(nextPolicy) => aiBillingPolicyMutation.mutate(nextPolicy)}
+        isSaving={aiBillingPolicyMutation.isPending}
+        error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
+      />
+
+      {stopStatusQuery.data && (
+        <CompanyEmergencyStopCard
+          companyName={selectedCompany.name}
+          status={stopStatusQuery.data}
+          onEmergencyStop={(reason) => emergencyStopMutation.mutate(reason)}
+          onResume={() => emergencyResumeMutation.mutate()}
+          onRefresh={() => stopStatusQuery.refetch()}
+          isStopping={emergencyStopMutation.isPending}
+          isResuming={emergencyResumeMutation.isPending}
+          isRefreshing={stopStatusQuery.isFetching}
+          error={
+            emergencyStopMutation.error
+              ? describeError(emergencyStopMutation.error).body
+              : emergencyResumeMutation.error
+                ? describeError(emergencyResumeMutation.error).body
+                : null
+          }
+        />
+      )}
+
       <InstanceGeneralSettings embedded />
 
       {/* Danger Zone */}
@@ -465,11 +532,17 @@ export function CompanySettings() {
             Archive this organization to hide it from the sidebar. This persists in
             the database.
           </p>
+          {lifecycleAccess.isKnown && !canArchive && (
+            <p className="text-sm text-muted-foreground">
+              Only an organization owner or admin can archive this organization.
+            </p>
+          )}
           <div className="flex items-center gap-2">
             <Button
               size="sm"
               variant="destructive"
               disabled={
+                !canArchive ||
                 archiveMutation.isPending ||
                 selectedCompany.status === "archived"
               }

@@ -7,7 +7,6 @@ import type { Agent, Environment } from "@paperclipai/shared";
 import { getEnvironmentCapabilities } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ToastProvider } from "../context/ToastContext";
-import { OnboardingSignInMark } from "./AdapterLoginChrome";
 import { AdapterLoginPanel, AdapterTypeDropdown, AgentConfigForm } from "./AgentConfigForm";
 import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
 import { ApiError } from "../api/client";
@@ -240,6 +239,7 @@ describe("AgentConfigForm session replay masking", () => {
     }
     roots = [];
     document.body.innerHTML = "";
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
@@ -255,10 +255,8 @@ describe("AgentConfigForm session replay masking", () => {
     });
     await act(() => root.render(
       <QueryClientProvider client={client}>
-        <OnboardingSignInMark.Provider value={<span />}>
-          <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
-            adapterType="codex_local" autoStart chrome="onboarding" />
-        </OnboardingSignInMark.Provider>
+        <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
+          adapterType="codex_local" autoStart chrome="onboarding" />
       </QueryClientProvider>,
     ));
     await vi.waitFor(() => expect(container.textContent).toContain("WXYZ-1234"));
@@ -270,6 +268,103 @@ describe("AgentConfigForm session replay masking", () => {
     });
     await vi.waitFor(() => expect(container.textContent).toContain("This sign-in expired."));
     expect(container.textContent).toContain("Retry sign in");
+  });
+
+  async function mountClaudeLogin(promptError?: Error) {
+    const session = {
+      sessionId: "claude-session-1", environmentId: "sandbox-1", status: "waiting_for_user",
+      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+    };
+    mockAgentsApi.getClaudeOAuthTokenStatus.mockImplementation(noActiveSession);
+    mockAgentsApi.startClaudeSetupTokenLogin.mockResolvedValue(session);
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValue(session);
+    mockAgentsApi.getClaudeSetupTokenLoginPrompt.mockResolvedValue({
+      authorizationUrl: "https://auth.example.test/claude",
+    });
+    if (promptError) mockAgentsApi.getClaudeSetupTokenLoginPrompt.mockRejectedValueOnce(promptError);
+    mockAgentsApi.submitClaudeSetupTokenBrowserCode.mockResolvedValue({});
+    mockAgentsApi.cancelClaudeSetupTokenLogin.mockResolvedValue({});
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
+          adapterType="claude_local" autoStart chrome="onboarding" />
+      </QueryClientProvider>,
+    ));
+    const codeInput = () => container.querySelector<HTMLInputElement>('input[placeholder="Paste authorization code here"]');
+    await vi.waitFor(() => expect(client.getQueryData(["claude-setup-token-status", "company-1", session.sessionId])).toEqual(session));
+    await vi.waitFor(() => {
+      if (promptError) expect(client.getQueryState(["claude-setup-token-prompt", "company-1", session.sessionId])?.error).toBe(promptError);
+      else expect(codeInput()).not.toBeNull();
+    });
+    await flushReact();
+    return { client, container, codeInput, session };
+  }
+
+  it.each([
+    ["network interruption", new TypeError("Failed to fetch")],
+    ["gateway interruption", new ApiError("Unavailable", 503, { error: "tenant_app_unavailable" })],
+  ])("keeps the Claude code field through a %s on tab return", async (_name, error) => {
+    const { client, container, codeInput, session } = await mountClaudeLogin();
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockRejectedValue(error);
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    visibility.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    visibility.mockReturnValue("visible");
+    await act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await vi.waitFor(() => expect(client.getQueryState(["claude-setup-token-status", "company-1", session.sessionId])?.error).toBe(error));
+    await flushReact();
+
+    expect(container.textContent).not.toContain("Retry sign in");
+    expect(codeInput()).not.toBeNull();
+    expect(codeInput()!.disabled).toBe(false);
+    expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledOnce();
+    expect(mockAgentsApi.cancelClaudeSetupTokenLogin).not.toHaveBeenCalled();
+    expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).not.toHaveBeenCalled();
+
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValue(session);
+    await act(async () => {
+      codeInput()!.dispatchEvent(new Event("paste", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(codeInput(), "fixture-browser-code");
+      codeInput()!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).toHaveBeenCalledWith("company-1", session.sessionId, "fixture-browser-code"));
+    client.clear();
+  });
+
+  it.each([403, 404, 500])("shows retry when the Claude status read fails with HTTP %s", async (status) => {
+    const { client, container, codeInput, session } = await mountClaudeLogin();
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockRejectedValue(new ApiError("Status failed", status, null));
+    await act(() => client.refetchQueries({ queryKey: ["claude-setup-token-status", "company-1", session.sessionId] }));
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry sign in"));
+    expect(codeInput()).toBeNull();
+    expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it("waits for the Claude link through a transient prompt-read failure", async () => {
+    const { client, container, codeInput, session } = await mountClaudeLogin(new ApiError("Unavailable", 503, null));
+    expect(container.textContent).not.toContain("Retry sign in");
+    expect(container.querySelector('a[href="https://auth.example.test/claude"]')).toBeNull();
+    await act(() => client.refetchQueries({ queryKey: ["claude-setup-token-prompt", "company-1", session.sessionId] }));
+    await vi.waitFor(() => expect(container.querySelector('a[href="https://auth.example.test/claude"]')).not.toBeNull());
+    expect(codeInput()).not.toBeNull();
+    expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledOnce();
+    expect(mockAgentsApi.cancelClaudeSetupTokenLogin).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it.each(["failed", "cancelled", "timed_out"])("shows retry when Claude reports %s", async (status) => {
+    const { client, container, codeInput, session } = await mountClaudeLogin();
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValue({ ...session, status });
+    await act(() => client.refetchQueries({ queryKey: ["claude-setup-token-status", "company-1", session.sessionId] }));
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry sign in"));
+    expect(codeInput()).toBeNull();
+    expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).not.toHaveBeenCalled();
+    client.clear();
   });
 
   it.each([

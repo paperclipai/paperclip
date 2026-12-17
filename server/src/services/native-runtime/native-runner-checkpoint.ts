@@ -96,14 +96,25 @@ export async function validateNativeRunnerCheckpointOwner(
   const activeOwner = owner.leaseOwner !== null && current.leaseOwner === owner.leaseOwner
     && current.leaseExpiresAt !== null && current.leaseExpiresAt > new Date(owned.now);
   if (!activeOwner) {
-    await assertNativeSourceCheckpointConsumer(tx, owner);
-    const [task] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
-      .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId)));
-    const [successor] = task?.executionRunId && task.executionRunId !== owner.runId
-      ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-          eq(nativeRunFinalizations.runId, task.executionRunId), eq(nativeRunFinalizations.companyId, owner.companyId),
-          eq(nativeRunFinalizations.issueId, owner.issueId), eq(nativeRunFinalizations.controllerBootId, owner.bootId),
-          gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`))) : [];
+    const [, [task]] = await Promise.all([
+      assertNativeSourceCheckpointConsumer(tx, owner),
+      tx.select({
+        executionRunId: issues.executionRunId,
+        successorRunId: nativeRunFinalizations.runId,
+      })
+        .from(issues)
+        .leftJoin(nativeRunFinalizations, and(
+          eq(nativeRunFinalizations.runId, issues.executionRunId),
+          eq(nativeRunFinalizations.companyId, owner.companyId),
+          eq(nativeRunFinalizations.issueId, owner.issueId),
+          eq(nativeRunFinalizations.controllerBootId, owner.bootId),
+          gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
+        ))
+        .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId))),
+    ]);
+    const successor = task?.executionRunId && task.executionRunId !== owner.runId && task.successorRunId
+      ? { runId: task.successorRunId }
+      : undefined;
     const [preparingSuccessor] = !successor && task?.executionRunId && task.executionRunId !== owner.runId
       ? await tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, task.executionRunId), eq(heartbeatRuns.companyId, owner.companyId),
@@ -214,11 +225,13 @@ const ROUTINE_CHECKPOINT_SAVE_SQL = `
 export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpointOwner) {
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
+  let leaseExpiredOrSettled = false;
   return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
     if (checkpoint.runId !== owner.runId) throw new Error("native_runner_checkpoint_binding_mismatch");
     const changed = encryptParts(owner, checkpoint.changedRecords);
-    if (changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0 && !checkpoint.changedRecords.has("header")
-      && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
+    const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
+    if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
+      && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
       const [saved] = await persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(ROUTINE_CHECKPOINT_SAVE_SQL, [
         owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation), owner.leaseOwner, owner.runId,
         JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })))]);
@@ -226,13 +239,115 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         previousWork = new Set(checkpoint.workCommandIds);
         return;
       }
+      leaseExpiredOrSettled = true;
     }
     await persistenceDb.transaction(async tx => {
       if (owner.runId !== owner.authorityRunId) {
         await lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]);
         await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
-      await assertNativeRunnerCheckpointOwner(tx, owner, checkpoint.workCommandIds.some(id => !previousWork.has(id)));
+      const locked = await lockNativeRunnerCheckpointOwner(tx, owner);
+      const activeOwner = owner.leaseOwner !== null && locked.leaseOwner === owner.leaseOwner
+        && locked.leaseExpiresAt !== null && locked.leaseExpiresAt > new Date(locked.now);
+      if (!activeOwner) leaseExpiredOrSettled = true;
+      let notifiedRecovery = false;
+      const notifyRecoveryOnce = async () => {
+        if (notifiedRecovery) return;
+        notifiedRecovery = true;
+        await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+      };
+      const canUsePostLockFastSave = changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
+        && !checkpoint.predecessor && owner.runId === owner.authorityRunId;
+      if (canUsePostLockFastSave && activeOwner) {
+        await notifyRecoveryOnce();
+        const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
+        const written = await tx.execute<{ written: number }>(sql`
+          insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
+          select ${owner.companyId}::uuid, ${owner.issueId}::uuid, ${owner.runId}::uuid,
+            part.value ->> 'part', part.value -> 'material'
+          from jsonb_array_elements(${payload}::jsonb) as part(value)
+          on conflict (run_id, part) do update
+            set material = excluded.material, updated_at = now()
+            where coalesce("native_runner_checkpoints".material->>'schema', '') not like 'paperclip.native-runner-checkpoint-retirement.%'
+          returning 1 as written`);
+        if (written.length === changed.length) return;
+        const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
+          eq(nativeRunnerCheckpoints.part, "header"))).limit(1);
+        if (header && readNativeCheckpointRetirement(header.material, owner)) throw new Error("native_runner_checkpoint_retired");
+        throw new Error("native_runner_checkpoint_retired");
+      }
+      if (activeOwner && checkpoint.reset && changed.length > 0 && owner.runId === owner.authorityRunId) {
+        await notifyRecoveryOnce();
+        const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
+        const predecessorGuard = checkpoint.predecessor
+          ? sql`and exists (
+              select 1 from heartbeat_runs prior
+              where prior.id = ${checkpoint.predecessor.runId}::uuid
+                and prior.company_id = ${owner.companyId}::uuid
+                and prior.native_issue_id = ${owner.issueId}::uuid
+                and prior.native_session_id = ${checkpoint.predecessor.normalizedSessionId}::uuid
+            )`
+          : sql``;
+        const written = await tx.execute<{ written: number }>(sql`
+          insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
+          select ${owner.companyId}::uuid, ${owner.issueId}::uuid, ${owner.runId}::uuid,
+            part.value ->> 'part', part.value -> 'material'
+          from jsonb_array_elements(${payload}::jsonb) as part(value)
+          where not exists (
+            select 1 from "native_runner_checkpoints" existing
+            where existing.company_id = ${owner.companyId}::uuid and existing.run_id = ${owner.runId}::uuid
+          )
+          ${predecessorGuard}
+          returning 1 as written`);
+        if (written.length === changed.length) return;
+      }
+      if (canUsePostLockFastSave && !activeOwner && !hasNewWork && locked.resultId !== null) {
+        await notifyRecoveryOnce();
+        const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
+        const [saved] = await tx.execute<{ admitted: number; written: number }>(sql`
+          with admitted as (
+            select 1
+            where not exists (
+              select 1 from environment_leases el
+              where el.company_id = ${owner.companyId}::uuid and el.heartbeat_run_id = ${owner.runId}::uuid
+                and el.metadata->'portableTaskSuccessor' is not null
+            )
+            and exists (
+              select 1 from issues i
+              where i.company_id = ${owner.companyId}::uuid and i.id = ${owner.issueId}::uuid
+                and (
+                  i.execution_run_id is null
+                  or i.execution_run_id = ${owner.runId}::uuid
+                  or exists (
+                    select 1 from native_run_finalizations s
+                    where s.run_id = i.execution_run_id and s.company_id = ${owner.companyId}::uuid
+                      and s.issue_id = ${owner.issueId}::uuid and s.controller_boot_id = ${owner.bootId}::text
+                      and s.lease_expires_at > clock_timestamp()
+                  )
+                )
+            )
+          ), written as (
+            insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
+            select ${owner.companyId}::uuid, ${owner.issueId}::uuid, ${owner.runId}::uuid,
+              part.value ->> 'part', part.value -> 'material'
+            from admitted cross join jsonb_array_elements(${payload}::jsonb) as part(value)
+            on conflict (run_id, part) do update
+              set material = excluded.material, updated_at = now()
+              where coalesce("native_runner_checkpoints".material->>'schema', '') not like 'paperclip.native-runner-checkpoint-retirement.%'
+            returning 1
+          )
+          select (select count(*)::int from admitted) as admitted, (select count(*)::int from written) as written`);
+        if (saved?.admitted === 1) {
+          if (saved.written === changed.length) return;
+          const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
+            eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
+            eq(nativeRunnerCheckpoints.part, "header"))).limit(1);
+          if (header && readNativeCheckpointRetirement(header.material, owner)) throw new Error("native_runner_checkpoint_retired");
+          throw new Error("native_runner_checkpoint_retired");
+        }
+      }
+      await validateNativeRunnerCheckpointOwner(tx, owner, locked, hasNewWork);
       if (checkpoint.reset || checkpoint.changedRecords.has("header") || checkpoint.removedRecords.includes("header")) {
         const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
@@ -246,7 +361,7 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
           eq(heartbeatRuns.nativeSessionId, checkpoint.predecessor.normalizedSessionId)));
         if (!prior) throw new Error("native_runner_checkpoint_binding_mismatch");
       }
-      await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+      await notifyRecoveryOnce();
       if (checkpoint.reset) await tx.delete(nativeRunnerCheckpoints).where(and(
         eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId)));
       else if (checkpoint.removedRecords.length) await tx.delete(nativeRunnerCheckpoints).where(and(

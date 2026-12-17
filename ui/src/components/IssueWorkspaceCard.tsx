@@ -169,7 +169,6 @@ interface IssueWorkspaceCardProps {
     executionWorkspacePolicy?: {
       enabled?: boolean;
       defaultMode?: string | null;
-      defaultProjectWorkspaceId?: string | null;
       environmentId?: string | null;
     } | null;
     workspaces?: Array<{ id: string; isPrimary: boolean }>;
@@ -220,6 +219,8 @@ export function IssueWorkspaceCard({
     queryKey: queryKeys.environments.list(companyId!),
     queryFn: () => environmentsApi.list(companyId!),
     enabled: Boolean(companyId) && environmentsEnabled,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const {

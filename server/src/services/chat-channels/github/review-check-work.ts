@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, sql } from "drizzle-orm";
 import { chatActions, chatEndpointLeases, chatGitHubReviews, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
@@ -38,8 +38,8 @@ export function registerGitHubReviewCheckWork(
         where l.company_id = ${chatActions.companyId} and l.endpoint_id = ${chatActions.endpointId}
           and l.lease_key = 'github-publication:' || (${chatActions.payload}->'event'->>'repositoryId')
             || ':' || (${chatActions.payload}->'event'->>'pullNumber'))`,
-    }).from(chatActions).where(and(eq(chatActions.kind, "github_review_check"),
-      or(eq(chatActions.status, "received"), and(eq(chatActions.status, "failed"), sql`${chatActions.result}->>'retryable' = 'true'`)),
+    }).from(chatActions).where(and(sql`${chatActions.kind} = 'github_review_check'`,
+      sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
       scope ? eq(chatActions.companyId, scope.companyId) : undefined,
       scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,
       scope?.repositoryId ? sql`${chatActions.payload}->'event'->>'repositoryId' = ${scope.repositoryId}` : undefined,

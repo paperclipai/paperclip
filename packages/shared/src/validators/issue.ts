@@ -1009,6 +1009,9 @@ function requireTitleOrDescription(
 export const createIssueSchema = withCreateIssueStatusDefault(
   createIssueBaseSchema.extend({
     title: z.string().optional(),
+    pluginAvailabilityNotification: z.object({
+      pluginName: z.string().trim().min(1).max(240),
+    }).strict().optional(),
     ...createIssueDuplicateGuardSchema,
     ...onboardingFirstTaskMarkerSchema,
   }),
@@ -1605,7 +1608,7 @@ const paperclipQuestionSchema = z
     options: z.array(paperclipQuestionOptionSchema).max(128).optional(),
     customAnswer: z
       .object({
-        enabled: z.literal(true),
+        enabled: z.boolean(),
         label: maxStringLength(z.string(), 1000).optional(),
         placeholder: maxStringLength(z.string(), 1000).optional(),
       })

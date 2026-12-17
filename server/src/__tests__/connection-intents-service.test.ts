@@ -245,6 +245,9 @@ describeEmbeddedPostgres("connectionIntentService", () => {
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
       ]));
+      expect((await service.search(claims, "speko")).results).toEqual(expect.arrayContaining([
+        expect.objectContaining({ service: "speko", state: "available" }),
+      ]));
       expect((await service.search(claims, "slack")).results.some(item =>
         item.methods.some(method => method.purpose === "channel"))).toBe(false);
     } finally {
@@ -1706,6 +1709,74 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     await db.update(issues).set({ assigneeAgentId: other.otherAgent.id }).where(eq(issues.id, other.issue.id));
     await expect(other.service.complete(pending.interactionId!, other.connection.id, "grant-user", { canManageOrganizationGrant: true })).rejects.toThrow();
     expect((await toolAccessService(db).getEffectiveProfilesForAgent(other.company.id, other.agent.id)).allowedTools).toEqual([]);
+  });
+
+  it("batches connection grant eligibility queries in setupOptions without N+1 per-connection lookups", async () => {
+    const f = await accessFixture("railway");
+    const [personalConn] = await db.insert(toolConnections).values({
+      companyId: f.company.id,
+      applicationId: f.connection.applicationId,
+      uid: randomUUID(),
+      name: "Railway Personal",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "per_user",
+      enabled: true,
+      status: "active",
+      healthStatus: "ok",
+      config: { sourceTemplateKey: "railway" },
+    }).returning();
+    const [otherUserConn] = await db.insert(toolConnections).values({
+      companyId: f.company.id,
+      applicationId: f.connection.applicationId,
+      uid: randomUUID(),
+      name: "Railway Other User",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "per_user",
+      enabled: true,
+      status: "active",
+      healthStatus: "ok",
+      config: { sourceTemplateKey: "railway" },
+    }).returning();
+    await db.insert(connectionGrants).values([
+      { companyId: f.company.id, connectionId: personalConn.id, kind: "user", subjectUserId: "grant-user", status: "active" },
+      { companyId: f.company.id, connectionId: otherUserConn.id, kind: "user", subjectUserId: "someone-else", status: "active" },
+    ]);
+    const interaction = await issueThreadInteractionService(db).createConnectionIntent(f.issue, {
+      payload: {
+        version: 1,
+        serviceSlug: "railway",
+        serviceName: "Railway",
+        requestingAgentId: f.agent.id,
+        requestingAgentName: f.agent.name,
+        phase: "requested",
+      },
+      sourceRunId: f.claims.run_id,
+      addresseeUserId: "grant-user",
+      idempotencyKey: randomUUID(),
+    });
+
+    const executedSql: string[] = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (typeof args[0] === "string") executedSql.push(args[0]);
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    let setup: Awaited<ReturnType<typeof f.service.setupOptions>>;
+    try {
+      setup = await f.service.setupOptions(interaction.id);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(setup.existingConnections.map((connection) => connection.id)).toEqual([personalConn.id, f.connection.id]);
+    expect(setup.service.state).toBe("needs_user_action");
+
+    const grantQueries = executedSql.filter((q) => q.includes('from "connection_grants"'));
+    expect(grantQueries).toHaveLength(1);
+    expect(executedSql.some((q) => q.includes('"connection_grant_members"'))).toBe(false);
+    expect(executedSql.some((q) => q.includes('"connection_grant_delegations"'))).toBe(false);
   });
 
 });

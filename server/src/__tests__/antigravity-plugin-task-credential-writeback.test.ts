@@ -217,7 +217,17 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     const failed = await f.settle().catch((error: Error) => error);
     expect(failed).toBeInstanceOf(Error);
     expect(leaked((failed as Error).message)).toEqual([]);
-    expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "pending" });
+    const pendingLease = await f.lease();
+    expect(pendingLease.status).toBe("pending_cleanup");
+    expect(pendingLease.metadata?.runnerTaskExecutionStopped).toBe(true);
+    expect(pendingLease.metadata?.remoteExecutionTermination).toMatchObject({
+      schema: "paperclip.remote-termination.v1",
+      companyId: f.companyId,
+      leaseId: f.leaseId,
+      providerLeaseId: "fixture-task",
+      state: "stopped",
+    });
+    expect(pendingLease.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "pending" });
     expect(await f.credential()).toBe(signIn("fixture-original", { project_id: "fixture-project" }));
     google.fail = false;
     expect(await f.settle()).toBe("completed");

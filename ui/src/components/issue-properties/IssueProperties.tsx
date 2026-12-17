@@ -78,7 +78,7 @@ import { SHOW_TASK_PRIORITY_UI } from "../../lib/ui-flags";
 import { Identity } from "../Identity";
 import { ProjectTile } from "../ProjectTile";
 import { IssueReferencePill } from "../IssueReferencePill";
-import { formatDate, formatDateTime, cn, projectUrl, agentUrl } from "../../lib/utils";
+import { formatDate, formatDateTime, cn, projectUrl, agentUrl, issueOriginRoutineId } from "../../lib/utils";
 import { AgentRateLimitPropertyValue } from "../AgentRateLimitGauge";
 import type { IssueExternalObjectGroup } from "../../hooks/useIssueExternalObjects";
 import { timeAgo } from "../../lib/timeAgo";
@@ -343,16 +343,22 @@ export function IssueProperties({
     queryFn: () => issuesApi.listAttachments(issue.id),
     enabled: taskChatShellEnabled,
   });
-  const { data: paneTabWorkProducts, isError: workProductsError, refetch: refetchWorkProducts } = useIssueWorkProducts(issue.id);
+  const { data: paneTabWorkProducts, isError: workProductsError, refetch: refetchWorkProducts } = useIssueWorkProducts(
+    issue.id,
+    { enableProviderRefresh: false },
+  );
   const pullRequests = useMemo(() => getIssuePullRequests(paneTabWorkProducts), [paneTabWorkProducts]);
   const remainingExternalObjects = useMemo(() => {
     const identities = new Set(pullRequests.map((product) => pullRequestIdentity(pullRequestHref(product))).filter(Boolean));
     return externalObjects?.filter((entry) => !identities.has(pullRequestIdentity(entry.pill.url)));
   }, [externalObjects, pullRequests]);
-  const { data: paneTabDocuments } = useIssueDocuments(taskChatShellEnabled ? issue.id : null);
+  const { data: paneTabDocuments } = useIssueDocuments(
+    taskChatShellEnabled ? issue.id : null,
+    { enabled: taskChatShellEnabled && issue.documentSummaries === undefined },
+  );
   // Proxy `artifact-review-*` documents surface only through their Work
   // product row, so they must not summon the Plan or Documents surfaces.
-  const paneTabStandaloneDocuments = (paneTabDocuments ?? []).filter(
+  const paneTabStandaloneDocuments = (paneTabDocuments ?? issue.documentSummaries ?? []).filter(
     (doc) => !isArtifactReviewDocumentKey(doc.key),
   );
   const hasPlanTab =
@@ -558,6 +564,7 @@ export function IssueProperties({
     ? orderedProjects.find((project) => project.id === issue.projectId) ?? null
     : null;
   const issueProject = issue.project ?? currentProject;
+  const originRoutineId = issueOriginRoutineId(issue);
   const { visible: workspaceIsolationControlsVisible } = useWorkspaceIsolationControls();
   const workspacePickerEligible = workspaceIsolationControlsVisible && experimentalSettings?.enableIsolatedWorkspaces === true
     && Boolean(issueProject?.executionWorkspacePolicy?.enabled);
@@ -2390,8 +2397,8 @@ export function IssueProperties({
           {parentContent}
         </PropertyPicker>
 
-        {issue.originKind === "routine_execution" && issue.originId ? (
-          <RoutineOriginRow routineId={issue.originId} />
+        {originRoutineId ? (
+          <RoutineOriginRow routineId={originRoutineId} />
         ) : null}
 
         {streamlinedPropertiesEnabled ? (

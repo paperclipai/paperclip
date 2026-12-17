@@ -31,7 +31,7 @@ import { issueTreeControlService } from "../issue-tree-control.js";
 import { taskInterruptionPresentations } from "../task-interruption-presentation.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
-import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
+import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
@@ -317,7 +317,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       agentIds.length ? database.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
       database.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
       database.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids),
-        onboardingFirstTaskAwaitingUserSql(issues.companyId, issues.id, issues.originKind))),
+        awaitingFirstUserInputSql(issues.companyId, issues.id, issues.originKind))),
       blockedRows.length ? database.execute<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(sql`
         select requested.id as "issueId", latest.actor_type as "actorType", latest.actor_id as "actorId",
           latest.agent_id as "agentId", latest.details
@@ -355,7 +355,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
       finishedAt: heartbeatRuns.finishedAt, retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
       contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
-      executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'` })
+      executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+      providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
+      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>

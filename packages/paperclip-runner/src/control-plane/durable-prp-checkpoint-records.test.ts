@@ -185,3 +185,166 @@ it.each([1, 2, 3, 4, 5])("produces the same records as a full serialisation acro
   }
   expect(state.commands.length + state.committedEvents.length).toBeGreaterThan(0);
 });
+
+it("keeps incremental flushCheckpoint byte-identical to full capture across streaming, usage, eviction, replay, command updates, compaction, and retry", async () => {
+  const root = temporaryRoot();
+  const options = {
+    stateDirectory: resolve(root, "control-plane"),
+    identity,
+    expectedRunnerVersion: runnerVersion,
+    expectedRunnerDigest: runnerDigest,
+  };
+  const core = new DurablePrpControlPlane(options);
+  const working = core.store as DurablePrpControlPlaneStore & {
+    commit(candidate: CoreState, checkpointRequired?: boolean): void;
+  };
+  const persisted: DurablePrpCheckpoint[] = [];
+  let failNext = false;
+  try {
+    working.commit({
+      ...working.state,
+      runAttachTemplate: { instructions: "a".repeat(16_384), tools: [{ name: "t1" }] },
+      commands: Array.from({ length: 50 }, (_, index) => command(index + 1)),
+      committedEvents: Array.from({ length: 64 }, (_, index) => event(index + 1, index % 3 === 0 ? "item.delta" : "item.completed")),
+      ackedSourceSeq: 64,
+    });
+    core.setCheckpointPersistence(async checkpoint => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("simulated_write_failure");
+      }
+      persisted.push(checkpoint);
+    });
+    await core.flushCheckpoint();
+
+    let sourceSeq = 64;
+    const assertMatchesFresh = (checkpoint: DurablePrpCheckpoint, prev?: DurablePrpCheckpoint, expectReset = false) => {
+      const fresh = durableRecoveryInternals.captureCheckpoint(working.state, runnerVersion, runnerDigest);
+      expect(entries(checkpoint)).toEqual(entries(fresh));
+      expect(checkpoint.recoveryEvidence).toEqual(fresh.recoveryEvidence);
+      expect(checkpoint.predecessor).toEqual(fresh.predecessor);
+      expect(checkpoint.workCommandIds).toEqual(fresh.workCommandIds);
+      expect(checkpoint.runId).toBe(fresh.runId);
+      expect(checkpoint.reset).toBe(expectReset);
+      if (expectReset || !prev) {
+        expect([...checkpoint.changedRecords]).toEqual(entries(fresh));
+        expect(checkpoint.removedRecords).toEqual([]);
+      } else {
+        const expectedChanged = new Map<string, string>();
+        for (const [k, v] of fresh.records) if (prev.records.get(k) !== v) expectedChanged.set(k, v);
+        const expectedRemoved: string[] = [];
+        for (const k of prev.records.keys()) if (!fresh.records.has(k)) expectedRemoved.push(k);
+        expect([...checkpoint.changedRecords].sort(([a], [b]) => a.localeCompare(b)))
+          .toEqual([...expectedChanged].sort(([a], [b]) => a.localeCompare(b)));
+        expect([...checkpoint.removedRecords].sort()).toEqual(expectedRemoved.sort());
+      }
+    };
+
+    assertMatchesFresh(persisted.at(-1)!, undefined, true);
+
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    const parseSpy = vi.spyOn(JSON, "parse");
+    for (let i = 0; i < 10; i += 1) {
+      sourceSeq += 1;
+      const state = working.state;
+      working.commit({
+        ...state,
+        ackedSourceSeq: sourceSeq,
+        committedEvents: [...state.committedEvents.slice(1), event(sourceSeq, "item.delta")],
+      }, false);
+    }
+    sourceSeq += 1;
+    working.commit({
+      ...working.state,
+      ackedSourceSeq: sourceSeq,
+      committedEvents: [...working.state.committedEvents.slice(1), event(sourceSeq, "usage.reported")],
+    }, false);
+    sourceSeq += 1;
+    working.commit({
+      ...working.state,
+      ackedSourceSeq: sourceSeq,
+      committedEvents: [...working.state.committedEvents.slice(1), event(sourceSeq, "item.completed")],
+    }, true);
+    await core.flushCheckpoint();
+
+    const headerStringifies = stringifySpy.mock.calls.filter(([value]) =>
+      value !== null && typeof value === "object" && "schema" in value
+      && (value as { schema?: unknown }).schema === "paperclip.runner.controller-checkpoint.v2");
+    const headerParses = parseSpy.mock.calls.filter(([text]) =>
+      typeof text === "string" && text.includes("paperclip.runner.controller-checkpoint.v2"));
+    expect(headerStringifies).toHaveLength(0);
+    expect(headerParses).toHaveLength(0);
+    stringifySpy.mockRestore();
+    parseSpy.mockRestore();
+
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    const earlierSnapshot = persisted[0]!;
+    const earlierEntries = entries(earlierSnapshot);
+
+    for (let step = 0; step < 450; step += 1) {
+      sourceSeq += 1;
+      const eventType = step % 15 === 0 ? "usage.reported" : step % 3 === 0 ? "item.delta" : "item.completed";
+      const state = working.state;
+      working.commit({
+        ...state,
+        ackedSourceSeq: sourceSeq,
+        committedEvents: [...state.committedEvents.slice(1), event(sourceSeq, eventType)],
+      }, eventType === "item.completed");
+      if (eventType === "item.completed") {
+        await core.flushCheckpoint();
+      }
+    }
+    expect(persisted.length).toBeGreaterThan(260);
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+    expect(entries(earlierSnapshot)).toEqual(earlierEntries);
+
+    const replayTargetIndex = working.state.committedEvents.findIndex(entry => entry.eventType === "item.completed");
+    expect(replayTargetIndex).toBeGreaterThanOrEqual(0);
+    const replayTarget = working.state.committedEvents[replayTargetIndex]!;
+    working.commit({
+      ...working.state,
+      replayDeliveries: working.state.replayDeliveries + 1,
+      committedEvents: working.state.committedEvents.map((entry, idx) =>
+        idx === replayTargetIndex ? { ...replayTarget, deliveryCount: replayTarget.deliveryCount + 1 } : entry),
+    }, true);
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    const usageReplayIndex = working.state.committedEvents.findLastIndex(entry => entry.eventType === "usage.reported");
+    expect(usageReplayIndex).toBeGreaterThanOrEqual(0);
+    const usageReplayTarget = working.state.committedEvents[usageReplayIndex]!;
+    working.commit({
+      ...working.state,
+      replayDeliveries: working.state.replayDeliveries + 1,
+      committedEvents: working.state.committedEvents.map((entry, idx) =>
+        idx === usageReplayIndex ? { ...usageReplayTarget, deliveryCount: usageReplayTarget.deliveryCount + 1 } : entry),
+    }, true);
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    core.queueCommand("session.snapshot", { step: "after-compaction" }, "cmd-after-compaction");
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    failNext = true;
+    sourceSeq += 1;
+    working.commit({
+      ...working.state,
+      ackedSourceSeq: sourceSeq,
+      committedEvents: [...working.state.committedEvents.slice(1), event(sourceSeq, "item.completed")],
+    }, true);
+    await expect(core.flushCheckpoint()).rejects.toThrow("simulated_write_failure");
+
+    sourceSeq += 1;
+    working.commit({
+      ...working.state,
+      ackedSourceSeq: sourceSeq,
+      committedEvents: [...working.state.committedEvents.slice(1), event(sourceSeq, "item.completed")],
+    }, true);
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, true);
+  } finally {
+    await core.stop();
+  }
+});

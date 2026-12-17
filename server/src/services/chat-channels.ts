@@ -1,3 +1,6 @@
+import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
+import { preparedStatement } from "./prepared-statements.js";
+import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
 import { createSlackFormConnectorAccess, registerSlackFormWorkOwner, reconcilePendingSlackFormWork, stageSlackFormOwnerConfiguration } from "./chat-channels/slack/form-owner.js";
@@ -30,7 +33,8 @@ import { isSupportedTelegramWebhookBaseUrl } from "./chat-channels/telegram/setu
 import { initializeGitHubWebhookRuntime } from "./chat-channels/github/webhook-runtime.js";
 import { githubInboundTaskTitle, githubInboundCommentText, githubAssignedAgentRequiresLowTrust, retainGitHubDeliveryAuthority, retainGitHubReviewReceipt } from "./chat-channels/github/task-preparation.js";
 import { applyChatTaskReviewContainment } from "./chat-channels/inbound/task-trust.js";
-import { photonConversationBindingIsComplete, photonControlTargetsConversation, photonReplyMetadata, recordPhotonInboundActivity } from "./chat-channels/imessage-photon/messages.js";
+import { endPhotonTyping, photonConversationBindingIsComplete, photonControlTargetsConversation, photonReplyMetadata, recordPhotonInboundActivity } from "./chat-channels/imessage-photon/messages.js";
+import { stopActiveConversationWork } from "./chat-channels/inbound/stop.js";
 import { deferTeamsSetupReply } from "./chat-channels/microsoft-teams/setup-replies.js";
 import { slackOrphanFollowUp, stripSlackTitleMentions, slackMessageMeetsMentionRequirement } from "./chat-channels/slack/messages.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
@@ -54,7 +58,7 @@ import { createMessageResourceAdmission } from "./chat-channels/inbound/resource
 import type { DiscordGatewayOwnership } from "./chat-channels/runtime-types.js";
 import { createInboundAdmission } from "./chat-channels/inbound/admission.js";
 import { createInboundEnvelope } from "./chat-channels/inbound/envelope.js";
-import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProviderResourceId, nonDirectDestinationAllowed, linearControlCommand, actionThreadMatchesConversation } from "./chat-channels/inbound/surfaces.js";
+import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProviderResourceId, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation } from "./chat-channels/inbound/surfaces.js";
 import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
@@ -534,6 +538,35 @@ export function matchesExpectedRuntimeContext(
   return true;
 }
 
+const endpointRecordStatement = preparedStatement((db) =>
+  db
+    .select({
+      endpoint: chatEndpoints,
+      assignedAgentName: agents.name,
+      connectionName: toolConnections.name,
+      connectionHealthStatus: toolConnections.healthStatus,
+      applicationId: toolConnections.applicationId,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(chatEndpoints)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, chatEndpoints.assignedAgentId),
+        eq(agents.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, chatEndpoints.connectionId),
+        eq(toolConnections.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .prepare("chat_endpoint_record_by_id"),
+);
+
 export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const runtime = options.runtime ?? createChatRuntime();
   const githubManualMessages = new WeakMap<object, { policy: GitHubReviewPolicy; revision: number; event: "mention" | "comment" }>();
@@ -613,7 +646,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const discordGatewayStopTasks = new Set<Promise<void>>();
   let shuttingDown = false;
   let receiverWork: ReturnType<typeof registerChatReceiverWork> | undefined;
-  const { discordGatewayNotOwnedError, isDiscordGatewayNotOwnedError, releaseDiscordGatewayLeaseRow, stopDiscordGatewayOwnership, renewDiscordGatewayOwnershipForMessageAdmission, ensureDiscordGatewayRuntimeIsCurrent, acquireDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent } = createChatReceiverOwnership(db, { runtime, runtimeVersions, runtimeCallbackEndpoint, redactError, leasedChatProvider, discordGatewayOwnerships, discordGatewayStopTasks, isShuttingDown: () => shuttingDown, isRuntimeInitializing: (endpointId, context) => { const pending = runtimeInitializations.get(endpointId); return pending?.context === context && pending.discordGatewayOwned; }, onStopped: id => receiverWork?.changed(id), get discordGatewayLeaseTtlMs() { return options.discordGatewayLeaseTtlMs; }, get discordGatewayLeaseRenewalIntervalMs() { return options.discordGatewayLeaseRenewalIntervalMs; }, get discordGatewayLeaseWaitMs() { return options.discordGatewayLeaseWaitMs; }, get renewDiscordGatewayLease() { return options.renewDiscordGatewayLease; } });
+  const { withReceiverLease, discordGatewayNotOwnedError, isDiscordGatewayNotOwnedError, releaseDiscordGatewayLeaseRow, stopDiscordGatewayOwnership, renewDiscordGatewayOwnershipForMessageAdmission, ensureDiscordGatewayRuntimeIsCurrent, acquireDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent } = createChatReceiverOwnership(db, { runtime, runtimeVersions, runtimeCallbackEndpoint, redactError, leasedChatProvider, discordGatewayOwnerships, discordGatewayStopTasks, isShuttingDown: () => shuttingDown, isRuntimeInitializing: (endpointId, context) => { const pending = runtimeInitializations.get(endpointId); return pending?.context === context && pending.discordGatewayOwned; }, onStopped: id => receiverWork?.changed(id), get discordGatewayLeaseTtlMs() { return options.discordGatewayLeaseTtlMs; }, get discordGatewayLeaseRenewalIntervalMs() { return options.discordGatewayLeaseRenewalIntervalMs; }, get discordGatewayLeaseWaitMs() { return options.discordGatewayLeaseWaitMs; }, get renewDiscordGatewayLease() { return options.renewDiscordGatewayLease; } });
   const { receiveSdkMessages } = createChatSdkMessageReceiver({
     endpointRecord, processMessage,
     ingressOnly: (provider) => provider === "imessage-photon"
@@ -726,31 +759,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   async function endpointRecord(endpointId: string) {
-    return db
-      .select({
-        endpoint: chatEndpoints,
-        assignedAgentName: agents.name,
-        connectionName: toolConnections.name,
-        connectionHealthStatus: toolConnections.healthStatus,
-        applicationId: toolConnections.applicationId,
-        credentialSecretRefs: toolConnections.credentialSecretRefs,
-      })
-      .from(chatEndpoints)
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, chatEndpoints.assignedAgentId),
-          eq(agents.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .innerJoin(
-        toolConnections,
-        and(
-          eq(toolConnections.id, chatEndpoints.connectionId),
-          eq(toolConnections.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .where(eq(chatEndpoints.id, endpointId))
+    return endpointRecordStatement(db)
+      .execute({ endpointId })
       .then((rows) => rows[0] ?? null);
   }
 
@@ -876,8 +886,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     allowedStatuses: EndpointRow["status"][],
   ) {
     const record = await endpointRecord(endpointId);
+    const externalPhoton = record?.endpoint.provider === "imessage-photon" && context.discordGatewayOwned !== true
+      && await photonExternalRuntimeOwner.placement(record);
     if (
-      record && isLeasedChatEndpoint(record.endpoint) &&
+      record && isLeasedChatEndpoint(record.endpoint) && !externalPhoton &&
       !(await ensureDiscordGatewayRuntimeIsCurrent(endpointId, context))
     ) {
       return null;
@@ -889,7 +901,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       credentialFingerprint(record.credentialSecretRefs) ===
         context.credentialFingerprint &&
       runtime.get(endpointId) === context.endpointRuntime &&
-      (!isLeasedChatEndpoint(record.endpoint) ||
+      (!isLeasedChatEndpoint(record.endpoint) || externalPhoton ||
         discordGatewayRuntimeIsCurrent(endpointId, context))
       ? record
       : null;
@@ -950,7 +962,26 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { stageReceiptReaction, addReceiptReaction, processReceiptReaction, processPendingReceiptReactions } = createReceiptReactions(db, { endpointRecord, runtimeContextForRecord, withCredentialMutationLease, runtimeFor, fetchImpl, runtime, runtimeGeneration, credentialFingerprint, redactError, MAX_ERROR_TEXT, receiptReactionTransportBarrier: () => options.receiptReactionTransportBarrier?.() ?? Promise.resolve() });
   const { admitDiscordRootMention, discordRootThreadPending, reconcileDiscordRootThread, promoteDiscordRootReceipt } = createDiscordRootThreads(db, { ensureDiscordGatewayRuntimeIsCurrent, withCredentialMutationLease, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, processMessage, redactError, scheduleConversationDrain, lifecycleRuntimeFence, runtimeFor, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS, discordRootThreadTransportBarrier: () => options.discordRootThreadTransportBarrier?.() ?? Promise.resolve() });
   const { handleDiscordGatewayEvent } = createDiscordGatewayEvents(db, { ensureDiscordGatewayRuntimeIsCurrent, discordGatewayRuntimeIsCurrent, runtimeCallbackRecord, runtimeCallbackEndpoint, applyProviderLifecycleEffect, runtimeGeneration, discordGatewayEventBarrier: (event) => options.discordGatewayEventBarrier?.(event) ?? Promise.resolve() });
-  const { handlePhotonFailure, handlePhotonEvent } = createPhotonEvents(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, invalidateRuntime, ensurePrincipal, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications, questionResponses, redactError, renewDiscordGatewayOwnershipForMessageAdmission, handleSdkMessage });
+  const { handlePhotonFailure, handlePhotonEvent, retiredLocalFailure } = createPhotonEvents(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, invalidateRuntime, ownsRetiringRuntime: (id, context) => context.endpointRuntime !== undefined && runtimeContexts.get(context.endpointRuntime) === context && runtime.isRetiringEndpoint(id, context.endpointRuntime), ensurePrincipal, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications, questionResponses, redactError, renewDiscordGatewayOwnershipForMessageAdmission, handleSdkMessage, handleReaction, get heartbeat() { return options.heartbeat; } });
+  const photonConnector = createPhotonConnectorAccess();
+  const photonExternalRuntimeOwner = createPhotonExternalRuntimeOwner(db, {
+    broker: photonConnector,
+    withReceiverLease: (record, work) => withReceiverLease(record.endpoint, runtimeContextForRecord(record), ownership => work({ token: ownership.token })),
+    endpointRecord, runtimeFor, context: instance => runtimeContexts.get(instance),
+    ownership: id => discordGatewayOwnerships.get(id), currentRuntime: id => runtime.get(id),
+    runtimeQuiescent: id => !shuttingDown && !runtimeInitializations.has(id) && !runtime.hasUnsettledLifecycle(),
+    release: ownership => stopDiscordGatewayOwnership(ownership, { removeRuntime: false, notifyStopped: false }),
+    removeRuntime: async id => { runtimeVersions.delete(id); return runtime.removeEndpoint(id); },
+    joinConstructionCleanup: id => runtime.joinPendingConstructionCleanup(id),
+    retainConstructionCleanup: (id, cleanup) => runtime.retainPendingConstructionCleanup(id, cleanup),
+    config: async record => {
+      const config = runtimeConfig(record.endpoint, record.endpoint.botUsername ?? record.assignedAgentName, await resolveCredentials(record.endpoint));
+      if (config.provider !== "imessage-photon") throw new Error("Photon external provider changed");
+      return config;
+    },
+    admit: handlePhotonEvent,
+    notify: id => { receiverWork?.changed(id); },
+  });
   const { handleTelegramGenerationStopped, reserveTelegramPublicationDraft } = createTelegramPublicationDrafts(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, runtimeFor, runtime, runtimeContexts, credentialFingerprint, authorizeRetainedChatSourcePublication });
   const { recordSlackFileUploadReceipt, stageSlackFilePublicationSuccess, processPendingSlackFileUploadReceipts, nextSlackReceiptAt } = createSlackFileReceipts(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runtimeFor, isExplicitOperatorPublication, recordExactOutboundPublicationLink });
   const { processPendingSlackSessionSyncs } = createSlackSessionStatus(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runIdFromMilestonePublication, resolveCredentials, fetchImpl, redactError, get slackSessionSyncSelectionBarrier() { return options.slackSessionSyncSelectionBarrier; } });
@@ -1022,6 +1053,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       }
       const context = runtimeContextForRecord(record);
       const current = runtime.get(endpoint.id);
+      const photonPlacement = record.endpoint.provider === "imessage-photon" ? await photonExternalRuntimeOwner.placement(record) : null;
       const currentDiscordOwnership = discordGatewayOwnerships.get(endpoint.id);
       const currentOwnsDiscordGateway =
         currentDiscordOwnership !== undefined &&
@@ -1029,6 +1061,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         currentDiscordOwnership.context.version === context.version &&
         currentDiscordOwnership.context.endpointRuntime === current &&
         currentDiscordOwnership.expiresAt.getTime() > Date.now();
+      if (current && photonPlacement && runtimeVersions.get(endpoint.id) === context.version
+        && optionsForRuntime.requireDiscordOwnership === true && !currentOwnsDiscordGateway) {
+        const exactContext = runtimeContexts.get(current);
+        if (!exactContext) throw new Error("Photon current sender context is unavailable");
+        const owned = await acquireDiscordGatewayOwnership(record.endpoint, exactContext, optionsForRuntime.waitForDiscordOwnership === true);
+        if (!owned) throw discordGatewayNotOwnedError();
+        exactContext.discordGatewayOwned = true;
+        return current;
+      }
       if (
         current &&
         runtimeVersions.get(endpoint.id) === context.version &&
@@ -1088,7 +1129,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       };
       const promise = (async () => {
         const discordOwnership =
-          isLeasedChatEndpoint(record.endpoint)
+          isLeasedChatEndpoint(record.endpoint) && (!photonPlacement || optionsForRuntime.requireDiscordOwnership === true)
             ? await acquireDiscordGatewayOwnership(
                 record.endpoint,
                 context,
@@ -1114,24 +1155,39 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           recordChatWebhookStage("runtime_initializing", record.endpoint.id);
           const credentials = await resolveCredentials(record.endpoint);
           await prepareDiscordRuntimeCommand(db, record.endpoint, context);
-          instance = record.endpoint.provider === "speko"
+          const providerConfig = record.endpoint.provider === "speko" ? null
+            : runtimeConfig(record.endpoint, record.endpoint.botUsername ?? record.assignedAgentName, credentials);
+          const photonAllocation = providerConfig?.provider === "imessage-photon" && discordOwnership
+            ? await photonExternalRuntimeOwner.reserveLocalRuntime(record, context, discordOwnership, providerConfig) : null;
+          const photonSenderAllocation = providerConfig?.provider === "imessage-photon" && await photonExternalRuntimeOwner.placement(record)
+            ? await photonExternalRuntimeOwner.reserveSenderRuntime(record, context, discordOwnership ?? undefined) : null;
+          const photonConstructionAllocation = photonSenderAllocation ?? photonAllocation;
+          instance = providerConfig === null
             ? await replaceSpekoChannelRuntime(runtime, record, persistence)
             : await runtime.replaceEndpoint({
             companyId: record.endpoint.companyId,
             endpointId: record.endpoint.id,
-            providerConfig: runtimeConfig(
-              record.endpoint,
-              record.endpoint.botUsername ?? record.assignedAgentName,
-              credentials,
-            ),
+            onConstructionAborted: photonConstructionAllocation
+              ? () => photonExternalRuntimeOwner.runtimeConstructionAborted(photonConstructionAllocation, context) : undefined,
+            providerConfig,
             persistence,
             concurrency: record.endpoint.concurrencyPolicy,
             enableDiscordGateway: discordOwnership !== null,
             callbacks: {
               onMessage: (event) => handleSdkMessage(event, context),
-              ...createPhotonRuntimeCallbacks(db, { endpointId: endpoint.id, connectionId: endpoint.connectionId, companyId: record.endpoint.companyId, assignedAgentId: record.endpoint.assignedAgentId, context, lineId: credentials.lineId, runtimeCallbackRecord, runtimeCallbackEndpoint, renewDiscordGatewayOwnershipForMessageAdmission }),
+              ...createPhotonRuntimeCallbacks(db, { endpointId: endpoint.id, connectionId: endpoint.connectionId, companyId: record.endpoint.companyId, assignedAgentId: record.endpoint.assignedAgentId, context, lineId: credentials.lineId, runtimeCallbackRecord, runtimeCallbackEndpoint, renewDiscordGatewayOwnershipForMessageAdmission,
+                failureOwners: {
+                  retireClosedLocal: () => retiredLocalFailure(record.endpoint, context, photonConstructionAllocation === null),
+                  recordFailure: (error) => handlePhotonFailure(endpoint.id, error, context),
+                  retainCleanup: () => photonExternalRuntimeOwner.cleanupFailure(endpoint.id, context),
+                },
+              }),
+              onPhotonUsefulClientDebt: () => photonExternalRuntimeOwner.senderDebt(endpoint.id, context),
+              onPhotonSenderRuntimeClosed: photonSenderAllocation
+                ? () => photonExternalRuntimeOwner.senderRuntimeClosed(photonSenderAllocation, context) : undefined,
+              onPhotonIntakePlacement: async () => photonExternalRuntimeOwner.intakePlacement(
+                await endpointRecord(endpoint.id), photonAllocation),
               onPhotonEvent: (event) => handlePhotonEvent(endpoint.id, event, context),
-              onPhotonFailure: (error) => handlePhotonFailure(endpoint.id, error, context),
               onDiscordRootMentionAdmission:
                 record.endpoint.provider === "discord"
                   ? (event) =>
@@ -1199,7 +1255,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                       })
                   : undefined,
               onReaction:
-                record.endpoint.capabilities.reactions === true
+                record.endpoint.capabilities.reactions === true ||
+                CAPABILITIES[record.endpoint.provider]?.reactions === true
                   ? (event) => handleReaction(event, context)
                   : undefined,
               // Dynamic options remain unregistered. Native question buttons and
@@ -1220,6 +1277,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   : undefined,
             },
           });
+          if (photonAllocation) photonExternalRuntimeOwner.attachLocalRuntime(photonAllocation.resourceId, instance);
+          if (photonSenderAllocation) photonExternalRuntimeOwner.attachSenderRuntime(photonSenderAllocation.resourceId, instance);
           context.endpointRuntime = instance;
           runtimeContexts.set(instance as object, context);
           if (discordOwnership && !(await ensureDiscordGatewayRuntimeIsCurrent(endpoint.id, context, { renewLease: true }))) {
@@ -1280,7 +1339,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   const receiverSchedule = chatReceiverSchedule(db, {
+    retained: scope => photonExternalRuntimeOwner.retained(scope),
     stop: async id => {
+      await photonExternalRuntimeOwner.retire(id);
       const ownership = discordGatewayOwnerships.get(id);
       // Discovery already observed removal; only independent ownership loss needs another wake.
       if (ownership) await stopDiscordGatewayOwnership(ownership, { notifyStopped: false });
@@ -1289,6 +1350,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const record = await endpointRecord(id);
       if (!record) return "owned";
       try {
+        if (record.endpoint.provider === "imessage-photon" && photonConnector()) {
+          await photonExternalRuntimeOwner.reconcile(id);
+          // A retained inactive owner may have just finished retirement. It is
+          // settled work, not authority to construct another receiver runtime.
+          if (!["verifying", "active", "attention"].includes(record.endpoint.status)) return "owned";
+          if (await photonExternalRuntimeOwner.placement(record)) return "owned";
+        }
         const instance = await runtimeFor(record.endpoint, { requireDiscordOwnership: true });
         await reconcileDiscordRuntime(id, instance);
         return "owned";
@@ -1573,12 +1641,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     slackSlashControl = false,
   ) {
     if (endpoint.provider === "telegram" && telegramIgnoresInboundMessage(message)) return;
-    if (
-      message.author.isMe ||
-      message.author.isBot === true ||
-      message.author.isSystem
-    )
-      return;
+    if (isIgnorableAuthor(message.author)) return;
     // One provider message can match both a mention handler and the catch-all
     // new-message handler. The trigger is policy metadata, not provider event
     // identity, so it must not defeat durable deduplication.
@@ -1590,35 +1653,42 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             conversationDrainKey(endpoint.id, thread.id),
           ) ?? Date.now() + reorderWindow)
         : null;
-    const discordGatewayAdmissionState: {
-      lost?: DiscordGatewayOwnership;
+    const leasedReceiverState: {
       renewed?: {
         expiresAt: Date;
         ownership: DiscordGatewayOwnership;
       };
     } = {};
-    const admission = await admitInboundMessage({ endpoint, thread, message, trigger, runtimeContext, admittedDeliveryId, deferDrainUntilFollowup, scheduledAt, envelope: { providerEventId, addressed, eventKind, normalized, redactedDestinationNormalized, githubAutomatic, githubIssue } }, discordGatewayAdmissionState);
+    const admission = await admitInboundMessage({ endpoint, thread, message, trigger, runtimeContext, admittedDeliveryId, deferDrainUntilFollowup, scheduledAt, envelope: { providerEventId, addressed, eventKind, normalized, redactedDestinationNormalized, githubAutomatic, githubIssue } }, leasedReceiverState);
     // The database token is authoritative. Publish its new expiry to the
     // process-local fast path only after the admission transaction commits.
     // Conversely, synchronously fence an obsolete local owner after a failed
     // token CAS, then stop it without awaiting the callback it may be serving.
-    const renewedDiscordOwnership = discordGatewayAdmissionState.renewed;
+    const renewedOwnership = leasedReceiverState.renewed;
     if (
-      renewedDiscordOwnership &&
+      renewedOwnership &&
       discordGatewayOwnerships.get(endpoint.id) ===
-        renewedDiscordOwnership.ownership &&
-      !renewedDiscordOwnership.ownership.stopping
+        renewedOwnership.ownership &&
+      !renewedOwnership.ownership.stopping
     ) {
-      renewedDiscordOwnership.ownership.expiresAt =
-        renewedDiscordOwnership.expiresAt;
+      renewedOwnership.ownership.expiresAt =
+        renewedOwnership.expiresAt;
     }
-    const lostDiscordOwnership = discordGatewayAdmissionState.lost;
-    if (
-      lostDiscordOwnership &&
-      discordGatewayOwnerships.get(endpoint.id) === lostDiscordOwnership
-    ) {
-      lostDiscordOwnership.stopping = true;
-      void stopDiscordGatewayOwnership(lostDiscordOwnership);
+    if (admission?.kind === "lease_lost") {
+      const lostOwnership = admission.ownership;
+      if (
+        lostOwnership &&
+        discordGatewayOwnerships.get(endpoint.id) === lostOwnership
+      ) {
+        lostOwnership.stopping = true;
+        void stopDiscordGatewayOwnership(lostOwnership);
+      }
+      if (endpoint.provider === "telegram") {
+        throw conflict("Leased chat receiver ownership lost during admission", {
+          code: "chat_receiver_lease_lost",
+        });
+      }
+      return;
     }
     if (!admittedDeliveryId && admission?.candidate) {
       recordChatWebhookReceipt(
@@ -1882,13 +1952,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               : undefined,
         });
       const telegramControls = endpoint.provider === "telegram"
-        ? telegramInboundControls(message.text, surfaceKind)
+        ? telegramInboundControls(message.text, surfaceKind, {
+            botUsername: endpoint.botUsername,
+            raw: message.raw,
+            hasAttachments: Boolean(message.attachments?.length),
+          })
         : null;
       const controlCommand = telegramControls
         ? telegramControls.controlCommand
         : isLinear ? linearControlCommand(message.text) : null;
       const guidanceCommand = telegramControls?.guidanceCommand ?? null;
-      const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? controlCommand === "status";
+      const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? (controlCommand === "status" || controlCommand === "stop");
       const endpointAllowed =
         endpoint.status === "verifying" || endpoint.status === "active";
       const destinationAllowed = thread.isDM
@@ -2153,11 +2227,47 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         const taskLabel = existingIssue
           ? `${existingIssue.identifier}: ${existingIssue.title}`
           : "No task is active in this conversation.";
+        let stopOutcome: Awaited<ReturnType<typeof stopActiveConversationWork>> | null = null;
+        if (controlCommand === "stop" && existingConversation && existingIssue) {
+          stopOutcome = await stopActiveConversationWork(db, {
+            endpoint,
+            conversationId: existingConversation.id,
+            issueId: existingIssue.id,
+            principalId: principalResolution.principal.id,
+            beforeTimestamp: activeDelivery.createdAt,
+            reason: endpoint.provider === "imessage-photon" ? "Stopped from iMessage" : "Stopped from chat",
+            lockCurrentPrincipalAuthorization,
+            heartbeat: options.heartbeat,
+          });
+          if (!stopOutcome.authorized) {
+            await db
+              .update(chatDeliveries)
+              .set({
+                state: "filtered",
+                redactedError: "Not authorized to stop work on this task",
+                updatedAt: new Date(),
+              })
+              .where(eq(chatDeliveries.id, activeDelivery.id));
+            return;
+          }
+          if (endpoint.provider === "imessage-photon") {
+            await endPhotonTyping(runtime.get(endpoint.id), thread.id);
+          }
+        }
         const responseText =
           controlCommand === "status"
             ? existingIssue
               ? `${taskLabel} — ${existingIssue.status}`
               : taskLabel
+            : controlCommand === "stop"
+              ? existingIssue
+                ? stopOutcome &&
+                  (stopOutcome.stoppedRuns > 0 ||
+                    stopOutcome.cancelledWakeups > 0 ||
+                    stopOutcome.cancelledInboundActions > 0)
+                  ? `Stopped active work on ${existingIssue.identifier}.`
+                  : `No active run to stop on ${existingIssue.identifier}.`
+                : "No task is active in this conversation."
             : controlCommand === "new"
               ? isTelegramForumTopic
                 ? telegramForumControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
@@ -2505,15 +2615,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           })
           .where(eq(chatConversations.id, conversation!.id));
         await notifyChatConnectionHealth(taskTx, taskEndpoint);
+        const [currentConnection] = await taskTx
+          .select({
+            status: toolConnections.status,
+            enabled: toolConnections.enabled,
+            healthStatus: toolConnections.healthStatus,
+          })
+          .from(toolConnections)
+          .where(eq(toolConnections.id, taskEndpoint.connectionId))
+          .limit(1);
+        const connectionHealthNow = new Date();
         await taskTx
           .update(toolConnections)
           .set({
-            status: "active",
-            enabled: true,
-            healthStatus: "healthy",
+            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
+            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
-            lastHealthAt: new Date(),
-            updatedAt: new Date(),
+            lastHealthAt: connectionHealthNow,
+            updatedAt: connectionHealthNow,
           })
           .where(eq(toolConnections.id, taskEndpoint.connectionId));
         if (endpoint.provider === "github") {
@@ -2530,7 +2650,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           principalId: principalResolution.principal.id,
           actorUserId: taskUserId,
         });
-        const receiptActionId = taskEndpoint.provider === "slack" && receiptReactionSupported && runtimeContext
+        const receiptActionId = (taskEndpoint.provider === "slack" || taskEndpoint.provider === "imessage-photon") && receiptReactionSupported && runtimeContext
           ? await stageReceiptReaction(taskTx, {
               deliveryId: activeDelivery.id,
               endpoint: taskEndpoint,
@@ -2694,6 +2814,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       if (earlyReceiptReaction) {
         backgroundMessageTasks.add(earlyReceiptReaction);
         void earlyReceiptReaction.finally(() => backgroundMessageTasks.delete(earlyReceiptReaction));
+      }
+      if (endpoint.provider === "imessage-photon") {
+        const earlyTyping = thread.startTyping("Working…").catch(() => undefined);
+        backgroundMessageTasks.add(earlyTyping);
+        void earlyTyping.finally(() => backgroundMessageTasks.delete(earlyTyping));
       }
       // The open task can fetch the comment immediately, before attachments
       // finish preparing or the agent starts. Never publish an uncommitted row.
@@ -3226,14 +3351,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     }
     if (provider === "telegram" && response.ok && !endpoint.setup.webhookVerifiedAt) {
       const verifiedAt = new Date();
+      const verifiedPatch = JSON.stringify({
+        webhookVerifiedAt: verifiedAt.toISOString(),
+        ...(endpoint.setup.telegramTransport
+          ? {}
+          : { telegramTransport: "webhook" }),
+      });
       await db
         .update(chatEndpoints)
         .set({
-          setup: {
-            ...endpoint.setup,
-            webhookVerifiedAt: verifiedAt.toISOString(),
-            telegramTransport: endpoint.setup.telegramTransport ?? "webhook",
-          } as InternalSetupState,
+          setup: sql`${chatEndpoints.setup} || ${verifiedPatch}::jsonb`,
           updatedAt: verifiedAt,
         })
         .where(
@@ -3610,6 +3737,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { configure, configureWithCredentialLease, runtimeConfig } = createChatConfiguration(db, {
     stageConfigurationEffects: async (tx, endpointId, actorUserId) => {
       await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId);
+      await stagePhotonExternalConfiguration(tx, endpointId, actorUserId);
       const identity = slackForms.identity();
       if (identity) await stageSlackFormOwnerConfiguration(tx, endpointId, false, actorUserId ?? "", identity);
     },
@@ -3617,7 +3745,19 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict,
     legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials,
     persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory,
-    reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor, runtimeContextForRecord,
+    prepareResume: photonExternalRuntimeOwner.prepareResume,
+    prepareCredentialRemoval: async (endpointId, authority) => {
+      const record = await endpointRecord(endpointId);
+      if (record?.endpoint.provider !== "imessage-photon") return "unhandled";
+      await photonExternalRuntimeOwner.retire(endpointId, authority);
+      // Explicit removal must propagate the original close failure before any
+      // credential cleanup. Lease-loss invalidation logs that failure, so join
+      // the existing normal registry first and release its short lease after.
+      await runtime.removeEndpoint(endpointId);
+      await invalidateRuntime(endpointId);
+      return "settled";
+    },
+    reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor: photonExternalRuntimeOwner.configurationRuntimeFor, runtimeContextForRecord,
     stageTelegramMaintenance, processTelegramMaintenance, recordTelegramStopSubscription,
     fetchImpl, redactError, runtimeGeneration, leasedChatProvider, PROVIDER_LABELS, SUPPLIED_CREDENTIAL_KEYS, RECONNECT_CREDENTIAL_KEYS,
     PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, isSupportedTelegramWebhookBaseUrl,
@@ -3626,6 +3766,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     get nativeBotIdentityClaimBarrier() { return options.nativeBotIdentityClaimBarrier; },
     get allowLocalVoiceBoard() { return options.allowLocalVoiceBoard; },
   });
+  const unregisterPhotonRemoval = registerPhotonRemovalOwner(db, createPhotonRemovalDelegate(db, {
+    endpointRecord, withCredentialMutationLease, configureWithCredentialLease,
+    available: () => !shuttingDown,
+  }));
   const { slackRegistration, verifySlackRequestUrl, sendSlackTestMessage } = createSlackSetupServices(db, {
     endpointRecord, ensurePrincipal, withCredentialMutationLease, resolveCredentials,
     resolveCredentialRefs, configureWithCredentialLease, createLinkIntent,
@@ -3677,6 +3821,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { ensureDurablePublicationTransport } = createChatPublicationPreparation(db, {
     runPublicationToReplace,
+    inboundWakePublicationToReplace,
     get publicationTransportPreparationBarrier() { return options.publicationTransportPreparationBarrier; },
   });
   const publicationWorker = createChatPublicationWorker(db, {
@@ -3768,6 +3913,8 @@ return {
     test,
     retrySlackFormReceipt: async (endpointId: string, actionId: string, management?: ConnectionManagementContext) => {
       if (!management) throw forbidden("Connection management authority is required");
+      const retryRecord = await endpointRecord(endpointId);
+      if (retryRecord?.endpoint.provider === "imessage-photon") return photonExternalRuntimeOwner.retry(endpointId, actionId, management);
       return retrySlackFormAcknowledgement(db, { companyId: management.resource.companyId, endpointId, actionId,
         identity: slackForms.identity, management });
     },
@@ -3835,6 +3982,7 @@ return {
     getIssueBinding,
     shutdown: async () => {
       shuttingDown = true;
+      unregisterPhotonRemoval();
       await Promise.allSettled(pendingFailedRetries());
       unregisterDeferredWakeOwner();
       unregisterFailedRetryAuthority();
@@ -3842,42 +3990,51 @@ return {
       voice.unregisterAgentTools();
       unregisterGitHubCloudIngress();
       unregisterSlackCloudIngress();
-      unregisterSlackFormWork();
-      unregisterSlackCloudEnrollment();
-      unregisterCommittedResponseAuthority();
-      await Promise.allSettled([...publicationEndpointTasks.values()]);
-      await Promise.allSettled([...backgroundMessageTasks]);
-      scheduledConversationDrains.clear();
-      liveInboundMessages.clear();
-      const ownedDiscordGateways = [...discordGatewayOwnerships.values()];
-      for (const ownership of ownedDiscordGateways) {
-        ownership.stopping = true;
-        if (ownership.renewTimer) {
-          clearInterval(ownership.renewTimer);
-          ownership.renewTimer = null;
+      let photonCloseFailure: { error: unknown } | undefined;
+      try { await photonExternalRuntimeOwner.close(); }
+      catch (error) { photonCloseFailure = { error }; }
+      try {
+        unregisterSlackFormWork();
+        unregisterSlackCloudEnrollment();
+        unregisterCommittedResponseAuthority();
+        await Promise.allSettled([...publicationEndpointTasks.values()]);
+        await Promise.allSettled([...backgroundMessageTasks]);
+        scheduledConversationDrains.clear();
+        liveInboundMessages.clear();
+        const ownedDiscordGateways = [...discordGatewayOwnerships.values()];
+        for (const ownership of ownedDiscordGateways) {
+          ownership.stopping = true;
+          if (ownership.renewTimer) {
+            clearInterval(ownership.renewTimer);
+            ownership.renewTimer = null;
+          }
         }
+        discordGatewayOwnerships.clear();
+        await Promise.allSettled(
+          ownedDiscordGateways
+            .map((ownership) => ownership.renewal)
+            .filter((renewal): renewal is Promise<void> => renewal !== null),
+        );
+        await Promise.allSettled([...discordGatewayStopTasks]);
+        // Stop every provider runtime before releasing leader rows. This gives a
+        // standby an immediate takeover path without overlapping Gateway sockets.
+        await runtime.shutdown();
+        await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
+        await slackRegistration.close();
+        await Promise.all(
+          ownedDiscordGateways.map((ownership) =>
+            releaseDiscordGatewayLeaseRow(ownership),
+          ),
+        );
+        if (runtimeInitializations.size > 0 || runtime.hasUnsettledLifecycle()) {
+          throw new Error("Chat runtime lifecycle is still unsettled after shutdown");
+        }
+        unregisterRuntimeIdleProbe();
+      } catch (error) {
+        if (photonCloseFailure) throw new AggregateError([photonCloseFailure.error, error], "Photon handoff and normal chat shutdown both failed");
+        throw error;
       }
-      discordGatewayOwnerships.clear();
-      await Promise.allSettled(
-        ownedDiscordGateways
-          .map((ownership) => ownership.renewal)
-          .filter((renewal): renewal is Promise<void> => renewal !== null),
-      );
-      await Promise.allSettled([...discordGatewayStopTasks]);
-      // Stop every provider runtime before releasing leader rows. This gives a
-      // standby an immediate takeover path without overlapping Gateway sockets.
-      await runtime.shutdown();
-      await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
-      await slackRegistration.close();
-      await Promise.all(
-        ownedDiscordGateways.map((ownership) =>
-          releaseDiscordGatewayLeaseRow(ownership),
-        ),
-      );
-      if (runtimeInitializations.size > 0 || runtime.hasUnsettledLifecycle()) {
-        throw new Error("Chat runtime lifecycle is still unsettled after shutdown");
-      }
-      unregisterRuntimeIdleProbe();
+      if (photonCloseFailure) throw photonCloseFailure.error;
     },
   };
 }

@@ -288,7 +288,14 @@ function deriveRepoNameFromRepoUrl(repoUrl: string | null): string | null {
   }
 }
 
-function deriveProjectCodebase(input: {
+export function toProjectWorkspace(
+  row: ProjectWorkspaceRow,
+  runtimeServices: WorkspaceRuntimeService[] = [],
+): ProjectWorkspace {
+  return toWorkspace(row, runtimeServices);
+}
+
+export function deriveProjectCodebase(input: {
   companyId: string;
   projectId: string;
   primaryWorkspace: ProjectWorkspace | null;
@@ -747,19 +754,41 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     id: string,
     options: { workspaceProvider?: boolean } = {},
   ): Promise<ProjectWithGoals | null> => {
+    if (!isUuidLike(id)) return null;
     const row = await db
       .select()
       .from(projects)
       .where(eq(projects.id, id))
       .then((rows) => rows[0] ?? null);
     if (!row) return null;
-    const [withGoals] = await attachGoals(db, [row]);
-    if (!withGoals) return null;
-    const [enriched] = await attachWorkspaces(db, [withGoals], options);
-    return enriched ?? null;
+    const executionWorkspacePolicy = parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy);
+    const [[withGoals], [workspaceAttachments]] = await Promise.all([
+      attachGoals(db, [row]),
+      loadProjectWorkspaceAttachments(
+        db,
+        [{ id: row.id, companyId: row.companyId, executionWorkspacePolicy }],
+        options,
+      ),
+    ]);
+    if (!withGoals || !workspaceAttachments) return null;
+    return {
+      ...withGoals,
+      ...workspaceAttachments,
+    };
   };
 
   return {
+    listUrlKeyCandidates: async (
+      companyId: string,
+      urlKey: string,
+    ): Promise<Array<{ id: string; companyId: string; name: string }>> => {
+      const rows = await db
+        .select({ id: projects.id, companyId: projects.companyId, name: projects.name })
+        .from(projects)
+        .where(eq(projects.companyId, companyId));
+      return rows.filter((row) => deriveProjectUrlKey(row.name, row.id) === urlKey);
+    },
+
     // Project discovery never reads workspace JSON, goals, metrics, or full descriptions.
     listSummaries: async (companyId: string, opts: { limit: number; cursor?: string; includeArchived: boolean; candidateIds: string[] | null }): Promise<ProjectDiscoverySummary[]> => {
       return db.select({
@@ -1000,7 +1029,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       });
     },
 
-    replaceRepositories: async (projectId: string, repositories: import("@paperclipai/shared").ProjectRepository[]): Promise<ProjectWithGoals | null> => {
+    replaceRepositories: async (projectId: string, repositories: import("@paperclipai/shared").ProjectRepository[], defaultRepositoryId?: string): Promise<ProjectWithGoals | null> => {
       return db.transaction(async (tx) => {
         const project = await lockProjectRootMutation(tx, projectId);
         if (!project) return null;
@@ -1029,6 +1058,10 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           if (legacy) {
             await service.updateWorkspace(projectId, legacy.id, { metadata: { ...legacy.metadata, githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
           } else await service.createWorkspace(projectId, { name: repo.fullName, repoUrl: repo.url, metadata: { githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
+        }
+        if (defaultRepositoryId) {
+          const target = (await service.listWorkspaces(projectId)).find((workspace) => workspace.metadata?.githubRepositoryId === defaultRepositoryId);
+          if (target && !target.isPrimary) await service.updateWorkspace(projectId, target.id, { isPrimary: true });
         }
         await tx.update(projects).set({ updatedAt: new Date() }).where(eq(projects.id, projectId));
         await recordProjectLifecycleEvent(tx as unknown as Db, project.companyId, projectId);

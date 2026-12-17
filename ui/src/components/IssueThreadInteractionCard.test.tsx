@@ -4,8 +4,12 @@ import { act as reactAct, type ComponentProps, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useQuery } from "@tanstack/react-query";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent, ConnectionIntentInteraction, Issue } from "@paperclipai/shared";
+import { agentsApi } from "@/api/agents";
+import { queryKeys } from "@/lib/queryKeys";
+import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
 import { ApiError } from "../api/client";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
@@ -572,7 +576,9 @@ describe("IssueThreadInteractionCard", () => {
       onSubmitInteractionAnswers,
     });
 
-    const otherButtons = Array.from(host.querySelectorAll("button")).filter((button) =>
+    const otherButtons = Array.from(
+      host.querySelectorAll('[role="radio"], [role="checkbox"]'),
+    ).filter((button) =>
       button.textContent?.includes("Other"),
     );
     expect(otherButtons.length).toBeGreaterThan(0);
@@ -725,8 +731,11 @@ describe("IssueThreadInteractionCard", () => {
       },
     };
     const host = renderCard({ interaction: closed, onSubmitInteractionAnswers: vi.fn() });
-    expect(Array.from(host.querySelectorAll("button")).some((button) => button.textContent === "Other"))
-      .toBe(false);
+    expect(
+      Array.from(host.querySelectorAll('[role="radio"], [role="checkbox"]')).some(
+        (button) => button.textContent === "Other",
+      ),
+    ).toBe(false);
 
     act(() => root?.unmount());
     host.remove();
@@ -735,8 +744,11 @@ describe("IssueThreadInteractionCard", () => {
       interaction: pendingAskUserQuestionsInteraction,
       onSubmitInteractionAnswers: vi.fn(),
     });
-    expect(Array.from(legacy.querySelectorAll("button")).some((button) => button.textContent === "Other"))
-      .toBe(true);
+    expect(
+      Array.from(legacy.querySelectorAll('[role="radio"], [role="checkbox"]')).some(
+        (button) => button.textContent === "Other",
+      ),
+    ).toBe(true);
   });
 
   it("only shows question cancellation when a cancel handler is wired", () => {
@@ -2101,6 +2113,223 @@ describe("IssueThreadInteractionCard connection-intent card", () => {
       .toContain("Notion connected");
     expect(connected.textContent).not.toContain("Approve");
   });
+
+  it.each(["adopt", "complete"] as const)(
+    "immediately dismisses the top AI sign-in warning banner and invalidates task/run queries on %s",
+    async (mode) => {
+      const issueRef = "DEMO-4";
+      const sourceRunId = "00000000-0000-4000-8000-000000000401";
+      const connectionId = "00000000-0000-4000-8000-000000000901";
+      const pendingAiCard: ConnectionIntentInteraction = {
+        ...pendingConnectionIntentInteraction,
+        sourceRunId,
+        payload: {
+          ...pendingConnectionIntentInteraction.payload,
+          purpose: "ai",
+          serviceSlug: "anthropic",
+          serviceName: "Claude",
+        },
+      };
+      const acceptedAiCard: ConnectionIntentInteraction = {
+        ...pendingAiCard,
+        status: "accepted",
+        resolvedAt: new Date("2026-12-12T18:40:00.000Z"),
+        resolvedByUserId: issueThreadInteractionFixtureMeta.currentUserId,
+        result: {
+          version: 1,
+          outcome: "connected",
+          connectionId,
+        },
+      };
+      const blockedIssue = {
+        id: pendingAiCard.issueId,
+        identifier: issueRef,
+        companyId: pendingAiCard.companyId,
+        title: "Test task",
+        description: null,
+        status: "blocked",
+        workMode: "standard",
+        priority: "medium",
+        projectId: null,
+        parentId: null,
+        assigneeAgentId: pendingAiCard.payload.requestingAgentId,
+        assigneeUserId: null,
+        executionRunId: null,
+        issueNumber: 4,
+        requestDepth: 0,
+        createdAt: new Date("2026-12-12T18:00:00.000Z"),
+        updatedAt: new Date("2026-12-12T18:35:00.000Z"),
+        interruption: {
+          intentId: null,
+          responsibility: "user",
+          state: "waiting_for_user",
+          userAction: "reconnect",
+          canRetry: false,
+          nextRetryAt: null,
+          sourceRunIds: [sourceRunId],
+          observedRunId: sourceRunId,
+          observedRunStatus: "failed",
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in · Please run /login",
+          },
+        },
+      } as unknown as Issue;
+
+      connectionIntentsApiMocks.setupOptions.mockResolvedValue({
+        version: 1,
+        interaction: pendingAiCard,
+        requestedAgentId: pendingAiCard.payload.requestingAgentId,
+        service: {
+          service: "claude",
+          name: "Claude",
+          description: null,
+          logoUrl: null,
+          methods: [],
+          state: "needs_user_action",
+          connectionId: null,
+        },
+        existingConnections: [
+          {
+            id: connectionId,
+            applicationId: "app-claude",
+            name: "Claude Subscription",
+            status: "active",
+            enabled: true,
+          },
+        ],
+        aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+        aiConnectionRequiresAdoption: mode === "adopt" ? true : undefined,
+        aiRepair: {
+          canReconnect: true,
+          connection: {
+            id: connectionId,
+            grantId: "grant-claude",
+            provider: "anthropic",
+            method: "subscription",
+            ownership: "personal",
+            ownerUserId: issueThreadInteractionFixtureMeta.currentUserId,
+            name: "Claude Subscription",
+            isDefault: true,
+            status: "active",
+          },
+        },
+      });
+      connectionIntentsApiMocks.complete.mockResolvedValue(acceptedAiCard);
+      const adoptSpy = vi.spyOn(agentsApi, "adoptAiConnection").mockResolvedValue(acceptedAiCard);
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 60_000 }, mutations: { retry: false } },
+      });
+      let resolveRefetch!: (issue: Issue) => void;
+      const refetchIssue = vi.fn(
+        () => new Promise<Issue>((resolve) => { resolveRefetch = resolve; }),
+      );
+      queryClient.setQueryData(queryKeys.issues.detail(issueRef), blockedIssue);
+      queryClient.setQueryData(queryKeys.issues.interactions(issueRef), [pendingAiCard]);
+      queryClient.setQueryData(queryKeys.issues.liveRuns(issueRef), []);
+      queryClient.setQueryData(queryKeys.issues.activeRun(issueRef), null);
+      queryClient.setQueryData(queryKeys.issues.runs(issueRef), []);
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+      function TaskHarness() {
+        const detail = useQuery({
+          queryKey: queryKeys.issues.detail(issueRef),
+          queryFn: refetchIssue,
+        });
+        const interactions = useQuery({
+          queryKey: queryKeys.issues.interactions(issueRef),
+          queryFn: async () => queryClient.getQueryData<ConnectionIntentInteraction[]>(queryKeys.issues.interactions(issueRef)) ?? [],
+        });
+        return (
+          <div>
+            <ExecutionBlockerNotice
+              presentation={detail.data?.interruption}
+              canRetry={false}
+              onRetry={() => {}}
+            />
+            <IssueThreadInteractionCard
+              currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+              interaction={interactions.data?.[0] ?? pendingAiCard}
+            />
+          </div>
+        );
+      }
+
+      try {
+        container = document.createElement("div");
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+          root?.render(
+            <QueryClientProvider client={queryClient}>
+              <TooltipProvider>
+                <ThemeProvider>
+                  <TaskHarness />
+                </ThemeProvider>
+              </TooltipProvider>
+            </QueryClientProvider>,
+          );
+        });
+
+        expect(container.textContent).toContain("Not logged in");
+
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          const openBtn = [...container!.querySelectorAll("button")].find((btn) =>
+            /Continue setup|Connect Claude|Fix connection/.test(btn.textContent ?? ""),
+          );
+          expect(openBtn).toBeTruthy();
+        });
+        const openButton = [...container.querySelectorAll("button")].find((btn) =>
+          /Continue setup|Connect Claude|Fix connection/.test(btn.textContent ?? ""),
+        )!;
+        await act(async () => { openButton.click(); });
+
+        const actionLabel = mode === "adopt" ? "Use connection and continue" : "Continue task";
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          expect([...container!.querySelectorAll("button")].some((btn) => btn.textContent === actionLabel)).toBe(true);
+        });
+        const confirmButton = [...container.querySelectorAll("button")].find((btn) => btn.textContent === actionLabel)!;
+        await act(async () => { confirmButton.click(); });
+
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          expect(container!.querySelector('[data-testid="connection-intent-terminal"]')?.textContent)
+            .toContain("Claude connected");
+        });
+
+        expect(container.textContent).not.toContain("Not logged in");
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "detail"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "interactions"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "live-runs"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "active-run"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "runs"] }));
+        resolveRefetch({
+          ...blockedIssue,
+          status: "in_progress",
+          interruption: {
+            intentId: null,
+            responsibility: "system",
+            state: "resolved",
+            userAction: null,
+            canRetry: false,
+            nextRetryAt: null,
+            sourceRunIds: [sourceRunId],
+            observedRunId: sourceRunId,
+            observedRunStatus: "failed",
+          },
+        });
+      } finally {
+        adoptSpy.mockRestore();
+      }
+    },
+  );
 });
 
 describe("IssueThreadInteractionCard resolver audience", () => {

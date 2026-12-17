@@ -4,9 +4,11 @@ import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
+  assets,
   companies,
   createDb,
   documents,
+  issueAttachments,
   issueComments,
   issueDocuments,
   issueAccessGrants,
@@ -23,6 +25,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 import {
   COMPANY_SEARCH_BRANCH_FETCH_LIMIT,
   companySearchBranchFetchLimit,
@@ -94,6 +97,8 @@ describeEmbeddedPostgres("companySearchService", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(issueAttachments);
+    await db.delete(assets);
     await db.delete(issueDocuments);
     await db.delete(documents);
     await db.delete(issueComments);
@@ -1056,5 +1061,113 @@ describeEmbeddedPostgres("companySearchService", () => {
       if (previousMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
       else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousMode;
     }
+  });
+
+  it("inlines literal LIMITs and skips redundant count queries when branch fetches do not saturate", async () => {
+    const companyId = await createCompany();
+    const issueId = await createIssue(companyId, { title: "fastcount needle issue" });
+    await createAgent(companyId, { name: "fastcount needle agent" });
+    await createProject(companyId, { name: "fastcount needle project" });
+    await db.insert(issueWorkProducts).values({
+      companyId,
+      issueId,
+      type: "artifact",
+      provider: "paperclip",
+      externalId: `wp-${randomUUID()}`,
+      title: "fastcount needle artifact",
+      summary: "summary",
+      status: "ready",
+    });
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      svc.search(companyId, companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 10 })),
+    );
+
+    expect(result.countsByType.issue).toBe(1);
+    expect(result.countsByType.agent).toBe(1);
+    expect(result.countsByType.project).toBe(1);
+    expect(result.countsByType.artifact).toBe(1);
+
+    const redundantCountQueries = queries.filter((q) =>
+      /select\s+count\(\*\)::int/i.test(q.query) &&
+      /\bfrom\s+"(agents|projects|issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
+    );
+    expect(redundantCountQueries).toHaveLength(0);
+
+    const searchLimitQueries = queries.filter((q) =>
+      /\bfrom\s+"(agents|projects)"(?=\s|$)/i.test(q.query) || q.query.includes("'result'::text AS kind"),
+    );
+    expect(searchLimitQueries.length).toBeGreaterThanOrEqual(3);
+    for (const q of searchLimitQueries) {
+      expect(q.query).toMatch(/\blimit\s+11\b/i);
+      expect(q.query).not.toMatch(/\blimit\s+\$\d+/i);
+    }
+
+    // Overflow case: when branch fetch saturates (limit=1 -> fetchLimit=2, 3 matching rows),
+    // fallback count queries still compute exact totals, including deduplicating
+    // attachment-backed work products identically across page sizes.
+    const agentId = await createAgent(companyId, { name: "fastcount needle agent 2" });
+    await createAgent(companyId, { name: "fastcount needle agent 3" });
+    await createProject(companyId, { name: "fastcount needle project 2" });
+    await createProject(companyId, { name: "fastcount needle project 3" });
+    const [assetRow] = await db
+      .insert(assets)
+      .values({
+        companyId,
+        provider: "local_disk",
+        objectKey: `test/${randomUUID()}.txt`,
+        contentType: "text/plain",
+        byteSize: 16,
+        sha256: randomUUID().replace(/-/g, "").repeat(2),
+        originalFilename: "fastcount-needle-attachment.txt",
+        createdByAgentId: agentId,
+      })
+      .returning();
+    const [attachmentRow] = await db
+      .insert(issueAttachments)
+      .values({
+        companyId,
+        issueId,
+        assetId: assetRow!.id,
+      })
+      .returning();
+    await db.insert(issueWorkProducts).values([
+      {
+        companyId,
+        issueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "fastcount needle artifact 2",
+        summary: "summary 2",
+        status: "ready",
+        metadata: { attachmentId: attachmentRow!.id },
+      },
+      {
+        companyId,
+        issueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "fastcount needle artifact 3",
+        summary: "summary 3",
+        status: "ready",
+      },
+    ]);
+
+    const unsaturated = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 10 }),
+    );
+    const saturated = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 1 }),
+    );
+    expect(unsaturated.countsByType.agent).toBe(3);
+    expect(unsaturated.countsByType.project).toBe(3);
+    expect(unsaturated.countsByType.artifact).toBe(3);
+    expect(saturated.countsByType.agent).toBe(3);
+    expect(saturated.countsByType.project).toBe(3);
+    expect(saturated.countsByType.artifact).toBe(3);
   });
 });

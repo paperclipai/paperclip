@@ -42,6 +42,13 @@ import type {
   CompanySkillVersionCreateRequest,
 } from "@paperclipai/shared";
 import { api } from "./client";
+import { ApiError } from "./api-error";
+
+const SKILL_FILE_LINK_CODES = ["skill_file_outside_project", "skill_file_is_link"];
+
+export function isSkillFileLinkError(error: unknown): boolean {
+  return error instanceof ApiError && SKILL_FILE_LINK_CODES.includes((error.body as { code?: string } | null)?.code ?? "");
+}
 
 export interface CatalogListQuery {
   kind?: CatalogSkillKind;

@@ -105,6 +105,9 @@ export {
   connectionRequestInputSchema,
   completeConnectionIntentSchema,
   declineConnectionIntentSchema,
+  isRetiredSatisfiedConnectionIntent,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
   type ConnectionsSearchInput,
   type ConnectionRequestInput,
   type CompleteConnectionIntent,
@@ -579,6 +582,8 @@ export {
   ROUTINE_RUN_STATUSES,
   ROUTINE_RUN_SOURCES,
   PAUSE_REASONS,
+  AI_BILLING_POLICIES,
+  AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE,
   PROJECT_COLORS,
   APPROVAL_TYPES,
   APPROVAL_STATUSES,
@@ -596,6 +601,8 @@ export {
   BUDGET_SCOPE_TYPES,
   BUDGET_METRICS,
   BUDGET_WINDOW_KINDS,
+  BUDGET_RUN_ATTEMPT_TRIGGERS,
+  BUDGET_RUN_ATTEMPT_OUTCOMES,
   BUDGET_THRESHOLD_TYPES,
   BUDGET_INCIDENT_STATUSES,
   BUDGET_INCIDENT_RESOLUTION_ACTIONS,
@@ -781,6 +788,9 @@ export {
   type RoutineRunStatus,
   type RoutineRunSource,
   type PauseReason,
+  type AiBillingPolicy,
+  type BudgetRunAttemptTrigger,
+  type BudgetRunAttemptOutcome,
   type ApprovalType,
   type ApprovalStatus,
   type SecretProvider,
@@ -881,6 +891,8 @@ export {
 
 export type {
   Company,
+  CompanyStopStatus,
+  CompanyStopUnconfirmedLease,
   InteractionResolverGovernance,
   InteractionResolverKindGovernance,
   GenerateSummarySlotRequest,
@@ -1423,6 +1435,7 @@ export type {
   ResponsibilitySummarySource,
   Approval,
   ApprovalComment,
+  BudgetAttemptBreakdown,
   BudgetPolicy,
   BudgetPolicySummary,
   BudgetIncident,
@@ -1652,6 +1665,7 @@ export type {
   ToolConnectionTransport,
   ToolConnectionStatus,
   ToolConnectionKind,
+  ConnectionCredentialDestinations,
   VercelConnectCredentialReference,
   VercelConnectCredentialSummary,
   VercelConnectGrantReference,
@@ -1724,7 +1738,10 @@ export type {
   ToolProfileEntry,
   ToolProfileEntryEffect,
   ToolProfileEntrySelectorType,
+  ToolCatalogSummaryEntry,
   ToolProfileEffectiveSummary,
+  ToolProfileEffectiveSummaryView,
+  ToolProfileEffectiveConnectionsView,
   ToolProfileNewToolReviewDecision,
   ToolProfileNewToolReviewItem,
   ToolProfileNewToolsReview,
@@ -1787,6 +1804,7 @@ export type {
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
   RoutineListItem,
+  RoutineAutocompleteItem,
   JsonSchema,
   PluginJobDeclaration,
   PluginWebhookDeclaration,
@@ -1806,6 +1824,7 @@ export type {
   PluginManagedSkillResolution,
   PluginManagedResourceKind,
   PluginManagedResourceRef,
+  IssuePluginChatEmbed,
   PluginUiSlotDeclaration,
   PluginLauncherActionDeclaration,
   PluginLauncherRenderDeclaration,
@@ -2062,6 +2081,8 @@ export {
   interactionResolverGovernanceSchema,
   updateCompanySchema,
   updateCompanyBrandingSchema,
+  emergencyStopCompanySchema,
+  emergencyResumeCompanySchema,
   feedbackTargetTypeSchema,
   feedbackTraceStatusSchema,
   feedbackVoteValueSchema,
@@ -2152,6 +2173,7 @@ export {
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
+  isProjectWorkspaceSourceConfigured,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
@@ -2500,6 +2522,7 @@ export {
   connectionTokenSubjectSchema,
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   replaceDedicatedAccountAgentsSchema,
   DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,
@@ -2530,6 +2553,8 @@ export {
   finishToolAppSchema,
   finalizeOAuthAccessSchema,
   startToolOAuthSchema,
+  completeToolOAuthCodeSchema,
+  type CompleteToolOAuthCode,
   updateToolApplicationSchema,
   createToolConnectionSchema,
   createToolMcpGatewaySchema,
@@ -3131,6 +3156,8 @@ export { resolveAgentInstructionCandidateSchema, type ResolveAgentInstructionCan
 
 export { isHeartbeatRunVisibleInMine, latestFailedRunsByAgent } from "./heartbeat-inbox.js";
 export * from "./browser-use.js";
+export * from "./schema-runtime.js";
+export * from "./sandboxed-frame.js";
 
 export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";
@@ -3143,6 +3170,7 @@ export * from "./mcp-setup.js";
 export * from "./money.js";
 export * from "./accounting.js";
 export * from "./ai-provider-routing.js";
+export * from "./ai-provider-plugin.js";
 export { aiConnectionRouterSlug, aiConnectionRouterAppDefinition, aiConnectionRouterPluginKey } from "./ai-connection-router.js";
 export { isAppAggregator, aggregatorManagementUrl, aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema, type AggregatorAppSnapshot, type AggregatorAppsResponse, type ArcadeDiscoverySetupInput } from "./aggregator-apps.js";
 
@@ -3252,3 +3280,10 @@ export * from "./onboarding-telemetry.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
 export * from "./unified-labels.js";
+export * from "./oauth-code-input.js";
+export * from "./types/records.js";
+export * from "./validators/records.js";
+export * from "./records-schema.js";
+export * from "./types/coordination.js";
+export * from "./validators/coordination.js";
+export * from "./coordination-cel.js";

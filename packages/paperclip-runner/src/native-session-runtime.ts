@@ -24,6 +24,7 @@ import {
   PROVIDER_ATTACH_REFUSED,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
+  causeChainMatches,
   isEnvironmentTaskRunnerRevisionMismatch,
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
@@ -2770,6 +2771,16 @@ export async function executeNativeSession(
             reason: "driver does not support recovery",
           };
     if (!recovery.recovered || !recovery.session) {
+      // Server-owned listener-close errors come from @paperclipai/server across the package boundary.
+      const listenerClosed = causeChainMatches(
+        recovery.cause,
+        (entry) => entry instanceof Error && entry.name === "LocalRuntimeApiListenerClosedError",
+      );
+      if (options.startup?.signal?.aborted || listenerClosed) {
+        throw recovery.cause instanceof Error
+          ? recovery.cause
+          : new Error(`native_session_recovery_failed: ${recovery.reason ?? "unknown"}`, { cause: recovery.cause });
+      }
       const recoveryErrorOptions =
         recovery.cause !== undefined ? { cause: recovery.cause } : undefined;
       if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {

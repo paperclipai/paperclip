@@ -6,8 +6,8 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
 import { and, eq } from "drizzle-orm";
-import { agentFileRoots, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
-import { HttpError } from "../errors.js";
+import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
+import { HttpError, notFound, unprocessable } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
@@ -15,7 +15,9 @@ import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENT
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Owner = { companyId: string; id: string; createdAt: Date };
-type Head = typeof agentFileRoots.$inferSelect;
+export type DurableAgentFileHead = typeof agentFileRoots.$inferSelect;
+type Head = DurableAgentFileHead;
+const EMPTY_SHA256 = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
 const where = (owner: Pick<Owner, "companyId" | "id">) => and(eq(agentFileRoots.companyId, owner.companyId), eq(agentFileRoots.agentId, owner.id));
 const marker = (root: string) => path.join(path.dirname(root), "file-sync", "durable-generation");
 const adoptionReceipt = (root: string) => path.join(path.dirname(root), "file-sync", "durable-adoption.json");
@@ -52,16 +54,7 @@ async function atomicPrivateWrite(filename: string, contents: string) {
   } finally { await fs.rm(temporary, { force: true }); }
 }
 
-/**
- * True when the locked file-tree step of a save would change nothing for an
- * unchanged run: the durable head exists and the local projection is marked at
- * its generation (so restore is a no-op and persist only re-marks it), or
- * durable files are off, no head exists and the one-time local adoption is
- * already recorded (so persist returns at once). A false result asks the caller
- * to take the locked path, which adopts, restores or heals the head.
- */
-export async function agentFileProjectionCurrent(db: Db, owner: { companyId: string; id: string }, root: string): Promise<boolean> {
-  const [head] = await db.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(owner));
+async function isLocalProjectionCurrent(head: Pick<Head, "generation"> | undefined, root: string): Promise<boolean> {
   const exists = (filename: string) => fs.stat(filename).then(() => true, (error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return false;
     throw error;
@@ -72,6 +65,136 @@ export async function agentFileProjectionCurrent(db: Db, owner: { companyId: str
     throw error;
   });
   return generation === head.generation && await fs.stat(root).then(info => info.isDirectory(), () => false);
+}
+
+/**
+ * True when the locked file-tree step of a save would change nothing for an
+ * unchanged run: the durable head exists and the local projection is marked at
+ * its generation (so restore is a no-op and persist only re-marks it), or
+ * durable files are off, no head exists and the one-time local adoption is
+ * already recorded (so persist returns at once). A false result asks the caller
+ * to take the locked path, which adopts, restores or heals the head.
+ */
+export async function agentFileProjectionCurrent(db: Pick<Db, "select">, owner: { companyId: string; id: string }, root: string): Promise<boolean> {
+  const [head] = await db.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(owner));
+  return isLocalProjectionCurrent(head, root);
+}
+
+export function resolveDurableAgentFileEntry(
+  head: Pick<Head, "entries">,
+  relativePath: string,
+  options?: { maxBytes?: number; oversizedError?: (normalizedPath: string) => Error },
+): { normalizedPath: string; entry: Extract<DurableAgentFileEntry, { kind: "file" }> } | null {
+  const normalizedPath = instructionPath(relativePath);
+  const entry = head.entries.find((item) => item.path === normalizedPath);
+  if (!entry) return null;
+  if (entry.kind === "dir") {
+    throw unprocessable("Instructions require regular files and directories without symlinks", { code: "INSTRUCTION_PATH_INVALID" });
+  }
+  if (options?.maxBytes !== undefined && entry.size > options.maxBytes) {
+    throw options.oversizedError ? options.oversizedError(normalizedPath) : new Error("Agent file exceeds maximum readable size");
+  }
+  return { normalizedPath, entry };
+}
+
+/**
+ * Read a single committed file directly from shared object storage, verifying
+ * both its committed byte length and SHA-256 digest before returning bytes.
+ */
+export async function readDurableAgentFileBytes(
+  owner: Pick<Owner, "companyId">,
+  entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
+  options?: { maxBytes?: number; signal?: AbortSignal },
+): Promise<Buffer> {
+  const maxBytes = options?.maxBytes;
+  if (maxBytes !== undefined && entry.size > maxBytes) {
+    throw new Error("Agent file exceeds maximum readable size");
+  }
+  if (entry.objectKey === null) {
+    if (entry.size !== 0 || entry.sha256 !== EMPTY_SHA256) {
+      throw new Error("Agent file does not match its committed digest");
+    }
+    return Buffer.alloc(0);
+  }
+  const service = storage();
+  const signal = options?.signal
+    ? AbortSignal.any([AbortSignal.timeout(30_000), options.signal])
+    : AbortSignal.timeout(30_000);
+  const object = await service.getObject(owner.companyId, entry.objectKey, { signal });
+  const hash = createHash("sha256");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of object.stream) {
+      signal.throwIfAborted();
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > entry.size || (maxBytes !== undefined && size > maxBytes)) {
+        throw new Error("Agent file exceeds its committed size");
+      }
+      hash.update(buffer);
+      chunks.push(buffer);
+    }
+  } catch (error) {
+    object.stream.destroy?.();
+    throw error;
+  }
+  if (size !== entry.size || hash.digest("hex") !== entry.sha256) {
+    throw new Error("Agent file does not match its committed digest");
+  }
+  return Buffer.concat(chunks);
+}
+
+type SharedProjectionReadOutcome<T> =
+  | { kind: "value"; value: T }
+  | { kind: "deferred"; finalize: () => Promise<T> }
+  | { kind: "fallback" };
+
+/**
+ * Run a read-only operation against a managed agent's local file projection
+ * under a shared row lock (`FOR SHARE`) when the projection is already current.
+ * Concurrent readers run in parallel without serializing on `FOR UPDATE`, while
+ * writers (`FOR UPDATE`) remain mutually exclusive so reads never observe
+ * half-written trees or removed files. When the local projection is cold or
+ * behind an authoritative durable head, an optional `durableRead` hook can read
+ * metadata under `FOR SHARE` and return an async finalizer that runs after the
+ * transaction releases its lock (e.g. for a single-file object fetch). Falls
+ * back to `fallback()` whenever the projection is not current and no direct
+ * durable read handled it.
+ */
+export async function withSharedAgentFileProjectionRead<T>(
+  db: Db,
+  owner: { companyId: string; id: string },
+  resolveRoot: (agent: typeof agents.$inferSelect) => string | null,
+  read: (tx: Tx, agent: typeof agents.$inferSelect, root: string) => Promise<T>,
+  fallback: () => Promise<T>,
+  durableRead?: (tx: Tx, agent: typeof agents.$inferSelect, root: string, head: Head) => Promise<(() => Promise<T>) | null>,
+): Promise<T> {
+  const outcome: SharedProjectionReadOutcome<T> = await db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, owner.id), eq(agents.companyId, owner.companyId)))
+      .for("share");
+    if (!current) throw notFound("Agent not found");
+    const root = resolveRoot(current);
+    if (!root) return { kind: "fallback" };
+    const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
+    if (await isLocalProjectionCurrent(headMeta, root)) {
+      return { kind: "value", value: await read(tx, current, root) };
+    }
+    if (headMeta && durableRead) {
+      const [head] = await tx.select().from(agentFileRoots).where(where(current));
+      if (head) {
+        const finalize = await durableRead(tx, current, root, head);
+        if (finalize !== null) return { kind: "deferred", finalize };
+      }
+    }
+    return { kind: "fallback" };
+  });
+  if (outcome.kind === "value") return outcome.value;
+  if (outcome.kind === "deferred") return outcome.finalize();
+  return fallback();
 }
 
 /** Under the agent row lock. A durable head remains authoritative even after
@@ -110,8 +233,10 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   if (scope) scope.used = true;
   const stageKey = `${owner.companyId}:${owner.id}:${root}`;
   const staged = scope?.staged.get(stageKey);
-  if (staged?.generation === head.generation) {
+  if (staged?.generation === head.generation && !staged.claimed) {
+    staged.claimed = true;
     scope!.staged.delete(stageKey);
+    staged.refs--;
     try {
       await invalidateAgentFileProjection(root);
       await fs.rm(root, { recursive: true, force: true });
@@ -180,12 +305,25 @@ async function downloadAgentFiles(service: ReturnType<typeof storage>, owner: Pi
 class AgentFilesRestoreDeferred extends Error {
   constructor(readonly owner: Owner, readonly root: string, readonly head: Head) { super("agent_files_restore_deferred"); }
 }
-type StagedAgentFiles = { generation: string; directory: string };
+type StagedAgentFiles = { generation: string; directory: string; claimed: boolean; refs: number };
+type SharedRestore = StagedAgentFiles & { promise: Promise<void> };
 type RestoreScope = { staged: Map<string, StagedAgentFiles>; deferring: boolean; used: boolean };
 const restoreScope = new AsyncLocalStorage<RestoreScope>();
+const inFlightRestores = new Map<string, SharedRestore>();
 const RESTORE_DEFERRALS = 2;
 
-export async function withAgentFilesRestoredBeforeLock<T>(work: () => Promise<T>): Promise<T> {
+async function releaseStagedRestore(staged: StagedAgentFiles) {
+  staged.refs--;
+  if (staged.refs === 0 && !staged.claimed) {
+    await fs.rm(staged.directory, { recursive: true, force: true });
+  }
+}
+
+export async function withAgentFilesRestoredBeforeLock<T>(
+  work: () => Promise<T>,
+  options?: { singleflight?: boolean },
+): Promise<T> {
+  const singleflight = options?.singleflight === true;
   const scope: RestoreScope = { staged: new Map(), deferring: true, used: false };
   try {
     for (let attempt = 0; ; attempt++) {
@@ -198,19 +336,45 @@ export async function withAgentFilesRestoredBeforeLock<T>(work: () => Promise<T>
         const stageKey = `${error.owner.companyId}:${error.owner.id}:${error.root}`;
         const previous = scope.staged.get(stageKey);
         scope.staged.delete(stageKey);
-        if (previous) await fs.rm(previous.directory, { recursive: true, force: true });
-        const directory = path.join(path.dirname(error.root), `.agent-files-${randomUUID()}`);
+        if (previous) await releaseStagedRestore(previous);
+
+        const restoreKey = `${stageKey}:${error.head.generation}`;
+        let shared = singleflight ? inFlightRestores.get(restoreKey) : undefined;
+        if (shared) {
+          shared.refs++;
+        } else {
+          const directory = path.join(path.dirname(error.root), `.agent-files-${randomUUID()}`);
+          const created: SharedRestore = {
+            generation: error.head.generation,
+            directory,
+            claimed: false,
+            refs: 1,
+            promise: Promise.resolve(),
+          };
+          created.promise = (async () => {
+            try {
+              await downloadAgentFiles(storage(), error.owner, error.head.entries, directory);
+            } finally {
+              if (singleflight && inFlightRestores.get(restoreKey) === created) {
+                inFlightRestores.delete(restoreKey);
+              }
+            }
+          })();
+          if (singleflight) inFlightRestores.set(restoreKey, created);
+          shared = created;
+        }
+
         try {
-          await downloadAgentFiles(storage(), error.owner, error.head.entries, directory);
-          scope.staged.set(stageKey, { generation: error.head.generation, directory });
+          await shared.promise;
+          scope.staged.set(stageKey, shared);
         } catch (failure) {
-          await fs.rm(directory, { recursive: true, force: true });
+          await releaseStagedRestore(shared);
           throw failure;
         }
       }
     }
   } finally {
-    await Promise.all([...scope.staged.values()].map(staged => fs.rm(staged.directory, { recursive: true, force: true })));
+    await Promise.all([...scope.staged.values()].map(releaseStagedRestore));
   }
 }
 

@@ -52,7 +52,13 @@ import {
   waitForProcess,
   type RunnerProcessLaunchSpec,
 } from "./durable-prp-control-plane.js";
-import { dispatchToolCallback, recoverToolCallback, TOOL_CALLBACK_INTERRUPTED_CODE } from "./orphaned-tool-callback.js";
+import {
+  dispatchToolCallback,
+  recoverToolCallback,
+  TOOL_CALLBACK_INTERRUPTED_CODE,
+  toolCallbackOwnedByThisProcess,
+  toolCallbackRunningInThisProcess,
+} from "./orphaned-tool-callback.js";
 import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
 
 type WritableCoreStore = DurablePrpControlPlaneStore & {
@@ -6876,8 +6882,10 @@ describe("host-tool callback orphaned by a server restart", () => {
       expect(replacement.semanticToolResultsSettled()).toBe(false);
       // Once that owner finishes, its retired journal cannot record the
       // result, so the next recovery pass settles the callback.
+      expect(toolCallbackRunningInThisProcess(identity.runId, callId)).toBe(true);
       finish({ result: "late" });
       await running;
+      expect(toolCallbackRunningInThisProcess(identity.runId, callId)).toBe(false);
       await replacement.recoverPendingSemanticInputs();
       expect(await settle(replacement, runner)).toMatchObject({ callId,
         result: { error: { code: TOOL_CALLBACK_INTERRUPTED_CODE } } });
@@ -6902,12 +6910,220 @@ describe("host-tool callback orphaned by a server restart", () => {
       sendSecure(client, semanticInputEvent());
       expect((await receiveSecure(client))!.kind).toBe("ack");
       await vi.waitFor(() => expect(core.semanticToolSettlementDiagnostics()).toMatchObject({ failures: [expect.anything()] }));
+      expect(toolCallbackRunningInThisProcess(identity.runId, "call-1")).toBe(false);
+      expect(toolCallbackOwnedByThisProcess(identity.runId, "call-1")).toBe(true);
       await core.recoverPendingSemanticInputs();
       expect(recover).toHaveBeenCalledWith(expect.objectContaining({ callId: "call-1", admission: "this_controller" }));
       expect(core.store.state.commands).toEqual([]);
       expect(core.semanticToolResultsSettled()).toBe(false);
       client.socket.destroy();
     } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses an unexecuted cleanup turn.stop, trims trailing probes, and recovers interrupted ready cleanup stops", async () => {
+    const setupCore = (suffix: string) => {
+      const root = mkdtempSync(resolve(tmpdir(), `runner-cleanup-stop-${suffix}-`));
+      const core = new DurablePrpControlPlane({
+        stateDirectory: root,
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      const store = core.store as WritableCoreStore;
+      const candidate = structuredClone(store.state);
+      const suspendCommand = {
+        schema: "paperclip.prp.command.v3" as const,
+        commandId: "cmd-suspend-1",
+        controllerSeq: 1,
+        type: "runner.suspend",
+        payload: {},
+        status: "completed" as const,
+        issuedAt: "2026-12-12T10:00:00.000Z",
+        result: { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed", result: {} },
+      };
+      candidate.commands = [suspendCommand];
+      store.commit(candidate);
+      return { root, core, store };
+    };
+
+    const baseRunnerState = (overrides: Record<string, unknown> = {}) => ({
+      schema: "paperclip.runner.durable.state.v1",
+      ...identity,
+      lifecycle: "suspended",
+      lastControllerCommandSeq: 1,
+      outbox: [],
+      pendingTerminalDelivery: null,
+      pendingProviderCleanup: {
+        commandId: "cmd-suspend-1",
+        controllerSeq: 1,
+        commandType: "runner.suspend",
+        lifecycle: "suspended",
+      },
+      processedCommands: {
+        "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+      },
+      ...overrides,
+    });
+
+    // 1. Reuses an unexecuted pending turn.stop at seq+1 while dropping trailing probes past it.
+    {
+      const { root, core } = setupCore("reuse");
+      try {
+        const reused = core.queueCommand("turn.stop", {}, "cmd-existing-stop");
+        core.queueCommand("session.open", {}, "cmd-trailing-open");
+        const chosen = core.prepareTurnStopForProviderCleanup(baseRunnerState());
+        expect(chosen).toBe(reused.commandId);
+        expect(core.store.state.commands.map(c => c.commandId)).toEqual(["cmd-suspend-1", "cmd-existing-stop"]);
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 2. Recovers ready-before-begin_command (reuses turn.stop at seq 2) and ready-after-begin_command (queues new turn.stop at seq 3).
+    {
+      const { root, core } = setupCore("ready-crash");
+      try {
+        const firstStop = core.queueCommand("turn.stop", {}, "cmd-stop-1");
+        core.queueCommand("session.open", {}, "cmd-open-1");
+
+        // Crash before begin_command: lifecycle="ready", cursor still at 1.
+        const reused = core.prepareTurnStopForProviderCleanup(baseRunnerState({ lifecycle: "ready", lastControllerCommandSeq: 1 }));
+        expect(reused).toBe(firstStop.commandId);
+        expect(core.store.state.commands.map(c => c.commandId)).toEqual(["cmd-suspend-1", "cmd-stop-1"]);
+
+        // Re-queue session.open, then simulate crash after begin_command for cmd-stop-1 (cursor at 2, pending in processedCommands).
+        core.queueCommand("session.open", {}, "cmd-open-2");
+        const nextStopId = core.prepareTurnStopForProviderCleanup(baseRunnerState({
+          lifecycle: "ready",
+          lastControllerCommandSeq: 2,
+          processedCommands: {
+            "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+            "cmd-stop-1": { commandId: "cmd-stop-1", controllerSeq: 2, commandType: "turn.stop", status: "pending" },
+          },
+        }));
+        expect(nextStopId).not.toBe(firstStop.commandId);
+        expect(core.store.state.commands.map(c => ({ id: c.commandId, type: c.type, seq: c.controllerSeq }))).toEqual([
+          { id: "cmd-suspend-1", type: "runner.suspend", seq: 1 },
+          { id: "cmd-stop-1", type: "turn.stop", seq: 2 },
+          { id: nextStopId, type: "turn.stop", seq: 3 },
+        ]);
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Rejects interrupted non-stop commands and unsafe trailing commands.
+    {
+      const { root, core } = setupCore("reject");
+      try {
+        core.queueCommand("session.open", {}, "cmd-open-interrupted");
+        expect(() => core.prepareTurnStopForProviderCleanup(baseRunnerState({
+          lifecycle: "ready",
+          lastControllerCommandSeq: 2,
+          processedCommands: {
+            "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+            "cmd-open-interrupted": { commandId: "cmd-open-interrupted", controllerSeq: 2, commandType: "session.open", status: "pending" },
+          },
+        }))).toThrow();
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("defers checkpoint flush on quiesceForWarmAttach session.snapshot results and coalesces them into the next command write", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-quiesce-snapshot-defer-"));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    const persisted: DurablePrpCheckpoint[] = [];
+    core.setCheckpointPersistence(async checkpoint => {
+      persisted.push(checkpoint);
+    });
+    let stateChanges = 0;
+    const unsubscribe = core.onReadableStateChange(() => {
+      stateChanges += 1;
+    });
+    let client: AuthenticatedClient | null = null;
+    try {
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const baselineFlushes = persisted.length;
+
+      const probe1 = core.queueCommand("session.snapshot", { quiesceForWarmAttach: true }, "cmd_quiesce_1", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_quiesce_1" } });
+      expect(persisted.length).toBe(baselineFlushes + 1);
+
+      const changesBeforeResult = stateChanges;
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: probe1.commandId,
+          commandType: "session.snapshot",
+          controllerSeq: probe1.controllerSeq,
+          status: "completed",
+          result: { warmAttachReady: true, warmAttachBlockers: [] },
+        },
+      });
+      await vi.waitFor(() => expect(core.getCommand(probe1.commandId)?.status).toBe("completed"));
+      expect(stateChanges).toBeGreaterThan(changesBeforeResult);
+      expect(persisted.length).toBe(baselineFlushes + 1);
+
+      const probe2 = core.queueCommand("session.snapshot", { quiesceForWarmAttach: true }, "cmd_quiesce_2", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_quiesce_2" } });
+      expect(persisted.length).toBe(baselineFlushes + 2);
+      const coalesced = decodeDurablePrpCheckpoint(persisted.at(-1)!.records);
+      const savedProbe1 = JSON.parse(coalesced.records.get(`command:${probe1.controllerSeq}`) ?? "{}") as { status?: string };
+      const savedProbe2 = JSON.parse(coalesced.records.get(`command:${probe2.controllerSeq}`) ?? "{}") as { status?: string };
+      expect(savedProbe1.status).toBe("completed");
+      expect(savedProbe2.status).toBe("pending");
+
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: probe2.commandId,
+          commandType: "session.snapshot",
+          controllerSeq: probe2.controllerSeq,
+          status: "completed",
+          result: { warmAttachReady: true, warmAttachBlockers: [] },
+        },
+      });
+      await vi.waitFor(() => expect(core.getCommand(probe2.commandId)?.status).toBe("completed"));
+      expect(persisted.length).toBe(baselineFlushes + 2);
+
+      const openCmd = core.queueCommand("session.open", {}, "cmd_open_flush", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_open_flush" } });
+      expect(persisted.length).toBe(baselineFlushes + 3);
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: openCmd.commandId,
+          commandType: "session.open",
+          controllerSeq: openCmd.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      await vi.waitFor(() => expect(persisted.length).toBe(baselineFlushes + 4));
+      expect(core.getCommand(openCmd.commandId)?.status).toBe("completed");
+    } finally {
+      unsubscribe();
+      client?.socket.destroy();
       await core.stop();
       rmSync(root, { recursive: true, force: true });
     }

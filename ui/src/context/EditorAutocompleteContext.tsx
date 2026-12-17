@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
-import { companySkillsApi } from "../api/companySkills";
+import { api } from "../api/client";
 import { routinesApi } from "../api/routines";
 import { useCompany } from "./CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -52,10 +52,20 @@ const EditorAutocompleteContext = createContext<EditorAutocompleteContextValue>(
   requestSlashCommands: () => {},
 });
 
+interface SkillAutocompleteItem {
+  id: string;
+  key: string;
+  name: string;
+  slug: string;
+  description: string | null;
+}
+
+const AUTOCOMPLETE_STALE_TIME_MS = 5 * 60_000;
+
 /**
- * Slash-command options for Markdown editors. The company skills and routines
- * lists are large, and most pages have no editor, so the provider reads them
- * only after the first editor mounts. Once read they stay current through the
+ * Slash-command options for Markdown editors. Most pages have no editor, so
+ * the provider reads lightweight skill and routine autocomplete items only
+ * after the first editor mounts. Once read they stay current through the
  * live-update invalidations for skills and routines.
  */
 export function EditorAutocompleteProvider({ children }: { children: ReactNode }) {
@@ -64,17 +74,24 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
   const requestSlashCommands = useCallback(() => setRequested(true), []);
   const { data: companySkills = [] } = useQuery({
     queryKey: selectedCompanyId
-      ? queryKeys.companySkills.list(selectedCompanyId)
-      : ["company-skills", "__none__"],
-    queryFn: () => companySkillsApi.list(selectedCompanyId!),
+      ? [...queryKeys.companySkills.list(selectedCompanyId), "autocomplete"]
+      : ["company-skills", "__none__", "autocomplete"],
+    queryFn: () =>
+      api.get<SkillAutocompleteItem[]>(
+        `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=autocomplete`,
+      ),
     enabled: requested && Boolean(selectedCompanyId),
+    staleTime: AUTOCOMPLETE_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const { data: routines = [] } = useQuery({
     queryKey: selectedCompanyId
-      ? queryKeys.routines.list(selectedCompanyId)
-      : ["routines", "__none__", "__all-projects__"],
-    queryFn: () => routinesApi.list(selectedCompanyId!),
+      ? [...queryKeys.routines.list(selectedCompanyId), "autocomplete"]
+      : ["routines", "__none__", "__all-projects__", "autocomplete"],
+    queryFn: () => routinesApi.listAutocomplete(selectedCompanyId!),
     enabled: requested && Boolean(selectedCompanyId),
+    staleTime: AUTOCOMPLETE_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const value = useMemo<EditorAutocompleteContextValue>(() => ({

@@ -10,6 +10,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dashboardApi } from "../api/dashboard";
 import { activityApi } from "../api/activity";
 import { accessApi } from "../api/access";
+import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
 import { buildCompanyUserProfileMap } from "../lib/company-members";
@@ -29,6 +30,7 @@ import { cn, formatCents } from "../lib/utils";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle } from "lucide-react";
 import { ActiveAgentsPanel } from "../components/ActiveAgentsPanel";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
@@ -42,6 +44,8 @@ import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const DASHBOARD_ACTIVITY_LIMIT = 10;
 const DASHBOARD_RECENT_TASK_LIMIT = 10;
+const DASHBOARD_VISIBLE_AGENT_CARDS = 4;
+const EMPTY_ISSUE_IDS: string[] = [];
 
 export function recentTaskIndexRows(issues: readonly CompactIssue[]): CompactIssue[] {
   const recent: Array<{ issue: CompactIssue; at: number }> = [];
@@ -168,6 +172,76 @@ export function Dashboard() {
   const dashboardView = useQueryView(dashboardQuery);
   usePublishSharedQueryData(sharedDashboard, data, dashboardUpdatedAt);
 
+  const { userId: accountUserId, settled: accountSettled, failed: accountFailed } = useAccountIdentity();
+
+  const dashboardLiveRunsKey = [
+    ...queryKeys.liveRuns(selectedCompanyId!),
+    "dashboard",
+    { minRunCount: DASHBOARD_VISIBLE_AGENT_CARDS, fetchLimit: undefined, dedupeLinkedTasks: true },
+  ] as const;
+  const sharedDashboardLiveRuns = useSharedPollingQuery({
+    companyId: selectedCompanyId,
+    resourceKey: `live-runs:dashboard:${DASHBOARD_VISIBLE_AGENT_CARDS}:default:true`,
+    queryKey: dashboardLiveRunsKey,
+    enabled: !!selectedCompanyId,
+    leaderOnly: true,
+  });
+  const dashboardLiveRunsQuery = useQuery({
+    queryKey: dashboardLiveRunsKey,
+    queryFn: () =>
+      heartbeatsApi.liveRunsForCompany(selectedCompanyId!, {
+        minCount: DASHBOARD_VISIBLE_AGENT_CARDS,
+        limit: undefined,
+        distinctTasks: true,
+      }),
+    enabled: Boolean(selectedCompanyId) && sharedDashboardLiveRuns.enabled,
+    staleTime: 5_000,
+  });
+  const { data: dashboardLiveRuns, dataUpdatedAt: dashboardLiveRunsUpdatedAt } = dashboardLiveRunsQuery;
+  const dashboardLiveRunsView = useQueryView(dashboardLiveRunsQuery);
+  usePublishSharedQueryData(sharedDashboardLiveRuns, dashboardLiveRuns, dashboardLiveRunsUpdatedAt);
+
+  const visibleAgentIssueIds = useMemo(() => {
+    if (!dashboardLiveRuns || dashboardLiveRuns.length === 0) return EMPTY_ISSUE_IDS;
+    const seenIssueIds = new Set<string>();
+    const visibleIssueIds = new Set<string>();
+    let visibleRunCount = 0;
+    for (const run of dashboardLiveRuns) {
+      if (run.issueId) {
+        if (seenIssueIds.has(run.issueId)) continue;
+        seenIssueIds.add(run.issueId);
+      }
+      visibleRunCount += 1;
+      if (run.issueId) visibleIssueIds.add(run.issueId);
+      if (visibleRunCount >= DASHBOARD_VISIBLE_AGENT_CARDS) break;
+    }
+    return visibleIssueIds.size > 0 ? [...visibleIssueIds].sort() : EMPTY_ISSUE_IDS;
+  }, [dashboardLiveRuns]);
+  const visibleAgentSummariesQuery = useQuery({
+    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, visibleAgentIssueIds),
+    queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, visibleAgentIssueIds, { signal }),
+    enabled: Boolean(selectedCompanyId) && accountSettled && visibleAgentIssueIds.length > 0,
+    staleTime: 30_000,
+  });
+  const visibleAgentSummariesView = useQueryView(visibleAgentSummariesQuery);
+
+  const dashboardSummaryReady =
+    !isLoading && !dashboardQuery.isPending && dashboardView.kind !== "reconnecting";
+  const liveRunsReady =
+    !sharedDashboardLiveRuns.enabled ||
+    (!dashboardLiveRunsQuery.isPending && dashboardLiveRunsView.kind !== "reconnecting");
+  const visibleAgentSummariesReady =
+    visibleAgentIssueIds.length === 0 ||
+    Boolean(accountFailed) ||
+    (accountSettled &&
+      !visibleAgentSummariesQuery.isPending &&
+      visibleAgentSummariesView.kind !== "reconnecting");
+  usePageContentReady(
+    !selectedCompanyId ||
+      dashboardView.kind === "error" ||
+      (dashboardSummaryReady && liveRunsReady && visibleAgentSummariesReady),
+  );
+
   const activityQueryKey = [...queryKeys.activity(selectedCompanyId!), { limit: DASHBOARD_ACTIVITY_LIMIT }] as const;
   const sharedActivity = useSharedPollingQuery({
     companyId: selectedCompanyId,
@@ -187,7 +261,6 @@ export function Dashboard() {
     queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
     enabled: !!selectedCompanyId,
   });
-  const { userId: accountUserId, settled: accountSettled } = useAccountIdentity();
   const recentIndexRows = useMemo(() => recentTaskIndexRows(issues ?? []), [issues]);
   const recentIds = useMemo(() => recentIndexRows.map((issue) => issue.id).sort(), [recentIndexRows]);
   const { data: recentSummaries } = useQuery({

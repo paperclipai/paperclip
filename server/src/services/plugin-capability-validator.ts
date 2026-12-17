@@ -212,6 +212,8 @@ const FEATURE_CAPABILITIES: Record<string, PluginCapability> = {
   database: "database.namespace.migrate",
   environmentDrivers: "environment.drivers.register",
   workspaceProvider: "workspaces.manage",
+  aiConnectionRouter: "ai.connections.route",
+  aiProvider: "ai.providers.provide",
   agents: "agents.managed",
   projects: "projects.managed",
   routines: "routines.managed",

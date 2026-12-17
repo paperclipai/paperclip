@@ -205,7 +205,7 @@ import {
   inboxNavEntryTask,
 } from "../lib/inbox";
 import { useDismissedInboxAlerts, useInboxDismissals, useReadInboxItems } from "../hooks/useInboxBadge";
-import { useInboxSortAttention } from "../hooks/useInboxSortAttention";
+import { useInboxSortAttention, type InboxSortCommitReason } from "../hooks/useInboxSortAttention";
 import {
   captureInboxOrderPin,
   reconcileInboxOrderPin,
@@ -421,7 +421,7 @@ export function FailedRunInboxRow({
     : interruption?.state === "retry_scheduled" ? `Trying again in ${retrySeconds}s…`
       : interruption?.state === "failed" ? "Couldn’t finish this attempt. Your message is saved."
         : interruption?.state === "waiting_for_user" ? ({
-          approval: "Approval required", question: "Respond to the pending question", reconnect: "Reconnect account", provider_billing: "Review provider billing and usage", assign_agent: "Assign an agent", choose_model: "Choose a supported model",
+          approval: "Approval required", question: "Respond to the pending question", reconnect: "Sign in to AI account", provider_billing: "Review provider billing and usage", assign_agent: "Assign an agent", choose_model: "Choose a supported model",
           resume: "Work is paused", budget: "Budget limit reached",
           project_access: "Agent needs project access",
           confirm_owner_stop: "Confirm the previous server stopped",
@@ -890,7 +890,7 @@ function StreamlinedInbox({
   const { data: experimentalSettings, isLoading: isSettingsLoading } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
-    });
+  });
   const experimentalSettingsLoaded = experimentalSettings !== undefined;
   const [searchQuery, setSearchQuery] = useState("");
   const normalizedSearchQuery = searchQuery.trim();
@@ -1028,7 +1028,7 @@ function StreamlinedInbox({
       }
     },
     enabled: !!selectedCompanyId,
-    });
+  });
 
   // Saved values stand in while a read is pending or after a transient failure;
   // a refusal (403/404) or a server answer replaces them.
@@ -1097,14 +1097,14 @@ function StreamlinedInbox({
   const { data: otherHeartbeatRuns, isLoading: isOtherRunsLoading, error: otherRunsError } = useQuery({
     queryKey: [...queryKeys.heartbeats(selectedCompanyId!), "inbox-failures", INBOX_HEARTBEAT_RUN_LIMIT],
     queryFn: () => heartbeatsApi.list(selectedCompanyId!, undefined, INBOX_HEARTBEAT_RUN_LIMIT, { summary: true, latestFailuresOnly: true }),
-    enabled: !!selectedCompanyId && tab !== "mine",
+    enabled: !!selectedCompanyId && tab !== "mine" && tab !== "blocked",
     refetchOnWindowFocus: false,
     staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const heartbeatRuns = tab === "mine" ? mineSnapshot?.failureRuns : otherHeartbeatRuns;
   const isRunsLoading = tab === "mine" ? !!currentUserId && !mineSnapshot && !mineIssuesError : isOtherRunsLoading;
   const runsError = tab === "mine" && mineSnapshot?.failureError
-    ? new ApiError(mineSnapshot.failureError.message, mineSnapshot.failureError.status, null) : tab === "mine" ? null : otherRunsError;
+    ? new ApiError(mineSnapshot.failureError.message, mineSnapshot.failureError.status, null) : tab === "mine" || tab === "blocked" ? null : otherRunsError;
   const bundledContextIds = useMemo(() => new Set(tab === "mine" && mineSnapshot ? [
     ...mineSnapshot.issues.map((issue) => issue.parentId).filter((id): id is string => Boolean(id)),
     ...mineSnapshot.failureRuns.map(readIssueIdFromRun).filter((id): id is string => Boolean(id)),
@@ -1453,8 +1453,7 @@ function StreamlinedInbox({
     const map = new Map<string, string>();
     for (const project of projects ?? []) {
       const defaultWorkspaceId =
-        project.executionWorkspacePolicy?.defaultProjectWorkspaceId
-        ?? project.primaryWorkspace?.id
+        project.primaryWorkspace?.id
         ?? null;
       if (defaultWorkspaceId) map.set(project.id, defaultWorkspaceId);
     }
@@ -1773,8 +1772,11 @@ function StreamlinedInbox({
   const orderPinRef = useRef<InboxOrderPin>({ sections: [] });
   // Bumped by an attention commit to force `groupedSections` to adopt the fresh order.
   const [orderCommitToken, setOrderCommitToken] = useState(0);
-  const orderCommitRequestedRef = useRef(false);
-  const commitInboxOrder = useCallback(() => {
+  const orderCommitRequestedRef = useRef(true);
+  const commitInboxOrder = useCallback((reason: InboxSortCommitReason) => {
+    // Mount and view-identity changes already adopt `freshGroupedSections`
+    // synchronously during render above; skip the redundant passive re-render.
+    if (reason === "mount" || reason === "view-identity-change") return;
     orderCommitRequestedRef.current = true;
     setOrderCommitToken((token) => token + 1);
   }, []);
@@ -2356,14 +2358,16 @@ function StreamlinedInbox({
   }, [flatNavItems, selectedIndex]);
 
   useEffect(() => {
-    setUndoableArchiveIssueIds((prev) =>
-      prev.filter((issueId) => guardedArchiveIssueIds.has(issueId) || unarchivingIssueIds.has(issueId)),
-    );
+    setUndoableArchiveIssueIds((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((issueId) => guardedArchiveIssueIds.has(issueId) || unarchivingIssueIds.has(issueId));
+      return next.length === prev.length ? prev : next;
+    });
   }, [guardedArchiveIssueIds, unarchivingIssueIds]);
 
   useEffect(() => {
-    setUndoableArchiveIssueIds([]);
-    setUnarchivingIssueIds(new Set());
+    setUndoableArchiveIssueIds((prev) => (prev.length === 0 ? prev : []));
+    setUnarchivingIssueIds((prev) => (prev.size === 0 ? prev : new Set()));
   }, [selectedCompanyId]);
 
   // Use refs for keyboard handler to avoid stale closures
@@ -2723,9 +2727,13 @@ function StreamlinedInbox({
   };
 
   const revealScope = JSON.stringify([currentUserId, selectedCompanyId, tab, normalizedSearchQuery, issueFilters]);
-  const [revealedScope, setRevealedScope] = useState<string | null>(null);
+  const [revealedScope, setRevealedScope] = useState<string | null>(() =>
+    initialSourcesSettled && !listError ? revealScope : null,
+  );
   useEffect(() => {
-    if (initialSourcesSettled && !listError) setRevealedScope(revealScope);
+    if (initialSourcesSettled && !listError) {
+      setRevealedScope((current) => (current === revealScope ? current : revealScope));
+    }
   }, [initialSourcesSettled, listError, revealScope]);
   const allLoaded = initialSourcesSettled || revealedScope === revealScope;
   // Primary task/inbox content is loaded once rows (or empty/error state) render;
@@ -2740,10 +2748,20 @@ function StreamlinedInbox({
   usePreloadTaskChats(selectedCompanyId, preloadTaskTargets, allLoaded && !listError && showWorkItemsSection);
 
   const showSeparatorBefore = (key: SectionKey) => visibleSections.indexOf(key) > 0;
+  const rowDetailsSignature = useMemo(
+    () =>
+      groupedSections
+        .map(
+          (group) =>
+            `${group.key}:${group.displayItems.map(getInboxWorkItemKey).join(",")}:${[...group.childrenByIssueId.values()].flat().map((issue) => issue.id).join(",")}`,
+        )
+        .join("|")
+      + `:${[...collapsedInboxParents].join(",")}:${[...collapsedGroupKeys].join(",")}`,
+    [groupedSections, collapsedInboxParents, collapsedGroupKeys],
+  );
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     selectedCompanyId, listRef,
-    groupedSections.map((group) => group.key + ":" + group.displayItems.map(getInboxWorkItemKey).join(",") + ":" + [...group.childrenByIssueId.values()].flat().map((issue) => issue.id).join(",")).join("|")
-      + ":" + [...collapsedInboxParents].join(",") + ":" + [...collapsedGroupKeys].join(","),
+    rowDetailsSignature,
     allLoaded && !listError && tab !== "blocked",
     issues,
   );

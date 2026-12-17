@@ -17,6 +17,7 @@ import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-co
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible } from "@paperclipai/shared";
 import { testAgentSetup } from "@/lib/test-agent-setup";
+import { agentDetailQueryKey } from "../lib/agent-detail-query";
 import { setupEfforts } from "../lib/agent-setup-fields";
 import { RuntimeTestCard } from "./RuntimeTestCard";
 import { agentSetupInProgress, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
@@ -141,7 +142,7 @@ import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 type AgentConfigFormProps = {
   adapterModels?: AdapterModel[];
   onDirtyChange?: (dirty: boolean) => void;
-  onSaveActionChange?: (save: (() => void) | null) => void;
+  onSaveActionChange?: (save: (() => Promise<boolean> | boolean | void) | null) => void;
   onCancelActionChange?: (cancel: (() => void) | null) => void;
   onTestActionChange?: (test: (() => void) | null) => void;
   onTestActionStateChange?: (state: { disabled: boolean; pending: boolean }) => void;
@@ -722,10 +723,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     setEnvironmentEditorKey(key => key + 1);
   }, []);
 
-  const handleSave = useCallback(async () => {
-    if (isCreate) return;
+  const handleSave = useCallback(async (): Promise<boolean> => {
+    if (isCreate) return false;
     const flushResult = flushEnvironmentDraft();
-    if (flushResult.status === "blocked") return;
+    if (flushResult.status === "blocked") return false;
     const flushedEnv = flushResult.status === "flushed" ? flushResult.value : null;
     const nextOverlay = flushedEnv
       ? {
@@ -736,8 +737,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           },
         }
       : overlay;
-    if (!isOverlayDirty(nextOverlay)) return;
+    if (!isOverlayDirty(nextOverlay)) return true;
     await props.onSave(buildAgentUpdatePatch(props.agent, nextOverlay));
+    return true;
   }, [isCreate, isDirty, overlay, props]);
 
   useEffect(() => {
@@ -1313,6 +1315,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     // every adapter without a per-adapter edit.
     hideInstructionsFile: hideInstructionsFile || hideHostPaths || isExternalRunner,
     managedSandboxOnly: hideHostPaths || isExternalRunner,
+    perTurnOnly: runnerDiscovery.data?.find(item => item.type === "paperclip_runner")?.warmAdapters?.includes(productHarnessName) === false,
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
     museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
@@ -1465,7 +1468,17 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const [testActionPending, setTestActionPending] = useState(false);
   const [testActionError, setTestActionError] = useState<string | null>(null);
-  const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
+  const agentDetailUpdatedAt = props.mode === "edit"
+    ? (queryClient.getQueryState(agentDetailQueryKey(props.agent.id, props.agent.companyId))?.dataUpdatedAt
+      || (props.agent.urlKey
+        ? queryClient.getQueryState(agentDetailQueryKey(props.agent.urlKey, props.agent.companyId))?.dataUpdatedAt
+        : undefined)
+      || undefined)
+    : undefined;
+  const lifecycle = useAgentLifecycleStatus(
+    props.mode === "edit" ? props.agent : undefined,
+    agentDetailUpdatedAt ? { initialDataUpdatedAt: agentDetailUpdatedAt } : undefined,
+  );
   const agentSettingUp = props.mode === "edit"
     && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
   const testActionLabel = "Test";
@@ -2886,6 +2899,8 @@ export type AdapterLoginPanelProps = AdapterLoginDescriptor & {
    * The address the customer has to open, once the server has produced one.
    */
   onPromptReady?: (authorizationUrl: string | null) => void;
+  /** Reports the active login session id (or null when idle/cleared). */
+  onSessionChange?: (sessionId: string | null) => void;
 };
 
 // The login panel dispatcher. It picks the panel from the projected panel mode,
@@ -2966,8 +2981,14 @@ function DisplayedCodeLoginPanel({
   onReopenAuthorization,
   onRetryReady,
   onLoginFailed,
+  onSessionChange,
 }: AdapterLoginPanelProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const onSessionChangeRef = useRef(onSessionChange);
+  onSessionChangeRef.current = onSessionChange;
+  useEffect(() => {
+    onSessionChangeRef.current?.(sessionId);
+  }, [sessionId]);
   const automaticComputer = Boolean(requiresAgent && !agentId && aiConnection);
   const cancellation = useAdapterLoginCancellation(loginActive, companyId, adapterType, false, sessionId, { environmentId, aiConnection });
   const [retrying, setRetrying] = useState(false);
@@ -3331,6 +3352,7 @@ function DisplayedCodeLoginPanel({
       : undefined;
     return (
       <ProviderSubscriptionCard
+        adapterType={adapterType}
         loading={retryLogin.isPending || (!prompt && !failure)}
         failure={failure}
         failureMessage={requiresAgent ? startError ?? undefined : undefined}
@@ -3560,8 +3582,14 @@ function SubmittedBrowserCodeLoginPanel({
   onReopenAuthorization,
   onSubmitReady,
   onRetryReady,
+  onSessionChange,
 }: AdapterLoginPanelProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const onSessionChangeRef = useRef(onSessionChange);
+  onSessionChangeRef.current = onSessionChange;
+  useEffect(() => {
+    onSessionChangeRef.current?.(sessionId);
+  }, [sessionId]);
   const automaticComputer = Boolean(requiresAgent && !agentId && aiConnection);
   const cancellation = useAdapterLoginCancellation(loginActive, companyId, adapterType, true, sessionId, { environmentId, aiConnection });
   const [retrying, setRetrying] = useState(false);
@@ -4154,7 +4182,14 @@ function SubmittedBrowserCodeLoginPanel({
   retryActionRef.current = retryAction;
   const onRetryReadyRef = useRef(onRetryReady);
   onRetryReadyRef.current = onRetryReady;
-  const onboardingFailed = Boolean(startError || isFailure || timedOut || statusQuery.isError || promptQuery.isError);
+  const statusView = useQueryView(statusQuery);
+  const promptView = useQueryView(promptQuery);
+  // Returning from Claude triggers a status refresh. A connection interruption
+  // does not invalidate the login or its code: keep the field and let polling
+  // recover. The server deadline still bounds the attempt during an outage.
+  const onboardingFailed = Boolean(startError || isFailure || timedOut ||
+    (statusView.kind === "error" && statusView.errorKind !== "transient") ||
+    (promptView.kind === "error" && promptView.errorKind !== "transient"));
   const retryReady = onboardingFailed && !retryLogin.isPending && !startLogin.isPending;
   useEffect(() => {
     onRetryReadyRef.current?.(retryReady ? () => retryActionRef.current() : null);
@@ -4184,6 +4219,7 @@ function SubmittedBrowserCodeLoginPanel({
         : undefined;
     return (
       <ProviderSubscriptionCard
+        adapterType={adapterType}
         loading={retryLogin.isPending || (!authorizationUrl && !failure)}
         failure={failure}
         failureMessage={onboardingFailureMessage}

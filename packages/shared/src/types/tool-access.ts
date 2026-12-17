@@ -95,6 +95,15 @@ export interface McpConnectionCredentialRef {
   prefix?: string | null;
 }
 
+/** Origins that receive a connection's saved credentials. */
+export interface ConnectionCredentialDestinations {
+  endpoint?: string;
+  tokenEndpoint?: string;
+  broker?: string[];
+  /** Connection settings that a provider client turns into its host, such as a cluster or a region. */
+  settings?: Record<string, string>;
+}
+
 export interface ToolCredentialSecretRef {
   secretId: string;
   versionSelector?: number | "latest";
@@ -922,6 +931,18 @@ export interface ToolProfileNewToolsReviewResult {
   reviewedCatalogEntryIds: string[];
 }
 
+export type ToolCatalogSummaryEntry = Pick<
+  ToolCatalogEntry,
+  | "id"
+  | "connectionId"
+  | "toolName"
+  | "title"
+  | "riskLevel"
+  | "isReadOnly"
+  | "isWrite"
+  | "isDestructive"
+>;
+
 export interface ToolProfileEffectiveSummary {
   agentId: string;
   profiles: ToolProfileWithDetails[];
@@ -929,6 +950,18 @@ export interface ToolProfileEffectiveSummary {
   bindings: ToolProfileBinding[];
   allowedTools: ToolCatalogEntry[];
   allowedToolNames: string[];
+  installedConnections: ToolConnection[];
+}
+
+export interface ToolProfileEffectiveSummaryView
+  extends Omit<ToolProfileEffectiveSummary, "allowedTools"> {
+  allowedTools: ToolCatalogSummaryEntry[];
+}
+
+export interface ToolProfileEffectiveConnectionsView {
+  agentId: string;
+  profileIds: string[];
+  allowedConnectionIds: string[];
   installedConnections: ToolConnection[];
 }
 

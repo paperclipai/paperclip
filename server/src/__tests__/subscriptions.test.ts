@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, companies, agents, heartbeatRuns, costEvents, activityLog, aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, companySecrets, toolApplications, toolConnections, connectionGrants, connectionGrantMembers } from "@paperclipai/db";
+import { createDb, databaseStatementCount, companies, agents, heartbeatRuns, costEvents, activityLog, aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, companySecrets, toolApplications, toolConnections, connectionGrants, connectionGrantMembers } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { monthlySubscriptionCents, subscriptionPlan, subscriptionPriceSchema } from "@paperclipai/shared";
 import { subscriptionService, type SubscriptionActor, type SubscriptionConnection } from "../services/subscriptions.js";
@@ -12,6 +12,7 @@ import { subscriptionCredentialIdentity, probeSubscriptionIdentity } from "../se
 import { costService } from "../services/costs.js";
 import { toolAccessService } from "../services/tool-access.js";
 import * as liveEvents from "../services/live-events.js";
+import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -521,5 +522,70 @@ describe("durable subscription reporting", () => {
     const [binding] = await db.select().from(aiSubscriptionConnections).where(and(eq(aiSubscriptionConnections.companyId, c), eq(aiSubscriptionConnections.grantId, input.grantId)));
     expect(binding.subscriptionId).toBe(next);
     expect((await db.select().from(aiSubscriptions).where(eq(aiSubscriptions.id, next)))[0].detectedPlan).toBe("plus");
+  });
+
+  it("computes subscriptionCostReport in a single SQL statement scanning ai_subscriptions once and pre-aggregating cost_events before agents", async () => {
+    const c = await company();
+    const id = await verifiedConnection(await connection(c));
+    const agentId = await event(c, id, "subscription_included");
+    await db.insert(costEvents).values(
+      Array.from({ length: 300 }, (_, idx) => ({
+        companyId: c,
+        agentId,
+        subscriptionId: idx % 2 === 0 ? id : null,
+        provider: "openai",
+        biller: "openai",
+        billingType: idx % 2 === 0 ? "subscription_included" : "metered_api",
+        model: "gpt-5",
+        costCents: idx % 2 === 0 ? 0 : 12,
+        inputTokens: 50,
+        cachedInputTokens: 10,
+        outputTokens: 5,
+        receiptHash: `sub-perf-${idx}`,
+        occurredAt: new Date("2026-10-08T00:00:00Z"),
+      })),
+    );
+    await db.execute(sql`analyze ai_subscriptions, ai_subscription_prices, agents, cost_events`);
+
+    await expect(subscriptionCostReport(db, randomUUID(), owner, { allTime: true })).rejects.toThrow("Company not found");
+
+    const beforeStatements = databaseStatementCount();
+    const report = await subscriptionCostReport(db, c, owner, { allTime: true });
+    const statementsUsed = databaseStatementCount() - beforeStatements;
+    expect(statementsUsed).toBe(1);
+    expect(report.accounts).toHaveLength(1);
+    expect(report.accounts[0].usage.eventCount).toBe(151);
+    expect(report.api.eventCount).toBe(150);
+
+    const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
+      out.push(node);
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
+      }
+      return out;
+    };
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const captured = await captureClientQueries(planDb, () =>
+        subscriptionCostReport(planDb, c, owner, { allTime: true }),
+      );
+      expect(captured.queries).toHaveLength(1);
+      const tree = await explainGenericPlanTree(planDb, captured.queries[0]!);
+      const rawNodes = flattenRawPlan(tree);
+      const subscriptionScans = rawNodes.filter((node) => node["Relation Name"] === "ai_subscriptions");
+      expect(subscriptionScans).toHaveLength(1);
+      const costEventAggs = rawNodes.filter(
+        (node) =>
+          node["Node Type"] === "Aggregate" &&
+          flattenRawPlan(node).some((child) => child["Relation Name"] === "cost_events"),
+      );
+      expect(costEventAggs.length).toBeGreaterThanOrEqual(1);
+      // The inner cost_events group-by aggregate must NOT join `agents` before grouping cost_events
+      const innerCostAgg = costEventAggs.at(-1)!;
+      expect(flattenRawPlan(innerCostAgg).some((child) => child["Relation Name"] === "agents")).toBe(false);
+    } finally {
+      await planDb.$client.end();
+    }
   });
 });

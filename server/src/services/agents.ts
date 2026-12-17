@@ -2,9 +2,9 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { type BudgetServiceHooks } from "./budgets.js";
 
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, lt, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, agentConfigRevisions, agentApiKeys, heartbeatRuns } from "@paperclipai/db";
+import { agents, agentConfigRevisions, agentApiKeys, costEvents, heartbeatRuns } from "@paperclipai/db";
 import { isUuidLike, normalizeAgentApiKeyScope, normalizeAgentUrlKey, type AgentApiKeyScope } from "@paperclipai/shared";
 
 import { conflict, notFound, unprocessable } from "../errors.js";
@@ -27,7 +27,6 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
   const {
     normalizeAgentRows,
     listCompanyAgentRows,
-    hydrateAgentSpend,
     getById,
     getIdentityById,
   } = agentRecordQueries(db);
@@ -35,12 +34,91 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     createAgentLifecycle(db, budgetHooks).updateConfiguration(...args);
   return {
     list: async (companyId: string, options?: { includeTerminated?: boolean }) => {
-      const allCompanyRows = await listCompanyAgentRows(companyId);
-      const rows = options?.includeTerminated
+      const includeTerminated = Boolean(options?.includeTerminated);
+      const now = new Date();
+      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0));
+      const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1, 0, 0, 0, 0));
+      const monthlySpend = db.$with("monthly_spend").as(
+        db
+          .select({
+            agentId: costEvents.agentId,
+            monthlySpentCents: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`.as("monthly_spent_cents"),
+          })
+          .from(costEvents)
+          .where(
+            and(
+              eq(costEvents.companyId, companyId),
+              isNotNull(costEvents.agentId),
+              gte(costEvents.occurredAt, monthStart),
+              lt(costEvents.occurredAt, monthEnd),
+            ),
+          )
+          .groupBy(costEvents.agentId),
+      );
+
+      const joinCondition = includeTerminated
+        ? eq(monthlySpend.agentId, agents.id)
+        : and(eq(monthlySpend.agentId, agents.id), ne(agents.status, "terminated"));
+
+      const allCompanyRows = await db
+        .with(monthlySpend)
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          name: agents.name,
+          role: agents.role,
+          title: agents.title,
+          icon: agents.icon,
+          appearance: includeTerminated
+            ? agents.appearance
+            : sql<typeof agents.$inferSelect.appearance>`case when ${agents.status} = 'terminated' then null else ${agents.appearance} end`,
+          status: agents.status,
+          lifecycleState: agents.lifecycleState,
+          lifecycleHolds: agents.lifecycleHolds,
+          lifecycleVersion: agents.lifecycleVersion,
+          lifecycleError: agents.lifecycleError,
+          reportsTo: agents.reportsTo,
+          capabilities: includeTerminated
+            ? agents.capabilities
+            : sql<string | null>`case when ${agents.status} = 'terminated' then null else ${agents.capabilities} end`,
+          adapterType: agents.adapterType,
+          adapterConfig: includeTerminated
+            ? agents.adapterConfig
+            : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.adapterConfig} end`,
+          runtimeConfig: includeTerminated
+            ? agents.runtimeConfig
+            : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.runtimeConfig} end`,
+          defaultEnvironmentId: agents.defaultEnvironmentId,
+          budgetMonthlyCents: agents.budgetMonthlyCents,
+          spendMonthUtc: agents.spendMonthUtc,
+          spentMonthlyCents: sql<number>`coalesce(${monthlySpend.monthlySpentCents}, 0)::double precision`,
+          pauseReason: agents.pauseReason,
+          pausedAt: agents.pausedAt,
+          errorReason: agents.errorReason,
+          permissions: includeTerminated
+            ? agents.permissions
+            : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.permissions} end`,
+          lastHeartbeatAt: agents.lastHeartbeatAt,
+          metadata: includeTerminated
+            ? agents.metadata
+            : sql<Record<string, unknown> | null>`case when ${agents.status} = 'terminated' then null else ${agents.metadata} end`,
+          createdByUserId: agents.createdByUserId,
+          createdAt: agents.createdAt,
+          updatedAt: agents.updatedAt,
+        })
+        .from(agents)
+        .leftJoin(monthlySpend, joinCondition)
+        .where(eq(agents.companyId, companyId));
+
+      const rows = (includeTerminated
         ? allCompanyRows
-        : allCompanyRows.filter((row) => row.status !== "terminated");
-      const hydrated = await hydrateAgentSpend(rows);
-      return normalizeAgentRows(hydrated, allCompanyRows);
+        : allCompanyRows.filter((row) => row.status !== "terminated")
+      ).map((row) => ({
+        ...row,
+        spentMonthlyCents: Number(row.spentMonthlyCents ?? 0),
+      })) as unknown as (typeof agents.$inferSelect)[];
+
+      return normalizeAgentRows(rows, allCompanyRows);
     },
 
     getById,
@@ -258,7 +336,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       db
         .select()
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.agentId, agentId), inArray(heartbeatRuns.status, ["queued", "running"]))),
+        .where(and(eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.status} IN ('queued', 'running')`)),
 
     resolveByReference: async (companyId: string, reference: string) => {
       const raw = reference.trim();

@@ -190,7 +190,7 @@ export function nativeChatQuestion(
 export function nativeChatCustomQuestion(interaction: AskUserQuestionsInteraction): AskUserQuestionsQuestion | null {
   const question = interaction.payload.questions[0];
   if (interaction.payload.questions.length !== 1 || !question || question.selectionMode !== "single" || !question.allowOther ||
-      !interaction.payload.questionSet?.questions[0]?.customAnswer) return null;
+      !interaction.payload.questionSet?.questions[0]?.customAnswer?.enabled) return null;
   const options = question.options.filter(option => !option.freeText);
   return options.length > 0 && options.length <= 100 ? { ...question, options } : null;
 }
@@ -301,7 +301,7 @@ export async function enqueueIssueInteractionChatPublications(
     if (interaction.kind === "propose_automation") continue;
     // Dashboard changes are applied in Paperclip only, by someone who may edit that person's responsibilities.
     if (interaction.kind === "propose_dashboard_changes") continue;
-    if (endpoint.provider !== "slack" && endpoint.provider !== "telegram" && interaction.kind !== "ask_user_questions" && interaction.kind !== "request_confirmation") continue;
+    if (endpoint.provider !== "slack" && endpoint.provider !== "telegram" && endpoint.provider !== "imessage-photon" && interaction.kind !== "ask_user_questions" && interaction.kind !== "request_confirmation") continue;
     const isRichActionProvider = endpoint.provider === "slack" || endpoint.provider === "telegram";
     let connectionDecline = isRichActionProvider && endpoint.capabilities.actions && interaction.kind === "connection_intent" ? interaction : null;
     let suggestions = isRichActionProvider && endpoint.capabilities.actions ? nativeChatSuggestions(interaction) : null;

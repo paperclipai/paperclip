@@ -32,7 +32,8 @@ import type {
   ToolProfileBinding,
   ToolProfileBindingTargetType,
   ToolProfileDefaultAction,
-  ToolProfileEffectiveSummary,
+  ToolProfileEffectiveConnectionsView,
+  ToolProfileEffectiveSummaryView,
   ToolProfileEntry,
   ToolProfileEntryEffect,
   ToolProfileEntrySelectorType,
@@ -358,6 +359,11 @@ export const toolsApi = {
     } = {},
   ) =>
     api.post<ToolOAuthStartResult>(`/tools/oauth/${connectionId}/start`, input),
+  completeOAuthCode: (
+    connectionId: string,
+    input: { input: string; state?: string },
+  ) =>
+    api.post<ConnectToolAppResult>(`/tools/oauth/${connectionId}/complete-code`, input),
   finalizeOAuthAccess: (
     companyId: string,
     connectionId: string,
@@ -504,12 +510,12 @@ export const toolsApi = {
     ),
   setupComposioApp: (connectionId: string, toolkit: string, input: ComposioAppSetupInput) =>
     api.post<ComposioAppSetupResult>(`/tool-connections/${connectionId}/composio/apps/${encodeURIComponent(toolkit)}/setup`, input),
-  listAggregatorApps: (connectionId: string) => {
+  listAggregatorApps: (connectionId: string, options?: RequestOptions) => {
     const path = `/tool-connections/${connectionId}/aggregator/apps`;
     // React Query already deduplicates within a viewing-user key. Path-only
     // request coalescing could hand a previous user's in-flight response to a new account.
     detachInflightGet(path);
-    return api.get<AggregatorAppsResponse>(path, { cache: "no-store" });
+    return api.get<AggregatorAppsResponse>(path, { ...options, cache: "no-store" });
   },
   syncAggregatorApps: (connectionId: string, force = false) => api.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/sync`, { force }),
   refreshAggregatorApps: (connectionId: string, toolkits: string[] = []) => api.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/refresh`, { toolkits }),
@@ -577,8 +583,12 @@ export const toolsApi = {
   unbindProfile: (companyId: string, profileId: string, input: UnbindToolProfileInput) =>
     api.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
   getEffectiveProfilesForAgent: (companyId: string, agentId: string) =>
-    api.get<ToolProfileEffectiveSummary>(
-      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}`,
+    api.get<ToolProfileEffectiveSummaryView>(
+      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
+    ),
+  getEffectiveProfileConnectionsForAgent: (companyId: string, agentId: string) =>
+    api.get<ToolProfileEffectiveConnectionsView>(
+      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=connections`,
     ),
 
   // --- Runtime ---

@@ -861,7 +861,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Create a typed, durable interaction on the active task.",
+    "description": "Create a typed, durable interaction on the active task. Always include Markdown links to any Paperclip Records (using their returned `href`), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed `![alt](url)` image previews when asking the human to compare or approve visual assets.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -893,14 +893,14 @@
           "type": "object"
         },
         "prompt": {
-          "description": "Question or decision prompt.",
+          "description": "Question or decision prompt (supports Markdown links, issue refs, and inline image previews).",
           "maxLength": 1000,
           "minLength": 1,
           "type": "string"
         },
         "resolverPolicy": {
           "const": "human_only",
-          "description": "Optionally require an authenticated human response."
+          "description": "Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind \"questions\" (omit resolverPolicy for questions)."
         },
         "targetRevisionId": {
           "description": "Optional bound document revision.",
@@ -2422,7 +2422,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Read one responsibility in full: its bar and health, area, the projects, tasks and routines under it (with link IDs for items filed directly, and items under it through a filed project), its skills (filed by hand, with a link ID, and computed from the agents doing its work), and its latest status report.",
+    "description": "Read one responsibility in full. Includes bar, area, linked work, skills, and status report.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -2456,7 +2456,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "List the proposed and active responsibilities a project, task, routine or company skill is filed under, directly or (for a task or routine) through its project. An empty list means it is uncovered.",
+    "description": "List responsibilities an item is filed under. Empty means uncovered.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -2473,7 +2473,8 @@
             "project",
             "task",
             "routine",
-            "skill"
+            "skill",
+            "record_database"
           ],
           "type": "string"
         }
@@ -2652,69 +2653,8 @@
           "type": "string"
         },
         "bar": {
-          "additionalProperties": false,
-          "description": "The metric that measures the bar. volume and percentage need target; range needs low and high; yes_no needs only name (the statement that should be true).",
-          "properties": {
-            "current": {
-              "description": "The latest reading; true or false for yes_no.",
-              "type": [
-                "number",
-                "boolean",
-                "null"
-              ]
-            },
-            "direction": {
-              "enum": [
-                "at_least",
-                "at_most"
-              ],
-              "type": "string"
-            },
-            "high": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "kind": {
-              "description": "Default: percentage when unit is %, otherwise volume.",
-              "enum": [
-                "volume",
-                "percentage",
-                "yes_no",
-                "range"
-              ],
-              "type": "string"
-            },
-            "low": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "name": {
-              "description": "What is measured, e.g. Investors contacted.",
-              "maxLength": 200,
-              "minLength": 1,
-              "type": "string"
-            },
-            "target": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "unit": {
-              "maxLength": 40,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "name"
-          ],
+          "additionalProperties": true,
+          "description": "Optional evaluation metric { name, kind?: volume|percentage|yes_no|range, unit?, target?, low?, high?, direction?: at_least|at_most, current? }.",
           "type": "object"
         },
         "description": {
@@ -2734,29 +2674,9 @@
           ]
         },
         "fileItems": {
-          "description": "What to file: each a project, task, routine or company skill by ID. A task can also be an identifier such as PAP-12.",
+          "description": "Items to file: each { kind: project|task|routine|skill|record_database, id }.",
           "items": {
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "kind": {
-                "enum": [
-                  "project",
-                  "task",
-                  "routine",
-                  "skill"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "id"
-            ],
+            "additionalProperties": true,
             "type": "object"
           },
           "maxItems": 50,
@@ -2777,6 +2697,13 @@
         "standard": {
           "description": "The bar as one sentence: what must be true.",
           "maxLength": 10000,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "standardsMarkdown": {
+          "description": "Revisioned Standards markdown document for workflow coordination.",
           "type": [
             "string",
             "null"
@@ -2816,7 +2743,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Change a responsibility: its title, description, bar sentence (standard), metric (bar; null clears it), area (areaId, null for none, or areaTitle), the agent that runs it, order, health override and note, or status (active, proposed, let_go to stop it, dismissed for a proposal). When the person this run works for directed it (it is their own chat or task, or their message woke you), you act for them and may do what they could; each change is saved in their Dashboard history, where they can undo it. Otherwise the change is saved as a proposal for a person to confirm.",
+    "description": "Update a responsibility's title, standards, optional bar, area, or status. When the person this run works for directed it (it is their own chat or task, or their message woke you), you act for them and may do what they could; each change is saved in their Dashboard history, where they can undo it. Otherwise the change is saved as a proposal for a person to confirm.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -2836,69 +2763,8 @@
           "type": "string"
         },
         "bar": {
-          "additionalProperties": false,
-          "description": "The metric that measures the bar. volume and percentage need target; range needs low and high; yes_no needs only name (the statement that should be true).",
-          "properties": {
-            "current": {
-              "description": "The latest reading; true or false for yes_no.",
-              "type": [
-                "number",
-                "boolean",
-                "null"
-              ]
-            },
-            "direction": {
-              "enum": [
-                "at_least",
-                "at_most"
-              ],
-              "type": "string"
-            },
-            "high": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "kind": {
-              "description": "Default: percentage when unit is %, otherwise volume.",
-              "enum": [
-                "volume",
-                "percentage",
-                "yes_no",
-                "range"
-              ],
-              "type": "string"
-            },
-            "low": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "name": {
-              "description": "What is measured, e.g. Investors contacted.",
-              "maxLength": 200,
-              "minLength": 1,
-              "type": "string"
-            },
-            "target": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "unit": {
-              "maxLength": 40,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "name"
-          ],
+          "additionalProperties": true,
+          "description": "Optional evaluation metric { name, kind?: volume|percentage|yes_no|range, unit?, target?, low?, high?, direction?: at_least|at_most, current? }.",
           "type": [
             "object",
             "null"
@@ -2952,6 +2818,13 @@
         "standard": {
           "description": "The bar as one sentence.",
           "maxLength": 10000,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "standardsMarkdown": {
+          "description": "Revisioned Standards markdown document for workflow coordination.",
           "type": [
             "string",
             "null"
@@ -3033,29 +2906,9 @@
       "additionalProperties": false,
       "properties": {
         "items": {
-          "description": "What to file: each a project, task, routine or company skill by ID. A task can also be an identifier such as PAP-12.",
+          "description": "Items to file: each { kind: project|task|routine|skill|record_database, id }.",
           "items": {
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "kind": {
-                "enum": [
-                  "project",
-                  "task",
-                  "routine",
-                  "skill"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "id"
-            ],
+            "additionalProperties": true,
             "type": "object"
           },
           "maxItems": 50,
@@ -3099,29 +2952,9 @@
       "additionalProperties": false,
       "properties": {
         "items": {
-          "description": "What to file: each a project, task, routine or company skill by ID. A task can also be an identifier such as PAP-12.",
+          "description": "Items to file: each { kind: project|task|routine|skill|record_database, id }.",
           "items": {
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "kind": {
-                "enum": [
-                  "project",
-                  "task",
-                  "routine",
-                  "skill"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "id"
-            ],
+            "additionalProperties": true,
             "type": "object"
           },
           "maxItems": 50,
@@ -3228,7 +3061,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Change a routine: its title, instructions, agent, project, status (active, paused, archived) or priority; set its schedule in plain terms (no cron), or null to turn its schedule off; and file it under a responsibility. You may change your own routines, and those the person who directed your run (their own chat or task, or their message woke you) is responsible for; on a routine you do not run, changing its agent, turning it on or changing its schedule needs that person to be allowed to assign work. The routine and its schedule change together as one routine revision the person can restore from the routine's history; filing is saved separately in their Dashboard history (see filedUnder.undo).",
+    "description": "Update a routine's title, instructions, agent, project, status, schedule, event triggers, or responsibility. You may change your own routines, and those the person who directed your run is responsible for.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -3240,6 +3073,21 @@
             "string",
             "null"
           ]
+        },
+        "deleteEventTriggerIds": {
+          "description": "Event trigger UUIDs to delete.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "eventTriggers": {
+          "description": "Record/review event triggers: each { triggerId?, kind: record_event|review_event, watchDatabase, watchRequirementId?, eventTypes: string[], enteredCel?, filterCel?, batchWindowSeconds?, maxBatchSize?, enabled? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
         },
         "fileUnder": {
           "description": "A responsibility ID to file the routine under.",
@@ -3276,53 +3124,8 @@
           "type": "string"
         },
         "schedule": {
-          "additionalProperties": false,
-          "description": "When it runs, in the person's local time. null turns its schedule off.",
-          "properties": {
-            "dayOfMonth": {
-              "description": "For monthly.",
-              "maximum": 28,
-              "minimum": 1,
-              "type": "integer"
-            },
-            "dayOfWeek": {
-              "description": "For weekly.",
-              "enum": [
-                "monday",
-                "tuesday",
-                "wednesday",
-                "thursday",
-                "friday",
-                "saturday",
-                "sunday"
-              ],
-              "type": "string"
-            },
-            "frequency": {
-              "enum": [
-                "daily",
-                "weekdays",
-                "weekly",
-                "monthly"
-              ],
-              "type": "string"
-            },
-            "time": {
-              "description": "24-hour HH:MM.",
-              "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
-              "type": "string"
-            },
-            "timezone": {
-              "description": "IANA zone such as Europe/Berlin. Default: the routine's current schedule zone, else the person's own time zone.",
-              "maxLength": 100,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          "required": [
-            "frequency",
-            "time"
-          ],
+          "additionalProperties": true,
+          "description": "When it runs: { frequency: daily|weekdays|weekly|monthly, dayOfWeek?, dayOfMonth?, time: HH:MM, timezone? }, or null to turn schedule off.",
           "type": [
             "object",
             "null"
@@ -3404,6 +3207,610 @@
     "requiredClaims": [],
     "schema": "paperclip.semantic-action.v1",
     "title": "Update skill details",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "List company Record Databases and slash-path folders.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "includeArchived": {
+          "type": "boolean"
+        },
+        "prefix": {
+          "description": "Optional folder slash-prefix filter, e.g. aeo or marketing/.",
+          "type": "string"
+        },
+        "search": {
+          "description": "Optional search query across database names, paths, and descriptions.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "operationId": "list_record_databases",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "List record databases",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Read a Record Database schema, columns, views, and instructions.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "database": {
+          "description": "Database slash-path (e.g. aeo/queries) or UUID.",
+          "type": "string"
+        },
+        "includeArchivedColumns": {
+          "type": "boolean"
+        },
+        "includeJsonSchema": {
+          "description": "Include derived Draft 2020-12 JSON Schema.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "database"
+      ],
+      "type": "object"
+    },
+    "operationId": "get_record_database",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Read record database schema",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Create a Record Database at a slash-path with columns and natural keys.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "accessMode": {
+          "enum": [
+            "company_open",
+            "restricted"
+          ],
+          "type": "string"
+        },
+        "columns": {
+          "description": "Initial columns: each { name, kind (text|number|boolean|select|multi_select|status|date|url|email|user|agent|files|relation|json), key?, description?, required?, config?: { options?, format?, currencyCode?, multiline?, includeTime?, multiple?, accept?, cardinality? }, relationTargetDatabase?, reverseColumnName?, reverseColumnKey?, reverseCardinality? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instructions": {
+          "description": "Standing guidance for agents maintaining this database (page body contract, deduplication, human approval boundaries).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Human display title; defaults to humanized path leaf.",
+          "type": "string"
+        },
+        "naturalKeyColumns": {
+          "description": "Column keys used to deduplicate records on upsert.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "Slash-path up to 4 segments (lowercase letters, digits, hyphens, underscores; e.g. marketing/campaigns).",
+          "type": "string"
+        },
+        "permissions": {
+          "description": "Optional grants (defaults accessMode to restricted and preserves calling agent access): each { principalType: user|agent|role, principalId, canRead?, canCreate?, canUpdate?, canDelete?, canManageSchema? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "singularName": {
+          "type": "string"
+        },
+        "useTitleInNaturalKey": {
+          "description": "Include normalized record title in natural-key upsert matching.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "operationId": "create_record_database",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Create record database",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Update a Record Database schema, views, permissions, or folder prefix.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "accessMode": {
+          "enum": [
+            "company_open",
+            "restricted"
+          ],
+          "type": "string"
+        },
+        "archived": {
+          "description": "True to archive database; false to restore.",
+          "type": "boolean"
+        },
+        "columns": {
+          "description": "Add (omit column: { name, kind, key?, description?, required?, position?, config?, relationTargetDatabase?, reverseColumnName?, reverseColumnKey?, reverseCardinality? }) or update existing (set column to key/UUID: only { column, key?, name?, description?, config?, required?, position?, archived? }).",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "database": {
+          "description": "Target database slash-path or UUID (required unless renameFolder is used).",
+          "type": "string"
+        },
+        "deleteViewIds": {
+          "description": "View UUIDs to delete.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instructions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "naturalKeyColumns": {
+          "description": "Replacement natural-key column keys/UUIDs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "Move/rename this database to a new slash-path.",
+          "type": "string"
+        },
+        "permissions": {
+          "description": "Replacement grants: each { principalType: user|agent|role, principalId, canRead?, canCreate?, canUpdate?, canDelete?, canManageSchema? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "renameFolder": {
+          "additionalProperties": true,
+          "description": "Atomically rename a folder prefix: { fromPrefix, toPrefix }.",
+          "type": "object"
+        },
+        "singularName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "useTitleInNaturalKey": {
+          "type": "boolean"
+        },
+        "views": {
+          "description": "Create (omit viewId) or update (set viewId) views: each { viewId?, name?, layout?: table|board, groupByColumnId?, visibleColumnIds?, filters?, sorts?, settings?: { colorColumns?, cardPreview?: none|document|files, cardLayout?: compact|list, cardSize?, openMode?, hideEmptyGroups?, wrapContent? }, isDefault? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "operationId": "update_record_database",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Update record database",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Filter and sort records in a database or linked to a task.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "type": "string"
+        },
+        "database": {
+          "description": "Database slash-path (e.g. aeo/queries) or UUID. Omit to list records linked to taskId or the active task.",
+          "type": "string"
+        },
+        "filters": {
+          "description": "Filter clauses: each { field, operator (eq|neq|in|not_in|contains|not_contains|gt|gte|lt|lte|is_empty|is_not_empty), value? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "includeArchived": {
+          "type": "boolean"
+        },
+        "includeBody": {
+          "type": "boolean"
+        },
+        "limit": {
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "search": {
+          "type": "string"
+        },
+        "sorts": {
+          "description": "Sort clauses: each { field, direction?: asc|desc }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "taskId": {
+          "description": "Paperclip task UUID or identifier (e.g. ACME-142) when listing task-linked records.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "operationId": "query_records",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Query or list records",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Read one record with properties, page body, relations, tasks, and requirements.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "database": {
+          "description": "Database slash-path or UUID (required when record is a recordKey).",
+          "type": "string"
+        },
+        "includeArchived": {
+          "type": "boolean"
+        },
+        "record": {
+          "description": "Record UUID, or recordKey when database is also provided.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "operationId": "get_record",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Read one record",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Idempotently create or update a record by id, recordKey, externalRef, or natural key.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Markdown page body (brief, copy draft, notes, forensics).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "database": {
+          "type": "string"
+        },
+        "expectedGeneration": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "externalRef": {
+          "additionalProperties": true,
+          "description": "External identity: { provider, objectType?, externalId, url? }.",
+          "type": "object"
+        },
+        "id": {
+          "description": "Explicit record UUID in database (404 if not found).",
+          "type": "string"
+        },
+        "properties": {
+          "additionalProperties": true,
+          "description": "Column values keyed by column key or UUID.",
+          "type": "object"
+        },
+        "recordKey": {
+          "description": "Caller-defined unique key within database.",
+          "type": "string"
+        },
+        "tasks": {
+          "description": "Tasks to link: each { issueId, relationship?: work|origin|output|related, note? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "database",
+        "title"
+      ],
+      "type": "object"
+    },
+    "operationId": "upsert_record",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Upsert a record",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Update a record's properties, page body, relations, or task links.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "archived": {
+          "description": "True to archive record; false to restore.",
+          "type": "boolean"
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "database": {
+          "description": "Database slash-path or UUID (required when record is a recordKey).",
+          "type": "string"
+        },
+        "expectedGeneration": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "externalRef": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "properties": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "record": {
+          "description": "Record UUID, or recordKey when database is also provided.",
+          "type": "string"
+        },
+        "recordKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relations": {
+          "description": "Relation changes: each { column, add?: string[], remove?: string[] }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "removeAttachments": {
+          "description": "Attachments to remove: each { assetId, column? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "tasks": {
+          "description": "Task link changes: each { issueId, relationship?: work|origin|output|related, note?, unlink?: boolean }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "operationId": "update_record",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Update a record",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Upload a workspace file or artifact to a record.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactId": {
+          "description": "Existing company/run artifact UUID to copy into a record-scoped attachment (specify path or artifactId, not both).",
+          "type": "string"
+        },
+        "column": {
+          "description": "Optional files column key or UUID (omit for inline Markdown page attachment).",
+          "type": "string"
+        },
+        "contentType": {
+          "type": "string"
+        },
+        "database": {
+          "description": "Database slash-path or UUID (required when record is a recordKey).",
+          "type": "string"
+        },
+        "expectedGeneration": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Workspace-relative or authorized task file path to upload.",
+          "type": "string"
+        },
+        "record": {
+          "description": "Record UUID, or recordKey when database is also provided.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "operationId": "attach_record_file",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Attach file to record",
     "version": 1
   },
   {

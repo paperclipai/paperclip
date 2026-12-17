@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronRight, Palette, Plus, Search, Tag, X } from "lucide-react";
 import {
@@ -104,7 +104,9 @@ export function IssueUnifiedLabelsRow({
   onUpdateLegacyIssue,
   onSaveLabelColor,
 }: {
-  issue: Pick<Issue, "id" | "kvLabels" | "labels" | "labelIds">;
+  issue: Pick<Issue, "id" | "kvLabels" | "labels" | "labelIds"> & {
+    identifier?: string | null;
+  };
   companyId?: string | null;
   catalog?: readonly IssueLabel[];
   canEdit?: boolean;
@@ -142,6 +144,14 @@ export function IssueUnifiedLabelsRow({
     return mergeLegacyLabelsIntoKvLabels(issue.kvLabels, attachedLegacy);
   }, [issue.kvLabels, issue.labelIds, issue.labels, resolvedCatalog]);
 
+  const incomingMergedFingerprint = useMemo(
+    () =>
+      JSON.stringify(
+        Object.entries(incomingMergedKv).sort(([a], [b]) => a.localeCompare(b)),
+      ),
+    [incomingMergedKv],
+  );
+
   const [labelsState, setLabelsState] = useState<Record<string, string>>(
     () => incomingMergedKv,
   );
@@ -157,9 +167,12 @@ export function IssueUnifiedLabelsRow({
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const incomingMergedRef = useRef(incomingMergedKv);
+  incomingMergedRef.current = incomingMergedKv;
+
   useEffect(() => {
-    setLabelsState(incomingMergedKv);
-  }, [issue.id, incomingMergedKv]);
+    setLabelsState(incomingMergedRef.current);
+  }, [issue.id, incomingMergedFingerprint]);
 
   const entries = useMemo(() => {
     return Object.entries(labelsState)
@@ -248,18 +261,31 @@ export function IssueUnifiedLabelsRow({
   const syncIssueCache = (nextKv: Record<string, string>) => {
     const projectedTags = projectIssueTagLabelsFromCatalog(nextKv, resolvedCatalog);
     const projectedIds = projectedTags.map((l) => l.id);
-    queryClient.setQueryData<Issue | undefined>(
-      queryKeys.issues.detail(issue.id),
-      (cached) =>
-        cached
-          ? {
-              ...cached,
-              kvLabels: nextKv,
-              labels: projectedTags,
-              labelIds: projectedIds,
-            }
-          : cached,
-    );
+    const patchCachedIssue = (cached: Issue | undefined): Issue | undefined =>
+      cached
+        ? {
+            ...cached,
+            kvLabels: nextKv,
+            labels: projectedTags,
+            labelIds: projectedIds,
+          }
+        : cached;
+
+    const refs = new Set<string>([issue.id]);
+    if (issue.identifier) refs.add(issue.identifier);
+    for (const ref of refs) {
+      const detailKey = queryKeys.issues.detail(ref);
+      queryClient.setQueryData<Issue | undefined>(detailKey, patchCachedIssue);
+      queryClient.setQueryData<Issue | undefined>(
+        [...detailKey, "core"],
+        patchCachedIssue,
+      );
+    }
+    if (companyId) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.issues.list(companyId),
+      });
+    }
   };
 
   const applyMutation = async (

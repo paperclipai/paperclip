@@ -284,3 +284,289 @@ it("validates connectivity before resolving provider artifacts without acquiring
   expect(prepare).toHaveBeenCalledExactlyOnceWith("listen_ws");
   expect(transport.connect).not.toHaveBeenCalled();
 });
+
+it("selects listen_ws_loopback and SSH tunnel for complete SSH targets when no public URL is configured", async () => {
+  const fullSsh = {
+    kind: "remote",
+    transport: "ssh",
+    remoteCwd: "/workspace",
+    spec: {
+      host: "100.64.0.10",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/workspace",
+      remoteCwd: "/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    },
+  } as AdapterExecutionTarget;
+  const tunnelEndpoint: RunnerIngressEndpoint = {
+    kind: "ssh_loopback_websocket",
+    websocketUrl: "ws://127.0.0.1:54321/api/runner/v1/connect/run-a",
+    secretHeaders: [],
+    generation: "ssh-tunnel-1",
+    refresh: vi.fn(),
+    close: vi.fn(async () => {}),
+  };
+  const acquireSshRunnerIngress = vi.fn(async () => ({
+    remotePort: 43128,
+    ingress: tunnelEndpoint,
+  }));
+  const prepare = vi.fn(async () => {});
+  let started!: () => void;
+  const processStarted = new Promise<void>(resolve => { started = resolve; });
+
+  await prepareNativeRemoteRunner({ target: fullSsh, runId: "run-a", prepareRemote: prepare });
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("listen_ws_loopback");
+  expect(acquireSshRunnerIngress).not.toHaveBeenCalled();
+
+  prepare.mockClear();
+  const driver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: prepare,
+    processStarted,
+    acquireSshRunnerIngress,
+  });
+  const connection = await driver.controlPlaneRegistration!(authority);
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("listen_ws_loopback");
+  expect(prepare.mock.invocationCallOrder[0]).toBeLessThan(acquireSshRunnerIngress.mock.invocationCallOrder[0]);
+  expect(connection.connection).toEqual({
+    mode: "listen",
+    listenAddress: "127.0.0.1",
+    listenPort: 43128,
+    listenPath: "/api/runner/v1/connect/run-a",
+  });
+  await connection.activate!();
+  expect(transport.connect).not.toHaveBeenCalled();
+  started();
+  await connection.ready!();
+  expect(transport.connect).toHaveBeenCalledWith(expect.objectContaining({ authority, endpoint: tunnelEndpoint }));
+  expect(transport.register).not.toHaveBeenCalled();
+  await connection.release();
+  expect(transport.connect.mock.results[0].value.close).toHaveBeenCalledOnce();
+});
+
+it("reuses the saved SSH listener port when reattaching a surviving runner and across warm rotations", async () => {
+  const fullSsh = {
+    kind: "remote",
+    transport: "ssh",
+    remoteCwd: "/workspace",
+    spec: {
+      host: "100.64.0.10",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/workspace",
+      remoteCwd: "/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    },
+  } as AdapterExecutionTarget;
+  const makeEndpoint = (path: string): RunnerIngressEndpoint => ({
+    kind: "ssh_loopback_websocket",
+    websocketUrl: `ws://127.0.0.1:54321${path}`,
+    secretHeaders: [],
+    generation: "ssh-tunnel-1",
+    refresh: vi.fn(),
+    close: vi.fn(async () => {}),
+  });
+  const acquireSshRunnerIngress = vi.fn(async (input: { path: string; remotePort?: number }) => ({
+    remotePort: input.remotePort ?? 43210,
+    ingress: makeEndpoint(input.path),
+  }));
+  const readRunnerState = vi.fn(async () => ({ listenerAddress: "127.0.0.1:43210" }));
+  const adoptedDriver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: vi.fn(async () => {}),
+    processStarted: Promise.resolve(),
+    acquireSshRunnerIngress,
+    process: {
+      readRunnerState,
+      adoptExistingRunner: {
+        pid: 1234,
+        processGroupId: 1234,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        isAlive: () => true,
+      },
+    },
+  });
+
+  const adopted = await adoptedDriver.controlPlaneRegistration!(authority);
+  expect(readRunnerState).toHaveBeenCalledOnce();
+  expect(acquireSshRunnerIngress).toHaveBeenCalledWith(
+    expect.objectContaining({
+      path: "/api/runner/v1/connect/run-a",
+      remotePort: 43210,
+    }),
+  );
+  expect(adopted.connection).toEqual({
+    mode: "listen",
+    listenAddress: "127.0.0.1",
+    listenPort: 43210,
+    listenPath: "/api/runner/v1/connect/run-a",
+  });
+
+  const rotated = await adoptedDriver.controlPlaneRegistration!(authority, {
+    runId: "run-b",
+  } as Parameters<NonNullable<ReturnType<typeof createNativeRunnerExecutionDriver>["controlPlaneRegistration"]>>[1]);
+  expect(acquireSshRunnerIngress).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      path: "/api/runner/v1/connect/run-b",
+      remotePort: 43210,
+    }),
+  );
+  expect(rotated.connection).toEqual({
+    mode: "listen",
+    listenAddress: "127.0.0.1",
+    listenPort: 43210,
+    listenPath: "/api/runner/v1/connect/run-b",
+  });
+  await adopted.release();
+  await rotated.release();
+
+  const missingPortDriver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: vi.fn(async () => {}),
+    processStarted: Promise.resolve(),
+    acquireSshRunnerIngress,
+    process: {
+      readRunnerState: vi.fn(async () => ({})),
+      adoptExistingRunner: {
+        pid: 1234,
+        processGroupId: 1234,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        isAlive: () => true,
+      },
+    },
+  });
+  await expect(missingPortDriver.controlPlaneRegistration!(authority)).rejects.toThrow(
+    "adopted SSH runner listener port is unavailable",
+  );
+});
+
+it("survives a mid-run controller restart over SSH by reconnecting to the saved listener port and refuses previous-release state without one", async () => {
+  const fullSsh = {
+    kind: "remote",
+    transport: "ssh",
+    remoteCwd: "/workspace",
+    spec: {
+      host: "100.64.0.10",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/workspace",
+      remoteCwd: "/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    },
+  } as AdapterExecutionTarget;
+  const allocatedPorts = [43299, 43999];
+  const makeEndpoint = (path: string, generation: string): RunnerIngressEndpoint => ({
+    kind: "ssh_loopback_websocket",
+    websocketUrl: `ws://127.0.0.1:54399${path}`,
+    secretHeaders: [],
+    generation,
+    refresh: vi.fn(),
+    close: vi.fn(async () => {}),
+  });
+  const acquireSshRunnerIngress = vi.fn(async (input: { path: string; remotePort?: number }) => {
+    const remotePort = input.remotePort ?? allocatedPorts.shift()!;
+    return {
+      remotePort,
+      ingress: makeEndpoint(input.path, `ssh-tunnel-${remotePort}`),
+    };
+  });
+
+  const initialDriver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: vi.fn(async () => {}),
+    processStarted: Promise.resolve(),
+    acquireSshRunnerIngress,
+  });
+  const initialRegistration = await initialDriver.controlPlaneRegistration!(authority);
+  expect(initialRegistration.connection).toEqual({
+    mode: "listen",
+    listenAddress: "127.0.0.1",
+    listenPort: 43299,
+    listenPath: "/api/runner/v1/connect/run-a",
+  });
+  await initialRegistration.activate!();
+  await initialRegistration.ready!();
+
+  const persistedRunnerState: Record<string, unknown> = {
+    schema: "paperclip.runner.durable.state.v1",
+    runId: "run-a",
+    lifecycle: "ready",
+    listenerAddress: `127.0.0.1:${initialRegistration.connection!.mode === "listen" ? initialRegistration.connection!.listenPort : 0}`,
+  };
+  await initialRegistration.release("detach");
+
+  acquireSshRunnerIngress.mockClear();
+  const restartedDriver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: vi.fn(async () => {}),
+    processStarted: Promise.resolve(),
+    acquireSshRunnerIngress,
+    process: {
+      readRunnerState: vi.fn(async () => persistedRunnerState),
+      adoptExistingRunner: {
+        pid: 4321,
+        processGroupId: 4321,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        isAlive: () => true,
+      },
+    },
+  });
+  const reattached = await restartedDriver.controlPlaneRegistration!(authority);
+  expect(acquireSshRunnerIngress).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      path: "/api/runner/v1/connect/run-a",
+      remotePort: 43299,
+    }),
+  );
+  expect(allocatedPorts).toEqual([43999]);
+  expect(reattached.connection).toEqual({
+    mode: "listen",
+    listenAddress: "127.0.0.1",
+    listenPort: 43299,
+    listenPath: "/api/runner/v1/connect/run-a",
+  });
+  await reattached.activate!();
+  await reattached.ready!();
+  await reattached.release();
+
+  const previousReleaseState: Record<string, unknown> = {
+    schema: "paperclip.runner.durable.state.v1",
+    runId: "run-a",
+    lifecycle: "ready",
+  };
+  const previousReleaseSnapshot = structuredClone(previousReleaseState);
+  acquireSshRunnerIngress.mockClear();
+  const legacyAdoptedDriver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: vi.fn(async () => {}),
+    processStarted: Promise.resolve(),
+    acquireSshRunnerIngress,
+    process: {
+      readRunnerState: vi.fn(async () => previousReleaseState),
+      adoptExistingRunner: {
+        pid: 4321,
+        processGroupId: 4321,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        isAlive: () => true,
+      },
+    },
+  });
+  await expect(legacyAdoptedDriver.controlPlaneRegistration!(authority)).rejects.toThrow(
+    "runner_ingress_unavailable: adopted SSH runner listener port is unavailable",
+  );
+  expect(acquireSshRunnerIngress).not.toHaveBeenCalled();
+  expect(previousReleaseState).toEqual(previousReleaseSnapshot);
+});

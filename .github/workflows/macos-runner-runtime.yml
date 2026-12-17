@@ -30,6 +30,7 @@ jobs:
     outputs:
       artifact_name: ${{ steps.cached.outputs.artifact_name }}
       inputs_digest: ${{ steps.cached.outputs.digest }}
+      reused: ${{ steps.cached.outputs.run_id != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -42,6 +43,9 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
+      - name: Resolve the PR lockfile before hashing runtime inputs
+        if: github.event_name == 'pull_request'
+        run: pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
       - name: Find an identical runtime from a successful master image build
         id: cached
         env:
@@ -117,6 +121,9 @@ jobs:
 
   verify_linux_controller:
     needs: build
+    # A reused artifact already passed verify_linux_controller on master with
+    # the exact same inputs digest (including this workflow and install script).
+    if: needs.build.outputs.reused != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

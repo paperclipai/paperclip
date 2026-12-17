@@ -24,7 +24,7 @@ let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 function View({ issueId = issue.id }: { issueId?: string }) {
   const result = useIssuePlanDocument(issueId);
-  return <div data-loading={result.isLoading} data-error={result.isError}>{result.data?.body ?? "No plan"}</div>;
+  return <div data-loading={result.isLoading} data-error={result.isError} data-null={result.data === null}>{result.data?.body ?? "No plan"}</div>;
 }
 async function mount(issueId = issue.id) {
   await act(async () => root.render(<QueryClientProvider client={client}><View issueId={issueId} /></QueryClientProvider>));
@@ -128,4 +128,181 @@ it("does not seed another task's plan or fetch draft conversations", async () =>
   vi.mocked(issuesApi.getDocument).mockClear();
   await mount("chat:draft");
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
+it("skips a cold 404 plan fetch when live cached documentSummaries or documents lack plan, and refetches on document invalidation", async () => {
+  client.setQueryData(queryKeys.issues.detail(issue.id), { ...issue, documentSummaries: [{ key: "notes" }] });
+  await mount();
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.textContent).toBe("No plan");
+
+  // Live document event invalidates documents(issue.id) -> must refetch and reveal newly created plan.
+  await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.documents(issue.id) }); });
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(issue.id, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
+it("skips a cold 404 plan fetch when live cached documents list has no plan key", async () => {
+  client.setQueryData([...queryKeys.issues.documents(issue.id), "list"], [{ key: "notes" }]);
+  await mount();
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
+it("still fetches the plan when documents list lacks plan but fresh detail documentSummaries contains plan", async () => {
+  client.setQueryData([...queryKeys.issues.documents(issue.id), "list"], [{ key: "notes" }]);
+  client.setQueryData(queryKeys.issues.detail(issue.id), { ...issue, documentSummaries: [{ key: "plan" }] });
+  await mount();
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(issue.id, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
+
+it("waits for an in-flight detail query and skips fetching plan when it resolves without a plan summary", async () => {
+  let resolveDetail!: (value: Issue) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((resolve) => {
+    resolveDetail = resolve;
+  }));
+
+  const detailPromise = client.fetchQuery({
+    queryKey: queryKeys.issues.detail(issue.id),
+    queryFn: () => issuesApi.get(issue.id),
+  });
+
+  await mount();
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
+
+  await act(async () => {
+    resolveDetail({ ...issue, documentSummaries: [] } as Issue);
+    await detailPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-loading")).toBe("false");
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.textContent).toBe("No plan");
+});
+
+it("avoids scanning the full query cache when waiting for metadata with many cached issues", async () => {
+  for (let i = 0; i < 200; i += 1) {
+    client.setQueryData(queryKeys.issues.detail(`other-task-${i}`), {
+      ...issue,
+      id: `other-task-${i}`,
+      identifier: `TASK-${i + 100}`,
+    });
+  }
+
+  let resolveDetail!: (value: Issue) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((resolve) => {
+    resolveDetail = resolve;
+  }));
+
+  const findAllSpy = vi.spyOn(client.getQueryCache(), "findAll");
+  const getAllSpy = vi.spyOn(client.getQueryCache(), "getAll");
+
+  const detailPromise = client.fetchQuery({
+    queryKey: queryKeys.issues.detail(issue.id),
+    queryFn: () => issuesApi.get(issue.id),
+  });
+
+  await mount();
+  expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
+  expect(findAllSpy).not.toHaveBeenCalled();
+  expect(getAllSpy).not.toHaveBeenCalled();
+
+  await act(async () => {
+    resolveDetail({ ...issue, documentSummaries: [] } as Issue);
+    await detailPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(findAllSpy).not.toHaveBeenCalled();
+  expect(getAllSpy).not.toHaveBeenCalled();
+});
+
+it("waits for an in-flight detail query and fetches plan immediately when it resolves with a plan summary", async () => {
+  let resolveDetail!: (value: Issue) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((resolve) => {
+    resolveDetail = resolve;
+  }));
+
+  const detailPromise = client.fetchQuery({
+    queryKey: queryKeys.issues.detail(issue.id),
+    queryFn: () => issuesApi.get(issue.id),
+  });
+
+  await mount();
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+
+  await act(async () => {
+    resolveDetail({ ...issue, documentSummaries: [{ key: "plan" }] } as Issue);
+    await detailPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(issue.id, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
+
+it("waits for an in-flight detail query keyed by issue identifier when mounted with issue id", async () => {
+  client.setQueryData(queryKeys.issues.detail(issue.id), issue);
+  let resolveDetail!: (value: Issue) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((resolve) => {
+    resolveDetail = resolve;
+  }));
+
+  const detailPromise = client.fetchQuery({
+    queryKey: queryKeys.issues.detail(issue.identifier!),
+    queryFn: () => fetchIssueDetail(client, issue.identifier!),
+  });
+
+  await mount(issue.id);
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+
+  await act(async () => {
+    resolveDetail({ ...issue, documentSummaries: [] } as Issue);
+    await detailPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
+
+it("falls back to fetching plan if an in-flight detail query errors", async () => {
+  let rejectDetail!: (error: Error) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((_resolve, reject) => {
+    rejectDetail = reject;
+  }));
+
+  const detailPromise = client.fetchQuery({
+    queryKey: queryKeys.issues.detail(issue.id),
+    queryFn: () => fetchIssueDetail(client, issue.id),
+  }).catch(() => undefined);
+
+  await mount();
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+
+  await act(async () => {
+    rejectDetail(new Error("detail failed"));
+    await detailPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(issue.id, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
 });

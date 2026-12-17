@@ -321,9 +321,37 @@ export const queryKeys = {
       ["status-cards", "detail", id, "summary-revisions"] as const,
     dryRun: (id: string) => ["status-cards", "detail", id, "dry-run"] as const,
   },
+  records: {
+    all: (companyId: string) => ["records", companyId] as const,
+    databases: (
+      companyId: string,
+      filters?: { prefix?: string; includeArchived?: boolean },
+    ) =>
+      [
+        "records",
+        companyId,
+        "databases",
+        filters?.prefix ?? "__all__",
+        filters?.includeArchived === true,
+      ] as const,
+    database: (companyId: string, dbRef: string, includeArchivedColumns = false) =>
+      ["records", companyId, "database", dbRef, includeArchivedColumns] as const,
+    views: (companyId: string, dbRef: string) =>
+      ["records", companyId, "database", dbRef, "views"] as const,
+    permissions: (companyId: string, dbRef: string) =>
+      ["records", companyId, "database", dbRef, "permissions"] as const,
+    query: (companyId: string, dbRef: string, query: object) =>
+      ["records", companyId, "query", dbRef, query] as const,
+    detail: (companyId: string, recordId: string) =>
+      ["records", companyId, "detail", recordId] as const,
+    forIssue: (issueId: string) => ["records", "for-issue", issueId] as const,
+  },
   mcpApps: {
     views: (issueId: string) => ["mcp-app-views", issueId] as const,
     detail: (issueId: string, viewId: string) => ["mcp-app-views", issueId, "detail", viewId] as const,
+  },
+  pluginChatEmbeds: {
+    list: (issueId: string) => ["plugin-chat-embeds", issueId] as const,
   },
   toolCallProgress: (issueId: string) => ["tool-call-progress", issueId] as const,
   cloudInference: {
@@ -508,6 +536,8 @@ export const queryKeys = {
       ] as const,
     detail: (id: string) => ["routines", "detail", id] as const,
     runs: (id: string) => ["routines", "runs", id] as const,
+    historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
+    history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,
     revisions: (id: string) => ["routines", "revisions", id] as const,
     activity: (companyId: string, id: string) =>
       ["routines", "activity", companyId, id] as const,
@@ -811,6 +841,25 @@ export const queryKeys = {
     all: ["adapters"] as const,
     availability: (companyId: string | null, environmentId?: string | null) =>
       ["adapters", "availability", companyId, environmentId ?? null] as const,
+  },
+  coordination: {
+    all: ["coordination"] as const,
+    responsibilityOverview: (responsibilityId: string) =>
+      ["coordination", "responsibility-overview", responsibilityId] as const,
+    responsibilityPermissions: (responsibilityId: string) =>
+      ["coordination", "responsibility-permissions", responsibilityId] as const,
+    requirements: (companyId: string, filtersKey = "__all__") =>
+      ["coordination", "requirements", companyId, filtersKey] as const,
+    requirement: (companyId: string, requirementId: string) =>
+      ["coordination", "requirement", companyId, requirementId] as const,
+    databaseRules: (companyId: string, databaseRef: string) =>
+      ["coordination", "database-rules", companyId, databaseRef] as const,
+    recordRequirements: (companyId: string, recordId: string) =>
+      ["coordination", "record-requirements", companyId, recordId] as const,
+    routineEventTriggers: (routineId: string) =>
+      ["coordination", "routine-event-triggers", routineId] as const,
+    frontier: (companyId: string, scopeKey = "__all__") =>
+      ["coordination", "frontier", companyId, scopeKey] as const,
   },
 };
 

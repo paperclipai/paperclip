@@ -170,10 +170,8 @@ function startChunk(
     for (const item of response.items) {
       if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt })) continue;
       byRef.set(refKey(item.ref), item);
-      if (options.background) {
-        const aliases = [item.ref, item.issue.id, item.issue.identifier].filter((ref): ref is string => !!ref);
-        rememberBackgroundPreload(queryClient, aliases, seededAt);
-      }
+      const aliases = [item.ref, item.issue.id, item.issue.identifier].filter((ref): ref is string => !!ref);
+      rememberBackgroundPreload(queryClient, aliases, seededAt);
     }
     return byRef;
   });
@@ -238,6 +236,15 @@ function rememberBackgroundPreload(queryClient: QueryClient, refs: readonly stri
   const preloads = backgroundPreloads(queryClient);
   for (const [key, at] of preloads) if (now - at >= CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS) preloads.delete(key);
   for (const ref of refs) preloads.set(backgroundKey(queryClient, ref), now);
+}
+
+export function rememberIssueChatBackgroundWarm(
+  queryClient: QueryClient,
+  refs: readonly (string | null | undefined)[],
+  now = Date.now(),
+) {
+  const valid = refs.filter((ref): ref is string => Boolean(ref));
+  if (valid.length > 0) rememberBackgroundPreload(queryClient, valid, now);
 }
 
 function forgetBackgroundPreload(queryClient: QueryClient, refs: readonly string[]) {
@@ -312,9 +319,23 @@ async function executeWantedChunks(
   ordered: readonly Wanted[],
   options: { signal?: AbortSignal; background?: boolean },
 ) {
-  for (let start = 0; start < ordered.length; start += ISSUE_CHAT_BOOTSTRAP_MAX_IDS) {
+  let remaining = [...ordered];
+  let chunkIndex = 0;
+  while (remaining.length > 0) {
     if (options.signal?.aborted) return;
-    const chunk = ordered.slice(start, start + ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
+    if (chunkIndex > 0) {
+      const now = Date.now();
+      remaining = remaining.filter(({ refs }) => {
+        if (refs.some((ref) => currentEntry(queryClient, ref, now))) return false;
+        if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) return false;
+        if (options.background && preloadedInBackgroundRecently(queryClient, refs, now)) return false;
+        return true;
+      });
+      if (remaining.length === 0) return;
+    }
+    const chunk = remaining.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
+    remaining = remaining.slice(chunk.length);
+    chunkIndex += 1;
     if (options.background) rememberBackgroundPreload(queryClient, chunk.flatMap((target) => target.refs), Date.now());
     await startChunk(queryClient, companyId, chunk, { background: options.background });
     // A failed or partial answer leaves those tasks cold: the next preload may retry them.
@@ -489,7 +510,9 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
     if (!item?.issue || !ownerMatches(owner, sessionAccount(queryClient))) return undefined;
     // The route's task is the one the page opens; a known company must match it.
     const ownerCompanyId = companyId ?? item.issue.companyId;
-    return seedIssueChatBootstrap(queryClient, item, { companyId: ownerCompanyId, requestedAt: startedAt }) ? item : undefined;
+    if (!seedIssueChatBootstrap(queryClient, item, { companyId: ownerCompanyId, requestedAt: startedAt })) return undefined;
+    rememberBackgroundPreload(queryClient, [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r), Date.now());
+    return item;
   }, () => undefined));
   return true;
 }
@@ -517,14 +540,33 @@ export function adoptHardLoadChatBootstrap(queryClient: QueryClient) {
  * The single-task route, for a task whose company the caller does not know
  * (a link's open intent). The task's own company owns the answer.
  */
-function startSingle(queryClient: QueryClient, ref: string) {
+function startSingle(queryClient: QueryClient, ref: string, refs: readonly string[] = [ref]) {
   const requestedAt = Date.now();
   const owner = newOwner(queryClient);
   const path = `/issues/${encodeURIComponent(ref)}/chat-bootstrap`;
-  track(queryClient, [ref], owner, requestedAt, Promise.resolve().then(() => api.get<ChatBootstrapItem>(path, { cache: "no-store" })).then((item) => {
+  track(queryClient, refs, owner, requestedAt, Promise.resolve().then(() => api.get<ChatBootstrapItem>(path, { cache: "no-store" })).then((item) => {
     if (!item?.issue || !ownerMatches(owner, sessionAccount(queryClient))) return undefined;
-    return seedIssueChatBootstrap(queryClient, item, { companyId: item.issue.companyId, requestedAt }) ? item : undefined;
+    if (!seedIssueChatBootstrap(queryClient, item, { companyId: item.issue.companyId, requestedAt })) return undefined;
+    rememberBackgroundPreload(queryClient, [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r), Date.now());
+    return item;
   }, () => undefined));
+}
+
+function collectKnownBootstrapAliases(
+  queryClient: QueryClient,
+  ref: string,
+  aliases: readonly (string | null | undefined)[],
+): string[] {
+  const known = new Set<string>([ref]);
+  for (const alias of aliases) {
+    if (typeof alias === "string" && alias.trim()) known.add(alias.trim());
+  }
+  for (const key of [queryKeys.issues.detail(ref), [...queryKeys.issues.detail(ref), "core"]]) {
+    const cached = queryClient.getQueryData<{ id?: unknown; identifier?: unknown }>(key);
+    if (typeof cached?.id === "string" && cached.id) known.add(cached.id);
+    if (typeof cached?.identifier === "string" && cached.identifier) known.add(cached.identifier);
+  }
+  return [...known];
 }
 
 /**
@@ -535,7 +577,8 @@ function startSingle(queryClient: QueryClient, ref: string) {
  * bootstrap (new or already loading) settles; it never rejects.
  *
  * `aliases` are other refs the caller already knows the task by (a restored
- * task's id): reads keyed by them share the request while it is loading.
+ * task's id or navigation header seed): reads keyed by them share the request
+ * immediately while it is loading.
  */
 export function startIssueChatBootstrap(
   queryClient: QueryClient,
@@ -544,20 +587,21 @@ export function startIssueChatBootstrap(
   aliases: readonly (string | null | undefined)[] = [],
 ): Promise<unknown> {
   if (!ref) return Promise.resolve();
+  const knownRefs = collectKnownBootstrapAliases(queryClient, ref, aliases);
   const settled = () => {
-    const entry = currentEntry(queryClient, ref);
+    const entry = knownRefs.map((candidate) => currentEntry(queryClient, candidate)).find(Boolean);
     if (!entry) return Promise.resolve();
-    for (const alias of aliases) if (alias && !currentEntry(queryClient, alias)) entries.set(refKey(alias), entry);
+    for (const alias of knownRefs) if (alias && !currentEntry(queryClient, alias)) entries.set(refKey(alias), entry);
     return entry.promise;
   };
-  const existing = currentEntry(queryClient, ref);
+  const existing = knownRefs.map((candidate) => currentEntry(queryClient, candidate)).find(Boolean);
   // A task being opened must not wait for the rest of a background preload
   // (Recents or a list reads ten tasks in one request): it is read on its own,
   // and its reads share that answer instead. The preload's later answer only
   // fills what is still empty.
   if (existing?.batched && existing.settledAt === undefined) {
-    if (companyId) void startChunk(queryClient, companyId, [{ ref, refs: [ref] }]);
-    else startSingle(queryClient, ref);
+    if (companyId) void startChunk(queryClient, companyId, [{ ref, refs: knownRefs }]);
+    else startSingle(queryClient, ref, knownRefs);
     const single = currentEntry(queryClient, ref);
     if (single && single !== existing) {
       for (const [key, value] of entries) if (value === existing) entries.set(key, single);
@@ -567,11 +611,13 @@ export function startIssueChatBootstrap(
   if (existing) return settled();
   if (adoptEarlyChatBootstrap(queryClient, companyId, ref)) return settled();
   if (companyId) {
-    void loadIssueChatBootstraps(queryClient, companyId, [ref]);
+    if (!hasFreshIssueChatFirstFrame(queryClient, knownRefs)) {
+      void startChunk(queryClient, companyId, [{ ref, refs: knownRefs }]);
+    }
     return settled();
   }
-  if (hasFreshIssueChatFirstFrame(queryClient, [ref])) return Promise.resolve();
-  startSingle(queryClient, ref);
+  if (hasFreshIssueChatFirstFrame(queryClient, knownRefs)) return Promise.resolve();
+  startSingle(queryClient, ref, knownRefs);
   return settled();
 }
 
