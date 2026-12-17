@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CompanyMcpSkill } from "@paperclipai/shared";
+import type { CompanyMcpSkill, FolderListItem, FolderListResult } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ConnectedAppSkillsList } from "@/components/skills/ConnectedAppSkills";
 import { DiscoveryGrid, type DiscoveryCard } from "./CompanySkills";
@@ -167,6 +167,212 @@ describe("DiscoveryGrid progressive rendering", () => {
     });
     expect(host.textContent).toContain("120 skills");
     expect(countSkillCards(host)).toBe(48);
+
+    // Returning to the original filter (A -> B -> A) stays reset at 48 instead of restoring 144.
+    await act(async () => {
+      root.render(renderDiscoveryGrid(host, { cards, search: "" }));
+    });
+    expect(host.textContent).toContain("283 skills");
+    expect(countSkillCards(host)).toBe(48);
+
+    await act(async () => root.unmount());
+  });
+
+  it("attaches IntersectionObserver after loading clears with unchanged cached cards", async () => {
+    const observedTargets: Element[] = [];
+    const observerCallbacks: IntersectionObserverCallback[] = [];
+    class MockIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback) {
+        observerCallbacks.push(callback);
+      }
+      observe(target: Element) {
+        observedTargets.push(target);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+
+    const cards = makeDiscoveryCards(120);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(renderDiscoveryGrid(host, { cards, loading: true }));
+    });
+    expect(observedTargets.length).toBe(0);
+
+    await act(async () => {
+      root.render(renderDiscoveryGrid(host, { cards, loading: false }));
+    });
+    expect(observedTargets.length).toBe(1);
+    expect(countSkillCards(host)).toBe(48);
+
+    const latestCallback = observerCallbacks[observerCallbacks.length - 1];
+    expect(latestCallback).toBeDefined();
+    await act(async () => {
+      latestCallback!(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+    expect(countSkillCards(host)).toBe(96);
+
+    await act(async () => root.unmount());
+  });
+
+  it("moves focus to the first newly revealed card on manual Show more, without stealing focus on observer reveals", async () => {
+    const observerCallbacks: IntersectionObserverCallback[] = [];
+    class MockIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback) {
+        observerCallbacks.push(callback);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+
+    const cards = makeDiscoveryCards(150);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(renderDiscoveryGrid(host, { cards }));
+    });
+
+    const showMoreButton = Array.from(host.querySelectorAll("button")).find((btn) =>
+      /show more\s*\(102 remaining\)/i.test(btn.textContent ?? ""),
+    );
+    expect(showMoreButton).toBeDefined();
+    showMoreButton!.focus();
+    await act(async () => {
+      showMoreButton!.click();
+    });
+
+    expect(countSkillCards(host)).toBe(96);
+    expect(document.activeElement?.textContent).toContain("Skill 048");
+
+    // Observer-triggered reveal must NOT move focus away from the currently focused element.
+    const previousFocus = document.activeElement;
+    const latestCallback = observerCallbacks[observerCallbacks.length - 1];
+    await act(async () => {
+      latestCallback!(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+    expect(countSkillCards(host)).toBe(144);
+    expect(document.activeElement).toBe(previousFocus);
+
+    await act(async () => root.unmount());
+  });
+
+  it("keeps folder lookups O(F) and lazy-mounts move menus for large installed collections built from shipped catalog data", async () => {
+    const shippedCatalog = await vi.importActual<{
+      default: { skills: Array<{ id: string; key: string; slug: string; name: string; description: string; category: string }> };
+    }>("../../../packages/skills-catalog/generated/catalog.json");
+    const baseSkills = shippedCatalog.default.skills;
+    expect(baseSkills.length).toBeGreaterThan(0);
+
+    const folderCount = 40;
+    const rawFolders: FolderListItem[] = Array.from({ length: folderCount }, (_, index) => ({
+      id: `folder-${index}`,
+      companyId: "company-1",
+      kind: "skill",
+      parentId: null,
+      name: `Folder ${index}`,
+      slug: `folder-${index}`,
+      systemKey: null,
+      path: `folder-${index}`,
+      depth: 0,
+      color: null,
+      position: index,
+      itemCount: 8,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }));
+
+    // Deterministic throwing counter: an O(N * F) per-card folders.find() scan
+    // over 48 cards * 40 folders would exceed the linear budget immediately.
+    let folderElementReads = 0;
+    const maxLinearFolderReads = folderCount * 4;
+    const trackedFolders = new Proxy(rawFolders, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          folderElementReads += 1;
+          if (folderElementReads > maxLinearFolderReads) {
+            throw new Error(
+              `Folder array scanned ${folderElementReads} times (budget ${maxLinearFolderReads}) — expected O(1) foldersById Map lookup`,
+            );
+          }
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const folderResult: FolderListResult = {
+      kind: "skill",
+      folders: trackedFolders,
+      unfiledCount: 0,
+      allCount: 283,
+    };
+
+    const cards: DiscoveryCard[] = Array.from({ length: 283 }, (_, index) => {
+      const seed = baseSkills[index % baseSkills.length]!;
+      return {
+        key: `${seed.key}#${index}`,
+        skillId: `installed-skill-${index}`,
+        folderId: `folder-${index % folderCount}`,
+        catalogRef: null,
+        slug: `${seed.slug}-${index}`,
+        name: `${seed.name} ${index}`,
+        tagline: seed.description,
+        description: seed.description,
+        author: "Paperclip",
+        version: "1.0.0",
+        sourceLabel: "Catalog",
+        sourceBadge: "catalog",
+        sourceKind: "optional",
+        installed: true,
+        required: false,
+        agentCount: 1,
+        starCount: 0,
+        forkCount: 0,
+        forkedFrom: false,
+        categories: [seed.category],
+        iconUrl: null,
+        color: null,
+        updatedAt: 1704067200000 + index,
+      };
+    });
+
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        renderDiscoveryGrid(host, {
+          tab: "installed",
+          cards,
+          search: baseSkills[0]!.name.slice(0, 3),
+          folderResult,
+          selectMode: true,
+          selectedSkillIds: ["installed-skill-0", "installed-skill-5"],
+          onSelectCard: () => {},
+          onMoveCard: () => {},
+          onCreateFolderAndMoveCard: () => {},
+          onOpenMoveCard: () => {},
+        }),
+      );
+    });
+
+    expect(countSkillCards(host)).toBe(48);
+    expect(folderElementReads).toBeLessThanOrEqual(maxLinearFolderReads);
+    // Folder badges rendered via O(1) foldersById lookup.
+    expect(host.textContent).toContain("Folder 0");
+    // Lazy menu: MoveToMenu / DropdownMenuContent is NOT mounted before opening.
+    expect(host.textContent).not.toContain("Move to folder…");
+    expect(host.querySelectorAll('button[aria-label^="More actions for "]').length).toBe(48);
 
     await act(async () => root.unmount());
   });

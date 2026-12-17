@@ -14,7 +14,7 @@ export function CatalogTile({
     <div
       role="listitem"
       {...attributes}
-      className="group relative flex min-w-0 flex-col gap-3 rounded-2xl bg-muted/50 p-5 transition-colors hover:bg-muted [content-visibility:auto] [contain-intrinsic-size:auto_184px]"
+      className="group relative flex min-w-0 flex-col gap-3 rounded-2xl bg-muted/50 p-5 transition-colors hover:bg-muted [content-visibility:auto] [contain-intrinsic-size:auto_var(--sz-11_5rem)]"
     >
       <div className="flex min-h-8 items-center gap-3">
         {icon}

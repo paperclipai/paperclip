@@ -970,7 +970,7 @@ const SkillCard = memo(function SkillCard({
       className={cn(
         // Quiet interactive-card affordance (DECISION-SHEET: one recipe for
         // clickable cards): pointer cursor, border darkens, slight lift.
-        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:auto_184px]",
+        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:auto_var(--sz-11_5rem)]",
         card.required && "bg-muted/30",
       )}
     >
@@ -1261,6 +1261,16 @@ export function DiscoveryGrid({
     key: batchResetKey,
     count: INITIAL_VISIBLE_CARDS,
   }));
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const focusNextCardIndexRef = useRef<number | null>(null);
+  useEffect(() => {
+    focusNextCardIndexRef.current = null;
+    setVisibleBatch((current) =>
+      current.key === batchResetKey && current.count === INITIAL_VISIBLE_CARDS
+        ? current
+        : { key: batchResetKey, count: INITIAL_VISIBLE_CARDS },
+    );
+  }, [batchResetKey]);
   const visibleCount = visibleBatch.key === batchResetKey ? visibleBatch.count : INITIAL_VISIBLE_CARDS;
   const showMoreCards = useCallback(() => {
     setVisibleBatch((current) => ({
@@ -1273,12 +1283,25 @@ export function DiscoveryGrid({
     [sourceFilteredCards, visibleCount],
   );
   const remainingCount = Math.max(0, sourceFilteredCards.length - visibleCards.length);
-  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const handleManualShowMore = useCallback(() => {
+    focusNextCardIndexRef.current = visibleCards.length;
+    showMoreCards();
+  }, [showMoreCards, visibleCards.length]);
   useEffect(() => {
-    if (remainingCount <= 0) return;
+    const targetIndex = focusNextCardIndexRef.current;
+    if (targetIndex === null || visibleCards.length <= targetIndex) return;
+    focusNextCardIndexRef.current = null;
+    const cardEl = gridRef.current?.children.item(targetIndex) as HTMLElement | null;
+    if (!cardEl) return;
+    const focusTarget = cardEl.matches('button, [tabindex="0"]')
+      ? cardEl
+      : cardEl.querySelector<HTMLElement>('button, [tabindex="0"]');
+    focusTarget?.focus();
+  }, [visibleCards.length]);
+  const [loadMoreEl, setLoadMoreEl] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (remainingCount <= 0 || !loadMoreEl) return;
     if (typeof IntersectionObserver === "undefined") return;
-    const target = loadMoreRef.current;
-    if (!target) return;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
@@ -1287,9 +1310,9 @@ export function DiscoveryGrid({
       },
       { rootMargin: "400px 0px" },
     );
-    observer.observe(target);
+    observer.observe(loadMoreEl);
     return () => observer.disconnect();
-  }, [remainingCount, showMoreCards]);
+  }, [loadMoreEl, remainingCount, showMoreCards]);
   const activeProjectFolder = useMemo(() => {
     if (!folderResult || folderSelection === "all" || folderSelection === "unfiled") return null;
     const folder = foldersById.get(folderSelection);
@@ -1483,6 +1506,7 @@ export function DiscoveryGrid({
                 {activeCategory ? <span className="capitalize"> · {activeCategory}</span> : null}
               </p>
               <div
+                ref={gridRef}
                 role={uiRefresh ? "list" : undefined}
                 className={uiStyle("grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]", "grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(min(100%,19rem),1fr))]")}
               >
@@ -1504,12 +1528,12 @@ export function DiscoveryGrid({
                 ))}
               </div>
               {remainingCount > 0 ? (
-                <div ref={loadMoreRef} className="mt-6 flex justify-center">
+                <div ref={setLoadMoreEl} className="mt-6 flex justify-center">
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
-                    onClick={showMoreCards}
+                    onClick={handleManualShowMore}
                   >
                     Show more ({remainingCount} remaining)
                   </Button>
