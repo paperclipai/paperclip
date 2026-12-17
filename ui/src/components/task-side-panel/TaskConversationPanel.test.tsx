@@ -135,3 +135,10 @@ it("shows the related task's own attachments and work products", async () => {
   expect(files).toEqual(["evidence.txt", "Published report"]);
   expect(thread.props?.issueId).toBe("source");
 });
+
+it("shows the related task's description as its brief", async () => {
+  await renderPanel();
+
+  expect(container.querySelector('[data-testid="brief"]')?.textContent).toBe("Read the brief before replying.");
+  expect(container.textContent).not.toContain("No messages yet.");
+});
