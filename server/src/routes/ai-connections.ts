@@ -264,7 +264,27 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
               operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
             }, { mutation: false, readContext: context }).then(decision => decision.allowed)
         : Promise.resolve(undefined),
-      pluginProviders.listProviders({ companyId }),
+      pluginProviders.listProviders({
+        companyId,
+        userId: currentUserId,
+        agentId: agentId as string | undefined,
+      }).then(async (providers) => {
+        const withManaged = providers.filter((provider) => Boolean(provider.managedConnection));
+        if (withManaged.length === 0) return providers;
+        const allowedManaged = await filterConnectionManagementRows(
+          db,
+          req,
+          "connections:read",
+          withManaged,
+          (provider) => ({ connectionId: provider.managedConnection!.connectionId }),
+        );
+        const allowedPluginKeys = new Set(allowedManaged.map((provider) => provider.pluginKey));
+        return providers.map((provider) =>
+          provider.managedConnection && !allowedPluginKeys.has(provider.pluginKey)
+            ? { ...provider, managedConnection: undefined }
+            : provider,
+        );
+      }),
       canManageAiConnections(db, req, companyId),
     ]);
     const connections = accounts.map(account => ({

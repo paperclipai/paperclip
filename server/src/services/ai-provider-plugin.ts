@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq, ne, or } from "drizzle-orm";
 import {
   companies,
+  connectionGrantMembers,
   connectionGrants,
   plugins,
   toolApplications,
@@ -28,7 +29,7 @@ import {
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 const CATALOG_RPC_TIMEOUT_MS = 5_000;
@@ -128,10 +129,70 @@ export function aiProviderPluginService(
     }
   }
 
+  async function canUserAccessOrganizationGrant(
+    executor: Pick<Db, "select">,
+    companyId: string,
+    grantId: string,
+    userId?: string | null,
+  ): Promise<boolean> {
+    if (!userId) return true;
+    const audience = await executor
+      .select({
+        subjectType: connectionGrantMembers.subjectType,
+        subjectId: connectionGrantMembers.subjectId,
+      })
+      .from(connectionGrantMembers)
+      .where(
+        and(
+          eq(connectionGrantMembers.companyId, companyId),
+          eq(connectionGrantMembers.grantId, grantId),
+        ),
+      );
+    return (
+      audience.length === 0
+      || audience.some((member) => member.subjectType === "user" && member.subjectId === userId)
+    );
+  }
+
+  async function hasUsableConnectionInstall(
+    executor: Pick<Db, "select">,
+    companyId: string,
+    connectionId: string,
+    agentId?: string,
+  ): Promise<boolean> {
+    const installs = await executor
+      .select({ id: toolConnectionInstalls.id })
+      .from(toolConnectionInstalls)
+      .where(
+        and(
+          eq(toolConnectionInstalls.companyId, companyId),
+          eq(toolConnectionInstalls.connectionId, connectionId),
+          agentId
+            ? or(
+                and(
+                  eq(toolConnectionInstalls.targetType, "company"),
+                  eq(toolConnectionInstalls.targetId, companyId),
+                ),
+                and(
+                  eq(toolConnectionInstalls.targetType, "agent"),
+                  eq(toolConnectionInstalls.targetId, agentId),
+                ),
+              )
+            : and(
+                eq(toolConnectionInstalls.targetType, "company"),
+                eq(toolConnectionInstalls.targetId, companyId),
+              ),
+        ),
+      )
+      .limit(1);
+    return installs.length > 0;
+  }
+
   async function findExistingManagedConnection(
     companyId: string,
     pluginKey: string,
     descriptor: AiProviderPluginDescriptor,
+    access?: { userId?: string | null; agentId?: string },
   ): Promise<AiProviderPluginManagedConnection | null> {
     if (!descriptor.managedHarness) return null;
     const managedUid = managedPluginConnectionUid(pluginKey);
@@ -171,14 +232,19 @@ export function aiProviderPluginService(
           ),
         )
         .limit(1);
-      if (grant) {
-        return {
-          connectionId: connection.id,
-          grantId: grant.id,
-          provider,
-          method: "api_key",
-        };
+      if (!grant) continue;
+      if (!(await canUserAccessOrganizationGrant(db, companyId, grant.id, access?.userId))) {
+        continue;
       }
+      if (!(await hasUsableConnectionInstall(db, companyId, connection.id, access?.agentId))) {
+        continue;
+      }
+      return {
+        connectionId: connection.id,
+        grantId: grant.id,
+        provider,
+        method: "api_key",
+      };
     }
     return null;
   }
@@ -214,7 +280,8 @@ export function aiProviderPluginService(
         models: catalogState.models,
       });
 
-      return db.transaction(async (tx) => {
+      const postCommitPublications: ActivityPublication[] = [];
+      const ensured = await db.transaction(async (tx) => {
         const companyConnections = await tx
           .select()
           .from(toolConnections)
@@ -422,32 +489,40 @@ export function aiProviderPluginService(
         }
 
         if (createdConnection || updatedRouting || createdGrant || createdInstall) {
-          await logActivity(tx as unknown as Db, {
-            companyId,
-            actorType: "system",
-            actorId: "ai-provider-plugin",
-            action: createdConnection ? "ai_connection.managed_provisioned" : "ai_connection.managed_updated",
-            entityType: "tool_connection",
-            entityId: connection.id,
-            details: {
-              pluginKey,
-              grantId: grant.id,
-              ownership: connection.ownership,
-              createdConnection,
-              updatedRouting,
-              createdGrant,
-              createdInstall,
+          await logActivity(
+            tx as unknown as Db,
+            {
+              companyId,
+              actorType: "system",
+              actorId: "ai-provider-plugin",
+              action: createdConnection ? "ai_connection.managed_provisioned" : "ai_connection.managed_updated",
+              entityType: "tool_connection",
+              entityId: connection.id,
+              details: {
+                pluginKey,
+                grantId: grant.id,
+                ownership: connection.ownership,
+                createdConnection,
+                updatedRouting,
+                createdGrant,
+                createdInstall,
+              },
             },
-          });
+            postCommitPublications,
+          );
         }
 
         return {
           connectionId: connection.id,
           grantId: grant.id,
           provider,
-          method: "api_key",
+          method: "api_key" as const,
         };
       });
+      for (const publication of postCommitPublications) {
+        publishActivity(publication);
+      }
+      return ensured;
     })().finally(() => {
       byKey?.delete(flightKey);
     });
@@ -533,7 +608,11 @@ export function aiProviderPluginService(
     return new Set(Array.from(keys, (key) => aiProviderPluginSlug(key)));
   }
 
-  async function listProviders(options?: { companyId?: string }): Promise<AiProviderPluginSummary[]> {
+  async function listProviders(options?: {
+    companyId?: string;
+    userId?: string | null;
+    agentId?: string;
+  }): Promise<AiProviderPluginSummary[]> {
     const installed = await db.select().from(plugins).where(ne(plugins.status, "uninstalled"));
     const matching = installed
       .map((plugin) => ({ plugin, descriptor: parseManifestDescriptor(plugin.manifestJson) }))
@@ -572,9 +651,23 @@ export function aiProviderPluginService(
         let managedConnection: AiProviderPluginManagedConnection | null = null;
         if (options?.companyId && descriptor.managedHarness && catalogState.available && catalogState.models.length > 0) {
           try {
-            managedConnection = descriptor.managedHarness.autoEnable !== false
-              ? await ensureManagedConnection(options.companyId, plugin.pluginKey, descriptor, catalogState)
-              : await findExistingManagedConnection(options.companyId, plugin.pluginKey, descriptor);
+            if (descriptor.managedHarness.autoEnable !== false) {
+              const ensured = await ensureManagedConnection(options.companyId, plugin.pluginKey, descriptor, catalogState);
+              if (
+                ensured
+                && (await canUserAccessOrganizationGrant(db, options.companyId, ensured.grantId, options.userId))
+                && (await hasUsableConnectionInstall(db, options.companyId, ensured.connectionId, options.agentId))
+              ) {
+                managedConnection = ensured;
+              }
+            } else {
+              managedConnection = await findExistingManagedConnection(
+                options.companyId,
+                plugin.pluginKey,
+                descriptor,
+                { userId: options.userId, agentId: options.agentId },
+              );
+            }
           } catch (error) {
             logger.warn(
               { companyId: options.companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },

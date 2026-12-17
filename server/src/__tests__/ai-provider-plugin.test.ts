@@ -10,6 +10,7 @@ import {
   closeRegisteredClients,
   companies,
   companyMemberships,
+  connectionGrantMembers,
   connectionGrants,
   createDb,
   plugins,
@@ -1030,6 +1031,29 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       provider: "openai",
       method: "api_key",
     });
+
+    // When the grant is restricted to a different user, unauthorized callers do NOT receive managedConnection
+    const otherUserId = `bob-${runSuffix}`;
+    await db.insert(authUsers).values({
+      id: otherUserId,
+      name: "Bob",
+      email: `${otherUserId}@fixture.example.test`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(connectionGrantMembers).values({
+      companyId: isolatedCompanyId,
+      grantId,
+      subjectType: "user",
+      subjectId: otherUserId,
+    });
+    const restrictedRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    expect(restrictedRes.status).toBe(200);
+    const restrictedProvider = restrictedRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    expect(restrictedProvider.managedConnection).toBeUndefined();
+    await db.delete(connectionGrantMembers).where(eq(connectionGrantMembers.grantId, grantId));
 
     // Re-enable autoEnable, then explicitly revoke the grant: GET /ai-connections must NOT restore revoked access
     await db.update(plugins).set({ manifestJson: managedManifest }).where(eq(plugins.id, pluginId));
