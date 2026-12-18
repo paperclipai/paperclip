@@ -191,6 +191,7 @@ export function resolveCoordinatorDecisionKeyAction({
   ctrlKey,
   altKey,
   shiftKey,
+  repeat = false,
   target,
   hasOpenDialog,
   hasOpenPopoverOrMenu = false,
@@ -203,6 +204,7 @@ export function resolveCoordinatorDecisionKeyAction({
   ctrlKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
+  repeat?: boolean;
   target: EventTarget | null;
   hasOpenDialog: boolean;
   hasOpenPopoverOrMenu?: boolean;
@@ -215,14 +217,14 @@ export function resolveCoordinatorDecisionKeyAction({
   // Cmd+Enter (Mac) / Ctrl+Enter triggers the selected card's primary action,
   // including when focus is inside a field within that selected card.
   if ((metaKey || ctrlKey) && !shiftKey && key === "Enter") {
-    return hasSelection ? "primary_action" : "ignore";
+    return hasSelection && !repeat ? "primary_action" : "ignore";
   }
 
   if (metaKey || ctrlKey) return "ignore";
   if (isKeyboardShortcutTextInputTarget(target)) return "ignore";
 
   if (key === "u" && !shiftKey && hasUndoableArchive) {
-    return "undo_archive";
+    return repeat ? "ignore" : "undo_archive";
   }
 
   switch (key) {
@@ -233,16 +235,16 @@ export function resolveCoordinatorDecisionKeyAction({
     case "ArrowUp":
       return shiftKey ? "ignore" : "previous";
     case "Escape":
-      return hasSelection ? "clear_selection" : "ignore";
+      return hasSelection && !repeat ? "clear_selection" : "ignore";
     case "y":
-      return hasSelection && !shiftKey ? "archive" : "ignore";
+      return hasSelection && !shiftKey && !repeat ? "archive" : "ignore";
     case "Enter":
-      if (!hasSelection || shiftKey || isInteractiveEnterTarget(target)) return "ignore";
+      if (!hasSelection || shiftKey || repeat || isInteractiveEnterTarget(target)) return "ignore";
       return "open_or_review";
     case "o":
-      return hasSelection && !shiftKey ? "open_task" : "ignore";
+      return hasSelection && !shiftKey && !repeat ? "open_task" : "ignore";
     case "m":
-      return hasSelection && !shiftKey ? "open_menu" : "ignore";
+      return hasSelection && !shiftKey && !repeat ? "open_menu" : "ignore";
     default:
       return "ignore";
   }

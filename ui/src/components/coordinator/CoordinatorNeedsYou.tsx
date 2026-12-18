@@ -24,16 +24,8 @@ import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
-import { splitArchivedAttentionItems, splitStaleAttentionItems, attentionCloseModes } from "@/lib/attention-close";
-import { useCommandKeyHeld } from "@/hooks/useKeyboardShortcuts";
-import {
-  findDecisionCardPrimaryAction,
-  hasBlockingShortcutDialog,
-  hasOpenShortcutPopoverOrMenu,
-  isKeyboardShortcutTextInputTarget,
-  isMacPlatform,
-  resolveCoordinatorDecisionKeyAction,
-} from "@/lib/keyboardShortcuts";
+import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
+import { useCoordinatorDecisionKeyboard } from "./useCoordinatorDecisionKeyboard";
 import { attentionObligationEvidence, foldAttentionObligations, inboxCardMatchesFilters, inboxProjectOptions } from "@/lib/attention-obligations";
 import { buildCompanyUserLabelMap, buildCompanyUserProfileMap } from "@/lib/company-members";
 import { AttentionCloseMenu, AttentionForOtherGate, AttentionHiddenChip, AttentionSnoozedGroup, AttentionStaleChip, AttentionStaleGroup } from "@/components/AttentionCloseMenu";
@@ -176,13 +168,10 @@ export function CoordinatorNeedsYou() {
   const [staleOpen, setStaleOpen] = useState(false);
   const [snoozedOpen, setSnoozedOpen] = useState(true);
   const sectionRef = useRef<HTMLElement | null>(null);
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
-  const selectedIndexRef = useRef(-1);
-  const scrollSelectionRef = useRef(false);
-  const [lastArchivedItem, setLastArchivedItem] = useState<AttentionItem | null>(null);
+  const markCardArchivedRef = useRef<(item: AttentionItem) => void>(() => {});
+  const markCardRestoredRef = useRef<(item: AttentionItem) => void>(() => {});
   useEffect(() => {
     setSettling([]); setSavedIds(new Map()); setStaleOpen(false); setSnoozedOpen(true);
-    setSelectedCardId(null); selectedIndexRef.current = -1; setLastArchivedItem(null);
   }, [selectedCompanyId, userId, view, folder]);
   useEffect(() => { setWaitingFilters({ agentId: "", projectId: "" }); }, [selectedCompanyId, userId, folder]);
   const archivedView = view === "archived";
@@ -242,9 +231,15 @@ export function CoordinatorNeedsYou() {
   }, []);
   const onCardClosed = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
     if (archivedView && mode !== "withdraw") return;
+    if (mode === "archive") {
+      markCardArchivedRef.current(item);
+    }
     hideCard(item, mode === "withdraw");
   }, [archivedView, hideCard]);
-  const onCardRestored = useCallback((item: AttentionItem) => (archivedView ? hideCard : showCard)(item), [archivedView, hideCard, showCard]);
+  const onCardRestored = useCallback((item: AttentionItem) => {
+    markCardRestoredRef.current(item);
+    (archivedView ? hideCard : showCard)(item);
+  }, [archivedView, hideCard, showCard]);
   const closeActions = useAttentionCloseActions(selectedCompanyId, { userLabelMap, onClosed: onCardClosed, onRestored: onCardRestored });
   const agentQuery = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId });
   const lastRecentSinceMsRef = useRef(0);
@@ -320,58 +315,11 @@ export function CoordinatorNeedsYou() {
     const list = groups.flatMap(([, items]) => items);
     if (staleOpen) list.push(...staleItems);
     if (snoozedOpen) list.push(...snoozedItems);
-    return list;
-  }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems]);
-  const isMac = useMemo(() => isMacPlatform(), []);
-  const cmdHeld = useCommandKeyHeld(!historyOpen && selectedCardId !== null);
-  useEffect(() => {
-    if (!selectedCardId) {
-      selectedIndexRef.current = -1;
-      return;
-    }
-    const idx = keyboardItems.findIndex((item) => item.id === selectedCardId);
-    if (idx >= 0) {
-      selectedIndexRef.current = idx;
-      return;
-    }
-    if (keyboardItems.length === 0) {
-      selectedIndexRef.current = -1;
-      setSelectedCardId(null);
-      return;
-    }
-    const nextIndex = selectedIndexRef.current >= 0
-      ? Math.min(selectedIndexRef.current, keyboardItems.length - 1)
-      : 0;
-    setSelectedCardId(keyboardItems[nextIndex]?.id ?? null);
-  }, [keyboardItems, selectedCardId]);
-  useEffect(() => {
-    if (!selectedCardId || !scrollSelectionRef.current) return;
-    scrollSelectionRef.current = false;
-    const cards = sectionRef.current?.querySelectorAll<HTMLElement>("[data-attention-card]");
-    const el = cards ? Array.from(cards).find((node) => node.dataset.attentionCard === selectedCardId) : null;
-    el?.scrollIntoView?.({ block: "nearest", behavior: reducedMotion ? "auto" : "smooth" });
-  }, [selectedCardId, reducedMotion]);
-  useEffect(() => {
-    if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
-    if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
-      if (!feedWaiting && everyone && view !== "all") setView("all");
-      return;
-    }
-    // A saved decision link takes precedence over local toolbar filters and the
-    // rendering window. Consume it only after its actual card has mounted.
-    if (query || toolbar.agentId || projectFilter) { setQuery(""); clearToolbarFilters(); return; }
-    if (forUserId) { setView("all"); return; }
-    if (staleItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) setStaleOpen(true);
-    const index = currentItems.findIndex(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
-    if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
-    const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
-    if (!card) return;
-    const target = pendingItems.find(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
-    if (target) setSelectedCardId(target.id);
-    card.focus({ preventScroll: true });
-    card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
-    setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams]);
+    return list.filter((item) => !settlingIds.has(`${item.sourceKind}:${item.subject.id}`));
+  }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems, settlingIds]);
+  const archiveCard = useCallback((entry: AttentionItem) => {
+    closeActions.close({ item: entry, mode: "archive" });
+  }, [closeActions.close]);
   const keptProjectId = waitingOpen ? undefined : toolbar.project?.id;
   const keptProjectName = waitingOpen ? undefined : toolbar.project?.name;
   const projects = useMemo(() => {
@@ -461,165 +409,54 @@ export function CoordinatorNeedsYou() {
     });
     void feed.refetch();
   };
-  const archiveCard = useCallback((entry: AttentionItem) => {
-    setLastArchivedItem(entry);
-    closeActions.close({ item: entry, mode: "archive" });
-  }, [closeActions.close]);
-  const kbRef = useRef({
-    keyboardItems,
+  const {
     selectedCardId,
+    setSelectedCardId,
+    isMac,
+    cmdHeld,
+    markCardArchived,
+    markCardRestored,
+  } = useCoordinatorDecisionKeyboard({
+    sectionRef,
+    keyboardItems,
+    historyOpen,
     archivedView,
-    lastArchivedItem,
     closingItemId: closeActions.closingItemId,
     reviewPanelOpen,
     panelVisible,
     isMobile,
     activeReviewTabId: reviewTabs.activeTabId,
+    reducedMotion: Boolean(reducedMotion),
+    resetKey: `${selectedCompanyId ?? ""}:${userId ?? ""}:${view}:${folder}`,
     archiveCard,
     restoreCard: closeActions.restore,
     showReview,
     closeReviewTab,
     navigate,
   });
-  kbRef.current = {
-    keyboardItems,
-    selectedCardId,
-    archivedView,
-    lastArchivedItem,
-    closingItemId: closeActions.closingItemId,
-    reviewPanelOpen,
-    panelVisible,
-    isMobile,
-    activeReviewTabId: reviewTabs.activeTabId,
-    archiveCard,
-    restoreCard: closeActions.restore,
-    showReview,
-    closeReviewTab,
-    navigate,
-  };
+  markCardArchivedRef.current = markCardArchived;
+  markCardRestoredRef.current = markCardRestored;
   useEffect(() => {
-    if (historyOpen) return;
-    const findCardElement = (cardId: string): HTMLElement | null => {
-      const cards = sectionRef.current?.querySelectorAll<HTMLElement>("[data-attention-card]");
-      return cards ? Array.from(cards).find((node) => node.dataset.attentionCard === cardId) ?? null : null;
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      const st = kbRef.current;
-      const action = resolveCoordinatorDecisionKeyAction({
-        defaultPrevented: event.defaultPrevented,
-        key: event.key,
-        metaKey: event.metaKey,
-        ctrlKey: event.ctrlKey,
-        altKey: event.altKey,
-        shiftKey: event.shiftKey,
-        target: event.target,
-        hasOpenDialog: hasBlockingShortcutDialog(document),
-        hasOpenPopoverOrMenu: hasOpenShortcutPopoverOrMenu(document),
-        hasSelection: st.selectedCardId !== null,
-        hasUndoableArchive: st.lastArchivedItem !== null,
-      });
-      if (action === "ignore") return;
-
-      if (action === "undo_archive") {
-        if (!st.lastArchivedItem) return;
-        event.preventDefault();
-        const itemToRestore = st.lastArchivedItem;
-        setLastArchivedItem(null);
-        void st.restoreCard(itemToRestore);
-        return;
-      }
-
-      if (action === "clear_selection") {
-        event.preventDefault();
-        setSelectedCardId(null);
-        return;
-      }
-
-      if (st.keyboardItems.length === 0) return;
-
-      if (action === "next" || action === "previous") {
-        event.preventDefault();
-        const currentIndex = st.selectedCardId
-          ? st.keyboardItems.findIndex((item) => item.id === st.selectedCardId)
-          : -1;
-        const offset = action === "next" ? 1 : -1;
-        const nextIndex = currentIndex < 0
-          ? action === "next"
-            ? 0
-            : st.keyboardItems.length - 1
-          : (currentIndex + offset + st.keyboardItems.length) % st.keyboardItems.length;
-        scrollSelectionRef.current = true;
-        setSelectedCardId(st.keyboardItems[nextIndex]?.id ?? null);
-        return;
-      }
-
-      const selectedItem = st.selectedCardId
-        ? st.keyboardItems.find((item) => item.id === st.selectedCardId) ?? null
-        : null;
-      if (!selectedItem) return;
-
-      if (action === "archive") {
-        if (st.archivedView || st.closingItemId === selectedItem.id) return;
-        if (!attentionCloseModes(selectedItem).includes("archive")) return;
-        event.preventDefault();
-        st.archiveCard(selectedItem);
-        return;
-      }
-
-      if (action === "primary_action") {
-        const cardEl = findCardElement(selectedItem.id);
-        if (!cardEl) return;
-        if (isKeyboardShortcutTextInputTarget(event.target) && !cardEl.contains(event.target as Node)) {
-          return;
-        }
-        const primaryEl = findDecisionCardPrimaryAction(cardEl);
-        if (!primaryEl) return;
-        event.preventDefault();
-        primaryEl.click();
-        return;
-      }
-
-      if (action === "open_or_review") {
-        const artifact = needsYouArtifact(selectedItem);
-        if (artifact) {
-          event.preventDefault();
-          const tabId = needsYouReviewTabId(selectedItem);
-          const panelOpen = st.reviewPanelOpen && (st.isMobile || st.panelVisible);
-          if (panelOpen && st.activeReviewTabId === tabId) {
-            st.closeReviewTab(tabId);
-          } else {
-            st.showReview(selectedItem);
-          }
-          return;
-        }
-        const href = needsYouTaskRef(selectedItem)?.href ?? selectedItem.subject.href;
-        if (href) {
-          event.preventDefault();
-          st.navigate(href);
-        }
-        return;
-      }
-
-      if (action === "open_task") {
-        const href = needsYouTaskRef(selectedItem)?.href ?? selectedItem.subject.href;
-        if (!href) return;
-        event.preventDefault();
-        st.navigate(href);
-        return;
-      }
-
-      if (action === "open_menu") {
-        const cardEl = findCardElement(selectedItem.id);
-        const trigger = cardEl?.querySelector<HTMLButtonElement>("[data-attention-close-trigger]");
-        if (!trigger || trigger.disabled) return;
-        event.preventDefault();
-        trigger.focus();
-        trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [historyOpen]);
+    if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
+    if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
+      if (!feedWaiting && everyone && view !== "all") setView("all");
+      return;
+    }
+    // A saved decision link takes precedence over local toolbar filters and the
+    // rendering window. Consume it only after its actual card has mounted.
+    if (query || toolbar.agentId || projectFilter) { setQuery(""); clearToolbarFilters(); return; }
+    if (forUserId) { setView("all"); return; }
+    if (staleItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) setStaleOpen(true);
+    const index = currentItems.findIndex(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
+    if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
+    const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
+    if (!card) return;
+    const target = pendingItems.find(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
+    if (target) setSelectedCardId(target.id);
+    card.focus({ preventScroll: true });
+    card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
+    setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
+  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams, setSelectedCardId]);
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
   const renderCard = (item: AttentionItem) => {
     const issueId = item.relatedIssue?.id ?? String(item.subject.metadata?.issueId ?? "");
@@ -705,7 +542,8 @@ export function CoordinatorNeedsYou() {
       onSettled={() => setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id))}>
     {receipt ? <Receipt item={receipt} userLabelMap={userLabelMap} /> : <article onClickCapture={openMentionedDocument}
       onMouseDownCapture={() => setSelectedCardId(item.id)}
-      className="coordinator-decision-card space-y-3"
+      tabIndex={-1}
+      className="coordinator-decision-card space-y-3 focus:outline-none"
       data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
       data-keyboard-selected={selectedCardId === item.id ? "true" : undefined}>
       <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>

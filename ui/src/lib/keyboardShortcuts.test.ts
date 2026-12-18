@@ -406,4 +406,32 @@ describe("keyboardShortcuts helpers", () => {
       hasOpenDialog: false,
     })).toBe("disarm");
   });
+
+  it("ignores repeated keydown events for coordinator decision actions except next/previous", () => {
+    const base = {
+      defaultPrevented: false,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: true,
+      target: document.body,
+      hasOpenDialog: false,
+      hasOpenPopoverOrMenu: false,
+      hasSelection: true,
+      hasUndoableArchive: true,
+    };
+
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "j" })).toBe("next");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "ArrowDown" })).toBe("next");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "k" })).toBe("previous");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "ArrowUp" })).toBe("previous");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "y" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "u" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "Enter" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "Enter", metaKey: true })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "o" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "m" })).toBe("ignore");
+    expect(resolveCoordinatorDecisionKeyAction({ ...base, key: "Escape" })).toBe("ignore");
+  });
 });

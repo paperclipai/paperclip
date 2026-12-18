@@ -14,8 +14,32 @@ interface ShortcutSection {
   shortcuts: ShortcutEntry[];
 }
 
-function buildSections(): ShortcutSection[] {
+function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
   const modKey = isMacPlatform() ? "⌘" : "Ctrl";
+  const decisionsShortcuts: ShortcutEntry[] = coordinatorDecisions
+    ? [
+        { keys: ["j"], label: "Move down" },
+        { keys: ["↓"], label: "Move down" },
+        { keys: ["k"], label: "Move up" },
+        { keys: ["↑"], label: "Move up" },
+        { keys: [modKey, "Enter"], label: "Run primary card action", combo: true },
+        { keys: ["Enter"], label: "Preview artifact or open decision" },
+        { keys: ["o"], label: "Open linked task" },
+        { keys: ["y"], label: "Archive selected card" },
+        { keys: ["u"], label: "Undo last archive" },
+        { keys: ["m"], label: "Open card actions menu" },
+        { keys: ["Esc"], label: "Clear selection" },
+        { keys: [modKey], label: "Hold to show button shortcut badges" },
+      ]
+    : [
+        { keys: ["j"], label: "Move down" },
+        { keys: ["↓"], label: "Move down" },
+        { keys: ["k"], label: "Move up" },
+        { keys: ["↑"], label: "Move up" },
+        { keys: ["Enter"], label: "Expand or collapse decision" },
+        { keys: ["x"], label: "Dismiss decision" },
+        { keys: ["y"], label: "Dismiss decision" },
+      ];
   return [
     {
       title: "Inbox",
@@ -43,20 +67,7 @@ function buildSections(): ShortcutSection[] {
     },
     {
       title: "Decisions",
-      shortcuts: [
-        { keys: ["j"], label: "Move down" },
-        { keys: ["↓"], label: "Move down" },
-        { keys: ["k"], label: "Move up" },
-        { keys: ["↑"], label: "Move up" },
-        { keys: [modKey, "Enter"], label: "Run primary card action", combo: true },
-        { keys: ["Enter"], label: "Preview artifact or open decision" },
-        { keys: ["o"], label: "Open linked task" },
-        { keys: ["y"], label: "Archive selected card" },
-        { keys: ["u"], label: "Undo last archive" },
-        { keys: ["m"], label: "Open card actions menu" },
-        { keys: ["Esc"], label: "Clear selection" },
-        { keys: [modKey], label: "Hold to show button shortcut badges" },
-      ],
+      shortcuts: decisionsShortcuts,
     },
     {
       title: "Global",
@@ -79,8 +90,12 @@ function KeyCap({ children }: { children: string }) {
   );
 }
 
-export function KeyboardShortcutsCheatsheetContent() {
-  const sections = buildSections();
+export function KeyboardShortcutsCheatsheetContent({
+  coordinatorDecisions = true,
+}: {
+  coordinatorDecisions?: boolean;
+} = {}) {
+  const sections = buildSections(coordinatorDecisions);
   return (
     <>
       <div className="max-h-(--sz-70vh) overflow-y-auto divide-y divide-border border-t border-border">
@@ -126,9 +141,11 @@ export function KeyboardShortcutsCheatsheetContent() {
 export function KeyboardShortcutsCheatsheet({
   open,
   onOpenChange,
+  coordinatorDecisions = true,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  coordinatorDecisions?: boolean;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -136,7 +153,7 @@ export function KeyboardShortcutsCheatsheet({
         <DialogHeader className="px-5 pt-5 pb-3">
           <DialogTitle className="text-base">Keyboard shortcuts</DialogTitle>
         </DialogHeader>
-        <KeyboardShortcutsCheatsheetContent />
+        <KeyboardShortcutsCheatsheetContent coordinatorDecisions={coordinatorDecisions} />
       </DialogContent>
     </Dialog>
   );

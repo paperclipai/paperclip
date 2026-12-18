@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
+import { KeyboardShortcutsCheatsheetContent } from "@/components/KeyboardShortcutsCheatsheet";
 import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -19,12 +20,17 @@ const fixture = vi.hoisted(() => ({
   setPanelVisible: vi.fn(),
   closeCalls: [] as Array<{ sourceKind: string; sourceId: string; mode: string }>,
   restoreCalls: [] as string[],
+  closeHandler: null as null | ((sourceId: string) => Promise<{ until: null }>),
+  restoreHandler: null as null | ((key: string) => Promise<object>),
 }));
 
 vi.mock("@/api/inboxDismissals", () => ({
   inboxDismissalsApi: {
     restore: vi.fn(async (_companyId: string, key: string) => {
       fixture.restoreCalls.push(key);
+      if (fixture.restoreHandler) {
+        return fixture.restoreHandler(key);
+      }
       return {};
     }),
     dismiss: vi.fn(async () => ({})),
@@ -71,6 +77,9 @@ vi.mock("@/api/attention", () => ({
     claim: vi.fn(async () => ({})),
     close: vi.fn(async (_companyId: string, sourceKind: string, sourceId: string, payload: { mode: string }) => {
       fixture.closeCalls.push({ sourceKind, sourceId, mode: payload.mode });
+      if (fixture.closeHandler) {
+        return fixture.closeHandler(sourceId);
+      }
       fixture.items = fixture.items.filter((item) => item.id !== sourceId);
       return { until: null };
     }),
@@ -127,7 +136,11 @@ vi.mock("@/components/AttentionInteractionResolver", () => ({
   ),
 }));
 
-function makeCard(id: string, minutesAgo: number, extra: { withArtifact?: boolean } = {}): AttentionItem {
+function makeCard(
+  id: string,
+  minutesAgo: number,
+  extra: { withArtifact?: boolean; audienceUserId?: string } = {},
+): AttentionItem {
   return {
     id,
     dismissalKey: `key:${id}`,
@@ -154,6 +167,44 @@ function makeCard(id: string, minutesAgo: number, extra: { withArtifact?: boolea
     project: null,
     originAgentName: null,
     activityAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+    audience: { kind: "user", userId: extra.audienceUserId ?? "reviewer", reason: "addressee" },
+  } as unknown as AttentionItem;
+}
+
+function makeRetryLimitCard(id: string, taskId: string, minutesAgo: number): AttentionItem {
+  return {
+    id,
+    dismissalKey: `key:${id}`,
+    changeFingerprint: `fp:${id}`,
+    sourceKind: "failed_run",
+    inlineResolvable: false,
+    closeModes: ["archive"],
+    subject: {
+      id,
+      kind: "run",
+      title: `Limit ${id}`,
+      href: `/PAP/issues/${taskId}`,
+      metadata: {},
+    },
+    relatedIssue: {
+      id: taskId,
+      identifier: taskId,
+      title: `Task ${taskId}`,
+      href: `/PAP/issues/${taskId}`,
+    },
+    providerLimit: {
+      grouping: "retry_chain",
+      state: "scheduled",
+      attempts: 1,
+      resetAt: null,
+      retryAt: null,
+      agentId: "agent-cos",
+      agentName: "Chief of Staff",
+      runId: `run-${id}`,
+    },
+    project: null,
+    originAgentName: "Chief of Staff",
+    activityAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
     audience: { kind: "user", userId: "reviewer", reason: "addressee" },
   } as unknown as AttentionItem;
 }
@@ -161,12 +212,21 @@ function makeCard(id: string, minutesAgo: number, extra: { withArtifact?: boolea
 let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient | null = null;
+let currentPath = "/PAP/decisions";
+
+function LocationProbe() {
+  currentPath = useLocation().pathname;
+  return null;
+}
 
 beforeEach(() => {
   fixture.items = [makeCard("1", 1, { withArtifact: true }), makeCard("2", 2), makeCard("3", 3)];
   fixture.primaryClicks = [];
   fixture.closeCalls = [];
   fixture.restoreCalls = [];
+  fixture.closeHandler = null;
+  fixture.restoreHandler = null;
+  currentPath = "/PAP/decisions";
   fixture.navigate.mockReset();
   fixture.openPanel.mockReset();
   fixture.closePanel.mockReset();
@@ -198,6 +258,7 @@ async function renderPage() {
       <QueryClientProvider client={client!}>
         <MemoryRouter initialEntries={["/PAP/decisions"]}>
           <CoordinatorNeedsYou />
+          <LocationProbe />
         </MemoryRouter>
       </QueryClientProvider>,
     );
@@ -330,12 +391,144 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
     expect(fixture.openPanel).toHaveBeenCalled();
 
     dispatchKey("o");
-    expect(fixture.navigate).toHaveBeenCalledWith("/PAP/issues/PAP-1");
+    expect(currentPath).toBe("/PAP/issues/PAP-1");
 
     // Card 2 has no artifact; Enter navigates to the task
     dispatchKey("j");
     expect(selectedCardId()).toBe("2");
     dispatchKey("Enter");
-    expect(fixture.navigate).toHaveBeenCalledWith("/PAP/issues/PAP-2");
+    expect(currentPath).toBe("/PAP/issues/PAP-2");
+  });
+
+  it("does not allow u to race an in-flight archive and preserves undo if restore fails", async () => {
+    let resolveClose!: () => void;
+    fixture.closeHandler = (sourceId: string) =>
+      new Promise<{ until: null }>((resolve) => {
+        resolveClose = () => {
+          fixture.items = fixture.items.filter((item) => item.id !== sourceId);
+          resolve({ until: null });
+        };
+      });
+    let failRestore = true;
+    fixture.restoreHandler = async () => {
+      if (failRestore) {
+        failRestore = false;
+        throw new Error("temporary failure");
+      }
+      return {};
+    };
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Start archive; while still in flight, pressing u must NOT call restore
+    dispatchKey("y");
+    dispatchKey("u");
+    await flush();
+    expect(fixture.closeCalls).toHaveLength(1);
+    expect(fixture.restoreCalls).toEqual([]);
+
+    // Once archive succeeds, u becomes available; a failed restore preserves undo for retry
+    resolveClose();
+    await flush();
+    await flush();
+
+    dispatchKey("u");
+    await flush();
+    expect(fixture.restoreCalls).toEqual(["key:1"]);
+
+    // Retry u succeeds
+    dispatchKey("u");
+    await flush();
+    expect(fixture.restoreCalls).toEqual(["key:1", "key:1"]);
+  });
+
+  it("skips cards hidden inside a collapsed usage-limit details group until expanded", async () => {
+    fixture.items = [
+      makeCard("1", 1),
+      makeRetryLimitCard("lim-1", "PAP-10", 2),
+      makeRetryLimitCard("lim-2", "PAP-11", 3),
+      makeCard("2", 4),
+    ];
+    await renderPage();
+
+    // Closed <details> hides lim-1 and lim-2 from keyboard selection
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("2");
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Expanding the <details> makes the grouped problem cards navigable after Decisions
+    const details = container.querySelector<HTMLDetailsElement>("details")!;
+    act(() => {
+      details.open = true;
+    });
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("2");
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("lim-1");
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("lim-2");
+  });
+
+  it("moves DOM focus to the selected card on j/k so Enter never activates a button on the previous card", async () => {
+    await renderPage();
+    const card1Approve = container.querySelector<HTMLButtonElement>('[data-attention-card="1"] [data-variant="default"]')!;
+    card1Approve.focus();
+    expect(document.activeElement).toBe(card1Approve);
+
+    // Select card 1, then move to card 2; focus must move off card 1's button onto card 2
+    dispatchKey("j", {}, card1Approve);
+    dispatchKey("j", {}, document.activeElement ?? window);
+    expect(selectedCardId()).toBe("2");
+    const card2 = container.querySelector<HTMLElement>('[data-attention-card="2"]')!;
+    expect(document.activeElement).toBe(card2);
+
+    // Pressing Enter acts on card 2 (navigating to PAP-2), NOT card 1's Approve button
+    dispatchKey("Enter", {}, document.activeElement ?? window);
+    expect(fixture.primaryClicks).toEqual([]);
+    expect(currentPath).toBe("/PAP/issues/PAP-2");
+  });
+
+  it("ignores held-key repeat events for actionable shortcuts while allowing j/k navigation", async () => {
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    dispatchKey("y", { repeat: true });
+    dispatchKey("Enter", { repeat: true });
+    dispatchKey("Enter", { metaKey: true, repeat: true });
+    expect(fixture.closeCalls).toEqual([]);
+    expect(fixture.openPanel).not.toHaveBeenCalled();
+    expect(fixture.primaryClicks).toEqual([]);
+
+    dispatchKey("j", { repeat: true });
+    expect(selectedCardId()).toBe("2");
+  });
+
+  it("honors AttentionForOtherGate when Cmd+Enter triggers a card addressed to another user", async () => {
+    fixture.items = [makeCard("1", 1, { audienceUserId: "other-user" })];
+    await renderPage();
+
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    dispatchKey("Enter", { metaKey: true });
+    expect(fixture.primaryClicks).toEqual([]);
+    expect(container.querySelector("[data-attention-for-other-prompt]")).not.toBeNull();
+  });
+
+  it("shows classic Decisions shortcuts (including x) when coordinator layout is disabled", async () => {
+    await act(async () => {
+      root.render(<KeyboardShortcutsCheatsheetContent coordinatorDecisions={false} />);
+    });
+    const text = container.textContent ?? "";
+    expect(text).toContain("Dismiss decision");
+    expect(text).toContain("Expand or collapse decision");
+    expect(text).not.toContain("Undo last archive");
+    expect(text).not.toContain("Open card actions menu");
   });
 });
