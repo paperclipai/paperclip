@@ -5044,4 +5044,232 @@ describe("OpenCodeServerDriver", () => {
       await session.close({ reason: "test complete" });
     }
   });
+
+  it("rebinds a resumed child session to the new parent turn while keeping prior-turn child messages tied to their original turn", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-child-resume-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-child-resume-workspace-"));
+    roots.push(root, workspace);
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    let streamOpened!: () => void;
+    const opened = new Promise<void>(resolve => { streamOpened = resolve; });
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/deepseek/deepseek-v4-flash-0731",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+      fetch: async (input, init) => String(input).endsWith("/event")
+        ? new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; streamOpened(); } }), { headers: { "Content-Type": "text/event-stream" } })
+        : fetch(input, init),
+    });
+    const session = await driver.openSession({
+      runId: "child-resume",
+      normalizedSessionId: "child-resume",
+      workingDirectory: workspace,
+    });
+    try {
+      const parentSessionId = session.ids().providerSessionId;
+      const childSessionId = "ses_child_reused";
+      const send = (value: unknown) => {
+        stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`));
+      };
+
+      // Turn 1: parent spawns child session and runs a child tool + usage.
+      const turn1EventsPromise = collectTurnEvents(session.events());
+      const turn1 = await session.startTurn({ message: { role: "user", text: "first turn" } });
+      await opened;
+      send({ type: "message.updated", properties: { info: { id: "msg_parent_t1", role: "assistant", sessionID: parentSessionId } } });
+      send({ type: "session.created", properties: { info: { id: childSessionId, parentID: parentSessionId } } });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_task_t1",
+            messageID: "msg_parent_t1",
+            sessionID: parentSessionId,
+            type: "tool",
+            tool: "task",
+            state: {
+              status: "running",
+              input: { description: "First delegation", subagent_type: "explore" },
+              metadata: { sessionId: childSessionId },
+            },
+          },
+        },
+      });
+      send({
+        type: "message.updated",
+        properties: {
+          info: {
+            id: "msg_child_t1",
+            role: "assistant",
+            sessionID: childSessionId,
+            tokens: { input: 1000, output: 200 },
+            cost: 0.01,
+          },
+        },
+      });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_child_tool_t1",
+            messageID: "msg_child_t1",
+            sessionID: childSessionId,
+            type: "tool",
+            tool: "read",
+            state: { status: "completed", output: "turn1" },
+          },
+        },
+      });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_task_t1",
+            messageID: "msg_parent_t1",
+            sessionID: parentSessionId,
+            type: "tool",
+            tool: "task",
+            state: { status: "completed", metadata: { sessionId: childSessionId }, output: "done t1" },
+          },
+        },
+      });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_parent_t1_final",
+            messageID: "msg_parent_t1",
+            sessionID: parentSessionId,
+            type: "text",
+            text: "Turn 1 complete.",
+            time: { start: 1, end: 2 },
+          },
+        },
+      });
+      send({ type: "session.idle", properties: { sessionID: parentSessionId } });
+      const turn1Events = await turn1EventsPromise;
+      expect(turn1Events.at(-1)?.eventType).toBe("turn.completed");
+
+      // Turn 2: parent resumes the SAME child session under a new task part.
+      const turn2EventsPromise = collectTurnEvents(session.events());
+      const turn2 = await session.startTurn({ message: { role: "user", text: "second turn" } });
+      send({ type: "message.updated", properties: { info: { id: "msg_parent_t2", role: "assistant", sessionID: parentSessionId } } });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_task_t2",
+            messageID: "msg_parent_t2",
+            sessionID: parentSessionId,
+            type: "tool",
+            tool: "task",
+            state: {
+              status: "running",
+              input: { description: "Resumed delegation", subagent_type: "explore" },
+              metadata: { sessionId: childSessionId },
+            },
+          },
+        },
+      });
+      // A late straggling frame from Turn 1's child message must stay tied to Turn 1 and be dropped.
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_child_tool_t1_late",
+            messageID: "msg_child_t1",
+            sessionID: childSessionId,
+            type: "tool",
+            tool: "bash",
+            state: { status: "completed", output: "late straggler" },
+          },
+        },
+      });
+      // New child message on Turn 2 must emit tools and usage under Turn 2 and prt_task_t2.
+      send({
+        type: "message.updated",
+        properties: {
+          info: {
+            id: "msg_child_t2",
+            role: "assistant",
+            sessionID: childSessionId,
+            providerID: "opencode",
+            modelID: "big-pickle",
+            tokens: { input: 2200, output: 450 },
+            cost: 0.025,
+          },
+        },
+      });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_child_tool_t2",
+            messageID: "msg_child_t2",
+            sessionID: childSessionId,
+            type: "tool",
+            tool: "grep",
+            state: { status: "completed", output: "matched" },
+          },
+        },
+      });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_task_t2",
+            messageID: "msg_parent_t2",
+            sessionID: parentSessionId,
+            type: "tool",
+            tool: "task",
+            state: { status: "completed", metadata: { sessionId: childSessionId }, output: "done t2" },
+          },
+        },
+      });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_parent_t2_final",
+            messageID: "msg_parent_t2",
+            sessionID: parentSessionId,
+            type: "text",
+            text: "Turn 2 complete.",
+            time: { start: 3, end: 4 },
+          },
+        },
+      });
+      send({ type: "session.idle", properties: { sessionID: parentSessionId } });
+      const turn2Events = await turn2EventsPromise;
+      expect(turn2Events.at(-1)?.eventType).toBe("turn.completed");
+
+      const turn2ChildTool = turn2Events.find(
+        event => event.eventType === "tool.execution.completed" && event.payload.executionId === "prt_child_tool_t2",
+      );
+      expect(turn2ChildTool).toMatchObject({
+        turnId: turn2.turnId,
+        payload: { executionId: "prt_child_tool_t2", parentItemId: "prt_task_t2" },
+      });
+
+      const turn2ChildUsage = turn2Events.find(
+        event => event.eventType === "item.completed" && event.payload.kind === "usage" && event.payload.usageMessageId === "msg_child_t2",
+      );
+      expect(turn2ChildUsage).toMatchObject({
+        turnId: turn2.turnId,
+        payload: {
+          usageMessageId: "msg_child_t2",
+          usage: { input: 2200, output: 450, costUsd: 0.025, model: "opencode/big-pickle" },
+        },
+      });
+
+      expect(
+        turn2Events.some(event => event.payload.executionId === "prt_child_tool_t1_late"),
+      ).toBe(false);
+      expect(turn1.turnId).not.toBe(turn2.turnId);
+    } finally {
+      await session.close({ reason: "test complete" });
+    }
+  });
 });
