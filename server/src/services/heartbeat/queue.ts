@@ -65,6 +65,10 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "../onboarding-chat-prompt.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import {
+  findPendingPluginTaskLeaseCleanup,
+  PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE,
+} from "../plugin-runner-task-cleanup-pending-error.js";
 import { nativeManualAdmissionHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
@@ -1559,6 +1563,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         hadPredecessorExecutionRun = true;
         const [previous] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
           issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
+          errorCode: heartbeatRuns.errorCode,
           supersededByFreshContinuation: sql<boolean>`${heartbeatRuns.resultJson} ? 'freshContinuationSupersededAt'`,
           contextIssueId: sql<unknown>`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`,
         })
@@ -1579,6 +1584,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // new isolated workspace), so its cleanup continues without holding it.
         if (!previous?.supersededByFreshContinuation && await hasPendingRunCleanup(tx, run.companyId, previousRunId)) {
           return declined("predecessor_cleanup_pending", previousRunId);
+        }
+        if (
+          !previous?.supersededByFreshContinuation &&
+          previous?.errorCode === PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE &&
+          issueId
+        ) {
+          const pendingPluginCleanup = await findPendingPluginTaskLeaseCleanup(tx, run.companyId, issueId, run.agentId);
+          if (pendingPluginCleanup) {
+            return declined("predecessor_cleanup_pending", pendingPluginCleanup.heartbeatRunId ?? previousRunId);
+          }
         }
       }
       return { ownsIssue, blocked: false };

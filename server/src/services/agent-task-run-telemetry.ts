@@ -73,6 +73,7 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "native_execution_ownership_unverified",
   "lease_released_before_terminal",
   "plugin_worker_unavailable",
+  "plugin_runner_task_cleanup_pending",
   "workspace_storage_pending",
   "workspace_storage_incomplete",
   "workspace_runtime_updating",

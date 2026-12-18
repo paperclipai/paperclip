@@ -32,6 +32,7 @@ import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL, RemoteWorkspaceOperationError, Remo
 import { EnvironmentRunError, environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
+import { PluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
 import { ReviewedChatBindingDeniedError, ReviewedChatBindingNotReadyError } from "../reviewed-chat-binding-diagnostics.js";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginEnvironmentTaskError, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
@@ -2708,6 +2709,28 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "plugin_worker_unavailable",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+  });
+
+  it.each(["fresh", "started"] as const)("routes a %s plugin task cleanup-pending lease failure through bounded bootstrap recovery only before dispatch", async scenario => {
+    const f = await fixture();
+    const cleanupErr = new PluginRunnerTaskCleanupPendingError({
+      message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+      cleanupDiagnostic: { stage: "complete", terminationConfirmed: true, reason: "credential_writeback_failed" },
+      pluginTaskError: { operation: "complete" },
+    });
+    const wrapped = new EnvironmentRunError("lease_acquire_failed",
+      `Failed to acquire lease for environment "Paperclip Sandbox" (plugin): ${cleanupErr.message}`, { cause: cleanupErr });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+    await f.completion.failRunSetup(f.setup(wrapped, scenario === "started"));
+    expect(await read(f.run.id)).toMatchObject({
+      status: "failed",
+      errorCode: scenario === "fresh" ? "plugin_runner_task_cleanup_pending" : "setup_failed",
+    });
+    if (scenario === "fresh") {
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    } else {
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    }
   });
 
   it.each(["retried", "exhausted", "refused", "started", "in progress"] as const)("names a %s saved workspace restore failure and leaves recovery", async scenario => {
