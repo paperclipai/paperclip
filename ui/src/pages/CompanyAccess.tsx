@@ -8,10 +8,10 @@ import {
 } from "@paperclipai/shared";
 import { Shield, ShieldCheck, Trash2, UserPlus } from "lucide-react";
 import { accessApi, type CompanyMember } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { cloudApi } from "@/api/cloud";
 import { issuesApi } from "@/api/issues";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -36,6 +36,7 @@ import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
 
@@ -138,10 +139,12 @@ export function CompanyAccess() {
     refetchOnWindowFocus: false,
   });
   const membersView = useQueryView(membersQuery);
+  usePageContentReady(!selectedCompanyId || isQueryViewSettled(membersView.kind), null, {
+    enabled: Boolean(selectedCompanyId),
+  });
 
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
   });
 
@@ -678,6 +681,9 @@ export function CompanyAccessLegacyRoute() {
   }, [setBreadcrumbs]);
 
   const permissionsSlot = slots.find((slot) => slot.routePath === "permissions");
+  usePageContentReady(!selectedCompanyId || !isLoading, null, {
+    enabled: Boolean(selectedCompanyId) && !permissionsSlot,
+  });
   if (permissionsSlot) {
     return <Navigate to="/company/settings/permissions" replace />;
   }

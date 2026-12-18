@@ -1,0 +1,378 @@
+// @vitest-environment jsdom
+import type { ReactNode } from "react";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getConnectableAppDefinition } from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { Browse } from "./apps/Browse";
+import { CompanyAccess, CompanyAccessLegacyRoute } from "./CompanyAccess";
+import { CompanyConnections } from "./CompanyConnections";
+import { DecisionQueuePage } from "./DecisionQueuePage";
+
+const state = vi.hoisted(() => ({
+  companyId: "company-1" as string | null,
+  queueKey: undefined as string | undefined,
+  api: {
+    gallery: vi.fn(),
+    applications: vi.fn(),
+    connections: vi.fn(),
+    chatEndpoints: vi.fn(),
+    userDirectory: vi.fn(),
+    agents: vi.fn(),
+    members: vi.fn(),
+    joinRequests: vi.fn(),
+    decisionModel: vi.fn(),
+    promptInjection: vi.fn(),
+    fastResponse: vi.fn(),
+    experimental: vi.fn(),
+    attention: vi.fn(),
+    queues: vi.fn(),
+    session: vi.fn(),
+  },
+  pluginSlots: vi.fn(),
+  ready: vi.fn(),
+}));
+
+vi.mock("@/hooks/usePageContentReady", () => ({
+  usePageContentReady: (ready: boolean, paintedAt?: number | null, options?: { enabled?: boolean }) =>
+    state.ready(ready, paintedAt, options),
+}));
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: state.companyId,
+    selectedCompany: state.companyId ? { id: state.companyId, name: "Acme", issuePrefix: "APP" } : null,
+  }),
+}));
+vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
+vi.mock("@/context/ToastContext", () => ({
+  useToast: () => ({ pushToast: vi.fn() }),
+  useToastActions: () => ({ pushToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn() }),
+}));
+vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
+vi.mock("@/lib/router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/router")>();
+  return {
+    ...actual,
+    useParams: (...args: Parameters<typeof actual.useParams>) => {
+      const params = actual.useParams(...args);
+      return state.queueKey === undefined ? params : { ...params, key: state.queueKey };
+    },
+  };
+});
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: (...args: unknown[]) => state.pluginSlots(...args),
+  PluginSlotMount: () => null,
+}));
+vi.mock("@/hooks/useCloudInstance", () => ({ useCloudInstance: () => null }));
+vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>();
+  return { ...actual, useChatConnectorsEnabled: () => ({ enabled: true }) };
+});
+vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({ useMemoryConnectorsEnabled: () => ({ enabled: false }) }));
+vi.mock("@/hooks/useConnectorAvailability", () => ({ useConnectorAvailability: () => ({ enabled: () => true }) }));
+vi.mock("@/hooks/useTailscaleConnections", () => ({
+  useTailscaleConnections: () => ({ canManage: false, data: [] }),
+}));
+vi.mock("@/hooks/useInboxBadge", () => ({ useInboxDismissals: () => ({ dismiss: vi.fn(), snooze: vi.fn() }) }));
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user-1", settled: true }) }));
+vi.mock("@/pages/apps/AssistantConnection", () => ({
+  AssistantConnectionTile: () => null,
+  useAssistantConnections: () => ({ loaded: true, rows: [] }),
+}));
+vi.mock("@/api/tools", () => ({
+  toolsApi: {
+    listGallery: (...args: unknown[]) => state.api.gallery(...args),
+    listApplications: (...args: unknown[]) => state.api.applications(...args),
+    listConnections: (...args: unknown[]) => state.api.connections(...args),
+    listAggregatorApps: vi.fn(),
+    syncAggregatorApps: vi.fn(),
+  },
+}));
+vi.mock("@/api/chatEndpoints", () => ({ chatEndpointsApi: { list: (...args: unknown[]) => state.api.chatEndpoints(...args) } }));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: (...args: unknown[]) => state.api.agents(...args) } }));
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: (...args: unknown[]) => state.api.userDirectory(...args),
+    listMembers: (...args: unknown[]) => state.api.members(...args),
+    listJoinRequests: (...args: unknown[]) => state.api.joinRequests(...args),
+    listInvites: vi.fn(async () => []),
+  },
+}));
+vi.mock("@/api/mcpSkills", () => ({ mcpSkillsApi: { list: vi.fn(async () => []) } }));
+vi.mock("@/api/companySkills", () => ({
+  companySkillsApi: { catalogList: vi.fn(async () => []), list: vi.fn(async () => []), installCatalog: vi.fn() },
+}));
+vi.mock("@/api/cloud", () => ({ cloudApi: { listStacks: vi.fn(async () => ({ stacks: [] })) } }));
+vi.mock("@/api/issues", () => ({ issuesApi: { list: vi.fn(async () => []) } }));
+vi.mock("@/api/decision-models", () => ({
+  decisionModelsApi: { settings: (...args: unknown[]) => state.api.decisionModel(...args), update: vi.fn(), test: vi.fn() },
+}));
+vi.mock("@/api/prompt-injection-prevention", () => ({
+  promptInjectionPreventionApi: {
+    settings: (...args: unknown[]) => state.api.promptInjection(...args),
+    models: vi.fn(),
+    update: vi.fn(),
+    test: vi.fn(),
+  },
+}));
+vi.mock("@/api/fast-responses", () => ({
+  fastResponsesApi: { settings: (...args: unknown[]) => state.api.fastResponse(...args) },
+}));
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: { getExperimental: () => state.api.experimental() },
+}));
+vi.mock("@/api/attention", () => ({ attentionApi: { list: (...args: unknown[]) => state.api.attention(...args) } }));
+vi.mock("@/api/decisionQueues", () => ({
+  decisionQueuesApi: { list: (...args: unknown[]) => state.api.queues(...args), update: vi.fn(), removeItem: vi.fn() },
+}));
+vi.mock("@/api/auth", () => ({ authApi: { getSession: () => state.api.session() } }));
+vi.mock("@/components/DecisionQueueRail", () => ({ DecisionQueueRail: () => null }));
+vi.mock("@/components/DecisionsToolbar", () => ({ DecisionsToolbar: () => null }));
+vi.mock("@/components/DecisionDateChips", () => ({ DecisionDateChips: () => null }));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function deferred<T = unknown>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function pending() {
+  return deferred().promise;
+}
+
+describe("settings and apps page content readiness", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let queryClient: QueryClient;
+
+  const gate = () => ({
+    ready: state.ready.mock.calls.at(-1)?.[0] as boolean,
+    options: state.ready.mock.calls.at(-1)?.[2] as { enabled?: boolean },
+  });
+
+  async function render(element: ReactNode, path = "/APP/page") {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={[path]}>
+              <Routes>
+                <Route path="/:companyPrefix/apps/plugin/:pluginKey" element={element} />
+                <Route path="*" element={element} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+  }
+
+  beforeEach(() => {
+    state.companyId = "company-1";
+    state.queueKey = undefined;
+    for (const mock of [...Object.values(state.api), state.pluginSlots, state.ready]) mock.mockReset();
+    state.pluginSlots.mockReturnValue({ slots: [], isLoading: false, errorMessage: null });
+    state.api.gallery.mockReturnValue(pending());
+    state.api.applications.mockReturnValue(pending());
+    state.api.connections.mockReturnValue(pending());
+    state.api.chatEndpoints.mockReturnValue(pending());
+    state.api.userDirectory.mockReturnValue(pending());
+    state.api.agents.mockReturnValue(pending());
+    state.api.members.mockReturnValue(pending());
+    state.api.joinRequests.mockReturnValue(pending());
+    state.api.decisionModel.mockReturnValue(pending());
+    state.api.promptInjection.mockReturnValue(pending());
+    state.api.fastResponse.mockReturnValue(pending());
+    state.api.experimental.mockReturnValue(pending());
+    state.api.attention.mockReturnValue(pending());
+    state.api.queues.mockReturnValue(pending());
+    state.api.session.mockResolvedValue({ user: { id: "user-1" } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    queryClient.clear();
+  });
+
+  describe("Browse", () => {
+    const slack = () => getConnectableAppDefinition("slack");
+
+    it("waits for the gallery and ignores pending account queries", async () => {
+      const gallery = deferred();
+      state.api.gallery.mockReturnValue(gallery.promise);
+      await render(<Browse />, "/APP/apps");
+      expect(container.querySelector('[aria-label="Loading connectors"]')).not.toBeNull();
+      expect(gate()).toEqual({ ready: false, options: { enabled: true } });
+
+      await act(async () => gallery.resolve({ apps: [slack()] }));
+      await vi.waitFor(() => {
+        expect(container.querySelector('[aria-label="Loading connectors"]')).toBeNull();
+        expect(gate().ready).toBe(true);
+      });
+    });
+
+    it("is ready on a plugin page once the gallery supplies its row", async () => {
+      const gallery = deferred();
+      state.api.gallery.mockReturnValue(gallery.promise);
+      await render(<Browse />, "/APP/apps/plugin/gallery:slack");
+      expect(gate().ready).toBe(false);
+
+      await act(async () => gallery.resolve({ apps: [slack()] }));
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("Slack");
+        expect(gate().ready).toBe(true);
+      });
+    });
+
+    it("is ready when the gallery fails and renders the error", async () => {
+      state.api.gallery.mockRejectedValue(new ApiError("Gallery failed", 500, null));
+      await render(<Browse />, "/APP/apps");
+      await vi.waitFor(() => {
+        expect(container.querySelector('[aria-label="Loading connectors"]')).toBeNull();
+        expect(container.textContent).toContain("load every connector");
+        expect(gate()).toEqual({ ready: true, options: { enabled: true } });
+      });
+    });
+
+    it("disables the gate without a company", async () => {
+      state.companyId = null;
+      await render(<Browse />, "/APP/apps");
+      expect(container.textContent).toContain("Select an organization to manage connectors.");
+      expect(gate()).toEqual({ ready: true, options: { enabled: false } });
+    });
+  });
+
+  describe("CompanyConnections", () => {
+    it("settles on the decision model section, not on slower settings queries", async () => {
+      const decisionModel = deferred();
+      state.api.decisionModel.mockReturnValue(decisionModel.promise);
+      await render(<CompanyConnections />);
+      expect(gate()).toEqual({ ready: false, options: { enabled: true } });
+
+      await act(async () =>
+        decisionModel.resolve({
+          canManage: true,
+          settings: { companyId: "company-1", enabled: false, connectionId: null, grantId: null, allowBackground: false },
+          choices: [],
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("Decision model");
+        expect(gate().ready).toBe(true);
+      });
+    });
+
+    it("is ready when the decision model fails and renders the error", async () => {
+      state.api.decisionModel.mockRejectedValue(new ApiError("Unavailable", 500, null));
+      await render(<CompanyConnections />);
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("load decision settings");
+        expect(gate()).toEqual({ ready: true, options: { enabled: true } });
+      });
+    });
+
+    it("disables the gate without a company", async () => {
+      state.companyId = null;
+      await render(<CompanyConnections />);
+      expect(container.textContent).toContain("No organization selected.");
+      expect(gate()).toEqual({ ready: true, options: { enabled: false } });
+    });
+  });
+
+  describe("CompanyAccess", () => {
+    it("settles on members, not on agents or join requests", async () => {
+      const members = deferred();
+      state.api.members.mockReturnValue(members.promise);
+      await render(<CompanyAccess />);
+      expect(container.textContent).toContain("Loading organization access");
+      expect(gate()).toEqual({ ready: false, options: { enabled: true } });
+
+      await act(async () =>
+        members.resolve({ members: [], access: { currentUserRole: "owner", canApproveJoinRequests: true } }),
+      );
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("Organization Members");
+        expect(gate().ready).toBe(true);
+      });
+    });
+
+    it("is ready when members are forbidden and renders the message", async () => {
+      state.api.members.mockRejectedValue(new ApiError("Forbidden", 403, null));
+      await render(<CompanyAccess />);
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("You do not have permission to manage organization members.");
+        expect(gate()).toEqual({ ready: true, options: { enabled: true } });
+      });
+    });
+
+    it("disables the gate without a company", async () => {
+      state.companyId = null;
+      await render(<CompanyAccess />);
+      expect(container.textContent).toContain("Select an organization to manage access.");
+      expect(gate()).toEqual({ ready: true, options: { enabled: false } });
+    });
+
+    it("gates the legacy route on plugin slots and yields once it redirects", async () => {
+      state.pluginSlots.mockReturnValue({ slots: [], isLoading: true, errorMessage: null });
+      await render(<CompanyAccessLegacyRoute />);
+      expect(gate()).toEqual({ ready: false, options: { enabled: true } });
+
+      state.pluginSlots.mockReturnValue({ slots: [{ id: "slot", routePath: "permissions" }], isLoading: false, errorMessage: null });
+      await render(<CompanyAccessLegacyRoute />);
+      expect(gate().options).toEqual({ enabled: false });
+    });
+  });
+
+  describe("DecisionQueuePage", () => {
+    beforeEach(() => {
+      state.queueKey = "approvals";
+    });
+
+    it("settles on the queue feed, not on queues, agents or the session", async () => {
+      const feed = deferred();
+      state.api.attention.mockReturnValue(feed.promise);
+      await render(<DecisionQueuePage />);
+      expect(gate()).toEqual({ ready: false, options: { enabled: true } });
+
+      await act(async () => feed.resolve({ items: [], generatedAt: "2026-08-01T10:00:00Z" }));
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("This queue is empty.");
+        expect(gate().ready).toBe(true);
+      });
+    });
+
+    it("is ready when the feed fails and renders the error", async () => {
+      state.api.attention.mockRejectedValue(new ApiError("Queue failed", 500, null));
+      await render(<DecisionQueuePage />);
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("load this queue");
+        expect(gate()).toEqual({ ready: true, options: { enabled: true } });
+      });
+    });
+
+    it("disables the gate without a company or a queue key", async () => {
+      state.companyId = null;
+      await render(<DecisionQueuePage />);
+      expect(gate()).toEqual({ ready: true, options: { enabled: false } });
+
+      state.companyId = "company-1";
+      state.queueKey = "";
+      await render(<DecisionQueuePage />);
+      expect(gate()).toEqual({ ready: true, options: { enabled: false } });
+    });
+  });
+});
