@@ -39,6 +39,7 @@ type IssueDetailLocationState = {
   issueDetailSource?: IssueDetailSource;
   issueDetailInboxQuickArchiveArmed?: boolean;
   issueDetailHeaderSeed?: IssueDetailHeaderSeed;
+  focusTaskTranscriptOnOpen?: boolean;
 };
 
 const ISSUE_DETAIL_SOURCE_QUERY_PARAM = "from";
@@ -165,11 +166,18 @@ export function createIssueDetailLocationState(
   label: string,
   href: string,
   source?: IssueDetailSource,
+  options?: { focusTaskTranscriptOnOpen?: boolean },
 ): IssueDetailLocationState {
   return {
     issueDetailBreadcrumb: { label, href },
     issueDetailSource: source,
+    ...(options?.focusTaskTranscriptOnOpen ? { focusTaskTranscriptOnOpen: true } : {}),
   };
+}
+
+export function readTaskTranscriptEntryFocus(state: unknown): boolean {
+  return typeof state === "object" && state !== null
+    && (state as IssueDetailLocationState).focusTaskTranscriptOnOpen === true;
 }
 
 export function armIssueDetailInboxQuickArchive(state: unknown): IssueDetailLocationState {

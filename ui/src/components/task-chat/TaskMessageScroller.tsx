@@ -5,6 +5,7 @@ import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
 import { parseCssTimeMs } from "./motion-tokens";
 import { taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
+import { focusTaskListEntry } from "./task-list-entry-focus";
 
 const PIN_THRESHOLD_PX = 48;
 const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
@@ -339,11 +340,18 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     reconcileContent();
   }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
 
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (taskTranscript && el && el.clientHeight > 0 && navigation.ready && navigation.listEntryPath
+      && focusTaskListEntry(navigation.listEntryPath, el)) el.dataset.taskEntryFocused = "true";
+  }, [contentKey, navigation.key, navigation.listEntryPath, navigation.ready, taskTranscript]);
+
   return (
     <div className="relative min-h-0 flex-1">
       <div
         ref={ref}
         onScroll={handleScroll}
+        onBlur={taskTranscript ? event => { delete event.currentTarget.dataset.taskEntryFocused; } : undefined}
         onPointerDown={() => { pendingHashTarget.current = null; }}
         tabIndex={taskTranscript || scrollingHistory ? 0 : undefined}
         role={taskTranscript || scrollingHistory ? "region" : undefined}
@@ -389,7 +397,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         // placing the scrollbar against the properties-panel boundary.
         className={cn(
           "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto",
-          taskTranscript && "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
+          taskTranscript && "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring data-[task-entry-focused=true]:outline-2 data-[task-entry-focused=true]:-outline-offset-2 data-[task-entry-focused=true]:outline-ring",
           streamlined
             ? "-right-4 overflow-x-hidden pr-4 md:-right-6 md:pr-6"
             : "right-0",

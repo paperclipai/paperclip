@@ -3,6 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
+import { requestTaskListEntryFocus } from "./task-list-entry-focus";
+import { TaskChatScrollNavigation, TaskChatScrollReady } from "./scroll-navigation";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -20,19 +22,28 @@ describe("task transcript focus", () => {
 
   afterEach(() => {
     window.getSelection()?.removeAllRanges();
+    window.dispatchEvent(new Event("pagehide"));
     act(() => root.unmount());
     container.remove();
     vi.restoreAllMocks();
   });
 
-  function render(taskTranscript: boolean, scrollingHistory?: ScrollingHistory) {
+  function render(
+    taskTranscript: boolean,
+    scrollingHistory?: ScrollingHistory,
+    entry?: { pathname: string; ready: boolean },
+  ) {
     act(() => root.render(
       <>
-        <TaskMessageScroller contentKey="fixture" taskTranscript={taskTranscript} scrollingHistory={scrollingHistory}>
-          <p>Saved findings</p>
-          <a href="#report">Open report</a>
-          <button type="button" onClick={onReview}><svg aria-hidden="true"><path /></svg>Review</button>
-        </TaskMessageScroller>
+        <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: "", restore: false, listEntryPath: entry.pathname } : null}>
+          <TaskChatScrollReady.Provider value={entry?.ready ?? true}>
+            <TaskMessageScroller contentKey="fixture" taskTranscript={taskTranscript} scrollingHistory={scrollingHistory}>
+              <p>Saved findings</p>
+              <a href="#report">Open report</a>
+              <button type="button" onClick={onReview}><svg aria-hidden="true"><path /></svg>Review</button>
+            </TaskMessageScroller>
+          </TaskChatScrollReady.Provider>
+        </TaskChatScrollNavigation.Provider>
         <textarea aria-label="Message" />
       </>,
     ));
@@ -88,6 +99,65 @@ describe("task transcript focus", () => {
     click(composer);
     expect(document.activeElement).toBe(composer);
     expect(focus).not.toHaveBeenCalled();
+  });
+
+  function openTaskFromList(pathname: string, modified = false) {
+    const link = document.createElement("a");
+    link.href = pathname;
+    container.append(link);
+    requestTaskListEntryFocus({
+      currentTarget: link, defaultPrevented: false, button: 0,
+      altKey: false, ctrlKey: false, metaKey: modified, shiftKey: false,
+    });
+  }
+
+  it("focuses the matching Task transcript once on reveal without moving its scroll position", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
+    const pathname = "/PAP/issues/PAP-7";
+    openTaskFromList(pathname);
+    const scroller = render(true, undefined, { pathname, ready: false });
+    expect(document.activeElement).not.toBe(scroller);
+    const focus = vi.spyOn(scroller, "focus");
+    render(true, undefined, { pathname, ready: true });
+    expect(document.activeElement).toBe(scroller);
+    expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    expect(scroller.dataset.taskEntryFocused).toBe("true");
+    const input = container.querySelector("textarea")!;
+    input.focus();
+    expect(scroller.dataset.taskEntryFocused).toBeUndefined();
+    render(true, undefined, { pathname, ready: false });
+    render(true, undefined, { pathname, ready: true });
+    expect(document.activeElement).toBe(input);
+    expect(focus).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["pointerdown", "keydown", "wheel", "focusin"])("does not take focus after %s while the destination is loading", interaction => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
+    const pathname = "/PAP/issues/PAP-7";
+    openTaskFromList(pathname);
+    const scroller = render(true, undefined, { pathname, ready: false });
+    container.dispatchEvent(new Event(interaction, { bubbles: true }));
+    render(true, undefined, { pathname, ready: true });
+    expect(document.activeElement).not.toBe(scroller);
+  });
+
+  it("does not autofocus a deep link, modified click, unrelated route, or Agent Chat", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
+    const pathname = "/PAP/issues/PAP-7";
+    const scroller = render(true, undefined, { pathname, ready: true });
+    expect(document.activeElement).not.toBe(scroller);
+    openTaskFromList(pathname, true);
+    render(true, undefined, { pathname, ready: false });
+    expect(render(true, undefined, { pathname, ready: true })).toBe(scroller);
+    expect(document.activeElement).not.toBe(scroller);
+    openTaskFromList("/PAP/issues/PAP-8");
+    render(true, undefined, { pathname, ready: false });
+    render(true, undefined, { pathname, ready: true });
+    expect(document.activeElement).not.toBe(scroller);
+    openTaskFromList(pathname);
+    render(false, undefined, { pathname, ready: false });
+    render(false, undefined, { pathname, ready: true });
+    expect(document.activeElement).not.toBe(scroller);
   });
 
   it("only uses scroll keys on the task region to signal earlier history", async () => {

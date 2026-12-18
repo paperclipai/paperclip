@@ -172,6 +172,7 @@ import {
   hasLegacyIssueDetailQuery,
   createIssueDetailPath,
   readIssueDetailLocationState,
+  readTaskTranscriptEntryFocus,
   readIssueDetailBreadcrumb,
   readIssueDetailHeaderSeed,
   withIssueDetailHeaderSeed,
@@ -2764,6 +2765,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           value={{
             ...taskChatScrollEntry(scrollLocation),
             restore: scrollNavigationType === "POP",
+            listEntryPath: !conversationMode && scrollNavigationType === "PUSH"
+              && !scrollLocation.hash && !scrollLocation.search && readTaskTranscriptEntryFocus(scrollLocation.state)
+              ? scrollLocation.pathname : undefined,
           }}
         >
           <EmailThreadProvider

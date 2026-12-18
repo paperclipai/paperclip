@@ -310,6 +310,7 @@ function OrganizationIssues({
         "Tasks",
         `${location.pathname}${location.search}${location.hash}`,
         "issues",
+        { focusTaskTranscriptOnOpen: true },
       ),
     [location.pathname, location.search, location.hash],
   );

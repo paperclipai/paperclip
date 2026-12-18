@@ -29,6 +29,7 @@ import { LazyHoverTooltip } from "@/components/ui/tooltip";
 import { TaskRowColumnCells, useTaskListColumns, type TaskRowColumnValues } from "./TaskListColumns";
 import { CellMarquee, HoveredCellContext, useCellMarqueeHover } from "./CellMarquee";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { requestTaskListEntryFocus } from "./task-chat/task-list-entry-focus";
 
 export type IssueRowUnreadState = "hidden" | "visible" | "fading";
 export type IssueRowPresentation = "legacy" | "task";
@@ -231,6 +232,7 @@ export function IssueRow({
   );
   const selectedStatusClass = selected ? "!text-muted-foreground !border-muted-foreground" : undefined;
   const detailState = withIssueDetailHeaderSeed(issueLinkState, issue);
+  const onOpenTask = detailState.focusTaskTranscriptOnOpen ? requestTaskListEntryFocus : undefined;
   const hasChecklistStep = checklistStepNumber !== null;
   const checklistStep = hasChecklistStep ? (
     <span className="shrink-0 font-mono text-xs text-muted-foreground" aria-hidden="true">
@@ -277,6 +279,7 @@ export function IssueRow({
           disableIssueQuicklook
           issuePrefetch={issue}
           onClickCapture={() => rememberIssueDetailLocationState(issuePathId, detailState)}
+          onClick={onOpenTask}
           aria-label={`Open task ${identifier} (${statusLabel})`}
           className="task-row-status-link"
           data-slot="task-row-status"
@@ -295,6 +298,7 @@ export function IssueRow({
         id={checklistRowId}
         aria-current={checklistCurrentStep ? "step" : undefined}
         onClickCapture={() => rememberIssueDetailLocationState(issuePathId, detailState)}
+        onClick={onOpenTask}
         onFocus={appearance === "refreshed" ? () => setTitleFocused(true) : undefined}
         onBlur={appearance === "refreshed" ? () => setTitleFocused(false) : undefined}
         onKeyDown={appearance === "refreshed" ? (event) => {
@@ -509,6 +513,7 @@ export function IssueRow({
         id={checklistRowId}
         aria-current={checklistCurrentStep ? "step" : undefined}
         onClickCapture={() => rememberIssueDetailLocationState(issuePathId, detailState)}
+        onClick={onOpenTask}
         className={cn(
           // Overlay Link keeps ONLY positioning + focus ring so header controls
           // stay clickable above it; visual washes belong on the root above.
