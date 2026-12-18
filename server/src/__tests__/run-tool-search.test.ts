@@ -1,3 +1,4 @@
+import { runAppCatalog } from "../services/native-runtime/run-app-catalog.js";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -191,8 +192,38 @@ const secret = "run-search-test";
     });
   });
 
+  it("resolves ranked explicit candidates in batches and skips candidates excluded by policy", async () => {
+    const f = await fixture(42);
+    await db.insert(toolConnectionInstalls).values({
+      companyId: f.company.id, connectionId: f.connection.id, targetType: "agent", targetId: f.agent.id,
+    });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Block the first action", priority: 1, policyType: "block",
+      selectors: { catalogEntryId: f.entries[0]!.id },
+    });
+    const catalog = runAppCatalog(f.recorder.db, f.gateway, f.auth);
+    const reserved = [{ name: "reserved" }];
+    const first = await catalog.select({ toolCatalog: { maxOperations: 25 } }, reserved);
+    expect(first.actions.size).toBeGreaterThan(20);
+    expect(first.actions.size).toBeLessThan(25);
+    expect([...first.actions.values()].map(t => t.catalogEntryId))
+      .toEqual(f.entries.slice(1, first.actions.size + 1).map(t => t.id));
+    expect(first.definitions.map(d => d.name)).toEqual([...first.actions.keys()]);
+    expect(JSON.stringify(first.definitions)).not.toContain("operationDigest");
+    const token = await catalog.authenticate();
+    expect(await catalog.authenticate()).toEqual(token);
+    catalog.close();
+    await expect(catalog.authenticate()).rejects.toThrow("run_tool_session_closed");
+  });
+
   it("uses an ordered metadata window, including on-demand targets without nested search or name dispatch", async () => {
     const f = await fixture(1969);
+    f.recorder.statements.length = 0;
+    const catalog = runAppCatalog(f.recorder.db, f.gateway, f.auth);
+    expect((await catalog.select({ toolCatalog: undefined }, [])).definitions).toEqual([]);
+    expect(f.recorder.statements).toHaveLength(1);
+    expect(f.recorder.statements[0]).not.toMatch(/input_schema|output_schema|tool_gateway_sessions/);
+    catalog.close();
     await db.update(toolConnections).set({ config: { ...f.connection.config, onDemandTools: { enabled: true } } })
       .where(eq(toolConnections.id, f.connection.id));
     await db.$client.unsafe("analyze tool_catalog_entries");
