@@ -38,7 +38,9 @@ export function ConnectedAggregatorApps({ connection }: { connection: ToolConnec
   const data = settled ? query.data : undefined;
   const provider = data?.provider ?? connection.config?.sourceTemplateKey;
   const providerName = isAppAggregator(provider) ? AGGREGATOR_NAMES[provider] : "provider";
-  const syncAlreadyFresh = isAggregatorSyncFresh(aggregatorLastCompletedAtMs(data));
+  const syncAlreadyFresh =
+    data?.sync.status === "ready"
+    && isAggregatorSyncFresh(aggregatorLastCompletedAtMs(data));
   const waitingForFirstRefresh =
     settled
     && data?.discovery.availability === "available"
