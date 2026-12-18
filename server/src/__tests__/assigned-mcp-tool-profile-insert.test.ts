@@ -13,7 +13,10 @@ import {
   toolProfileEntries,
   toolProfiles,
 } from "@paperclipai/db";
-import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../services/assigned-mcp-invalidation-guard.js";
+import {
+  withIgnoredAssignedMcpBackgroundRefreshInvalidation,
+  withIgnoredAssignedMcpNewUnboundProfileInsert,
+} from "../services/assigned-mcp-invalidation-guard.js";
 import {
   createAssignedMcpTools,
   registerAssignedMcpGateway,
@@ -140,9 +143,9 @@ describeEmbeddedPostgres("assigned-MCP cache preservation on brand-new tool_prof
     expect(await checkCache("tok-prof-1")).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
     expect(listToolsForNamedGateway).toHaveBeenCalledTimes(1);
 
-    // 1. Brand-new insert(toolProfiles) + guarded insert(toolProfileEntries) preserves assignedCatalogByDigest.
+    // 1. Guarded new-unbound insert(toolProfiles) + insert(toolProfileEntries) preserves assignedCatalogByDigest.
     const profileId = randomUUID();
-    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+    await withIgnoredAssignedMcpNewUnboundProfileInsert(async () => {
       await db.transaction(async (tx) => {
         await tx.insert(toolProfiles).values({
           id: profileId,
@@ -166,16 +169,44 @@ describeEmbeddedPostgres("assigned-MCP cache preservation on brand-new tool_prof
     expect(await checkCache("tok-prof-2")).toEqual({ cacheHit: true });
     expect(listToolsForNamedGateway).toHaveBeenCalledTimes(1);
 
-    // 2. Updating an existing tool_profiles row MUST invalidate fail-closed.
+    // 2. Unguarded insert(toolProfiles) (including onConflictDoUpdate upserts) MUST invalidate fail-closed.
+    await db.insert(toolProfiles).values({
+      id: randomUUID(),
+      companyId,
+      profileKey: `unguarded:${agentId}:upsert-check`,
+      name: "Unguarded profile",
+      status: "active",
+      defaultAction: "deny",
+    });
+
+    expect(await checkCache("tok-prof-2b")).toMatchObject({ cacheHit: false });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(2);
+
+    // 3. Background-refresh guard MUST NOT suppress toolProfileEntries inserts.
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db.insert(toolProfileEntries).values({
+        companyId,
+        profileId,
+        selectorType: "connection",
+        effect: "include",
+        applicationId,
+        connectionId,
+      });
+    });
+
+    expect(await checkCache("tok-prof-2c")).toMatchObject({ cacheHit: false });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(3);
+
+    // 4. Updating an existing tool_profiles row MUST invalidate fail-closed.
     await db
       .update(toolProfiles)
       .set({ status: "archived", updatedAt: new Date() })
       .where(eq(toolProfiles.id, profileId));
 
     expect(await checkCache("tok-prof-3")).toMatchObject({ cacheHit: false });
-    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(2);
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(4);
 
-    // 3. Binding a profile to an agent MUST invalidate fail-closed.
+    // 5. Binding a profile to an agent MUST invalidate fail-closed.
     await db.insert(toolProfileBindings).values({
       companyId,
       profileId,
@@ -184,6 +215,6 @@ describeEmbeddedPostgres("assigned-MCP cache preservation on brand-new tool_prof
     });
 
     expect(await checkCache("tok-prof-4")).toMatchObject({ cacheHit: false });
-    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(3);
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(5);
   });
 });

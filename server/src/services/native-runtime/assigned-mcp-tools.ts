@@ -22,7 +22,10 @@ import {
   freezeRawAssignedSchemaSync,
 } from "./assigned-mcp-schema-cache.js";
 import { installDrizzleTableSettlementHooks } from "../cache-invalidation-bus.js";
-import { isIgnoringAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import {
+  isIgnoringAssignedMcpBackgroundRefreshInvalidation,
+  isIgnoringAssignedMcpNewUnboundProfileInsert,
+} from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
@@ -153,8 +156,12 @@ export function withIgnoredHeartbeatRunTokenRevocationInvalidation<T>(fn: () => 
 }
 
 function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
-  if (input.method === "insert" && (input.table === toolMcpGatewayTokens || input.table === toolMcpGateways || input.table === toolProfiles)) return true;
-  if (input.method === "insert" && input.table === toolProfileEntries && isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+  if (input.method === "insert" && (input.table === toolMcpGatewayTokens || input.table === toolMcpGateways)) return true;
+  if (
+    input.method === "insert" &&
+    (input.table === toolProfiles || input.table === toolProfileEntries) &&
+    isIgnoringAssignedMcpNewUnboundProfileInsert()
+  ) {
     return true;
   }
   if (

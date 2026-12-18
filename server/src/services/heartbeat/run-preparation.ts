@@ -94,7 +94,7 @@ import {
   type MissingRuntimeBinding,
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
-import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import { withIgnoredAssignedMcpNewUnboundProfileInsert } from "../assigned-mcp-invalidation-guard.js";
 import { toolAccessService } from "../tool-access.js";
 import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
@@ -1148,7 +1148,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     // selector here: truncating or replacing them with connection-wide grants
     // would either lose assigned tools or authorize tools outside this snapshot.
     try {
-      profile = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+      profile = await withIgnoredAssignedMcpNewUnboundProfileInsert(() =>
         access.createProfileRow(input.agent.companyId, {
           profileKey,
           name: `Native ${input.agent.id.slice(0, 8)} ${assignmentDigest.slice(0, 12)}`,
@@ -1232,26 +1232,24 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   if (!gateway) {
     const slug = `native-${input.agent.id.replaceAll("-", "").slice(0, 12)}-${assignmentDigest.slice(0, 16)}`;
     try {
-      const created = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
-        service.createNamedGateway({
-          companyId: input.agent.companyId,
-          body: {
-            name: `Native ${input.agent.name} ${assignmentDigest.slice(0, 8)}`,
-            slug,
-            description: "Run-scoped Paperclip Runner MCP gateway.",
-            profileId: profile!.id,
-            defaultProfileMode: "gateway_only",
+      const created = await service.createNamedGateway({
+        companyId: input.agent.companyId,
+        body: {
+          name: `Native ${input.agent.name} ${assignmentDigest.slice(0, 8)}`,
+          slug,
+          description: "Run-scoped Paperclip Runner MCP gateway.",
+          profileId: profile!.id,
+          defaultProfileMode: "gateway_only",
+          agentId: input.agent.id,
+          contextScopeType: "agent",
+          contextScopeId: input.agent.id,
+          metadata: {
+            nativeRuntimeAssignmentDigest: assignmentDigest,
             agentId: input.agent.id,
-            contextScopeType: "agent",
-            contextScopeId: input.agent.id,
-            metadata: {
-              nativeRuntimeAssignmentDigest: assignmentDigest,
-              agentId: input.agent.id,
-            },
           },
-          actor: { agentId: input.agent.id },
-        }),
-      );
+        },
+        actor: { agentId: input.agent.id },
+      });
       [gateway] = await input.db
         .select()
         .from(toolMcpGateways)

@@ -19878,7 +19878,7 @@ async function createRunnerdBackendWithinSessionClaim(
         )),
     reviewRunPromise,
     input.prepareRunnerEnvironment
-      ? timeController("runner_env", () => Promise.resolve().then(() => input.prepareRunnerEnvironment!()))
+      ? timeController("runner_env", async () => (await input.prepareRunnerEnvironment!()) ?? input.runnerEnvironment)
       : Promise.resolve(input.runnerEnvironment),
     Promise.resolve().then(() => usesLiveApps(input.execution)
       ? input.takeWarmAppTools?.() ?? timeController("assigned_mcp", () => liveAppsForExecution(input.db, input.execution))
