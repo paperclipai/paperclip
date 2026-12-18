@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { queryKeys } from "@/lib/queryKeys";
 import { CompanySkills } from "./CompanySkills";
 import { isCompanySkillsPageContentReady, resolveCompanySkillsSurface } from "./company-skills-readiness";
 
@@ -410,12 +411,17 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
     await flush();
   });
 
-  it("waits for /files?path=SKILL.md on disk-backed local_path skill detail without aborting under StrictMode", async () => {
+  it("waits for /files?path=SKILL.md on disk-backed local_path skill detail without aborting file or versions under StrictMode", async () => {
     const fileSignals: AbortSignal[] = [];
+    const versionSignals: AbortSignal[] = [];
     let resolveFile!: (response: Response) => void;
+    let resolveVersions!: (response: Response) => void;
     let resolveOther!: (response: Response) => void;
     const filePromise = new Promise<Response>((resolve) => {
       resolveFile = resolve;
+    });
+    const versionsPromise = new Promise<Response>((resolve) => {
+      resolveVersions = resolve;
     });
     const otherPromise = new Promise<Response>((resolve) => {
       resolveOther = resolve;
@@ -432,19 +438,26 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
     vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
       const url = new URL(input, "http://localhost");
       if (url.pathname === `/api/companies/${COMPANY_ID}/skills/local-example`) return jsonResponse(localSkill);
+      if (url.pathname === `/api/companies/${COMPANY_ID}/skills/skill-local`) return jsonResponse(localSkill);
       if (url.pathname === `/api/companies/${COMPANY_ID}/skills/skill-local/files`) {
         if (init?.signal) fileSignals.push(init.signal);
         return filePromise;
+      }
+      if (url.pathname === `/api/companies/${COMPANY_ID}/skills/skill-local/versions`) {
+        if (init?.signal) versionSignals.push(init.signal);
+        return versionsPromise;
       }
       return otherPromise;
     });
 
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(queryKeys.companySkills.detail(COMPANY_ID, "local-example"), localSkill);
+    client.setQueryData(queryKeys.companySkills.detail(COMPANY_ID, "skill-local"), localSkill);
     act(() => {
       root.render(
         <StrictMode>
           <QueryClientProvider client={client}>
-            <MemoryRouter initialEntries={["/skills/local-example"]}>
+            <MemoryRouter initialEntries={["/skills/local-example?tab=versions"]}>
               <TooltipProvider>
                 <Routes>
                   <Route path="/skills/*" element={<CompanySkills />} />
@@ -459,6 +472,8 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
     await flush();
     expect(fileSignals).toHaveLength(1);
     expect(fileSignals[0]?.aborted).toBe(false);
+    expect(versionSignals).toHaveLength(1);
+    expect(versionSignals[0]?.aborted).toBe(false);
     expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
 
     await act(async () => {
@@ -472,9 +487,11 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
         markdown: true,
         editable: true,
       }));
+      resolveVersions(jsonResponse([]));
     });
     await flush();
     expect(fileSignals).toHaveLength(1);
+    expect(versionSignals).toHaveLength(1);
     expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: true });
 
     await act(async () => {
