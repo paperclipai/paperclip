@@ -285,11 +285,13 @@ function projectIssuesQueryOptions(
   companyId: string | null | undefined,
   projectId: string | null | undefined,
   includeAgentCreatedTasks: boolean,
+  projection?: "index",
 ) {
+  const baseKey = queryKeys.issues.listByProject(companyId ?? "__none__", projectId ?? "__none__");
   return {
-    queryKey: [...queryKeys.issues.listByProject(companyId ?? "__none__", projectId ?? "__none__"), includeAgentCreatedTasks] as const,
+    queryKey: projection ? ([...baseKey, includeAgentCreatedTasks, projection] as const) : ([...baseKey, includeAgentCreatedTasks] as const),
     queryFn: ({ signal }: { signal?: AbortSignal }) =>
-      issuesApi.listAll(companyId!, { projectId: projectId!, includeRoutineExecutions: true, includeAgentCreatedTasks }, { signal }),
+      issuesApi.listAll(companyId!, { projectId: projectId!, includeRoutineExecutions: true, includeAgentCreatedTasks, ...(projection ? { projection } : {}) }, { signal }),
     staleTime: PROJECT_ISSUES_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   };
@@ -418,16 +420,20 @@ export function ProjectDetail() {
   const shouldFetchUnfilteredWorkspaceIssues =
     needsFullWorkspaceSummaries ||
     (needsFallbackWorkspaceProbe && hasNonPrimaryProjectWorkspaces && !canReuseTasksTabForWorkspaceProbe);
+  const fullWorkspaceIssuesState = resolvedCompanyId && resolvedProjectId
+    ? queryClient.getQueryState<Issue[]>(projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true).queryKey)
+    : undefined;
+  const warmFullWorkspaceIssues = fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated && Date.now() - fullWorkspaceIssuesState.dataUpdatedAt < PROJECT_ISSUES_STALE_TIME_MS
+    ? fullWorkspaceIssuesState.data
+    : undefined;
   const workspaceTabIssuesQuery = useQuery({
-    ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true),
-    enabled: Boolean(
-      resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues,
-    ),
+    ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true, "index"),
+    enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues && warmFullWorkspaceIssues === undefined),
   });
   const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
   const workspaceTabIssuesView = useQueryView(workspaceTabIssuesQuery);
   const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues
-    ? workspaceTabIssues
+    ? (warmFullWorkspaceIssues ?? workspaceTabIssues)
     : (projectIssuesQuery.data ?? EMPTY_PROJECT_ISSUES);
   const workspaceSummaries = useMemo(() => {
     if (!project || !isolatedWorkspacesEnabled) return [];

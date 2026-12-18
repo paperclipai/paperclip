@@ -22,24 +22,33 @@ export function agentModelCostRows(rows: readonly CostByAgentModel[] | undefined
     .sort((a, b) => b.costCents - a.costCents);
 }
 
+const AGENT_COSTS_STALE_TIME_MS = 30_000;
+
 export function AgentCostsPanel({ agentId, agentName, companyId }: { agentId: string; agentName: string; companyId: string }) {
   const { preset, setPreset, customFrom, setCustomFrom, customTo, setCustomTo, from, to, customReady } = useDateRange();
   const reportFrom = ["custom", "mtd", "ytd"].includes(preset) ? from || undefined : undefined;
   const reportTo = preset === "custom" ? to || undefined : preset;
-  const spend = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportFrom, reportTo), "agent", agentId],
-    queryFn: async () => {
-      const [byAgent, byAgentModel] = await Promise.all([
-        costsApi.byAgent(companyId, from || undefined, to || undefined),
-        costsApi.byAgentModel(companyId, from || undefined, to || undefined),
-      ]);
-      return { row: agentCostRow(byAgent, agentId), models: agentModelCostRows(byAgentModel, agentId) };
-    },
-    enabled: customReady,
-    refetchInterval: 30_000,
+  const enabled = Boolean(companyId) && customReady;
+  const byAgentQuery = useQuery({
+    queryKey: [...queryKeys.costs(companyId, reportFrom, reportTo), "by-agent"],
+    queryFn: ({ signal }) => costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }),
+    enabled,
+    staleTime: AGENT_COSTS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    refetchInterval: AGENT_COSTS_STALE_TIME_MS,
   });
-  const row = spend.data?.row ?? null;
-  const models = spend.data?.models ?? [];
+  const byAgentModelQuery = useQuery({
+    queryKey: [...queryKeys.costs(companyId, reportFrom, reportTo), "by-agent-model"],
+    queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
+    enabled,
+    staleTime: AGENT_COSTS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    refetchInterval: AGENT_COSTS_STALE_TIME_MS,
+  });
+  const row = useMemo(() => agentCostRow(byAgentQuery.data, agentId), [byAgentQuery.data, agentId]);
+  const models = useMemo(() => agentModelCostRows(byAgentModelQuery.data, agentId), [byAgentModelQuery.data, agentId]);
+  const isLoading = byAgentQuery.isLoading || byAgentModelQuery.isLoading;
+  const loadError = (byAgentQuery.error || byAgentModelQuery.error) && !byAgentQuery.data && !byAgentModelQuery.data;
   const totalTokens = useMemo(
     () => (row ? row.inputTokens + row.cachedInputTokens + row.outputTokens : 0),
     [row],
@@ -63,9 +72,9 @@ export function AgentCostsPanel({ agentId, agentName, companyId }: { agentId: st
       ) : null}
       {!customReady ? (
         <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
-      ) : spend.isLoading ? (
+      ) : isLoading ? (
         <PageSkeleton variant="costs" />
-      ) : spend.error && !spend.data ? (
+      ) : loadError ? (
         <p role="alert" className="text-sm text-destructive">{agentName}'s costs could not be loaded. Please try again shortly.</p>
       ) : !row ? (
         <EmptyState icon={DollarSign} message={`No cost events for ${agentName} in this period.`} />

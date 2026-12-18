@@ -99,4 +99,64 @@ describe("shouldReconcileOnInitialHealthyOpen for audit and artifacts feeds", ()
       ),
     ).toBe(true);
   });
+
+  it("skips fresh company-scoped records queries on initial healthy socket open while still reconciling stale, restored, and other-company queries", () => {
+    const freshUpdatedAt = NOW - 1_500;
+    const staleUpdatedAt = NOW - INITIAL_HEALTHY_OPEN_FRESH_MS - 1;
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
+          queryKey: queryKeys.records.query(COMPANY_ID, "aeo/queries", { limit: 100 }),
+          state: { data: { pages: [], pageParams: [] }, dataUpdatedAt: freshUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
+          queryKey: queryKeys.records.database(COMPANY_ID, "aeo/queries"),
+          state: { data: { id: "db-1" }, dataUpdatedAt: freshUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
+          queryKey: queryKeys.records.query(COMPANY_ID, "aeo/queries", { limit: 100 }),
+          state: { data: { pages: [], pageParams: [] }, dataUpdatedAt: staleUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
+          queryKey: queryKeys.records.query(COMPANY_ID, "aeo/queries", { limit: 100 }),
+          state: { data: { pages: [], pageParams: [] }, dataUpdatedAt: freshUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW, isRestoredSavedRead: true },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
+          queryKey: queryKeys.records.query(OTHER_COMPANY_ID, "aeo/queries", { limit: 100 }),
+          state: { data: { pages: [], pageParams: [] }, dataUpdatedAt: freshUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW },
+      ),
+    ).toBe(true);
+  });
 });

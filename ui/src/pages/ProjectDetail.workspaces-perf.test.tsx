@@ -282,14 +282,25 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     expect(execWsQuery?.observers[0]?.options.staleTime).toBe(30_000);
     expect(execWsQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
 
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).toHaveBeenCalledWith(
+      COMPANY_ID,
+      {
+        projectId: PROJECT_ID,
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+        projection: "index",
+      },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
     const issuesQuery = client.getQueryCache().find({
-      queryKey: [...queryKeys.issues.listByProject(COMPANY_ID, PROJECT_ID), true],
+      queryKey: [...queryKeys.issues.listByProject(COMPANY_ID, PROJECT_ID), true, "index"],
     });
     expect(issuesQuery?.observers[0]?.options.staleTime).toBe(30_000);
     expect(issuesQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
 
-    // 2. Switch to Tasks tab and back to Workspaces tab within 30s -> 0 refetches.
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.pathname = "/ACME/projects/platform-core/overview";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -308,6 +319,27 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
 
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listAllIssues).toHaveBeenCalledTimes(2);
+    });
+    expect(api.listAllIssues).toHaveBeenLastCalledWith(
+      COMPANY_ID,
+      {
+        projectId: PROJECT_ID,
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+      },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
   it("aborts a pending execution-workspaces request on tab switch away and loads cleanly when returning", async () => {
