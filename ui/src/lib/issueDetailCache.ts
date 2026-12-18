@@ -39,6 +39,7 @@ interface InFlightIssueDetailEntry {
 }
 
 const inFlightIssueDetails = new WeakMap<QueryClient, Map<string, InFlightIssueDetailEntry>>();
+const fetchedFullIssueDetails = new WeakSet<Issue>();
 
 function getInFlightIssueDetailMap(queryClient: QueryClient) {
   let map = inFlightIssueDetails.get(queryClient);
@@ -102,6 +103,7 @@ function findFreshFullIssueDetail(
     if (
       !detailState ||
       !isCompleteIssueSnapshot(detailState.data) ||
+      !fetchedFullIssueDetails.has(detailState.data) ||
       detailState.isInvalidated ||
       isRestoredSavedRead(queryClient, detailKey) ||
       now - detailState.dataUpdatedAt >= ISSUE_DETAIL_STALE_TIME_MS
@@ -361,7 +363,13 @@ export async function fetchIssueDetail(
     const issue = options ? await issuesApi.get(issueRef, options) : await issuesApi.get(issueRef);
     if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
     seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
-    return seedIssueDetailCache(queryClient, issue, { issueRef });
+    const seeded = seedIssueDetailCache(queryClient, issue, { issueRef });
+    fetchedFullIssueDetails.add(seeded);
+    for (const ref of collectIssueRefs(issueRef, issue)) {
+      const stored = queryClient.getQueryData<Issue>(queryKeys.issues.detail(ref));
+      if (stored) fetchedFullIssueDetails.add(stored);
+    }
+    return seeded;
   })().finally(() => {
     for (const key of trackingKeys) {
       if (inFlightMap.get(key)?.promise === request) inFlightMap.delete(key);

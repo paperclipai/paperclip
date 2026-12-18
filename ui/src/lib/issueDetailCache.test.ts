@@ -675,8 +675,13 @@ describe("task navigation prefetch", () => {
       const optimisticCore = createIssue({ id: "issue-opt-1", identifier: "TSK-602", title: "Optimistic title" });
       const refreshedCore = createIssue({ id: "issue-opt-1", identifier: "TSK-602", title: "Server title" });
       const detailKey = queryKeys.issues.detail(olderDetail.id);
+      const identDetailKey = queryKeys.issues.detail(olderDetail.identifier!);
       const coreKey = [...queryKeys.issues.detail(olderDetail.id), "core"] as const;
-      client.setQueryData(detailKey, olderDetail, { updatedAt: now - 40_000 });
+      vi.mocked(issuesApi.get).mockResolvedValueOnce(olderDetail);
+      await fetchIssueDetail(client, olderDetail.id);
+      const fetchedDetail = client.getQueryData<Issue>(detailKey)!;
+      client.setQueryData(detailKey, fetchedDetail, { updatedAt: now - 40_000 });
+      client.setQueryData(identDetailKey, fetchedDetail, { updatedAt: now - 40_000 });
       client.setQueryData(coreKey, optimisticCore, { updatedAt: now - 35_000 });
       vi.mocked(issuesApi.getCore).mockResolvedValue(refreshedCore);
 
@@ -684,6 +689,50 @@ describe("task navigation prefetch", () => {
         const result = await client.fetchQuery(getIssueCoreQueryOptions(client, olderDetail.id));
         expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
         expect(result).toEqual(refreshedCore);
+      } finally {
+        client.clear();
+      }
+    });
+
+    it("does not return a list-seeded snapshot from getIssueCoreQueryOptions even when it passes isCompleteIssueSnapshot", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const staleListRow = createIssue({
+        id: "issue-list-seed-1",
+        identifier: "TSK-604",
+        title: "Stale inbox row",
+        status: "todo",
+      });
+      const freshServerCore = createIssue({
+        id: "issue-list-seed-1",
+        identifier: "TSK-604",
+        title: "Fresh server core",
+        status: "in_progress",
+      });
+      const coreKey = [...queryKeys.issues.detail(staleListRow.identifier!), "core"] as const;
+      client.setQueryData(coreKey, createIssue({ id: staleListRow.id, identifier: staleListRow.identifier, title: "Warm core" }), {
+        updatedAt: 1,
+      });
+      vi.mocked(issuesApi.getCore).mockResolvedValue(freshServerCore);
+      vi.mocked(issuesApi.recentComments).mockResolvedValue({
+        comments: [],
+        latestCommentId: null,
+        oldestCommentId: null,
+        hasMore: false,
+      });
+
+      try {
+        await prefetchIssueDetailForNavigation(client, staleListRow.identifier!, {
+          issue: staleListRow,
+          history: false,
+        });
+
+        expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
+        expect(client.getQueryData(coreKey)).toEqual(freshServerCore);
+
+        const readAgain = await client.fetchQuery(getIssueCoreQueryOptions(client, staleListRow.identifier!));
+        expect(readAgain).toEqual(freshServerCore);
+        expect(issuesApi.getCore).toHaveBeenCalledTimes(2);
       } finally {
         client.clear();
       }
