@@ -12260,6 +12260,18 @@ export function createToolGatewayService(
     return match;
   }
 
+  async function assertReviewedToolAccess(
+    session: ToolGatewaySession, tool: ToolGatewayDescriptor, parameters: unknown, invocationId?: string,
+  ) {
+    const access = await policyService.decide(
+      policyInputForTool({ session, tool, parameters, consumeRateLimit: false }),
+      invocationId ? { admittedInvocationId: invocationId } : undefined,
+    );
+    if (!access.allowed && access.decision !== "require_approval") {
+      throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
+    }
+  }
+
   async function replayMatchingAgentAction(input: {
     session: ToolGatewaySession;
     toolName: string;
@@ -14488,11 +14500,7 @@ export function createToolGatewayService(
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
-          if (input.runTarget || publication) {
-            const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters, consumeRateLimit: false }));
-            if (!access.allowed && access.decision !== "require_approval")
-              throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
-          }
+          if (input.runTarget || publication) await assertReviewedToolAccess(session, tool, effectiveParameters);
           if (publication) {
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
             if (receipt) {
@@ -14855,6 +14863,7 @@ export function createToolGatewayService(
             toolName: storedInvocation.toolName,
           });
         }
+        if (input.runTarget) await assertReviewedToolAccess(session, tool, storedParameters, storedInvocation.id);
         const claimedAt = new Date();
         const [claimed] = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
           .update(toolActionRequests)
@@ -14931,6 +14940,20 @@ export function createToolGatewayService(
         );
         await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
         invocationId = recorded.invocation.id;
+        if (recorded.replayed && input.runTarget) {
+          if (!accessDecision.allowed) {
+            throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          }
+          const prior = recorded.invocation;
+          const hash = decisionInput.request.sideEffecting
+            ? toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret)
+            : effectiveArgumentsSummary.sha256;
+          if (prior.agentId !== session.agentId || prior.runId !== session.runId || prior.issueId !== session.issueId ||
+              prior.connectionId !== tool.connectionId || prior.catalogEntryId !== tool.catalogEntryId ||
+              prior.toolName !== tool.name || prior.argumentsHash !== hash) {
+            throw new ToolGatewayHttpError(409, "Idempotency key belongs to another request", "run_tool_idempotency_conflict");
+          }
+        }
         const retryingSlackRateLimit = recorded.replayed && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
           ? await claimSlackRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
           : false;

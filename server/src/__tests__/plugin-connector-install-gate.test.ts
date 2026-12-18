@@ -7,7 +7,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolGatewaySessions, toolPolicies,
+  agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolGatewaySessions, toolPolicies, toolActionRequests, issueThreadInteractions,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { toolAccessRoutes } from "../routes/tool-access.js";
@@ -231,6 +231,40 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(call({})).rejects.toThrow();
     await call({ query: "allowed" });
     expect(executeCalls()).toBe(before + 1);
+  });
+
+  it.each(["approval", "keyed replay"])("rechecks the governed payload before %s", async path => {
+    const f = await liveFixture();
+    const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const [tool] = await f.gatewayTools(f.agentA.id);
+    const call = {
+      sessionToken: f.binding.sessionToken, tool: tool!.name, parameters: {}, idempotencyKey: randomUUID(),
+      runTarget: { ...f.binding, catalogEntryId: tool!.catalogEntryId! },
+    };
+    const companyId = f.company.id;
+    let approvedActionRequestId: string | undefined;
+    if (path === "approval") {
+      await db.insert(toolPolicies).values({ companyId, name: "Review lookup", policyType: "require_approval", selectors: { connectionId } });
+      await expect(f.gateway.executeTool(call)).rejects.toMatchObject({ reasonCode: "approval_required" });
+      const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+      approvedActionRequestId = request!.id;
+      await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
+        .where(eq(issueThreadInteractions.id, request!.interactionId!));
+    } else {
+      await f.gateway.executeTool(call);
+      await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "replayed" });
+      await expect(f.gateway.executeTool({ ...call, parameters: { query: "different" } }))
+        .rejects.toMatchObject({ reasonCode: "run_tool_idempotency_conflict" });
+    }
+    await db.insert(toolPolicies).values({
+      companyId, name: "Block missing query", priority: 0, policyType: "block", selectors: { connectionId },
+      conditions: { arguments: { fieldAbsent: ["query"] } },
+    });
+    const before = executeCalls();
+    await expect(f.gateway.executeTool({
+      ...call, approvedActionRequestId, parameters: approvedActionRequestId ? { query: "not reviewed" } : {},
+    })).rejects.toMatchObject({ reasonCode: "deny_policy_block" });
+    expect(executeCalls()).toBe(before);
   });
 
   it.each([
