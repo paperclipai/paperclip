@@ -119,10 +119,13 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(started).toContain("heartbeatRuns");
     expect(started).toContain("toolConnections");
+    expect(started).not.toContain("heldIssues");
+
+    connectionsGate.resolve([]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(started).toContain("heldIssues");
 
     runsGate.resolve([]);
-    connectionsGate.resolve([]);
     heldIssuesGate.resolve([]);
 
     const status = await statusPromise;
@@ -133,9 +136,55 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
     expect(status.blockedRun).toBeNull();
   });
 
-  it("clears held issues when an active AI connection exists even while queries overlap", async () => {
+  it("observes a hold created while the active AI connection lookup is pending", async () => {
+    const companyId = "00000000-0000-0000-0000-000000000012";
+    const keyStore = createCloudTrialKeyStore({ env: {} });
+    const connectionsGate = deferred<Array<{ id: string }>>();
+
+    const fakeDb = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === toolConnections) {
+            return {
+              where: () => ({
+                limit: () => connectionsGate.promise,
+              }),
+            };
+          }
+          if (table === issues) {
+            return {
+              innerJoin: () => ({
+                where: () => ({
+                  orderBy: async () => [],
+                }),
+              }),
+              where: async () => [{ id: "issue-concurrent-1" }],
+            };
+          }
+          return { where: async () => [] };
+        },
+      }),
+    } as never;
+
+    const heldPromise = resolveHeldTrialIssues(fakeDb, companyId, keyStore, true);
+    await Promise.resolve();
+
+    keyStore.holdIssue(companyId, {
+      id: "issue-concurrent-1",
+      identifier: "OPS-2",
+      title: "Concurrent held work",
+      assigneeAgentId: "agent-1",
+    });
+
+    connectionsGate.resolve([]);
+    const held = await heldPromise;
+    expect(held.map((item) => item.id)).toEqual(["issue-concurrent-1"]);
+  });
+
+  it("clears held issues and skips findHeldTrialIssuesFromDb when an active AI connection exists", async () => {
     const companyId = "00000000-0000-0000-0000-000000000011";
     const keyStore = createCloudTrialKeyStore({ env: {} });
+    let heldIssuesQueryCount = 0;
     keyStore.holdIssue(companyId, {
       id: "issue-1",
       identifier: "OPS-1",
@@ -153,18 +202,11 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
               }),
             };
           }
+          heldIssuesQueryCount += 1;
           return {
             innerJoin: () => ({
               where: () => ({
-                orderBy: async () => [
-                  {
-                    id: "issue-1",
-                    identifier: "OPS-1",
-                    title: "Held work",
-                    assigneeAgentId: "agent-1",
-                    createdAt: new Date("2026-08-01T10:00:00Z"),
-                  },
-                ],
+                orderBy: async () => [],
               }),
             }),
           };
@@ -175,5 +217,6 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
     const held = await resolveHeldTrialIssues(fakeDb, companyId, keyStore, true);
     expect(held).toEqual([]);
     expect(keyStore.getHeldIssues(companyId)).toEqual([]);
+    expect(heldIssuesQueryCount).toBe(0);
   });
 });

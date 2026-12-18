@@ -432,38 +432,34 @@ export async function resolveHeldTrialIssues(
 ): Promise<CloudTrialHeldIssueSummary[]> {
   if (!hasTrialAgents) return [];
 
-  const inMemory = keyStore.getHeldIssues(companyId);
-  const [existingAiConnection, fromDb] = await Promise.all([
-    (async (): Promise<{ id: string } | undefined> => {
-      try {
-        const [row] = await db
-          .select({ id: toolConnections.id })
-          .from(toolConnections)
-          .where(
-            and(
-              eq(toolConnections.companyId, companyId),
-              eq(toolConnections.connectionPurpose, "ai"),
-              eq(toolConnections.enabled, true),
-              eq(toolConnections.status, "active"),
-            ),
-          )
-          .limit(1);
-        return row;
-      } catch {
-        return undefined;
-      }
-    })(),
-    (async (): Promise<CloudTrialHeldIssueSummary[] | null> => {
-      try {
-        return await findHeldTrialIssuesFromDb(db, companyId);
-      } catch {
-        return null;
-      }
-    })(),
-  ]);
+  let existingAiConnection: { id: string } | undefined;
+  try {
+    [existingAiConnection] = await db
+      .select({ id: toolConnections.id })
+      .from(toolConnections)
+      .where(
+        and(
+          eq(toolConnections.companyId, companyId),
+          eq(toolConnections.connectionPurpose, "ai"),
+          eq(toolConnections.enabled, true),
+          eq(toolConnections.status, "active"),
+        ),
+      )
+      .limit(1);
+  } catch {
+    existingAiConnection = undefined;
+  }
   if (existingAiConnection) {
     keyStore.clearHeldIssues(companyId);
     return [];
+  }
+
+  const inMemory = keyStore.getHeldIssues(companyId);
+  let fromDb: CloudTrialHeldIssueSummary[] | null = null;
+  try {
+    fromDb = await findHeldTrialIssuesFromDb(db, companyId);
+  } catch {
+    fromDb = null;
   }
   if (!fromDb) {
     return inMemory;
