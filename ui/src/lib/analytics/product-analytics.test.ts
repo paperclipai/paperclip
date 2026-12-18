@@ -418,6 +418,24 @@ describe("product analytics", () => {
     expect(externalReset).toHaveBeenCalledTimes(1);
     expect(areFeatureFlagsLoaded()).toBe(false);
 
+    const anonymousCapture = vi.fn();
+    window.dispatchEvent(
+      new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
+        detail: { userId: "paperclip-id:u1", client: { capture: externalCapture } },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
+        detail: { client: { capture: anonymousCapture } },
+      }),
+    );
+    captureProductAnalyticsEvent(
+      "scoped_event",
+      { tab: "home" },
+      { userId: "paperclip-id:u1", onceKey: "scoped-anon-check" },
+    );
+    expect(anonymousCapture).not.toHaveBeenCalled();
+
     window.dispatchEvent(new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, { detail: null }));
     expect(unsubscribeFlags).toHaveBeenCalledTimes(1);
   });

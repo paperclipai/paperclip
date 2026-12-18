@@ -458,7 +458,7 @@ export function registerExternalProductAnalyticsClient(
     unsubscribeFeatureFlags: null,
   };
   externalState = next;
-  if (!state && next.userId) {
+  if (!state) {
     identifiedUserId = next.userId;
     featureFlagIdentityVersion += 1;
     notifyFeatureFlagListeners();
