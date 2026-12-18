@@ -367,6 +367,30 @@ export function createToolAccessDecisionCache(): ToolAccessDecisionCache {
   return new Map();
 }
 
+/**
+ * Seeds a listing's decision cache with context rows the caller already read
+ * and verified in the same operation, so the listing does not read them
+ * again. Each row must be exactly what the corresponding context read returns
+ * for that id; an existing entry is never replaced.
+ */
+export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows: {
+  agent?: { companyId: string; agentId: string };
+  run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null };
+  issue?: { id: string; companyId: string; projectId: string | null };
+  project?: { id: string; companyId: string };
+}) {
+  const seed = (key: string, value: unknown) => {
+    if (!cache.has(key)) cache.set(key, Promise.resolve(value));
+  };
+  if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId }]);
+  if (rows.run) {
+    const { id, ...run } = rows.run;
+    seed(`run:${id}`, [run]);
+  }
+  if (rows.issue) seed(`issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
+  if (rows.project) seed(`project:${rows.project.id}`, [{ companyId: rows.project.companyId }]);
+}
+
 function cachedRead<T>(
   cache: ToolAccessDecisionCache | undefined,
   state: DecisionCacheState | undefined,
@@ -1483,9 +1507,24 @@ export function filterPoliciesForAgent<
   return result;
 }
 
+/**
+ * The context an uncached decision loaded for one input. Pass it to
+ * `recordInvocation` or `writeAudit` for the same input object so they record
+ * the context the decision was made on instead of reading it again. A handle
+ * for any other input object is ignored.
+ */
+export type DecidedToolAccessContext = {
+  readonly input: ToolAccessDecisionInput;
+  /** @internal */
+  readonly loaded: unknown;
+};
+
 export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
-  // Policy administration includes authorized self-targeted changes. It cannot
-  // resolve governed action requests or modify principal permission grants.
+  async function decidedOrLoadedContext(input: ToolAccessDecisionInput, decided?: DecidedToolAccessContext) {
+    if (decided?.input === input) return decided.loaded as Awaited<ReturnType<typeof loadContext>>;
+    return loadContext(input);
+  }
+
   async function listPolicies(companyId: string) {
     return db
       .select()
@@ -2543,7 +2582,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision } = {},
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision;
+      /** Receives the context of each uncached decision this call makes. */
+      captureContext?: (context: DecidedToolAccessContext) => void } = {},
   ): Promise<ToolAccessDecision> {
     const consumedRateAdmissions: ConsumedRateAdmission[] = [];
     const result = await decideInternal(input, options, consumedRateAdmissions);
@@ -2554,12 +2595,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision;
+      captureContext?: (context: DecidedToolAccessContext) => void },
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
     const cache = input.consumeRateLimit === true || options.admittedInvocationId ? undefined : options.cache;
     const cacheState = getDecisionCacheState(cache);
     const loaded = await loadContext(input, cache, cacheState);
+    if (!cache) options.captureContext?.({ input, loaded });
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
     const admittedRates = options.admittedInvocationId
@@ -2842,8 +2885,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     input: ToolAccessDecisionInput,
     accessDecision: ToolAccessDecision,
     eventType: ToolAuditEventType = "policy_decision",
+    decidedContext?: DecidedToolAccessContext,
   ) {
-    const loaded = await loadContext(input);
+    const loaded = await decidedOrLoadedContext(input, decidedContext);
     const redaction = loaded.redaction;
     const ctx = loaded.ok ? loaded.ctx : {
       companyId: input.companyId,
@@ -2934,9 +2978,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   async function recordInvocation(
     input: ToolAccessDecisionInput,
     accessDecision: ToolAccessDecision,
-    recordOptions?: { claimIdempotencyKey?: boolean },
+    recordOptions?: { claimIdempotencyKey?: boolean; decidedContext?: DecidedToolAccessContext },
   ) {
-    const loaded = await loadContext(input);
+    const loaded = await decidedOrLoadedContext(input, recordOptions?.decidedContext);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
     const { ctx, redaction } = loaded;
     const requestIdentityHash = input.request.sideEffecting || accessDecision.decision === "require_approval"

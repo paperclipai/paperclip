@@ -209,6 +209,7 @@ import type {
   PluginToolDispatcher,
 } from "./plugin-tool-dispatcher.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { createGatewaySessionAttribution, type VerifiedGatewaySessionRows } from "./tool-gateway-session-attribution.js";
 import { secretService } from "./secrets.js";
 import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
@@ -278,7 +279,9 @@ import {
 import {
   createToolAccessDecisionCache,
   runContextSnapshotString,
+  seedToolAccessDecisionCache,
   toolAccessPolicyService,
+  type DecidedToolAccessContext,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
 import { toolDiscoveryScheduler, ToolDiscoveryBusyError } from "./tool-discovery-scheduler.js";
@@ -1739,19 +1742,24 @@ export function createToolGatewayService(
       signal?.throwIfAborted();
       // Legacy/plugin sessions may not carry identity fields. Resolve them from
       // the admitted run, never from parameters. Signed approvals keep their origin.
-      let identity = session.originatingAgentId ? { ...session, agentId: session.originatingAgentId } : session;
-      if (session.runId && !approvedAction && !session.identityContextId) {
-        const [run] = await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.id, session.runId), eq(heartbeatRuns.companyId, session.companyId)));
-        identity = await captureSessionIdentity({ ...identity, responsibleUserId: run?.responsibleUserId ?? session.responsibleUserId });
-      }
-      return injectionPrevention.classify({ companyId: identity.companyId, source: "gateway",
-        actorType: identity.actorType === "user" ? "user" : identity.agentId ? "agent" : "system",
+      const base = session.originatingAgentId ? { ...session, agentId: session.originatingAgentId } : session;
+      const contextFor = (identity: ToolGatewaySession) => ({ companyId: identity.companyId, source: "gateway" as const,
+        actorType: identity.actorType === "user" ? "user" as const : identity.agentId ? "agent" as const : "system" as const,
         actorId: identity.actorId ?? identity.agentId ?? identity.gatewayTokenId ?? identity.companyId,
         responsibleUserId: identity.responsibleUserId ?? null, agentId: identity.agentId,
         issueId: identity.issueId, projectId: identity.projectId, runId: identity.runId, identityContextId: identity.identityContextId,
         toolInvocationId, toolName: tool.name, toolType: tool.providerType, approvedAction,
-      }, content, signal);
+      });
+      if (!(session.runId && !approvedAction && !session.identityContextId)) {
+        return injectionPrevention.classify(contextFor(base), content, signal);
+      }
+      // Read the run's current identity only when the company's prevention
+      // setting applies; a disabled or unconfigured setting never uses it.
+      return injectionPrevention.classify(contextFor(base), content, signal, { completeContext: async () => {
+        const [run] = await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, session.runId!), eq(heartbeatRuns.companyId, session.companyId)));
+        return contextFor(await captureSessionIdentity({ ...base, responsibleUserId: run?.responsibleUserId ?? session.responsibleUserId }));
+      } });
     };
   }
   // Authorization links can contain one-time codes. Keep them briefly in memory;
@@ -1937,13 +1945,27 @@ export function createToolGatewayService(
     "deny_missing_tool",
   ]);
 
+  /**
+   * Collects the context a decision loaded for exactly `input`, so the call's
+   * invocation record and audit reuse it instead of reading it again.
+   */
+  function decidedContextFor(input: ToolAccessDecisionInput) {
+    let decided: DecidedToolAccessContext | undefined;
+    return {
+      captureContext: (context: DecidedToolAccessContext) => {
+        if (context.input === input) decided = context;
+      },
+      get context() { return decided; },
+    };
+  }
+
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
-    recordOptions?: { claimIdempotencyKey?: boolean },
+    recordOptions?: { claimIdempotencyKey?: boolean; decidedContext?: DecidedToolAccessContext },
   ) {
     if (!decision.allowed && INVALID_CONTEXT_DENIAL_CODES.has(decision.reasonCode)) {
-      await policyService.writeAudit(input, decision);
+      await policyService.writeAudit(input, decision, undefined, recordOptions?.decidedContext);
       throw new ToolGatewayHttpError(
         policyErrorStatus(decision),
         decision.explanation,
@@ -2774,6 +2796,10 @@ export function createToolGatewayService(
     });
   }
 
+  // What each authenticated session already read: listing seeds and the
+  // responsible person for its activity rows.
+  const sessionAttribution = createGatewaySessionAttribution<ToolGatewaySession>(db);
+
   async function writeAudit(input: {
     session?: ToolGatewaySession | null;
     companyId: string;
@@ -2897,7 +2923,7 @@ export function createToolGatewayService(
       input.session?.gatewayId ??
       input.agentId ??
       input.companyId;
-    await logActivity(db, {
+    const activity = {
       companyId: input.companyId,
       actorType:
         input.actorType ??
@@ -2915,6 +2941,10 @@ export function createToolGatewayService(
       agentId: input.agentId,
       runId: input.runId,
       issueId: input.issueId,
+    } satisfies Omit<LogActivityInput, "details">;
+    await logActivity(db, {
+      ...activity,
+      ...(input.session ? { responsibleUserIdOverride: await sessionAttribution.responsibleUserId(input.session, activity) } : {}),
       details: {
         gatewaySessionId: input.session?.id ?? null,
         gatewayId: input.session?.gatewayId ?? null,
@@ -3917,15 +3947,18 @@ export function createToolGatewayService(
     }
     const hasOnDemandTargets = !exact && connectedTools.some(isOnDemandRemoteTool);
     const virtualTools = hasOnDemandTargets ? VIRTUAL_TOOLS : [];
-    const githubBotTools = await githubBotToolsForSession(db, session);
-    const tool = [...await toolsForAgent(session.companyId, session.agentId), ...connectedTools, ...virtualTools, ...githubBotTools, ...await slackToolsForSession(db, session), ...await spekoToolsForSession(db, session)]
-      .filter(
-        (candidate) =>
-          session.agentId ||
-          (candidate.providerType !== "paperclip_self" &&
-            candidate.providerType !== "paperclip_plugin"),
-      )
-      .find((candidate) => candidate.name === toolName);
+    const sessionVisible = (candidate: ToolGatewayDescriptor) =>
+      session.agentId ||
+      (candidate.providerType !== "paperclip_self" &&
+        candidate.providerType !== "paperclip_plugin");
+    // The first match wins, so chat-bot and Speko tools (each a read) are
+    // listed only when no earlier tool already has this name.
+    const tool = [...await toolsForAgent(session.companyId, session.agentId), ...connectedTools, ...virtualTools]
+      .filter(sessionVisible)
+      .find((candidate) => candidate.name === toolName)
+      ?? [...await githubBotToolsForSession(db, session), ...await slackToolsForSession(db, session), ...await spekoToolsForSession(db, session)]
+        .filter(sessionVisible)
+        .find((candidate) => candidate.name === toolName);
     if (!tool) {
       throw new ToolGatewayHttpError(
         404,
@@ -4297,6 +4330,14 @@ export function createToolGatewayService(
       (session.agentId || (tool.providerType !== "paperclip_self" && tool.providerType !== "paperclip_plugin")),
     );
     return withScopedDecisionCache(matchingToolDiscoveryScope(db, session), async (decisionCache) => {
+      const verified = sessionAttribution.verifiedRows(session);
+      if (verified || session.agentId) {
+        seedToolAccessDecisionCache(decisionCache, {
+          ...verified,
+          // assertAgentInCompany above verified this agent is in the company.
+          ...(session.agentId ? { agent: { companyId: session.companyId, agentId: session.agentId } } : {}),
+        });
+      }
       const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
         tools,
         (tool) => policyInputForTool({ session, tool }),
@@ -10674,6 +10715,8 @@ export function createToolGatewayService(
     }
     let agentId = row.gateway.agentId ?? (nativeAssignment ? nativeOwner as string : null);
     let runId: string | null = null;
+    let verifiedRows: VerifiedGatewaySessionRows | undefined;
+    let verifiedRunResponsibleUserId: string | null = null;
     let responsibleUserId: string | null = null;
     let issueId = row.gateway.issueId;
     let projectId = row.gateway.projectId;
@@ -10696,6 +10739,7 @@ export function createToolGatewayService(
           responsibleUserId: heartbeatRuns.responsibleUserId,
           issueId: boundRunIssueIdSql(),
           projectId: runContextSnapshotString("projectId"),
+          routineId: runContextSnapshotString("routineId"),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, tokenRunId))
@@ -10741,6 +10785,14 @@ export function createToolGatewayService(
         responsibleUserId = run.responsibleUserId;
         issueId = runContext.issueId;
         projectId = runContext.projectId;
+        // resolveRunContext verified these exact rows: the issue and project
+        // are in the gateway's company and the project is the issue's.
+        verifiedRunResponsibleUserId = run.responsibleUserId;
+        verifiedRows = {
+          run: { id: tokenRunId, companyId: run.companyId, agentId: run.agentId, issueId: run.issueId, projectId: run.projectId, routineId: run.routineId },
+          ...(runContext.issueId ? { issue: { id: runContext.issueId, companyId: row.gateway.companyId, projectId: runContext.projectId } } : {}),
+          ...(runContext.projectId ? { project: { id: runContext.projectId, companyId: row.gateway.companyId } } : {}),
+        };
       } catch {
         return recordNamedGatewayAuthFailure({
           gatewayId: input.gatewayId,
@@ -10820,7 +10872,9 @@ export function createToolGatewayService(
     ]);
     if (lastUsedResult.status === "rejected") throw lastUsedResult.reason;
     if (limitResult.status === "rejected") throw limitResult.reason;
-    return captureSessionIdentity(session);
+    const authenticated = await captureSessionIdentity(session);
+    if (verifiedRows) sessionAttribution.recordAuthentication(authenticated, verifiedRows, verifiedRunResponsibleUserId);
+    return authenticated;
   }
 
   /**
@@ -14730,7 +14784,8 @@ export function createToolGatewayService(
           idempotencyKey: input.idempotencyKey,
           consumeRateLimit: true,
         });
-        let accessDecision = await policyService.decide(decisionInput);
+        const decided = decidedContextFor(decisionInput);
+        let accessDecision = await policyService.decide(decisionInput, { captureContext: decided.captureContext });
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
@@ -14752,11 +14807,12 @@ export function createToolGatewayService(
         const recorded = await recordToolInvocation(
           decisionInput,
           accessDecision,
-          accessDecision.reasonCode === "github_repo_outside_app_installations"
-            ? { claimIdempotencyKey: false }
-            : undefined,
+          {
+            ...(accessDecision.reasonCode === "github_repo_outside_app_installations" ? { claimIdempotencyKey: false } : {}),
+            decidedContext: decided.context,
+          },
         );
-        await policyService.writeAudit(decisionInput, accessDecision);
+        await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
         invocationId = recorded.invocation.id;
         const retryingSlackRateLimit = recorded.replayed && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
           ? await claimSlackRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
@@ -15342,12 +15398,14 @@ export function createToolGatewayService(
         parameters: requestedParameters,
         consumeRateLimit: true,
       });
-      const accessDecision = await policyService.decide(decisionInput);
+      const decided = decidedContextFor(decisionInput);
+      const accessDecision = await policyService.decide(decisionInput, { captureContext: decided.captureContext });
       const recorded = await recordToolInvocation(
         decisionInput,
         accessDecision,
+        { decidedContext: decided.context },
       );
-      await policyService.writeAudit(decisionInput, accessDecision);
+      await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
       invocationId = recorded.invocation.id;
 
       if (recorded.replayed) {
