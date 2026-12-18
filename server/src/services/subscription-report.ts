@@ -5,14 +5,16 @@ import { notFound } from "../errors.js";
 import { ordinaryInputTokens } from "./costs.js";
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
 import { canEditSubscription, canonicalSubscriptionId, type SubscriptionActor } from "./subscriptions.js";
+import { usageKnown } from "./token-usage-provenance.js";
 
 export function emptySubscriptionUsage(): SubscriptionUsage {
-  return { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costCents: "0.0000000", eventCount: 0, estimatedEventCount: 0, unpricedEventCount: 0 };
+  return { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, usageKnown: true, costCents: "0.0000000", eventCount: 0, estimatedEventCount: 0, unpricedEventCount: 0 };
 }
 
 function addUsage(target: SubscriptionUsage, source: SubscriptionUsage) {
   target.costCents = addCents(target.costCents, source.costCents);
   for (const key of ["inputTokens", "cachedInputTokens", "outputTokens", "eventCount", "estimatedEventCount", "unpricedEventCount"] as const) target[key] += Number(source[key]);
+  target.usageKnown = target.usageKnown !== false && source.usageKnown !== false;
 }
 
 type RawPricePayload = {
@@ -76,6 +78,7 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
       inputTokens: number;
       cachedInputTokens: number;
       outputTokens: number;
+      usageKnown: boolean;
       costCents: string;
       eventCount: number;
       estimatedEventCount: number;
@@ -196,6 +199,7 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
         coalesce(sum(${ordinaryInputTokens}), 0)::double precision AS "inputTokens",
         coalesce(sum(${costEvents.cachedInputTokens}), 0)::double precision AS "cachedInputTokens",
         coalesce(sum(${costEvents.outputTokens}), 0)::double precision AS "outputTokens",
+        ${usageKnown} AS "usageKnown",
         coalesce(sum(${costEvents.costCents}), 0)::text AS "costCents",
         count(*)::int AS "eventCount",
         count(*) FILTER (WHERE ${costEvents.costStatus} = 'estimated')::int AS "estimatedEventCount",
@@ -218,6 +222,7 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
         reg."inputTokens",
         reg."cachedInputTokens",
         reg."outputTokens",
+        reg."usageKnown",
         reg."costCents",
         reg."eventCount",
         reg."estimatedEventCount",

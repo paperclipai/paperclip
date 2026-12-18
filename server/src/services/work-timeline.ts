@@ -13,6 +13,7 @@ import {
   issueThreadInteractions,
 } from "@paperclipai/db";
 import { executionIssueCondition } from "./issue-visibility.js";
+import { tokenAccountingProvenance } from "./token-usage-provenance.js";
 import {
   activeTimelineUser,
   collectNonRunCandidateIssueIds,
@@ -660,6 +661,7 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
         continuationAttempt: row.continuationAttempt,
         invocationSource: row.invocationSource ?? null,
         usage: normalizeRunUsage(row.usageJson),
+        usageKnown: tokenAccountingProvenance(row.usageJson) !== undefined,
       });
     }
 

@@ -237,7 +237,7 @@ function lateDeltaTotals(usage: Record<string, unknown>) {
   const saved = (usage.accountingLateDeltas ?? {}) as Record<string, unknown>;
   const count = (key: string) => typeof saved[key] === "number" ? saved[key] as number : 0;
   return { tokens: { inputTokens: count("inputTokens"), cachedInputTokens: count("cachedInputTokens"), outputTokens: count("outputTokens") },
-    units: typeof saved.units === "string" ? BigInt(saved.units) : 0n };
+    units: typeof saved.units === "string" ? BigInt(saved.units) : 0n, inferred: saved.inferred === true };
 }
 
 function formatUsdUnits(units: bigint) {
@@ -284,6 +284,7 @@ function lateUsageGrowth(previous: Record<string, unknown>, late: UsageReceiptEn
       cachedInputTokens: deltas.tokens.cachedInputTokens + tokens.cachedInputTokens,
       outputTokens: deltas.tokens.outputTokens + tokens.outputTokens,
       units: String(deltas.units + (units ?? 0n)),
+      ...(deltas.inferred || late.lateDelta.attribution === "inferred" ? { inferred: true } : {}),
     } } : {}),
     // Keep the integrity check's receipt total equal to the run's charges.
     ...(subscription || units === null || totalUnits === null ? {} : { cacheAdjustedCostUsd: null, costUsd: null, costUsdExact: formatUsdUnits(totalUnits) }),

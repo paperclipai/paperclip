@@ -263,6 +263,7 @@ describeEmbeddedPostgres("work timeline aggregation", () => {
         end: null,
         status: "running",
         usage: { inputTokens: 120, cachedInputTokens: 30, outputTokens: 50, totalTokens: 200 },
+        usageKnown: false,
       }),
       expect.objectContaining({ runId: activityRunId, issueId: parentIssueId, status: "completed" }),
     ]));
