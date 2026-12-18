@@ -56,7 +56,7 @@ import {
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
-import { evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb } from "../../../services/agent-invokability.js";
+import { erroredAgentRecoveryWakeupCurrent, evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
@@ -329,6 +329,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         errorRecoveryInvokable: errored
           ? (await evaluateErroredAgentRecoveryInvokabilityFromDb(tx, agent)).invokable
           : false };
+    },
+
+    async erroredAgentRecoveryWakeupCurrent({ companyId, agentId, requestedByActorType, reason, payload }) {
+      return erroredAgentRecoveryWakeupCurrent(tx, { requestedByActorType, reason, payload }, { id: agentId, companyId });
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {

@@ -249,6 +249,83 @@ describeEmbeddedPostgres("heartbeat execution-start gate on an errored agent", (
     expect(await runStatus(automaticRunId)).toMatchObject({ status: "succeeded" });
   });
 
+  async function insertFinishedFailedRun(
+    companyId: string,
+    agentId: string,
+    finishedAt: Date,
+    errorCode = "adapter_runtime_error",
+  ) {
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "on_demand",
+      triggerDetail: "manual",
+      status: "failed",
+      errorCode,
+      responsibleUserId: "board-user",
+      createdAt: finishedAt,
+      finishedAt,
+    });
+    return runId;
+  }
+
+  function insertConnectionRepairRun(
+    companyId: string,
+    agentId: string,
+    repairSourceRunId: string,
+    createdAt = new Date(),
+  ) {
+    return insertQueuedRun(companyId, agentId, {
+      reason: "issue_commented",
+      requestedByActorType: "user",
+      requestedByActorId: "board-user",
+      payload: {
+        issueId: "issue-1",
+        interactionId: "interaction-1",
+        interactionKind: "connection_intent",
+        interactionStatus: "accepted",
+        repairsProviderAuthentication: true,
+        repairSourceRunId,
+      },
+    }, createdAt);
+  }
+
+  it("does not revive an errored agent on a connection-repair stamp whose evidence no longer matches the current error", async () => {
+    const { companyId, agentId } = await insertAgent("error");
+    const repairSourceRunId = await insertFinishedFailedRun(companyId, agentId,
+      new Date(Date.now() - 120_000), "claude_auth_required");
+    await insertFinishedFailedRun(companyId, agentId, new Date(Date.now() - 60_000));
+    const { runId } = await insertConnectionRepairRun(companyId, agentId, repairSourceRunId);
+
+    await expect(heartbeat.resumeQueuedRuns()).resolves.toBeUndefined();
+    await heartbeat.drainActiveRunExecutions();
+
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(await runStatus(runId)).toMatchObject({ status: "queued" });
+    expect(await agentStatus(agentId)).toBe("error");
+  });
+
+  it("revives an errored agent on a connection-repair wake when its stamped run is still the current AI-auth failure", async () => {
+    const { companyId, agentId } = await insertAgent("error");
+    const repairSourceRunId = await insertFinishedFailedRun(companyId, agentId,
+      new Date(Date.now() - 60_000), "claude_auth_required");
+    const { runId } = await insertConnectionRepairRun(companyId, agentId, repairSourceRunId);
+    const statusAtExecution: string[] = [];
+    mockAdapterExecute.mockImplementation(async (context: { runId: string }) => {
+      statusAtExecution.push(String(await agentStatus(agentId)));
+      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+        summary: "Errored-agent execution-start test run.", provider: "test", model: "test-model" };
+    });
+
+    await expect(heartbeat.resumeQueuedRuns()).resolves.toBeUndefined();
+    await heartbeat.drainActiveRunExecutions();
+
+    expect(statusAtExecution[0]).toBe("running");
+    expect(await runStatus(runId)).toMatchObject({ status: "succeeded" });
+  });
+
   it("parks the whole queue when the errored agent's reporting chain no longer supports recovery", async () => {
     const { companyId, agentId } = await insertAgent("error");
     const managerId = randomUUID();

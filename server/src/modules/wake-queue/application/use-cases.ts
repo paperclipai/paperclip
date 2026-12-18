@@ -320,11 +320,19 @@ async function runReleaseDrain(
         errorRecoveryInvokable: deferredAgent?.errorRecoveryInvokable === true,
       },
       wake: {
-        personRequestedRecovery: isErroredAgentRecoveryWakeup({
-          requestedByActorType: workingCandidate.requestedByActorType,
-          reason: workingCandidate.reason,
-          payload: workingCandidate.payload,
-        }),
+        personRequestedRecovery: deferredAgent?.errored === true
+          ? await ports.transaction.erroredAgentRecoveryWakeupCurrent({
+            companyId: run.companyId,
+            agentId: candidate.agentId,
+            requestedByActorType: workingCandidate.requestedByActorType,
+            reason: workingCandidate.reason,
+            payload: workingCandidate.payload,
+          })
+          : isErroredAgentRecoveryWakeup({
+            requestedByActorType: workingCandidate.requestedByActorType,
+            reason: workingCandidate.reason,
+            payload: workingCandidate.payload,
+          }),
         personRequested: workingCandidate.requestedByActorType === "user",
       },
       pauseHold: { activePauseHold: pauseHold.activePauseHold, treeHoldInteractionWake: pauseHold.treeHoldInteractionWake },

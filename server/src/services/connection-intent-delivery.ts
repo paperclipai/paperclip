@@ -21,7 +21,7 @@ export async function wakeConnectionIntentAfterResolution(
   input: {
     loaded: {
       issue: { id: string; assigneeAgentId: string | null; status: string };
-      interaction: { id: string; resolvedAt?: string | Date | null; payload?: unknown; addresseeUserId?: string | null };
+      interaction: { id: string; resolvedAt?: string | Date | null; payload?: unknown; addresseeUserId?: string | null; sourceRunId?: string | null };
     };
     status: string;
     actorId: string;
@@ -51,7 +51,12 @@ export async function wakeConnectionIntentAfterResolution(
       mutation: "interaction",
       // Wake classification reads the payload on stored rows, where the
       // context snapshot may be absent, so the AI-repair marker lives here too.
-      ...(repairsProviderAuthentication ? { repairsProviderAuthentication: true } : {}),
+      // repairSourceRunId is the evidence behind that conclusion: gates that
+      // would lift a current agent error re-derive it against the agent's
+      // latest run rather than trusting this delivery-time stamp.
+      ...(repairsProviderAuthentication
+        ? { repairsProviderAuthentication: true, repairSourceRunId: input.loaded.interaction.sourceRunId ?? null }
+        : {}),
     },
     idempotencyKey: `connection-intent:${input.loaded.interaction.id}:${input.status}`,
     requestedByActorType: input.actorType ?? "user",
@@ -75,7 +80,9 @@ export async function wakeConnectionIntentAfterResolution(
         : {}),
       // Provider authentication repair retains its existing restart fence.
       // Tool access alone asks the harness to refresh tools on recovery.
-      ...(repairsProviderAuthentication ? { forceFreshSession: true } : { refreshTools: true }),
+      ...(repairsProviderAuthentication
+        ? { forceFreshSession: true, repairSourceRunId: input.loaded.interaction.sourceRunId ?? null }
+        : { refreshTools: true }),
     },
     issueStateGuard: {
       statuses: ["in_progress", "in_review"],
