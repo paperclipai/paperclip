@@ -88,7 +88,7 @@ export function boardChatRoutes(
       return content;
     } catch {
       return (
-        "You are a board-level assistant helping a human manage their AI-agent " +
+        "You are a Conference Room assistant helping a human manage their AI-agent " +
         "company through Paperclip. Help them create companies, hire agents, " +
         "approve tasks, and monitor their organization. Be conversational, " +
         "strategic, and concise."
@@ -116,7 +116,7 @@ export function boardChatRoutes(
     // else rather than lending the server's shell to remote users.
     if (opts.deploymentMode !== "local_trusted") {
       res.status(403).json({
-        error: "Board chat is only available on local single-operator instances",
+        error: "The Conference Room is only available on local single-operator instances",
         code: "DEPLOYMENT_MODE_UNSUPPORTED",
       });
       return;
@@ -141,7 +141,7 @@ export function boardChatRoutes(
     // 2 minutes; cap simultaneous spawns instead of forking without bound.
     if (liveBoardChats >= MAX_CONCURRENT_BOARD_CHATS) {
       res.status(429).json({
-        error: "Too many concurrent board chats — retry shortly",
+        error: "Too many concurrent Conference Room chats — retry shortly",
         code: "BOARD_CHAT_BUSY",
       });
       return;
@@ -154,10 +154,10 @@ export function boardChatRoutes(
     // Find or create the standing "Board Operations" issue that anchors the
     // board conversation + decision log.
     if (!issueId) {
-      const companyIssues = await issueSvc.list(companyId, { q: "Board Operations" });
+      const companyIssues = await issueSvc.list(companyId, { q: "Operations" });
       const boardIssue = companyIssues.find(
         (i) =>
-          i.title === "Board Operations" &&
+          (i.title === "Conference Room Operations" || i.title === "Board Operations") &&
           i.status !== "done" &&
           i.status !== "cancelled",
       );
@@ -165,9 +165,9 @@ export function boardChatRoutes(
         issueId = boardIssue.id;
       } else {
         const created = await issueSvc.create(companyId, {
-          title: "Board Operations",
+          title: "Conference Room Operations",
           description:
-            "Standing issue for board concierge conversations and decision log",
+            "Standing task for Conference Room conversations and decisions",
           // `todo` rather than `in_progress`: this is an unassigned standing
           // issue, and the service rejects in_progress issues without an
           // assignee.
@@ -395,7 +395,7 @@ export function boardChatRoutes(
           `data: ${JSON.stringify({
             type: "error",
             message:
-              "Could not start the board assistant. Is the `claude` CLI installed and on PATH?",
+              "Could not start the Conference Room assistant. Is the `claude` CLI installed and on PATH?",
           })}\n\n`,
         );
         res.end();

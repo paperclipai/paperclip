@@ -10,7 +10,6 @@ import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type P
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import * as legacy from "../heartbeat.js";
 import { createHeartbeatRunState } from "./run-state.js";
-import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
 import * as extracted from "./retries.js";
 import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import type { HeartbeatRetryDependencies } from "./retries.js";
@@ -20,7 +19,6 @@ type Agent = typeof agents.$inferSelect;
 
 function callbacks() {
   return {
-    hasCaseHandoffForRun: vi.fn<HeartbeatRetryDependencies["hasCaseHandoffForRun"]>(async () => false),
     getRun: vi.fn<HeartbeatRetryDependencies["getRun"]>(async () => null),
     getAgent: vi.fn<HeartbeatRetryDependencies["getAgent"]>(async () => undefined),
     resolveSessionBeforeForWakeup: vi.fn(async () => null),
@@ -93,6 +91,18 @@ describe("heartbeat retry module callbacks", () => {
     const run = { ...unitRun(), errorCode: "provider_quota", resultJson: { errorFamily: "provider_quota",
       providerFailure: { schema: "paperclip.provider-failure.v1", provider: "openai", phase: "turn",
         category: "quota_exhausted", message: "Check billing", retryability: "requires_action" } } } as Run;
+    const result = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, {} as Agent);
+    expect(result).toMatchObject({ outcome: "not_scheduled", issueId: "issue" });
+    expect(database.access).not.toHaveBeenCalled();
+    expect(deps.appendRunEvent).not.toHaveBeenCalled();
+  });
+
+  it.each(["authentication", "permission"] as const)("does not schedule provider work for %s failures that require user action", async (category) => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = { ...unitRun(), errorCode: "adapter_failed", resultJson: { errorFamily: "transient_upstream",
+      providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn",
+        category, message: "Not logged in · Please run /login", retryability: "requires_action" } } } as Run;
     const result = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, {} as Agent);
     expect(result).toMatchObject({ outcome: "not_scheduled", issueId: "issue" });
     expect(database.access).not.toHaveBeenCalled();
@@ -182,22 +192,6 @@ describe("heartbeat retry module callbacks", () => {
     const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, { adapterType: "codex_local" } as Agent);
     expect(retry).toMatchObject({ outcome: "retry_exhausted", maxAttempts: 30 });
     expect(deps.escalatePlanApprovalResumeFailureNeedsAttention).toHaveBeenCalledWith(expect.objectContaining({ run, maxAttempts: 30 }));
-  });
-
-  it("leaves successor work to the committed case handoff without retry escalation", async () => {
-    const database = guardedDatabase();
-    const deps = callbacks();
-    deps.hasCaseHandoffForRun.mockResolvedValue(true);
-    const run = unitRun();
-    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
-      run, { adapterType: "codex_local" } as Agent,
-      { retryReason: legacy.INTERACTION_CONTINUATION_INFRA_RETRY_REASON, maxAttempts: 0 },
-    );
-    expect(retry).toMatchObject({ outcome: "not_scheduled", issueId: "issue" });
-    expect(deps.hasCaseHandoffForRun).toHaveBeenCalledWith(run);
-    expect(deps.appendRunEvent).not.toHaveBeenCalled();
-    expect(deps.escalatePlanApprovalResumeFailureNeedsAttention).not.toHaveBeenCalled();
-    expect(database.access).not.toHaveBeenCalled();
   });
 
   it("does not schedule a transient retry for a run cancelled by issue reassignment", async () => {
@@ -339,7 +333,6 @@ describePostgres("heartbeat retry module database wiring", () => {
     const state = createHeartbeatRunState(db);
     const deps = {
       ...callbacks(), getRun: state.getRun, getAgent: state.getAgent,
-      hasCaseHandoffForRun: async (run: Pick<Run, "id" | "companyId">) => Boolean(await pendingCaseHandoffForRun(db, run.id, run.companyId)),
       resolveSessionBeforeForWakeup: state.resolveSessionBeforeForWakeup,
       getAgentInvokability: (agent: Agent | null | undefined) => evaluateAgentInvokabilityFromDb(db, agent),
       runDispatch: createRunDispatch(db),

@@ -46,6 +46,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import * as productTelemetry from "../services/product-telemetry.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import { agentService } from "../services/agents.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INTERACTIONS_TEST_DATABASE_URL");
@@ -321,6 +322,16 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const created = await interactionsSvc.create(issue, input, { userId: "local-board" });
     if (created.kind !== "ask_user_questions") throw new Error("expected questions");
     expect(created.payload.questionSet).toEqual(questionSet);
+    const [pending] = await interactionsSvc.listForIssue(issueId);
+    if (pending?.kind !== "ask_user_questions") throw new Error("expected pending questions");
+    expect(pending.payload.questionSet).toEqual(questionSet);
+    const presented = presentReviewQuestion(pending);
+    if (presented.kind !== "ask_user_questions") throw new Error("expected a question card");
+    expect(presented.payload.questionSet?.questions).toEqual([
+      questionSet.questions[0],
+      { ...questionSet.questions[1], customAnswer: { enabled: true } },
+      { ...questionSet.questions[2], customAnswer: { enabled: true } },
+    ]);
     expect(created.payload.questions.map((question) => question.id)).toEqual(["repo", "scope", "hosting"]);
     expect(await interactionsSvc.create(issue, input, { userId: "local-board" })).toEqual(created);
     await expect(interactionsSvc.answerQuestions(issue, created.id, { answers: [{ questionId: "repo", optionIds: [], otherText: "https://example.com/repo" }] }, { userId: "local-board" })).rejects.toThrow("requires an answer");
@@ -328,12 +339,30 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.question, notified);
     const answered = await interactionsSvc.answerQuestions(issue, created.id, { answers: [
       { questionId: "repo", optionIds: [], otherText: "https://example.com/repo" },
-      { questionId: "scope", optionIds: ["all"] },
-      { questionId: "hosting", optionIds: ["existing", "new"] },
+      { questionId: "scope", optionIds: [], otherText: "Only the billing changes" },
+      { questionId: "hosting", optionIds: ["existing", "new"], otherText: "Also prepare staging" },
     ] }, { userId: "local-board" });
     unsubscribe();
     expect(notified).toHaveBeenCalledTimes(1);
     expect(answered.status).toBe("answered");
+  });
+
+  it("keeps explicitly closed legacy and canonical choices closed through resolution", async () => {
+    const { companyId, issueId } = await seedSourceQuestionFixture({});
+    const issue = { id: issueId, companyId };
+    const options = [{ id: "email", label: "Email" }, { id: "inbox", label: "Inbox" }];
+    const common = { id: "channel", prompt: "Which channel?", required: true, options };
+    for (const payload of [
+      { version: 1 as const, questions: [{ ...common, selectionMode: "single" as const, allowOther: false }] },
+      { version: 1 as const, questionSet: { schema: "paperclip.question_set.v1" as const,
+        questions: [{ ...common, answerMode: "single_select" as const, customAnswer: { enabled: false } }] } },
+    ]) {
+      const card = await interactionsSvc.create(issue, { kind: "ask_user_questions", payload }, { userId: "local-board" });
+      await expect(interactionsSvc.answerQuestions(issue, card.id, { answers: [{ questionId: "channel", optionIds: [], otherText: "Custom" }] },
+        { userId: "local-board" })).rejects.toThrow("only allows listed options");
+      const answered = await interactionsSvc.answerQuestions(issue, card.id, { answers: [{ questionId: "channel", optionIds: ["email"] }] }, { userId: "local-board" });
+      expect(answered.status).toBe("answered");
+    }
   });
 
   it("rejects canonical text and custom answers that violate constraints before resolution", async () => {

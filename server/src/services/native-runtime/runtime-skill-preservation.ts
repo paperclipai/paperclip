@@ -101,17 +101,99 @@ async function readSource(asset: NativeRuntimeAssetReference) {
   return { manifestText, files };
 }
 
-async function captureSkills(db: Db, companyId: string, admitted: ReturnType<typeof admittedRuntimeSkills>, storage?: StorageService, signal?: AbortSignal) {
-  const store = skillPackageStore(db, storage), assets: PreservedRuntimeSkill[] = [];
-  for (const skill of admitted.skills) {
+type CachedPreservedSkill = {
+  manifestText: string;
+  packageSnapshotId: string;
+  packageContentHash: string;
+  verifiedAt: number;
+};
+
+const MAX_VERIFIED_PRESERVED_SKILLS = 256;
+const VERIFIED_PRESERVED_SKILL_TTL_MS = 5 * 60_000;
+const verifiedPreservedSkillsByStorage = new WeakMap<StorageService, Map<string, CachedPreservedSkill>>();
+
+function verifiedPreservedSkillsMap(storage: StorageService): Map<string, CachedPreservedSkill> {
+  let map = verifiedPreservedSkillsByStorage.get(storage);
+  if (!map) {
+    map = new Map();
+    verifiedPreservedSkillsByStorage.set(storage, map);
+  }
+  return map;
+}
+
+function verifiedPreservedSkillKey(companyId: string, storage: StorageService, bundle: NativeRuntimeAssetReference): string {
+  return `${resolvePaperclipInstanceRoot()}:${companyId}:${storage.provider}:${bundle.digest}:${bundle.manifestDigest}:${bundle.fileCount}:${bundle.totalBytes}`;
+}
+
+function rememberVerifiedPreservedSkill(
+  storage: StorageService,
+  key: string,
+  entry: CachedPreservedSkill,
+): void {
+  const map = verifiedPreservedSkillsMap(storage);
+  map.delete(key);
+  while (map.size >= MAX_VERIFIED_PRESERVED_SKILLS) {
+    map.delete(map.keys().next().value!);
+  }
+  map.set(key, entry);
+}
+
+async function captureSkills(
+  db: Db,
+  companyId: string,
+  admitted: ReturnType<typeof admittedRuntimeSkills>,
+  storage?: StorageService,
+  signal?: AbortSignal,
+  options?: { allowVerifiedCache?: boolean },
+) {
+  const shared = storage ?? getStorageService();
+  const store = skillPackageStore(db, shared);
+  const allowCache = options?.allowVerifiedCache === true;
+  const cacheMap = allowCache ? verifiedPreservedSkillsMap(shared) : null;
+  const now = Date.now();
+  return Promise.all(admitted.skills.map(async (skill): Promise<PreservedRuntimeSkill> => {
     signal?.throwIfAborted();
+    const cacheKey = cacheMap ? verifiedPreservedSkillKey(companyId, shared, skill.bundle) : null;
+    if (cacheMap && cacheKey) {
+      const cached = cacheMap.get(cacheKey);
+      if (cached && now - cached.verifiedAt < VERIFIED_PRESERVED_SKILL_TTL_MS) {
+        const candidate: PreservedRuntimeSkill = {
+          key: skill.key,
+          runtimeName: skill.runtimeName,
+          bundle: skill.bundle,
+          manifestText: cached.manifestText,
+          packageSnapshotId: cached.packageSnapshotId,
+          packageContentHash: cached.packageContentHash,
+        };
+        if (await preservedAssetDurable(store, companyId, candidate, "metadata")) {
+          return candidate;
+        }
+        cacheMap.delete(cacheKey);
+      } else if (cached) {
+        cacheMap.delete(cacheKey);
+      }
+    }
     const captured = await withRuntimeAssetUse(skill.bundle.digest, () => readSource(skill.bundle), true);
     const packageSnapshotId = await store.prepare(companyId, captured.files, true, signal);
     if (!await store.verifyDurable(companyId, packageSnapshotId, signal)) throw new Error("runtime_skill_package_not_durable");
-    assets.push({ key: skill.key, runtimeName: skill.runtimeName, bundle: skill.bundle, manifestText: captured.manifestText,
-      packageSnapshotId, packageContentHash: skillSnapshotHash(captured.files) });
-  }
-  return assets;
+    const packageContentHash = skillSnapshotHash(captured.files);
+    if (cacheKey) {
+      rememberVerifiedPreservedSkill(shared, cacheKey, {
+        manifestText: captured.manifestText,
+        packageSnapshotId,
+        packageContentHash,
+        verifiedAt: Date.now(),
+      });
+    }
+    return {
+      key: skill.key,
+      runtimeName: skill.runtimeName,
+      bundle: skill.bundle,
+      manifestText: captured.manifestText,
+      packageSnapshotId,
+      packageContentHash,
+    };
+  }));
 }
 
 async function lockPackages(db: Db, companyId: string, assets: PreservedRuntimeSkill[]) {
@@ -141,11 +223,12 @@ export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & {
   if (previous != null && !receipt) throw new Error("runtime_skill_preservation_receipt_invalid");
   if (receipt) {
     const store = skillPackageStore(db, shared);
-    for (const asset of receipt.assets) {
-      if (!await preservedAssetDurable(store, input.companyId, asset, "metadata")) throw new Error("runtime_skill_package_not_durable");
-    }
+    const durableResults = await Promise.all(
+      receipt.assets.map((asset) => preservedAssetDurable(store, input.companyId, asset, "metadata")),
+    );
+    if (durableResults.some((durable) => !durable)) throw new Error("runtime_skill_package_not_durable");
   } else receipt = { schema: RUNTIME_SKILL_PRESERVATION_SCHEMA, inputDigest: admitted.inputDigest,
-    bindingDigest: admitted.bindingDigest, assets: await captureSkills(db, input.companyId, admitted, shared, input.signal) };
+    bindingDigest: admitted.bindingDigest, assets: await captureSkills(db, input.companyId, admitted, shared, input.signal, { allowVerifiedCache: true }) };
   return { inputDigest: admitted.inputDigest, receipt };
 }
 

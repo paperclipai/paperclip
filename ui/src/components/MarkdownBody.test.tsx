@@ -872,4 +872,26 @@ describe("MarkdownBody", () => {
     expect(html).toContain('href="/ACME/issues/ACME-1"');
   });
 
+  it("renders queued pull request links with queued state and icon instead of open green", () => {
+    const href = "https://github.com/paperclipai/paperclip/pull/24438";
+    const html = renderMarkdown(`[PR #24438](${href})`, [], {
+      externalReferences: {
+        [href]: {
+          providerKey: "github",
+          objectType: "pull_request",
+          displayKey: "GitHub Pull Request",
+          displayTitle: "paperclipai/paperclip#24438: Queued change",
+          statusCategory: "waiting",
+          statusLabel: "Queued",
+          statusIconKey: "git-merge-queue",
+          liveness: "fresh",
+        },
+      },
+    });
+
+    expect(html).toContain('data-link-state="queued"');
+    expect(html).toContain('data-state="queued"');
+    expect(html).toContain("lucide-git-pull-request-arrow");
+  });
+
 });

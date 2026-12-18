@@ -11,8 +11,12 @@ test("retirement preserves exact-source verification without issuing legacy depl
   const proof = workflow.split("  source_verified:")[1];
   assert.ok(proof);
   assert.match(proof, /name: Cloud source verified v1/);
-  assert.match(proof, /needs: \[verify\]/);
-  assert.match(proof, /if: github.repository == 'paperclipai\/paperclip' && github.ref == 'refs\/heads\/master'/);
+  assert.match(proof, /needs: \[admission, verify\]/);
+  assert.match(proof, /github\.repository == 'paperclipai\/paperclip'/);
+  assert.match(proof, /github\.repository_id == '1170821064'/);
+  assert.match(proof, /github\.ref == 'refs\/heads\/master'/);
+  assert.match(proof, /needs\.verify\.result == 'success' \|\|\s*\(needs\.verify\.result == 'skipped' &&\s*github\.event_name == 'push' &&\s*needs\.admission\.outputs\.merge_group_verified == 'true'\)/);
+  assert.match(proof, /run: node scripts\/cloud-merge-group-receipt\.mjs --require/);
   assert.doesNotMatch(proof, /^\s*(?:if:.*always\(|continue-on-error:)/m);
   assert.doesNotMatch(workflow, /Cloud deployable v1|docker-cloud.yml|cloud-readiness.mjs|^  (image|artifacts|ready):/m);
   assert.doesNotMatch(workflow, /packages: write|secrets: inherit|id-token: write|actions: write|checks: write|uses: .*@v\d\b/);
@@ -35,9 +39,10 @@ test("Runner chaos evals still run but stay out of the publication gate", async 
   assert.match(chaos, /uses: \.\/\.github\/workflows\/runner-chaos-evals.yml\s+with:\s+ref: \$\{\{ github.sha \}\}/);
   assert.doesNotMatch(chaos, /continue-on-error/);
 
-  // The proof needs exactly the source checks; re-adding chaos must fail here.
-  assert.deepEqual(jobs.source_verified.match(/^    needs: (.+)$/m)?.[1], "[verify]");
+  // The proof needs admission + verify only; re-adding chaos must fail here.
+  assert.deepEqual(jobs.source_verified.match(/^    needs: (.+)$/m)?.[1], "[admission, verify]");
   assert.match(jobs.verify, /runner_chaos_evals: false/);
+  assert.match(jobs.verify, /needs\.admission\.outputs\.merge_group_verified != 'true'/);
 
   // Release callers keep the evals as a gate through the default.
   const releaseVerify = readFileSync(new URL("../../workflows/release-verify.yml", import.meta.url), "utf8");

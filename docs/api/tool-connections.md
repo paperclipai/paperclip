@@ -5,6 +5,17 @@ summary: Remove a connection or one of its grants, cancel a first sign-in, read 
 
 Removing a connection or a grant always completes in Paperclip. The response says what happened at the provider when Paperclip can ask the provider to end access.
 
+## List Tool Gallery
+
+```
+GET /api/companies/{companyId}/tools/gallery
+```
+
+The caller needs company access and `connections:read`. The `200` response returns the company's available app catalog (`apps`, `pluginApps`), setup capabilities, credential sources, and OAuth callback URLs:
+
+- `oauthCallbackUrl` (optional string) — this Paperclip instance's direct OAuth callback URL (`<origin>/api/tools/oauth/callback`), used by curated apps and direct custom MCP OAuth flows. Omitted when the request origin does not support OAuth redirects.
+- `mcpOAuthCallbackUrl` (optional string) — fixed Paperclip Cloud OAuth callback relay URL advertised by the configured Paperclip Cloud connector broker (for example `https://my.paperclip.app/v1/connector/oauth/mcp/callback`). Present only when the broker advertises the `mcpOAuthRelay` capability for this instance; omitted on self-hosted instances and whenever the relay is disabled or unavailable. When present, new custom remote MCP connections (DCR, CIMD, and newly registered manual OAuth clients) use this fixed callback URL while PKCE verifiers, client credentials, and token exchanges remain on the Paperclip instance. Existing manual custom OAuth clients that were already registered against `oauthCallbackUrl` (including legacy manual clients without a recorded `clientRedirectUri`) continue to use the direct callback.
+
 ## List Connections
 
 ```
@@ -25,6 +36,22 @@ unknown; callers must not treat it as zero. In particular, the session replay
 source check keeps work content masked when the count is missing or positive.
 The count and the connection list are separate queries, so concurrent changes
 can temporarily make them differ.
+
+## Change a Connection's Address
+
+```
+PATCH /api/tool-connections/{connectionId}
+```
+
+A saved credential is only sent to the origin (scheme, host and port) it was saved for. While a connection holds a credential, a change to `config` or `transportConfig` that moves or removes its server, sign-in or token address, its region or tenant host, its app, or its connection method returns `409` with `details.code` `credential_destination_changed`. Other settings, and another path on the same origin, can still change. To use another address, add the app again as a new connection.
+
+Health checks, action refreshes and tool calls compare the address again before they use the credential. If it does not match, they send nothing and report `credential_destination_changed`. Add the app again to continue, or change the connection back to the address the credential was saved for. Reconnecting does not move a connection.
+
+The sign-in server is part of the address. If a new sign-in finds another server while the connection holds a credential, the sign-in is refused with `409` before anything is saved. Existing sign-ins keep working at their own server.
+
+A credential saved for one connection can be used by another only at the same address. Sign-in tokens cannot be shared between connections.
+
+A connection saved before origins were recorded keeps working. Its address is recorded when the server starts. A gallery app must be at an address its provider uses, including regional and tenant hosts. A custom server keeps the address it has.
 
 ## Remove a Connection
 

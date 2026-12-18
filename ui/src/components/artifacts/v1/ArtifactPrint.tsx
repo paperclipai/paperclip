@@ -1,6 +1,6 @@
 import { Play } from "lucide-react";
 import { useCallback, useState, type CSSProperties, type SyntheticEvent } from "react";
-import { DEFAULT_ASPECT, PRINT_PLAY, SINGLE_BOX, type FitBox } from "./geometry";
+import { DEFAULT_ASPECT, MIN_PRINT_ASPECT, PRINT_PLAY, SINGLE_BOX, type FitBox } from "./geometry";
 import type { ArtifactSubject } from "./kinds";
 
 /**
@@ -19,9 +19,9 @@ export interface PrintSize {
   border: number;
 }
 
-/** The largest print with the picture's ratio that fits the box, border included. */
+/** The largest print with the picture's ratio that fits the box, border included; a very tall picture is cropped from the top into a print 70% as wide as a sheet. */
 export function fitPrint(aspect: number | null | undefined, box: FitBox): PrintSize {
-  const ratio = aspect && aspect > 0 ? aspect : DEFAULT_ASPECT;
+  const ratio = Math.max(aspect && aspect > 0 ? aspect : DEFAULT_ASPECT, MIN_PRINT_ASPECT);
   const scale = Math.min(box.maxWidth / ratio, box.maxHeight);
   return { width: Math.round(scale * ratio * 100) / 100, height: Math.round(scale * 100) / 100, border: box.border };
 }
@@ -77,7 +77,7 @@ export function ArtifactPrint({
         // No poster: the print shows the video's own first frame, as the shipped video card does.
         <video
           src={subject.videoUrl ?? undefined}
-          className="absolute inset-0 h-full w-full object-cover"
+          className="absolute inset-0 h-full w-full object-cover object-top"
           muted
           playsInline
           preload="metadata"
@@ -92,7 +92,7 @@ export function ArtifactPrint({
           src={subject.thumbnailUrl ?? undefined}
           alt=""
           draggable={false}
-          className="absolute inset-0 h-full w-full object-cover"
+          className="absolute inset-0 h-full w-full object-cover object-top"
           onLoad={(event) => {
             onOwnLoad(event);
             onMediaLoad?.(event);

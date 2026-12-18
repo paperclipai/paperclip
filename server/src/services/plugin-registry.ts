@@ -1,3 +1,4 @@
+import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { isDeepStrictEqual } from "node:util";
 import { writePluginJobChange } from "./plugin-job-work-notifications.js";
@@ -94,6 +95,7 @@ export function pluginRegistryService(db: Db) {
   async function writeWorkspaceProviderChange<T>(reconsiderWorkspaces: boolean, write: (database: Db) => Promise<T>): Promise<T> {
     return db.transaction(async tx => {
       await notifyExternalObjectRefresh(tx);
+      await notifyPluginAvailability(tx);
       if (reconsiderWorkspaces) await notifyDeliveryWork(tx, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
       return write(tx as unknown as Db);
     });

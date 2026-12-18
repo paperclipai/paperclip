@@ -426,6 +426,19 @@ test("12 PR without-chat shards plus the dedicated chat and native-runner lanes 
   assert.ok(defaultRun.generalServerSuiteCount === full.generalServerSuiteCount);
 });
 
+test("merge queue general, chat, and native lanes cover each server suite once", () => {
+  // Turbo forwards GITHUB_WORKFLOW to the general server task.
+  const env = { GITHUB_WORKFLOW: "Merge queue checks" };
+  const singleShard = ["--shard-index", "0", "--shard-count", "1"];
+  const full = dryRunJson(["--mode", "general", "--group", "general-server", ...singleShard], env);
+  const general = dryRunJson(["--mode", "general", "--group", "general-server-without-chat", ...singleShard], env);
+  const native = dryRunJson(["--mode", "general", "--group", "general-server-native-runner"], env);
+  assert.ok(!general.selectedGeneralServerSuites.includes(warmCheckpointOwnershipSuitePath));
+  assert.ok(native.selectedGeneralServerSuites.includes(warmCheckpointOwnershipSuitePath));
+  const combined = [...general.selectedGeneralServerSuites, ...allChatSuites, ...native.selectedGeneralServerSuites];
+  assert.deepEqual(combined.sort(), full.selectedGeneralServerSuites.sort());
+});
+
 // The legacy group and local default must remain complete when a caller has
 // not selected a separate native lane.
 for (const [caller, envOverrides] of [["Release", { GITHUB_WORKFLOW: "Release" }], ["no ambient workflow", {}]]) {

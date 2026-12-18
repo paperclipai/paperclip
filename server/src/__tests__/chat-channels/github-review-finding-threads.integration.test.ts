@@ -22,6 +22,7 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { buildPaperclipRuntimeMcpServers } from "../../services/heartbeat/run-preparation.js";
 import { createAssignedMcpTools } from "../../services/native-runtime/assigned-mcp-tools.js";
@@ -58,6 +59,265 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
   } = rev;
 
   describe("GitHub agent review finding threads and delivery fallbacks", () => {
+    it("publishes a corrected verdict from a finding reply and preserves the original assessment", async () => {
+      const f = await publicationRetryFixture();
+      const original = await f.service.execute(f.session, "submit_review", {
+        ...f.assessment,
+        findings: [{ key: "math-edge", path: "src/math.ts", line: 1, side: "RIGHT",
+          severity: "error", category: "correctness", body: "This result is wrong at the boundary." }],
+      });
+      expect(original).toMatchObject({ status: "processed", score: 3 });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+
+      const providerMessageId = "41802";
+      const thread = makeThread({ channelId: "paperclipai/paperclip",
+        id: `github:paperclipai/paperclip:418:rc:${f.inline[0].id}` }).thread;
+      await deliverMessage({
+        callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "subscribed_message",
+        message: makeMessage({ id: providerMessageId, text: "The boundary case is intentional.",
+          userId: "42", userName: "octocat" }),
+      });
+      const [followUp] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
+        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId,
+          provider: "github", providerMessageId }),
+      }).returning();
+      const session = { ...f.session, runId: followUp.id };
+      const readMetadata = () => f.service.execute(session, "read_pull_request", { section: "metadata" });
+      expect(await readMetadata()).toMatchObject({
+        previousAssessment: { reviewedCommit: f.head, assessment: { score: 3 } },
+        canCorrectPublishedAssessment: true,
+      });
+      const checkActions = () => db.select({ id: chatActions.id }).from(chatActions).where(and(
+        eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"),
+      ));
+      const beforeCorrection = await checkActions();
+      const checksWritten: Array<{ url: string; title: string }> = [];
+      let head = f.head;
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/418") && head !== f.head) {
+          const unchanged = await f.provider(input, init);
+          return Response.json({ ...await unchanged!.json(), head: { sha: head } });
+        }
+        if (url.includes("/check-runs") && init?.method === "PATCH") {
+          checksWritten.push({ url, title: JSON.parse(String(init.body)).output.title });
+        }
+        return f.provider(input, init);
+      });
+      const corrected = { ...f.assessment, score: 4, summary: "I withdraw the boundary finding.",
+        rationale: "The documented boundary behavior explains the result. One minor concern remains." };
+      expect(await f.service.execute(session, "submit_review", corrected, "corrected-review"))
+        .toMatchObject({ status: "processed", score: 4 });
+      expect(await f.service.execute(session, "submit_review", corrected, "corrected-review"))
+        .toMatchObject({ status: "processed", score: 4 });
+      expect(checksWritten).toEqual([
+        { url: expect.stringMatching(/\/check-runs\/419$/), title: "4/5" },
+      ]);
+      expect(await checkActions()).toEqual(beforeCorrection);
+      const history = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
+      expect(history).toHaveLength(2);
+      expect(history).toEqual(expect.arrayContaining([
+        expect.objectContaining({ headSha: f.head, checkId: "419", assessment: expect.objectContaining({
+          score: 3, findings: [expect.objectContaining({ key: "math-edge" })],
+        }) }),
+        expect.objectContaining({ headSha: f.head, checkId: "419", assessment: expect.objectContaining({
+          score: 4, findings: [],
+        }) }),
+      ]));
+      head = "c".repeat(40);
+      expect(await readMetadata()).toMatchObject({ canCorrectPublishedAssessment: false });
+    });
+
+    it("preserves the last validated score when a rejected correction races an outstanding check action", async () => {
+      const f = await publicationRetryFixture();
+      const original = await f.service.execute(f.session, "submit_review", {
+        ...f.assessment,
+        findings: [{ key: "math-edge", path: "src/math.ts", line: 1, side: "RIGHT",
+          severity: "error", category: "correctness", body: "This result is wrong at the boundary." }],
+      }) as { reviewId: string; status: string; score: number };
+      expect(original).toMatchObject({ status: "processed", score: 3 });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+
+      const checkActions = () => db.select().from(chatActions).where(and(
+        eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"),
+      ));
+      const outstandingBefore = await checkActions();
+      expect(outstandingBefore).toHaveLength(1);
+      expect(outstandingBefore[0]!.status).toBe("received");
+
+      const providerMessageId = "41803";
+      const thread = makeThread({ channelId: "paperclipai/paperclip",
+        id: `github:paperclipai/paperclip:418:rc:${f.inline[0].id}` }).thread;
+      await deliverMessage({
+        callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "subscribed_message",
+        message: makeMessage({ id: providerMessageId, text: "The boundary case is intentional.",
+          userId: "42", userName: "octocat" }),
+      });
+      const [followUp] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
+        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId,
+          provider: "github", providerMessageId }),
+      }).returning();
+      const session = { ...f.session, runId: followUp.id };
+
+      const checksWritten: Array<{ method: string; url: string; status: string; title: string }> = [];
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/check-runs") && (init?.method === "POST" || init?.method === "PATCH")) {
+          const body = JSON.parse(String(init.body));
+          checksWritten.push({ method: init.method, url, status: body.status, title: body.output?.title });
+        }
+        return f.provider(input, init);
+      });
+
+      // A proposed correction that fails validation must be rejected without
+      // enqueuing a replacement check action.
+      await expect(f.service.execute(session, "submit_review", {
+        ...f.assessment,
+        score: 4,
+        coverage: { reviewedPaths: ["src/other.ts"], omittedPaths: [], limitations: [] },
+      }, "rejected-correction")).rejects.toMatchObject({ status: 409 });
+      expect(await checkActions()).toHaveLength(1);
+
+      // Dispatching the earlier outstanding github_review_check action must NOT
+      // overwrite or replace the published 3/5 check with a pending/incomplete check.
+      await githubReviewCheckService(db, f.providerFetch).processPending();
+      expect(checksWritten).toEqual([]);
+      const [afterDispatch] = await checkActions();
+      expect(afterDispatch).toMatchObject({
+        status: "processed",
+        result: { code: "assessment_owns_check", reviewId: original.reviewId },
+      });
+
+      // Calling begin_review during a correction run must also preserve the
+      // published check and not enqueue another check action.
+      await f.service.execute(session, "begin_review", { reviewedCommit: f.head });
+      expect(await checkActions()).toHaveLength(1);
+
+      // A subsequent valid correction still publishes and updates the existing check.
+      const corrected = { ...f.assessment, score: 4, summary: "I withdraw the boundary finding.",
+        rationale: "The documented boundary behavior explains the result. One minor concern remains." };
+      expect(await f.service.execute(session, "submit_review", corrected, "valid-correction-after-reject"))
+        .toMatchObject({ status: "processed", score: 4 });
+      expect(checksWritten).toEqual([
+        { method: "PATCH", url: expect.stringMatching(/\/check-runs\/419$/), status: "completed", title: "4/5" },
+      ]);
+    });
+
+    it("uses the published assessment as metadata baseline after a permanently failed correction publication", async () => {
+      const f = await publicationRetryFixture();
+      const original = await f.service.execute(f.session, "submit_review", {
+        ...f.assessment,
+        findings: [{ key: "math-edge", path: "src/math.ts", line: 1, side: "RIGHT",
+          severity: "error", category: "correctness", body: "This result is wrong at the boundary." }],
+      }) as { reviewId: string; status: string; score: number };
+      expect(original).toMatchObject({ status: "processed", score: 3 });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+
+      const thread = makeThread({ channelId: "paperclipai/paperclip",
+        id: `github:paperclipai/paperclip:418:rc:${f.inline[0].id}` }).thread;
+      await deliverMessage({
+        callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "subscribed_message",
+        message: makeMessage({ id: "41804", text: "The boundary case is intentional.",
+          userId: "42", userName: "octocat" }),
+      });
+      const [failedRun] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
+        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId,
+          provider: "github", providerMessageId: "41804" }),
+      }).returning();
+      const failedSession = { ...f.session, runId: failedRun.id };
+
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/check-runs") && (init?.method === "POST" || init?.method === "PATCH")) {
+          return new Response(JSON.stringify({ message: "Validation Failed" }), { status: 422 });
+        }
+        return f.provider(input, init);
+      });
+
+      const failedCorrection = await f.service.execute(failedSession, "submit_review", {
+        ...f.assessment,
+        score: 4,
+        summary: "I withdraw the boundary finding.",
+        rationale: "The documented boundary behavior explains the result. One minor concern remains.",
+      }, "permanently-failed-correction");
+      expect(failedCorrection).toMatchObject({ status: "failed", score: 4 });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, failedRun.id));
+
+      // Next discussion turn must see the still-published 3/5 assessment as
+      // previousAssessment, not the unpublished 4/5 correction whose publication failed.
+      await deliverMessage({
+        callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "subscribed_message",
+        message: makeMessage({ id: "41805", text: "Can you retry updating the score?",
+          userId: "42", userName: "octocat" }),
+      });
+      const [nextRun] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
+        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId,
+          provider: "github", providerMessageId: "41805" }),
+      }).returning();
+      const nextSession = { ...f.session, runId: nextRun.id };
+      const metadata = await f.service.execute(nextSession, "read_pull_request", { section: "metadata" });
+      expect(metadata).toMatchObject({
+        canCorrectPublishedAssessment: true,
+        previousAssessment: {
+          reviewedCommit: f.head,
+          runId: f.run.id,
+          assessment: { score: 3 },
+        },
+      });
+    });
+
+    it("does not leave a running review row when a correction run ends with comment or rejected submission", async () => {
+      const f = await publicationRetryFixture();
+      const original = await f.service.execute(f.session, "submit_review", {
+        ...f.assessment,
+        findings: [{ key: "math-edge", path: "src/math.ts", line: 1, side: "RIGHT",
+          severity: "error", category: "correctness", body: "This result is wrong at the boundary." }],
+      }) as { reviewId: string; status: string; score: number };
+      expect(original).toMatchObject({ status: "processed", score: 3 });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+
+      const thread = makeThread({ channelId: "paperclipai/paperclip",
+        id: `github:paperclipai/paperclip:418:rc:${f.inline[0].id}` }).thread;
+      await deliverMessage({
+        callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "subscribed_message",
+        message: makeMessage({ id: "41806", text: "Are you sure about that boundary check?",
+          userId: "42", userName: "octocat" }),
+      });
+      const [commentOnlyRun] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
+        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId,
+          provider: "github", providerMessageId: "41806" }),
+      }).returning();
+      const session = { ...f.session, runId: commentOnlyRun.id };
+
+      // Calling begin_review, hitting a rejected submit_review, and replying with
+      // an ordinary comment must not leave an orphaned "running" review row.
+      const begun = await f.service.execute(session, "begin_review", { reviewedCommit: f.head });
+      expect(begun).toMatchObject({
+        reviewedCommit: f.head,
+        findingCategories: expect.any(Array),
+      });
+      await expect(f.service.execute(session, "submit_review", {
+        ...f.assessment,
+        score: 4,
+        coverage: { reviewedPaths: ["src/other.ts"], omittedPaths: [], limitations: [] },
+      }, "rejected-before-comment")).rejects.toMatchObject({ status: 409 });
+      expect(await f.service.execute(session, "comment", {
+        body: "The boundary finding still applies.",
+        idempotencyKey: "comment-only-correction",
+      })).toMatchObject({ status: "processed" });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, commentOnlyRun.id));
+
+      const reviews = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0]).toMatchObject({ id: original.reviewId, state: "completed" });
+      expect(reviews.some(review => review.state === "running")).toBe(false);
+    });
+
     it.each([
       { boardFollowUp: false, legacyOrigin: false },
       { boardFollowUp: true, legacyOrigin: false },
@@ -246,7 +506,7 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         return action?.status;
       }, { timeout: 15_000 }).toBe("processed");
       expect(f.responseComments.size).toBe(1);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
       expect(checks).toContainEqual(expect.objectContaining({ conclusion: "neutral", status: "completed" }));
       if (timeoutMs === undefined) {
         expect(result).toMatchObject({ value: { status: "completed", result: { data: { status: "processed", score: 5, conclusion: "neutral" } } } });
@@ -290,22 +550,27 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
       await expect(gateway.executeTool(input)).rejects.toThrow();
       expect(await f.action()).toBeUndefined();
       expect(metadataReads).toBe(failedReads);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual([]);
     });
 
     it("retries an ambiguous GitHub edit without creating another comment", async () => {
       const f = await toolReplyFixture();
+      const service = githubChatReviewService(db, f.providerFetch);
+      await service.execute(f.session, "update_comment", { body: "Checking details", idempotencyKey: "progress-before-edit" });
       let unavailable = true;
       f.setSupplementalProviderFetch(async (input, init) => {
         if (String(input).includes("/issues/comments/") && init?.method === "PATCH" && unavailable) throw new Error("Response lost");
         return undefined;
       });
-      const service = githubChatReviewService(db, f.providerFetch);
       const result = await service.execute(f.session, "comment", { body: "Here is your answer", idempotencyKey: "retry-reply" });
       expect(result.status).toBe("failed");
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe("unsettled");
       unavailable = false;
-      const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_publication")));
+      const [action] = await db.select().from(chatActions).where(and(
+        eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_publication"),
+        eq(chatActions.status, "failed"),
+      ));
       await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, action.id));
       await service.processPending();
       expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
@@ -338,8 +603,8 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         await enqueueChatRunMilestones(db); await f.service.processPendingPublications();
         const posts = f.runtime.endpoints.get(f.endpoint.id)?.posts ?? [];
         expect(posts).toHaveLength(0);
-        expect(f.responseWrites).toHaveLength(expected === "none" ? 2 : 1);
-        if (expected === "none") expect(f.responseWrites[1]).toMatchObject({ method: "PATCH", body: expect.stringContaining(
+        expect(f.responseWrites).toHaveLength(expected === "none" ? 1 : 0);
+        if (expected === "none") expect(f.responseWrites[0]).toMatchObject({ method: "POST", body: expect.stringContaining(
           scenario === "different_run" ? "See the [latest response](https://github.com/paperclipai/paperclip/issues/418)" : "stopped before completing this turn") });
         const [fallback] = await db.select().from(chatPublications).where(and(eq(chatPublications.endpointId, f.endpoint.id),
           eq(chatPublications.idempotencyKey, `run:${f.run.id}:failed:${f.endpoint.id}`)));

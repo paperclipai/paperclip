@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, caseHandoffs, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -175,12 +175,6 @@ async function assignmentDenial(db: Executor, run: Run, wake: Wake | undefined, 
   const capturedAgent = origin.actorType === "agent" ? string(origin.actorId) : null;
   let actorType = capturedAgent ? "agent" : wake?.requestedByActorType;
   let actorId = capturedAgent ?? wake?.requestedByActorId;
-  if (wake && (actorType === "system" || !actorType)) {
-    const [handoff] = await db.select({ actorType: caseHandoffs.actorType, actorId: caseHandoffs.actorId })
-      .from(caseHandoffs).where(and(eq(caseHandoffs.companyId, run.companyId), eq(caseHandoffs.wakeupRequestId, wake.id),
-        eq(caseHandoffs.toAgentId, run.agentId)));
-    if (handoff) { actorType = handoff.actorType; actorId = handoff.actorId; }
-  }
   if (wake && actorType === "system" && reason === "issue_question_dismissed" && issueId) {
     const dismissedId = string(record(wake.payload).dismissedInteractionId);
     const [dismissed] = dismissedId && /^[0-9a-f-]{36}$/i.test(dismissedId)

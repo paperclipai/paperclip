@@ -108,7 +108,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions({ spawn: () => child, close: async () => undefined });
     options.profile = { ...options.profile, agent: "claude" };
     options.claudeEffort = "high";
-    options.restoringSession = restoring;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
     options.refreshConsumedCommand = vi.fn(async () => undefined);
     let created!: AcpRuntimeOptions;
     const spawnProvider = () => created.spawnAgent!({ command: "ignored", args: [], options: {} });
@@ -136,13 +136,116 @@ describe("Codex ACPX runtime adapter", () => {
     expect(runtime.startTurn).not.toHaveBeenCalled();
     await port.close({ reason: "test complete" });
   });
+  it.each([false, true])("skips redundant Claude effort and plan-mode setConfigOption RPCs when ensureSession confirms them and emits bootstrap spans (restoring=%s)", async restoring => {
+    const runtime = fakeRuntime();
+    const child = fakeChild();
+    const spans: Array<{ name: string; startOffsetMs: number; durationMs: number }> = [];
+    const options = openOptions({ spawn: () => child, close: async () => undefined });
+    options.profile = { ...options.profile, agent: "claude" };
+    options.claudeEffort = "high";
+    options.readOnly = true;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
+    options.onBootstrapSpan = span => { spans.push(span); };
+    let created!: AcpRuntimeOptions;
+    let activeGuard!: (direction: "inbound" | "outbound", message: unknown) => void;
+    vi.mocked(runtime.ensureSession).mockImplementation(async () => {
+      created.spawnAgent!({ command: "ignored", args: [], options: {} });
+      activeGuard = created.protocolGuardFactory!();
+      const sendBoth = (direction: "inbound" | "outbound", message: Parameters<NonNullable<AcpRuntimeOptions["onAcpMessage"]>>[1]) => {
+        created.onAcpMessage?.(direction, message);
+        activeGuard(direction, message);
+      };
+      sendBoth("outbound", { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      sendBoth("inbound", { jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+      const method = restoring ? "session/resume" : "session/new";
+      sendBoth("outbound", { jsonrpc: "2.0", id: 2, method, params: restoring ? { sessionId: "backend-1" } : {} });
+      sendBoth("inbound", {
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          ...(restoring ? {} : { sessionId: "backend-1" }),
+          modes: { currentModeId: "plan" },
+          configOptions: [
+            { id: "effort", currentValue: "high" },
+            { id: "mode", currentValue: "plan" },
+          ],
+        },
+      });
+      return HANDLE;
+    });
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+      awaitProviderOwnership: providerOwnershipEstablished,
+      awaitProviderExit: providerOwnershipEstablished,
+    });
+    expect(runtime.setConfigOption).not.toHaveBeenCalled();
+    expect(await port.identity()).toMatchObject({ claudeEffort: "high" });
+    expect(spans.map(span => span.name)).toEqual([
+      "acpx.initialize",
+      "acpx.session_open",
+      "acpx.ensure_session",
+      "acpx.lifetime_ownership",
+    ]);
+    for (const span of spans) {
+      expect(Number.isFinite(span.startOffsetMs) && span.startOffsetMs >= 0).toBe(true);
+      expect(Number.isFinite(span.durationMs) && span.durationMs >= 0).toBe(true);
+    }
+    expect(() => activeGuard("inbound", {
+      method: "session/update",
+      params: { sessionId: "backend-1", update: { sessionUpdate: "config_option_update", configOptions: [{ id: "effort", currentValue: "default" }] } },
+    })).toThrow("drifted");
+    await port.close({ reason: "test complete" });
+  });
+  it.each([
+    { label: "modes disagrees with configOptions", configMode: "plan", reportedMode: "default", drift: false },
+    { label: "configOptions disagrees with modes", configMode: "default", reportedMode: "plan", drift: false },
+    { label: "current_mode_update drifts before ensureSession returns", configMode: "plan", reportedMode: "plan", drift: true },
+  ])("still sends Claude plan-mode setConfigOption when $label", async ({ configMode, reportedMode, drift }) => {
+    const runtime = fakeRuntime();
+    const child = fakeChild();
+    const spans: Array<{ name: string; startOffsetMs: number; durationMs: number }> = [];
+    const options = openOptions({ spawn: () => child, close: async () => undefined });
+    options.profile = { ...options.profile, agent: "claude" };
+    options.readOnly = true;
+    options.onBootstrapSpan = span => { spans.push(span); };
+    let created!: AcpRuntimeOptions;
+    vi.mocked(runtime.ensureSession).mockImplementation(async () => {
+      created.spawnAgent!({ command: "ignored", args: [], options: {} });
+      created.onAcpMessage?.("outbound", { jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
+      created.onAcpMessage?.("inbound", {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          sessionId: "backend-1",
+          modes: { currentModeId: reportedMode },
+          configOptions: [{ id: "mode", currentValue: configMode }],
+        },
+      });
+      if (drift) {
+        created.onAcpMessage?.("inbound", {
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "backend-1", update: { sessionUpdate: "current_mode_update", currentModeId: "default" } },
+        });
+      }
+      return HANDLE;
+    });
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+      awaitProviderOwnership: providerOwnershipEstablished,
+      awaitProviderExit: providerOwnershipEstablished,
+    });
+    expect(runtime.setConfigOption).toHaveBeenCalledExactlyOnceWith({ handle: HANDLE, key: "mode", value: "plan" });
+    expect(spans.map(span => span.name)).toContain("acpx.plan_mode");
+    await port.close({ reason: "test complete" });
+  });
   it.each([false, true])("acknowledges configured Grok effort before admission (restoring=%s)", async restoring => {
     const runtime = Object.assign(fakeRuntime(), { requestExtension: vi.fn(async () => ({})) });
     const child = fakeChild();
     const options = openOptions({ spawn: () => child, close: async () => undefined });
     options.profile = resolveQualifiedAcpxProfile("grok", "grok-4.7");
     options.grokEffort = "high";
-    options.restoringSession = restoring;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
     options.refreshConsumedCommand = vi.fn(async () => undefined);
     let created!: AcpRuntimeOptions;
     const spawnProvider = () => created.spawnAgent!({ command: "ignored", args: [], options: {} });
@@ -475,13 +578,16 @@ describe("Codex ACPX runtime adapter", () => {
       .toThrow(expect.objectContaining({ code: "COPILOT_DETACHED_WORK_UNSUPPORTED" }));
     await port.close({ reason: "test complete" });
   });
-  it.each(["claude"] as const)("rejects approvals without a workflow in preconfigured %s sessions", async (agent) => {
+  it.each(["claude"] as const)("honors approve-all in preconfigured %s sessions while keeping session and plan fences", async (agent) => {
+    const pending = pendingExtensionTurn("preconfigured-turn");
     const runtime = fakeRuntime();
     runtime.setMode = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
     let created!: AcpRuntimeOptions;
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent };
     options.permissionMode = "approve-all";
+    options.permissionPolicy = { defaultAction: "approve" };
     options.launchEnvironment = { HOME: "/users/executor", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
     options.mcpServers = [
       { name: "paperclip_runner_fixture", url: "http://127.0.0.1:3211/mcp", bearerToken: "runner-fixture", runnerOwned: true },
@@ -491,18 +597,32 @@ describe("Codex ACPX runtime adapter", () => {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
     });
     const sessionOptions = vi.mocked(runtime.ensureSession).mock.calls[0]?.[0].sessionOptions;
-    if (agent === "claude") expect(sessionOptions?.allowedTools).toEqual(["mcp__paperclip_runner_fixture__*"]);
-    else expect(sessionOptions?.allowedTools).toBeUndefined();
-    expect(created.nonInteractivePermissions).toBe("deny");
-    expect(created.permissionPolicy).toMatchObject({ defaultAction: "deny", autoApprove: undefined, escalate: undefined });
+    expect(sessionOptions?.allowedTools).toEqual(["mcp__paperclip_runner_fixture__*"]);
+    expect(created.nonInteractivePermissions).toBe("fail");
+    expect(created.permissionPolicy).toMatchObject({ defaultAction: "approve", autoApprove: undefined, escalate: undefined });
     expect(spawnedAgentEnvironment(created, options.command)!.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
-    if (agent === "claude") expect(spawnedAgentEnvironment(created, options.command)).toMatchObject({
+    expect(spawnedAgentEnvironment(created, options.command)).toMatchObject({
       ANTHROPIC_MODEL: options.profile.reportedModelId, ANTHROPIC_CUSTOM_MODEL_OPTION: options.profile.reportedModelId,
     });
-    else expect(spawnedAgentEnvironment(created, options.command)!.ANTHROPIC_CUSTOM_MODEL_OPTION).toBeUndefined();
-    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: {}, inferredKind: "execute" } as never,
-      { signal: new AbortController().signal })).resolves.toEqual({ outcome: "reject_once" });
+    const onPlanProposal = vi.fn();
+    const turn = port.startTurn({ text: "Run curl", requestId: "preconfigured-turn", onPlanProposal });
+    await turn.promptStarted;
+    const signal = new AbortController().signal;
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "allow_once" });
+    await expect(created.onPermissionRequest!({ sessionId: "forged", raw: { sessionId: "forged" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "reject_once" });
+    await expect(created.onPermissionRequest!({
+      sessionId: "backend-1",
+      raw: { sessionId: "backend-1", toolCall: { toolCallId: "toolu_plan", title: "Approve Plan", kind: "switch_mode", rawInput: { plan: "# Plan" } } },
+      inferredKind: "other",
+    } as never, { signal })).resolves.toEqual({ outcome: "reject_once" });
+    expect(onPlanProposal).toHaveBeenCalledWith({ markdown: "# Plan", toolCallId: "toolu_plan" });
     expect(runtime.setMode).not.toHaveBeenCalled();
+    pending.settle();
+    await turn.result;
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "cancel" });
     await port.close({ reason: "verified" });
   });
 
@@ -3007,6 +3127,55 @@ describe("Codex ACPX runtime adapter", () => {
       expect(sessions.save).not.toHaveBeenCalled();
     });
 
+    it("loads the checkpoint's backend session through ACPX when its local record is missing", async () => {
+      const root = await mkdtemp(join(tmpdir(), "acpx-cold-resume-"));
+      const peer = `
+        require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+          const { id, method, params } = JSON.parse(line);
+          if (id === undefined) return;
+          const result = method === "initialize" ? { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] }
+            : method === "session/new" ? { sessionId: "unexpected-new-session" } : {};
+          const reply = method === "session/load" && params.sessionId !== "saved-backend"
+            ? { error: { code: -32002, message: "unknown session" } } : { result };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, ...reply }));
+        });
+      `;
+      const command: VerifiedAcpxCommandLease = {
+        spawn: (_args, input) => spawn(process.execPath, ["-e", peer], { ...input, detached: true, stdio: ["pipe", "pipe", "pipe"] }),
+        close: async () => undefined,
+      };
+      const options = { ...openOptions(command), cwd: root, stateDirectory: join(root, "state"),
+        profile: resolveQualifiedAcpxProfile("claude", "claude-sonnet-5") };
+      const resumeIdentity = { acpxRecordId: options.providerSessionKey, backendSessionId: "saved-backend", agentSessionId: "saved-backend" };
+      let port: Awaited<ReturnType<typeof openQualifiedAcpxRuntime>> | undefined;
+      try {
+        port = await openQualifiedAcpxRuntime({ ...options, resumeIdentity }, {
+          awaitProviderOwnership: providerOwnershipEstablished, awaitProviderExit: providerOwnershipEstablished,
+        });
+        expect(await port.identity()).toMatchObject(resumeIdentity);
+      } finally {
+        try { await port?.close({ reason: "test complete" }); }
+        finally { await rm(root, { recursive: true, force: true }); }
+      }
+    });
+
+    it.each(["acpxRecordId", "backendSessionId", "agentSessionId", "reset_on_next_ensure"])("refuses a conflicting %s before opening or writing a session", async field => {
+      const command = fakeCommand();
+      const options = openOptions(command);
+      const sessions = store();
+      vi.mocked(sessions.load).mockResolvedValue(savedRecord(field === "reset_on_next_ensure" ? { acpx: { reset_on_next_ensure: true } } : {}));
+      const resumeIdentity = { acpxRecordId: field === "acpxRecordId" ? "other-key" : options.providerSessionKey,
+        backendSessionId: field === "backendSessionId" ? "other-backend" : "never-prompted",
+        agentSessionId: field === "agentSessionId" ? "other-agent" : "never-prompted" };
+      const runtime = fakeRuntime();
+      await expect(openQualifiedAcpxRuntime({ ...options, resumeIdentity }, {
+        createRegistry: registry, createStore: () => sessions, createRuntime: () => runtime,
+      })).rejects.toMatchObject({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH", message: expect.stringContaining(`(${field})`) });
+      expect(runtime.ensureSession).not.toHaveBeenCalled();
+      expect(sessions.save).not.toHaveBeenCalled();
+      expect(command.spawn).not.toHaveBeenCalled();
+    });
+
     it.each([false, true])("resets it before a fresh open only (restoring=%s)", async (restoring) => {
       const sessions = store();
       vi.mocked(sessions.load).mockResolvedValue(savedRecord());
@@ -3016,7 +3185,7 @@ describe("Codex ACPX runtime adapter", () => {
       const runtime = fakeRuntime();
       const order: string[] = [];
       vi.mocked(sessions.save).mockImplementation(async () => { order.push("save"); });
-      const port = await openQualifiedAcpxRuntime({ ...openOptions(command), restoringSession: restoring }, {
+      const port = await openQualifiedAcpxRuntime({ ...openOptions(command), resumeIdentity: restoring ? { acpxRecordId: "provider-key", backendSessionId: "never-prompted", agentSessionId: "never-prompted" } : undefined }, {
         createRegistry: () => registry(),
         createStore: () => sessions,
         awaitProviderOwnership: providerOwnershipEstablished,

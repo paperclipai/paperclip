@@ -19,11 +19,14 @@ import { cn } from "@/lib/utils";
 export function TaskViewsMenu({
   value,
   onChange,
+  onPrefetchView,
   badgeCount,
   coordinator = false,
 }: {
   value: TaskViewKey;
   onChange: (next: TaskViewKey) => void;
+  /** Optional intent handler to warm a view (such as Mine) before selection. */
+  onPrefetchView?: (next: TaskViewKey) => void;
   /** Unread count surfaced next to the My-work group, mirroring the nav badge. */
   badgeCount?: number;
   coordinator?: boolean;
@@ -60,6 +63,8 @@ export function TaskViewsMenu({
                 <DropdownMenuItem
                   key={view.key}
                   onSelect={() => onChange(view.key)}
+                  onMouseEnter={() => onPrefetchView?.(view.key)}
+                  onFocus={() => onPrefetchView?.(view.key)}
                   className="items-start gap-2"
                   aria-current={selected ? "true" : undefined}
                 >

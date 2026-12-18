@@ -10,6 +10,7 @@ import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { useAgentChatEnabled } from "./useAgentChatEnabled";
@@ -112,24 +113,22 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
   }, [client, companyId, userId, navigate]);
 }
 
-/** Explicitly adding a chat uses the existing atomic, one-per-agent resolver. */
+/** Navigate directly to the agent's conversation route without pre-creating an empty DB issue. */
 export function useOpenAgentChat(companyId: string | null, userId: string | null) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const { isMobile, setSidebarOpen } = useSidebar();
-  const scope = useRef({ companyId, userId, mounted: true });
-  useEffect(() => {
-    const current = { companyId, userId, mounted: true };
-    scope.current = current;
-    return () => { current.mounted = false; };
-  }, [companyId, userId]);
   return useCallback(async (agent: Agent, signal?: AbortSignal) => {
     if (!companyId || agent.companyId !== companyId) throw new Error("Choose an agent from this company.");
-    const current = scope.current;
-    const chat = await agentChatsApi.ensure(companyId, agent.id);
-    rememberChat(client, companyId, userId, agent.id, chat);
-    if (!current.mounted || scope.current !== current || signal?.aborted) return;
-    navigate(`/chats/${encodeURIComponent(agentRouteRef(agent))}`);
+    if (signal?.aborted) return;
+    const existing = client
+      .getQueryData<Issue[]>(queryKeys.agentChats.list(companyId, userId))
+      ?.find((item) => item.companyId === companyId && item.conversationAgentId === agent.id);
+    if (existing?.id) {
+      void startIssueChatBootstrap(client, companyId, existing.id, [existing.id, existing.identifier]);
+    }
+    const routeRef = agent.status === "terminated" ? agent.id : agentRouteRef(agent);
+    navigate(`/chats/${encodeURIComponent(routeRef)}`);
     if (isMobile) setSidebarOpen(false);
   }, [client, companyId, userId, navigate, isMobile, setSidebarOpen]);
 }

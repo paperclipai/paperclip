@@ -91,13 +91,11 @@ const RUNTIME_COMPLETION_CAS_ATTEMPTS = 64;
 const REPLAY_SAFE_LEGACY_MOCK_EXTENSIONS = new Set([
   "discovery.projects",
   "discovery.goals",
-  "cases.list",
   "routines.list",
   "company_skills.list",
   "secrets.metadata",
   "company_skills.sync",
   "routines.manage",
-  "cases.upsert",
   "company.admin",
   "test.generic_api",
 ]);
@@ -1356,7 +1354,6 @@ export class CapabilitySemanticToolRuntime {
       : "") {
       case "discovery.projects":
       case "discovery.goals":
-      case "cases.list":
       case "routines.list":
       case "company_skills.list":
       case "secrets.metadata":
@@ -1383,16 +1380,6 @@ export class CapabilitySemanticToolRuntime {
       case "routines.manage":
         return {
           value: { managed: true },
-          commandResult: null,
-          entityRefs: [],
-        };
-      case "cases.upsert":
-        return {
-          value: {
-            key: requireString(input.key),
-            body: requireString(input.body),
-            upserted: true,
-          },
           commandResult: null,
           entityRefs: [],
         };

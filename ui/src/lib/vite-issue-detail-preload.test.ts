@@ -1,9 +1,20 @@
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
 import { preloadIssueDetail } from "./vite-issue-detail-preload";
-import { EARLY_CHAT_BOOTSTRAP_GLOBAL, TASK_COLLECTION_PAINTED_EVENT } from "./issue-detail-preload-events";
+import {
+  EARLY_CHAT_BOOTSTRAP_GLOBAL,
+  EARLY_MINE_BOOTSTRAP_GLOBAL,
+  TASK_COLLECTION_PAINTED_EVENT,
+} from "./issue-detail-preload-events";
+import { extractLikelyMineCompanyPrefix } from "./task-views";
 
-function bootstrap(pathname: string, imports: Record<string, string[]> = {}, responseOk = true, cacheControl = "public, max-age=31536000, immutable") {
+function bootstrap(
+  pathname: string,
+  imports: Record<string, string[]> = {},
+  responseOk = true,
+  cacheControl = "public, max-age=31536000, immutable",
+  search = "",
+) {
   const hook = preloadIssueDetail().transformIndexHtml;
   if (typeof hook !== "function") throw new Error("Missing HTML transform");
   const tags = hook.call({} as never, "", { bundle: { detail: {
@@ -17,8 +28,17 @@ function bootstrap(pathname: string, imports: Record<string, string[]> = {}, res
   const listeners = new Map<string, (event: unknown) => void>();
   const win: Record<string, unknown> = { addEventListener: (name: string, listener: (event: unknown) => void) => listeners.set(name, listener) };
   runInNewContext(tags[0].children, {
-    location: { pathname, origin: "https://board.example" },
-    fetch: (...args: unknown[]) => { fetches.push(args); return Promise.resolve({ ok: responseOk, headers: { get: () => cacheControl }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }); },
+    URLSearchParams,
+    location: { pathname, search, origin: "https://board.example" },
+    fetch: (...args: unknown[]) => {
+      fetches.push(args);
+      return Promise.resolve({
+        ok: responseOk,
+        headers: { get: () => cacheControl },
+        json: () => Promise.resolve(null),
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
+      });
+    },
     window: win,
     document: {
       createElement: () => ({}),
@@ -41,14 +61,15 @@ it.each(["/PAP/issues", "/PAP/inbox", "/PAP/inbox/mine", "/PAP/chats", "/PAP/iss
 
 it.each(["pointerover", "pointerdown", "focusin"])("preloads once on same-origin task or chat %s intent", type => {
   const page = bootstrap("/PAP/inbox/mine");
+  const codeFetches = () => page.fetches.filter(([url]) => String(url).startsWith("/assets/"));
   page.intent(type, "/PAP/issues");
   page.intent(type, "/PAP/issues/PAP-1", "https://other.example");
   expect(page.links).toEqual([]);
-  expect(page.fetches).toEqual([]);
+  expect(codeFetches()).toEqual([]);
   page.intent(type, "/PAP/issues/PAP-1");
   page.intent(type, "/PAP/chats/helper");
   expect(page.links).toEqual([]);
-  expect(page.fetches).toEqual([["/assets/issue-detail-fixture.js", { credentials: "same-origin", cache: "force-cache", priority: "low" }]]);
+  expect(codeFetches()).toEqual([["/assets/issue-detail-fixture.js", { credentials: "same-origin", cache: "force-cache", priority: "low" }]]);
 });
 
 it("does not add a preload when the build has no task-detail chunk", () => {
@@ -59,11 +80,12 @@ it("does not add a preload when the build has no task-detail chunk", () => {
 
 it("warms code after a collection paints without executing it or repeating the fetch", () => {
   const page = bootstrap("/PAP/issues");
-  expect(page.fetches).toEqual([]);
+  const codeFetches = () => page.fetches.filter(([url]) => String(url).startsWith("/assets/"));
+  expect(codeFetches()).toEqual([]);
   page.painted();
   page.intent("focusin", "/PAP/issues/PAP-1");
   expect(page.links).toEqual([]);
-  expect(page.fetches).toHaveLength(1);
+  expect(codeFetches()).toHaveLength(1);
 });
 
 it("preloads direct-task dependencies once, including cycles without external imports", () => {
@@ -80,7 +102,44 @@ it.each([[true, "public, max-age=31536000, immutable", 1], [false, "public, max-
   page.painted();
   await new Promise(resolve => setImmediate(resolve));
   expect(page.links).toHaveLength(linkCount);
-  expect(page.fetches).toHaveLength(1);
+  expect(page.fetches.filter(([url]) => String(url).startsWith("/assets/"))).toHaveLength(1);
+});
+
+it.each([
+  ["/PAP/issues", "?view=mine", "PAP"],
+  ["/PAP/issues", "?view=inbox", "PAP"],
+  ["/PAP/issues", "", "PAP"],
+  ["/PAP/issues", "?status=todo", "PAP"],
+  ["/PAP/tasks", "", "PAP"],
+  ["/PAP/inbox", "", "PAP"],
+  ["/PAP/inbox/mine", "", "PAP"],
+  ["/pap/issues", "?view=mine", "PAP"],
+])("starts the early Mine snapshot fetch on a hard load of %s%s", (pathname, search, expectedPrefix) => {
+  const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search);
+  const rawPrefix = extractLikelyMineCompanyPrefix(pathname, search);
+  expect(rawPrefix).toBe(pathname.split("/").filter(Boolean)[0]);
+  expect(page.fetches).toContainEqual([
+    `/api/companies/by-prefix/${encodeURIComponent(rawPrefix!)}/inbox/mine`,
+    { credentials: "include", headers: { Accept: "application/json" } },
+  ]);
+  expect(page.win[EARLY_MINE_BOOTSTRAP_GLOBAL]).toMatchObject({ prefix: expectedPrefix });
+});
+
+it.each([
+  ["/PAP/issues", "?view=all"],
+  ["/PAP/issues", "?assignee=agent-1"],
+  ["/PAP/issues", "?workspace=ws-1"],
+  ["/PAP/issues", "?participantAgentId=agent-1"],
+  ["/PAP/issues", "?originKind=routine_execution"],
+  ["/PAP/issues", "?q=latency"],
+  ["/PAP/inbox/unread", ""],
+  ["/PAP/issues/PAP-1", ""],
+  ["/issues", ""],
+])("does not start the early Mine snapshot fetch on %s%s", (pathname, search) => {
+  expect(extractLikelyMineCompanyPrefix(pathname, search)).toBeNull();
+  const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search);
+  expect(page.fetches.filter(([url]) => String(url).includes("/inbox/mine"))).toEqual([]);
+  expect(page.win[EARLY_MINE_BOOTSTRAP_GLOBAL]).toBeUndefined();
 });
 
 it.each([["/PAP/issues/PAP-1", "PAP-1"], ["/issues/PAP-1/", "PAP-1"]])("starts the chat's first-frame data on a hard load of %s", (pathname, ref) => {
@@ -108,6 +167,7 @@ it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/
   const run = (pathname: string) => {
     const links: { rel: string; href: string; crossOrigin: string }[] = [];
     runInNewContext(tags[0].children, {
+      URLSearchParams,
       location: { pathname, origin: "https://board.example" },
       fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
       window: { addEventListener: () => {} },
@@ -116,5 +176,33 @@ it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/
     return links.map((link) => link.href);
   };
   expect(run("/PAP/chats/codie")).toEqual(["/assets/agent-chat-fixture.js", "/assets/issue-detail-fixture.js", "/assets/shared.js"]);
+  expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
+});
+
+it("preloads the Issues and Inbox collection chunks on hard loads without preloading task detail", () => {
+  const hook = preloadIssueDetail().transformIndexHtml;
+  if (typeof hook !== "function") throw new Error("Missing HTML transform");
+  const tags = hook.call({} as never, "", {
+    bundle: {
+      detail: { type: "chunk", fileName: "assets/issue-detail-fixture.js", moduleIds: ["/app/src/pages/IssueDetail.tsx"], imports: ["assets/shared.js"] },
+      issues: { type: "chunk", fileName: "assets/issues-fixture.js", moduleIds: ["/app/src/pages/Issues.tsx"], imports: ["assets/inbox-fixture.js"] },
+      inbox: { type: "chunk", fileName: "assets/inbox-fixture.js", moduleIds: ["/app/src/pages/Inbox.tsx"], imports: ["assets/shared.js"] },
+      shared: { type: "chunk", fileName: "assets/shared.js", moduleIds: [], imports: [] },
+    },
+  } as never) as { tag: string; children: string }[];
+  const run = (pathname: string) => {
+    const links: { rel: string; href: string; crossOrigin: string }[] = [];
+    runInNewContext(tags[0].children, {
+      URLSearchParams,
+      location: { pathname, origin: "https://board.example" },
+      fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
+      window: { addEventListener: () => {} },
+      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+    });
+    return links.map((link) => link.href);
+  };
+  expect(run("/PAP/issues")).toEqual(["/assets/issues-fixture.js", "/assets/inbox-fixture.js", "/assets/shared.js"]);
+  expect(run("/PAP/tasks")).toEqual(["/assets/issues-fixture.js", "/assets/inbox-fixture.js", "/assets/shared.js"]);
+  expect(run("/PAP/inbox/mine")).toEqual(["/assets/inbox-fixture.js", "/assets/shared.js"]);
   expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
 });

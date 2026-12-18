@@ -15,8 +15,9 @@
 import { redactUrlSecrets } from "@/lib/redact-url-secrets";
 
 /**
- * Customer content: comments, chat messages, run output, connected-account
- * data and anything else that is not work content (see
+ * Customer content: interaction cards, tool calls and results, run output,
+ * messages from external chat channels, connected-account data and anything
+ * else that is not work content (see
  * `ANALYTICS_WORK_CONTENT_CLASS`). Session replay always masks its text, and
  * autocapture records nothing from inside it.
  */
@@ -30,7 +31,9 @@ export const ANALYTICS_MASK_CLASS = "ph-mask ph-sensitive";
 export const ANALYTICS_NO_CAPTURE_CLASS = "ph-no-capture";
 
 /**
- * Work content: task descriptions, document bodies and artifact contents.
+ * Work content: task descriptions, document bodies, artifact contents, and
+ * whole chat text (messages, comments and agent replies; see
+ * `chatReplayContent`).
  * Secrets inside it stay masked (`redactReplaySecrets`). Session replay masks
  * all of it unless the page says the active company holds no Google or Slack
  * data (`REPLAY_WORK_CONTENT_ATTRIBUTE` on `<html>`, set by
@@ -45,6 +48,24 @@ export const ANALYTICS_WORK_CONTENT_CLASS = "ph-work-content";
 
 /** `<html>` attribute that shows work content in replays when set to `"visible"`. */
 export const REPLAY_WORK_CONTENT_ATTRIBUTE = "data-replay-work-content";
+
+/**
+ * The replay content of chat text: a message, a comment or an agent reply.
+ * - Text that came in from an external channel (`sourceChannel`, for example
+ *   iMessage) is customer content.
+ * - Text that is not whole yet is customer content too: text that is still
+ *   streaming or typing, and text that was cut to a length limit. A cut can
+ *   drop the label or part of a token that `redactReplaySecrets` needs to find
+ *   a secret.
+ *
+ * All other chat text is work content.
+ */
+export function chatReplayContent({ sourceChannel, partial = false }: {
+  sourceChannel?: string | null;
+  partial?: boolean;
+}): "customer" | "work" {
+  return sourceChannel || partial ? "customer" : "work";
+}
 
 /**
  * The marker for work content that is loaded by id and so may belong to

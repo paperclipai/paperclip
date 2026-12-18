@@ -89,31 +89,34 @@ const WORK_PRODUCT_ISSUE_CHUNK_SIZE = 1_000;
  * issue-hydration queries.
  */
 export async function loadIdleExternalChatIssueIds(db: Db, companyId: string): Promise<string[]> {
-  const candidates = await db
-    .selectDistinct({ issueId: chatConversations.issueId })
-    .from(chatConversations)
-    .innerJoin(chatEndpoints, and(
-      eq(chatEndpoints.id, chatConversations.endpointId),
-      eq(chatEndpoints.companyId, chatConversations.companyId),
+  const waitingCandidates = db.$with("waiting_external_chat_issues").as(
+    db
+      .selectDistinct({ issueId: chatConversations.issueId })
+      .from(chatConversations)
+      .innerJoin(chatEndpoints, and(
+        eq(chatEndpoints.id, chatConversations.endpointId),
+        eq(chatEndpoints.companyId, chatConversations.companyId),
+      ))
+      .where(and(
+        eq(chatConversations.companyId, companyId),
+        sql`${chatConversations.state} = 'waiting'`,
+        isNotNull(chatConversations.issueId),
+        sql`${chatEndpoints.provider} in ('slack', 'speko')`,
+        sql`${chatEndpoints.status} in ('active', 'verifying')`,
+      )),
+  );
+  const idleRows = await db
+    .with(waitingCandidates)
+    .select({ id: issues.id })
+    .from(waitingCandidates)
+    .innerJoin(issues, and(
+      eq(issues.id, waitingCandidates.issueId),
+      eq(issues.companyId, companyId),
     ))
     .where(and(
-      eq(chatConversations.companyId, companyId),
-      eq(chatConversations.state, "waiting"),
-      isNotNull(chatConversations.issueId),
-      inArray(chatEndpoints.provider, ["slack", "speko"]),
-      inArray(chatEndpoints.status, ["active", "verifying"]),
-    ));
-  const candidateIds = candidates.map((row) => row.issueId).filter((id): id is string => Boolean(id));
-  if (candidateIds.length === 0) return [];
-  const idleRows = await db
-    .select({ id: issues.id })
-    .from(issues)
-    .where(and(
-      eq(issues.companyId, companyId),
-      sql`${issues.id} = any(${sql.param(candidateIds)}::uuid[])`,
       // Pre-filter columns that `externalConversationStateSql()` requires for
       // `'waiting'` so PostgreSQL skips the correlated subplan on other rows.
-      eq(issues.status, "in_review"),
+      sql`${issues.status} = 'in_review'`,
       isNull(issues.executionRunId),
       isNull(issues.monitorNextCheckAt),
       sql`not (${nonIdleSlackIssueCondition()})`,
@@ -228,7 +231,7 @@ export async function loadBlockedAttentionRootsFast(
     .from(issues)
     .where(and(
       eq(issues.companyId, companyId),
-      eq(issues.status, "blocked"),
+      sql`${issues.status} = 'blocked'`,
       visibleIssueCondition(),
       nonChatAndChannelIssueCondition(),
       nonPluginOperation,
@@ -688,7 +691,7 @@ export async function planDocumentMap(
     .select({
       issueId: issueDocuments.issueId,
       title: documents.title,
-      body: documents.latestBody,
+      body: sql<string>`left(${documents.latestBody}, 4096)`,
     })
     .from(issueDocuments)
     .innerJoin(documents, eq(issueDocuments.documentId, documents.id))

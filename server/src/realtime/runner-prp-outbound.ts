@@ -145,11 +145,29 @@ export class WsJsonWireConnection implements PrpWireConnection {
   }
 }
 
+function isSshTunnelConnectionLoss(error: unknown): boolean {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code)
+      : "";
+  if (code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EPIPE") {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /Opening handshake has timed out/i.test(message);
+}
+
 function validateEndpoint(endpoint: RunnerIngressEndpoint): void {
   const url = new URL(endpoint.websocketUrl);
+  const validAuthenticated =
+    endpoint.kind === "authenticated_websocket" && url.protocol === "wss:";
+  const validSshLoopback =
+    endpoint.kind === "ssh_loopback_websocket" &&
+    url.protocol === "ws:" &&
+    url.hostname === "127.0.0.1" &&
+    endpoint.secretHeaders.length === 0;
   if (
-    endpoint.kind !== "authenticated_websocket" ||
-    url.protocol !== "wss:" ||
+    (!validAuthenticated && !validSshLoopback) ||
     url.username ||
     url.password ||
     url.search ||
@@ -357,6 +375,7 @@ export function connectRunnerPrpIngress(input: {
 
   const loop = (async () => {
     let attempt = 0;
+    let consecutiveRefreshes = 0;
     let recoveryDeadline = startupDeadline;
     // A runner whose connection lease lapsed exits without another
     // authenticated frame. Keep the authority's reason so the run log and the
@@ -397,6 +416,7 @@ export function connectRunnerPrpIngress(input: {
         input.onStateChange?.("authenticated");
         if (abort.signal.aborted) return;
         attempt = 0;
+        consecutiveRefreshes = 0;
         leaseFailureCode = null;
         stopLiveness = opened.wire.monitorLiveness({
           intervalMs: input.livenessIntervalMs ?? DEFAULT_LIVENESS_INTERVAL_MS,
@@ -426,10 +446,12 @@ export function connectRunnerPrpIngress(input: {
           typeof error === "object" && error !== null && "statusCode" in error
             ? Number((error as { statusCode?: unknown }).statusCode)
             : null;
-        if (
-          (statusCode === 401 || statusCode === 403) &&
-          Date.now() < recoveryDeadline
-        ) {
+        const authRejected = statusCode === 401 || statusCode === 403;
+        const shouldRefresh =
+          authRejected ||
+          (endpoint.kind === "ssh_loopback_websocket" &&
+            (endpoint.needsRefresh?.() === true || isSshTunnelConnectionLoss(error)));
+        if (shouldRefresh && Date.now() < recoveryDeadline) {
           try {
             const refreshedEndpoint = await awaitWithinDeadline({
               operation: () => endpoint.refresh(),
@@ -441,7 +463,10 @@ export function connectRunnerPrpIngress(input: {
             // successful refresh reset or step past the fixed recovery budget.
             if (Date.now() < recoveryDeadline) {
               endpoint = refreshedEndpoint;
-              continue;
+              consecutiveRefreshes += 1;
+              if (authRejected || consecutiveRefreshes === 1) {
+                continue;
+              }
             }
           } catch (refreshError) {
             if (abort.signal.aborted) return;

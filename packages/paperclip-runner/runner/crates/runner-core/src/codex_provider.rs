@@ -18,7 +18,7 @@ use crate::process_supervisor::{
     is_node_interpreter, BoundedLogBuffer, ProcessExitFact, ProcessOutput, SupervisedProcess,
     VerifiedProcessArgument, VerifiedProcessLaunch,
 };
-use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, ToolResult};
+use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, PendingToolCall, ToolResult};
 use crate::provider_events::normalized_codex_terminal_event_type;
 use crate::qualified_launch::verify_launch_artifact;
 use crate::question_response::validate_question_response;
@@ -134,6 +134,7 @@ const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
+const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
 const MAX_PENDING_TOOL_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPLETED_TOOL_CALL_IDS: usize = 4_096;
 const MAX_PENDING_RUNTIME_REQUESTS: usize = 128;
@@ -639,9 +640,11 @@ impl CodexProviderConfig {
                 "Codex cwd must be an existing absolute directory",
             ));
         }
+        const MAX_CODEX_LAUNCH_ARG_BYTES: usize = 65_536;
         if self.args.len() > 64
             || self.args.iter().any(|argument| {
-                argument.len() > 4096 || argument.chars().any(|character| character == '\0')
+                argument.len() > MAX_CODEX_LAUNCH_ARG_BYTES
+                    || argument.chars().any(|character| character == '\0')
             })
         {
             return Err(LocalRunnerError::invalid(
@@ -857,6 +860,8 @@ pub struct CodexProvider {
     pending_message_bytes: usize,
     authorized_tool_ids: BTreeSet<String>,
     pending_tool_requests: BTreeMap<String, PendingToolRequest>,
+    deferred_tool_requests: VecDeque<String>,
+    deferred_tool_wake: bool,
     completed_tool_call_ids: BTreeSet<String>,
     durable_tool_call_replays: bool,
     pending_tool_request_bytes: usize,
@@ -1301,6 +1306,8 @@ impl CodexProvider {
             pending_message_bytes: 0,
             authorized_tool_ids,
             pending_tool_requests: BTreeMap::new(),
+            deferred_tool_requests: VecDeque::new(),
+            deferred_tool_wake: false,
             completed_tool_call_ids: BTreeSet::new(),
             durable_tool_call_replays: false,
             pending_tool_request_bytes: 0,
@@ -3640,6 +3647,36 @@ impl CodexProvider {
         self.deliver_tool_result_with_courtesy(result, false)
     }
 
+    pub(crate) fn defer_tool_request(&mut self, call_id: &str) -> bool {
+        if self.config.provider != "codex"
+            || self.deferred_tool_requests.len() >= MAX_DEFERRED_TOOL_REQUESTS
+        {
+            return false;
+        }
+        // Keep only the identity. The existing pending RPC owns the bounded
+        // input, and cancellation clears both before another turn can start.
+        self.deferred_tool_requests.push_back(call_id.to_owned());
+        true
+    }
+
+    pub(crate) fn take_deferred_tool_wake(&mut self) -> bool {
+        std::mem::take(&mut self.deferred_tool_wake)
+    }
+
+    pub(crate) fn next_deferred_tool_request(&self) -> Option<PendingToolCall> {
+        let call_id = self.deferred_tool_requests.front()?;
+        let request = self.pending_tool_requests.get(call_id)?;
+        Some(PendingToolCall {
+            call_id: call_id.clone(),
+            operation_id: request.operation_id.clone(),
+            input: request.input.clone(),
+        })
+    }
+
+    pub(crate) fn advance_deferred_tool_requests(&mut self) {
+        self.deferred_tool_requests.pop_front();
+    }
+
     pub(crate) fn deliver_tool_rejection(
         &mut self,
         result: &ToolResult,
@@ -3691,6 +3728,9 @@ impl CodexProvider {
                 .pending_tool_request_bytes
                 .saturating_sub(completed.retained_bytes);
             self.completed_tool_call_ids.insert(result.call_id.clone());
+        }
+        if !courtesy_rejection && !self.deferred_tool_requests.is_empty() {
+            self.deferred_tool_wake = true;
         }
         Ok(())
     }
@@ -3939,6 +3979,8 @@ impl CodexProvider {
     fn cancel_pending_requests(&mut self) -> Result<(), LocalRunnerError> {
         let pending_runtime = std::mem::take(&mut self.pending_runtime_requests);
         let pending = std::mem::take(&mut self.pending_tool_requests);
+        self.deferred_tool_requests.clear();
+        self.deferred_tool_wake = false;
         self.pending_runtime_request_bytes = 0;
         self.pending_tool_request_bytes = 0;
         let mut first_error = None;
@@ -3958,7 +4000,7 @@ impl CodexProvider {
         for request in pending.into_values() {
             if let Err(error) = self.send_courtesy_response(&json!({
                 "id": request.rpc_id,
-                "result": codex_tool_failure("Paperclip stopped the active provider turn"),
+                "result": stopped_tool_reply(&self.config.provider),
             })) {
                 first_error.get_or_insert(error);
             }
@@ -4448,6 +4490,14 @@ fn codex_tool_failure(message: &str) -> Value {
         "success": false,
         "contentItems": [{"type": "inputText", "text": message}],
     })
+}
+
+fn stopped_tool_reply(provider: &str) -> Value {
+    let mut reply = codex_tool_failure("Paperclip stopped the active provider turn");
+    if provider == "opencode" {
+        reply["outcome"] = json!("cancelled");
+    }
+    reply
 }
 
 fn parse_provider_message(line: &str) -> Result<Value, LocalRunnerError> {
@@ -4982,7 +5032,10 @@ fn codex_question_set(
             "answerMode": if canonical_options.is_empty() { "text" } else { "single_select" },
             "options": canonical_options,
         });
-        if question.get("isOther").and_then(Value::as_bool) == Some(true) {
+        if !options.is_empty()
+            && question.get("isOther").and_then(Value::as_bool) != Some(false)
+            && question.get("allowOther").and_then(Value::as_bool) != Some(false)
+        {
             canonical_question
                 .as_object_mut()
                 .expect("canonical question is an object")
@@ -5099,7 +5152,10 @@ fn codex_question_response(
         let custom = answer.get("customText");
         let values = if question.get("answerMode").and_then(Value::as_str) == Some("single_select")
         {
-            if text.is_some() || (selected.is_some() && custom.is_some()) {
+            if text.is_some()
+                || (custom.is_some()
+                    && selected.is_some_and(|ids| ids.as_array().is_none_or(|ids| !ids.is_empty())))
+            {
                 return Err(LocalRunnerError::invalid(format!(
                     "{id} must contain one selected option or one custom answer"
                 )));
@@ -5193,6 +5249,18 @@ fn newest_turn_page_proves_no_new_turn(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stopped_tool_reply_preserves_content_and_tags_only_opencode() {
+        let expected = json!({
+            "success": false,
+            "contentItems": [{ "type": "inputText", "text": "Paperclip stopped the active provider turn" }],
+        });
+        assert_eq!(super::stopped_tool_reply("codex"), expected);
+        let mut opencode = expected;
+        opencode["outcome"] = json!("cancelled");
+        assert_eq!(super::stopped_tool_reply("opencode"), opencode);
+    }
 
     #[test]
     fn read_only_codex_turns_use_native_plan_collaboration_mode() {
@@ -5460,6 +5528,48 @@ done
         }
         assert!(!serialized.contains("network."));
         assert!(!serialized.contains("PAPERCLIP_RUN_ID"));
+    }
+
+    #[test]
+    fn codex_launch_validation_accepts_many_skill_roots_and_still_rejects_oversized_or_nul_args() {
+        let cwd = std::env::temp_dir();
+        let make_config = |args: Vec<String>| CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "codex-app-server-v1".to_owned(),
+            command: PathBuf::from("codex"),
+            args,
+            cwd: cwd.to_string_lossy().into_owned(),
+            model: Some("gpt-5.4".to_owned()),
+            provider_session_id: None,
+            instructions: "Follow instructions.".to_owned(),
+            approval_policy: "never".to_owned(),
+            read_only: false,
+            externally_sandboxed: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+
+        let rules = (0..40)
+            .map(|i| {
+                format!(
+                    "\"/Users/example/.paperclip/instances/default/runtime-context-assets/bundles/{i:064x}\"=\"read\""
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let fs_arg = format!(
+            "permissions.paperclip-runner-workspace-only.filesystem={{\":root\"=\"none\",{rules}}}"
+        );
+        assert!(fs_arg.len() > 4096);
+        make_config(vec!["-c".to_owned(), fs_arg, "app-server".to_owned()])
+            .validate()
+            .expect("many local skill roots should stay within the bounded launch contract");
+
+        let oversized = "x".repeat(65_537);
+        assert!(make_config(vec![oversized]).validate().is_err());
+        assert!(make_config(vec!["bad\0arg".to_owned()]).validate().is_err());
+        assert!(make_config(vec!["a".to_owned(); 65]).validate().is_err());
     }
 
     #[cfg(unix)]
@@ -6636,6 +6746,22 @@ done
         )
         .unwrap();
         assert_eq!(native["answers"]["environment"]["answers"][0], "Staging");
+        let written = codex_question_response(
+            &pending,
+            &json!({
+                "schema": "paperclip.question_response.v1",
+                "answers": {"environment": {"selectedOptionIds": [], "customText": "Preview only"}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            written["answers"]["environment"]["answers"],
+            json!(["Preview only"])
+        );
+        let (_, closed, _) = codex_question_set(&json!(42), &json!({"questions":[{
+            "id": "where", "question": "Where?", "isOther": false, "options": [{"label": "Staging"}]
+        }]})).unwrap();
+        assert!(closed["questions"][0].get("customAnswer").is_none());
         assert!(codex_question_response(
             &pending,
             &json!({

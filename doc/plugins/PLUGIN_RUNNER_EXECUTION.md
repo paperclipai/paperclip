@@ -33,10 +33,12 @@ Implement these hooks:
 - `onEnvironmentDestroyLease`
 
 Task execution does not require `onEnvironmentExecute` or
-`onEnvironmentRealizeWorkspace`. The task API has no shell command or file installation
-operation. Use a separate workflow to install agent files. Providers that
-advertise `workspaceFileReadVersion: 1` can return task output files through the
-bounded `read_file` operation for attachments and deliverables.
+`onEnvironmentRealizeWorkspace`. The task API has no shell command. Use a separate
+workflow to install agent files. Providers that advertise `workspaceFileReadVersion: 1`
+can return task output files through the bounded `read_file` operation for
+attachments and deliverables. Providers that advertise `workspaceFileWriteVersion: 1`
+let Core install verified API artifacts (`download_artifact`) into the task
+workspace through the create-only `write_file` operation.
 
 Core supports per-turn workspace sessions with Codex, OpenCode, and ACPX.
 OpenCode and ACPX require the existing qualified provider profiles.

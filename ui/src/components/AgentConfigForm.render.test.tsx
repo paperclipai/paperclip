@@ -7,7 +7,6 @@ import type { Agent, Environment } from "@paperclipai/shared";
 import { getEnvironmentCapabilities } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ToastProvider } from "../context/ToastContext";
-import { OnboardingSignInMark } from "./AdapterLoginChrome";
 import { AdapterLoginPanel, AdapterTypeDropdown, AgentConfigForm } from "./AgentConfigForm";
 import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
 import { ApiError } from "../api/client";
@@ -255,10 +254,8 @@ describe("AgentConfigForm session replay masking", () => {
     });
     await act(() => root.render(
       <QueryClientProvider client={client}>
-        <OnboardingSignInMark.Provider value={<span />}>
-          <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
-            adapterType="codex_local" autoStart chrome="onboarding" />
-        </OnboardingSignInMark.Provider>
+        <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
+          adapterType="codex_local" autoStart chrome="onboarding" />
       </QueryClientProvider>,
     ));
     await vi.waitFor(() => expect(container.textContent).toContain("WXYZ-1234"));

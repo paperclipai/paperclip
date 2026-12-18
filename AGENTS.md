@@ -73,6 +73,7 @@ node scripts/agent-preflight.mjs   # prepare a new or updated worktree
 pnpm dev                           # API and UI at http://localhost:3100
 ```
 
+For JavaScript-only work, use `node scripts/agent-preflight.mjs --deps-only` to skip the Rust and Runner builds.
 Leave `DATABASE_URL` unset to use the embedded database. See "Agent worktree
 preflight", "Start Dev", "Quick Health Checks", and "Database in Dev" in
 `doc/DEVELOPING.md`.

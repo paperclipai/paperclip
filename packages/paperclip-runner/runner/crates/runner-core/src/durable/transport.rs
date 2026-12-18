@@ -403,12 +403,16 @@ fn configure_prp_tcp_stream(stream: &TcpStream) -> io::Result<()> {
 fn validate_listener_authority(authority: &str) -> Result<SocketAddr, DurableRunnerError> {
     let address: SocketAddr = authority.parse().map_err(|_| {
         DurableRunnerError::invalid(
-            "runner listener address must be 0.0.0.0 with a port in 1..=65535",
+            "runner listener address must be 0.0.0.0 or 127.0.0.1 with a port in 1..=65535",
         )
     })?;
-    if !address.is_ipv4() || !address.ip().is_unspecified() || address.port() == 0 {
+    let allowed_ipv4 = match address.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_unspecified() || ip == std::net::Ipv4Addr::LOCALHOST,
+        std::net::IpAddr::V6(_) => false,
+    };
+    if !allowed_ipv4 || address.port() == 0 {
         return Err(DurableRunnerError::invalid(
-            "runner listener address must be 0.0.0.0 with a port in 1..=65535",
+            "runner listener address must be 0.0.0.0 or 127.0.0.1 with a port in 1..=65535",
         ));
     }
     Ok(address)
@@ -2221,7 +2225,8 @@ mod tests {
         for authority in [
             "0.0.0.0:0",
             "0.0.0.0:65536",
-            "127.0.0.1:43000",
+            "127.0.0.1:0",
+            "192.0.2.1:43000",
             "[::]:43000",
             "example.test:43000",
         ] {
@@ -2955,5 +2960,101 @@ mod tests {
         assert!(final_state.pending_terminal_delivery.is_none());
         assert_eq!(final_state.reconnect_count, 1);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn listener_authority_accepts_loopback_and_rejects_other_addresses() {
+        assert_eq!(
+            validate_listener_authority("127.0.0.1:43128").unwrap(),
+            "127.0.0.1:43128".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            validate_listener_authority("0.0.0.0:43127").unwrap(),
+            "0.0.0.0:43127".parse::<SocketAddr>().unwrap()
+        );
+        for invalid in [
+            "127.0.0.1:0",
+            "0.0.0.0:0",
+            "127.0.0.2:43128",
+            "192.168.1.50:43128",
+            "[::1]:43128",
+            "[::]:43128",
+        ] {
+            assert!(validate_listener_authority(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn loopback_listener_accepts_reconnecting_controller_via_saved_listener_address() {
+        let mut bound: Option<(RunnerTransportEndpoint, u16)> = None;
+        for _ in 0..10 {
+            let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = reservation.local_addr().unwrap().port();
+            drop(reservation);
+            if let Ok(endpoint) = RunnerTransportEndpoint::new(
+                &format!("listen://127.0.0.1:{port}/api/runner/v1/connect/run_1"),
+                "run_1",
+            ) {
+                bound = Some((endpoint, port));
+                break;
+            }
+        }
+        let (endpoint, port) = bound.expect("acquire loopback listener port");
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-loopback-restart-{}-{}",
+            std::process::id(),
+            port
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let store = super::super::DurableStateStore::new(&directory).unwrap();
+        let mut runner_config = config(port);
+        runner_config.state_dir = directory.clone();
+        runner_config.connect_url =
+            format!("listen://127.0.0.1:{port}/api/runner/v1/connect/run_1");
+        runner_config.run_id = "run_1".to_owned();
+        let (created, recovered) = store.load_or_create(&runner_config).unwrap();
+        assert!(!recovered);
+        assert_eq!(
+            created.listener_address.as_deref(),
+            Some(format!("127.0.0.1:{port}").as_str())
+        );
+
+        let initial_url = format!("ws://127.0.0.1:{port}/api/runner/v1/connect/run_1");
+        let first_client = std::thread::spawn(move || {
+            let (mut socket, _) = tungstenite::connect(initial_url).unwrap();
+            let _ = socket.close(None);
+        });
+        let first_accepted = loop {
+            if let Some(socket) = endpoint
+                .open(1024 * 1024, None, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+            {
+                break socket;
+            }
+        };
+        drop(first_accepted);
+        first_client.join().unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let saved_address = saved["listenerAddress"].as_str().unwrap().to_owned();
+        assert_eq!(saved_address, format!("127.0.0.1:{port}"));
+
+        let reconnect_url = format!("ws://{saved_address}/api/runner/v1/connect/run_1");
+        let second_client = std::thread::spawn(move || {
+            let (mut socket, _) = tungstenite::connect(reconnect_url).unwrap();
+            let _ = socket.close(None);
+        });
+        let second_accepted = loop {
+            if let Some(socket) = endpoint
+                .open(1024 * 1024, None, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+            {
+                break socket;
+            }
+        };
+        drop(second_accepted);
+        second_client.join().unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

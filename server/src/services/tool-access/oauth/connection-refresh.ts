@@ -1,3 +1,4 @@
+import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from "./client.js";
@@ -183,6 +184,7 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
           .limit(1)
       : [undefined];
     const refreshTokenVersion = refreshSecret?.latestVersion ?? null;
+    if (refreshRef) await assertCredentialDestination(db, connection);
     const refreshToken =
       refreshRef && refreshTokenVersion !== null
         ? await secrets.resolveSecretValue(

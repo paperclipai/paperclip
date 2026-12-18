@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { githubBotCredentials } from "./chat-github-client.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
@@ -264,6 +265,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
     endpointId: string,
     connectionId: string,
     userId: string,
+    requester: SupportSessionActor | null,
     confirmedGithubUserId?: string,
   ) {
     const bot = await endpoint(endpointId);
@@ -280,15 +282,19 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
       throw conflict(
         "The connected GitHub account changed. Check and confirm its identity again.",
       );
-    await linkObservedIdentity(endpointId, userId, verified);
+    await linkObservedIdentity(endpointId, userId, verified, requester);
     return verified;
   }
-  async function linkObservedIdentity(endpointId: string, userId: string, verified: { githubUserId: string; login: string; avatarUrl?: string | null; grantId?: string; connectionId?: string }) {
+  async function linkObservedIdentity(endpointId: string, userId: string, verified: { githubUserId: string; login: string; avatarUrl?: string | null; grantId?: string; connectionId?: string }, requester: SupportSessionActor | null) {
+    assertSupportSessionMayMintCredentials(requester);
     const bot = await endpoint(endpointId);
     await member(bot.companyId, userId);
     if (!bot.providerAccountId) throw conflict("Verify the App installation first");
     await db.transaction(async (tx) => {
-      const [principal] = await tx
+      // Take the identity key before locking an existing principal row.
+      // Wake-notice and retry authorization hold this key and then share-lock
+      // the principal, so an upsert first would deadlock against them.
+      await tx
         .insert(chatExternalPrincipals)
         .values({
           companyId: bot.companyId,
@@ -299,19 +305,35 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           handle: verified.login,
           displayName: verified.login,
         })
-        .onConflictDoUpdate({
+        .onConflictDoNothing({
           target: [
             chatExternalPrincipals.companyId,
             chatExternalPrincipals.provider,
             chatExternalPrincipals.providerAccountId,
             chatExternalPrincipals.externalId,
           ],
-          set: { handle: verified.login, updatedAt: new Date() },
-        })
-        .returning();
+        });
+      const [observed] = await tx
+        .select({ id: chatExternalPrincipals.id })
+        .from(chatExternalPrincipals)
+        .where(
+          and(
+            eq(chatExternalPrincipals.companyId, bot.companyId),
+            eq(chatExternalPrincipals.provider, "github"),
+            eq(chatExternalPrincipals.providerAccountId, bot.providerAccountId!),
+            eq(chatExternalPrincipals.externalId, verified.githubUserId),
+          ),
+        );
+      if (!observed) throw conflict("The GitHub identity changed. Try again.");
       await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${bot.companyId}:${principal!.id}`}, 0))`,
+        sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${bot.companyId}:${observed.id}`}, 0))`,
       );
+      const [principal] = await tx
+        .update(chatExternalPrincipals)
+        .set({ handle: verified.login, updatedAt: new Date() })
+        .where(eq(chatExternalPrincipals.id, observed.id))
+        .returning();
+      if (!principal) throw conflict("The GitHub identity changed. Try again.");
       const [prior] = await tx
         .select()
         .from(chatIdentityLinks)

@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { agents } from "@paperclipai/db";
 import { sessionCodec as codexSessionCodec } from "@paperclipai/adapter-codex-local/server";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
+import { assertLowTrustExecutionTarget } from "../services/low-trust-runtime-containment.js";
 import {
   applyPersistedExecutionWorkspaceConfig,
   assertGitSensitiveAdapterWorkspaceValid,
@@ -1224,6 +1225,70 @@ describe("preflightLowTrustWorkspaceIsolation", () => {
       },
       resolveSelectedEnvironmentDriver: async () => "sandbox",
     })).resolves.toBe("sandbox");
+  });
+
+  it("allows plugin-backed (Paperclip Computer) low-trust runs for paperclip_runner while rejecting non-runner adapters and ssh hosts", async () => {
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "paperclip_runner",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "plugin",
+    })).resolves.toBe("plugin");
+
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "claude_local",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "plugin",
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({
+        code: "low_trust_requires_sandbox_environment",
+      }),
+    });
+
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "paperclip_runner",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "ssh",
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({
+        code: "low_trust_requires_sandbox_environment",
+      }),
+    });
+
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: { kind: "remote", transport: "sandbox" },
+    })).not.toThrow();
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: null,
+    })).toThrow("isolated remote sandbox execution target");
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: { kind: "local" },
+    })).toThrow("isolated remote sandbox execution target");
   });
 
   it("allows child issues inside a rootIssueId low-trust boundary during workspace preflight", async () => {

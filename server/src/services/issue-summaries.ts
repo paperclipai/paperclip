@@ -213,6 +213,7 @@ export async function listIssueNavigationState(
           max(${activityLog.createdAt}) as max_created_at
         from ${activityLog}
         where ${activityLog.companyId} = ${companyId}
+          and (${activityLog.details} ->> 'handledForUserId') is not null
           and (${activityLog.details}->>'handledForUserId') = ${userId}
           and ${activityLog.details}->'receipt'->>'outcome' = 'withdrawn'
           and ${activityLog.details}->'receipt'->>'issueId' is not null

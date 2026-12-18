@@ -28,8 +28,8 @@ import type { PostHogEventContext } from "./request-context.js";
  * existing insights keep working: same event names, metadata keys,
  * deterministic uuid, and enum fallback normalization. The intended Cloud
  * differences are real identifiers (distinct_id, agent_id, private refs) and
- * the added workspace properties (stack_id, company_id, user_id, task_id,
- * environment, $groups, $session_id, $window_id).
+ * the added workspace properties (stack_id, stack_url, company_id, user_id,
+ * task_id, run_id, environment, $groups, $session_id, $window_id).
  */
 
 export const POSTHOG_WORKSPACE_GROUP_TYPE = "workspace";
@@ -60,7 +60,7 @@ export type PostHogDirectBatchMeta = {
   ingestedAt: string;
 };
 
-type IdentityConfig = Pick<CloudPostHogConfig, "stackId" | "environment"> & {
+type IdentityConfig = Pick<CloudPostHogConfig, "stackId" | "environment" | "stackUrl"> & {
   cloudTrialInferenceEnabled?: boolean;
   onboardingVariant?: OnboardingVariant;
 };
@@ -135,18 +135,22 @@ export function deterministicEventId(input: {
 }
 
 /**
- * Cloud-only: `task_id` is a direct property, not a dimension, so
- * `deterministicEventId` does not cover it. Fold it into the id so two
- * same-name events for different tasks in the same millisecond do not share a
- * PostHog uuid (and get deduplicated). Without a task the id is unchanged.
+ * Cloud-only: `task_id` and `run_id` are direct properties, not dimensions, so
+ * `deterministicEventId` does not cover them. Fold them into the id so two
+ * same-name events for different tasks or runs in the same millisecond do not
+ * share a PostHog uuid (and get deduplicated). Without either the id is
+ * unchanged.
  */
-export function directEventId(baseEventId: string, taskId: string | undefined): string {
-  if (!taskId) return baseEventId;
-  return createHash("sha256")
-    .update(baseEventId)
-    .update("\0task_id\0")
-    .update(taskId)
-    .digest("hex");
+export function directEventId(
+  baseEventId: string,
+  taskId: string | undefined,
+  runId?: string | undefined,
+): string {
+  if (!taskId && !runId) return baseEventId;
+  const hash = createHash("sha256").update(baseEventId);
+  if (taskId) hash.update("\0task_id\0").update(taskId);
+  if (runId) hash.update("\0run_id\0").update(runId);
+  return hash.digest("hex");
 }
 
 /** Same formula as the telemetry backend's `eventIdToPostHogUuid`. */
@@ -221,7 +225,7 @@ export function buildPostHogDirectEvent(
     app: meta.app,
     installId: meta.installId,
     event: { name: event.name, occurredAt: event.occurredAt, dimensions: normalized.dimensions },
-  }), context?.taskId);
+  }), context?.taskId, context?.runId);
   const distinctId = resolveDistinctId(config, context);
   const hasPerson = Boolean(context?.userId);
   const resolvedVariant = resolveEventOnboardingVariant(config);
@@ -245,9 +249,11 @@ export function buildPostHogDirectEvent(
       ...normalized.dimensions,
       // Cloud-only properties.
       stack_id: config.stackId,
+      ...(config.stackUrl ? { stack_url: config.stackUrl } : {}),
       ...(context?.companyId ? { company_id: context.companyId } : {}),
       ...(context?.userId ? { user_id: context.userId } : {}),
       ...(context?.taskId ? { task_id: context.taskId } : {}),
+      ...(context?.runId ? { run_id: context.runId } : {}),
       attributed_via: context?.userId ? (context.attributedVia ?? "request") : "none",
       ...(config.environment ? { environment: config.environment } : {}),
       ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),
@@ -297,6 +303,7 @@ export function buildWorkspaceStartedEvent(
       normalized_properties: [],
       ...(meta.version ? { version: meta.version } : {}),
       stack_id: config.stackId,
+      ...(config.stackUrl ? { stack_url: config.stackUrl } : {}),
       install_hash: input.installHash,
       attributed_via: "none",
       ...(config.environment ? { environment: config.environment } : {}),
@@ -343,8 +350,11 @@ export function buildCloudDirectEvent(
     properties: {
       deployment_source: "cloud",
       stack_id: config.stackId,
+      ...(config.stackUrl ? { stack_url: config.stackUrl } : {}),
       ...(context?.companyId ? { company_id: context.companyId } : {}),
       ...(context?.userId ? { user_id: context.userId } : {}),
+      ...(context?.taskId ? { task_id: context.taskId } : {}),
+      ...(context?.runId ? { run_id: context.runId } : {}),
       ...(config.environment ? { environment: config.environment } : {}),
       ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),
       ...(input.properties ?? {}),

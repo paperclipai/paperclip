@@ -3,7 +3,6 @@ import { useContext, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
-import { useChatConnectorsEnabled } from "@/hooks/useChatConnectorsEnabled";
 import { Button } from "@/components/ui/button";
 import { VoiceCallContext } from "./VoiceCallContext";
 import { NativeVoiceConversation } from "./NativeVoiceConversation";
@@ -11,9 +10,8 @@ import { NativeVoiceConversation } from "./NativeVoiceConversation";
 export function TaskVoiceLauncher({ companyId, issueId, agentId, boundEndpointId }: { companyId: string; issueId: string; agentId?: string | null; boundEndpointId?: string }) {
   const launcher = useRef<HTMLButtonElement>(null), restoreFocus = useRef(false);
   const host = useContext(VoiceCallContext), previouslyActive = useRef(false);
-  const { enabled } = useChatConnectorsEnabled();
   const [open, setOpen] = useState(false), [selected, setSelected] = useState("");
-  const connections = useQuery({ queryKey: queryKeys.chatEndpoints.list(companyId), queryFn: () => chatEndpointsApi.list(companyId), enabled: enabled && Boolean(agentId || boundEndpointId) });
+  const connections = useQuery({ queryKey: queryKeys.chatEndpoints.list(companyId), queryFn: () => chatEndpointsApi.list(companyId), enabled: Boolean(agentId || boundEndpointId) });
   const connectionsView = useQueryView(connections);
   useEffect(() => {
     if (previouslyActive.current && !host?.active && open) { setOpen(false); restoreFocus.current = true; }
@@ -24,7 +22,6 @@ export function TaskVoiceLauncher({ companyId, issueId, agentId, boundEndpointId
       restoreFocus.current = false; launcher.current.focus();
     }
   }, [connections.data, connections.isFetching, (connectionsView.kind === "error"), open]);
-  if (!enabled) return null;
   const candidates = (connections.data ?? []).filter((endpoint) => endpoint.provider === "speko" && endpoint.status === "active" && (boundEndpointId ? endpoint.id === boundEndpointId : endpoint.assignedAgentId === agentId));
   const endpoint = candidates.find((entry) => entry.id === selected) ?? candidates[0];
   const connectionError = (connectionsView.kind === "error") ? <div role="alert" className="space-y-2 text-sm">

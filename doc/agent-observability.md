@@ -13,7 +13,7 @@ This is separate from Paperclip's first-party Telemetry and its content-free
 
 ## Capture and supported runtimes
 
-The qualified versions are Codex 0.170.0 and Claude Code through ACP bridge
+The qualified versions are Codex 0.177.4 and Claude Code through ACP bridge
 0.73.0 with Agent SDK 0.3.328. Both logs and traces use HTTP/protobuf. Prompts,
 assistant responses and tool content default on. Additional tool details are a
 Claude Code and native OpenCode control; Codex has no equivalent switch. Codex requests up to 64 KiB
@@ -43,6 +43,15 @@ Provider SSE records for those declared tools use `opencode tool <name>` and
 remain available when failure occurs before dispatch, such as an oversized
 request. These are separate observations, not correlated calls. The
 `paperclip.tool.source` attribute distinguishes dispatch and provider records.
+Tool spans stopped during a turn carry `paperclip.tool.outcome=cancelled` and
+OTLP status UNSET. This includes a controller stop reply and its provider echo,
+an explicit provider cancellation, and tool spans still open when the turn
+is cancelled. OpenCode echoes an internal receipt in tool metadata to match
+concurrent calls without inspecting their output. The receipt stays out of the
+trace export. Braintrust can filter these spans with
+`metadata."paperclip.tool.outcome" = 'cancelled'`. Tool failures still use OTLP
+ERROR. Cancellation remains visible with tool details enabled and tool content
+disabled.
 Native tools retain their provider spans without submitted-argument diagnostics. OpenCode's performance-only OTLP sink stays separate.
 
 For known native task envelopes, OpenCode selects the task identifier, title and

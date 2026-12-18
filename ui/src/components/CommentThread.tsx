@@ -1,5 +1,5 @@
 import { AgentIdentity } from "./AgentIdentity";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
@@ -193,7 +193,7 @@ function formatTimelineAssigneeLabel(
     return agentMap?.get(assignee.agentId)?.name ?? assignee.agentId.slice(0, 8);
   }
   if (assignee.userId) {
-    return formatAssigneeUserLabel(assignee.userId, currentUserId) ?? "Board";
+    return formatAssigneeUserLabel(assignee.userId, currentUserId) ?? "User";
   }
   return "Unassigned";
 }
@@ -210,7 +210,7 @@ function formatTimelineActorName(
   if (actorType === "system") {
     return "System";
   }
-  return formatAssigneeUserLabel(actorId, currentUserId) ?? "Board";
+  return formatAssigneeUserLabel(actorId, currentUserId) ?? "User";
 }
 
 function initialsForName(name: string) {
@@ -422,7 +422,8 @@ function CommentCard({
         <div className="text-sm italic text-muted-foreground">Comment deleted</div>
       ) : (
         <>
-          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}>{comment.body}</MarkdownBody>
+          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}
+            replayContent={chatReplayContent({ sourceChannel: comment.metadata?.sourceChannel })}>{comment.body}</MarkdownBody>
           <StandaloneSchemaBlockList markdown={comment.body} schemaBlocks={comment.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={comment.kvLabels} />
         </>

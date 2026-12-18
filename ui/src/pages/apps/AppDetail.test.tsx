@@ -4,12 +4,14 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionGrantsResponse, ToolConnection } from "@paperclipai/shared";
+import { getConnectableAppDefinition, type ConnectionGrantsResponse, type ToolConnection } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { accessApi } from "@/api/access";
 import { AppDetail } from "./AppDetail";
+import { AppNotConnected } from "./AppNotConnected";
+import { DangerZone } from "./app-detail/AdvancedPanel";
 
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
@@ -26,8 +28,9 @@ vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
 }));
 
+const setBreadcrumbsMock = vi.fn();
 vi.mock("@/context/BreadcrumbContext", () => ({
-  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+  useBreadcrumbs: () => ({ setBreadcrumbs: setBreadcrumbsMock }),
 }));
 
 const pushToastMock = vi.fn();
@@ -177,6 +180,7 @@ async function renderAppDetail(initialEntry: string) {
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
+            <Route path="/apps/app/:applicationId/:tab" element={<AppNotConnected />} />
             <Route path="/apps/:connectionId/:tab" element={<AppDetail />} />
           </Routes>
         </MemoryRouter>
@@ -190,6 +194,7 @@ async function renderAppDetail(initialEntry: string) {
 function setupDefaultMocks(connection: ToolConnection, options: {
   catalogError?: Error;
   grants?: ConnectionGrantsResponse;
+  galleryApps?: ReturnType<typeof getConnectableAppDefinition>[];
 } = {}) {
   vi.spyOn(toolsApi, "getConnection").mockResolvedValue(connection);
   vi.spyOn(toolsApi, "listApplications").mockResolvedValue({
@@ -197,7 +202,7 @@ function setupDefaultMocks(connection: ToolConnection, options: {
   } as never);
   vi.spyOn(toolsApi, "getConnectionInstalls").mockResolvedValue({ connectionId: connection.id, installs: [] });
   vi.spyOn(toolsApi, "listGallery").mockResolvedValue({
-    apps: [],
+    apps: (options.galleryApps ?? []).filter(Boolean),
     capabilities: { canCreateOrganizationGrant: true, organizationGrantReason: null, canSetCompanyInstall: true, companyInstallReason: null },
     credentialSources: { vercelConnect: { available: false, enabled: false, authentication: null, manageUrl: "", reason: null } },
   } as never);
@@ -222,6 +227,62 @@ function setupDefaultMocks(connection: ToolConnection, options: {
 describe("AppDetail custom MCP draft setup and error recovery", () => {
   beforeEach(() => {
     pushToastMock.mockReset();
+    setBreadcrumbsMock.mockReset();
+  });
+
+  it.each([
+    ["PostHog", "posthog", "/apps/plugin/gallery%3Aposthog"],
+    ["SpreadJam", null, "/apps/plugin/application%3Aapp-1"],
+  ])("links a disconnected %s application to its plugin page", async (name, slug, href) => {
+    setupDefaultMocks(makeCustomMcpConnection());
+    vi.spyOn(toolsApi, "listConnections").mockResolvedValue({ connections: [] } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [{ id: "app-1", companyId: "company-1", name, type: "mcp_remote", status: "active" }],
+    } as never);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: slug ? [getConnectableAppDefinition(slug)!] : [],
+    } as never);
+
+    await renderAppDetail("/apps/app/app-1/permissions");
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: name, href },
+      { label: "Permissions" },
+    ]);
+  });
+
+  it("links connected PostHog permissions to the PostHog plugin", async () => {
+    const connection = makeCustomMcpConnection({ name: "PostHog", status: "active", firstSignInPending: false });
+    setupDefaultMocks(connection);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [getConnectableAppDefinition("posthog")!],
+    } as never);
+
+    await renderAppDetail(`/apps/${connection.id}/permissions`);
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: "PostHog", href: "/apps/plugin/gallery%3Aposthog" },
+      { label: "Dotta’s PostHog" },
+    ]);
+  });
+
+  it("identifies an archived custom app when it has no plugin page", async () => {
+    setupDefaultMocks(makeCustomMcpConnection());
+    vi.spyOn(toolsApi, "listConnections").mockResolvedValue({ connections: [] } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [{
+        id: "app-1", companyId: "company-1", name: "SpreadJam", type: "mcp_remote", status: "archived",
+      }],
+    } as never);
+
+    await renderAppDetail("/apps/app/app-1/review");
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: "SpreadJam Review" },
+    ]);
   });
 
   afterEach(async () => {
@@ -567,5 +628,144 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
     expect(el.textContent).toContain("Reconnect required");
     expect(el.textContent).not.toContain("Finish connecting SpreadJam");
     expect(el.textContent).toContain("Danger zone");
+  });
+
+  it("keeps saved Buffer mcp-oauth connections reconnectable while marking retired managed Buffer connections unsupported", async () => {
+    const bufferEntry = getConnectableAppDefinition("buffer");
+    expect(bufferEntry).toBeTruthy();
+
+    const savedLocalOAuth = makeCustomMcpConnection({
+      id: "conn-buffer-oauth",
+      name: "Buffer",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "failed",
+      healthMessage: "OAuth credentials have expired and need to be reconnected.",
+      config: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "mcp-oauth",
+        url: "https://mcp.buffer.com/mcp",
+      },
+      transportConfig: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "mcp-oauth",
+        url: "https://mcp.buffer.com/mcp",
+      },
+    });
+    setupDefaultMocks(savedLocalOAuth, { galleryApps: [bufferEntry] });
+
+    const oauthEl = await renderAppDetail(`/apps/${savedLocalOAuth.id}/permissions`);
+    expect(oauthEl.textContent).toContain("Reconnect required");
+    expect(oauthEl.textContent).not.toContain("Connection no longer supported");
+    const oauthCardReconnectButtons = Array.from(oauthEl.querySelectorAll("button")).filter((button) =>
+      /Reconnect/i.test(button.textContent ?? ""),
+    );
+    expect(oauthCardReconnectButtons.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    root = null;
+    container = null;
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <DangerZone
+          appName="Buffer"
+          connection={savedLocalOAuth}
+          galleryEntry={bufferEntry}
+          removing={false}
+          onRemove={() => undefined}
+          onReconnectIdentity={() => undefined}
+        />,
+      );
+    });
+    const dangerZoneButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Danger zone"),
+    );
+    expect(dangerZoneButton).toBeTruthy();
+    await act(async () => {
+      dangerZoneButton!.click();
+    });
+    const oauthSettingsReconnectButtons = Array.from(container.querySelectorAll("button")).filter((button) =>
+      /^Reconnect$/i.test((button.textContent ?? "").trim()),
+    );
+    expect(oauthSettingsReconnectButtons).toHaveLength(1);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    root = null;
+    container = null;
+    vi.clearAllMocks();
+
+    const savedManaged = makeCustomMcpConnection({
+      id: "conn-buffer-managed",
+      name: "Buffer",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "failed",
+      healthMessage: "OAuth credentials have expired and need to be reconnected.",
+      config: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "managed",
+        url: "https://mcp.buffer.com/mcp",
+      },
+      transportConfig: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "managed",
+        url: "https://mcp.buffer.com/mcp",
+      },
+    });
+    setupDefaultMocks(savedManaged, { galleryApps: [bufferEntry] });
+
+    const managedEl = await renderAppDetail(`/apps/${savedManaged.id}/permissions`);
+    expect(managedEl.textContent).toContain("Connection no longer supported");
+    const addSupportedLink = Array.from(managedEl.querySelectorAll("a")).find((link) =>
+      /Add supported connection/i.test(link.textContent ?? ""),
+    );
+    expect(addSupportedLink?.getAttribute("href")).toBe("/apps/connect?source=buffer");
+
+    await act(async () => {
+      root?.unmount();
+    });
+    managedEl.remove();
+    root = null;
+    container = null;
+
+    const managedDangerContainer = document.createElement("div");
+    document.body.appendChild(managedDangerContainer);
+    container = managedDangerContainer;
+    root = createRoot(managedDangerContainer);
+    await act(async () => {
+      root!.render(
+        <DangerZone
+          appName="Buffer"
+          connection={savedManaged}
+          galleryEntry={bufferEntry}
+          removing={false}
+          onRemove={() => undefined}
+          onReconnectIdentity={() => undefined}
+        />,
+      );
+    });
+    const managedDangerZoneButton = Array.from(managedDangerContainer.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Danger zone"),
+    );
+    expect(managedDangerZoneButton).toBeTruthy();
+    await act(async () => {
+      managedDangerZoneButton!.click();
+    });
+    const managedSettingsReconnectButtons = Array.from(managedDangerContainer.querySelectorAll("button")).filter((button) =>
+      /^Reconnect$/i.test((button.textContent ?? "").trim()),
+    );
+    expect(managedSettingsReconnectButtons).toHaveLength(0);
   });
 });

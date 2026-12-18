@@ -18,6 +18,7 @@ import {
   respondIssueThreadInteractionSchema,
   stalledReviewDecisionSchema,
   suggestedTaskDraftSchema,
+  updateIssueRequestSchema,
   updateIssueSchema,
   upsertIssueDocumentSchema,
 } from "./issue.js";
@@ -933,5 +934,48 @@ describe("structured parity fields on canonical issue and comment validators", (
       }),
     );
     expect(jsonSchema).toMatchObject({ type: "object" });
+  });
+
+  it("validates expectedExecutionStageId and expectedExecutionStageAttemptId on updateIssueSchema and updateIssueRequestSchema", () => {
+    const stageId = "11111111-1111-4111-8111-111111111111";
+    const attemptId = "22222222-2222-4222-8222-222222222222";
+    const parsed = updateIssueSchema.parse({
+      status: "done",
+      comment: "Approved",
+      expectedExecutionStageId: stageId,
+      expectedExecutionStageAttemptId: attemptId,
+    });
+    expect(parsed.expectedExecutionStageId).toBe(stageId);
+    expect(parsed.expectedExecutionStageAttemptId).toBe(attemptId);
+    expect(
+      updateIssueRequestSchema.parse({
+        status: "done",
+        comment: "Approved",
+        expectedExecutionStageId: stageId,
+        expectedExecutionStageAttemptId: null,
+      }),
+    ).toMatchObject({ expectedExecutionStageId: stageId, expectedExecutionStageAttemptId: null });
+    expect(updateIssueSchema.parse({}).expectedExecutionStageId).toBeUndefined();
+    expect(updateIssueSchema.parse({}).expectedExecutionStageAttemptId).toBeUndefined();
+    expect(
+      updateIssueSchema.safeParse({ expectedExecutionStageId: "not-a-guid" }).success,
+    ).toBe(false);
+    expect(
+      updateIssueSchema.safeParse({ expectedExecutionStageAttemptId: "not-a-guid" }).success,
+    ).toBe(false);
+    expect(
+      updateIssueRequestSchema.safeParse({
+        status: "todo",
+        expectedStatusVersion: 1,
+        expectedExecutionStageId: stageId,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateIssueRequestSchema.safeParse({
+        status: "todo",
+        expectedStatusVersion: 1,
+        expectedExecutionStageAttemptId: attemptId,
+      }).success,
+    ).toBe(false);
   });
 });

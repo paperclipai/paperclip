@@ -1,9 +1,9 @@
 /**
- * Tasks read at the same time by one chat bootstrap request. Each task already
- * runs its own reads in parallel, so this bounds the database work a single
- * request can start when the database is the bottleneck.
+ * Tasks read at the same time by one chat bootstrap request. Shared per-issue
+ * tables are batched ahead of this fan-out, so concurrency bounds the remaining
+ * per-task queries (comments, activity, recent runs).
  */
-export const ISSUE_CHAT_BOOTSTRAP_TASK_CONCURRENCY = 2;
+export const ISSUE_CHAT_BOOTSTRAP_TASK_CONCURRENCY = 4;
 
 async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number, mapper: (item: T) => Promise<R>) {
   const results = new Array<R>(items.length);
@@ -28,23 +28,42 @@ async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number
 export async function readIssueChatBootstrapItems<TIssue extends { id: string; companyId: string }, TPayload extends object>(input: {
   companyId: string;
   refs: readonly string[];
-  resolve: (ref: string) => Promise<TIssue | null | undefined>;
+  resolve?: (ref: string) => Promise<TIssue | null | undefined>;
+  resolveBatch?: (refs: readonly string[]) => Promise<ReadonlyMap<string, TIssue>>;
   filterReadable: (issues: TIssue[]) => Promise<TIssue[]>;
-  read: (issue: TIssue) => Promise<TPayload>;
+  read?: (issue: TIssue) => Promise<TPayload>;
+  readBatch?: (issues: TIssue[], concurrency: number) => Promise<ReadonlyMap<string, TPayload>>;
   concurrency?: number;
 }): Promise<Array<{ ref: string } & TPayload>> {
   const concurrency = input.concurrency ?? ISSUE_CHAT_BOOTSTRAP_TASK_CONCURRENCY;
-  const resolved = await mapWithConcurrency(input.refs, concurrency, async (ref) => {
-    const issue = await input.resolve(ref);
-    return issue && issue.companyId === input.companyId ? { ref, issue } : null;
-  });
-  const found = resolved.filter((entry): entry is { ref: string; issue: TIssue } => entry !== null);
+  let found: Array<{ ref: string; issue: TIssue }>;
+  if (input.resolveBatch) {
+    const resolvedByRef = await input.resolveBatch(input.refs);
+    found = [];
+    for (const ref of input.refs) {
+      const issue = resolvedByRef.get(ref);
+      if (issue && issue.companyId === input.companyId) {
+        found.push({ ref, issue });
+      }
+    }
+  } else {
+    const resolve = input.resolve;
+    if (!resolve) return [];
+    const resolved = await mapWithConcurrency(input.refs, concurrency, async (ref) => {
+      const issue = await resolve(ref);
+      return issue && issue.companyId === input.companyId ? { ref, issue } : null;
+    });
+    found = resolved.filter((entry): entry is { ref: string; issue: TIssue } => entry !== null);
+  }
   const issuesById = new Map<string, TIssue>();
   for (const entry of found) if (!issuesById.has(entry.issue.id)) issuesById.set(entry.issue.id, entry.issue);
   const readable = await input.filterReadable([...issuesById.values()]);
-  const payloads = new Map(
-    (await mapWithConcurrency(readable, concurrency, async (issue) => [issue.id, await input.read(issue)] as const)),
-  );
+  if (readable.length === 0) return [];
+  const payloads: ReadonlyMap<string, TPayload> = input.readBatch
+    ? await input.readBatch(readable, concurrency)
+    : new Map(
+        await mapWithConcurrency(readable, concurrency, async (issue) => [issue.id, await input.read!(issue)] as const),
+      );
   return found.flatMap(({ ref, issue }) => {
     const payload = payloads.get(issue.id);
     return payload ? [{ ref, ...payload }] : [];

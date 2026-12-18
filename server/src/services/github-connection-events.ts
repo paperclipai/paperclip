@@ -1,3 +1,4 @@
+import { dispatchPhotonCloudEvent, readPhotonRetainedConsumer } from "./chat-channels/imessage-photon/external-runtime.js";
 import { parseSlackFormOperation } from "./chat-channels/slack/cloud-forms.js";
 import { acknowledgeSlackFormDeliveries } from "./chat-channels/slack/form-normal-ack.js";
 import { readSlackFormRetainedConsumer } from "./chat-channels/slack/cloud-consumer.js";
@@ -27,6 +28,7 @@ import {
 } from "./activity-log.js";
 import {
   createPaperclipCloudConnector,
+  PaperclipCloudConnectorError,
   paperclipCloudConnectorConfigFromEnv,
   type PaperclipCloudConnector,
   type SealedConnectorEvents,
@@ -220,12 +222,29 @@ function githubSnapshotUpdate(payload: Record<string, unknown>) {
   } as const;
 }
 
+// Failed lease polls back off exponentially from the delivery worker's 5s
+// retry, with jitter, and never sooner than the broker's Retry-After. Every
+// stack retrying a failed lease on a fixed 5s schedule turns a brief broker
+// slowdown into a fleet-wide retry storm that keeps the broker overloaded.
+// The cap bounds how long a recovered broker waits for this instance.
+const LEASE_FAILURE_BACKOFF_BASE_MS = 5_000;
+const LEASE_FAILURE_BACKOFF_MAX_MS = 60_000;
+
+/** Delay before the next lease poll after `failures` consecutive failures. */
+export function connectionEventLeaseBackoffMs(failures: number, retryAfterMs: number | undefined, random: () => number): number {
+  const ceiling = Math.min(LEASE_FAILURE_BACKOFF_MAX_MS, LEASE_FAILURE_BACKOFF_BASE_MS * 2 ** Math.max(0, Math.min(failures - 1, 16)));
+  // Equal jitter: at least half the step, so instances that failed together spread out.
+  const jittered = Math.round(ceiling / 2 + (ceiling / 2) * Math.min(1, Math.max(0, random())));
+  return Math.max(jittered, Math.min(retryAfterMs ?? 0, LEASE_FAILURE_BACKOFF_MAX_MS * 5));
+}
+
 export function githubConnectionEventService(
   db: Db,
   options: {
     connector?: PaperclipCloudConnector;
     env?: NodeJS.ProcessEnv;
     now?: () => Date;
+    random?: () => number;
     wakeup?: NonNullable<Parameters<typeof issueThreadInteractionService>[1]>["wakeup"];
   } = {},
 ) {
@@ -251,8 +270,61 @@ export function githubConnectionEventService(
   }
   const forcePolling = (options.env ?? process.env).PAPERCLIP_GITHUB_EVENT_POLLING === "1";
   let emptyPolls = 0;
+  let leaseFailures = 0;
+  let leaseBackoffUntil = 0;
   let nextSetupPollAt = 0;
   let inFlight: Promise<GitHubConnectionEventPollResult> | null = null;
+
+  type NegotiationPass = { id: number; leasePending: boolean; negotiated: boolean };
+  type Negotiation = { connector: PaperclipCloudConnector; pass: number; promise: Promise<void>;
+    resolve(): void; reject(error: unknown): void; detach(): void };
+  let passSequence = 0, activeNegotiationPass: NegotiationPass | null = null;
+  // At most the active lease and its next pass; waiting endpoints share promises.
+  const negotiations = new Map<number, Negotiation>();
+  const confirmedEnrollment = Promise.resolve();
+  function finishNegotiation(value: Negotiation, error?: unknown) {
+    if (negotiations.get(value.pass) === value) negotiations.delete(value.pass);
+    value.detach();
+    if (error !== undefined) value.reject(error); else value.resolve();
+  }
+  function settleNegotiation(pass: NegotiationPass, connector: PaperclipCloudConnector | null, error?: unknown) {
+    let current: PaperclipCloudConnector | null;
+    try { current = currentConnector(); }
+    catch (cause) {
+      for (const value of [...negotiations.values()]) if (value.pass <= pass.id) finishNegotiation(value, cause);
+      return;
+    }
+    for (const value of [...negotiations.values()]) {
+      if (value.connector !== current) { finishNegotiation(value, new Error("Connection event connector changed")); continue; }
+      if (value.connector !== connector) continue;
+      const confirmed = error === undefined && connector?.eventWakeVersion?.() === 1;
+      if (confirmed || value.pass <= pass.id)
+        finishNegotiation(value, confirmed ? undefined : error ?? new Error("Cloud did not accept event-wake enrollment"));
+    }
+  }
+  function declineEventWakeEnrollment() {
+    for (const value of [...negotiations.values()])
+      finishNegotiation(value, new Error("Connection event enrollment dispatch is paused"));
+  }
+  function joinEventWakeEnrollment(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    const connector = currentConnector();
+    if (!connector || forcePolling) return Promise.reject(new Error("Authenticated push enrollment is unavailable in polling fallback"));
+    if (connector.eventWakeVersion?.() === 1) return confirmedEnrollment;
+    for (const value of [...negotiations.values()])
+      if (value.connector !== connector) finishNegotiation(value, new Error("Connection event connector changed"));
+    // A response already received by an old pass cannot reject a new request
+    // from that pass's later dispatch/finally. An outstanding lease can serve it.
+    const pass = activeNegotiationPass?.leasePending ? activeNegotiationPass.id : passSequence + 1;
+    const existing = negotiations.get(pass); if (existing) return existing.promise;
+    let resolve!: () => void, reject!: (error: unknown) => void;
+    const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+    const aborted = () => finishNegotiation(value, signal.reason ?? new Error("Connection event owner stopped"));
+    const value: Negotiation = { connector, pass, promise, resolve, reject,
+      detach: () => signal.removeEventListener("abort", aborted) };
+    negotiations.set(pass, value); signal.addEventListener("abort", aborted, { once: true });
+    return promise;
+  }
 
   async function activeBindings() {
     const rows = await db.select({ grant: connectionGrants, connection: toolConnections })
@@ -508,14 +580,32 @@ export function githubConnectionEventService(
   }
 
   async function runPoll(): Promise<GitHubConnectionEventPollResult> {
-    const connector = currentConnector();
+    const pass: NegotiationPass = { id: ++passSequence, leasePending: false, negotiated: false };
+    activeNegotiationPass = pass;
+    let connector: PaperclipCloudConnector | null;
+    try { connector = currentConnector(); }
+    catch (error) {
+      settleNegotiation(pass, null, error);
+      if (activeNegotiationPass === pass) activeNegotiationPass = null;
+      throw error;
+    }
     if (!connector) {
+      settleNegotiation(pass, null, new Error("Connection event connector is unavailable"));
+      if (activeNegotiationPass === pass) activeNegotiationPass = null;
       nextPollAt = Number.POSITIVE_INFINITY;
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
     }
     try {
-      return await drainConnectorEvents(connector);
+      // A failed lease holds the broker call, for wakes and delivery retries
+      // too, until its backoff ends. Slack enrollment and form work below
+      // keep their own deadlines. Pending wake negotiations still lease at once.
+      if (now().getTime() < leaseBackoffUntil && !negotiations.size) return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
+      return await drainConnectorEvents(connector, pass);
+    } catch (error) {
+      if (!pass.negotiated) settleNegotiation(pass, connector, error);
+      throw error;
     } finally {
+      if (activeNegotiationPass === pass) activeNegotiationPass = null;
       try {
         nextEnrollmentAt = await reconcilePendingSlackCloudEnrollments(db, now());
       } catch {
@@ -534,7 +624,7 @@ export function githubConnectionEventService(
     }
   }
 
-  async function drainConnectorEvents(connector: PaperclipCloudConnector): Promise<GitHubConnectionEventPollResult> {
+  async function drainConnectorEvents(connector: PaperclipCloudConnector, pass: NegotiationPass): Promise<GitHubConnectionEventPollResult> {
     const bindings = await activeBindings();
     const githubBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "github"), sql`${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null`, sql`${chatEndpoints.status} not in ('archived', 'disabled')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
     const slackBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "slack"), sql`${chatEndpoints.setup}->'slackCloudEvents' is not null`, sql`${chatEndpoints.status} in ('active','verifying','attention')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
@@ -559,6 +649,14 @@ export function githubConnectionEventService(
         }
       }
     }
+    if (!identity && connector.instanceIdentity) {
+      try {
+        const retained = await readPhotonRetainedConsumer(db, connector.instanceIdentity());
+        identity = retained.owner;
+        hasConsumer ||= retained.owner !== null;
+        if (retained.attention.length) logger.warn({ reason: "photon_retained_owner_invalid", count: retained.attention.length }, "Photon custody requires attention");
+      } catch { logger.warn({ reason: "photon_retained_owner_unavailable" }, "Photon custody requires attention"); }
+    }
     if (!identity) {
       const [history] = await db.select({ grant: connectionGrants, connection: toolConnections }).from(connectionGrants)
         .innerJoin(toolConnections, and(eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.companyId, connectionGrants.companyId)))
@@ -573,11 +671,31 @@ export function githubConnectionEventService(
       if (history) identity = { subject: "github-bot-events", companyId: history.companyId };
     }
     if (!identity) {
+      settleNegotiation(pass, connector, new Error("Connection event consumer is unavailable"));
       nextPollAt = Number.POSITIVE_INFINITY;
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
     }
     const first = identity;
-    const lease = await connector.leaseEvents({ subject: first.subject, companyId: first.companyId, eventWakeVersion: forcePolling ? 0 : 1 });
+    pass.leasePending = true;
+    let lease: Awaited<ReturnType<PaperclipCloudConnector["leaseEvents"]>>;
+    try { lease = await connector.leaseEvents({ subject: first.subject, companyId: first.companyId, eventWakeVersion: forcePolling ? 0 : 1 }); }
+    catch (error) {
+      leaseFailures += 1;
+      const time = now().getTime();
+      const retryAt = error instanceof PaperclipCloudConnectorError ? error.retryAt : undefined;
+      leaseBackoffUntil = time + connectionEventLeaseBackoffMs(leaseFailures, retryAt === undefined ? undefined : retryAt - time, options.random ?? Math.random);
+      // A failed lease still owes a retry, even for an instance that otherwise
+      // waits for event wakes, so its deadline is the end of the backoff.
+      nextPollAt = leaseBackoffUntil;
+      throw error;
+    }
+    finally { pass.leasePending = false; }
+    leaseFailures = 0;
+    leaseBackoffUntil = 0;
+    pass.negotiated = true;
+    // Settle at the signed response BEFORE any event callback can await this
+    // same handoff. The original service still owns all dispatch and ACK work.
+    settleNegotiation(pass, connector);
     if (!lease) {
       emptyPolls += 1;
       nextPollAt = !hasConsumer || (!forcePolling && connector.eventWakeVersion?.() === 1) ? Number.POSITIVE_INFINITY
@@ -596,6 +714,11 @@ export function githubConnectionEventService(
     const acknowledge: string[] = [];
     const formCompanies = new Map<string, string>();
     for (const event of lease.events) {
+      if (event.provider === "imessage-photon") {
+        try { await dispatchPhotonCloudEvent(db, event); acknowledge.push(event.id); result.processed += 1; }
+        catch { result.failed += 1; }
+        continue;
+      }
       if (event.provider === "slack") {
         try {
           await dispatchSlackCloudEvent(db, event);
@@ -657,7 +780,8 @@ export function githubConnectionEventService(
   }
 
   return {
-    nextPollAt: () => { const next = Math.min(nextPollAt, nextEnrollmentAt ?? Number.POSITIVE_INFINITY); return Number.isFinite(next) ? next : null; },
+    joinEventWakeEnrollment, declineEventWakeEnrollment,
+    nextPollAt: () => { const next = Math.min(negotiations.size ? now().getTime() : Number.POSITIVE_INFINITY, nextPollAt, nextEnrollmentAt ?? Number.POSITIVE_INFINITY); return Number.isFinite(next) ? next : null; },
     pollOnce(input: { forSetup?: boolean; forDelivery?: boolean } = {}): Promise<GitHubConnectionEventPollResult> {
       // A manager actively awaiting a dedicated App's signed ping must not
       // inherit a personal connection's old empty-queue backoff. This is a

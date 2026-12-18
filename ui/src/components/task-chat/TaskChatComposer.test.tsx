@@ -137,6 +137,8 @@ vi.mock("@mdxeditor/editor", async () => {
   return {
     CodeMirrorEditor: () => null,
     MDXEditor,
+    addExportVisitor$: Symbol("addExportVisitor$"),
+    addImportVisitor$: Symbol("addImportVisitor$"),
     codeBlockPlugin: () => ({}),
     codeMirrorPlugin: () => ({}),
     createRootEditorSubscription$: Symbol("createRootEditorSubscription$"),
@@ -155,6 +157,7 @@ vi.mock("@mdxeditor/editor", async () => {
     realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
+    toolbarPlugin: () => ({}),
   };
 });
 
@@ -3436,6 +3439,33 @@ describe("TaskChatComposer", () => {
       expect(body()?.classList.contains("hidden")).toBe(false);
       expect(optionTwo()?.getAttribute("aria-checked")).toBe("true");
       expect(onSubmit).not.toHaveBeenCalled();
+    });
+
+    it("preserves an explicit mobile collapse and draft on refresh, and opens the next request", () => {
+      const takeover = {
+        id: "first", label: "Review pilot", pendingCount: 1,
+        content: <input aria-label="Draft answer" />, onDismiss: vi.fn(), onSkip: vi.fn(),
+      };
+      const props: ComponentProps<typeof TaskChatComposer> = { onAdd: vi.fn(), workMode: "standard", mobile: true, takeover };
+      renderComposer(props);
+      const toggle = () => container.querySelector<HTMLButtonElement>("button[aria-controls][aria-expanded]")!;
+      const body = () => document.getElementById(toggle().getAttribute("aria-controls")!)!;
+      const draft = body().querySelector("input")!;
+      draft.value = "Check invitations";
+      expect(toggle().textContent).toBe("See less");
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      flushSync(() => toggle().click());
+      renderComposer({ ...props, takeover: { ...takeover, label: "Updated pilot" } });
+      expect(toggle().textContent).toBe("See more");
+      expect(toggle().getAttribute("aria-expanded")).toBe("false");
+      expect(body().classList.contains("hidden")).toBe(true);
+      flushSync(() => toggle().click());
+      expect(body().querySelector("input")?.value).toBe("Check invitations");
+      flushSync(() => toggle().click());
+      renderComposer({ ...props, takeover: { ...takeover, id: "second" } });
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      expect(takeover.onDismiss).not.toHaveBeenCalled();
+      expect(takeover.onSkip).not.toHaveBeenCalled();
     });
 
     it("keeps title, pending count, pagination, and dismiss on one header row", () => {

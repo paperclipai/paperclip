@@ -125,29 +125,32 @@ export function documentService(db: Db) {
 
   return {
     getIssueDocumentPayload: async (
-      issue: { id: string; description: string | null },
+      issue: { id: string; companyId?: string; description: string | null },
       options: { includeSystem?: boolean } = {},
     ) => {
-      const [planDocument, documentSummaries] = await Promise.all([
-        db
-          .select(issueDocumentSelect)
-          .from(issueDocuments)
-          .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-          .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, "plan")))
-          .then((rows) => rows[0] ?? null),
-        db
-          .select({ ...issueDocumentSelect, latestBody: sql<string>`''` })
-          .from(issueDocuments)
-          .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-          .where(eq(issueDocuments.issueId, issue.id))
-          .orderBy(asc(issueDocuments.key), desc(documents.updatedAt)),
-      ]);
+      const rows = await db
+        .select({
+          ...issueDocumentSelect,
+          latestBody: sql<string>`case when ${issueDocuments.key} = 'plan' then ${documents.latestBody} else '' end`,
+        })
+        .from(issueDocuments)
+        .innerJoin(
+          documents,
+          issue.companyId
+            ? and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issue.companyId))
+            : eq(issueDocuments.documentId, documents.id),
+        )
+        .where(issue.companyId
+          ? and(eq(issueDocuments.companyId, issue.companyId), eq(issueDocuments.issueId, issue.id))
+          : eq(issueDocuments.issueId, issue.id))
+        .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
+      const planDocument = rows.find((row) => row.key === "plan") ?? null;
 
       const legacyPlanBody = planDocument ? null : extractLegacyPlanBody(issue.description);
 
       return {
         planDocument: planDocument ? mapIssueDocumentRow(planDocument, true) : null,
-        documentSummaries: filterSystemDocuments(documentSummaries, options.includeSystem ?? false)
+        documentSummaries: filterSystemDocuments(rows, options.includeSystem ?? false)
           .map((row) => mapIssueDocumentRow(row, false)),
         legacyPlanDocument: legacyPlanBody
           ? {
@@ -159,12 +162,71 @@ export function documentService(db: Db) {
       };
     },
 
-    listIssueDocuments: async (issueId: string, options: { includeSystem?: boolean } = {}) => {
+    getIssueDocumentPayloads: async (
+      companyId: string,
+      issuesList: ReadonlyArray<{ id: string; description: string | null }>,
+      options: { includeSystem?: boolean } = {},
+    ) => {
+      const uniqueIds = [...new Set(issuesList.map((issue) => issue.id))];
+      const rowsByIssue = new Map<string, Array<Parameters<typeof mapIssueDocumentRow>[0]>>();
+      if (uniqueIds.length > 0) {
+        const rows = await db
+          .select({
+            ...issueDocumentSelect,
+            latestBody: sql<string>`case when ${issueDocuments.key} = 'plan' then ${documents.latestBody} else '' end`,
+          })
+          .from(issueDocuments)
+          .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, companyId)))
+          .where(and(eq(issueDocuments.companyId, companyId), inArray(issueDocuments.issueId, uniqueIds)))
+          .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
+        for (const row of rows) {
+          const group = rowsByIssue.get(row.issueId);
+          if (group) group.push(row);
+          else rowsByIssue.set(row.issueId, [row]);
+        }
+      }
+      const includeSystem = options.includeSystem ?? false;
+      const payloads = new Map<
+        string,
+        {
+          planDocument: ReturnType<typeof mapIssueDocumentRow> | null;
+          documentSummaries: Array<ReturnType<typeof mapIssueDocumentRow>>;
+          legacyPlanDocument: { key: "plan"; body: string; source: "issue_description" } | null;
+        }
+      >();
+      for (const issue of issuesList) {
+        if (payloads.has(issue.id)) continue;
+        const rows = rowsByIssue.get(issue.id) ?? [];
+        const planDocument = rows.find((row) => row.key === "plan") ?? null;
+        const legacyPlanBody = planDocument ? null : extractLegacyPlanBody(issue.description);
+        payloads.set(issue.id, {
+          planDocument: planDocument ? mapIssueDocumentRow(planDocument, true) : null,
+          documentSummaries: filterSystemDocuments(rows, includeSystem).map((row) => mapIssueDocumentRow(row, false)),
+          legacyPlanDocument: legacyPlanBody
+            ? {
+                key: "plan" as const,
+                body: legacyPlanBody,
+                source: "issue_description" as const,
+              }
+            : null,
+        });
+      }
+      return payloads;
+    },
+
+    listIssueDocuments: async (issueId: string, options: { includeSystem?: boolean; companyId?: string } = {}) => {
       const rows = await db
         .select(issueDocumentSelect)
         .from(issueDocuments)
-        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-        .where(eq(issueDocuments.issueId, issueId))
+        .innerJoin(
+          documents,
+          options.companyId
+            ? and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, options.companyId))
+            : eq(issueDocuments.documentId, documents.id),
+        )
+        .where(options.companyId
+          ? and(eq(issueDocuments.companyId, options.companyId), eq(issueDocuments.issueId, issueId))
+          : eq(issueDocuments.issueId, issueId))
         .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
       return filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true));
     },

@@ -4,14 +4,52 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
-  activityLog, agents, assets, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions,
+  activityLog,
+  agentWakeupRequests,
+  agents,
+  assets,
+  authUsers,
+  documentRevisions,
+  documents,
+  environmentLeases,
+  environments,
+  heartbeatRunEvents,
+  heartbeatRuns,
+  issueAttachments,
+  issueComments,
+  issueDocuments,
+  issues,
+  issueThreadInteractions,
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
+import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { recordAntigravitySwarmRequest } from "../services/antigravity-swarm.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres, type BoardActor } from "./helpers/route-test-harness.js";
+
+// Lets one test mark an interaction as a Google Workspace tool review; every
+// other test sees the real lookup.
+const googleReviewIds = vi.hoisted(() => new Set<string>());
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
+      const found = await actual.runsThatUsedGoogleWorkspace(...args);
+      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
+      return found;
+    },
+    interactionsCarryingGoogleWorkspaceAction: async (...args: Parameters<typeof actual.interactionsCarryingGoogleWorkspaceAction>) => {
+      const found = await actual.interactionsCarryingGoogleWorkspaceAction(...args);
+      for (const id of args[2]) if (googleReviewIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
 
 describeEmbeddedPostgres("task chat bootstrap", () => {
   const ctx = useEmbeddedPostgres("paperclip-issue-chat-bootstrap-");
@@ -108,6 +146,55 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       activeRun: await get(`/api/issues/${ref}/active-run`),
     };
   }
+
+  it("leaves Google Workspace tool reviews out for a Paperclip support session only", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Bootstrap support");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const [interaction] = await ctx.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.issueId, task.issueId));
+    googleReviewIds.add(interaction!.id);
+    try {
+      const support = app({ ...f.actor, source: "cloud_tenant", supportSession: true } as Express.Request["actor"]);
+      const owner = app({ ...f.actor, source: "cloud_tenant" } as Express.Request["actor"]);
+      for (const [server, expected] of [[support, 0], [owner, 1]] as const) {
+        const batch = await request(server).get(url(f.companyId)).query({ ids: task.issueId });
+        expect(batch.status, JSON.stringify(batch.body)).toBe(200);
+        expect(batch.body.items[0].interactions).toHaveLength(expected);
+        const single = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`);
+        expect(single.body.interactions).toHaveLength(expected);
+        const list = await request(server).get(`/api/issues/${task.issueId}/interactions`);
+        expect(list.body).toHaveLength(expected);
+      }
+    } finally {
+      googleReviewIds.clear();
+    }
+  });
+
+  it("leaves the content of a Google Workspace run out for a Paperclip support session only", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Bootstrap runs");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const other = await seedTask(f.companyId, { userId: f.userId });
+    await ctx.db.update(heartbeatRuns).set({ nextAction: "Reply to the bank" }).where(eq(heartbeatRuns.id, task.runId));
+    await ctx.db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: task.agentId, agentId: task.agentId, runId: task.runId,
+      action: "tool_gateway.call_allowed", entityType: "issue", entityId: task.issueId, details: { argumentsSummary: "Reply to the bank" } });
+    googleRunIds.add(task.runId);
+    try {
+      const support = app({ ...f.actor, source: "cloud_tenant", supportSession: true } as Express.Request["actor"]);
+      const owner = app({ ...f.actor, source: "cloud_tenant" } as Express.Request["actor"]);
+      for (const [server, hidden] of [[support, true], [owner, false]] as const) {
+        const single = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`).expect(200);
+        // Two tasks use the batched reads.
+        const batch = await request(server).get(url(f.companyId)).query({ ids: `${task.issueId},${other.issueId}` }).expect(200);
+        for (const body of [single.body, batch.body.items[0]]) for (const field of ["recentRuns", "liveRuns", "activeRun", "recentActivity"]) {
+          const text = JSON.stringify(body[field]);
+          expect(text, field).toContain(task.runId);
+          expect(text.includes("Reply to the bank"), field).toBe(!hidden);
+        }
+      }
+    } finally {
+      googleRunIds.clear();
+    }
+  });
 
   it("serves each field exactly as its single endpoint does, for an ordinary task and a conversation", async () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "Bootstrap");
@@ -290,7 +377,8 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       }
       process.stdout.write(`${JSON.stringify([...counts].sort((a, b) => b[1] - a[1]), null, 1)}\n`);
     }
-    expect(statements.length / 10).toBeLessThan(60);
+    expect(statements.length / 10).toBeLessThan(7);
+    expect(statements.some((statement) => /\bcost_events\b/i.test(statement))).toBe(false);
     expect(statements.some((statement) => /^\s*(insert|update|delete)\b/i.test(statement))).toBe(false);
 
     expect(await ctx.db.select({ id: activityLog.id }).from(activityLog).where(eq(activityLog.companyId, f.companyId))).toHaveLength(activityBefore.length);
@@ -311,15 +399,535 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
 
     expect((await request(server).get(url(f.companyId)).query({ ids: task.issueId })).status).toBe(200);
     expect((await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`)).status).toBe(200);
+    // `view=recent` on `/runs` also skips background liveness backfill writes.
+    expect((await request(server).get(`/api/issues/${task.issueId}/runs`).query({ view: "recent" })).status).toBe(200);
     await new Promise((resolve) => setTimeout(resolve, 250));
     const [after] = await ctx.db.select({ livenessState: heartbeatRuns.livenessState }).from(heartbeatRuns).where(eq(heartbeatRuns.id, finishedRunId));
     expect(after!.livenessState).toBeNull();
 
-    // Control: the task page's own runs read still schedules it.
-    expect((await request(server).get(`/api/issues/${task.issueId}/runs`).query({ view: "recent" })).status).toBe(200);
+    // Control: the full `/runs` read still schedules the backfill.
+    expect((await request(server).get(`/api/issues/${task.issueId}/runs`)).status).toBe(200);
     await expect.poll(async () => {
       const [row] = await ctx.db.select({ livenessState: heartbeatRuns.livenessState }).from(heartbeatRuns).where(eq(heartbeatRuns.id, finishedRunId));
       return row!.livenessState;
     }, { timeout: 5_000 }).not.toBeNull();
+  });
+
+  it("resolves identifier-based GET /issues/:identifier once without re-reading issues", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "IdentifierMemo");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const server = app(f.actor);
+
+    const byUuid = await request(server).get(`/api/issues/${task.issueId}`).expect(200);
+
+    const statements: string[] = [];
+    const client = ctx.db.$client as unknown as { options: { debug?: unknown } };
+    const previousDebug = client.options.debug;
+    client.options.debug = (_connection: number, query: string) => { statements.push(query); };
+    let byIdentifier;
+    try {
+      byIdentifier = await request(server).get(`/api/issues/${task.identifier}`).expect(200);
+    } finally {
+      client.options.debug = previousDebug;
+    }
+
+    expect(byIdentifier.body).toEqual(byUuid.body);
+    // `router.param("id")` seeds the per-request issue memo under the resolved
+    // UUID, so the route handler does not query `issues` by id a second time.
+    const primaryIssueLookups = statements.filter((statement) =>
+      /^select\s+"id",\s+"company_id",\s+"conversation_agent_id"/i.test(statement.trim()) &&
+      /from\s+"issues"\s+where\s+"issues"\."(id|identifier)"\s*=/i.test(statement),
+    );
+    expect(primaryIssueLookups).toHaveLength(1);
+    expect(primaryIssueLookups[0]).toMatch(/"issues"\."identifier"\s*=/i);
+  });
+
+  it("returns exact bounded recent-comment slices for ordinary and conversation tasks", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "RecentWindowOracle");
+    const server = app(f.actor);
+    const [agent] = await ctx.db
+      .insert(agents)
+      .values({ companyId: f.companyId, name: "Oracle Agent", role: "engineer", adapterType: "process" })
+      .returning();
+
+    // Ordinary task with empty description: should return first human instruction,
+    // latest human comment, and 4 newest comments deduplicated, with hasMore = true.
+    const ordinaryId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: ordinaryId,
+      companyId: f.companyId,
+      issueNumber: 901,
+      identifier: "ORA-901",
+      title: "Ordinary oracle",
+      description: null,
+      status: "in_progress",
+      assigneeAgentId: agent!.id,
+      responsibleUserId: f.userId,
+      createdByUserId: f.userId,
+    });
+    const ordinarySpec = [
+      { body: "first-user", user: true },
+      { body: "old-agent-1", user: false },
+      { body: "latest-user", user: true },
+      { body: "old-agent-2", user: false },
+      { body: "recent-4", user: false },
+      { body: "recent-3", user: false },
+      { body: "recent-2", user: false },
+      { body: "recent-1", user: false },
+    ];
+    const ordinaryCommentIds: string[] = [];
+    for (let i = 0; i < ordinarySpec.length; i++) {
+      const id = randomUUID();
+      ordinaryCommentIds.push(id);
+      await ctx.db.insert(issueComments).values({
+        id,
+        companyId: f.companyId,
+        issueId: ordinaryId,
+        authorType: ordinarySpec[i]!.user ? "user" : "agent",
+        authorUserId: ordinarySpec[i]!.user ? f.userId : null,
+        authorAgentId: ordinarySpec[i]!.user ? null : agent!.id,
+        body: ordinarySpec[i]!.body,
+        createdAt: new Date(Date.parse("2026-11-09T10:00:00.000Z") + i * 60_000),
+      });
+    }
+
+    const ordinaryRes = await request(server).get(`/api/issues/${ordinaryId}/recent-comments`).expect(200);
+    expect(ordinaryRes.body.hasMore).toBe(true);
+    expect(ordinaryRes.body.latestCommentId).toBe(ordinaryCommentIds[7]);
+    expect(ordinaryRes.body.comments.map((c: { body: string }) => c.body)).toEqual([
+      "first-user",
+      "latest-user",
+      "recent-1",
+      "recent-2",
+      "recent-3",
+      "recent-4",
+    ]);
+
+    // Conversation task with 22 comments: should return the 20 newest in desc order with hasMore = true.
+    const conversationId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: conversationId,
+      companyId: f.companyId,
+      issueNumber: 902,
+      identifier: "ORA-902",
+      title: "Conversation oracle",
+      description: "Chat",
+      status: "in_progress",
+      assigneeAgentId: agent!.id,
+      conversationAgentId: agent!.id,
+      conversationUserId: f.userId,
+      conversationState: "waiting",
+      responsibleUserId: f.userId,
+      createdByUserId: f.userId,
+    });
+    const convCommentIds: string[] = [];
+    for (let i = 0; i < 22; i++) {
+      const id = randomUUID();
+      convCommentIds.push(id);
+      await ctx.db.insert(issueComments).values({
+        id,
+        companyId: f.companyId,
+        issueId: conversationId,
+        authorType: i % 2 === 0 ? "user" : "agent",
+        authorUserId: i % 2 === 0 ? f.userId : null,
+        authorAgentId: i % 2 === 0 ? null : agent!.id,
+        body: `conv-${i}`,
+        createdAt: new Date(Date.parse("2026-11-09T10:00:00.000Z") + i * 60_000),
+      });
+    }
+
+    const convRes = await request(server).get(`/api/issues/${conversationId}/recent-comments`).expect(200);
+    expect(convRes.body.hasMore).toBe(true);
+    expect(convRes.body.comments).toHaveLength(20);
+    expect(convRes.body.latestCommentId).toBe(convCommentIds[21]);
+    expect(convRes.body.oldestCommentId).toBe(convCommentIds[2]);
+    expect(convRes.body.comments[0].body).toBe("conv-21");
+    expect(convRes.body.comments[19].body).toBe("conv-2");
+  });
+
+  it("includes project.created and company.skill_created sourceIssueId rows in bounded activity UNION ALL", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "ActivityUnion");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const projectActivityId = randomUUID();
+    const skillActivityId = randomUUID();
+    await ctx.db.insert(activityLog).values([
+      {
+        id: projectActivityId,
+        companyId: f.companyId,
+        actorType: "user",
+        actorId: f.userId,
+        action: "project.created",
+        entityType: "project",
+        entityId: randomUUID(),
+        details: { sourceIssueId: task.issueId },
+        createdAt: new Date("2099-01-01T00:01:00.000Z"),
+      },
+      {
+        id: skillActivityId,
+        companyId: f.companyId,
+        actorType: "user",
+        actorId: f.userId,
+        action: "company.skill_created",
+        entityType: "company_skill",
+        entityId: randomUUID(),
+        details: { sourceIssueId: task.issueId },
+        createdAt: new Date("2099-01-01T00:02:00.000Z"),
+      },
+    ]);
+
+    const server = app(f.actor);
+    const bounded = await request(server).get(`/api/issues/${task.issueId}/activity`).query({ limit: 10 }).expect(200);
+    const bootstrap = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`).expect(200);
+    const boundedIds = bounded.body.map((row: { id: string }) => row.id);
+    expect(boundedIds.slice(0, 2)).toEqual([skillActivityId, projectActivityId]);
+    expect(bootstrap.body.recentActivity.map((row: { id: string }) => row.id)).toEqual(boundedIds);
+  });
+
+  it("matches /active-run on presenceForIssue fallback branches (queued without executionRunId and legacy null issueId)", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "PresenceFallback");
+    const server = app(f.actor);
+
+    // Case A: in_progress issue with executionRunId = null and a queued run for assignee.
+    const [agentA] = await ctx.db
+      .insert(agents)
+      .values({ companyId: f.companyId, name: "Fallback Agent A", role: "engineer", adapterType: "process" })
+      .returning();
+    const issueA = randomUUID();
+    const queuedRunId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: issueA,
+      companyId: f.companyId,
+      issueNumber: 910,
+      identifier: "FBK-910",
+      title: "Queued without executionRunId",
+      description: "Test",
+      status: "in_progress",
+      assigneeAgentId: agentA!.id,
+      executionRunId: null,
+      responsibleUserId: f.userId,
+      createdByUserId: f.userId,
+    });
+    await ctx.db.insert(heartbeatRuns).values({
+      id: queuedRunId,
+      companyId: f.companyId,
+      agentId: agentA!.id,
+      issueId: issueA,
+      status: "queued",
+      runtimeMode: "native",
+      contextSnapshot: { issueId: issueA },
+      createdAt: new Date("2026-11-09T11:55:00.000Z"),
+    });
+    const activeA = await request(server).get(`/api/issues/${issueA}/active-run`).expect(200);
+    const bootstrapA = await request(server).get(`/api/issues/${issueA}/chat-bootstrap`).expect(200);
+    expect(bootstrapA.body.activeRun).toEqual(activeA.body);
+
+    // Case B: in_progress issue with executionRunId pointing to a legacy running run whose issue_id is null.
+    const [agentB] = await ctx.db
+      .insert(agents)
+      .values({ companyId: f.companyId, name: "Fallback Agent B", role: "engineer", adapterType: "process" })
+      .returning();
+    const issueB = randomUUID();
+    const legacyRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({
+      id: legacyRunId,
+      companyId: f.companyId,
+      agentId: agentB!.id,
+      issueId: null,
+      status: "running",
+      runtimeMode: "native",
+      contextSnapshot: { issueId: issueB },
+      startedAt: new Date("2026-11-09T11:56:00.000Z"),
+    });
+    await ctx.db.insert(issues).values({
+      id: issueB,
+      companyId: f.companyId,
+      issueNumber: 911,
+      identifier: "FBK-911",
+      title: "Legacy run without issue_id column",
+      description: "Test",
+      status: "in_progress",
+      assigneeAgentId: agentB!.id,
+      executionRunId: legacyRunId,
+      responsibleUserId: f.userId,
+      createdByUserId: f.userId,
+    });
+    const activeB = await request(server).get(`/api/issues/${issueB}/active-run`).expect(200);
+    const bootstrapB = await request(server).get(`/api/issues/${issueB}/chat-bootstrap`).expect(200);
+    expect(bootstrapB.body.activeRun).toEqual(activeB.body);
+  });
+
+  it("scopes work-product, document, attachment, and run exhaustion queries by company_id and batches shared chat-bootstrap tables", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "ScopedReads");
+    const foreign = await seedCompanyWithBoardAccess(ctx.db, "ForeignScoped");
+    const tasks = [
+      await seedTask(f.companyId, { userId: f.userId }),
+      await seedTask(f.companyId, { userId: f.userId }),
+      await seedTask(f.companyId, { userId: f.userId }),
+    ];
+    const foreignTask = await seedTask(foreign.companyId, { userId: foreign.userId });
+    const server = app(f.actor);
+
+    const recordStatements = async <T>(work: () => Promise<T>) => {
+      const statements: string[] = [];
+      const client = ctx.db.$client as unknown as { options: { debug?: ((conn: number, query: string) => void) | boolean } };
+      const previousDebug = client.options.debug;
+      client.options.debug = (_conn, query) => { statements.push(query); };
+      try {
+        return { result: await work(), statements };
+      } finally {
+        client.options.debug = previousDebug;
+      }
+    };
+
+    // 1. Single-issue endpoints must scope issue_work_products, issue_documents, issue_attachments,
+    //    and heartbeat_run_events (retry exhaustion) by company_id so composite indexes are used.
+    const single = await recordStatements(async () => {
+      await request(server).get(`/api/issues/${tasks[0]!.identifier}?view=core`).expect(200);
+      await request(server).get(`/api/issues/${tasks[0]!.identifier}/work-products`).expect(200);
+      await request(server).get(`/api/issues/${tasks[0]!.identifier}/attachments`).expect(200);
+      await request(server).get(`/api/issues/${tasks[0]!.identifier}/runs?view=recent`).expect(200);
+    });
+    const workProductReads = single.statements.filter((s) => /from "issue_work_products"/i.test(s));
+    const documentReads = single.statements.filter((s) => /from "issue_documents"/i.test(s));
+    const attachmentReads = single.statements.filter((s) => /from "issue_attachments"/i.test(s));
+    const exhaustionReads = single.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s));
+    expect(workProductReads.length).toBeGreaterThan(0);
+    expect(workProductReads.every((s) => /"issue_work_products"\."company_id"\s*=/i.test(s))).toBe(true);
+    expect(documentReads.length).toBeGreaterThan(0);
+    expect(documentReads.every((s) => /"issue_documents"\."company_id"\s*=/i.test(s))).toBe(true);
+    expect(attachmentReads.length).toBeGreaterThan(0);
+    expect(attachmentReads.every((s) => /"issue_attachments"\."company_id"\s*=/i.test(s))).toBe(true);
+    expect(exhaustionReads.length).toBeGreaterThan(0);
+    expect(exhaustionReads.every((s) => /"heartbeat_run_events"\."company_id"\s*=/i.test(s))).toBe(true);
+
+    // 2. `/live-runs` and `/active-run` use the lightweight 5-column lookup by UUID and identifier
+    //    (no issue_labels or watchdog queries) and preserve 404 / cross-company access semantics.
+    const liveByUuid = await recordStatements(() => request(server).get(`/api/issues/${tasks[0]!.issueId}/live-runs`).expect(200));
+    const liveByIdentifier = await recordStatements(() => request(server).get(`/api/issues/${tasks[0]!.identifier}/live-runs`).expect(200));
+    expect(liveByIdentifier.result.body).toEqual(liveByUuid.result.body);
+    expect(liveByUuid.statements.some((s) => /from "issue_labels"/i.test(s))).toBe(false);
+    expect(liveByIdentifier.statements.some((s) => /from "issue_labels"/i.test(s))).toBe(false);
+
+    const activeByUuid = await recordStatements(() => request(server).get(`/api/issues/${tasks[0]!.issueId}/active-run`).expect(200));
+    const activeByIdentifier = await recordStatements(() => request(server).get(`/api/issues/${tasks[0]!.identifier}/active-run`).expect(200));
+    expect(activeByIdentifier.result.body).toEqual(activeByUuid.result.body);
+    expect(activeByUuid.statements.some((s) => /from "issue_labels"/i.test(s))).toBe(false);
+    expect(activeByIdentifier.statements.some((s) => /from "issue_labels"/i.test(s))).toBe(false);
+
+    await request(server).get(`/api/issues/${randomUUID()}/live-runs`).expect(404);
+    await request(server).get(`/api/issues/${randomUUID()}/active-run`).expect(404);
+    await request(server).get(`/api/issues/${foreignTask.issueId}/live-runs`).expect(404);
+    await request(server).get(`/api/issues/${foreignTask.identifier}/active-run`).expect(404);
+
+    // Personal dashboard conversations must stay 404 to non-owners on `/live-runs` and `/active-run`.
+    const personalConversationId = randomUUID();
+    const personalIdentifier = `PERS-${++issueCounter}`;
+    await ctx.db.insert(issues).values({
+      id: personalConversationId,
+      companyId: f.companyId,
+      identifier: personalIdentifier,
+      issueNumber: issueCounter,
+      title: "Private dashboard conversation",
+      status: "in_progress",
+      originKind: "responsibility_dashboard",
+      originId: `other-user-${randomUUID()}`,
+      responsibleUserId: `other-user-${randomUUID()}`,
+    });
+    await request(server).get(`/api/issues/${personalConversationId}/live-runs`).expect(404);
+    await request(server).get(`/api/issues/${personalIdentifier}/active-run`).expect(404);
+
+    // 3. Batch chat-bootstrap resolves mixed UUID + identifier refs in one issues query and batches
+    //    documents, work products, attachments, and interactions into one query per table.
+    const refs = [tasks[0]!.issueId, tasks[1]!.identifier, tasks[2]!.issueId, tasks[0]!.identifier, foreignTask.issueId, randomUUID()];
+    const batch = await recordStatements(() =>
+      request(server).get(url(f.companyId)).query({ ids: refs.join(",") }).expect(200),
+    );
+    expect((batch.result.body.items as Array<{ ref: string }>).map((item) => item.ref)).toEqual([
+      tasks[0]!.issueId,
+      tasks[1]!.identifier,
+      tasks[2]!.issueId,
+      tasks[0]!.identifier,
+    ]);
+    expect(batch.statements.filter((s) => /from "issue_documents"/i.test(s))).toHaveLength(1);
+    expect(batch.statements.filter((s) => /from "issue_work_products"/i.test(s))).toHaveLength(1);
+    expect(batch.statements.filter((s) => /from "issue_attachments"/i.test(s))).toHaveLength(1);
+    expect(batch.statements.filter((s) => /from "issue_thread_interactions".*order by/i.test(s))).toHaveLength(1);
+    for (const item of batch.result.body.items as Array<{ ref: string }>) {
+      expect(item).toEqual({ ref: item.ref, ...(await singleEndpoints(server, item.ref)) });
+    }
+  });
+
+  it("batches redaction, activity, swarm markers, input facts, and recent runs across 10 tasks with exact single-endpoint parity, and skips comment queries when tasks have zero comments", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "BatchedBootstrap10");
+    const server = app(f.actor);
+    const redactions = createRunSecretRedactionRegistry(ctx.db);
+    const reviewerId = `reviewer-${randomUUID()}`;
+    await ctx.db.insert(authUsers).values({
+      id: reviewerId, name: "Jordan Lee", email: `${reviewerId}@example.test`,
+      createdAt: new Date("2026-11-01T00:00:00.000Z"), updatedAt: new Date("2026-11-01T00:00:00.000Z"),
+    });
+    const envId = randomUUID();
+    await ctx.db.insert(environments).values({
+      id: envId, name: `Sandbox ${envId.slice(0, 6)}`, driver: "sandbox", status: "active", config: { provider: "fake" },
+    });
+
+    const recordStatements = async <T>(work: () => Promise<T>) => {
+      const statements: string[] = [];
+      const client = ctx.db.$client as unknown as { options: { debug?: ((conn: number, query: string) => void) | boolean } };
+      const previousDebug = client.options.debug;
+      client.options.debug = (_conn, query) => { statements.push(query); };
+      try {
+        return { result: await work(), statements };
+      } finally {
+        client.options.debug = previousDebug;
+      }
+    };
+
+    const tasks: Array<{ issueId: string; identifier: string; agentId: string; runId: string; commentIds: string[] }> = [];
+    for (let i = 0; i < 10; i++) {
+      if (i < 8) {
+        tasks.push(await seedTask(f.companyId, { userId: f.userId, conversation: i % 2 === 1, description: i === 0 ? null : `Description ${i}` }));
+      } else {
+        const [agent] = await ctx.db.insert(agents).values({
+          companyId: f.companyId, name: `Quiet Agent ${i}`, role: "engineer", adapterType: "process",
+        }).returning();
+        const issueId = randomUUID(), number = ++issueCounter, identifier = `QUIET-${number}`;
+        await ctx.db.insert(issues).values({
+          id: issueId, companyId: f.companyId, identifier, issueNumber: number, title: `Zero-comment task ${number}`,
+          description: "No comments yet", status: "todo", assigneeAgentId: agent!.id, responsibleUserId: f.userId, createdByUserId: f.userId,
+        });
+        tasks.push({ issueId, identifier, agentId: agent!.id, runId: "", commentIds: [] });
+      }
+    }
+
+    const oldSecretA = `hist-secret-a-${randomUUID()}`, legacySecretB = `legacy-secret-b-${randomUUID()}`;
+    const oldRunA = randomUUID(), legacyRunB = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values([
+      {
+        id: oldRunA, companyId: f.companyId, agentId: tasks[0]!.agentId, issueId: tasks[0]!.issueId,
+        status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: tasks[0]!.issueId },
+        createdAt: new Date("2026-10-01T00:00:00.000Z"), finishedAt: new Date("2026-10-01T00:05:00.000Z"),
+      },
+      {
+        id: legacyRunB, companyId: f.companyId, agentId: tasks[1]!.agentId, issueId: null,
+        status: "succeeded", runtimeMode: "legacy", contextSnapshot: { paperclipIssue: { id: tasks[1]!.issueId } },
+        createdAt: new Date("2026-10-02T00:00:00.000Z"), finishedAt: new Date("2026-10-02T00:05:00.000Z"),
+      },
+      ...Array.from({ length: 6 }, (_, idx) => ({
+        id: randomUUID(), companyId: f.companyId, agentId: tasks[0]!.agentId, issueId: tasks[0]!.issueId,
+        status: "succeeded" as const, runtimeMode: "native" as const,
+        contextSnapshot: idx === 0 ? { issueId: tasks[0]!.issueId, paperclipSecretRedactions: [] } : { issueId: tasks[0]!.issueId },
+        createdAt: new Date(Date.UTC(2026, 10, 1, 0, idx)), finishedAt: new Date(Date.UTC(2026, 10, 1, 0, idx, 30)),
+      })),
+    ]);
+    await redactions.register(f.companyId, oldRunA, oldSecretA);
+    await redactions.register(f.companyId, legacyRunB, legacySecretB);
+    await ctx.db.insert(issueComments).values([
+      {
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[0]!.issueId, authorType: "agent",
+        authorAgentId: tasks[0]!.agentId, body: `Output leaked ${oldSecretA} in recent comment`, createdAt: new Date("2026-11-09T11:30:00.000Z"),
+      },
+      {
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[1]!.issueId, authorType: "agent",
+        authorAgentId: tasks[1]!.agentId, body: `Legacy leaked ${legacySecretB} in conversation`, createdAt: new Date("2026-11-09T11:31:00.000Z"),
+      },
+    ]);
+
+    await recordAntigravitySwarmRequest(ctx.db, {
+      companyId: f.companyId, issueId: tasks[2]!.issueId, commentId: tasks[2]!.commentIds[6]!, userId: f.userId,
+    });
+    await ctx.db.insert(activityLog).values([
+      {
+        companyId: f.companyId, actorType: "agent", actorId: tasks[2]!.agentId, action: "project.created",
+        entityType: "project", entityId: randomUUID(), details: { sourceIssueId: tasks[2]!.issueId }, createdAt: new Date("2026-11-09T11:40:00.000Z"),
+      },
+      {
+        companyId: f.companyId, actorType: "user", actorId: reviewerId, action: "company.skill_created",
+        entityType: "company_skill", entityId: randomUUID(), details: { sourceIssueId: tasks[3]!.issueId }, createdAt: new Date("2026-11-09T11:41:00.000Z"),
+      },
+      {
+        companyId: f.companyId, actorType: "user", actorId: reviewerId, action: "issue.queued_comment_steered",
+        entityType: "issue", entityId: tasks[3]!.issueId, details: { commentId: tasks[3]!.commentIds[6]! }, createdAt: new Date("2026-11-09T11:42:00.000Z"),
+      },
+    ]);
+
+    const [retryWake] = await ctx.db.insert(agentWakeupRequests).values({
+      companyId: f.companyId, agentId: tasks[4]!.agentId, source: "on_demand", triggerDetail: "manual",
+      reason: "retry_failed_run", requestedByActorType: "user", requestedByActorId: reviewerId,
+      status: "completed", payload: { issueId: tasks[4]!.issueId },
+    }).returning();
+
+    for (let i = 2; i < 8; i++) {
+      const finishedRunId = randomUUID();
+      if (i === 4) {
+        const docId = randomUUID(), revId = randomUUID();
+        await ctx.db.insert(documents).values({
+          id: docId, companyId: f.companyId, title: "Plan", format: "markdown", latestBody: "# Plan", latestRevisionNumber: 1,
+        });
+        await ctx.db.insert(heartbeatRuns).values({
+          id: finishedRunId, companyId: f.companyId, agentId: tasks[i]!.agentId, issueId: tasks[i]!.issueId,
+          status: "failed", runtimeMode: "native", invocationSource: "on_demand", retryOfRunId: tasks[i]!.runId,
+          wakeupRequestId: retryWake!.id, errorCode: "workspace_restore_failed",
+          resultJson: { workspaceRestoreFailure: "git_checkout_failed", workspaceRestorePath: "/workspace/repo" },
+          contextSnapshot: { issueId: tasks[i]!.issueId }, startedAt: new Date("2026-11-09T11:50:00.000Z"),
+          finishedAt: new Date("2026-11-09T11:52:00.000Z"), createdAt: new Date("2026-11-09T11:58:00.000Z"),
+        });
+        await ctx.db.insert(documentRevisions).values({
+          id: revId, companyId: f.companyId, documentId: docId, revisionNumber: 1, body: "# Plan", createdByRunId: finishedRunId,
+        });
+        await ctx.db.update(documents).set({ latestRevisionId: revId }).where(eq(documents.id, docId));
+        await ctx.db.insert(issueDocuments).values({ companyId: f.companyId, issueId: tasks[i]!.issueId, documentId: docId, key: "plan" });
+      } else {
+        await ctx.db.insert(heartbeatRuns).values({
+          id: finishedRunId, companyId: f.companyId, agentId: tasks[i]!.agentId, issueId: tasks[i]!.issueId,
+          status: "failed", runtimeMode: "native", contextSnapshot: { issueId: tasks[i]!.issueId },
+          startedAt: new Date("2026-11-09T11:50:00.000Z"), finishedAt: new Date("2026-11-09T11:52:00.000Z"),
+          createdAt: new Date("2026-11-09T11:58:00.000Z"),
+        });
+      }
+      await ctx.db.insert(heartbeatRunEvents).values({
+        companyId: f.companyId, runId: finishedRunId, agentId: tasks[i]!.agentId, seq: 1,
+        eventType: "lifecycle", message: `Bounded retry exhausted on task ${i}`,
+      });
+      await ctx.db.insert(environmentLeases).values({
+        companyId: f.companyId, environmentId: envId, issueId: tasks[i]!.issueId, heartbeatRunId: finishedRunId,
+        provider: "fake", providerLeaseId: `lease-${i}`, status: "released", leasePolicy: "ephemeral",
+        metadata: { remoteCwd: `/workspace/task-${i}` },
+      });
+    }
+
+    const batch10 = await recordStatements(() =>
+      request(server).get(url(f.companyId)).query({ ids: tasks.map((t) => t.issueId).join(",") }).expect(200),
+    );
+    expect(batch10.result.body.items).toHaveLength(10);
+
+    const serialized = JSON.stringify(batch10.result.body);
+    expect(serialized).not.toContain(oldSecretA);
+    expect(serialized).not.toContain(legacySecretB);
+    expect(batch10.result.body.items[0].recentComments.comments.some((c: { body: string }) => c.body.includes(REDACTED_EVENT_VALUE))).toBe(true);
+    expect(batch10.result.body.items[1].recentComments.comments.some((c: { body: string }) => c.body.includes(REDACTED_EVENT_VALUE))).toBe(true);
+
+    for (const [index, task] of tasks.entries()) {
+      const item = batch10.result.body.items[index];
+      const singleBootstrap = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`).expect(200);
+      expect(item, `single bootstrap parity task ${index}`).toEqual(singleBootstrap.body);
+      const expected = await singleEndpoints(server, task.issueId);
+      expect(item, `individual endpoints parity task ${index}`).toEqual({ ref: task.issueId, ...expected });
+    }
+
+    expect(batch10.statements.filter((s) => /paperclipSecretRedactions/i.test(s))).toHaveLength(1);
+    expect(batch10.statements.filter((s) => /antigravity\.swarm|swarm_requested/i.test(s) || (/from "activity_log"/i.test(s) && /"actor_id",\s*"details"\s*->>\s*'commentId'/i.test(s)))).toHaveLength(1);
+    expect(batch10.statements.filter((s) => /issue\.queued_comment_steered/i.test(s) || /select distinct on.*commentId/i.test(s))).toHaveLength(1);
+    expect(batch10.statements.filter((s) => /project\.created/i.test(s))).toHaveLength(1);
+    expect(batch10.statements.filter((s) => /Bounded retry exhausted/i.test(s))).toHaveLength(1);
+    expect(batch10.statements.filter((s) => /from "environment_leases"/i.test(s))).toHaveLength(1);
+    expect(batch10.statements.filter((s) => /from "native_run_finalizations"/i.test(s)).length).toBeLessThanOrEqual(2);
+
+    const zeroCommentBatch = await recordStatements(() =>
+      request(server).get(url(f.companyId)).query({ ids: `${tasks[8]!.issueId},${tasks[9]!.issueId}` }).expect(200),
+    );
+    expect(zeroCommentBatch.result.body.items).toHaveLength(2);
+    expect(zeroCommentBatch.statements.filter((s) => /paperclipSecretRedactions/i.test(s))).toHaveLength(0);
+    expect(zeroCommentBatch.statements.filter((s) => /details"\s*->>\s*'commentId'/i.test(s))).toHaveLength(0);
   });
 });

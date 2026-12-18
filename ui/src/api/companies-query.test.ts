@@ -25,7 +25,7 @@ vi.mock("./companies", () => ({
 
 describe("companyListQueryOptions", () => {
   it.each([401, 403])("treats %s company-list failures as unauthorized bootstrap state", async (status) => {
-    mockCompaniesApi.list.mockRejectedValueOnce(new ApiError("Board access required", status, { error: "Board access required" }));
+    mockCompaniesApi.list.mockRejectedValueOnce(new ApiError("User access required", status, { error: "User access required" }));
 
     await expect(companyListQueryOptions("user-1").queryFn()).resolves.toEqual({
       companies: [],

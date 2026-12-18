@@ -59,6 +59,7 @@ import {
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
 import { APP_TABS, appTabHref, isAppTabKey, type AppTabKey } from "./app-tabs";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 import { ConnectionProvenanceChip } from "./ConnectionProvenanceChip";
 import { IdentitiesSection } from "./app-detail/IdentitiesSection";
 import { PermissionsPanel } from "./app-detail/PermissionsPanel";
@@ -66,7 +67,7 @@ import { AgentConnectionAccess } from "./app-detail/AgentConnectionAccess";
 import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
-import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
+import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
 import { actionPermissionMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
@@ -314,7 +315,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     ? connectionDisplayNameForOwner(connection, baseAppName, owner)
     : "App";
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
-  const pluginHref = logoEntry ? `/apps/plugin/${encodeURIComponent(appDefinitionSlug(logoEntry))}` : null;
+  const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
 
   useEffect(() => {
@@ -378,7 +379,14 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     () => installStateFrom(installsQuery.data?.installs ?? connection?.installs),
     [connection?.installs, installsQuery.data?.installs],
   );
-  const savedAccess = useMemo(() => accessFrom(connection?.connectionPurpose === "ai" ? undefined : profile, install), [connection?.connectionPurpose, profile, install]);
+  const savedAccess = useMemo(
+    () => accessFrom(
+      connection?.connectionPurpose === "ai" ? undefined : profile,
+      install,
+      { requiresInstall: connectionRequiresInstall(connection, install) },
+    ),
+    [connection, profile, install],
+  );
   const enabledIds = permissionDraft?.enabled ?? savedEnabledIds;
   const askFirstIds = permissionDraft?.askFirst ?? savedAskFirstIds;
   const access = permissionDraft?.access ?? savedAccess;

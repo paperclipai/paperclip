@@ -1,5 +1,6 @@
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { hasMigratedLegacyWorkspaceSource } from "../legacy-workspace-recovery-migration.js";
+import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
@@ -925,7 +926,9 @@ export async function prepareNativeWorkspaceSync(input: {
     if (mismatch) throw remoteRecoveryLeaseMismatch("workspace_sync", mismatch);
   }
   const run = await measureRunPhase("workspace_sync.run_read", () => input.db
-    .select({ companyId: heartbeatRuns.companyId, runnerProfileJson: heartbeatRuns.runnerProfileJson })
+    .select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
+      runtimeMode: heartbeatRuns.runtimeMode, driverKind: heartbeatRuns.driverKind, runnerProfileJson: heartbeatRuns.runnerProfileJson })
     .from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, input.runId))
     .limit(1)
@@ -934,6 +937,23 @@ export async function prepareNativeWorkspaceSync(input: {
   const existingReference = readNativeWorkspaceSyncReference(
     parseObject(run.runnerProfileJson).nativeWorkspaceSync,
   );
+  if (input.restartRecovery?.kind === "reattach_remote_runner" && nativeRunHasNoWorkspaceAccess(run)) {
+    if (!existingReference || existingReference.workspaceId !== input.workspaceId) {
+      throw remoteRecoveryLeaseMismatch("workspace_sync", "workspace_reference");
+    }
+    if (run.companyId !== input.companyId || input.lease.companyId !== run.companyId
+      || input.lease.heartbeatRunId !== run.id || input.lease.issueId !== (run.nativeIssueId ?? run.issueId)) {
+      throw remoteRecoveryLeaseMismatch("workspace_sync", "lease_scope");
+    }
+    if (existingReference.leaseId !== input.lease.id || (target.leaseId && target.leaseId !== input.lease.id)) {
+      throw remoteRecoveryLeaseMismatch("workspace_sync", "lease");
+    }
+    if (existingReference.providerLeaseId !== providerLeaseId) throw remoteRecoveryLeaseMismatch("workspace_sync", "provider_lease_id");
+    if (existingReference.remoteCwd !== target.remoteCwd) throw remoteRecoveryLeaseMismatch("workspace_sync", "remote_cwd");
+    // The saved reference identifies the sandbox. The Runner still verifies the original process
+    // and checkpoint before reattaching. There are no task files to recover from the old server.
+    return null;
+  }
 
   let runtime: PreparedAdapterExecutionTargetRuntime | undefined;
   let descriptor: NativeWorkspaceSyncDescriptor;

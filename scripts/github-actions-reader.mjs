@@ -1,5 +1,6 @@
 const TRANSIENT_READ_STATUSES = new Set([408, 425, 500, 502, 503, 504]);
 const rateResources = new Set(["core", "search", "code_search", "graphql", "integration_manifest", "actions_runner_registration"]);
+const knownTokenSources = new Set(["github.token", "release-ci-reader"]);
 
 function rateLimited(response) {
   return response.status === 429 || (response.status === 403 &&
@@ -17,7 +18,7 @@ function quota(response, tokenSource) {
   const seconds = numericHeader(response, "x-ratelimit-reset");
   const reset = seconds !== undefined && seconds <= 8_640_000_000_000 ? seconds * 1000 : undefined;
   const resource = response.headers?.get?.("x-ratelimit-resource");
-  return { status: response.status, credential: tokenSource === "github.token" ? "github.token" : "configured credential",
+  return { status: response.status, credential: knownTokenSources.has(tokenSource) ? tokenSource : "configured credential",
     ...(rateResources.has(resource) ? { resource } : {}),
     limit: numericHeader(response, "x-ratelimit-limit"), remaining: numericHeader(response, "x-ratelimit-remaining"), reset };
 }
@@ -48,8 +49,12 @@ export function createActionsReader({
   token, fetchImpl = fetch, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   attempts = 4, backoffMs = 1_000, log = console.log,
   now = Date.now, deadlineAt = () => Infinity, maxRetryAfterMs = 15 * 60_000, tokenSource,
+  fallbackToken, fallbackTokenSource = "github.token",
 } = {}) {
   const cached = new Map();
+  let activeToken = token;
+  let activeTokenSource = tokenSource;
+  let fellBack = false;
   return async (path) => {
     const deadline = Math.min(deadlineAt(), now() + maxRetryAfterMs);
     for (let attempt = 1; ; attempt += 1) {
@@ -60,7 +65,7 @@ export function createActionsReader({
         const etag = cached.get(path)?.etag;
         response = await fetchImpl(`https://api.github.com${path}`, {
           headers: {
-            Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+            Authorization: `Bearer ${activeToken}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
             ...(etag ? { "If-None-Match": etag } : {}),
           },
           signal: AbortSignal.timeout(30_000), redirect: "error",
@@ -87,8 +92,16 @@ export function createActionsReader({
         }
       }
       void response.body?.cancel().catch(() => {});
+      if (response.status === 401 && !fellBack && fallbackToken && fallbackToken !== activeToken) {
+        fellBack = true;
+        activeToken = fallbackToken;
+        activeTokenSource = fallbackTokenSource;
+        attempt -= 1;
+        log("GitHub Actions read token expired (HTTP 401); falling back to job token.");
+        continue;
+      }
       if (rateLimited(response)) {
-        const details = quota(response, tokenSource);
+        const details = quota(response, activeTokenSource);
         const error = new GitHubActionsRateLimitError(details);
         const delay = quotaWait(response, details, now(), attempt);
         if (!retryable(delay)) throw error;

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestHandler } from 'express';
-import { and, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { activityLog, companySkills, companySkillSources, projectSkillSources, projects, type Db } from '@paperclipai/db';
+import { textAsUuid } from '../database-id-filter.js';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
 import { notFound } from '../errors.js';
 
@@ -37,14 +38,19 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     if (!actor) return null;
     const sources = await db.select({ id: companySkillSources.id, scope: companySkillSources.accessScope })
       .from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
+    if (!sources.some(source => source.scope !== 'company')) {
+      return sources.map(source => source.id);
+    }
     const permitted = new Set((await projectIds(companyId)).map(binding => binding.sourceId));
     return sources.filter(source => source.scope === 'company' || permitted.has(source.id)).map(source => source.id);
   }
-  async function condition(companyId: string) {
-    if (!canReadCompany(companyId)) return sql`false`;
-    const ids = await visibleSourceIds(companyId);
+  function skillConditionFromSourceIds(ids: string[] | null) {
     if (ids === null) return sql`true`;
     return or(isNull(companySkills.accessSourceId), ids.length ? inArray(companySkills.accessSourceId, ids) : sql`false`)!;
+  }
+  async function condition(companyId: string) {
+    if (!canReadCompany(companyId)) return sql`false`;
+    return skillConditionFromSourceIds(await visibleSourceIds(companyId));
   }
   async function assertSkill(companyId: string, skillId: string) {
     const [row] = await db.select({ id: companySkills.id }).from(companySkills)
@@ -55,19 +61,34 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     const ids = await visibleSourceIds(companyId);
     if (ids !== null && !ids.includes(sourceId)) throw notFound('Skill source not found');
   }
-  async function activityCondition(companyId: string) {
+  async function activityCondition(companyId: string, entityType?: string) {
     if (!actor) return sql<boolean>`true`;
-    const ids = await visibleSourceIds(companyId);
-    const skillCondition = await condition(companyId);
-    const projectCondition = await projectReadSqlCondition(db, actor);
-    return sql<boolean>`(
-      (${activityLog.entityType} != 'company_skill' or exists (
-        select 1 from ${companySkills} where ${companySkills.companyId} = ${companyId}
-          and ${companySkills.id}::text = ${activityLog.entityId} and ${skillCondition}))
-      and (${activityLog.entityType} != 'company_skill_source' or ${ids?.length ? inArray(activityLog.entityId, ids) : sql`false`})
-      and (${activityLog.entityType} != 'project' or exists (
+    const needsSkillAccess = !entityType || entityType === 'company_skill' || entityType === 'company_skill_source';
+    const needsProjectAccess = !entityType || entityType === 'project';
+    if (!needsSkillAccess && !needsProjectAccess) return sql<boolean>`true`;
+    const [ids, projectCondition] = await Promise.all([
+      needsSkillAccess ? visibleSourceIds(companyId) : Promise.resolve<string[] | null>(null),
+      needsProjectAccess ? projectReadSqlCondition(db, actor) : Promise.resolve<SQL<boolean> | null>(null),
+    ]);
+    const entityUuid = textAsUuid(activityLog.entityId);
+    const clauses: SQL<boolean>[] = [];
+    if (needsSkillAccess) {
+      const skillCondition = canReadCompany(companyId) ? skillConditionFromSourceIds(ids) : sql`false`;
+      if (!entityType || entityType === 'company_skill') {
+        clauses.push(sql<boolean>`(${activityLog.entityType} != 'company_skill' or exists (
+          select 1 from ${companySkills} where ${companySkills.companyId} = ${companyId}
+            and ${companySkills.id} = ${entityUuid} and ${skillCondition}))`);
+      }
+      if (!entityType || entityType === 'company_skill_source') {
+        clauses.push(sql<boolean>`(${activityLog.entityType} != 'company_skill_source' or ${ids?.length ? inArray(activityLog.entityId, ids) : sql`false`})`);
+      }
+    }
+    if (needsProjectAccess && projectCondition) {
+      clauses.push(sql<boolean>`(${activityLog.entityType} != 'project' or exists (
         select 1 from ${projects} where ${projects.companyId} = ${companyId}
-          and ${projects.id}::text = ${activityLog.entityId} and ${projectCondition})))`;
+          and ${projects.id} = ${entityUuid} and ${projectCondition}))`);
+    }
+    return clauses.length ? and(...clauses)! : sql<boolean>`true`;
   }
   return { canReadCompany, condition, projectIds, visibleSourceIds, assertSkill, assertSource, activityCondition };
 }

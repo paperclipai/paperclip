@@ -4,7 +4,7 @@ import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, to
 import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveSummary, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { readConnectionAccessBoundaries } from "../connection-access-boundary.js";
-import { buildProfileDetails, profileCatalogColumns, profileCatalogMatcher, toProfileBinding, toProfileEntry, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
+import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, toProfileBinding, toProfileEntry, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
   assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<void>;
   resolveInstalledConnectionsForAgent(companyId: string, agentId: string): Promise<ToolConnection[]>;
@@ -190,17 +190,26 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       list.push(entry);
       entriesByProfile.set(entry.profileId, list);
     }
+    const bindingsByProfile = new Map<
+      string,
+      Array<typeof toolProfileBindings.$inferSelect>
+    >();
+    for (const binding of bindings) {
+      const list = bindingsByProfile.get(binding.profileId) ?? [];
+      list.push(binding);
+      bindingsByProfile.set(binding.profileId, list);
+    }
     const eligibleCatalog = await filterCatalogByConnectionInstalls(companyId, agentId, catalog, installedConnections);
     const { allowedCatalogIds, allowedToolNames } = resolveCatalogAccess(activeProfiles, entries, eligibleCatalog);
     const agentIds = companyAgents.map((agent) => agent.id);
+    const getCatalogById = createCatalogById(eligibleCatalog);
     const details: ToolProfileWithDetails[] = activeProfiles.map((profile) =>
       buildProfileDetails({
         profile,
         entries: entriesByProfile.get(profile.id) ?? [],
-        bindings: bindings.filter(
-          (binding) => binding.profileId === profile.id,
-        ),
+        bindings: bindingsByProfile.get(profile.id) ?? [],
         catalog: eligibleCatalog,
+        catalogById: getCatalogById,
         agentIds,
       }),
     );

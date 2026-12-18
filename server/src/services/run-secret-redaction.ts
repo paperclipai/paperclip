@@ -25,6 +25,11 @@ const REGISTRY_KEY = "paperclipSecretRedactions";
 const OUTPUT_SECRET_KEY = "paperclipOutputSecretRedactions";
 // Project only the registry: run contexts can contain megabytes of prompt data.
 const registrySnapshot = sql`jsonb_build_object('paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions')`;
+const hasRegisteredSecretRedactions = sql<boolean>`case
+  when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
+  then jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
+  else false
+end`;
 
 export function runSecretRedactionVersionSql() {
   return sql<string>`md5(coalesce((${heartbeatRuns.contextSnapshot}->${REGISTRY_KEY})::text, ''))`;
@@ -154,14 +159,53 @@ export function withRunRedactionHistory<T extends Record<string, unknown>>(next:
 export function createRunOutputSecretStore(db: Db) {
   const provider = getSecretProvider("local_encrypted");
   const snapshot = sql`jsonb_build_object('paperclipOutputSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions')`;
+  const valuesForRun = async (companyId: string, runId: string) => {
+    const rows = await db.select({ contextSnapshot: snapshot }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    return Promise.all(rows.flatMap((row) => registryEntries(row.contextSnapshot, OUTPUT_SECRET_KEY))
+      .map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null })));
+  };
   return {
     registerAll: (companyId: string, runId: string, values: readonly string[]) =>
       registerEncryptedValues(db, OUTPUT_SECRET_KEY, companyId, runId, values),
-    valuesForRun: async (companyId: string, runId: string) => {
-      const rows = await db.select({ contextSnapshot: snapshot }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-      return Promise.all(rows.flatMap((row) => registryEntries(row.contextSnapshot, OUTPUT_SECRET_KEY))
-        .map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null })));
+    valuesForRun,
+    registerAndResolveAll: async (companyId: string, runId: string, values: readonly string[]) => {
+      const fingerprints = new Map(values.filter(Boolean).map((value) =>
+        [createHash("sha256").update(value).digest("hex"), value] as const));
+      if (fingerprints.size === 0) return valuesForRun(companyId, runId);
+      let priorEntries: RegistryEntry[] = [];
+      await db.transaction(async (tx) => {
+        const row = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))
+          .for("update")
+          .then((rows) => rows[0] ?? null);
+        if (!row) throw new Error("Heartbeat run redaction registration failed");
+        const existingEntries = registryEntries(row.contextSnapshot, OUTPUT_SECRET_KEY);
+        const registered = new Set(existingEntries.map((entry) => entry.fingerprintSha256));
+        priorEntries = existingEntries.filter((entry) => !fingerprints.has(entry.fingerprintSha256));
+        const added: RegistryEntry[] = [];
+        for (const [fingerprintSha256, value] of fingerprints) {
+          if (registered.has(fingerprintSha256)) continue;
+          const prepared = await provider.createSecret({ value });
+          added.push({ fingerprintSha256, material: prepared.material });
+        }
+        if (added.length === 0) return;
+        const contextSnapshot = asRecord(row.contextSnapshot) ?? {};
+        const currentEntries = Array.isArray(contextSnapshot[OUTPUT_SECRET_KEY])
+          ? contextSnapshot[OUTPUT_SECRET_KEY]
+          : [];
+        await tx.update(heartbeatRuns)
+          .set({
+            contextSnapshot: { ...contextSnapshot, [OUTPUT_SECRET_KEY]: [...currentEntries, ...added] },
+            updatedAt: new Date(),
+          })
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      });
+      const priorValues = await Promise.all(
+        priorEntries.map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null })),
+      );
+      return [...priorValues, ...fingerprints.values()];
     },
   };
 }
@@ -198,12 +242,78 @@ export function createRunSecretRedactionRegistry(db: Db) {
       .from(heartbeatRuns)
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
+        hasRegisteredSecretRedactions,
         or(
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
           sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`,
         ),
       ));
     return valuesForRuns(rows);
+  }
+
+  async function prepareRedactorForIssues(companyId: string, issueIds: readonly string[]) {
+    const uniqueIds = [...new Set(issueIds.filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      return <T>(_issueId: string, value: T): T => redactRegisteredSecretValues(value, []);
+    }
+    const requestedSet = new Set(uniqueIds);
+    const rows = await db
+      .select({
+        contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+        paperclipIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id'`,
+        contextSnapshot: registrySnapshot,
+      })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          hasRegisteredSecretRedactions,
+          or(
+            sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])`,
+            sql`(${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])`,
+          ),
+        ),
+      );
+    const entriesByIssue = new Map<string, Map<string, RegistryEntry>>();
+    const addEntries = (issueId: string | null | undefined, entries: RegistryEntry[]) => {
+      if (!issueId || !requestedSet.has(issueId) || entries.length === 0) return;
+      let map = entriesByIssue.get(issueId);
+      if (!map) {
+        map = new Map();
+        entriesByIssue.set(issueId, map);
+      }
+      for (const entry of entries) {
+        if (!map.has(entry.fingerprintSha256)) {
+          map.set(entry.fingerprintSha256, entry);
+        }
+      }
+    };
+    for (const row of rows) {
+      const entries = registryEntries(row.contextSnapshot);
+      if (entries.length === 0) continue;
+      addEntries(row.contextIssueId, entries);
+      addEntries(row.paperclipIssueId, entries);
+    }
+    const resolved = new Map<string, Promise<string>>();
+    const valuesByIssue = new Map(
+      await Promise.all(
+        [...entriesByIssue.entries()].map(async ([issueId, entryMap]) => {
+          const values = await Promise.all(
+            [...entryMap.values()].map((entry) => {
+              let pending = resolved.get(entry.fingerprintSha256);
+              if (!pending) {
+                pending = provider.resolveVersion({ material: entry.material, externalRef: null });
+                resolved.set(entry.fingerprintSha256, pending);
+              }
+              return pending;
+            }),
+          );
+          return [issueId, values.sort((left, right) => right.length - left.length)] as const;
+        }),
+      ),
+    );
+    return <T>(issueId: string, value: T): T =>
+      redactRegisteredSecretValues(value, valuesByIssue.get(issueId) ?? []);
   }
 
   async function notificationValuesForIssue(companyId: string, issueId: string) {
@@ -286,6 +396,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     register: (companyId: string, runId: string, value: string) =>
       registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, [value]),
     prepareRedactorForRuns,
+    prepareRedactorForIssues,
     redactForRuns: async <T extends { id: string }>(
       companyId: string,
       runs: T[],

@@ -35,21 +35,19 @@ export function sidebarBadgeService(db: Db) {
         unreadTouchedIssues?: number;
         approvalReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
+        verifiedCompanyScopeReadId?: string;
+        promises?: {
+          dismissals?: Promise<ReadonlyMap<string, number>>;
+          joinRequests?: Promise<Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>>;
+          unreadTouchedIssues?: Promise<number>;
+          approvalReadCondition?: Promise<SQL<boolean>>;
+        };
       },
     ): Promise<SidebarBadges> => {
-      const actionableApprovals = await db
-        .select({ id: approvals.id, updatedAt: approvals.updatedAt })
-        .from(approvals)
-        .where(
-          and(
-            eq(approvals.companyId, companyId),
-            inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
-            extra?.approvalReadCondition,
-          ),
-        )
-        .then((rows) =>
-          rows.filter((row) => !isDismissed(extra?.dismissals ?? new Map(), `approval:${row.id}`, row.updatedAt)).length
-        );
+      const dismissalsPromise = extra?.promises?.dismissals ?? Promise.resolve(extra?.dismissals ?? new Map<string, number>());
+      const approvalReadConditionPromise = extra?.promises?.approvalReadCondition ?? Promise.resolve(extra?.approvalReadCondition);
+      const joinRequestsInputPromise = extra?.promises?.joinRequests ?? Promise.resolve(extra?.joinRequests ?? []);
+      const unreadTouchedIssuesPromise = extra?.promises?.unreadTouchedIssues ?? Promise.resolve(extra?.unreadTouchedIssues ?? 0);
 
       const recentRuns = db
         .select({
@@ -100,31 +98,74 @@ export function sidebarBadgeService(db: Db) {
           : extra.currentUserId === "local-board"
             ? or(eq(rankedRuns.responsibleUserId, "local-board"), isNull(rankedRuns.responsibleUserId), eq(rankedRuns.responsibleUserId, ""))
             : eq(rankedRuns.responsibleUserId, extra.currentUserId);
-      const candidates = await db.select({
-        id: rankedRuns.id,
-        scopeKind: rankedRuns.scopeKind,
-        issueId: rankedRuns.issueId,
-        createdAt: rankedRuns.createdAt,
-      }).from(rankedRuns).where(and(
-        eq(rankedRuns.agentRunRank, 1),
-        inArray(rankedRuns.status, ["failed", "timed_out"]),
-        mineCondition,
-      ));
-      const failures = candidates.filter((row) =>
-        !isDismissed(extra?.dismissals ?? new Map(), `run:${row.id}`, row.createdAt),
-      );
-      const failedRuns = extra?.actor
-        ? (await getHeartbeatRunReadDecisions(db, authorization, extra.actor, failures.map((row) => ({ ...row, companyId })))).filter(Boolean).length
-        : failures.length;
 
-      const joinRequests = (extra?.joinRequests ?? []).filter((row) =>
-        !isDismissed(
-          extra?.dismissals ?? new Map(),
-          `join:${row.id}`,
-          row.updatedAt ?? row.createdAt,
-        )
-      ).length;
-      const unreadTouchedIssues = extra?.unreadTouchedIssues ?? 0;
+      const actionableApprovalsPromise = approvalReadConditionPromise.then(async (approvalReadCondition) => {
+        const [rows, dismissals] = await Promise.all([
+          db
+            .select({ id: approvals.id, updatedAt: approvals.updatedAt })
+            .from(approvals)
+            .where(
+              and(
+                eq(approvals.companyId, companyId),
+                inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
+                approvalReadCondition,
+              ),
+            ),
+          dismissalsPromise,
+        ]);
+        return rows.filter((row) => !isDismissed(dismissals, `approval:${row.id}`, row.updatedAt)).length;
+      });
+
+      const failedRunsPromise = Promise.all([
+        db.select({
+          id: rankedRuns.id,
+          scopeKind: rankedRuns.scopeKind,
+          issueId: rankedRuns.issueId,
+          createdAt: rankedRuns.createdAt,
+        }).from(rankedRuns).where(and(
+          eq(rankedRuns.agentRunRank, 1),
+          inArray(rankedRuns.status, ["failed", "timed_out"]),
+          mineCondition,
+        )),
+        dismissalsPromise,
+      ]).then(async ([candidates, dismissals]) => {
+        const failures = candidates.filter((row) =>
+          !isDismissed(dismissals, `run:${row.id}`, row.createdAt),
+        );
+        if (failures.length === 0) return 0;
+        return extra?.actor
+          ? (
+            await getHeartbeatRunReadDecisions(
+              db,
+              authorization,
+              extra.actor,
+              failures.map((row) => ({ ...row, companyId })),
+              extra.verifiedCompanyScopeReadId
+                ? { verifiedCompanyScopeReadId: extra.verifiedCompanyScopeReadId }
+                : undefined,
+            )
+          ).filter(Boolean).length
+          : failures.length;
+      });
+
+      const joinRequestsPromise = Promise.all([joinRequestsInputPromise, dismissalsPromise]).then(
+        ([rows, dismissals]) =>
+          rows.filter((row) =>
+            !isDismissed(
+              dismissals,
+              `join:${row.id}`,
+              row.updatedAt ?? row.createdAt,
+            ),
+          ).length,
+      );
+
+      const [actionableApprovals, failedRuns, joinRequests, unreadTouchedIssues] = await Promise.all([
+        actionableApprovalsPromise,
+        failedRunsPromise,
+        joinRequestsPromise,
+        unreadTouchedIssuesPromise,
+      ]);
+
       return {
         inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues,
         approvals: actionableApprovals,

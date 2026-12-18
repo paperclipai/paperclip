@@ -33,7 +33,7 @@ function classifyHeading(path, heading) {
   if (/(artifact|comment|document|plan|interaction|final disposition|work product|report|question)/.test(normalized)) {
     return "always_agent_tool";
   }
-  if (/(company|agent|project|goal|routine|workspace|approval|case|secret|import|export|skill)/.test(normalized) || path.includes("api-reference")) {
+  if (/(company|agent|project|goal|routine|workspace|approval|secret|import|export|skill)/.test(normalized) || path.includes("api-reference")) {
     return "optional_agent_tool";
   }
   return "control_plane_owned";
@@ -145,7 +145,7 @@ function renderHandoff() {
     "",
     "- `capabilities.yaml`: every current Paperclip skill and reference heading, including its source anchor, disposition, semantic operation, and mock-state expectation.",
     "- `mcp-tool-map.yaml`: the complete 42-tool legacy MCP replacement map.",
-    "- `eval-traceability.yaml`: all 106 corpus cases in 16 groups, including fixtures, grants, operations, state projections, forbids, and browser evidence IDs.",
+    "- `eval-traceability.yaml`: all 103 corpus cases in 16 groups, including fixtures, grants, operations, state projections, forbids, and browser evidence IDs.",
     "- `contract-schema.json`: required row fields and the closed disposition enum.",
     "",
     "## Consumer Tracks",
@@ -187,7 +187,7 @@ export async function buildContract() {
     if (!discoveredToolNames.has(mappedToolName)) throw new Error(`MCP mapping has no registered source tool: ${mappedToolName}`);
   }
   if (tools.length !== 42 || Object.keys(contract.toolMappings).length !== 42) throw new Error(`Expected 42 legacy MCP tools, found ${tools.length}`);
-  if (evals.length !== 106 || new Set(evals.map((row) => row.group)).size !== 16) throw new Error(`Expected 106 eval cases in 16 groups, found ${evals.length}`);
+  if (evals.length !== 103 || new Set(evals.map((row) => row.group)).size !== 16) throw new Error(`Expected 103 eval cases in 16 groups, found ${evals.length}`);
 
   return {
     [outputPaths.capabilities]: stableJson({ schemaVersion: 1, rows: capabilities }),

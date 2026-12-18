@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 
 const AGENT_ROLE = "general";
@@ -10,30 +11,17 @@ async function getJson<T>(page: Page, url: string): Promise<T> {
 }
 const ONBOARDING_DRAFT_STORAGE_KEY = "paperclip-onboarding-state";
 
-async function openOnboarding(page: Page) {
-  // Reset the draft before the onboarding document mounts. Clearing it in
-  // the previous live document races that wizard's draft-persistence effect.
-  // The one-shot marker prevents subsequent navigation from clearing the
-  // draft that this scenario is creating and validating.
-  await page.addInitScript((key) => {
-    const marker = `${key}:release-smoke-reset`;
-    if (
-      window.location.pathname === "/onboarding" &&
-      !window.sessionStorage.getItem(marker)
-    ) {
-      window.localStorage.removeItem(key);
-      window.sessionStorage.setItem(marker, "1");
-    }
-  }, ONBOARDING_DRAFT_STORAGE_KEY);
+export async function openOnboarding(page: Page) {
+  await page.addInitScript(({ draftKey, resetKey }) => {
+    if (window.sessionStorage.getItem(resetKey)) return;
+    window.localStorage.removeItem(draftKey);
+    window.sessionStorage.setItem(resetKey, "done");
+  }, { draftKey: ONBOARDING_DRAFT_STORAGE_KEY, resetKey: `paperclip-release-smoke-onboarding-reset:${randomUUID()}` });
   await page.goto("/onboarding");
 
-  const wizard = page.getByTestId("onboarding-wizard");
-  await expect(
-    wizard.getByRole("heading", { name: "What is the name of your organization?", exact: true }),
-  ).toBeVisible({ timeout: 20_000 });
-  const orgNameField = wizard.getByRole("textbox", { name: "Name", exact: true });
+  const orgNameField = page.locator("#onboarding-company-name");
   await expect(orgNameField).toBeVisible({ timeout: 20_000 });
-  return { wizard, orgNameField };
+  return orgNameField;
 }
 
 export async function completeOnboarding(page: Page, {
@@ -53,13 +41,9 @@ export async function completeOnboarding(page: Page, {
   if (companiesBeforeOnboarding.length === 0) {
     await expect(page).toHaveURL(/\/onboarding$/, { timeout: 20_000 });
   }
-  const { wizard, orgNameField } = await openOnboarding(page);
+  const orgNameField = await openOnboarding(page);
   await orgNameField.fill(companyName);
-  await expect(orgNameField).toHaveValue(companyName);
-  const continueButton = wizard.getByRole("button", { name: /^Continue\b/ });
-  await expect(continueButton).toBeVisible({ timeout: 20_000 });
-  await expect(continueButton).toBeEnabled({ timeout: 20_000 });
-  await continueButton.click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const agentNameField = page.locator("#onboarding-agent-name");
   await expect(agentNameField).toBeVisible({ timeout: 20_000 });
   await agentNameField.fill(agentName);
@@ -102,14 +86,14 @@ export async function completeOnboarding(page: Page, {
     ).toEqual([]);
   }
 
-  await page
-    .getByRole("button", { name: "Use API key instead", exact: true })
-    .click();
   const claudeSourceTile = page
     .getByRole("radiogroup", { name: "Model source" })
     .getByRole("radio", { name: /Claude/ });
   await expect(claudeSourceTile).toBeVisible({ timeout: 10_000 });
   await claudeSourceTile.click();
+  await page
+    .getByRole("button", { name: "Use API key instead", exact: true })
+    .click();
   const apiKeyField = page.getByLabel("API key");
   await expect(apiKeyField).toBeVisible({ timeout: 10_000 });
   await apiKeyField.fill(anthropicApiKey);
@@ -182,11 +166,12 @@ export async function completeOnboarding(page: Page, {
   ).toBeVisible({ timeout: 20_000 });
   const choices = page.getByTestId("task-chat-composer-takeover");
   await expect(choices).toBeVisible({ timeout: 20_000 });
-  await expect(choices.getByRole("radio")).toHaveCount(3);
+  await expect(choices.getByRole("radio")).toHaveCount(4);
   for (const label of [
     "Interview me about my goals",
     "Tell me what Paperclip can do",
     "Help me accomplish a task",
+    "Other",
   ]) {
     await expect(choices.getByRole("radio", { name: label, exact: true })).toBeVisible();
   }

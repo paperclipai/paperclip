@@ -81,13 +81,14 @@ export function validateRunnerApiCall(value: unknown, context: RunnerApiContext)
   if (!operation.allowedModes.includes(context.workMode)) throw forbidden("call_api permits only reads in Ask and Plan modes; use the permitted dedicated tools");
   if (input.pathParams?.companyId && input.pathParams.companyId !== context.companyId) throw forbidden("API call belongs to another company");
   const contentType = (input.contentType ?? "application/json").split(";", 1)[0].trim().toLowerCase();
-  if (input.body !== undefined && !input.files?.length) {
-    const requestSchema = operation.requestBody?.content?.[contentType]?.schema as { type?: string } | undefined;
-    if (contentType.includes("json") && requestSchema?.type === "object" && (!input.body || typeof input.body !== "object" || Array.isArray(input.body))) {
+  if (input.body !== undefined && !input.files?.length && contentType.includes("json")) {
+    const requestSchema = operation.requestBody?.content?.[contentType]?.schema as JsonSchema | undefined;
+    const bodyType = requestBodyType(requestSchema);
+    if (bodyType === "object" && (!input.body || typeof input.body !== "object" || Array.isArray(input.body))) {
       throw badRequest("This operation requires body to be a JSON object. Pass the object directly, not a JSON-encoded string. "
         + `For example: ${runnerApiCallExample(operation, input.pathParams)}`);
     }
-    if (contentType.includes("json") && requestSchema?.type === "array" && !Array.isArray(input.body)) {
+    if (bodyType === "array" && !Array.isArray(input.body)) {
       throw badRequest("This operation requires body to be a JSON array. Pass the array directly, not a JSON-encoded string.");
     }
   }
@@ -142,6 +143,13 @@ type JsonSchema = { type?: string; enum?: unknown[]; format?: string; pattern?: 
   minimum?: number; exclusiveMinimum?: number | boolean; minItems?: number; items?: JsonSchema; properties?: Record<string, JsonSchema>; required?: string[];
   oneOf?: JsonSchema[]; anyOf?: JsonSchema[]; allOf?: JsonSchema[] };
 
+function requestBodyType(schema: JsonSchema | undefined): string | undefined {
+  if (schema?.type) return schema.type;
+  const alternatives = schema?.oneOf ?? schema?.anyOf;
+  const type = alternatives?.[0]?.type;
+  return type && alternatives?.every(alternative => alternative.type === type) ? type : undefined;
+}
+
 function exampleBody(schema: JsonSchema | undefined): unknown {
   if (!schema) return {};
   const variant = schema.oneOf?.[0] ?? schema.anyOf?.[0];
@@ -187,8 +195,9 @@ function exampleValue(name: string, schema: JsonSchema, depth: number): unknown 
 }
 
 function requestFieldHint(operation: RunnerApiOperation): string {
-  const schema = operation.requestBody?.content?.["application/json"]?.schema as { properties?: Record<string, unknown> } | undefined;
-  const fields = Object.keys(schema?.properties ?? {});
+  const schema = operation.requestBody?.content?.["application/json"]?.schema as JsonSchema | undefined;
+  const firstAlternative = schema?.oneOf?.[0] ?? schema?.anyOf?.[0];
+  const fields = Object.keys(schema?.properties ?? firstAlternative?.properties ?? {});
   if (!fields.length) return "";
   return ` (allowed fields: ${fields.slice(0, 12).join(", ")}${fields.length > 12 ? ", ..." : ""})`;
 }

@@ -297,7 +297,7 @@ async function createPortableRoutineTrigger(
   routines: ReturnType<typeof routineService>,
   routineId: string,
   trigger: CompanyPortabilityIssueRoutineTriggerManifestEntry,
-  actor: { agentId: string | null; agentCompanyId?: string; userId: string | null },
+  actor: { agentId: string | null; agentCompanyId?: string; userId: string | null; requester: null },
 ) {
   if (trigger.kind === "schedule") {
     await routines.createTrigger(routineId, {
@@ -4356,7 +4356,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
       const agentInstructionsById = new Map(
         await mapWithConcurrency(agentRows, EXPORT_READ_CONCURRENCY, async (agent) => (
-          [agent.id, await instructions.exportFiles(agent)] as const
+          // One agent with unmigrated files must not block the whole package.
+          [agent.id, await instructions.exportFiles(agent, { savedRevisionsWhenFilesUnavailable: true })] as const
         )),
       );
       for (const agent of agentRows) {
@@ -6288,10 +6289,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               variables: null,
               triggers: [],
             };
+            // `requester: null` below is safe: the import routes refuse support sessions, and
+            // "agent_safe" mode, which a catalog team uses, allows nobody a webhook trigger.
             const routineActor = {
               agentId: actorAgentId ?? null,
               agentCompanyId: actorAgentCompanyId ?? undefined,
               userId: actorUserId ?? null,
+              requester: null,
             };
             const routineFields = {
               title: manifestIssue.title,

@@ -2116,12 +2116,14 @@ impl AcpxProviderSession {
         identity: AcpxProviderSessionIdentity,
         script: &Path,
         turn_id: &str,
+        ready_events: usize,
     ) -> Self {
         config.transport.command = PathBuf::from("/bin/sh");
         config.transport.args = vec![script.to_string_lossy().into_owned()];
         config.transport.verified_launch = None;
-        let transport =
+        let mut transport =
             AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent).unwrap();
+        transport.buffer_events_for_test(ready_events).unwrap();
         let mut state = AcpxProviderState::new(&config.run_id).unwrap();
         state.begin_turn(turn_id).unwrap();
         let mut tool_bridge = ProviderToolBridge::default();

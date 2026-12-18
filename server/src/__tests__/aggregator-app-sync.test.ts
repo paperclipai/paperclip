@@ -10,6 +10,7 @@ import { secretService } from "../services/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 
 const track = vi.fn();
 vi.mock("../telemetry.js", () => ({
@@ -173,5 +174,78 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     }
     viewingUser = f.actor.actorId;
     await request(app).get(`/api/tool-connections/${f.connection.id}/aggregator/apps`).expect(200).expect("Cache-Control", "private, no-store");
+  });
+
+  it("computes credential key once, reuses sync row, and bounds tool_catalog_entries lookup in listAggregatorApps", async () => {
+    const f = await fixture("executor");
+    const secret = await secretService(db).create(
+      f.company.id,
+      { name: "Executor bearer", provider: "local_encrypted", value: "exec-secret" },
+      { userId: f.actor.actorId },
+    );
+    await db
+      .update(toolConnections)
+      .set({
+        authKind: "api_key",
+        credentialSecretRefs: [{ secretId: secret.id, configPath: "credentials.authorization", versionSelector: "latest" }],
+      })
+      .where(eq(toolConnections.id, f.connection.id));
+    await db.insert(toolCatalogEntries).values([
+      // Three duplicate rows with a Composio discovery tool_name on an Executor gateway
+      // must not crowd out Executor's own `integrations` tool_name under `.limit(3)`.
+      {
+        companyId: f.company.id,
+        connectionId: f.connection.id,
+        name: "dup_composio_1",
+        toolName: "COMPOSIO_MANAGE_CONNECTIONS",
+        versionHash: "v1",
+        status: "active" as const,
+        riskLevel: "read" as const,
+      },
+      {
+        companyId: f.company.id,
+        connectionId: f.connection.id,
+        name: "dup_composio_2",
+        toolName: "COMPOSIO_MANAGE_CONNECTIONS",
+        versionHash: "v1",
+        status: "active" as const,
+        riskLevel: "read" as const,
+      },
+      {
+        companyId: f.company.id,
+        connectionId: f.connection.id,
+        name: "dup_composio_3",
+        toolName: "COMPOSIO_MANAGE_CONNECTIONS",
+        versionHash: "v1",
+        status: "active" as const,
+        riskLevel: "read" as const,
+      },
+      ...Array.from({ length: 200 }, (_, idx) => ({
+        companyId: f.company.id,
+        connectionId: f.connection.id,
+        name: `extra_tool_${idx}`,
+        toolName: `extra_tool_${idx}`,
+        versionHash: "v1",
+        status: "active" as const,
+        riskLevel: "read" as const,
+      })),
+    ]);
+    await sync(f);
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      f.access.listAggregatorApps(f.connection.id, f.actor),
+    );
+    expect(result.discovery.availability).toBe("available");
+    expect(result.apps[0]).toMatchObject({ provider: "executor", appSlug: "notion", status: "connected" });
+
+    const secretQueries = queries.filter((q) => q.query.includes('"company_secrets"'));
+    const syncQueries = queries.filter((q) => q.query.includes('"tool_connection_app_syncs"'));
+    const catalogQueries = queries.filter((q) => q.query.includes('"tool_catalog_entries"'));
+    expect(secretQueries).toHaveLength(1);
+    expect(syncQueries).toHaveLength(1);
+    expect(catalogQueries).toHaveLength(1);
+    expect(catalogQueries[0]!.query.toLowerCase()).toContain("distinct");
+    expect(catalogQueries[0]!.query.toLowerCase()).toContain("in (");
+    expect(catalogQueries[0]!.query.toLowerCase()).toContain("limit");
   });
 });

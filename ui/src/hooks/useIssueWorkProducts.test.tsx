@@ -33,7 +33,9 @@ let saved: IssueWorkProduct[];
 let requests: Array<{ path: string; signal: AbortSignal; resolve: (products: IssueWorkProduct[]) => void }>;
 let stallSaved: boolean;
 
-function Harness() { observed = useIssueWorkProducts(issueId); return null; }
+let providerRefreshEnabled = true;
+
+function Harness() { observed = useIssueWorkProducts(issueId, { enableProviderRefresh: providerRefreshEnabled }); return null; }
 async function render() {
   await act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>));
 }
@@ -55,6 +57,7 @@ beforeEach(() => {
   saved = [product("pr")];
   requests = [];
   stallSaved = false;
+  providerRefreshEnabled = true;
   // Keep the real API client, including GET coalescing and abort handling.
   vi.stubGlobal("fetch", vi.fn((path: string, init: RequestInit) => {
     if (!stallSaved && !path.includes("refreshPullRequests=true")) return Promise.resolve(response(saved));
@@ -102,7 +105,7 @@ it("keeps a changed review request when an older provider response arrives last"
 
 it("starts a fresh stored read when a live update invalidates an in-flight read", async () => {
   const old = product("old", { type: "artifact" });
-  client.setQueryData(queryKeys.issues.workProducts(issueId), [old]);
+  client.setQueryData(queryKeys.issues.workProducts(issueId), [old], { updatedAt: 0 });
   stallSaved = true;
   await render();
   await waitFor(() => expect(requests).toHaveLength(1));
@@ -114,6 +117,21 @@ it("starts a fresh stored read when a live update invalidates an in-flight read"
   await waitFor(() => expect(observed.data?.map((row) => row.id)).toEqual(["old", "new"]));
   await act(async () => requests[0].resolve([old]));
   expect(observed.data?.map((row) => row.id)).toEqual(["old", "new"]);
+});
+
+it("skips redundant stored refetch when fresh work products are already seeded and defers PR refresh until enabled", async () => {
+  const pr = product("pr-seeded");
+  client.setQueryData(queryKeys.issues.workProducts(issueId), [pr]);
+  stallSaved = true;
+  providerRefreshEnabled = false;
+  await render();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  expect(observed.data?.map((row) => row.id)).toEqual(["pr-seeded"]);
+  expect(requests).toHaveLength(0);
+  providerRefreshEnabled = true;
+  await render();
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].path).toContain("refreshPullRequests=true");
 });
 
 it("does not show an old task's provider response after navigating", async () => {

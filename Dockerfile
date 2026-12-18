@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.20
-FROM node:24-trixie-slim AS base
+FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS base
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini lsof procps \
+  && apt-get install -y --no-install-recommends ca-certificates gosu curl git wget ripgrep python3 tini lsof procps \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable
 
@@ -17,18 +17,37 @@ ARG TARGETARCH
 WORKDIR /out
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) digest=720cbbccbfc03d8b55df72afc19e5a72e31b0f65934700aa6fa38074d4ad7bf7 ;; \
-      arm64) digest=e900b0e6e25023a1e504b2c237ce2a32ea0535e006f8c1a1097a490886493b6c ;; \
+      amd64) digest=260dac5f494b7cac5f15afcf52231295e225d7d4200d3cee5af8ba53bc6ccf60 ;; \
+      arm64) digest=1b73d75f98f3cbc86783b6a8354e1c1935946b025703311cf3dee2ba473b0c14 ;; \
       *) echo "Unsupported Tailscale architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
-      "https://pkgs.tailscale.com/stable/tailscale_1.104.5_${TARGETARCH}.tgz" -o tailscale.tgz; \
+      "https://pkgs.tailscale.com/stable/tailscale_1.106.5_${TARGETARCH}.tgz" -o tailscale.tgz; \
     printf '%s  tailscale.tgz\n' "$digest" > tailscale.sha256; \
     sha256sum -c tailscale.sha256; \
     tar -xzf tailscale.tgz --strip-components=1; \
     gosu node /out/tailscale version; \
     gosu node /out/tailscaled --version
 COPY docker/tailscale.LICENSE /out/LICENSE
+
+# GitHub CLI from its upstream release, pinned by version and checksum.
+# Debian's package lags upstream by many releases and its security fixes.
+FROM base AS gh-client
+ARG TARGETARCH
+WORKDIR /out
+RUN set -eu; \
+    version=2.107.0; \
+    case "$TARGETARCH" in \
+      amd64) digest=3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270 ;; \
+      arm64) digest=2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f ;; \
+      *) echo "Unsupported GitHub CLI architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
+      "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_${TARGETARCH}.tar.gz" -o gh.tgz; \
+    printf '%s  gh.tgz\n' "$digest" > gh.sha256; \
+    sha256sum -c gh.sha256; \
+    tar -xzf gh.tgz --strip-components=1; \
+    gosu node /out/bin/gh --version
 
 FROM base AS runner-lockfile
 WORKDIR /runner-lockfile
@@ -89,6 +108,22 @@ COPY server/src/services/copilot-connection-probe.ts server/src/services/
 # CI owns repository lock updates. Resolve manifest changes in the image's
 # private build tree, then install from that exact generated lock.
 RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm install --frozen-lockfile
+
+# The production image ships runtime dependencies only. This stage reinstalls
+# the workspace with `--prod` from the same lockfile, offline from the store
+# the full install above filled, so every runtime package resolves to exactly
+# the version the build used. Build and test tooling (Storybook, Vite, Vitest,
+# TypeScript, ...) stays in the `build` stage. pnpm cannot prune a workspace
+# install in place, so the full install's node_modules trees go first.
+FROM deps AS prod-deps
+RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
+  && pnpm install --frozen-lockfile --prod --offline --filter '!@paperclipai/ui'
+# Each workspace package's own node_modules (its links into the root store and
+# its .bin shims) comes from this install too, so no link in the production
+# image points at a dev-only package that is not there.
+RUN mkdir /package-modules \
+  && find . -path ./node_modules -prune -o -name node_modules -type d -prune -print \
+    | while read -r dir; do mkdir -p "/package-modules/${dir%/node_modules}" && cp -a "$dir" "/package-modules/$dir"; done
 
 # Runner image (`--target runner-artifacts`).
 #
@@ -342,6 +377,9 @@ RUN PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build
 RUN test -f server/dist/index.js || (echo "ERROR: server build output missing" && exit 1)
 RUN pnpm --filter @paperclipai/server build:runtime \
   && test -f server/dist-runtime/index.mjs || (echo "ERROR: server runtime bundle missing" && exit 1)
+# Drop non-runtime test suites, documentation, maps, and Rust sources so the
+# per-commit /app layer stays small and fast to pull on deploy.
+RUN rm -rf tests doc docs maps packages/paperclip-runner/runner
 
 # Remote OpenCode and ACPX runs require a controller-owned provider pack to
 # verify the sandbox installation or stage matching assets. Ship it in the
@@ -353,28 +391,42 @@ FROM base AS runner-provider-pack
 # Never invent a source revision to make an unqualified pack look verified.
 # The pack is ~2.5 GB of provider binaries that change only when a provider
 # version does, next to small files that change on every commit (the manifest
-# carries the source revision). Move the large files to their own tree so
-# production can copy them as a layer that stays identical between commits.
-# Normalized mtimes keep that layer's bytes identical when this stage reruns.
+# carries the source revision). Move both the large pack files and their
+# corresponding stable transport archives (.tar.zst for non-dist/ files) to
+# their own trees so production can copy them as linked layers that stay
+# identical between commits. Normalized mtimes keep those layers' bytes
+# identical when this stage reruns.
 RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
-  mkdir -p /provider-pack /provider-pack-large /provider-pack-transport \
+  mkdir -p /provider-pack /provider-pack-large /provider-pack-archives-stable/provider-pack.archives /provider-pack-transport \
   && if [ -f /runner-artifacts/provider-pack/provider-pack.json ]; then \
     cp -a /runner-artifacts/provider-pack/. /provider-pack/ \
       && cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json /provider-pack-transport/; \
   else \
     echo "Skipping remote provider pack: supply a full PAPERCLIP_BUILD_COMMIT to enable remote OpenCode/ACPX execution"; \
   fi \
+  && if [ -f /provider-pack-transport/provider-pack.archive.json ]; then \
+    node -e 'for (const [index, file] of require("/provider-pack-transport/provider-pack.archive.json").files.entries()) if (!file.path.startsWith("dist/")) console.log(index)' > /tmp/stable-archives \
+      && while read -r index; do mv "/provider-pack-transport/provider-pack.archives/$index.tar.zst" /provider-pack-archives-stable/provider-pack.archives/; done < /tmp/stable-archives \
+      && rm /tmp/stable-archives; \
+  fi \
   && cd /provider-pack \
   && find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; \
-  && find /provider-pack-large -exec touch -h -d @0 {} +
+  && find /provider-pack-large -exec touch -h -d @0 {} + \
+  && find /provider-pack-archives-stable -exec touch -h -d @0 {} +
 
-# Soatrix ships the audited Sentry optional peer in both Docker variants.
-# The SDK is still loaded only when a backend DSN is configured. Keep the
-# existing cloud build argument for additional audited optional peers, but
-# always include @sentry/node. The exact direct version comes solely from
-# server/package.json; the isolated pnpm install keeps the upstream peer
-# contract and avoids changing the application/Runner workspace lockfile.
-# As in upstream's isolated cloud install, transitive resolution is not frozen.
+# Soatrix ships the audited Sentry optional peer in both Docker variants
+# (upstream installs it in the hosted `cloud` variant only). The SDK is still
+# loaded only when a backend DSN is configured. CLOUD_BUNDLED_SERVER_DEPS can
+# name additional optional peers, but @sentry/node is always included.
+#
+# The stage reads each package's exact version from the `peerDependencies`
+# block of `server/package.json` and fails the build when the argument is
+# empty, when no exact version is declared, or when the package is not an
+# optional peer. The install sits in its own directory outside the pnpm
+# workspace (`--ignore-workspace`) and writes no lock file, so it does not
+# change the application/Runner workspace lockfile; as in the `cloud-plugins`
+# stage, transitive resolution is not frozen. The production-app-verify stage
+# asserts the installed direct version after every build.
 FROM base AS cloud-server-deps
 # Use only manifests so unrelated application edits do not invalidate this install.
 COPY package.json .npmrc /app/
@@ -393,31 +445,71 @@ RUN set -eu; \
   done; \
   test -n "$specifiers" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS names no package" >&2; exit 1; }; \
   pnpm add --ignore-workspace --no-lockfile --config.virtual-store-dir=node_modules/.cloud-server-deps-store $specifiers; \
-  test ! -e node_modules/.pnpm || { echo "ERROR: the isolated install created node_modules/.pnpm" >&2; exit 1; }
+  test ! -e node_modules/.pnpm || { echo "ERROR: the isolated install created node_modules/.pnpm" >&2; exit 1; }; \
+  find /app/.cloud-server-deps/node_modules -exec touch -h -d @0 {} +
 # The store must not be named .pnpm. This tree is copied to
 # /app/server/node_modules, and the Runner reads a server/node_modules/.pnpm as
 # a self-rooted pnpm deployment: it then admits ACPX provider packages (Claude,
 # Codex, Grok) only from server/node_modules and refuses every session.open,
 # because those packages live in the workspace store at /app/node_modules.
 
+FROM base AS production-app-verify
+ARG USER_UID=1000
+ARG USER_GID=1000
+WORKDIR /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+# Same isolated Sentry install as production (see cloud-server-deps). NODE_PATH
+# alone would not satisfy ESM imports from the bundled server.
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+# Keep the Runner's ACPX provider root on the workspace store (see cloud-server-deps).
+RUN test ! -e /app/server/node_modules/.pnpm && test -d /app/node_modules/.pnpm \
+  || { echo "ERROR: /app/server/node_modules/.pnpm would make the Runner refuse ACPX providers from the workspace store" >&2; exit 1; }
+# Check the image's real runtime resolution, as an unrelated unprivileged
+# UID (managed deployments may remap the node user). Do not initialise the SDK
+# or send any telemetry during image builds.
+RUN cd /app/server/dist-runtime \
+  && gosu 65534:65534 node --input-type=module -e 'import assert from "node:assert/strict"; import { createRequire } from "node:module"; import { dirname, join } from "node:path"; import { existsSync, readFileSync } from "node:fs"; const require = createRequire("file:///app/server/dist-runtime/index.mjs"); const expected = require("../package.json").peerDependencies["@sentry/node"]; assert.ok(expected); let dir = dirname(require.resolve("@sentry/node")); for (;;) { const candidate = join(dir, "package.json"); if (existsSync(candidate)) { const pkg = JSON.parse(readFileSync(candidate, "utf8")); if (pkg.name === "@sentry/node") { assert.equal(pkg.version, expected); break; } } const parent = dirname(dir); assert.notEqual(parent, dir, "Sentry package manifest not found"); dir = parent; } const sdk = await import("@sentry/node"); assert.equal(typeof sdk.init, "function"); assert.equal(typeof sdk.captureException, "function"); console.log("Audited production Sentry SDK:", expected);'
+RUN node --input-type=module -e 'const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader();'
+RUN cd /app && sh -c "$(node -p 'require("/app/package.json").scripts.paperclipai') --version"
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi
+
+FROM base AS macos-runner-runtime-install
+WORKDIR /app
+ARG PAPERCLIP_BUILD_COMMIT=""
+ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
+RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
+  --mount=type=bind,source=scripts/macos-runner-runtime.mjs,target=/app/scripts/macos-runner-runtime.mjs \
+  --mount=type=bind,source=packages/paperclip-runner/package.json,target=/app/packages/paperclip-runner/package.json \
+  --mount=type=bind,source=packages/paperclip-runner/src/live/runner-binary.ts,target=/app/packages/paperclip-runner/src/live/runner-binary.ts \
+  mkdir -p /opt/paperclip-runner/remote-runtimes \
+  && node /app/scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
+  && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
+  && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
+
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
 # Refreshes the tool layer below when it changes (CI stamps an ISO week, so
-# the @latest CLI tools advance weekly). Without it the cached layer would
-# freeze the tools until an unrelated cache bust.
+# the @latest CLI tools and Debian security updates advance weekly). Without
+# it the cached layer would freeze them until an unrelated cache bust.
 ARG CLI_TOOLS_CACHE_EPOCH=""
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
 # the app copy changes on every commit — ordered the other way around, this
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
-# Database backups use pg_dump. Without it, every backup copies all rows through
-# the server process. pg_dump refuses a database newer than itself, and Debian
-# ships an older release, so the client comes from the PostgreSQL repository.
+# Soatrix: database backups use pg_dump. Without it, every backup copies all
+# rows through the server process. pg_dump refuses a database newer than
+# itself, and Debian ships an older release, so the client comes from the
+# PostgreSQL repository.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
   && apt-get update \
+  && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends openssh-client jq postgresql-common \
   && . /etc/os-release \
   && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
@@ -431,42 +523,32 @@ RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
 COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
 COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE
 RUN gosu node tailscale version && gosu node tailscaled --version
+COPY --from=gh-client /out/bin/gh /usr/local/bin/gh
+COPY --from=gh-client /out/LICENSE /usr/local/share/licenses/gh/LICENSE
+RUN gosu node gh --version
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Installed dependencies are ~2.9 GB of /app and change only with the lockfile.
-# Copied from the deps stage as their own linked layer so a commit that leaves
-# the lockfile alone neither re-copies 2.9 GB onto the parent layer nor pushes
-# or pulls them again. The build stage writes nothing under the root
+# Installed runtime dependencies change only with the lockfile. They are
+# copied from the prod-deps stage as their own linked layer so a commit that
+# leaves the lockfile alone neither re-copies them onto the parent layer nor
+# pushes or pulls them again. The build stage writes nothing under the root
 # node_modules, so the rest of /app is copied without it.
-COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
-COPY --chown=node:node --exclude=node_modules --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
 
-# Both variants inherit this isolated install. NODE_PATH alone would not
-# satisfy ESM imports from the bundled server.
-COPY --chown=node:node --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
-# Keep the Runner's ACPX provider root on the workspace store (see cloud-server-deps).
-RUN test ! -e /app/server/node_modules/.pnpm && test -d /app/node_modules/.pnpm \
-  || { echo "ERROR: /app/server/node_modules/.pnpm would make the Runner refuse ACPX providers from the workspace store" >&2; exit 1; }
-# Check the image's real runtime resolution, as an unrelated unprivileged
-# UID (managed deployments may remap the node user). Do not initialise the SDK
-# or send any telemetry during image builds.
-RUN cd /app/server/dist-runtime \
-  && gosu 65534:65534 node --input-type=module -e 'import assert from "node:assert/strict"; import { createRequire } from "node:module"; import { dirname, join } from "node:path"; import { existsSync, readFileSync } from "node:fs"; const require = createRequire("file:///app/server/dist-runtime/index.mjs"); const expected = require("../package.json").peerDependencies["@sentry/node"]; assert.ok(expected); let dir = dirname(require.resolve("@sentry/node")); for (;;) { const candidate = join(dir, "package.json"); if (existsSync(candidate)) { const pkg = JSON.parse(readFileSync(candidate, "utf8")); if (pkg.name === "@sentry/node") { assert.equal(pkg.version, expected); break; } } const parent = dirname(dir); assert.notEqual(parent, dir, "Sentry package manifest not found"); dir = parent; } const sdk = await import("@sentry/node"); assert.equal(typeof sdk.init, "function"); assert.equal(typeof sdk.captureException, "function"); console.log("Audited production Sentry SDK:", expected);'
-
-# Large provider binaries first, linked so the layer does not depend on the
-# per-commit /app layer above; then the small per-commit remainder of the pack.
+# Provider-pack binaries, transport archives, and readability check sit BEFORE
+# the per-commit /app copy so every layer below /app stays small (~373 MB
+# instead of ~2.46 GB). Docker's overlay2 graphdriver keys pulled layers by
+# chainID (parent chain + diffID), so placing ~2.08 GB of unchanged
+# provider-pack layers after /app forced every `docker pull` (both the CI PID 1
+# probe and staging/production deploys) to re-download and re-extract them and
+# forced BuildKit to materialize the 2.18 GB runner-provider-pack stage on
+# every commit.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/
 COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
-COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
-ARG PAPERCLIP_BUILD_COMMIT=""
-ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
-RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
-  mkdir -p /opt/paperclip-runner/remote-runtimes \
-  && node scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
-  && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
-  && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
+COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 # Managed deployments can remap node's UID at startup. This immutable pack
 # contains public code and integrity metadata, never credentials; it must remain
 # readable afterward. The Runner build grants a+rX, and every copy up to this
@@ -477,11 +559,15 @@ RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
   fi
 ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
 
-# Declare per-build metadata after the stable RUN layers. Docker includes
-# in-scope ARG values in a RUN's environment even when its command does not
-# mention them; declaring these earlier invalidates the weekly tool cache.
-# The build stage still receives the commit before writing dist/build-info.json.
-# Empty for local builds, preserving the server's normal version fallbacks.
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+# Soatrix: both variants inherit the isolated Sentry install that
+# production-app-verify checked (see cloud-server-deps).
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+COPY --link --chown=0:0 --from=macos-runner-runtime-install /opt/paperclip-runner/remote-runtimes /opt/paperclip-runner/remote-runtimes
+
+ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_BUILD_VERSION=""
 ENV NODE_ENV=production \
   HOME=/paperclip \
@@ -542,7 +628,13 @@ RUN set -eu; \
     pnpm -C "$dir" install --ignore-workspace --no-lockfile; \
     pnpm -C "$dir" build; \
     test -f "$dir/dist/manifest.js" || { echo "ERROR: $dir is missing dist/manifest.js after build" >&2; exit 1; }; \
-  done
+  done; \
+  find /app/packages/plugins/sandbox-providers -exec touch -h -d @0 {} +
 
 FROM production AS cloud
-COPY --chown=node:node --from=cloud-plugins /app/packages/plugins/sandbox-providers /app/packages/plugins/sandbox-providers
+ARG USER_UID=1000
+ARG USER_GID=1000
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-plugins /app/packages/plugins/sandbox-providers /app/packages/plugins/sandbox-providers
+# The isolated Sentry install (cloud-server-deps) is inherited from production.
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi

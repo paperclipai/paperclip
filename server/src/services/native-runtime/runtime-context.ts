@@ -1,6 +1,18 @@
 import { skillExecutionContent } from "../skill-execution-content.js";
 import { withRuntimeAssetUse, removeRuntimeAssetTree } from "./runtime-asset-retention.js";
-import { cachedSkillAsset, rememberSkillAsset } from "./skill-asset-cache.js";
+import {
+  cachedSkillAsset,
+  dirStatSignature,
+  fileStatSignature,
+  forgetPublishedAsset,
+  rememberPublishedAsset,
+  rememberSkillAsset,
+  verifyAndCaptureManifestSignature,
+  verifyAndCaptureTreeSnapshot,
+  verifyCachedPublishedAsset,
+  type TreeSnapshot,
+  type TreeSnapshotEntry,
+} from "./skill-asset-cache.js";
 import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
@@ -9,6 +21,7 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
 import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { and, desc, eq } from "drizzle-orm";
@@ -38,8 +51,38 @@ import { rehydratePreservedRuntimeSkill } from "./runtime-skill-preservation.js"
 
 const MAX_ASSET_FILES = 10_000;
 const MAX_ASSET_BYTES = 64 * 1024 * 1024;
+const MAX_ASSET_IO_CONCURRENCY = 16;
 type RuntimeAgent = { id: string; companyId: string; name: string; adapterType?: string | null; adapterConfig: unknown };
 type AssetFile = { path: string; content: Buffer; mode: number };
+type MaterializedAssetResult = {
+  bundle: NativeRuntimeAssetReference;
+  manifest: FileManifestEntry[];
+  bundleSnapshot: TreeSnapshot | null;
+  manifestSignature: string | null;
+};
+
+const inflightSkillAssets = new Map<string, Promise<NativeRuntimeAssetReference>>();
+
+function createConcurrencyLimiter(limit: number) {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async function withSlot<T>(action: () => Promise<T>): Promise<T> {
+    if (active >= limit) {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    } else {
+      active++;
+    }
+    try {
+      return await action();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+const withAssetIoSlot = createConcurrencyLimiter(MAX_ASSET_IO_CONCURRENCY);
 
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const safeRelativePath = (value: string, label: string) => {
@@ -50,86 +93,201 @@ const safeRelativePath = (value: string, label: string) => {
   return normalized;
 };
 
-async function collectDirectoryFiles(sourceRoot: string): Promise<AssetFile[]> {
+async function collectDirectoryFilesWithSnapshot(
+  sourceRoot: string,
+): Promise<{ files: AssetFile[]; sourceSnapshot: TreeSnapshot | null }> {
   const root = path.resolve(sourceRoot);
-  const rootStat = await fs.lstat(root).catch(() => null);
-  if (!rootStat?.isDirectory() || rootStat.isSymbolicLink()) throw new Error(`runtime context source is not a safe directory: ${root}`);
-  const files: AssetFile[] = [];
-  let totalBytes = 0;
-  async function visit(relativeDirectory: string): Promise<void> {
-    const entries = await fs.readdir(relativeDirectory ? path.join(root, relativeDirectory) : root, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const relativePath = safeRelativePath(relativeDirectory ? `${relativeDirectory}/${entry.name}` : entry.name, "runtime context path");
-      const absolutePath = path.join(root, relativePath);
-      const stat = await fs.lstat(absolutePath);
-      if (stat.isSymbolicLink()) throw new Error(`runtime context bundles do not permit symlinks: ${relativePath}`);
-      if (stat.isDirectory()) { await visit(relativePath); continue; }
-      if (!stat.isFile()) throw new Error(`runtime context bundle contains an unsupported file: ${relativePath}`);
-      const content = await fs.readFile(absolutePath);
-      totalBytes += content.byteLength;
-      if (files.length + 1 > MAX_ASSET_FILES || totalBytes > MAX_ASSET_BYTES) throw new Error("runtime context bundle exceeds its bound");
-      files.push({ path: relativePath, content, mode: stat.mode & 0o555 });
-    }
+  const rootStat = await fs.lstat(root, { bigint: true }).catch(() => null);
+  if (!rootStat?.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new Error(`runtime context source is not a safe directory: ${root}`);
   }
+  const files: AssetFile[] = [];
+  const snapshotDirs: TreeSnapshotEntry[] = [];
+  const snapshotFiles: TreeSnapshotEntry[] = [];
+  let totalBytes = 0;
+  let fileCount = 0;
+  let snapshotStable = true;
+
+  async function visit(relativeDirectory: string): Promise<void> {
+    const currentDir = relativeDirectory ? path.join(root, relativeDirectory) : root;
+    const { beforeStat, entries, afterStat } = await withAssetIoSlot(async () => {
+      const before = await fs.lstat(currentDir, { bigint: true });
+      if (before.isSymbolicLink()) {
+        throw new Error(`runtime context bundles do not permit symlinks: ${relativeDirectory || "."}`);
+      }
+      if (!before.isDirectory()) {
+        throw new Error(`runtime context source is not a safe directory: ${currentDir}`);
+      }
+      const listed = await fs.readdir(currentDir, { withFileTypes: true });
+      const after = await fs.lstat(currentDir, { bigint: true });
+      return { beforeStat: before, entries: listed, afterStat: after };
+    });
+    if (dirStatSignature(beforeStat) !== dirStatSignature(afterStat)) {
+      snapshotStable = false;
+    }
+    snapshotDirs.push({ path: relativeDirectory, signature: dirStatSignature(beforeStat) });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    await Promise.all(entries.map(async (entry) => {
+      const relativePath = safeRelativePath(
+        relativeDirectory ? `${relativeDirectory}/${entry.name}` : entry.name,
+        "runtime context path",
+      );
+      if (entry.isSymbolicLink()) {
+        throw new Error(`runtime context bundles do not permit symlinks: ${relativePath}`);
+      }
+      if (entry.isDirectory()) {
+        await visit(relativePath);
+        return;
+      }
+      if (!entry.isFile()) {
+        throw new Error(`runtime context bundle contains an unsupported file: ${relativePath}`);
+      }
+      const absolutePath = path.join(root, relativePath);
+      const collected = await withAssetIoSlot(async () => {
+        const handle = await fs.open(absolutePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ELOOP") {
+            throw new Error(`runtime context bundles do not permit symlinks: ${relativePath}`);
+          }
+          throw error;
+        });
+        try {
+          const before = await handle.stat({ bigint: true });
+          if (before.isSymbolicLink()) {
+            throw new Error(`runtime context bundles do not permit symlinks: ${relativePath}`);
+          }
+          if (!before.isFile()) {
+            throw new Error(`runtime context bundle contains an unsupported file: ${relativePath}`);
+          }
+          fileCount += 1;
+          totalBytes += Number(before.size);
+          if (fileCount > MAX_ASSET_FILES || totalBytes > MAX_ASSET_BYTES) {
+            throw new Error("runtime context bundle exceeds its bound");
+          }
+          const content = await handle.readFile();
+          const after = await handle.stat({ bigint: true });
+          const stable = fileStatSignature(before) === fileStatSignature(after) && content.byteLength === Number(before.size);
+          if (content.byteLength !== Number(before.size)) {
+            totalBytes += content.byteLength - Number(before.size);
+            if (totalBytes > MAX_ASSET_BYTES) {
+              throw new Error("runtime context bundle exceeds its bound");
+            }
+          }
+          return {
+            file: { path: relativePath, content, mode: Number(before.mode & 0o555n) },
+            signature: fileStatSignature(before),
+            stable,
+          };
+        } finally {
+          await handle.close();
+        }
+      });
+      if (!collected.stable) snapshotStable = false;
+      files.push(collected.file);
+      snapshotFiles.push({ path: relativePath, signature: collected.signature });
+    }));
+  }
+
   await visit("");
   if (!files.length) throw new Error(`runtime context source is empty: ${root}`);
-  return files;
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  snapshotDirs.sort((a, b) => a.path.localeCompare(b.path));
+  snapshotFiles.sort((a, b) => a.path.localeCompare(b.path));
+  return {
+    files,
+    sourceSnapshot: snapshotStable ? { directories: snapshotDirs, files: snapshotFiles } : null,
+  };
 }
 
 async function makeDirectoriesReadOnly(directory: string): Promise<void> {
-  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-    if (entry.isDirectory()) await makeDirectoriesReadOnly(path.join(directory, entry.name));
-  }
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  await Promise.all(
+    entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => makeDirectoriesReadOnly(path.join(directory, entry.name))),
+  );
   await fs.chmod(directory, 0o555);
 }
 
 async function verifyMaterializedAsset(
   rootPath: string,
-  manifestFiles: Array<{ path: string; sha256: string; mode: number; size: number }>,
-): Promise<void> {
-  const expected = manifestFiles.map(file => ({ ...file, executable: Boolean(file.mode & 0o111) }));
-  if (!await measureRunPhase("runtime_context.asset_read", () => verifyFileManifest(rootPath, expected))) {
+  expected: readonly FileManifestEntry[],
+): Promise<TreeSnapshot> {
+  const snapshot = await measureRunPhase("runtime_context.asset_read", () => verifyAndCaptureTreeSnapshot(rootPath, expected));
+  if (!snapshot) {
     throw new Error("runtime context asset digest mismatch");
   }
+  return snapshot;
 }
 
-export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntimeAssetReference> {
-  const { sorted, manifestFiles, totalBytes, assetDigest, manifestText, manifestDigest } = await measureRunPhase("runtime_context.asset_manifest", () => {
+async function materializeAssetInternal(files: AssetFile[]): Promise<MaterializedAssetResult> {
+  const { sorted, manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest } = await measureRunPhase("runtime_context.asset_manifest", () => {
     const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
     const manifestFiles = sorted.map((file) => ({ path: safeRelativePath(file.path, "runtime context path"), sha256: sha256(file.content), mode: file.mode & 0o555, size: file.content.byteLength }));
+    const expectedManifest: FileManifestEntry[] = manifestFiles.map((file) => ({ ...file, executable: Boolean(file.mode & 0o111) }));
     const totalBytes = manifestFiles.reduce((sum, file) => sum + file.size, 0);
     if (!manifestFiles.length || manifestFiles.length > MAX_ASSET_FILES || totalBytes > MAX_ASSET_BYTES) throw new Error("runtime context bundle is empty or exceeds its bound");
     const assetDigest = sha256(JSON.stringify(manifestFiles));
     const manifestText = `${JSON.stringify({ schema: "paperclip.runtime-asset-manifest.v1", digest: assetDigest, fileCount: manifestFiles.length, totalBytes, files: manifestFiles })}\n`;
     const manifestDigest = sha256(manifestText);
-    return { sorted, manifestFiles, totalBytes, assetDigest, manifestText, manifestDigest };
+    return { sorted, manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest };
   });
-  return withRuntimeAssetUse(assetDigest, async function publishOrReuse(locked): Promise<NativeRuntimeAssetReference> {
+  const result = await withRuntimeAssetUse(assetDigest, async function publishOrReuse(locked): Promise<MaterializedAssetResult> {
+    const cached = await verifyCachedPublishedAsset(assetDigest, manifestDigest);
+    if (cached) {
+      return {
+        bundle: cached.bundle,
+        manifest: expectedManifest,
+        bundleSnapshot: cached.bundleSnapshot,
+        manifestSignature: cached.manifestSignature,
+      };
+    }
     const assetsRoot = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
     const rootPath = path.join(assetsRoot, "bundles", assetDigest);
     const manifestPath = path.join(assetsRoot, "manifests", `${assetDigest}.json`);
-    const existing = await measureRunPhase("runtime_context.asset_cache", () => fs.readFile(manifestPath, "utf8").catch(() => null));
-    const rootExists = (await fs.stat(rootPath).catch(() => null))?.isDirectory();
-    if (existing !== null && rootExists && sha256(existing) === manifestDigest
-      && await verifyFileManifest(rootPath, manifestFiles.map(file => ({ ...file, executable: Boolean(file.mode & 0o111) })))) {
-      return { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest: assetDigest, manifestDigest, rootPath, fileCount: manifestFiles.length, totalBytes };
+    const [existingManifestSignature, rootStat] = await Promise.all([
+      measureRunPhase("runtime_context.asset_cache", () => verifyAndCaptureManifestSignature(manifestPath, manifestDigest)),
+      fs.stat(rootPath).catch(() => null),
+    ]);
+    const rootExists = rootStat?.isDirectory();
+    if (existingManifestSignature !== null && rootExists) {
+      const bundleSnapshot = await verifyAndCaptureTreeSnapshot(rootPath, expectedManifest);
+      if (bundleSnapshot) {
+        const bundle: NativeRuntimeAssetReference = {
+          schema: NATIVE_RUNTIME_ASSET_SCHEMA,
+          digest: assetDigest,
+          manifestDigest,
+          rootPath,
+          fileCount: manifestFiles.length,
+          totalBytes,
+        };
+        return { bundle, manifest: expectedManifest, bundleSnapshot, manifestSignature: null };
+      }
     }
     if (!locked) return withRuntimeAssetUse(assetDigest, publishOrReuse, true);
+    forgetPublishedAsset(assetDigest, manifestDigest);
     // The caller supplied the exact authoritative bytes for this digest. A missing
     // or damaged disposable copy can be rebuilt under the publication/GC lock.
     if (rootExists) await removeRuntimeAssetTree(rootPath);
     await fs.rm(manifestPath, { force: true });
+    let bundleSnapshot: TreeSnapshot | null = null;
     await measureRunPhase("runtime_context.asset_materialize", async () => {
       const stagingRoot = path.join(assetsRoot, ".staging", randomUUID());
       await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
       try {
+        const parentDirs = new Set<string>();
         for (const file of sorted) {
-          const target = path.join(stagingRoot, file.path);
-          await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-          await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
-          await fs.chmod(target, file.mode & 0o555);
+          const dir = path.dirname(path.join(stagingRoot, file.path));
+          if (dir !== stagingRoot) parentDirs.add(dir);
         }
+        await Promise.all([...parentDirs].map((dir) => fs.mkdir(dir, { recursive: true, mode: 0o700 })));
+        await Promise.all(sorted.map((file) =>
+          withAssetIoSlot(async () => {
+            const target = path.join(stagingRoot, file.path);
+            await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
+            await fs.chmod(target, file.mode & 0o555);
+          }),
+        ));
         await fs.mkdir(path.dirname(rootPath), { recursive: true, mode: 0o700 });
         let publishedRoot = false;
         await fs.rename(stagingRoot, rootPath).then(() => {
@@ -153,14 +311,35 @@ export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntim
           if (error.code !== "EEXIST") throw error;
           if (sha256(await measureRunPhase("runtime_context.asset_cache", () => fs.readFile(manifestPath, "utf8"))) !== manifestDigest) throw new Error(`runtime context manifest race mismatch: ${assetDigest}`);
         });
-        await measureRunPhase("runtime_context.asset_verify", () => verifyMaterializedAsset(rootPath, manifestFiles), { fileCount: manifestFiles.length, bytes: totalBytes });
+        bundleSnapshot = await measureRunPhase("runtime_context.asset_verify", () => verifyMaterializedAsset(rootPath, expectedManifest), { fileCount: manifestFiles.length, bytes: totalBytes });
       } catch (error) {
         await fs.rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
         throw error;
       }
     }, { fileCount: manifestFiles.length, bytes: totalBytes });
-    return { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest: assetDigest, manifestDigest, rootPath, fileCount: manifestFiles.length, totalBytes };
+    const bundle: NativeRuntimeAssetReference = {
+      schema: NATIVE_RUNTIME_ASSET_SCHEMA,
+      digest: assetDigest,
+      manifestDigest,
+      rootPath,
+      fileCount: manifestFiles.length,
+      totalBytes,
+    };
+    return { bundle, manifest: expectedManifest, bundleSnapshot, manifestSignature: null };
   });
+  if (result.bundleSnapshot && !result.manifestSignature) {
+    const manifestPath = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "manifests", `${assetDigest}.json`);
+    const manifestSignature = await verifyAndCaptureManifestSignature(manifestPath, manifestDigest);
+    if (manifestSignature) {
+      rememberPublishedAsset(result.bundle, result.bundleSnapshot, manifestSignature);
+      return { ...result, manifestSignature };
+    }
+  }
+  return result;
+}
+
+export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntimeAssetReference> {
+  return (await materializeAssetInternal(files)).bundle;
 }
 
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
@@ -170,16 +349,19 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
     return { entryPath, bundle: await materializeAsset([{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }]) };
   }
-  const exported = await agentInstructionsService(db).exportFiles(agent, { rejectSymlinks: true });
-  if (agentInstructionsBundleMode(agent) === "managed") {
+  const isManaged = agentInstructionsBundleMode(agent) === "managed";
+  const [exported, current] = await Promise.all([
+    agentInstructionsService(db).exportFiles(agent, { rejectSymlinks: true }),
+    isManaged
+      ? agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id })
+      : Promise.resolve(null),
+  ]);
+  if (current) {
     // The database head remains authoritative when a saved revision could not
     // update its disk projection. Overlay the exact committed snapshot directly;
     // a repair followed by a separate export can race another pending commit.
-    const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
-    if (current) {
-      exported.entryFile = current.revision.entryFile;
-      exported.files[current.revision.entryFile] = current.content;
-    }
+    exported.entryFile = current.revision.entryFile;
+    exported.files[current.revision.entryFile] = current.content;
   }
   const entryPath = safeRelativePath(exported.entryFile, "instruction entry path");
   if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
@@ -188,15 +370,33 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
 }
 
 async function materializeSkillAsset(source: string) {
-    let bundle = await measureRunPhase("runtime_context.asset_verify", () => cachedSkillAsset(source));
-    if (!bundle) {
-      const files = await measureRunPhase("runtime_context.asset_read", () => collectDirectoryFiles(source));
-      bundle = await materializeAsset(files);
-      const manifest: FileManifestEntry[] = files.map(file => ({ path: file.path, size: file.content.length,
-        sha256: sha256(file.content), mode: file.mode & 0o555, executable: Boolean(file.mode & 0o111) }));
-      if (await verifyFileManifest(source, manifest)) rememberSkillAsset(source, manifest, bundle);
+  const cached = await measureRunPhase("runtime_context.asset_verify", () => cachedSkillAsset(source));
+  if (cached) return cached;
+  const inflightKey = `${resolvePaperclipInstanceRoot()}:${source}`;
+  const existing = inflightSkillAssets.get(inflightKey);
+  if (existing) return existing;
+  const pending = (async () => {
+    const collected = await measureRunPhase("runtime_context.asset_read", () => collectDirectoryFilesWithSnapshot(source));
+    const materialized = await materializeAssetInternal(collected.files);
+    if (collected.sourceSnapshot && materialized.bundleSnapshot && materialized.manifestSignature) {
+      rememberSkillAsset(source, materialized.manifest, materialized.bundle, {
+        source: collected.sourceSnapshot,
+        bundle: materialized.bundleSnapshot,
+        manifestSignature: materialized.manifestSignature,
+      });
+    } else if (await verifyFileManifest(source, materialized.manifest)) {
+      rememberSkillAsset(source, materialized.manifest, materialized.bundle);
     }
-    return bundle;
+    return materialized.bundle;
+  })();
+  inflightSkillAssets.set(inflightKey, pending);
+  try {
+    return await pending;
+  } finally {
+    if (inflightSkillAssets.get(inflightKey) === pending) {
+      inflightSkillAssets.delete(inflightKey);
+    }
+  }
 }
 
 async function localRuntimeAssetPresent(asset: NativeRuntimeAssetReference) {
@@ -335,7 +535,12 @@ export async function materializeSelectedSkills(runtimeConfig: Record<string, un
 }
 
 export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string }) {
-  const effective = await toolAccessService(input.db).getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id);
+  const [effective, githubBotConnectionIds] = await Promise.all([
+    toolAccessService(input.db).getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id),
+    // App access is optional runtime context. Keep usable assignments pinned, but
+    // do not stop unrelated work because an assigned app needs attention.
+    githubBotConnectionIdsForRun(input.db, input.agent.companyId, input.agent.id, input.runId),
+  ]);
   const permitted = new Set([...effective.entries.filter((entry) => entry.effect === "include" && entry.connectionId).map((entry) => entry.connectionId!), ...effective.allowedTools.map((tool) => tool.connectionId)]);
   const hasGitHubConnection = effective.installedConnections.some((connection) => {
     const config = connection.config && typeof connection.config === "object"
@@ -359,18 +564,21 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
     : [];
   // Broker runs pin the permitted tool catalog, not one person’s credential.
   // Selection happens at each operation and can change through steering.
-  const resolvedInstalledConnections = runIdentity?.activeIdentityContextId
-    ? effective.installedConnections : await filterResolvedGitHubConnectionsForRun({
-    db: input.db,
-    companyId: input.agent.companyId,
-    agentId: input.agent.id,
-    responsibleUserId: runIdentity?.responsibleUserId ?? null,
-    connections: effective.installedConnections,
-  });
-  // App access is optional runtime context. Keep usable assignments pinned, but
-  // do not stop unrelated work because an assigned app needs attention.
-  const githubBotConnectionIds = await githubBotConnectionIdsForRun(input.db, input.agent.companyId, input.agent.id, input.runId);
-  const spekoConnectionIds = hasVoiceConnection ? new Set((await spekoToolsForSession(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId, issueId: runIdentity?.issueId ?? null, identityContextId: runIdentity?.activeIdentityContextId })).map(tool => tool.connectionId)) : new Set<string>();
+  const [resolvedInstalledConnections, spekoTools] = await Promise.all([
+    runIdentity?.activeIdentityContextId
+      ? Promise.resolve(effective.installedConnections)
+      : filterResolvedGitHubConnectionsForRun({
+          db: input.db,
+          companyId: input.agent.companyId,
+          agentId: input.agent.id,
+          responsibleUserId: runIdentity?.responsibleUserId ?? null,
+          connections: effective.installedConnections,
+        }),
+    hasVoiceConnection
+      ? spekoToolsForSession(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId, issueId: runIdentity?.issueId ?? null, identityContextId: runIdentity?.activeIdentityContextId })
+      : Promise.resolve([]),
+  ]);
+  const spekoConnectionIds = new Set(spekoTools.map(tool => tool.connectionId));
   const availableConnectionIds = new Set(resolvedInstalledConnections.filter((connection) =>
     permitted.has(connection.id)
     && connection.status === "active"

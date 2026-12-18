@@ -107,6 +107,8 @@ export type ToolGalleryResponse = {
   pluginApps?: AppDefinition[];
   /** Server-authoritative OAuth callback URI, omitted when this deployment has no supported browser origin. */
   oauthCallbackUrl?: string;
+  /** Fixed Cloud OAuth callback relay URI for custom/BYO MCP servers when active on this instance. */
+  mcpOAuthCallbackUrl?: string;
   capabilities: ToolConnectionCreateCapabilities;
   credentialSources: {
     vercelConnect: {
@@ -356,6 +358,11 @@ export const toolsApi = {
     } = {},
   ) =>
     api.post<ToolOAuthStartResult>(`/tools/oauth/${connectionId}/start`, input),
+  completeOAuthCode: (
+    connectionId: string,
+    input: { input: string; state?: string },
+  ) =>
+    api.post<ConnectToolAppResult>(`/tools/oauth/${connectionId}/complete-code`, input),
   finalizeOAuthAccess: (
     companyId: string,
     connectionId: string,
@@ -502,12 +509,12 @@ export const toolsApi = {
     ),
   setupComposioApp: (connectionId: string, toolkit: string, input: ComposioAppSetupInput) =>
     api.post<ComposioAppSetupResult>(`/tool-connections/${connectionId}/composio/apps/${encodeURIComponent(toolkit)}/setup`, input),
-  listAggregatorApps: (connectionId: string) => {
+  listAggregatorApps: (connectionId: string, options?: RequestOptions) => {
     const path = `/tool-connections/${connectionId}/aggregator/apps`;
     // React Query already deduplicates within a viewing-user key. Path-only
     // request coalescing could hand a previous user's in-flight response to a new account.
     detachInflightGet(path);
-    return api.get<AggregatorAppsResponse>(path, { cache: "no-store" });
+    return api.get<AggregatorAppsResponse>(path, { ...options, cache: "no-store" });
   },
   syncAggregatorApps: (connectionId: string, force = false) => api.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/sync`, { force }),
   refreshAggregatorApps: (connectionId: string, toolkits: string[] = []) => api.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/refresh`, { toolkits }),

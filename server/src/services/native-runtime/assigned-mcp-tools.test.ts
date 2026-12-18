@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
+import { withRunExecutionTiming } from "../execution-preparation-timing.js";
 import { ToolGatewayHttpError, toolResultErrorDetails, toolResultErrorMessage, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
   ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES, ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES, assignedSchemaAdmissionCacheSize,
@@ -136,10 +140,10 @@ describe("assigned MCP runner tools", () => {
   it("names the closest permitted assigned tools when a name is mistyped, without calling any of them", async () => {
     const read = descriptor("github_bot:read_pull_request");
     const begin = descriptor("github_bot:begin_review", "write");
-    const submit = descriptor("github_bot:submit_review", "write");
+    const submit = descriptor("github-bot.12345678-1234-4123-8123-123456789abc:submit_review", "write");
     const f = fixture([read, begin, submit, ...Array.from({ length: 6 }, (_, i) => descriptor(`calendar:event_${i}`))]);
     const assigned = await createAssignedMcpTools({ ...f, delivery: "on_demand" });
-    const page = await assigned.execute({ tool: searchName, arguments: { query: "github_bot", limit: 20 } }) as { tools: Array<{ name: string }> };
+    const page = await assigned.execute({ tool: searchName, arguments: { query: "github", limit: 20 } }) as { tools: Array<{ name: string }> };
     const alias = (tool: ToolGatewayDescriptor) => page.tools.find(entry => entry.name.includes(tool.name.split(":")[1]!))!.name;
     const unknown = (name: string, mode?: "planning") =>
       assigned.execute({ tool: callName, arguments: { name, arguments: {} } }, mode).then(() => "", (error: Error) => error.message);
@@ -169,6 +173,30 @@ describe("assigned MCP runner tools", () => {
     f.listToolsForNamedGateway.mockRejectedValue(new Error("gateway_token_revoked"));
     expect(await unknown(`${alias(read).slice(0, -1)}0`)).toBe("assigned_mcp_tool_unknown: name must be an exact name returned by paperclip_search_assigned_tools. Search assigned tools again and use the returned name.");
     expect(f.executeTool).not.toHaveBeenCalled();
+  });
+
+  it("marks only confirmed GitHub publications for OpenCode trace retention", async () => {
+    const submit = {
+      ...descriptor("github-bot.12345678-1234-4123-8123-123456789abc:submit_review", "write"),
+      providerType: "paperclip_github_chat" as const,
+      upstreamToolName: "submit_review",
+    };
+    const other = descriptor("fixture:write", "write");
+    const f = fixture([submit, other]);
+    const assigned = await createAssignedMcpTools({ ...f, delivery: "on_demand" });
+    const call = (name: string) => assigned.execute({ tool: callName, arguments: { name, arguments: {} } });
+    const pending = { data: { status: "received", receipt: null } };
+    const data = { status: "processed", receipt: { summaryUrl: "https://example.invalid/review" } };
+    const published = { content: JSON.stringify(data), data };
+    f.executeTool.mockResolvedValueOnce({ status: "completed", result: pending });
+    await expect(call(submit.name)).resolves.toEqual(pending);
+    f.executeTool.mockResolvedValueOnce({ status: "completed", result: published });
+    await expect(call(submit.name)).resolves.toEqual({ ...published, paperclipRetainToolReceipt: true });
+    f.executeTool.mockResolvedValueOnce({ status: "completed", result: { ...published, paperclipRetainToolReceipt: true } });
+    await expect(call(other.name)).resolves.toEqual(published);
+    await expect(call("unassigned")).rejects.toThrow("assigned_mcp_tool_unknown");
+    expect(f.executeTool).toHaveBeenCalledTimes(3);
+    assigned.close();
   });
 
   it.each([undefined, "on_demand"] as const)("advertises usable page limits through MCP discovery (%s)", async delivery => {
@@ -821,5 +849,51 @@ describe("assigned MCP runner tools", () => {
     await expect(assigned.execute(call)).rejects.toThrow("assigned_mcp_tool_execution_incomplete");
     f.executeTool.mockResolvedValueOnce({ status: "replayed", result: { memory: "synthetic" } });
     await expect(assigned.execute(call)).resolves.toEqual({ memory: "synthetic" });
+  });
+
+  it("emits granular assigned_mcp sub-spans on cold build and skips admit_schemas on warm reuse", async () => {
+    const exporter = new InMemorySpanExporter();
+    const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+    const manager = new AsyncLocalStorageContextManager().enable();
+    vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test");
+    try {
+      expect(context.setGlobalContextManager(manager)).toBe(true);
+      expect(trace.setGlobalTracerProvider(provider)).toBe(true);
+      const companyId = `company-spans-${randomUUID()}`;
+      const f = fixture([
+        { ...descriptor("span:alpha"), parametersSchema: { type: "object", description: randomUUID(), properties: { q: { type: "string" } } } },
+        { ...descriptor("span:beta"), parametersSchema: { type: "object", description: randomUUID(), properties: { id: { type: "integer" } } } },
+      ]);
+      const cold = await withRunExecutionTiming(`run-cold-${randomUUID()}`, () =>
+        createAssignedMcpTools({ ...f, companyId }),
+      );
+      const coldSpanNames = exporter.getFinishedSpans().map((span) => span.name);
+      expect(coldSpanNames).toEqual(expect.arrayContaining([
+        "assigned_mcp.list_tools",
+        "assigned_mcp.prepare_listing",
+        "assigned_mcp.resolve_catalog",
+        "assigned_mcp.admit_schemas",
+      ]));
+      cold.close();
+
+      exporter.reset();
+      const warm = await withRunExecutionTiming(`run-warm-${randomUUID()}`, () =>
+        createAssignedMcpTools({ ...f, companyId }),
+      );
+      const warmSpanNames = exporter.getFinishedSpans().map((span) => span.name);
+      expect(warmSpanNames).toEqual(expect.arrayContaining([
+        "assigned_mcp.list_tools",
+        "assigned_mcp.prepare_listing",
+        "assigned_mcp.resolve_catalog",
+      ]));
+      expect(warmSpanNames).not.toContain("assigned_mcp.admit_schemas");
+      warm.close();
+    } finally {
+      vi.unstubAllEnvs();
+      trace.disable();
+      context.disable();
+      manager.disable();
+      await provider.shutdown();
+    }
   });
 });

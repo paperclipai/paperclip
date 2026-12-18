@@ -6,11 +6,11 @@ import { costRoutes } from "../routes/costs.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { tooManyRequests } from "../errors.js";
 
-const mocks = vi.hoisted(() => ({ report: vi.fn(), refresh: vi.fn(), updatePrice: vi.fn(), merge: vi.fn(), decide: vi.fn() }));
+const mocks = vi.hoisted(() => ({ report: vi.fn(), refresh: vi.fn(), updatePrice: vi.fn(), merge: vi.fn(), decide: vi.fn(), canManage: vi.fn(async () => false) }));
 vi.mock("../services/subscription-report.js", () => ({ subscriptionCostReport: mocks.report }));
 vi.mock("../services/subscription-refresh.js", () => ({ refreshCompanySubscriptions: mocks.refresh }));
 vi.mock("../services/subscriptions.js", () => ({ subscriptionService: () => mocks }));
-vi.mock("../routes/ai-connections.js", () => ({ canManageAiConnections: async () => false }));
+vi.mock("../routes/ai-connections.js", () => ({ canManageAiConnections: mocks.canManage }));
 vi.mock("../services/index.js", () => ({
   heartbeatService: () => ({}), costService: () => ({}), financeService: () => ({}), budgetService: () => ({}),
   companyService: () => ({}), agentService: () => ({}), issueService: () => ({}), accessService: () => ({ decide: mocks.decide }),
@@ -25,7 +25,7 @@ function app(type: "board" | "agent" = "board", role = "member") {
   app.use((req, _res, next) => { req.actor = type === "board" ? { type: "board", source: "session", userId: "alice", companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: role }] } as typeof req.actor : { type: "agent", agentId: "agent", companyId } as typeof req.actor; next(); });
   app.use("/api", costRoutes({} as Db)); app.use(errorHandler); return app;
 }
-beforeEach(() => { vi.clearAllMocks(); mocks.decide.mockResolvedValue({ allowed: true }); mocks.report.mockResolvedValue({ accounts: [] }); mocks.refresh.mockResolvedValue(undefined); mocks.updatePrice.mockResolvedValue({ id: accountId }); });
+beforeEach(() => { vi.clearAllMocks(); mocks.canManage.mockResolvedValue(false); mocks.decide.mockResolvedValue({ allowed: true }); mocks.report.mockResolvedValue({ accounts: [] }); mocks.refresh.mockResolvedValue(undefined); mocks.updatePrice.mockResolvedValue({ id: accountId }); });
 describe("subscription reporting authorization", () => {
   it("allows company cost reads but rejects agents, other companies and invalid dates", async () => {
     const path = `/api/companies/${companyId}/costs/subscriptions`;
@@ -62,5 +62,32 @@ describe("subscription reporting authorization", () => {
     const response = await request(app()).post(`/api/companies/${companyId}/costs/subscriptions/refresh`);
     expect(response.status).toBe(429);
     expect(response.body.error).toContain("Try again shortly");
+  });
+
+  it("evaluates canManageAiConnections and company_scope:read in parallel on GET /costs/subscriptions", async () => {
+    let releaseCanManage!: (val: boolean) => void;
+    let releaseDecide!: (val: { allowed: boolean }) => void;
+    const order: string[] = [];
+    mocks.canManage.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { order.push("canManage:start"); releaseCanManage = resolve; }),
+    );
+    mocks.decide.mockImplementationOnce(
+      () => new Promise<{ allowed: boolean }>((resolve) => { order.push("decide:start"); releaseDecide = resolve; }),
+    );
+
+    const pending = request(app()).get(`/api/companies/${companyId}/costs/subscriptions`).then((r) => r);
+    await vi.waitFor(() => {
+      expect(order).toEqual(["canManage:start", "decide:start"]);
+    });
+    releaseCanManage(true);
+    releaseDecide({ allowed: true });
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(mocks.report).toHaveBeenCalledWith(
+      expect.anything(),
+      companyId,
+      expect.objectContaining({ userId: "alice", canManage: true, readOnly: false }),
+      undefined,
+    );
   });
 });

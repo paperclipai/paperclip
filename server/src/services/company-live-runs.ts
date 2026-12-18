@@ -1,7 +1,14 @@
 import { and, desc, eq, inArray, not, sql } from "drizzle-orm";
-import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents as agentsTable, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { runsHiddenFromSupportSession } from "./cloud-support-session.js";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
-import type { AuthorizationActor } from "./authorization.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import {
+  parsePreloadedRunOutputSilenceState,
+  singlePassRunOutputSilenceSql,
+  type PreloadedRunOutputSilenceState,
+} from "../modules/active-run-watchdog/index.js";
+import { issuePrivacyMode, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import type { executionProjectionsForRuns } from "./execution-projection.js";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "./heartbeat-run-privacy.js";
 import type { heartbeatService } from "./heartbeat.js";
@@ -55,6 +62,18 @@ export async function listCompanyLiveRuns(
 ): Promise<unknown[]> {
   const { db, access, heartbeat, runRedactions } = deps;
   const { companyId, actor, viewerUserId, limit, targetRunCount, distinctTasks, timing } = input;
+  const now = new Date();
+  const canInlineBoardReadDecision = Boolean(
+    access.decideReads
+    && actor.type === "board"
+    && actor.source !== "mcp_oauth"
+    && !actor.ignoreInstanceAdmin
+    && !actor.authorizingUserId
+    && issuePrivacyMode() !== "shadow",
+  );
+  const boardReadCondition = canInlineBoardReadDecision
+    ? await retryIdempotentDatabaseOperation(() => issueReadSqlCondition(db, actor))
+    : null;
 
   const columns = {
     id: heartbeatRuns.id,
@@ -87,6 +106,24 @@ export async function listCompanyLiveRuns(
     _ctx: singlePassLiveRunContextSnapshotSql({ includeSecretRedactions: true }).as("_ctx"),
     _usage: singlePassLiveRunUsageJsonSql().as("_usage"),
     _result: singlePassLiveRunResultJsonSql().as("_result"),
+    _wdSilence: singlePassRunOutputSilenceSql(now).as("_wdSilence"),
+    ...(boardReadCondition
+      ? {
+          _canRead: sql<boolean>`(
+            ${heartbeatRuns.scopeKind} = 'company'
+            or (
+              ${heartbeatRuns.issueId} is not null
+              and exists (
+                select 1
+                from ${issues}
+                where ${issues.companyId} = ${heartbeatRuns.companyId}
+                  and ${issues.id} = ${heartbeatRuns.issueId}
+                  and ${boardReadCondition}
+              )
+            )
+          )`.as("_canRead"),
+        }
+      : {}),
   };
 
   const liveRunsQuery = db
@@ -153,8 +190,24 @@ export async function listCompanyLiveRuns(
   // unit tests with synthetic DB stubs may return pre-shaped public rows only.
   const hasPreloaded = rawRows.every((row) =>
     "_ctx" in row && "_usage" in row && "_result" in row && "_companyId" in row);
+  const preloadedSilenceEntries = new Map<string, PreloadedRunOutputSilenceState>();
+  let hasPreloadedSilence = rawRows.length > 0;
+  for (const row of rawRows) {
+    const parsed = parsePreloadedRunOutputSilenceState((row as Record<string, unknown>)._wdSilence);
+    if (!parsed) {
+      hasPreloadedSilence = false;
+      break;
+    }
+    preloadedSilenceEntries.set(row.id, parsed);
+  }
+  const preloadedReadDecisions = boardReadCondition
+    && rawRows.every((row) => typeof (row as Record<string, unknown>)._canRead === "boolean")
+    ? rawRows.map((row) => Boolean((row as Record<string, unknown>)._canRead))
+    : null;
   const rows = rawRows.map((row) => {
-    const publicFields = stripLiveRunProjectionInternals(row);
+    const { _wdSilence: _ignoredSilence, _canRead: _ignoredCanRead, ...withoutExtraInternals } =
+      row as typeof row & { _wdSilence?: unknown; _canRead?: unknown };
+    const publicFields = stripLiveRunProjectionInternals(withoutExtraInternals);
     if (!hasPreloaded) return publicFields;
     const ctx = row._ctx ?? {};
     const usage = row._usage ?? {};
@@ -186,24 +239,31 @@ export async function listCompanyLiveRuns(
       db,
       companyId,
       rows.map((run) => run.id),
-      new Date(),
+      now,
       {
         ...(preloadedRuns ? { preloadedRuns } : {}),
         timePhase: (phase, work) => timing.time(`projections_${phase}`, work),
       },
     )),
-    timing.time("read_decisions", () => getHeartbeatRunReadDecisions(
-      db,
-      access,
-      actor,
-      rows,
-      { verifiedCompanyScopeReadId: companyId },
+    preloadedReadDecisions
+      ? Promise.resolve(preloadedReadDecisions)
+      : timing.time("read_decisions", () => getHeartbeatRunReadDecisions(
+          db,
+          access,
+          actor,
+          rows,
+          { verifiedCompanyScopeReadId: companyId },
+        )),
+    timing.time("output_silence", () => (
+      hasPreloadedSilence
+        ? heartbeat.buildRunOutputSilences(rows, now, { preloadedState: preloadedSilenceEntries })
+        : heartbeat.buildRunOutputSilences(rows, now)
     )),
-    timing.time("output_silence", () => heartbeat.buildRunOutputSilences(rows)),
   ]);
   const readableCount = readDecisions.filter(Boolean).length;
+  const hiddenRuns = await runsHiddenFromSupportSession(db, actor, companyId, rows.map((run) => run.id));
 
-  const payload = rows.map((run, index) => !readDecisions[index] ? redactHeartbeatRunListRow(run) : ({
+  const payload = rows.map((run, index) => !readDecisions[index] || hiddenRuns.has(run.id) ? redactHeartbeatRunListRow(run) : ({
     ...heartbeat.decorateActiveRunStatus(run),
     agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
     avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),

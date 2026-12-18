@@ -7,6 +7,7 @@ import { binaryTargetFromHeader, cachedFileSha256 } from "./off-loop-file-work.j
 
 export const DEFAULT_REMOTE_PROVIDER_PACK = "/opt/paperclip-runner/provider-pack";
 export const DEFAULT_REMOTE_RUNTIMES = "/opt/paperclip-runner/remote-runtimes";
+export const REMOTE_OPENCODE_PLATFORM_PROBE_TIMEOUT_MS = 60_000;
 
 const canonical = (value: unknown): string => Array.isArray(value)
   ? `[${value.map(canonical).join(",")}]`
@@ -32,7 +33,7 @@ export async function resolveRemoteOpenCodeArtifacts(input: {
   const configured = input.configuredProviderPack?.trim();
   if ((configured && configured !== DEFAULT_REMOTE_PROVIDER_PACK) || input.configuredRunner?.trim()) return null;
   const probe = await input.runner.execute({ command: "sh", args: ["-c", "uname -s; uname -m"],
-    cwd: input.remoteCwd, bypassSession: true, timeoutMs: 10_000 });
+    cwd: input.remoteCwd, bypassSession: true, timeoutMs: REMOTE_OPENCODE_PLATFORM_PROBE_TIMEOUT_MS });
   if (probe.exitCode !== 0 || probe.timedOut) {
     throw new Error("runner_remote_artifact_platform_mismatch: could not identify the SSH host platform");
   }

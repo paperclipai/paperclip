@@ -20,7 +20,7 @@ vi.mock("./grok-home.js", () => ({ stageGrokHomeForSync: stageGrokHomeMock }));
 vi.mock("./grok-auth-copyback.js", () => ({ copyBackGrokAuth: vi.fn(async () => {}) }));
 
 import { existsSync } from "node:fs";
-import { parseGrokModelsOutput, testEnvironment } from "./test.js";
+import { grokOutputRefusesModel, parseGrokModelsOutput, testEnvironment } from "./test.js";
 
 describe("parseGrokModelsOutput", () => {
   it("extracts auth state and models from `grok models` output", () => {
@@ -37,6 +37,16 @@ describe("parseGrokModelsOutput", () => {
       defaultModel: "grok-build",
       models: ["grok-build", "grok-code"],
     });
+  });
+});
+
+describe("grokOutputRefusesModel", () => {
+  it("requires a refusal that names the model", () => {
+    expect(grokOutputRefusesModel('Error: model "grok-x" not found', "grok-x")).toBe(true);
+    expect(grokOutputRefusesModel("unknown model: grok-x", "grok-x")).toBe(true);
+    expect(grokOutputRefusesModel('Error: model "grok-y" not found', "grok-x")).toBe(false);
+    expect(grokOutputRefusesModel("grok-x: connection reset by peer", "grok-x")).toBe(false);
+    expect(grokOutputRefusesModel("quota exhausted for grok-x", "grok-x")).toBe(false);
   });
 });
 
@@ -190,6 +200,47 @@ describe("grok_local testEnvironment", () => {
     });
 
     expect(result.checks.map((check: { code: string }) => check.code)).toContain("grok_model_not_found");
+  });
+
+  it("reports a model refusal when an unlisted model fails the hello probe", async () => {
+    const models = {
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout: ["You are logged in with grok.com.", "", "Available models:", "  * grok-4"].join("\n"),
+      stderr: "",
+    };
+    const failedProbe = { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "request failed" };
+    const refusedProbe = { ...failedProbe, stderr: "Error: model \"grok-nonexistent\" not found" };
+    runProcessMock.mockResolvedValueOnce(models).mockResolvedValueOnce(refusedProbe);
+
+    const unlisted = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "grok_local",
+      config: { command: "grok", cwd: "/tmp/project", model: "grok-nonexistent" },
+    });
+    const unlistedErrors = unlisted.checks.filter((check: { level: string }) => check.level === "error");
+    expect(unlistedErrors.map((check: { code: string }) => check.code)).toEqual(["grok_hello_probe_model_unavailable"]);
+
+    runProcessMock.mockResolvedValueOnce(models).mockResolvedValueOnce(failedProbe);
+    const unrelated = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "grok_local",
+      config: { command: "grok", cwd: "/tmp/project", model: "grok-nonexistent" },
+    });
+    const unrelatedCodes = unrelated.checks.map((check: { code: string }) => check.code);
+    expect(unrelatedCodes).toContain("grok_hello_probe_failed");
+    expect(unrelatedCodes).not.toContain("grok_hello_probe_model_unavailable");
+
+    runProcessMock.mockResolvedValueOnce(models).mockResolvedValueOnce(failedProbe);
+    const listed = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "grok_local",
+      config: { command: "grok", cwd: "/tmp/project", model: "grok-4" },
+    });
+    const listedCodes = listed.checks.map((check: { code: string }) => check.code);
+    expect(listedCodes).toContain("grok_hello_probe_failed");
+    expect(listedCodes).not.toContain("grok_hello_probe_model_unavailable");
   });
 
   it("downgrades auth failures to warnings", async () => {

@@ -367,7 +367,7 @@ export function RoutineRunVariablesDialog({
                 noneLabel="Select an agent"
                 searchPlaceholder="Search agents..."
                 emptyMessage="No agents found."
-                disablePortal
+                modal
                 openOnFocus={false}
                 onChange={(assigneeAgentId) => {
                   if (assigneeAgentId) trackRecentAssignee(assigneeAgentId);
@@ -409,7 +409,7 @@ export function RoutineRunVariablesDialog({
                 noneLabel="No project"
                 searchPlaceholder="Search projects..."
                 emptyMessage="No projects found."
-                disablePortal
+                modal
                 openOnFocus={false}
                 onChange={(projectId) => {
                   const project = projects.find((entry) => entry.id === projectId) ?? null;

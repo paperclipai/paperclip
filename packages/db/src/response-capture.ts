@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { getTableName, is, Table } from "drizzle-orm";
+import { databaseQueryScopeTrackingEnabled, withDatabaseQueryScope } from "./query-diagnostics.js";
 
 type Metadata = { operation: string; table: string; callers: string[] };
 type Entry = Metadata & { owner: string; calls: number; rows: number; queryErrors: number; totalWallMs: number; maxWallMs: number;
@@ -19,6 +20,13 @@ let operationScope = new AsyncLocalStorage<string>();
 const captureWindows = new Set<() => boolean>();
 
 export function withDatabaseOperation<T>(owner: string, action: () => T): T {
+  if (databaseQueryScopeTrackingEnabled()) {
+    return withDatabaseQueryScope({ operation: owner }, () => withResponseCaptureOperation(owner, action));
+  }
+  return withResponseCaptureOperation(owner, action);
+}
+
+function withResponseCaptureOperation<T>(owner: string, action: () => T): T {
   for (const armed of captureWindows) {
     if (armed()) return operationScope.run(owner, action);
   }

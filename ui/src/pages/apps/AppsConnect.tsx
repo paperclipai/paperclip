@@ -34,8 +34,9 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   const login = useQuery({ queryKey: ["ai-login-setup", selectedCompanyId, aiLoginId],
     queryFn: () => aiConnectionsApi.loginSetup(selectedCompanyId!, aiLoginId!), enabled: Boolean(selectedCompanyId && aiLoginId) });
   const loginView = useQueryView(login);
-  const preset = aiProviderSetupPreset(source);
-  const aiReconnectRequested = Boolean(reconnectId && (preset || ["openai", "anthropic", "xai"].includes(source ?? "")));
+  const routedPreset = aiProviderSetupPreset(source);
+  const preset = routedPreset?.provider === "google" ? undefined : routedPreset;
+  const aiReconnectRequested = Boolean(reconnectId && (preset || ["openai", "anthropic", "xai", "antigravity"].includes(source ?? "")));
   const aiAccounts = useQuery({ queryKey: ["ai-connections", selectedCompanyId], queryFn: () => aiConnectionsApi.list(selectedCompanyId!), enabled: Boolean(selectedCompanyId && aiReconnectRequested) });
   const aiAccountsView = useQueryView(aiAccounts);
   const aiReconnect = aiAccounts.data?.connections.find(c => c.id === reconnectId);
