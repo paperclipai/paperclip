@@ -100,16 +100,15 @@ import { describeInteractionResolutionFailure, interactionResolutionErrorMessage
 import { approvalsApi } from "../api/approvals";
 import { activityApi, type RunForIssue } from "../api/activity";
 import {
-  fetchRecentIssueActivity,
   fetchRecentIssueRunWindow,
   invalidateCommentInputFacts,
   issueCommentInputFactsQueryKey,
   issueInputCommentIds,
   knownRecentIssueRuns,
-  recentIssueActivityQueryKey,
   recentIssueRunWindowQueryKey,
   type RecentIssueRunWindow,
 } from "../lib/issue-chat-history-queries";
+import { getIssueActivityQueryOptions, getIssueThreadActivityQueryOptions, ISSUE_DETAIL_SUBISSUE_STALE_TIME_MS } from "../lib/issue-detail-activity-query";
 import {
   readFromIssueChatBootstrap,
   rememberIssueChatBackgroundWarm,
@@ -1573,14 +1572,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     isError: activityError,
     refetch: refetchActivity,
   } = useQuery({
-    queryKey: historyExpanded ? queryKeys.issues.activity(issueQueryRef) : recentIssueActivityQueryKey(issueQueryRef),
-    queryFn: () => historyExpanded
-      ? activityApi.forIssue(issueQueryRef)
-      : fetchRecentIssueActivity(queryClient, issueQueryRef),
+    ...getIssueThreadActivityQueryOptions(queryClient, issueQueryRef, historyExpanded),
     enabled: !!issueId,
-    placeholderData: historyExpanded
-      ? queryClient.getQueryData<ActivityEvent[]>([...queryKeys.issues.activity(issueQueryRef), "recent"])
-      : undefined,
   });
   const inputCommentIds = issueInputCommentIds(comments);
   const inputFacts = useIssueIdBatches(
@@ -3010,6 +3003,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
 type IssueDetailActivityTabProps = {
   issue: Issue;
   issueId: string;
+  queryIssueId?: string;
   companyId: string;
   issueStatus: Issue["status"];
   childIssues: Issue[];
@@ -3032,6 +3026,7 @@ type IssueDetailActivityTabProps = {
 function IssueDetailActivityTab({
   issue,
   issueId,
+  queryIssueId,
   companyId,
   issueStatus,
   childIssues,
@@ -3044,10 +3039,11 @@ function IssueDetailActivityTab({
   handoffFocusSignal = 0,
   externalReferences,
 }: IssueDetailActivityTabProps) {
+  const queryClient = useQueryClient();
+  const activityQueryRef = queryIssueId ?? issueId;
   const { data: activity, isLoading: activityLoading } = useQuery({
-    queryKey: queryKeys.issues.activity(issueId),
-    queryFn: () => activityApi.forIssue(issueId),
-    placeholderData: keepPreviousDataForSameQueryTail<ActivityEvent[]>(issueId),
+    ...getIssueActivityQueryOptions(queryClient, activityQueryRef),
+    placeholderData: keepPreviousDataForSameQueryTail<ActivityEvent[]>(activityQueryRef),
   });
   const { data: linkedRuns, isLoading: linkedRunsLoading } = useQuery({
     queryKey: queryKeys.issues.runs(issueId),
@@ -3893,6 +3889,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         { signal },
       ),
     enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:") && postPaintReady,
+    staleTime: ISSUE_DETAIL_SUBISSUE_STALE_TIME_MS,
     placeholderData: keepPreviousDataForSameQueryTail<Issue[]>(
       issue?.id ?? "pending",
     ),
@@ -3915,6 +3912,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:") && postPaintReady
       && !conversation && !issue.conversationAgentId
       && (taskChatShellEnabled || (streamlinedTaskDetailEnabled && !tasksTab)),
+    staleTime: ISSUE_DETAIL_SUBISSUE_STALE_TIME_MS,
   });
 
   const {
@@ -3932,6 +3930,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         includeBlockedBy: true,
       }),
     enabled: !!resolvedCompanyId && !!issue?.parentId && postPaintReady,
+    staleTime: ISSUE_DETAIL_SUBISSUE_STALE_TIME_MS,
   });
   const rawSiblingIssues: Issue[] = rawSiblingIssuesData ?? EMPTY_ISSUES;
   const companyLiveRunsQueryKey = resolvedCompanyId
@@ -4518,12 +4517,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [issue],
   );
 
+  const assignmentActivityRef = issueId ?? issue?.id ?? "";
   const { data: assignmentActivity } = useQuery({
-    queryKey: queryKeys.issues.activity(issueId!),
-    queryFn: () => activityApi.forIssue(issueId!),
-    enabled: Boolean(
-      issueId && currentUserId && issue?.assigneeUserId === currentUserId && mentionPoolReady,
-    ),
+    ...getIssueActivityQueryOptions(queryClient, assignmentActivityRef),
+    enabled: Boolean(assignmentActivityRef && currentUserId && issue?.assigneeUserId === currentUserId && mentionPoolReady),
   });
 
   const suggestedAssigneeValue = useMemo(
@@ -9474,6 +9471,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 <IssueDetailActivityTab
                   issue={issue}
                   issueId={issue.id}
+                  queryIssueId={issueId ?? issue.id}
                   companyId={issue.companyId}
                   issueStatus={issue.status}
                   childIssues={childIssues}
