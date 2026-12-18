@@ -2,13 +2,14 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
 import { Activity, CircleDotDashed } from "lucide-react";
-import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { routinesApi } from "@/api/routines";
 import { EmptyState } from "@/components/EmptyState";
 import { QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { formatRunDuration, invocationSourceLabel, readableSource, runInvocationSource } from "@/lib/heartbeat-runs";
 import {
   Select,
@@ -172,11 +173,8 @@ export function AuditRuns({
   });
   const runLimit = runLimitState.scopeKey === runScopeKey ? runLimitState.limit : RUN_PAGE_SIZE;
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
-    staleTime: RUNS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    enabled: !routineId && !lockedAgentId,
+    ...companyAgentsQuery(companyId),
+    enabled: Boolean(companyId) && !routineId && !lockedAgentId,
   });
   const runs = useQuery({
     queryKey: [...queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId), runLimit],
@@ -194,7 +192,7 @@ export function AuditRuns({
     refetchInterval: 15_000,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
-    enabled: !routineId,
+    enabled: Boolean(companyId) && !routineId,
   });
   const routineRuns = useQuery({
     queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit", routineLimit],
@@ -209,6 +207,12 @@ export function AuditRuns({
   });
   const runsView = useQueryView(runs);
   const routineRunsView = useQueryView(routineRuns);
+  const activeRunsView = routineId ? routineRunsView : runsView;
+  usePageContentReady(
+    activeRunsView.kind !== "loading" && activeRunsView.kind !== "reconnecting",
+    null,
+    { enabled: Boolean(routineId || companyId) },
+  );
   const loadedRuns = runs.data ?? [];
   const loadingMoreRuns = runs.isFetching && runs.isPlaceholderData;
   const hasMoreRuns = loadedRuns.length >= runLimit && runLimit < MAX_RUN_LIMIT;

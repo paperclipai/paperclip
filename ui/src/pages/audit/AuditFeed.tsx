@@ -23,7 +23,6 @@ import { queryKeys } from "@/lib/queryKeys";
 import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
-import { agentsApi } from "@/api/agents";
 import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
 import {
   boardAccessQueryOptions,
@@ -35,6 +34,8 @@ import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useToastActions } from "@/context/ToastContext";
 import { aiSignInRemovalNotice, googleAccessRemovalNotice } from "@/features/connections/googleAccessRemoval";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 
 const PAGE_SIZE = 50;
 const ALL = "__all";
@@ -383,11 +384,8 @@ export function AuditFeed({
   );
 
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
+    ...companyAgentsQuery(companyId),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
@@ -526,6 +524,14 @@ export function AuditFeed({
       && onModeChange
       && !fallingBackToAllActivity
   );
+  const auditFeedReady =
+    !recoveringFromAccessDowngrade &&
+    !fallingBackToAllActivity &&
+    (permissionDenied ||
+      (!boardAccessPendingForPrivileged &&
+        feedView.kind !== "loading" &&
+        feedView.kind !== "reconnecting"));
+  usePageContentReady(auditFeedReady, null, { enabled: Boolean(companyId) });
 
   useEffect(() => {
     if (fallingBackToAllActivity) onModeChange?.("all");
