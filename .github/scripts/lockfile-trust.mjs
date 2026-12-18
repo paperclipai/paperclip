@@ -43,20 +43,11 @@ export const UPSTREAM_REPOSITORY = 'paperclipai/paperclip';
 const UPSTREAM_REF = 'refs/lockfile-trust/upstream-master';
 export const REFRESH_BRANCH = 'chore/refresh-lockfile';
 export const REFRESH_PR_AUTHOR = 'github-actions[bot]';
-export const REFRESH_BOT_AUTHOR = 'paperclip-lockfile-bot[bot]';
 export const REFRESH_APP_PR_AUTHOR = 'paperclip-lockfile-bot[bot]';
+export const isRefreshPrAuthor = (author) => author === REFRESH_PR_AUTHOR || author === REFRESH_APP_PR_AUTHOR;
 // GitHub commits and signs Dependabot commits as web-flow. A verified signature proves only who
 // committed, and anyone can set the author field, so require GitHub as the committer as well.
 export const GITHUB_COMMITTER_LOGIN = 'web-flow';
-
-/**
- * True when `login` is an author the lockfile refresh workflow trusts to open
- * refresh pull requests (the GitHub Actions bot, or the dedicated lockfile bot app).
- * @param {string | null} login
- */
-export function isRefreshPrAuthor(login) {
-  return login === REFRESH_PR_AUTHOR || login === REFRESH_BOT_AUTHOR;
-}
 
 const RECREATE_HINT = 'Comment `@dependabot recreate` so Dependabot rebuilds the lockfile, instead of merging or editing it by hand.';
 

@@ -38,7 +38,10 @@ test("the app token is minted after local generation and before publishing the P
 test("the gate runs only for an open PR, and the bot acts only when the gate passes", () => {
   assert.equal(condition("Check release age of added package versions"), "steps.upsert-pr.outputs.pr_url != ''");
   assert.equal(condition("Hold lockfile PR for review"), "steps.release-age.outputs.eligible == 'false'");
-  assert.equal(condition("Create lockfile bot token"), undefined);
+  // Soatrix fork: the lockfile bot app and its key exist only upstream. The
+  // fork mints no token and opens no PR; it still proves the lockfiles resolve.
+  assert.equal(condition("Create lockfile bot token"), "github.repository == 'paperclipai/paperclip'");
+  assert.equal(condition("Create or update pull request"), "github.repository == 'paperclipai/paperclip'");
   assert.equal(condition("Merge lockfile PR"), "steps.release-age.outputs.eligible == 'true'");
 });
 

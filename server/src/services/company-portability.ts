@@ -1,6 +1,5 @@
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import type { SupportSessionActor } from "./cloud-support-session.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -298,7 +297,7 @@ async function createPortableRoutineTrigger(
   routines: ReturnType<typeof routineService>,
   routineId: string,
   trigger: CompanyPortabilityIssueRoutineTriggerManifestEntry,
-  actor: { agentId: string | null; agentCompanyId?: string; userId: string | null; requester: SupportSessionActor | null },
+  actor: { agentId: string | null; agentCompanyId?: string; userId: string | null; requester: null },
 ) {
   if (trigger.kind === "schedule") {
     await routines.createTrigger(routineId, {
@@ -6290,6 +6289,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               variables: null,
               triggers: [],
             };
+            // `requester: null` below is safe: the import routes refuse support sessions, and
+            // "agent_safe" mode, which a catalog team uses, allows nobody a webhook trigger.
             const routineActor = {
               agentId: actorAgentId ?? null,
               agentCompanyId: actorAgentCompanyId ?? undefined,
@@ -6297,9 +6298,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               requester: null,
             };
             const routineFields = {
-              projectId,
-              goalId: null,
-              parentIssueId: null,
               title: manifestIssue.title,
               description,
               assigneeAgentId,
@@ -6370,6 +6368,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               continue;
             }
             const createdRoutine = await routines.create(targetCompany.id, {
+              projectId,
+              goalId: null,
+              parentIssueId: null,
               ...routineFields,
               status: pauseAutomations
                 ? "paused"

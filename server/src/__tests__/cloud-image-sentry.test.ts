@@ -30,6 +30,13 @@ const serverPackageJson = JSON.parse(
 
 const declaredVersion = serverPackageJson.peerDependencies?.["@sentry/node"];
 
+function stageBody(stageName: string): string {
+  const froms = [...dockerfile.matchAll(/^FROM .*$/gm)];
+  const start = froms.findIndex((match) => new RegExp(`\\bAS ${stageName}\\s*$`).test(match[0]));
+  expect(start, `Dockerfile must declare a '${stageName}' stage`).toBeGreaterThanOrEqual(0);
+  return dockerfile.slice(froms[start].index ?? 0, froms[start + 1]?.index ?? dockerfile.length);
+}
+
 const probeSource = readFileSync(
   path.join(repoRoot, "scripts", "assert-cloud-image-sentry.mjs"),
   "utf8",
@@ -110,33 +117,47 @@ describe("production and cloud image Sentry install", () => {
     expect(store, "the isolated install must name its own virtual store").toBeTruthy();
     expect(store!.split("/").at(-1)).not.toBe(".pnpm");
     expect(install).toContain("test ! -e node_modules/.pnpm");
-    const production = dockerfile.slice(dockerfile.indexOf("FROM base AS production\n"), dockerfile.indexOf("FROM build AS cloud-plugins\n"));
-    const copy = production.indexOf("--from=cloud-server-deps");
-    const guard = production.indexOf("RUN test ! -e /app/server/node_modules/.pnpm");
+    const verify = stageBody("production-app-verify");
+    const copy = verify.indexOf("--from=cloud-server-deps");
+    const guard = verify.indexOf("RUN test ! -e /app/server/node_modules/.pnpm");
+    expect(copy).toBeGreaterThanOrEqual(0);
     expect(guard).toBeGreaterThan(copy);
   });
 
-  it("copies the isolated SDK into production exactly once and lets cloud inherit it", () => {
-    const production = dockerfile.slice(dockerfile.indexOf("FROM base AS production\n"), dockerfile.indexOf("FROM build AS cloud-plugins\n"));
-    const cloud = dockerfile.slice(dockerfile.indexOf("FROM production AS cloud\n"));
-    const copy = "COPY --chown=node:node --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules";
-    expect(production).toContain(copy);
-    expect(production.indexOf(copy)).toBeGreaterThan(production.indexOf("COPY --chown=node:node --exclude=node_modules --from=build /app /app"));
-    expect(dockerfile.match(/^COPY .*--from=cloud-server-deps .*$/gm)).toEqual([copy]);
+  it("copies the isolated SDK into production and its verify stage after the app files, and lets cloud inherit it", () => {
+    const copy = "COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules";
+    const app = "COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --from=build /app /app";
+    const packageModules = "COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/";
+    for (const name of ["production-app-verify", "production"]) {
+      const body = stageBody(name);
+      expect(body, name).toContain(copy);
+      // Per-package node_modules (including server/node_modules) land first; the
+      // SDK is then merged into the server's own module tree.
+      expect(body.indexOf(copy), name).toBeGreaterThan(body.indexOf(app));
+      expect(body.indexOf(copy), name).toBeGreaterThan(body.indexOf(packageModules));
+    }
+    expect(dockerfile.match(/^COPY .*--from=cloud-server-deps .*$/gm)).toEqual([copy, copy]);
+    const cloud = stageBody("cloud");
     expect(cloud).toContain("FROM production AS cloud");
     expect(cloud).not.toContain("--from=cloud-server-deps");
   });
 
   it("checks installed version and both runtime resolution modes as an unprivileged user", () => {
-    const production = dockerfile.slice(dockerfile.indexOf("FROM base AS production\n"), dockerfile.indexOf("FROM build AS cloud-plugins\n"));
-    expect(production).toContain("RUN cd /app/server/dist-runtime");
-    expect(production).toContain("gosu 65534:65534 node --input-type=module");
-    expect(production).toContain('createRequire("file:///app/server/dist-runtime/index.mjs")');
-    expect(production).toContain('require.resolve("@sentry/node")');
-    expect(production).toContain('peerDependencies["@sentry/node"]');
-    expect(production).toContain("assert.equal(pkg.version, expected)");
-    expect(production).toContain('await import("@sentry/node")');
-    expect(production).toContain('assert.equal(typeof sdk.init, "function")');
+    // The check runs in production-app-verify, whose /app is assembled from the
+    // same layers as production, so production itself keeps no RUN after the
+    // provider-pack check (docker-image-layer-reuse.test.ts).
+    const verify = stageBody("production-app-verify");
+    expect(verify).toContain("RUN cd /app/server/dist-runtime");
+    expect(verify).toContain("gosu 65534:65534 node --input-type=module");
+    expect(verify).toContain('createRequire("file:///app/server/dist-runtime/index.mjs")');
+    expect(verify).toContain('require.resolve("@sentry/node")');
+    expect(verify).toContain('peerDependencies["@sentry/node"]');
+    expect(verify).toContain("assert.equal(pkg.version, expected)");
+    expect(verify).toContain('await import("@sentry/node")');
+    expect(verify).toContain('assert.equal(typeof sdk.init, "function")');
+    expect(verify.indexOf("RUN cd /app/server/dist-runtime")).toBeGreaterThan(verify.indexOf("--from=cloud-server-deps"));
+    // production inherits a checked tree: it copies from production-app-verify.
+    expect(stageBody("production")).toContain("--from=production-app-verify");
   });
 
   it("reads the installed version from server/package.json instead of a second hardcoded copy", () => {

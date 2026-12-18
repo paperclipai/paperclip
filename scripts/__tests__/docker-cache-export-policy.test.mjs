@@ -292,8 +292,11 @@ test("Dockerfile keeps stable provider-pack archives and cloud deps in linked la
     cloudStage,
     /COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=cloud-plugins \/app\/packages\/plugins\/sandbox-providers \/app\/packages\/plugins\/sandbox-providers/,
   );
+  // Soatrix: production (and so cloud, which inherits it) ships the isolated
+  // Sentry install; cloud does not copy it a second time.
   assert.match(
-    cloudStage,
+    productionStage,
     /COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=cloud-server-deps \/app\/\.cloud-server-deps\/node_modules \/app\/server\/node_modules/,
   );
+  assert.doesNotMatch(cloudStage, /--from=cloud-server-deps/);
 });
