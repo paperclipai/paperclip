@@ -67,7 +67,6 @@ vi.mock("@/hooks/useSharedPolling", () => ({
   usePublishSharedQueryData: () => {},
 }));
 vi.mock("@/plugins/slots", () => ({ PluginSlotOutlet: () => null }));
-vi.mock("@/components/SmokeLabDashboardCard", () => ({ SmokeLabDashboardCard: () => null }));
 vi.mock("@/components/ActivityCharts", () => ({
   ChartCard: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   RunActivityChart: () => null,
