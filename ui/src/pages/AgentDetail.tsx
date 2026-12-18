@@ -2200,7 +2200,7 @@ export function PromptsTab({
   const setSelectedFile = useCallback((
     filePath: string,
     mode: InstructionViewMode = "raw",
-    explicit = true,
+    explicit = false,
   ) => {
     changeInstructionMode(mode);
     draftBaseRevisionRef.current = undefined;
@@ -2213,7 +2213,7 @@ export function PromptsTab({
   initialEntryFileRef.current = initialEntryFile;
 
   useEffect(() => {
-    setSelectedFile(initialEntryFileRef.current, "raw", false);
+    setSelectedFile(initialEntryFileRef.current);
     setShowFilePanel(false);
     setDraft(null);
     setReadOnlyCandidateRunId(null);
@@ -2350,7 +2350,7 @@ export function PromptsTab({
     },
     onSuccess: ({ candidate, file, agentId: requestedAgentId }) => {
       if (candidateAgentRef.current !== requestedAgentId) return;
-      setSelectedFile(candidate.entryFile, "edit");
+      setSelectedFile(candidate.entryFile, "edit", true);
       if (file) queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, candidate.entryFile), file);
       draftBaseRevisionRef.current = file?.revision?.id ?? null;
       setCandidateRunId(candidate.runId);
@@ -2466,6 +2466,7 @@ export function PromptsTab({
 
   useEffect(() => {
     if (!bundle) return;
+    if (editingFileName || fileNameDraft !== null) return;
     if (draft && draft.path === selectedFile) return;
     if (!bundleMatchesDraft) {
       if (selectedFile !== currentEntryFile) setSelectedFile(currentEntryFile);
@@ -2474,21 +2475,19 @@ export function PromptsTab({
     const availablePaths = bundle.files.map((file) => file.path);
     if (pendingFiles.includes(selectedFile)) return;
     if (availablePaths.length === 0) {
-      if (selectedFile !== bundle.entryFile) setSelectedFile(bundle.entryFile, "raw", false);
+      if (selectedFile !== bundle.entryFile) setSelectedFile(bundle.entryFile);
       return;
     }
     if (!hasExplicitFileSelection && bundle.entryFile && selectedFile !== bundle.entryFile) {
       setSelectedFile(
         availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!,
-        "raw",
-        false,
       );
       return;
     }
     if (!availablePaths.includes(selectedFile) && selectedFile !== currentEntryFile && !pendingFiles.includes(selectedFile)) {
-      setSelectedFile(availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!, "raw", false);
+      setSelectedFile(availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!);
     }
-  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, hasExplicitFileSelection, pendingFiles, selectedFile, setSelectedFile]);
+  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, editingFileName, fileNameDraft, hasExplicitFileSelection, pendingFiles, selectedFile, setSelectedFile]);
 
   useEffect(() => {
     const nextExpanded = new Set<string>();
@@ -2664,7 +2663,7 @@ export function PromptsTab({
             setPendingFiles([]);
             setDraft(null);
             setFileNameDraft(null);
-            setSelectedFile(renamedFilePath);
+            setSelectedFile(renamedFilePath, "raw", true);
             queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
             queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
           } catch (error) {
@@ -2897,7 +2896,7 @@ export function PromptsTab({
                     let suffix = 2;
                     while (fileOptions.some(path => path.toLowerCase() === candidate.toLowerCase())) candidate = `Untitled-${suffix++}.md`;
                     setPendingFiles([candidate]);
-                    setSelectedFile(candidate, "edit");
+                    setSelectedFile(candidate, "edit", true);
                     draftBaseRevisionRef.current = null;
                     draftBaseHashRef.current = null;
                     setDraft({ path: candidate, content: "" });
@@ -2945,7 +2944,7 @@ export function PromptsTab({
               setFileNameDraft(null);
               setEditingFileName(false);
               setFileNameError(null);
-              setSelectedFile(filePath);
+              setSelectedFile(filePath, "raw", true);
               if (!fileOptions.includes(filePath)) setDraft({ path: filePath, content: "" });
               if (isMobile) setShowFilePanel(false);
             }}

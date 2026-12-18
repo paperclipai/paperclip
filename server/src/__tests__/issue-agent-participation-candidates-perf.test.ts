@@ -490,6 +490,49 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       );
       expect(sumLoopsForIndex(firstPlanNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(15);
       expect(sumLoopsForIndex(firstPlanNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(15);
+
+      const fullPriorityReference = await svc.list(companyId, {
+        ...baseFilters,
+        participantAgentId: undefined,
+        sortField: undefined,
+        sortDir: undefined,
+        limit: undefined,
+        offset: 0,
+      });
+      const { result: priorityTop5, queries: priorityQueries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          ...baseFilters,
+          sortField: undefined,
+          sortDir: undefined,
+          limit: 5,
+          offset: 0,
+        }),
+      );
+      expect(JSON.parse(JSON.stringify(priorityTop5))).toEqual(
+        JSON.parse(JSON.stringify(fullPriorityReference.slice(0, 5))),
+      );
+      expect(priorityQueries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(true);
+
+      const firstPriorityQuery = priorityQueries.find((q) =>
+        q.query.includes("agent_participant_ids AS MATERIALIZED"),
+      );
+      expect(firstPriorityQuery).toBeDefined();
+      const firstPriorityPlanNodes = collectPlanNodes(
+        await explainGenericPlanTree(planDb, firstPriorityQuery!),
+      );
+      expect(sumLoopsForIndex(firstPriorityPlanNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(15);
+      expect(sumLoopsForIndex(firstPriorityPlanNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(15);
+
+      const priorityOffsetPage = await svc.list(companyId, {
+        ...baseFilters,
+        sortField: undefined,
+        sortDir: undefined,
+        limit: 8,
+        offset: 5,
+      });
+      expect(JSON.parse(JSON.stringify(priorityOffsetPage))).toEqual(
+        JSON.parse(JSON.stringify(fullPriorityReference.slice(5, 13))),
+      );
     } finally {
       await planDb.$client.end();
     }

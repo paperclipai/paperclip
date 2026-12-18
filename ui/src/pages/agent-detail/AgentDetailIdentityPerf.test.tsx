@@ -23,6 +23,7 @@ const mockAgentsApi = vi.hoisted(() => ({
   instructionsBundle: vi.fn(),
   instructionsFile: vi.fn(),
   instructionCandidates: vi.fn(),
+  renameInstructionsFile: vi.fn(),
   rawInstructionsFile: vi.fn(() => "/api/agents/raw"),
   downloadInstructionsFile: vi.fn(() => "/api/agents/download"),
 }));
@@ -594,5 +595,115 @@ describe("AgentDetail Identity readiness, parallel entry fetch, and agents dedup
     await flushAnimationFrames();
 
     expect(readPageContentGates()).toMatchObject({ contentCount: 0, pendingContentCount: 0 });
+  });
+
+  it("preserves an in-progress filename rename when bundle.entryFile changes on refresh", async () => {
+    const fry = makeAgent();
+    setupCommonMocks(fry);
+    const initialBundle = makeBundle({
+      entryFile: "AGENTS.md",
+      files: [
+        {
+          path: "AGENTS.md",
+          size: 18,
+          language: "markdown",
+          markdown: true,
+          isEntryFile: true,
+          editable: true,
+          deprecated: false,
+          virtual: false,
+          contentHash: "hash-agents",
+        },
+        {
+          path: "OTHER.md",
+          size: 16,
+          language: "markdown",
+          markdown: true,
+          isEntryFile: false,
+          editable: true,
+          deprecated: false,
+          virtual: false,
+          contentHash: "hash-other",
+        },
+      ],
+    });
+    const refreshedBundle = makeBundle({
+      entryFile: "OTHER.md",
+      files: [
+        {
+          path: "AGENTS.md",
+          size: 18,
+          language: "markdown",
+          markdown: true,
+          isEntryFile: false,
+          editable: true,
+          deprecated: false,
+          virtual: false,
+          contentHash: "hash-agents",
+        },
+        {
+          path: "OTHER.md",
+          size: 16,
+          language: "markdown",
+          markdown: true,
+          isEntryFile: true,
+          editable: true,
+          deprecated: false,
+          virtual: false,
+          contentHash: "hash-other",
+        },
+      ],
+    });
+    mockAgentsApi.instructionsBundle
+      .mockResolvedValueOnce(initialBundle)
+      .mockResolvedValue(refreshedBundle);
+    mockAgentsApi.instructionsFile.mockImplementation((_agentId: string, path: string) =>
+      Promise.resolve(makeFileDetail(path, `# ${path}`)),
+    );
+    mockAgentsApi.instructionCandidates.mockResolvedValue([]);
+    mockAgentsApi.renameInstructionsFile.mockResolvedValue(makeFileDetail("RENAMED.md", "# AGENTS.md"));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const container = renderAt("/agents/fry/identity", queryClient);
+    await flushReact();
+
+    const renameButton = container.querySelector('button[aria-label="Rename AGENTS.md"]') as HTMLButtonElement | null;
+    expect(renameButton).not.toBeNull();
+    act(() => {
+      renameButton!.click();
+    });
+    await flushReact();
+
+    const input = container.querySelector('input[aria-label="Markdown file name"]') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    act(() => {
+      nativeInputValueSetter?.call(input, "RENAMED");
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushReact();
+
+    await act(async () => {
+      queryClient.setQueryData(queryKeys.agents.instructionsBundle(fry.id), refreshedBundle);
+    });
+    await flushReact();
+
+    const saveButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Save changes",
+    ) as HTMLButtonElement | undefined;
+    expect(saveButton).toBeDefined();
+    await act(async () => {
+      saveButton!.click();
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.renameInstructionsFile).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.renameInstructionsFile).toHaveBeenCalledWith(
+      fry.id,
+      expect.objectContaining({ path: "AGENTS.md", renameTo: "RENAMED.md" }),
+      COMPANY_ID,
+    );
   });
 });
