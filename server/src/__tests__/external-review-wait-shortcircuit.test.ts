@@ -1,0 +1,366 @@
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  chatConversations,
+  chatDeliveries,
+  chatEndpointResources,
+  chatEndpoints,
+  chatExternalPrincipals,
+  chatGitHubReviews,
+  chatMessageLinks,
+  createDb,
+  heartbeatRuns,
+  issueComments,
+  issues,
+  runIdentityContexts,
+  statusDecisions,
+  toolApplications,
+  toolConnections,
+  type Db,
+} from "@paperclipai/db";
+import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
+import { seedBoundChatAuthorization } from "./helpers/bound-chat-authorization.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
+import { listExternalReviewWaits } from "../services/native-runtime/external-review-wait.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const describePostgres = support.supported ? describe : describe.skip;
+
+describePostgres("external review wait GitHub inheritance short-circuit", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: Db;
+  let captured: Array<{ sql: string; params: unknown[] }> | null = null;
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("external-review-wait-sc-");
+    db = createDb(temporary.connectionString);
+    const client = db.$client as unknown as { unsafe: (query: string, ...rest: unknown[]) => unknown };
+    const unsafe = client.unsafe.bind(client);
+    client.unsafe = (query: string, ...rest: unknown[]) => {
+      captured?.push({ sql: query, params: Array.isArray(rest[0]) ? rest[0] : [] });
+      return unsafe(query, ...rest);
+    };
+  }, 60_000);
+
+  afterAll(async () => {
+    try {
+      await db?.$client.end({ timeout: 1 });
+    } finally {
+      await temporary?.cleanup();
+    }
+  });
+
+  async function withCapturedSql<T>(fn: () => Promise<T>) {
+    captured = [];
+    try {
+      const result = await fn();
+      return { result, queries: captured };
+    } finally {
+      captured = null;
+    }
+  }
+
+  async function seedExternalWaitDecision(companyId: string, issueId: string, runId: string) {
+    const decisionId = randomUUID();
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`set local session_replication_role = replica`);
+      await tx.insert(statusDecisions).values({
+        id: decisionId,
+        companyId,
+        issueId,
+        runId,
+        assessmentId: randomUUID(),
+        decisionVersion: 1,
+        policyVersion: "test",
+        fromStatus: "in_progress",
+        toStatus: "in_review",
+        reasonCode: "external_chat_response_waiting",
+        decisionJson: {},
+        decisionDigest: decisionId,
+        applicationState: "applied",
+        appliedAt: new Date(),
+      });
+    });
+    await db.update(issues).set({ status: "in_review", lastStatusDecisionId: decisionId }).where(eq(issues.id, issueId));
+  }
+
+  it("skips inherited GitHub provenance and review queries entirely for non-deferred Slack waits with active identity contexts", async () => {
+    const f = await seedBoundChatAuthorization(db, {
+      issuePrefix: "SLK",
+      providerAccountId: "slack-team-1",
+      userId: "slack-user-1",
+    });
+    const ctxId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: f.runId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "succeeded",
+      runtimeMode: "native",
+      nativeIssueId: f.issueId,
+      responsibleUserId: f.userId,
+      activeIdentityContextId: ctxId,
+      contextSnapshot: f.context,
+    });
+    await db.insert(runIdentityContexts).values({
+      id: ctxId,
+      companyId: f.companyId,
+      runId: f.runId,
+      revision: 1,
+      responsibleUserId: f.userId,
+      messageId: f.commentId,
+      cause: "chat",
+      correlationId: `slack-ctx-${ctxId}`,
+      status: "accepted",
+    });
+    await seedExternalWaitDecision(f.companyId, f.issueId, f.runId);
+
+    const subPhases: string[] = [];
+    const { result, queries } = await withCapturedSql(() =>
+      listExternalReviewWaits(db, f.companyId, [f.issueId], {
+        traceSubPhase: async (subPhase, work) => {
+          subPhases.push(subPhase);
+          return work(() => undefined);
+        },
+      }),
+    );
+
+    expect(result.map((wait) => wait.issueId)).toEqual([f.issueId]);
+    expect(subPhases).not.toContain("external_waits.github_inherited");
+    expect(queries.filter((q) => /with recursive walk/i.test(q.sql))).toHaveLength(0);
+    expect(queries.filter((q) => /inherited_github_endpoints/i.test(q.sql))).toHaveLength(0);
+  });
+
+  it("passes only contextDeferred candidates to readInheritedGitHubReviewWaits in mixed Slack and GitHub pages", async () => {
+    const slack = await seedBoundChatAuthorization(db, {
+      issuePrefix: "MIX",
+      providerAccountId: "mix-slack-team",
+      userId: "mix-user",
+    });
+    const slackCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: slack.runId,
+      companyId: slack.companyId,
+      agentId: slack.agentId,
+      status: "succeeded",
+      runtimeMode: "native",
+      nativeIssueId: slack.issueId,
+      responsibleUserId: slack.userId,
+      activeIdentityContextId: slackCtxId,
+      contextSnapshot: slack.context,
+    });
+    await db.insert(runIdentityContexts).values({
+      id: slackCtxId,
+      companyId: slack.companyId,
+      runId: slack.runId,
+      revision: 1,
+      responsibleUserId: slack.userId,
+      messageId: slack.commentId,
+      cause: "chat",
+      correlationId: `mix-slack-${slackCtxId}`,
+      status: "accepted",
+    });
+    await seedExternalWaitDecision(slack.companyId, slack.issueId, slack.runId);
+
+    const activateGitHubWait = async (gh: Awaited<ReturnType<typeof seedGitHubReviewWait>>) => {
+      const principalId = randomUUID();
+      const deliveryId = randomUUID();
+      await db.insert(chatExternalPrincipals).values({
+        id: principalId,
+        companyId: slack.companyId,
+        provider: "github",
+        providerAccountId: "",
+        externalId: `gh-user-${principalId}`,
+      });
+      await db.insert(chatDeliveries).values({
+        id: deliveryId,
+        companyId: slack.companyId,
+        endpointId: gh.endpointId,
+        conversationId: gh.conversationId,
+        principalId,
+        providerEventId: deliveryId,
+        deduplicationKey: deliveryId,
+        eventKind: "message",
+        normalizedEvent: {},
+        state: "processed",
+        processedAt: new Date(),
+      });
+      await db.update(chatMessageLinks).set({ deliveryId }).where(eq(chatMessageLinks.commentId, gh.commentId));
+      await db.update(chatEndpoints).set({ status: "active", allowUnlinkedPeople: true }).where(eq(chatEndpoints.id, gh.endpointId));
+      await db.update(chatEndpointResources).set({ enabled: true, availability: "available" }).where(eq(chatEndpointResources.id, gh.resourceId));
+      await db.update(heartbeatRuns).set({ status: "succeeded", runtimeMode: "native" }).where(eq(heartbeatRuns.id, gh.run.id));
+      await seedExternalWaitDecision(slack.companyId, gh.issueId, gh.run.id);
+    };
+
+    const ghPublished = await seedGitHubReviewWait(db, {
+      companyId: slack.companyId,
+      agentId: slack.agentId,
+    });
+    await activateGitHubWait(ghPublished);
+
+    const ghRevoked = await seedGitHubReviewWait(db, {
+      companyId: slack.companyId,
+      agentId: slack.agentId,
+    });
+    await activateGitHubWait(ghRevoked);
+    await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, ghRevoked.connectionId));
+
+    const fallbackConvId = randomUUID();
+    const fallbackCommentId = randomUUID();
+    const fallbackDeliveryId = randomUUID();
+    const fallbackRunId = randomUUID();
+    const fallbackCtxId = randomUUID();
+    const fallbackGhAppId = randomUUID();
+    const fallbackGhConnId = randomUUID();
+    const fallbackGhEndpointId = randomUUID();
+    const fallbackGhReviewId = randomUUID();
+    await db.insert(chatConversations).values({
+      id: fallbackConvId,
+      companyId: slack.companyId,
+      endpointId: slack.endpointId,
+      resourceId: slack.resourceId,
+      issueId: slack.otherIssueId,
+      externalConversationId: "mix-channel",
+      externalThreadId: `mix-thread-${fallbackConvId}`,
+      externalLabel: "Fallback thread",
+      state: "active",
+    });
+    await db.insert(issueComments).values({
+      id: fallbackCommentId,
+      companyId: slack.companyId,
+      issueId: slack.otherIssueId,
+      authorType: "user",
+      authorUserId: slack.userId,
+      body: "Fallback slack request",
+    });
+    await db.insert(chatDeliveries).values({
+      id: fallbackDeliveryId,
+      companyId: slack.companyId,
+      endpointId: slack.endpointId,
+      conversationId: fallbackConvId,
+      principalId: slack.principalId,
+      providerEventId: fallbackDeliveryId,
+      deduplicationKey: fallbackDeliveryId,
+      eventKind: "message",
+      normalizedEvent: {},
+      state: "processed",
+      processedAt: new Date(),
+    });
+    await db.insert(chatMessageLinks).values({
+      companyId: slack.companyId,
+      endpointId: slack.endpointId,
+      conversationId: fallbackConvId,
+      deliveryId: fallbackDeliveryId,
+      commentId: fallbackCommentId,
+      providerMessageId: fallbackCommentId,
+      direction: "inbound",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: fallbackRunId,
+      companyId: slack.companyId,
+      agentId: slack.agentId,
+      status: "succeeded",
+      runtimeMode: "native",
+      nativeIssueId: slack.otherIssueId,
+      responsibleUserId: slack.userId,
+      activeIdentityContextId: fallbackCtxId,
+      contextSnapshot: { ...slack.context, wakeCommentIds: [fallbackCommentId] },
+    });
+    await db.insert(runIdentityContexts).values({
+      id: fallbackCtxId,
+      companyId: slack.companyId,
+      runId: fallbackRunId,
+      revision: 1,
+      responsibleUserId: slack.userId,
+      messageId: fallbackCommentId,
+      cause: "chat",
+      correlationId: `mix-fallback-${fallbackCtxId}`,
+      status: "accepted",
+    });
+    await db.insert(toolApplications).values({ id: fallbackGhAppId, companyId: slack.companyId, name: "GH Hist", type: "chat" });
+    await db.insert(toolConnections).values({
+      id: fallbackGhConnId,
+      companyId: slack.companyId,
+      applicationId: fallbackGhAppId,
+      name: "GH Hist",
+      uid: fallbackGhConnId,
+      transport: "chat_sdk",
+      connectionPurpose: "channel",
+      enabled: true,
+      status: "active",
+    });
+    await db.insert(chatEndpoints).values({
+      id: fallbackGhEndpointId,
+      companyId: slack.companyId,
+      connectionId: fallbackGhConnId,
+      provider: "github",
+      publicId: fallbackGhEndpointId,
+      assignedAgentId: slack.agentId,
+      status: "paused",
+    });
+    await db.insert(chatGitHubReviews).values({
+      id: fallbackGhReviewId,
+      companyId: slack.companyId,
+      endpointId: fallbackGhEndpointId,
+      issueId: slack.otherIssueId,
+      runId: fallbackRunId,
+      repositoryId: "1",
+      repository: "synthetic/repo",
+      pullNumber: 1,
+      headSha: "1".repeat(40),
+      deliveryId: fallbackGhReviewId,
+      configurationRevision: 1,
+      state: "completed",
+      policySnapshot: defaultGitHubReviewPolicy(),
+      event: {
+        event: "mention",
+        deliveryId: fallbackGhReviewId,
+        repositoryId: "1",
+        repository: "synthetic/repo",
+        pullNumber: 1,
+        title: "Historical",
+        body: "",
+        baseSha: "0".repeat(40),
+        headSha: "1".repeat(40),
+        baseBranch: "main",
+        author: { id: "1", login: "a", isBot: false },
+        sender: { id: "1", login: "a" },
+        draft: false,
+        labels: [],
+      },
+      assessment: {
+        reviewedCommit: "1".repeat(40),
+        score: 5,
+        complete: true,
+        summary: "ok",
+        rationale: "ok",
+        coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] },
+        findings: [],
+      },
+    });
+    await seedExternalWaitDecision(slack.companyId, slack.otherIssueId, fallbackRunId);
+
+    const { result, queries } = await withCapturedSql(() =>
+      listExternalReviewWaits(db, slack.companyId, [
+        slack.issueId,
+        ghPublished.issueId,
+        ghRevoked.issueId,
+        slack.otherIssueId,
+      ]),
+    );
+
+    expect(result.map((wait) => wait.issueId).sort()).toEqual(
+      [slack.issueId, ghPublished.issueId, slack.otherIssueId].sort(),
+    );
+
+    const provenanceQueries = queries.filter((q) => /with recursive walk/i.test(q.sql));
+    expect(provenanceQueries).toHaveLength(1);
+    const serializedParams = JSON.stringify(provenanceQueries[0]!.params);
+    expect(serializedParams).not.toContain(slack.runId);
+    expect(serializedParams).toContain(ghPublished.run.id);
+    expect(serializedParams).toContain(ghRevoked.run.id);
+    expect(serializedParams).toContain(fallbackRunId);
+  });
+});
