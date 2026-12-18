@@ -607,8 +607,9 @@ navigation uses the campaign deadline and reports `hire_chat_navigation_failed`
 if the browser cannot open the chat.
 After navigation, each handoff allows up to 30 seconds for the rich editor to
 become visible while chat history loads, bounded by the campaign deadline.
-The harness selects both mentions from the composer menu, then types the
-remaining plain text in short actions bounded by the campaign deadline.
+For each draft text segment and mention query, the harness types the first
+character and inserts the remaining text in one browser input action. It selects
+both mentions from the composer menu.
 For each delegated task, the journey saves its creation intent after the exact
 mention chips are ready and Send is actionable. Navigation or editor failures
 before that boundary do not leave an intent for an unsubmitted request. A failed
