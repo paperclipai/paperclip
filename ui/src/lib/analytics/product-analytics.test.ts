@@ -9,6 +9,7 @@ import {
   captureProductAnalyticsEvent,
   getFeatureFlag,
   getFeatureFlagPayload,
+  hasProductAnalyticsClient,
   PRODUCT_ANALYTICS_CLIENT_EVENT,
   REFRESH_SESSION_REPLAY_EVENT,
   refreshSessionReplay,
@@ -374,6 +375,7 @@ describe("product analytics", () => {
 
     captureProductAnalyticsEvent("skills_surface.viewed", { tab: "installed" });
     expect(externalCapture).not.toHaveBeenCalled();
+    expect(hasProductAnalyticsClient()).toBe(false);
 
     window.dispatchEvent(
       new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
@@ -392,6 +394,8 @@ describe("product analytics", () => {
         },
       }),
     );
+
+    expect(hasProductAnalyticsClient()).toBe(true);
 
     expect(externalCapture).toHaveBeenCalledTimes(1);
     expect(externalCapture).toHaveBeenCalledWith(
@@ -438,5 +442,6 @@ describe("product analytics", () => {
 
     window.dispatchEvent(new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, { detail: null }));
     expect(unsubscribeFlags).toHaveBeenCalledTimes(1);
+    expect(hasProductAnalyticsClient()).toBe(false);
   });
 });

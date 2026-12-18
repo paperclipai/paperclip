@@ -511,6 +511,7 @@ function initialize(current: State, client: ProductAnalyticsClient) {
   if (current.optedOutAtLoad) optIn(client, config);
   client.register(superProperties(config));
   current.client = client;
+  notifyFeatureFlagListeners();
   applyIdentity(client, config);
   const unsubscribe = client.onFeatureFlags?.(() => {
     if (state !== current) return;
@@ -662,6 +663,10 @@ export function getFeatureFlagPayload(key: string): unknown {
 
 export function areFeatureFlagsLoaded(): boolean {
   return featureFlagsReadyClient() !== null;
+}
+
+export function hasProductAnalyticsClient(): boolean {
+  return Boolean(state?.client || externalState?.client);
 }
 
 export function getFeatureFlagsVersion(): number {
