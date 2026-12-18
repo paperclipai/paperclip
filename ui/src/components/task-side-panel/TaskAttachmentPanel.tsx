@@ -92,6 +92,7 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
     );
   }
   if (!attachment) return <p className="p-4 text-sm" role="status">File no longer available. Close this tab or choose another file.</p>;
+  if (viewer.pending) return <p className="p-4 text-sm" role="status">Loading file…</p>;
   if (viewer.slot && viewer.ready) return <PluginAttachmentViewer key={`${attachment.id}:${viewer.slot.pluginId}`} slot={viewer.slot} attachment={attachment} />;
   const downloadUrl = attachmentDownloadPath(attachment);
   if (!eligible || contentView.kind === "error") {

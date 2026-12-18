@@ -37,6 +37,7 @@ export function findAttachmentViewer<T extends ViewerSlotLike>(slots: readonly T
 export function useAttachmentViewerSlot(attachment: ViewableAttachment | null | undefined): {
   slot: ResolvedPluginSlot | null;
   ready: boolean;
+  pending: boolean;
 } {
   const contentType = attachment?.contentType;
   const originalFilename = attachment?.originalFilename;
@@ -46,9 +47,10 @@ export function useAttachmentViewerSlot(attachment: ViewableAttachment | null | 
     const match = findAttachmentViewer(slots, { contentType, originalFilename, byteSize });
     return match ? [match] : [];
   }, [byteSize, contentType, originalFilename]);
-  const { slots, isLoading } = usePluginSlots({ slotTypes: ["attachmentViewer"], enabled: Boolean(attachment), select });
+  const { slots, isLoading, listPending, modulesLoading } = usePluginSlots({ slotTypes: ["attachmentViewer"], enabled: Boolean(attachment), select });
   const slot = slots[0] ?? null;
-  return { slot, ready: slot !== null && !isLoading };
+  const pending = Boolean(attachment && !hostPreviewsAttachment(attachment)) && (listPending || (slot !== null && modulesLoading));
+  return { slot, ready: slot !== null && !isLoading, pending };
 }
 
 export function useOpensInTaskPanel(enabled: boolean): (attachment: ViewableAttachment) => boolean {

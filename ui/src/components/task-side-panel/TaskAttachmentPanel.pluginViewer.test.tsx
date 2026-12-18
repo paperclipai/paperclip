@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { IssueAttachment } from "@paperclipai/shared";
 import type { PluginAttachmentViewerProps } from "@paperclipai/plugin-sdk/ui";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { queryKeys } from "@/lib/queryKeys";
 import type { ResolvedPluginSlot } from "@/plugins/slots";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 
@@ -13,6 +14,8 @@ import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 const state = vi.hoisted(() => ({
   slots: [] as unknown[],
   isLoading: false,
+  listPending: false,
+  modulesLoading: false,
   fail: false,
   received: null as PluginAttachmentViewerProps["attachment"] | null,
   context: null as unknown,
@@ -24,6 +27,8 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: ({ select }: { select?: (slots: ResolvedPluginSlot[]) => ResolvedPluginSlot[] }) => ({
     slots: select ? select(state.slots as ResolvedPluginSlot[]) : state.slots,
     isLoading: state.isLoading,
+    listPending: state.listPending,
+    modulesLoading: state.modulesLoading,
   }),
   PluginSlotMount: ({ slot, context, componentProps, fallback }: { slot: ResolvedPluginSlot; context: unknown; componentProps: { attachment: PluginAttachmentViewerProps["attachment"] }; fallback: ReactNode }) => {
     if (state.fail) return fallback;
@@ -49,14 +54,16 @@ let container: HTMLDivElement;
 let client: QueryClient;
 const fetchMock = vi.fn();
 
-async function render(item: IssueAttachment = attachment) {
+async function render(item: IssueAttachment = attachment, settled = true) {
   state.attachments = [item];
   await act(async () => root.render(<QueryClientProvider client={client}><TaskAttachmentPanel issueId="issue-1" attachmentId={item.id} /></QueryClientProvider>));
-  await vi.waitFor(() => expect(container.textContent).not.toContain("Loading file"));
+  await vi.waitFor(() => expect(client.getQueryState(queryKeys.issues.attachments("issue-1"))?.status).toBe("success"));
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  if (settled) await vi.waitFor(() => expect(container.textContent).not.toContain("Loading file"));
 }
 
 beforeEach(() => {
-  Object.assign(state, { slots: [viewerSlot], isLoading: false, fail: false, received: null, context: null });
+  Object.assign(state, { slots: [viewerSlot], isLoading: false, listPending: false, modulesLoading: false, fail: false, received: null, context: null });
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
   document.body.append(container);
@@ -106,11 +113,29 @@ it("keeps the core message for a file over the viewer limit", async () => {
   expect(container.textContent).toContain("not supported for text preview");
 });
 
-it("keeps the core view while the viewer module loads", async () => {
+it("shows a loading state, not the no-preview message, while the matching viewer module loads", async () => {
   state.isLoading = true;
-  await render();
+  state.modulesLoading = true;
+  await render(attachment, false);
   expect(container.querySelector("[data-testid=plugin-viewer]")).toBeNull();
-  expect(container.textContent).toContain("Download file");
+  expect(container.querySelector("[role=status]")?.textContent).toBe("Loading file…");
+  expect(container.textContent).not.toContain("not supported");
+});
+
+it("shows a loading state, not the no-preview message, while the viewer list loads", async () => {
+  state.slots = [];
+  state.isLoading = true;
+  state.listPending = true;
+  await render(attachment, false);
+  expect(container.querySelector("[role=status]")?.textContent).toBe("Loading file…");
+  expect(container.textContent).not.toContain("not supported");
+});
+
+it("shows the no-preview message with the download when the viewer list fails", async () => {
+  state.slots = [];
+  await render();
+  expect(container.textContent).toContain("not supported for text preview");
+  expect(container.querySelector("a[href='/api/attachments/att-1/content?download=1']")).not.toBeNull();
 });
 
 it("shows a readable message and keeps the download control when the viewer fails", async () => {
@@ -139,6 +164,8 @@ it("keeps the core text preview when a ready viewer also matches a text file", a
 it("keeps the core text preview while a viewer that matches a text file loads", async () => {
   state.slots = [textViewerSlot];
   state.isLoading = true;
+  state.listPending = true;
+  state.modulesLoading = true;
   fetchMock.mockResolvedValue(new Response("hello", { status: 200 }));
   await render(textAttachment);
   expect(container.querySelector("[data-testid=plugin-viewer]")).toBeNull();

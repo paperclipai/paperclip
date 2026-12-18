@@ -455,8 +455,11 @@ and chat file links, the same way text files open. A modifier click on a file
 link and every surface outside the task view keep the normal link. The host
 keeps the file name and the download control above the viewer. The viewer reads
 the file with the host-provided `attachment.readContent()`. A viewer that fails
-to render shows a host message, and the download control stays available. While
-the viewer module loads, the panel shows the core view.
+to render shows a host message, and the download control stays available. For a
+file the core cannot preview, the panel shows a loading state while the viewer
+list or the matching viewer's module loads. It shows the core no-preview message
+and the download only after the list has loaded with no match, or when the list
+fails to load.
 
 A task side panel can declare an optional `closePath` with the same path rules as
 `availabilityPath`. The host sends a POST to it when the person closes the panel

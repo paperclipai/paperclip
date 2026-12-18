@@ -122,6 +122,8 @@ type UsePluginSlotsResult = {
   errorMessage: string | null;
   error: unknown;
   retry: () => void;
+  listPending: boolean;
+  modulesLoading: boolean;
 };
 
 /**
@@ -719,6 +721,8 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
     errorMessage: reportedError ? describeError(reportedError).body : null,
     error: reportedError,
     retry,
+    listPending: queryEnabled && query.status === "pending",
+    modulesLoading: !modulesLoaded,
   };
 }
 
