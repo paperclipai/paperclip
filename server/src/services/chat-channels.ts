@@ -3435,20 +3435,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     });
     let ordinaryFailed = false;
     let ordinaryError: unknown = null;
-    let rows: Array<Pick<DeliveryRow, "id" | "endpointId" | "normalizedEvent">> = [];
+    let rows: DeliveryRow[] = [];
     try {
       const now = new Date();
       const staleBefore = new Date(
         now.getTime() - DELIVERY_PROCESSING_STALE_MS,
       );
       rows = await db
-        .select({
-          id: chatDeliveries.id,
-          endpointId: chatDeliveries.endpointId,
-          normalizedEvent: sql<DeliveryRow["normalizedEvent"]>`jsonb_build_object(
-            'conversation', ${chatDeliveries.normalizedEvent}->'conversation',
-            'lifecycle', ${chatDeliveries.normalizedEvent}->'lifecycle')`,
-        })
+        .select()
         .from(chatDeliveries)
         .where(
           and(
