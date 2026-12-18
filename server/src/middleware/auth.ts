@@ -496,7 +496,16 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const agentRecord = await loadAgentAuthentication(db, claims.sub);
+      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
+      const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
+      const [agentRecord, [identityRun]] = await Promise.all([
+        loadAgentAuthentication(db, claims.sub),
+        runHeaderMismatch ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
+          runId: claims.run_id,
+          companyId: claims.company_id,
+          agentId: claims.sub,
+        }),
+      ]);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -516,8 +525,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
-      if (normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id) {
+      if (normalizedRunIdHeader && runHeaderMismatch) {
         await auditAgentJwtRunHeaderMismatch(db, {
           companyId: claims.company_id,
           agentId: claims.sub,
@@ -536,11 +544,6 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const [identityRun] = await loadAgentRunAuthentication(db, {
-        runId: claims.run_id,
-        companyId: claims.company_id,
-        agentId: claims.sub,
-      });
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;

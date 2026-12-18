@@ -39,6 +39,7 @@ import {
 } from "../lib/live-invalidation-batcher";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
+import { consumeOwnRecentTaskMutationEcho } from "../lib/recent-tasks";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
 import {
   createContext,
@@ -1896,12 +1897,14 @@ function buildActivityToast(
   }
 
   const commentId = readString(details?.commentId);
+  const isFastResponse = readString(details?.origin) === "fast_response";
   const snippet = markdownToPlainText(readString(details?.bodySnippet) ?? "");
   const change = changeDesc ? changeDesc.charAt(0).toUpperCase() + changeDesc.slice(1) : null;
   const taskTitle = issue.title?.trim() ? title : null;
   const fallback = change ?? (taskTitle ? `Commented on ${taskTitle}` : "Added a comment");
   return {
     actor: toastActor,
+    ...(isFastResponse && toastActor ? { actorPosition: "top-right" as const } : {}),
     title: truncate(actor.replace(/\s+/g, " "), 120),
     body: truncate(snippet ? (change ? `${change}: ${snippet}` : snippet) : fallback, 240),
     tone: "info",
@@ -2318,11 +2321,9 @@ function invalidateActivityQueries(
   const subtaskParents = Array.isArray(payload.recentSubtaskParentIds)
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string") : undefined;
   if (action?.startsWith("recent_tasks.")) {
-    // Recents are personal and kept on the server. The live socket delivers
-    // these events only to the owner's connections and strips details; a
-    // payload that still names another person is not for this client.
     const ownerId = readString(details?.userId);
-    if (!ownerId || ownerId === (currentActor.userId ?? "local-board")) {
+    const clientMutationId = readString(payload.clientMutationId) ?? readString(details?.clientMutationId);
+    if ((!ownerId || ownerId === (currentActor.userId ?? "local-board")) && !consumeOwnRecentTaskMutationEcho(companyId, action, clientMutationId)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.recentTasks.all(companyId) });
     }
     return;
@@ -2446,7 +2447,7 @@ function invalidateActivityQueries(
       actorId === currentActor.agentId);
 
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
-    queryClient.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
   }
 
   if (isReplayWorkContentSourceChange(action)) {

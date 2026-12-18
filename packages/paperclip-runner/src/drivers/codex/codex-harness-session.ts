@@ -265,6 +265,7 @@ export class CodexHarnessSession
       this.dispositionOnlyRecoveryConsumed = true;
       this.dispositionOnlyRecoveryTurnId = null;
     }
+    this.awaitingProviderTurn = false;
     // The submitted text is part of the canonical record so a tracer can show
     // the operator's own message without keeping shadow state next to the
     // reducer. A compaction turn submits no message.
@@ -478,6 +479,7 @@ export class CodexHarnessSession
       return;
     }
     if (this.awaitingProviderTurn && this.activeTurnId === null && !this.turnStartPending) {
+      this.awaitingProviderTurn = false;
       this.emit(
         "item.completed",
         {
@@ -949,6 +951,9 @@ export class CodexHarnessSession
       goal:
         this.currentGoal === null ? null : structuredClone(this.currentGoal),
       lineage: this.lineage(),
+      ...(this.descendantOwnerTurnByThread.size > 0
+        ? { descendantOwnerTurns: Object.fromEntries(this.descendantOwnerTurnByThread) }
+        : {}),
       lastSourceSequence: this.sourceSequence,
       ...(this.awaitingProviderTurn ? { awaitingProviderTurn: true } : {}),
     };

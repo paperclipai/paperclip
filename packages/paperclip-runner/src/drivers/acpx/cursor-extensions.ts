@@ -316,16 +316,19 @@ export function createCursorNotificationNormalizer(input: { workspacePath: strin
       return events;
     }
     if (method === "cursor/task") {
-      const subtype = typeof request.subagentType === "string" ? request.subagentType : object(request.subagentType).custom;
       const durationMs = request.durationMs;
       if (durationMs !== undefined && (!Number.isSafeInteger(durationMs) || Number(durationMs) < 0)) throw new Error("Cursor task duration must be a nonnegative integer");
       return [{ eventType: "delegation.completed", itemId, payload: {
         schema: "paperclip.delegation.v1", delegationId: itemId, action: "spawn", status: "completed",
-        children: [{ childId: stableId(optionalText(request.agentId, "agentId", 1_000) ?? toolCallId),
-          role: optionalText(subtype, "subagentType", 160) ?? null,
-          model: optionalText(request.model, "model", 240) ?? null, status: "completed",
+        children: [{
+          childId: itemId,
+          role: cursorTaskSubagentRole(request.subagentType),
+          model: cursorShortText(request.model, 240),
+          status: "completed",
           summary: requiredText(request.description, "description", 4_000),
-          activitySummary: [requiredText(request.prompt, "prompt", 3_800), durationMs === undefined ? undefined : `Duration: ${durationMs} ms`].filter(Boolean).join("\n"),
+          activitySummary: durationMs === undefined ? null : `Duration: ${durationMs} ms`,
+          prompt: cursorShortText(request.prompt, 4_000),
+          result: null,
         }],
       } }];
     }
@@ -468,17 +471,54 @@ function cursorShortText(value: unknown, max: number): string | null {
   return trimmed && !trimmed.includes("\0") ? trimmed.slice(0, max) : null;
 }
 
-function cursorTaskSummaryFromTitle(title: unknown): string | null {
-  const raw = cursorShortText(title, 4_000);
-  if (!raw) return null;
-  const stripped = raw.replace(/^Task:\s*/i, "").trim();
-  return stripped || raw;
+const GENERIC_CURSOR_TASK_TITLES = new Set([
+  "tool",
+  "tool call",
+  "tool_call",
+  "acp_tool",
+]);
+
+function isGenericCursorTaskTitle(value: string): boolean {
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(
+      /\s*\((?:pending|in[_ -]?progress|completed|failed|cancelled|canceled)\)$/,
+      "",
+    );
+  return !normalized || GENERIC_CURSOR_TASK_TITLES.has(normalized);
 }
 
-function cursorTaskSubagentRole(value: unknown): string | null {
-  if (typeof value === "string") return cursorShortText(value, 160);
+function cursorTaskSummaryFromTitle(title: unknown): string | null {
+  const raw = cursorShortText(title, 4_000);
+  if (!raw || isGenericCursorTaskTitle(raw)) return null;
+  const stripped = raw.replace(/^Task:\s*/i, "").trim();
+  if (!stripped || isGenericCursorTaskTitle(stripped)) return null;
+  return stripped;
+}
+
+function cursorTaskSubagentRole(value: unknown, depth = 0): string | null {
+  if (depth > 3) return null;
+  if (typeof value === "string") {
+    const text = cursorShortText(value, 160);
+    return text && text.toLowerCase() !== "unspecified" ? text : null;
+  }
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-    return cursorShortText((value as Record<string, unknown>).custom, 160);
+    const record = value as Record<string, unknown>;
+    if (record.custom !== undefined) {
+      return cursorTaskSubagentRole(record.custom, depth + 1);
+    }
+    for (const key of ["name", "type", "role"] as const) {
+      if (typeof record[key] === "string") {
+        const named = cursorTaskSubagentRole(record[key], depth + 1);
+        if (named) return named;
+      }
+    }
+    for (const key of Object.keys(record)) {
+      if (key === "custom" || key.toLowerCase() === "unspecified") continue;
+      const role = cursorShortText(key, 160);
+      if (role) return role;
+    }
   }
   return null;
 }

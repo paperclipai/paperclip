@@ -451,6 +451,7 @@ export function setupLiveEventsWebSocketServer(
         if (!viewerId || details.userId !== viewerId) return null;
         return { ...event, payload: {
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+          ...(typeof details.clientMutationId === "string" ? { clientMutationId: details.clientMutationId } : {}),
         } };
       }
       if (context!.actor.source === "local_implicit") {
@@ -673,7 +674,7 @@ export function setupLiveEventsWebSocketServer(
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }
-    const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
+    const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, authorize: async (event, reads) => {
       const visible = await visibleEvent(event, reads);
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;

@@ -8,7 +8,7 @@ import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../dri
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
-import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
+import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
@@ -94,6 +94,9 @@ import {
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
   runAttachToolCatalogFits,
+  runAttachToolCatalogBytes,
+  initialCatalogRejections,
+  type InitialCatalogIdentity,
 } from "../control-plane/durable-prp-control-plane.js";
 import {
   type QualifiedAcpxAgent,
@@ -4107,7 +4110,10 @@ function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions):
   return resolvePinnedOpenCodeCommand();
 }
 
-function authorizedToolSet(
+export const RUNNER_AUTHORIZED_TOOL_LIMIT = 256;
+export const RUNNER_AUTHORIZED_TOOL_BYTES = 768 * 1024;
+
+export function authorizedToolSet(
   tools: readonly Readonly<Record<string, unknown>>[],
 ): Record<string, unknown> {
   const operations = tools
@@ -4152,10 +4158,10 @@ export function runnerCodexDynamicToolsFit(
   const supplied = [...tools, ...codexSemanticToolSpecs()];
   // Keep these bounds aligned with runner-core/provider_bridge.rs. Project
   // large optional catalogs before run.prepare; never raise the protocol caps.
-  if (supplied.length > 256) return false;
+  if (supplied.length > RUNNER_AUTHORIZED_TOOL_LIMIT) return false;
   try {
     const catalog = authorizedToolSet(supplied);
-    return Buffer.byteLength(JSON.stringify(catalog), "utf8") <= 768 * 1024 && runAttachToolCatalogFits(catalog, reservedRunAttachBytes);
+    return Buffer.byteLength(JSON.stringify(catalog), "utf8") <= RUNNER_AUTHORIZED_TOOL_BYTES && runAttachToolCatalogFits(catalog, reservedRunAttachBytes);
   } catch {
     return false;
   }
@@ -7715,32 +7721,62 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const preparations = new RunnerLaunchPreparationStore(this.#root);
       const saved = preparations.load(desiredIdentity);
       const previous = preparations.load(controlPlaneIdentity(controlPlaneState!));
-      if ((exactAuthority || warmRecovery !== null) && !saved) {
-        throw new Error("runner_launch_recovery_requirements_unavailable");
-      }
       const { paperclipNextAuthority: _authority, ...savedAttachment } =
         warmRecovery ? core.getCommand(warmRecovery.commandId)!.payload : {};
       const template = warmRecovery ? structuredClone(savedAttachment)
         : rotatedRunAttachPayload(controlPlaneState!, desiredIdentity, this.#authorizedTools,
           this.options.resumeCompletionContract);
+      const recordedProvider = warmRecovery
+        ? core.getCommand(warmRecovery.commandId)?.payload.provider
+        : exactAuthority ? record(controlPlaneState!.runAttachTemplate).provider : undefined;
+      const preparedContext = this.options.runtimeContext === undefined
+        ? previous?.requirements.runtimeContext
+          ?? ((exactAuthority || warmRecovery !== null)
+            ? (record(template.provider).runtimeContext as NativeRuntimeContextSnapshot | null | undefined) ?? null
+            : null)
+        : this.options.runtimeContext;
+      const preparedInstructions = this.options.baseInstructions
+        ?? (previous?.requirements.runtimeContext
+          ? retargetComposedInstructions(previous.requirements.instructions, previous.requirements.runtimeContext, preparedContext)
+          : previous?.requirements.instructions ?? String(record(template.provider).instructions ?? ""));
+      let recoveryPrepared = saved?.prepared;
+      let recoveryRequirements = saved?.requirements;
       if (saved) {
-        const recordedProvider = warmRecovery
-          ? core.getCommand(warmRecovery.commandId)?.payload.provider
-          : exactAuthority ? record(controlPlaneState!.runAttachTemplate).provider : undefined;
         if ((exactAuthority || warmRecovery !== null)
           && (recordedProvider === undefined || controllerCommandDigest(recordedProvider) !== controllerCommandDigest(saved.prepared.provider))) {
           throw new Error("runner_prepared_launch_recovery_changed");
         }
         template.provider = saved.prepared.provider;
+      } else if (exactAuthority || warmRecovery !== null) {
+        // Legacy adoption without authorizeRunnerAdoption still requires the
+        // local launch-preparation record; fresh-controller relaunches can
+        // reconstruct and validate it from the durable control-plane checkpoint.
+        const configurationId = !this.options.adoptExistingRunner
+          ? core.preparedLaunchConfigurationId(desiredIdentity)
+          : undefined;
+        if (!configurationId || !recordedProvider || typeof recordedProvider !== "object" || Array.isArray(recordedProvider)) {
+          throw new Error("runner_launch_recovery_requirements_unavailable");
+        }
+        const prior = record(recordedProvider);
+        const reconstructedRequirements = runnerProviderLaunchRequirements(this.options, desiredIdentity, {
+          model: prior.model,
+          approvalPolicy: prior.approvalPolicy,
+          permissions: prior.readOnly === true || record(prior.providerPolicy).readOnly === true || prior.collaborationMode === "plan"
+            ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
+          conversationMode: prior.conversationMode,
+          config: { include_collaboration_mode_instructions: prior.includeCollaborationModeInstructions !== false },
+        }, preparedContext, preparedInstructions);
+        const reconstructedPrepared: PreparedRunnerProviderLaunch = {
+          configurationId,
+          requirementsDigest: runnerLaunchRequirementsDigest(reconstructedRequirements),
+          provider: structuredClone(recordedProvider as Record<string, unknown>),
+        };
+        validatePreparedRunnerLaunch(reconstructedRequirements, reconstructedPrepared);
+        recoveryPrepared = reconstructedPrepared;
+        recoveryRequirements = reconstructedRequirements;
       }
-      const preparedContext = this.options.runtimeContext === undefined
-        ? previous?.requirements.runtimeContext ?? null : this.options.runtimeContext;
-      const preparedInstructions = this.options.baseInstructions
-        ?? (previous?.requirements.runtimeContext
-          ? retargetComposedInstructions(previous.requirements.instructions, previous.requirements.runtimeContext, preparedContext)
-          : previous?.requirements.instructions ?? String(record(template.provider).instructions ?? ""));
       environmentPrepared = await this.#prepareOwnedProvider(template, desiredIdentity,
-        preparedContext, preparedInstructions, saved?.prepared, saved?.requirements);
+        preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements);
       this.#runAttachTemplate = structuredClone(template);
     }
     if (rotatedAuthority || sourceAttachmentTarget) {
@@ -8893,6 +8929,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       abortOnClose,
       isClosed: () => this.#closed,
       throwIfFailed: () => this.#throwIfFailed(),
+      identity: this.#core?.store.state.identity,
       command: () => commandId === undefined
         ? this.#core?.store.state.commands.find((candidate) => candidate.type === type)
         : this.#core?.getCommand(commandId),
@@ -10660,6 +10697,21 @@ export function createStateChangeWaiterSet() {
   };
 }
 
+export function rejectedInitialCatalogCommand(error: unknown, identity: InitialCatalogIdentity, input: {
+  reserved: readonly Readonly<Record<string, unknown>>[];
+  direct: readonly Readonly<Record<string, unknown>>[];
+}): string | null {
+  if (!(error instanceof Error) || input.direct.length === 0) return null;
+  const receipt = initialCatalogRejections.get(error);
+  if (!receipt || receipt.runId !== identity.runId || receipt.runnerInstanceId !== identity.runnerInstanceId
+      || receipt.normalizedSessionId !== identity.normalizedSessionId) return null;
+  const required = [...input.reserved, ...codexSemanticToolSpecs()];
+  const initial = authorizedToolSet([...required, ...input.direct]);
+  if (initial.catalogDigest !== receipt.catalogDigest
+      || runAttachToolCatalogBytes(initial) - runAttachToolCatalogBytes(authorizedToolSet(required)) < receipt.requiredReduction) return null;
+  return receipt.commandId;
+}
+
 export async function waitForRunnerCommand(input: {
   type: string;
   deadline: number;
@@ -10668,7 +10720,8 @@ export async function waitForRunnerCommand(input: {
   abortOnClose: boolean;
   isClosed: () => boolean;
   throwIfFailed: () => void;
-  command: () => { status: string; result?: unknown } | undefined;
+  identity?: DurableRecoveryIdentity;
+  command: () => { status: string; result?: unknown; commandId?: string; controllerSeq?: number; payload?: unknown } | undefined;
   runnerHasExited: () => Promise<boolean>;
   failureCode: () => string;
   /** Bounded, content-free evidence of what the command waited behind. */
@@ -10701,6 +10754,17 @@ export async function waitForRunnerCommand(input: {
       const error = new Error(`PRP command ${input.type} ${command.status}: ${JSON.stringify(reportedResult,
         (key, value) => key === "providerFailure" ? undefined : value)}`) as RunnerCommandFailure;
       Object.defineProperty(error, "runnerCommandResult", { value: structuredClone(command.result), enumerable: false });
+      if (input.identity && input.type === "run.prepare" && command.controllerSeq === 1 && command.status === "failed"
+          && detail.code === "command_execution_failed" && detail.classification === "initial_tool_catalog_capacity"
+          && detail.providerFailure === undefined && detail.sidecarRejection === undefined) {
+        const result = record(command.result);
+        const catalogDigest = record(record(command.payload).authorizedTools).catalogDigest;
+        if (command.commandId && result.commandId === command.commandId && result.commandType === input.type
+            && result.controllerSeq === command.controllerSeq && result.status === command.status && typeof catalogDigest === "string") {
+          const { runId, runnerInstanceId, normalizedSessionId } = input.identity;
+          initialCatalogRejections.set(error, { runId, runnerInstanceId, normalizedSessionId, catalogDigest, commandId: command.commandId, requiredReduction: 1 });
+        }
+      }
       throw error;
     }
     return false;

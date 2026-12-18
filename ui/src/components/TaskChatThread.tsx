@@ -13,10 +13,8 @@ import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
-  ISSUE_DETAIL_CONTENT_PAINT_MARK,
-  ISSUE_DETAIL_CONTENT_MEASURE,
-  scheduleIssueDetailPaintMeasure,
   recordIssueDetailReadiness,
+  useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
@@ -59,6 +57,7 @@ import { TaskChatLiveTail } from "@/components/task-chat/TaskChatLiveTail";
 import { McpAppIssueProvider } from "@/components/mcp-app/McpAppIssueContext";
 import { ProviderToolIconsProvider } from "@/components/ProviderToolIcon";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
+import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
@@ -2123,6 +2122,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             turn: {
               id: turnId,
               kind: "turn",
+              sourceRunId: source.id,
               settled: true,
               historical,
               agentName:
@@ -2351,6 +2351,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turn: {
             id: turnId,
             kind: "turn",
+            sourceRunId: source.id,
             settled: true,
             historical,
             agentName:
@@ -2448,6 +2449,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             turn: {
               id: turnId,
               kind: "turn",
+              sourceRunId: liveRun.id,
               settled: true,
               agentName:
                 liveRun.agentName ??
@@ -3531,10 +3533,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     frame = requestAnimationFrame(revealWhenSettled);
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
-  useEffect(() => {
-    if (!historyRevealed || !issueId) return;
-    scheduleIssueDetailPaintMeasure(ISSUE_DETAIL_CONTENT_PAINT_MARK, ISSUE_DETAIL_CONTENT_MEASURE);
-  }, [historyRevealed, issueId]);
+  useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
   const retryHistory = () => {
     onRetryInitialHistory?.();
     retryLogs?.();
@@ -3712,6 +3711,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         onOpenSkill={onOpenSkill}
                         onOpenBrowser={onOpenBrowser}
                         companyId={companyId}
+                        activeTailRunId={tailRunId}
                         tail={
                           tailRunId ||
                           optimisticRunnerStartup ||
@@ -3801,6 +3801,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                                 : "Waiting for transcript...")
                                         }
                                       />
+                                      <PluginChatTurnEmbeds runId={tailRunId} />
                                     </TaskChatShimmerScope>
                                   )}
                                   </TaskChatShimmerScope>

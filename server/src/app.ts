@@ -1,4 +1,5 @@
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
+import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
 import { registerIdleMcpOwners } from "./services/public-mcp/idle-sleep-proof.js";
@@ -262,6 +263,7 @@ import {
 import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./services/managed-plugin-uninstall.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
+import { getHiddenSettings } from "./services/settings-visibility.js";
 import {
   createPluginWorkerManager,
   type PluginWorkerManager,
@@ -676,6 +678,7 @@ export async function createApp(
   const agentAvatars = agentAvatarRoutes();
   app.use("/api", agentAvatars.router);
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
+  registerDbPluginWorkerManager(db, workerManager);
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
   }));
@@ -864,9 +867,9 @@ export async function createApp(
   api.use(agentChatMessageRoutes(db));
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db));
-  api.use(statusCardRoutes(db));
+  api.use(statusCardRoutes(db, { heartbeat: headlessHeartbeat }));
   api.use(recordRoutes(db, opts.storageService));
-  api.use(coordinationRoutes(db));
+  api.use(coordinationRoutes(db, { heartbeat: headlessHeartbeat }));
   api.use(teamsCatalogRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
@@ -1536,7 +1539,7 @@ export async function createApp(
   deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db).deliveryTask);
   deliveryWork.register(
     DELIVERY_QUEUES.managedChannelPools,
-    createManagedChannelPoolWorker(db, heartbeatService(db)).deliveryTask,
+    createManagedChannelPoolWorker(db, heartbeatService(db, { pluginWorkerManager: workerManager })).deliveryTask,
   );
 
 
@@ -1597,16 +1600,19 @@ export async function createApp(
   // runs — can sequence on it. It never rejects.
   const managedUninstall = resolveManagedPluginUninstallKeys(managedAutoInstallKeys === null ? [] : opts.managedPluginUninstall ?? [], distributionPlugins);
   if (managedUninstall.unknownKeys.length > 0) logger.warn({ keys: managedUninstall.unknownKeys }, "managed plugin uninstall keys are not in the bundled catalog");
+  const operatorManagedPlugins =
+    managedAutoInstallKeys !== null && getHiddenSettings().has("instance.plugins");
   const bundledPluginManifestsReady = uninstallManagedPlugins(managedUninstall.pluginKeys, {
     registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
     { registry: pluginRegistry, loader, lifecycle, logger },
-    // Managed mode reinstalls soft-uninstalled bundles (the control plane
-    // owns provisioning); self-hosted leaves an operator's uninstall alone.
-    // Disabled plugins never start automatically. Added distribution permissions
-    // still enter upgrade_pending so enabling them requires an operator decision.
-    { reinstallUninstalled: managedAutoInstallKeys !== null, preservePackagePath: managedAutoInstallKeys !== null },
+    {
+      reinstallUninstalled: managedAutoInstallKeys !== null,
+      preservePackagePath: managedAutoInstallKeys !== null,
+      autoApproveDistributionCapabilities: managedAutoInstallKeys !== null,
+      recoverUpgradePendingDistributionPlugins: operatorManagedPlugins,
+    },
   ));
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
   const bundledPluginsStartup = bundledPluginManifestsReady

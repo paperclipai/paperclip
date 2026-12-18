@@ -40,6 +40,7 @@ export interface AgentAvatarServiceOptions {
   prewarmWorker?: boolean;
   prewarmCommonRest?: boolean;
   prewarmSizes?: readonly AgentAvatarSize[];
+  prewarmPortraitSizes?: readonly AgentAvatarSize[];
   maxResizeConcurrency?: number;
   maxResizeQueue?: number;
   downscale?: (sourceBytes: Buffer, targetPixelSize: number) => Promise<Buffer>;
@@ -54,6 +55,7 @@ export const DEFAULT_AGENT_AVATAR_RESIZE_MAX_QUEUE = 64;
  * 18 palettes × 5 sizes = 90 PNGs (~277 KiB total, <1% of the 32 MiB cache budget).
  */
 export const DEFAULT_AGENT_AVATAR_PREWARM_SIZES: readonly AgentAvatarSize[] = [24, 32, 16, 20, 48] as const;
+export const DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES: readonly AgentAvatarSize[] = [48, 128] as const;
 const PREWARM_CACHE_BUDGET_RATIO = 0.25;
 const MAX_AGENT_AVATAR_OBJECT_BYTES = 8 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -393,6 +395,13 @@ export function createAgentAvatarService(
     const prewarmBudgetBytes = Math.floor(maxCacheBytes * PREWARM_CACHE_BUDGET_RATIO);
     if (prewarmBudgetBytes <= 0) return Promise.resolve(0);
     const sizes = options?.prewarmSizes ?? DEFAULT_AGENT_AVATAR_PREWARM_SIZES;
+    const portraitSizes =
+      options?.prewarmPortraitSizes
+      ?? (options?.prewarmSizes !== undefined ? [] : DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES);
+    const targets: Array<{ size: AgentAvatarSize; view: AgentAvatarView }> = [
+      ...sizes.map((size) => ({ size, view: "front" as const })),
+      ...portraitSizes.map((size) => ({ size, view: "portrait" as const })),
+    ];
     const palettes: ReadonlyArray<AgentPaletteId | "muted-dream"> = [...AGENT_PALETTE_IDS, "muted-dream"];
 
     const run = trackIdleWork(
@@ -400,7 +409,7 @@ export function createAgentAvatarService(
         let warmed = 0;
         let completedAll = true;
         let budgetExceeded = false;
-        for (const size of sizes) {
+        for (const { size, view } of targets) {
           for (const palette of palettes) {
             if (closed || budgetExceeded || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
               completedAll = false;
@@ -412,7 +421,7 @@ export function createAgentAvatarService(
               size,
               scale: 2,
               pose: "rest",
-              view: "front",
+              view,
               background: "transparent",
             };
             const key = avatarCacheKey(req);

@@ -43,6 +43,19 @@ function AnimatedToast({
     return () => cancelAnimationFrame(frame);
   }, []);
 
+  const actorAvatar = toast.actor?.type === "agent" ? (
+    <AgentAvatar
+      agent={{ id: toast.actor.id, name: toast.actor.name, appearance: toast.actor.appearance }}
+      size={24}
+    />
+  ) : toast.actor?.type === "user" ? (
+    <Avatar size="sm" aria-hidden="true">
+      {toast.actor.image && <AvatarImage src={toast.actor.image} alt="" />}
+      <AvatarFallback>{deriveInitials(toast.actor.name)}</AvatarFallback>
+    </Avatar>
+  ) : null;
+  const avatarInTopRight = Boolean(actorAvatar && toast.actorPosition === "top-right");
+
   return (
     <li
       className={cn(
@@ -54,15 +67,10 @@ function AnimatedToast({
       )}
     >
       <div className="flex items-start gap-3 px-3 py-2.5">
-        {toast.actor?.type === "agent" ? (
-          <AgentAvatar agent={{ id: toast.actor.id, name: toast.actor.name, appearance: toast.actor.appearance }} size={24} />
-        ) : toast.actor?.type === "user" ? (
-          <Avatar size="sm" aria-hidden="true">
-            {toast.actor.image && <AvatarImage src={toast.actor.image} alt="" />}
-            <AvatarFallback>{deriveInitials(toast.actor.name)}</AvatarFallback>
-          </Avatar>
-        ) : (
-          <span className={cn("mt-1 h-2 w-2 shrink-0 rounded-full", toneDotClasses[toast.tone])} />
+        {!avatarInTopRight && (
+          actorAvatar ?? (
+            <span className={cn("mt-1 h-2 w-2 shrink-0 rounded-full", toneDotClasses[toast.tone])} />
+          )
         )}
         <div className={cn("min-w-0 flex-1 wrap-anywhere", ANALYTICS_MASK_CLASS)}>
           <p className="text-sm font-semibold leading-5">{toast.title}</p>
@@ -93,14 +101,28 @@ function AnimatedToast({
               </Link>
             ) : null)}
         </div>
-        <button
-          type="button"
-          aria-label="Dismiss notification"
-          onClick={() => onDismiss(toast.id)}
-          className={`mt-0.5 shrink-0 rounded p-1 ${uiStyle("opacity-50 hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10", "hover:bg-current/10")}`}
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+        {avatarInTopRight ? (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {actorAvatar}
+            <button
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => onDismiss(toast.id)}
+              className={`shrink-0 rounded p-1 ${uiStyle("opacity-50 hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10", "hover:bg-current/10")}`}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => onDismiss(toast.id)}
+            className={`mt-0.5 shrink-0 rounded p-1 ${uiStyle("opacity-50 hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10", "hover:bg-current/10")}`}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
     </li>
   );

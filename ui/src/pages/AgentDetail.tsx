@@ -8,7 +8,7 @@ import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgent
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
 import {
   AI_PROVIDER_PLUGIN_HARNESSES,
@@ -23,7 +23,7 @@ import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperc
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
-import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
+import { characterStateForAgent } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
@@ -37,7 +37,6 @@ import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtI
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
-import { instanceSettingsApi } from "../api/instanceSettings";
 import { ApiError } from "../api/client";
 import { activityApi } from "../api/activity";
 import { accessApi } from "../api/access";
@@ -179,7 +178,9 @@ import { AgentReportingManager } from "./agent-detail/AgentReportingManager";
 import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../components/agent-detail/AgentPanels";
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
-  OVERVIEW_RECENT_TASKS_LIMIT,
+  AGENT_DETAIL_HEARTBEATS_LIMIT, OVERVIEW_RECENT_TASKS_LIMIT,
+  agentDetailBoardAccessQueryOptions,
+  agentDetailBuiltInAgentsQueryOptions,
   agentDetailCompanyAgentsQueryOptions,
   agentDetailHeartbeatsQueryOptions,
   agentOverviewActivitySummaryQueryOptions,
@@ -191,6 +192,7 @@ import {
   selectAgentOverviewRecentIssues,
   selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
+import { experimentalSettingsQueryOptions } from "./records/records-queries";
 import {
   isAgentDetailReadinessGateEnabled,
   resolveAgentDetailPageContentReady,
@@ -198,6 +200,7 @@ import {
   resolvePromptsTabPageContentReady,
 } from "./agent-detail/agent-detail-readiness";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
 import {
@@ -368,7 +371,6 @@ function agentViewDescription(view: AgentDetailView, name: string): string | nul
 }
 
 const AI_PROVIDER_PLUGIN_HARNESS_SET = new Set<string>(AI_PROVIDER_PLUGIN_HARNESSES);
-const AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS = 30_000;
 
 export function agentDetailHeaderAiAccountsQueryOptions(input: {
   companyId: string | null | undefined;
@@ -377,9 +379,7 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
   adapterConfig?: Record<string, unknown> | null;
   aiBinding: AiRuntimeConnectionBinding | undefined;
   isRedirectingToDefaultTab: boolean;
-  listAiConnections?: typeof aiConnectionsApi.list;
 }) {
-  const listAiConnections = input.listAiConnections ?? aiConnectionsApi.list;
   const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
   const canMatchManagedHarness = Boolean(
     !input.isRedirectingToDefaultTab
@@ -391,13 +391,9 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
     && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
     && input.aiBinding.method === "api_key",
   );
-  return {
-    queryKey: ["ai-connections", input.companyId ?? "__none__"] as const,
-    queryFn: () => listAiConnections(input.companyId!),
+  return aiConnectionsQueryOptions(input.companyId, {
     enabled: canMatchManagedHarness,
-    staleTime: AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS,
-    refetchOnWindowFocus: false as const,
-  };
+  });
 }
 
 export function AgentDetail() {
@@ -489,11 +485,7 @@ export function AgentDetail() {
   }, [canonicalAgentRef, navigate, prepareAgentNavigation, routeAgentRef]);
   const agentLookupRef = agent?.id ?? routeAgentRef;
   const resolvedAgentId = agent?.id ?? null;
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-    enabled: !isRedirectingToDefaultTab,
-  });
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions({ enabled: !isRedirectingToDefaultTab }));
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
@@ -503,17 +495,16 @@ export function AgentDetail() {
     ? resourceMembershipState(membershipsQuery.data, "agent", resolvedAgentId)
     : "joined";
 
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-    enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId,
-  });
+  const { data: experimentalSettings } = useQuery(
+    experimentalSettingsQueryOptions({ enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId }),
+  );
   const builtInAgentsEnabled = experimentalSettings?.enableBuiltInAgents === true;
-  const { data: builtInStates } = useQuery({
-    queryKey: queryKeys.builtInAgents.list(resolvedCompanyId!),
-    queryFn: () => builtInAgentsApi.list(resolvedCompanyId!),
-    enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId && builtInAgentsEnabled,
-  });
+  const { data: builtInStates } = useQuery(
+    agentDetailBuiltInAgentsQueryOptions({
+      companyId: resolvedCompanyId,
+      enabled: !isRedirectingToDefaultTab && builtInAgentsEnabled,
+    }),
+  );
   const builtInState = builtInAgentsEnabled
     ? builtInStates?.find((entry) => entry.agentId === resolvedAgentId) ?? null
     : null;
@@ -577,11 +568,14 @@ export function AgentDetail() {
           ? "disable"
           : null;
 
-  const { data: runtimeState } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(resolvedAgentId ?? routeAgentRef),
-    queryFn: () => agentsApi.runtimeState(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedAgentId) && needsOverviewData,
-  });
+  const { data: runtimeState } = useQuery(
+    agentRuntimeStateQueryOptions({
+      agentId: resolvedAgentId,
+      fallbackAgentRef: routeAgentRef,
+      companyId: resolvedCompanyId,
+      enabled: needsOverviewData,
+    }),
+  );
 
   const agentAiBinding = useMemo(
     () => aiRuntimeConnectionBindingSchema.safeParse(asRecord(agent?.runtimeConfig)?.aiConnection).data,
@@ -1672,8 +1666,8 @@ export function AgentOverview({
     count: activitySummary.data?.count ?? 0,
     atLeast: Boolean(activitySummary.data?.capped),
   };
-  const runsThisWeek = countSince(runs, weekAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT);
-  const recentFailures = countSince(runs, twoDaysAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, (run) => run.status === "failed");
+  const runsThisWeek = countSince(runs, weekAgo, AGENT_DETAIL_HEARTBEATS_LIMIT);
+  const recentFailures = countSince(runs, twoDaysAgo, AGENT_DETAIL_HEARTBEATS_LIMIT, (run) => run.status === "failed");
   const budget = agent.budgetMonthlyCents ?? 0;
   const spent = agent.spentMonthlyCents ?? 0;
   const budgetPercent = budget > 0 ? Math.round((spent / budget) * 100) : null;
@@ -3585,21 +3579,11 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
       });
     }
   }, [isTerminalRun, queryClient, run.companyId, run.id]);
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions());
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: ({ signal }) => instanceSettingsApi.getExperimental({ signal }),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
   const paperclipDeveloperMode =
     experimentalSettings?.enablePaperclipDeveloperMode === true;
   const runToolbarSlotsResult = usePluginSlots({

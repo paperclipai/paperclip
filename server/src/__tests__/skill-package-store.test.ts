@@ -299,9 +299,9 @@ describe.skipIf(!support.supported)("external skill packages", () => {
 
   it("automatically converts legacy rows, clears verified payloads and preserves version identities", async () => {
     const companyId = await company();
-    const [snapshot] = await db.insert(snapshots).values({ companyId, contentHash: skillSnapshotHash(files), fileInventory: files }).returning();
+    const [snapshot] = await db.insert(snapshots).values({ companyId, migrationAt: new Date(0), contentHash: skillSnapshotHash(files), fileInventory: files }).returning();
     const [skill] = await db.insert(companySkills).values({ companyId, key: "legacy", slug: "legacy", name: "Legacy", markdown: files[0]!.content }).returning();
-    const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 7,
+    const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 7, migrationAt: new Date(0),
       repositorySnapshotId: snapshot!.id, repositorySkillPath: files[0]!.path,
       fileInventory: [{ ...files[0]!, path: "SKILL.md" }] }).returning();
     const work = skillPackageWork(db, storage);
@@ -1134,7 +1134,10 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     put.mockRestore();
     const [pending] = await db.select().from(snapshots).where(eq(snapshots.companyId, companyId));
     expect(pending!.storage).toBeNull();
-    expect(new Date(pending!.upload!.expiresAt).getTime()).toBeLessThanOrEqual(Date.now());
+    // The claim and the retry predicate both use the database clock.
+    const [clock] = await db.select({ expired: sql<boolean>`(${snapshots.upload}->>'expiresAt')::timestamptz <= now()` })
+      .from(snapshots).where(eq(snapshots.id, pending!.id));
+    expect(clock!.expired).toBe(true);
     const id = await store.prepare(companyId, files);
     expect(id).toBe(pending!.id);
     const receipt = (await store.descriptor(companyId, id)).storage!;
@@ -1151,7 +1154,8 @@ describe.skipIf(!support.supported)("external skill packages", () => {
   });
 
   it("cancels queued and active uploads without publishing or leaking I/O capacity", async () => {
-    const ids = await Promise.all([company(), company(), company()]);
+    const limit = SKILL_PACKAGE_STORAGE_IO_CONCURRENCY;
+    const ids = await Promise.all(Array.from({ length: limit + 1 }, company));
     const active = new AbortController();
     const queued = new AbortController();
     const put = vi.spyOn(storage, "putFile").mockImplementation(async input => {
@@ -1162,15 +1166,15 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       throw new Error("Unreachable cancelled upload");
     });
     const store = skillPackageStore(db, storage);
-    const running = ids.slice(0, 2).map(id => store.prepare(id!, files, false, active.signal).catch(error => error));
+    const running = ids.slice(0, limit).map(id => store.prepare(id!, files, false, active.signal).catch(error => error));
     try {
-      await vi.waitFor(() => expect(put).toHaveBeenCalledTimes(2));
-      const waiting = store.prepare(ids[2]!, files, false, queued.signal).catch(error => error);
+      await vi.waitFor(() => expect(put).toHaveBeenCalledTimes(limit));
+      const waiting = store.prepare(ids[limit]!, files, false, queued.signal).catch(error => error);
       await vi.waitFor(async () => expect(await db.select({ id: snapshots.id }).from(snapshots)
-        .where(eq(snapshots.companyId, ids[2]!))).toHaveLength(1));
+        .where(eq(snapshots.companyId, ids[limit]!))).toHaveLength(1));
       queued.abort(new Error("queued cancellation"));
       expect((await waiting).message).toBe("queued cancellation");
-      expect(put).toHaveBeenCalledTimes(2);
+      expect(put).toHaveBeenCalledTimes(limit);
     } finally {
       active.abort(new Error("active cancellation"));
       await Promise.all(running);

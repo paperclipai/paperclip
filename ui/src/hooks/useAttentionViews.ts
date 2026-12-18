@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { hashKey, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
   AttentionCloseMode,
   AttentionFeed,
@@ -159,16 +159,37 @@ export function useAttentionViewFeed(
 ) {
   const queryClient = useQueryClient();
   const { userId } = useCoordinatorWorkspaceEnabled();
+  const enabled = !!companyId && !!userId && (options.enabled ?? true);
+  const feedKey = coordinatorAttentionQueryKey(companyId ?? "", userId, view);
   const query = useQuery({
-    queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
+    queryKey: feedKey,
     queryFn: async ({ signal }) => {
-      const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
-      if (companyId && userId) {
-        seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
+      let invalidatedWhileInFlight = false;
+      const summaryKey = companyId && userId ? coordinatorAttentionSummaryQueryKey(companyId, userId) : null;
+      const feedHash = hashKey(feedKey);
+      const summaryHash = summaryKey ? hashKey(summaryKey) : null;
+      const unsubscribe = summaryKey
+        ? queryClient.getQueryCache().subscribe((event) => {
+            if (event.type !== "updated" || event.action.type !== "invalidate") return;
+            if (event.query.queryHash === feedHash || event.query.queryHash === summaryHash) {
+              invalidatedWhileInFlight = true;
+            }
+          })
+        : undefined;
+      try {
+        const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
+        if (companyId && userId) {
+          seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
+          if (invalidatedWhileInFlight && summaryKey) {
+            void queryClient.invalidateQueries({ queryKey: summaryKey, exact: true, refetchType: "none" });
+          }
+        }
+        return feed;
+      } finally {
+        unsubscribe?.();
       }
-      return feed;
     },
-    enabled: !!companyId && !!userId && (options.enabled ?? true),
+    enabled,
     placeholderData: (previousData, previousQuery) => {
       if (!previousData || !previousQuery || !companyId || !userId) return undefined;
       if (previousData.companyId !== companyId) return undefined;
@@ -185,11 +206,51 @@ export function useAttentionViewFeed(
     refetchIntervalInBackground: false,
   });
   useEffect(() => {
-    if (companyId && userId && query.data && !query.isPlaceholderData) {
+    if (enabled && companyId && userId && query.data && !query.isPlaceholderData) {
       seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, view, query.dataUpdatedAt || Date.now());
     }
-  }, [companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
+  }, [enabled, companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
   return query;
+}
+
+export interface CoordinatorAttentionCountsOptions {
+  view?: AttentionFeedView;
+  enabled?: boolean;
+  enableFeed?: boolean;
+  enableSummaryFallback?: boolean;
+  refetchInterval?: number | false;
+}
+
+export function selectLatestAttentionCounts<
+  T extends Pick<SharedAttentionSummaryCounts, "generatedAt" | "deskBadgeCount" | "viewCounts" | "waitingCount" | "nextSnoozeAt">,
+>(snapshots: ReadonlyArray<{ data?: T; dataUpdatedAt: number }>): T | undefined {
+  return snapshots
+    .filter((snapshot): snapshot is { data: T; dataUpdatedAt: number } => snapshot.data !== undefined)
+    .sort(
+      (a, b) =>
+        ((Date.parse(b.data.generatedAt ?? "") || 0) - (Date.parse(a.data.generatedAt ?? "") || 0)) ||
+        b.dataUpdatedAt - a.dataUpdatedAt,
+    )[0]?.data;
+}
+
+export function useCoordinatorAttentionCounts(
+  companyId: string | null | undefined,
+  options: CoordinatorAttentionCountsOptions = {},
+) {
+  const { userId } = useCoordinatorWorkspaceEnabled();
+  const view = options.view ?? "mine";
+  const feed = useAttentionViewFeed(companyId, view, {
+    enabled: Boolean(options.enableFeed),
+  });
+  const cachedMine = useAttentionViewFeed(companyId, "mine", { enabled: false });
+  const mine = view === "mine" ? feed : cachedMine;
+  const feedFetching = feed.fetchStatus === "fetching" || mine.fetchStatus === "fetching";
+  const summary = useQuery(attentionSummaryQueryOptions(companyId, userId, {
+    enabled: (options.enabled ?? true) && (options.enableSummaryFallback ?? true) && !feedFetching,
+    refetchInterval: options.refetchInterval,
+  }));
+  const latestCounts = selectLatestAttentionCounts([feed, mine, summary]);
+  return { feed, mine, summary, latestCounts, feedFetching };
 }
 
 /**
@@ -324,13 +385,19 @@ export function useAttentionCloseActions(
   const toasts = useOptionalToastActions();
   const { userLabelMap, onClosed, onCloseFailed, onRestored } = options;
   const [bulkPending, setBulkPending] = useState(false);
+  const currentCompanyIdRef = useRef(companyId);
+  currentCompanyIdRef.current = companyId;
+
+  const invalidateCompany = useCallback((targetCompanyId: string | null | undefined) => {
+    if (!targetCompanyId) return;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.attention(targetCompanyId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inboxDismissals(targetCompanyId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(targetCompanyId) });
+  }, [queryClient]);
 
   const invalidate = useCallback(() => {
-    if (!companyId) return;
-    void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.inboxDismissals(companyId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
-  }, [companyId, queryClient]);
+    invalidateCompany(companyId);
+  }, [companyId, invalidateCompany]);
 
   const errorBody = useCallback((error: unknown) => {
     const details = readAttentionAlreadyClosed(error);
@@ -343,12 +410,17 @@ export function useAttentionCloseActions(
    * view again (PAP-749 plan §3). Resolves `false` when the server refused, so
    * a page can bring back a card it hid optimistically.
    */
-  const restore = useCallback(async (item: AttentionItem): Promise<boolean> => {
-    if (!companyId) return false;
+  const restoreForCompany = useCallback(async (
+    targetCompanyId: string | null | undefined,
+    item: AttentionItem,
+  ): Promise<boolean> => {
+    if (!targetCompanyId) return false;
     let restored = true;
     try {
-      await inboxDismissalsApi.restore(companyId, item.dismissalKey);
-      onRestored?.(item);
+      await inboxDismissalsApi.restore(targetCompanyId, item.dismissalKey);
+      if (currentCompanyIdRef.current === targetCompanyId) {
+        onRestored?.(item);
+      }
       toasts?.pushToast({
         id: `attention-restore-${item.id}`,
         title: "Restored",
@@ -359,21 +431,27 @@ export function useAttentionCloseActions(
       restored = false;
       toasts?.pushToast({ title: "Could not restore this card", body: errorBody(error), tone: "error" });
     }
-    invalidate();
+    invalidateCompany(targetCompanyId);
     return restored;
-  }, [companyId, errorBody, invalidate, onRestored, toasts]);
+  }, [errorBody, invalidateCompany, onRestored, toasts]);
 
-  const close = useMutation({
-    mutationFn: ({ item, mode, reason, until }: AttentionCloseRequest) =>
-      attentionApi.close(companyId!, item.sourceKind, item.subject.id, {
+  const restore = useCallback((item: AttentionItem): Promise<boolean> => (
+    restoreForCompany(companyId, item)
+  ), [companyId, restoreForCompany]);
+
+  const closeMutation = useMutation({
+    mutationFn: ({ companyId: targetCompanyId, item, mode, reason, until }: AttentionCloseRequest & { companyId: string }) =>
+      attentionApi.close(targetCompanyId, item.sourceKind, item.subject.id, {
         mode,
         reason: reason?.trim() || undefined,
         until: until ?? undefined,
         // The version the person saw: the card returns only when it changes.
         fingerprint: mode === "withdraw" ? undefined : item.changeFingerprint || undefined,
       }),
-    onSuccess: (result, { item, mode }) => {
-      onClosed?.(item, mode);
+    onSuccess: (result, { companyId: targetCompanyId, item, mode }) => {
+      if (currentCompanyIdRef.current === targetCompanyId) {
+        onClosed?.(item, mode);
+      }
       toasts?.pushToast({
         id: `attention-close-${item.id}`,
         dedupeKey: `attention-close-${item.dismissalKey}`,
@@ -382,19 +460,30 @@ export function useAttentionCloseActions(
           ? `Back ${new Date(result.until).toLocaleString()}.`
           : item.subject.title ?? undefined,
         tone: mode === "withdraw" ? "success" : "info",
-        ...(mode === "withdraw" ? {} : { ttlMs: 8000, action: { label: "Undo", onClick: () => void restore(item) } }),
+        ...(mode === "withdraw"
+          ? {}
+          : { ttlMs: 8000, action: { label: "Undo", onClick: () => void restoreForCompany(targetCompanyId, item) } }),
       });
     },
-    onError: (error, { item, mode }) => {
-      onCloseFailed?.(item, mode);
+    onError: (error, { companyId: targetCompanyId, item, mode }) => {
+      if (currentCompanyIdRef.current === targetCompanyId) {
+        onCloseFailed?.(item, mode);
+      }
       toasts?.pushToast({
         title: mode === "withdraw" ? "Could not withdraw this request" : "Could not hide this card",
         body: errorBody(error),
         tone: "error",
       });
     },
-    onSettled: invalidate,
+    onSettled: (_result, _error, { companyId: targetCompanyId }) => {
+      invalidateCompany(targetCompanyId);
+    },
   });
+
+  const close = useCallback((request: AttentionCloseRequest) => {
+    if (!companyId) return;
+    closeMutation.mutate({ ...request, companyId });
+  }, [closeMutation.mutate, companyId]);
 
   const transfer = useMutation({
     mutationFn: ({ item, userId, reason }: { item: AttentionItem; userId: string; reason?: string | null }) =>
@@ -452,8 +541,10 @@ export function useAttentionCloseActions(
   }, [companyId, invalidate, onClosed, toasts]);
 
   return {
-    close: close.mutate,
-    closingItemId: close.isPending ? close.variables?.item.id ?? null : null,
+    close,
+    closingItemId: closeMutation.isPending && closeMutation.variables?.companyId === companyId
+      ? closeMutation.variables.item.id ?? null
+      : null,
     transfer: transfer.mutate,
     transferringItemId: transfer.isPending ? transfer.variables?.item.id ?? null : null,
     restore,

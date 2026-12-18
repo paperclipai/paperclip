@@ -369,10 +369,10 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     expect(mocks.listInteractions).not.toHaveBeenCalled();
 
     // Opening the plan review panel beside card 1 also reuses item.interaction with zero listInteractions calls.
-    const openPlanButton = container.querySelector<HTMLButtonElement>('button[aria-label*="Open Plan"]');
-    expect(openPlanButton).not.toBeNull();
+    const openPlanLink = container.querySelector<HTMLAnchorElement>('a[aria-label*="Open Plan"]');
+    expect(openPlanLink).not.toBeNull();
     await act(async () => {
-      openPlanButton!.click();
+      openPlanLink!.click();
     });
     await flush();
 
@@ -463,8 +463,8 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     await flush();
 
     // Waiting tab badge shows summary's waitingCount even though feed was never fetched.
-    const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((btn) =>
-      btn.textContent?.startsWith("Waiting"),
+    const waitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) =>
+      link.textContent?.startsWith("Waiting"),
     );
     expect(waitingTab?.textContent).toBe("Waiting · 4");
 
@@ -503,8 +503,8 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     });
     await flush();
 
-    const loadingWaitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((btn) =>
-      btn.textContent?.startsWith("Waiting"),
+    const loadingWaitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) =>
+      link.textContent?.startsWith("Waiting"),
     );
     expect(loadingWaitingTab?.textContent).toBe("Waiting · 4");
   });
@@ -817,16 +817,42 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       await flush();
       expect(mocks.attentionList).toHaveBeenCalledTimes(1);
       expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
 
-      // Advance 50s (past the old 45s OFF_SURFACE_ATTENTION_SPACING_MS, within 60s staleTime)
-      // and switch to History -> reuses seeded summary with 0x /attention/summary calls.
-      nowMs += 50_000;
+      nowMs += 15_000;
       await act(async () => {
         navigateTo("/decisions?folder=history");
       });
       await flush();
       await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
       expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
+
+      nowMs += 10_000;
+      await act(async () => {
+        navigateTo("/decisions");
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
+
+      // Advance 50s (past the old 45s OFF_SURFACE_ATTENTION_SPACING_MS, within 60s staleTime)
+      // and switch to History -> reuses seeded summary with 0x /attention/summary calls.
+      nowMs += 25_000;
+      await act(async () => {
+        navigateTo("/decisions?folder=history");
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
 
       // Advance past 60s staleTime and trigger a window focus transition on History ->
       // refetchOnWindowFocus: false keeps /attention/summary at 0x.
@@ -836,7 +862,10 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
         focusManager.setFocused(true);
       });
       await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
       expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(2);
 
       // Explicit invalidation on History still fetches /attention/summary immediately.
       await act(async () => {

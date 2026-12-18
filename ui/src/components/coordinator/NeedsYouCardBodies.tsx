@@ -2,12 +2,11 @@ import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { FileText, TriangleAlert } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
-import { Link } from "@/lib/router";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { StalledReviewActions } from "@/components/StalledReviewActions";
 import { Button } from "@/components/ui/button";
-import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./NeedsYouCardKit";
+import { NeedsYouAnchor, NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./NeedsYouCardKit";
 
 /**
  * Bodies of the Needs You cards whose real action lives on the task (PAP-775,
@@ -47,10 +46,15 @@ function assigneeName(item: AttentionItem, agentMap?: ReadonlyMap<string, Agent>
   return userId ? userLabelMap?.get(userId) ?? null : null;
 }
 
-/** The primary "Open …" action: in-app navigation when given, else a link. */
+/** The primary "Open …" action: always a real anchor link so right-click / Cmd-click open in a new tab. */
 function OpenButton({ href, onOpen, variant = "default", children }: { href: string; onOpen?: (href: string) => void; variant?: "default" | "outline"; children: ReactNode }) {
-  if (onOpen) return <Button type="button" size="sm" variant={variant} onClick={() => onOpen(href)}>{children}</Button>;
-  return <Button asChild size="sm" variant={variant}><Link to={href}>{children}</Link></Button>;
+  return (
+    <Button asChild size="sm" variant={variant}>
+      <NeedsYouAnchor href={href} onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}>
+        {children}
+      </NeedsYouAnchor>
+    </Button>
+  );
 }
 
 /**
@@ -101,7 +105,7 @@ export function BlockedTaskCardBody({ item, companyId, agentMap, userLabelMap, l
   const panel = <NeedsYouPanel>
     {/* Without a separate blocker the task is the footer's, so the row only says its state (IA4). */}
     {blocking ? <NeedsYouPanelRow icon={<FileText />} title={taskLine(blocking)} meta={meta}
-      onOpen={href && onOpen ? () => onOpen(href) : undefined} /> : <NeedsYouPanelRow icon={<FileText />} title={meta ?? "Blocked"} />}
+      href={href ?? undefined} onOpen={href && onOpen ? () => onOpen(href) : undefined} /> : <NeedsYouPanelRow icon={<FileText />} title={meta ?? "Blocked"} />}
     {note ? <NeedsYouPanelNote>{note}</NeedsYouPanelNote> : null}
   </NeedsYouPanel>;
   if (stalledReview) {

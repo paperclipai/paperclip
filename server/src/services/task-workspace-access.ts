@@ -80,6 +80,9 @@ async function assertProjectReadDecision(
     if (actor.type === "agent" && decision.reason === "deny_low_trust_boundary") {
       throw new ProjectAccessDeniedError(projectId);
     }
+    if (actor.type === "agent" && decision.reason === "deny_project_private") {
+      throw new ProjectAccessDeniedError(projectId, decision.explanation, "private_project");
+    }
     throw forbidden(decision.explanation);
   }
 }
@@ -264,13 +267,13 @@ export async function assertTaskWorkspaceExecutionAccess(
     if (workspaceId && (!workspace || (!allowedDetachedReviewWorkspace && task.executionWorkspaceId !== workspace.id
       && !(selection?.kind === "existing" && selection.workspaceId === workspace.id)
       && !(pendingSelection?.kind === "existing" && pendingSelection.workspaceId === workspace.id)))) {
-      throw forbidden("Task workspace binding is unavailable");
+      throw forbidden("Task workspace binding is unavailable", { code: "task_workspace_binding_unavailable" });
     }
     if (input.projectWorkspaceId && input.projectWorkspaceId !== task.projectWorkspaceId
       && input.projectWorkspaceId !== workspace?.projectWorkspaceId
       && !(selection?.kind === "configured_source" && selection.projectWorkspaceId === input.projectWorkspaceId)
       && !(pendingSelection?.kind === "configured_source" && pendingSelection.projectWorkspaceId === input.projectWorkspaceId)) {
-      throw forbidden("Task workspace source binding is unavailable");
+      throw forbidden("Task workspace source binding is unavailable", { code: "task_workspace_binding_unavailable" });
     }
     if (selectedSourceId && !source) throw forbidden("Task workspace source is unavailable");
     if (selectedProjects.length !== projectIds.length) throw forbidden("Task workspace project is unavailable");

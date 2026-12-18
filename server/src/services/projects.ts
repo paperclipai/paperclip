@@ -5,7 +5,7 @@ import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "
 import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { enqueueProjectSkillSource, detachProjectSkillSource } from "./project-skill-source-bindings.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   projects,
@@ -14,7 +14,6 @@ import {
   projectGoals,
   goals,
   issues,
-  budgetPolicies,
   pluginManagedResources,
   plugins,
   projectWorkspaces,
@@ -47,6 +46,19 @@ import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig }
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { recordProjectLifecycleEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { hasUnsettledProjectCharges } from "../modules/execution-admission/index.js";
+import {
+  loadArchivedProjectListData,
+  loadProjectBudgetRows,
+  loadProjectGoalLinks,
+  loadProjectManagedRows,
+  loadProjectTaskCounts,
+  loadProjectWorkspaceBundle,
+  type ProjectBudgetRow,
+  type ProjectGoalLinkRow,
+  type ProjectManagedPluginRow,
+  type ProjectTaskCountRow,
+  type ProjectWorkspaceBundle,
+} from "./project-list-reads.js";
 
 type ProjectTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -174,23 +186,10 @@ interface ResolveProjectNameOptions {
   excludeProjectId?: string | null;
 }
 
-/** Batch-load goal refs for a set of projects. */
-async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals[]> {
-  if (rows.length === 0) return [];
-
-  const projectIds = rows.map((r) => r.id);
-
-  // Fetch join rows + goal titles in one query
-  const links = await db
-    .select({
-      projectId: projectGoals.projectId,
-      goalId: projectGoals.goalId,
-      goalTitle: goals.title,
-    })
-    .from(projectGoals)
-    .innerJoin(goals, eq(projectGoals.goalId, goals.id))
-    .where(inArray(projectGoals.projectId, projectIds));
-
+function buildProjectsWithGoals(
+  rows: ProjectRow[],
+  links: Array<{ projectId: string; goalId: string; goalTitle: string }>,
+): ProjectWithGoals[] {
   const map = new Map<string, ProjectGoalRef[]>();
   for (const link of links) {
     let arr = map.get(link.projectId);
@@ -212,6 +211,12 @@ async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals
       executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(r.executionWorkspacePolicy),
     } as ProjectWithGoals;
   });
+}
+
+async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals[]> {
+  if (rows.length === 0) return [];
+  const links = await loadProjectGoalLinks(db, rows[0]!.companyId, rows.map((r) => r.id));
+  return buildProjectsWithGoals(rows, links);
 }
 
 function toRuntimeService(row: WorkspaceRuntimeServiceRow): WorkspaceRuntimeService {
@@ -342,19 +347,6 @@ type ProjectWorkspaceAttachment = {
   workspaceProvider?: ProjectWithGoals["workspaceProvider"];
 };
 
-type ManagedProjectPluginRow = {
-  id: string;
-  pluginId: string;
-  pluginKey: string;
-  manifestJson: { displayName?: string | null };
-  resourceKind: string;
-  resourceKey: string;
-  resourceId: string;
-  defaultsJson: Record<string, unknown>;
-  createdAt: Date;
-  updatedAt: Date;
-};
-
 function assembleProjectWorkspaceAttachments(
   rows: ReadonlyArray<{
     id: string;
@@ -364,7 +356,7 @@ function assembleProjectWorkspaceAttachments(
   providerCatalog: Awaited<ReturnType<typeof listProjectWorkspaceProviders>> | null,
   workspaceRows: ProjectWorkspaceRow[],
   runtimeServicesByWorkspaceId: Map<string, WorkspaceRuntimeServiceRow[]>,
-  managedRows: ManagedProjectPluginRow[],
+  managedRows: ProjectManagedPluginRow[],
 ): ProjectWorkspaceAttachment[] {
   const sharedRuntimeServicesByWorkspaceId = new Map(
     Array.from(runtimeServicesByWorkspaceId.entries()).map(([workspaceId, services]) => [
@@ -443,41 +435,8 @@ async function loadProjectWorkspaceAttachments(
     options.workspaceProvider === false
       ? Promise.resolve(null)
       : listProjectWorkspaceProviders(db, companyId),
-    db
-      .select()
-      .from(projectWorkspaces)
-      .where(and(eq(projectWorkspaces.companyId, companyId), inArray(projectWorkspaces.projectId, projectIds)))
-      .orderBy(desc(projectWorkspaces.isPrimary), asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id))
-      .then(async (workspaceRows) => {
-        const runtimeServicesByWorkspaceId = workspaceRows.length === 0
-          ? new Map<string, WorkspaceRuntimeServiceRow[]>()
-          : await listCurrentRuntimeServicesForProjectWorkspaces(
-              db,
-              companyId,
-              workspaceRows.map((workspace) => workspace.id),
-            );
-        return { workspaceRows, runtimeServicesByWorkspaceId };
-      }),
-    db
-      .select({
-        id: pluginManagedResources.id,
-        pluginId: pluginManagedResources.pluginId,
-        pluginKey: pluginManagedResources.pluginKey,
-        manifestJson: plugins.manifestJson,
-        resourceKind: pluginManagedResources.resourceKind,
-        resourceKey: pluginManagedResources.resourceKey,
-        resourceId: pluginManagedResources.resourceId,
-        defaultsJson: pluginManagedResources.defaultsJson,
-        createdAt: pluginManagedResources.createdAt,
-        updatedAt: pluginManagedResources.updatedAt,
-      })
-      .from(pluginManagedResources)
-      .innerJoin(plugins, eq(pluginManagedResources.pluginId, plugins.id))
-      .where(and(
-        eq(pluginManagedResources.companyId, companyId),
-        eq(pluginManagedResources.resourceKind, "project"),
-        inArray(pluginManagedResources.resourceId, projectIds),
-      )),
+    loadProjectWorkspaceBundle(db, companyId, projectIds),
+    loadProjectManagedRows(db, companyId, projectIds),
   ]);
   return assembleProjectWorkspaceAttachments(
     rows,
@@ -513,15 +472,7 @@ async function hydrateProjects(
   }));
 }
 
-type TaskCountRow = { projectId: string | null; count: number };
-type ProjectBudgetRow = { scopeId: string; amount: number; windowKind: string };
-
-/**
- * Build the per-project task-count and budget lookups from the aggregate query
- * rows. Pure (no DB) so the merge logic can be unit-tested in isolation.
- * Only active policies with a positive amount surface as a budget.
- */
-export function buildProjectListMetricMaps(taskCountRows: TaskCountRow[], budgetRows: ProjectBudgetRow[]) {
+export function buildProjectListMetricMaps(taskCountRows: ProjectTaskCountRow[], budgetRows: ProjectBudgetRow[]) {
   const taskCountByProjectId = new Map<string, number>();
   for (const row of taskCountRows) {
     if (row.projectId) taskCountByProjectId.set(row.projectId, Number(row.count) || 0);
@@ -806,97 +757,18 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       const includeArchived = opts.includeArchived ?? true;
 
       let rows: ProjectRow[];
-      let workspaceBundle: {
-        workspaceRows: ProjectWorkspaceRow[];
-        runtimeServicesByWorkspaceId: Map<string, WorkspaceRuntimeServiceRow[]>;
-      };
-      let taskCountRows: TaskCountRow[];
+      let workspaceBundle: ProjectWorkspaceBundle;
+      let taskCountRows: ProjectTaskCountRow[];
       let providerCatalog: Awaited<ReturnType<typeof listProjectWorkspaceProviders>>;
       let withGoals: ProjectWithGoals[];
-      let managedRows: ManagedProjectPluginRow[];
+      let managedRows: ProjectManagedPluginRow[];
       let budgetRows: ProjectBudgetRow[];
 
-      const loadManagedRows = (projectIds: string[]) =>
-        db
-          .select({
-            id: pluginManagedResources.id,
-            pluginId: pluginManagedResources.pluginId,
-            pluginKey: pluginManagedResources.pluginKey,
-            manifestJson: plugins.manifestJson,
-            resourceKind: pluginManagedResources.resourceKind,
-            resourceKey: pluginManagedResources.resourceKey,
-            resourceId: pluginManagedResources.resourceId,
-            defaultsJson: pluginManagedResources.defaultsJson,
-            createdAt: pluginManagedResources.createdAt,
-            updatedAt: pluginManagedResources.updatedAt,
-          })
-          .from(pluginManagedResources)
-          .innerJoin(plugins, eq(pluginManagedResources.pluginId, plugins.id))
-          .where(and(
-            eq(pluginManagedResources.companyId, companyId),
-            eq(pluginManagedResources.resourceKind, "project"),
-            inArray(pluginManagedResources.resourceId, projectIds),
-          ));
-
-      const loadBudgetRows = (projectIds: string[]) =>
-        db
-          .select({
-            scopeId: budgetPolicies.scopeId,
-            amount: budgetPolicies.amount,
-            windowKind: budgetPolicies.windowKind,
-          })
-          .from(budgetPolicies)
-          .where(
-            and(
-              eq(budgetPolicies.companyId, companyId),
-              eq(budgetPolicies.scopeType, "project"),
-              eq(budgetPolicies.metric, "billed_cents"),
-              eq(budgetPolicies.isActive, true),
-              inArray(budgetPolicies.scopeId, projectIds),
-            ),
-          );
-
-      const loadWorkspaceBundle = async (projectIds?: string[]) => {
-        const workspaceRows = await db
-          .select()
-          .from(projectWorkspaces)
-          .where(
-            projectIds
-              ? and(eq(projectWorkspaces.companyId, companyId), inArray(projectWorkspaces.projectId, projectIds))
-              : eq(projectWorkspaces.companyId, companyId),
-          )
-          .orderBy(desc(projectWorkspaces.isPrimary), asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
-        const runtimeServicesByWorkspaceId = workspaceRows.length === 0
-          ? new Map<string, WorkspaceRuntimeServiceRow[]>()
-          : await listCurrentRuntimeServicesForProjectWorkspaces(
-              db,
-              companyId,
-              workspaceRows.map((workspace) => workspace.id),
-            );
-        return { workspaceRows, runtimeServicesByWorkspaceId };
-      };
-
       if (includeArchived) {
-        [rows, workspaceBundle, taskCountRows, providerCatalog] = await Promise.all([
-          db.select().from(projects).where(eq(projects.companyId, companyId)),
-          loadWorkspaceBundle(),
-          db
-            .select({
-              projectId: issues.projectId,
-              count: sql<number>`count(*)::int`,
-            })
-            .from(issues)
-            .where(and(eq(issues.companyId, companyId), isNotNull(issues.projectId), isNull(issues.conversationAgentId)))
-            .groupBy(issues.projectId),
-          listProjectWorkspaceProviders(db, companyId),
-        ]);
-        if (rows.length === 0) return [];
-        const projectIds = rows.map((row) => row.id);
-        [withGoals, managedRows, budgetRows] = await Promise.all([
-          attachGoals(db, rows),
-          loadManagedRows(projectIds),
-          loadBudgetRows(projectIds),
-        ]);
+        const loaded = await loadArchivedProjectListData(db, companyId);
+        if (!loaded) return [];
+        ({ workspaceBundle, taskCountRows, providerCatalog, managedRows, budgetRows } = loaded);
+        withGoals = buildProjectsWithGoals(loaded.rows, loaded.goalLinks);
       } else {
         [rows, providerCatalog] = await Promise.all([
           db.select().from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt))),
@@ -904,27 +776,16 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         ]);
         if (rows.length === 0) return [];
         const activeProjectIds = rows.map((row) => row.id);
-        [workspaceBundle, taskCountRows, withGoals] = await Promise.all([
-          loadWorkspaceBundle(activeProjectIds),
-          db
-            .select({
-              projectId: issues.projectId,
-              count: sql<number>`count(*)::int`,
-            })
-            .from(issues)
-            .where(
-              and(
-                eq(issues.companyId, companyId),
-                inArray(issues.projectId, activeProjectIds),
-                isNull(issues.conversationAgentId),
-              ),
-            )
-            .groupBy(issues.projectId),
-          attachGoals(db, rows),
+        let goalLinks: ProjectGoalLinkRow[];
+        [workspaceBundle, taskCountRows, goalLinks] = await Promise.all([
+          loadProjectWorkspaceBundle(db, companyId, activeProjectIds),
+          loadProjectTaskCounts(db, companyId, activeProjectIds),
+          loadProjectGoalLinks(db, companyId, activeProjectIds),
         ]);
+        withGoals = buildProjectsWithGoals(rows, goalLinks);
         [managedRows, budgetRows] = await Promise.all([
-          loadManagedRows(activeProjectIds),
-          loadBudgetRows(activeProjectIds),
+          loadProjectManagedRows(db, companyId, activeProjectIds),
+          loadProjectBudgetRows(db, companyId, activeProjectIds),
         ]);
       }
 

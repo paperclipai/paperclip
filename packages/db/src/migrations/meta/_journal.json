@@ -3893,6 +3893,34 @@
       "when": 1797522212161,
       "tag": "0557_tearful_star_brand",
       "breakpoints": true
+    },
+    {
+      "idx": 558,
+      "version": "7",
+      "when": 1797604762861,
+      "tag": "0558_flat_night_thrasher",
+      "breakpoints": true
+    },
+    {
+      "idx": 559,
+      "version": "7",
+      "when": 1797611718094,
+      "tag": "0559_panoramic_gambit",
+      "breakpoints": true
+    },
+    {
+      "idx": 560,
+      "version": "7",
+      "when": 1797618711369,
+      "tag": "0560_wild_whistler",
+      "breakpoints": true
+    },
+    {
+      "idx": 561,
+      "version": "7",
+      "when": 1797620377023,
+      "tag": "0561_funny_guardsmen",
+      "breakpoints": true
     }
   ]
 }

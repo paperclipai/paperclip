@@ -15,6 +15,8 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { EmptyState } from "@/components/EmptyState";
 import { PageSkeleton } from "@/components/PageSkeleton";
+import { isQueryViewSettled, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -31,6 +33,7 @@ import { formatDuration, TIMELINE_COLORS } from "@/lib/timeline/layout";
 import { cn } from "@/lib/utils";
 import { useLocation } from "@/lib/router";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
+import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 
 type RangePreset = "today" | "7d" | "30d" | "custom";
 const TIMELINE_INITIAL_PAGE_LIMIT = 200;
@@ -294,58 +297,6 @@ function TimelineSummaryStats({
   );
 }
 
-function useTimelineRequestSignal(requestKey: string) {
-  const controllersRef = useRef<Map<string, { key: string; controller: AbortController }>>(new Map());
-  const mountedRef = useRef(false);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    for (const [entryKey, entry] of controllersRef.current.entries()) {
-      if (entry.key !== requestKey) {
-        entry.controller.abort();
-        controllersRef.current.delete(entryKey);
-      }
-    }
-    const capturedKey = requestKey;
-    return () => {
-      mountedRef.current = false;
-      const capturedEntries = Array.from(controllersRef.current.entries()).filter(
-        ([, entry]) => entry.key === capturedKey,
-      );
-      queueMicrotask(() => {
-        if (!mountedRef.current) {
-          for (const [entryKey, entry] of capturedEntries) {
-            entry.controller.abort();
-            if (controllersRef.current.get(entryKey) === entry) {
-              controllersRef.current.delete(entryKey);
-            }
-          }
-        }
-      });
-    };
-  }, [requestKey]);
-
-  return useCallback(
-    (pageCursor: string) => {
-      for (const [entryKey, entry] of controllersRef.current.entries()) {
-        if (entry.key !== requestKey) {
-          entry.controller.abort();
-          controllersRef.current.delete(entryKey);
-        }
-      }
-      const entryKey = `${requestKey}\0${pageCursor}`;
-      const existing = controllersRef.current.get(entryKey);
-      if (existing && !existing.controller.signal.aborted) {
-        return existing.controller.signal;
-      }
-      const controller = new AbortController();
-      controllersRef.current.set(entryKey, { key: requestKey, controller });
-      return controller.signal;
-    },
-    [requestKey],
-  );
-}
-
 export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -380,17 +331,9 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
   }, [dateRange, scopedProjectId]);
 
   const timelineRequestKey = `${selectedCompanyId ?? ""}\0${dateRange.fromDate}\0${dateRange.toDate}\0${scopedProjectId ?? ""}`;
-  const getRequestSignal = useTimelineRequestSignal(timelineRequestKey);
+  const getRequestSignal = useScopedRequestSignal(timelineRequestKey);
 
-  const {
-    data: timelinePages,
-    isLoading,
-    error,
-    hasNextPage,
-    isFetchingNextPage,
-    isFetchNextPageError,
-    fetchNextPage,
-  } = useInfiniteQuery({
+  const timelineQuery = useInfiniteQuery({
     queryKey: [
       ...queryKeys.workTimeline(selectedCompanyId ?? ""),
       dateRange.fromDate,
@@ -422,8 +365,25 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
       };
     },
     enabled: !!selectedCompanyId && !!params && (!rawProjectId || streamlinedUiLoaded !== false),
-    staleTime: 30_000,
+    staleTime: 60_000,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const {
+    data: timelinePages,
+    isLoading,
+    error,
+    hasNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    fetchNextPage,
+  } = timelineQuery;
+  const timelineView = useQueryView(timelineQuery);
+  const timelineReady = Boolean(dateRangeError) || (
+    (!rawProjectId || streamlinedUiLoaded !== false) && isQueryViewSettled(timelineView.kind)
+  );
+  usePageContentReady(timelineReady, null, {
+    enabled: Boolean(selectedCompanyId),
   });
 
   const data = useMemo(

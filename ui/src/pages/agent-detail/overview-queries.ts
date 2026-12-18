@@ -1,6 +1,8 @@
 import type { QueryFunctionContext } from "@tanstack/react-query";
-import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type CompanySkillListItem } from "@paperclipai/shared";
+import type { CompanySkillListItem } from "@paperclipai/shared";
+import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
+import { builtInAgentsApi } from "@/api/builtInAgents";
 import { api } from "@/api/client";
 import { companySkillsApi } from "@/api/companySkills";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -9,6 +11,7 @@ import { queryKeys } from "@/lib/queryKeys";
 
 export const OVERVIEW_RECENT_TASKS_LIMIT = 5;
 export const OVERVIEW_ACTIVITY_LIMIT = 200;
+export const AGENT_DETAIL_HEARTBEATS_LIMIT = 50;
 const OVERVIEW_ACTIVITY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const OVERVIEW_ACTIVITY_BUCKET_MS = 5 * 60 * 1000;
 const OVERVIEW_QUERY_STALE_TIME_MS = 30_000;
@@ -129,7 +132,7 @@ export function agentDetailHeartbeatsQueryOptions(input: {
       listHeartbeats(
         input.companyId!,
         input.agentId ?? undefined,
-        HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
+        AGENT_DETAIL_HEARTBEATS_LIMIT,
         { summary: true },
       ),
     enabled: Boolean(input.companyId && input.agentId && input.enabled),
@@ -170,8 +173,9 @@ export function agentOverviewCompanySkillsCacheQueryOptions(input: {
   };
 }
 
-export function agentOverviewCompanySkillsListCacheQueryOptions(input: {
+export function agentCompanySkillsListQueryOptions(input: {
   companyId: string | null | undefined;
+  enabled?: boolean;
 }) {
   return {
     queryKey: [...queryKeys.companySkills.list(input.companyId ?? "__none__"), "list"] as const,
@@ -180,7 +184,77 @@ export function agentOverviewCompanySkillsListCacheQueryOptions(input: {
         `/companies/${encodeURIComponent(input.companyId!)}/skills?view=list`,
         { signal },
       ),
-    enabled: false as const,
+    enabled: Boolean(input.companyId) && (input.enabled ?? true),
+    staleTime: OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
+export function agentOverviewCompanySkillsListCacheQueryOptions(input: {
+  companyId: string | null | undefined;
+}) {
+  return agentCompanySkillsListQueryOptions({
+    companyId: input.companyId,
+    enabled: false,
+  });
+}
+
+export function agentCompanySkillsSearchQueryOptions(input: {
+  companyId: string | null | undefined;
+  query: string;
+  enabled?: boolean;
+}) {
+  return {
+    queryKey: [
+      ...queryKeys.companySkills.list(input.companyId ?? "__none__"),
+      "list",
+      "search",
+      input.query,
+    ] as const,
+    queryFn: ({ signal }: Pick<QueryFunctionContext, "signal">) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(input.companyId!)}/skills?view=list&q=${encodeURIComponent(input.query)}`,
+        { signal },
+      ),
+    enabled: Boolean(input.companyId && input.query) && (input.enabled ?? true),
+    staleTime: OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
+export function agentSkillVersionsQueryOptions(input: {
+  companyId: string | null | undefined;
+  skillId: string | null | undefined;
+  enabled: boolean;
+}) {
+  return {
+    queryKey: queryKeys.companySkills.versions(input.companyId ?? "", input.skillId ?? ""),
+    queryFn: ({ signal }: Pick<QueryFunctionContext, "signal">) =>
+      companySkillsApi.versions(input.companyId!, input.skillId!, { signal }),
+    enabled: Boolean(input.companyId && input.skillId && input.enabled),
+    staleTime: OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
+export function agentDetailBoardAccessQueryOptions(input?: { enabled?: boolean }) {
+  return {
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: input?.enabled ?? true,
+    staleTime: OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
+export function agentDetailBuiltInAgentsQueryOptions(input: {
+  companyId: string | null | undefined;
+  enabled: boolean;
+}) {
+  return {
+    queryKey: queryKeys.builtInAgents.list(input.companyId ?? "__none__"),
+    queryFn: () => builtInAgentsApi.list(input.companyId!),
+    enabled: Boolean(input.companyId && input.enabled),
     staleTime: OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
   };

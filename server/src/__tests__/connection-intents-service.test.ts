@@ -44,6 +44,7 @@ import { materializeNativeInteractionResponses } from "../services/native-runtim
 import { toolAccessService } from "../services/tool-access.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { connectionManagementService, createCapabilityProbeScope } from "../services/connection-management.js";
 import { resolveManagedGitHubIdentitySelection } from "../services/git-credentials.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { attentionService } from "../services/attention.js";
@@ -52,6 +53,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -197,6 +199,39 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     }
     return false;
   }
+
+  it("authorizes a broad search's actor once instead of once per matched service", async () => {
+    const recorder = recordingDb(db);
+    const result = await connectionIntentService(recorder.db).search(claims, "google");
+    expect(result.results.length).toBeGreaterThan(10);
+    // Every returned catalog result still describes its management capability.
+    for (const item of result.results.filter((entry) => entry.source === "catalog")) {
+      for (const method of item.methods) expect(method).toHaveProperty("management.allowed");
+    }
+    const count = (pattern: RegExp) => recorder.statements.filter((statement) => pattern.test(statement)).length;
+    // Capturing the run identity locks the task row; one capture serves every probe.
+    expect(count(/from "issues" where .* for no key update/s)).toBe(1);
+    // Before probes shared their actor reads, this search issued 293 statements.
+    expect(recorder.statements.length).toBeLessThan(120);
+  });
+
+  it("shares a probe scope's actor reads only between capability probes", async () => {
+    const recorder = recordingDb(db);
+    const management = connectionManagementService(recorder.db);
+    const actor = { type: "agent" as const, companyId: claims.company_id, agentId: claims.sub, runId, onBehalfOfUserId: claims.responsible_user_id };
+    const scope = createCapabilityProbeScope(actor);
+    const resource = (provider: string) => ({ type: "connection_management" as const, companyId: claims.company_id, purpose: "tool" as const,
+      provider, operation: "configure" });
+    const identityCaptures = () => recorder.statements.filter((statement) => /from "issues" where .* for no key update/s.test(statement)).length;
+    await management.capability(actor, "connections:configure", resource("notion"), { probeScope: scope });
+    await management.capability(actor, "connections:configure", resource("linear"), { probeScope: scope });
+    expect(identityCaptures()).toBe(1);
+    // A mutation or a human continuation always authorizes afresh.
+    await management.authorize(actor, "connections:configure", resource("notion"), { probeScope: scope }).catch(() => undefined);
+    expect(identityCaptures()).toBe(2);
+    await management.capability(actor, "connections:configure", resource("notion"), { probeScope: scope, afterHumanAction: true });
+    expect(recorder.statements.filter((statement) => /^select "id", "company_id", "name", "role", "title"/.test(statement)).length).toBe(3);
+  });
 
   it("searches first-party definitions without leaking run identity", async () => {
     const result = await connectionIntentService(db).search(claims, "notion");

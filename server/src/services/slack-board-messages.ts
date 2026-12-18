@@ -262,6 +262,7 @@ export async function slackBoardReplyBindings(
       and(
         eq(chatActions.companyId, input.companyId),
         eq(chatActions.kind, "slack_board_message"),
+        inArray(sql<string>`${chatActions.payload}->>'commentId'`, input.commentIds),
         eq(sql<string>`${chatActions.payload}->>'userId'`, input.userId),
         eq(sql<string>`${chatActions.payload}->>'agentId'`, input.agentId),
         eq(issueComments.authorType, "user"),

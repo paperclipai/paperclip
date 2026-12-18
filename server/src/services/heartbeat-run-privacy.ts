@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, issues, heartbeatRuns } from "@paperclipai/db";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   canActorReadExecutionWorkspace,
   executionWorkspaceReadSqlCondition,
@@ -11,19 +11,6 @@ import {
   type authorizationService,
 } from "./authorization.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
-import { preparedStatement } from "./prepared-statements.js";
-
-function supportsPreparedStatements(db: Db): boolean {
-  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
-}
-
-const heartbeatRunPrivacyExistingIssuesStatement = preparedStatement((db: Db) =>
-  db
-    .select({ id: issues.id })
-    .from(issues)
-    .where(and(eq(issues.companyId, sql.placeholder("companyId")), sql`${issues.id} = ANY(${sql.placeholder("ids")}::uuid[])`))
-    .prepare("heartbeat_run_privacy_existing_issues"),
-);
 
 type RunIssueBinding = {
   companyId: string;
@@ -41,7 +28,7 @@ export type HeartbeatRunReadOptions = {
   verifiedCompanyScopeReadId?: string;
 };
 
-function canUseBoardSqlPushdownForActor(
+export function canUseBoardSqlPushdownForActor(
   actor: AuthorizationActor,
   verifiedCompanyScopeReadId?: string,
 ): verifiedCompanyScopeReadId is string {
@@ -53,6 +40,23 @@ function canUseBoardSqlPushdownForActor(
     && !actor.authorizingUserId
     && issuePrivacyMode() !== "shadow",
   );
+}
+
+export function buildHeartbeatRunBoardReadSql(boardReadCondition: SQL<boolean>) {
+  return sql<boolean>`coalesce(
+    ${heartbeatRuns.scopeKind} = 'company'
+    or (
+      ${heartbeatRuns.issueId} is not null
+      and exists (
+        select 1
+        from ${issues}
+        where ${issues.companyId} = ${heartbeatRuns.companyId}
+          and ${issues.id} = ${heartbeatRuns.issueId}
+          and ${boardReadCondition}
+      )
+    ),
+    false
+  )`.as("_canRead");
 }
 
 async function readableIssueIdsForCompany(
@@ -174,19 +178,10 @@ export async function getHeartbeatRunReadDecisions(
       const allowedIds = await readableIssueIdsForCompany(db, actor, verifiedCompanyId, [...verifiedCompanyIssueIds]);
       return bindings.map(run => run.scopeKind === "company" || Boolean(run.issueId && allowedIds.has(run.issueId)));
     }
-    const usePrepared = supportsPreparedStatements(db);
     const resources: Parameters<typeof decideReads>[1] = [];
     for (const [companyId, issueIds] of issuesByCompany) {
-      const ids = [...issueIds];
-      for (let offset = 0; offset < ids.length; offset += 500) {
-        const chunk = ids.slice(offset, offset + 500);
-        const existing = await retryIdempotentDatabaseOperation(() => (usePrepared
-          ? heartbeatRunPrivacyExistingIssuesStatement(db).execute({ companyId, ids: chunk })
-          : db
-            .select({ id: issues.id })
-            .from(issues)
-            .where(and(eq(issues.companyId, companyId), inArray(issues.id, chunk)))));
-        for (const { id: issueId } of existing) resources.push({
+      for (const issueId of issueIds) {
+        resources.push({
           type: "issue", companyId, issueId, projectId: null, parentIssueId: null,
           assigneeAgentId: null, assigneeUserId: null,
         });
@@ -194,7 +189,9 @@ export async function getHeartbeatRunReadDecisions(
     }
     const allowed = new Map<string, boolean>();
     if (resources.length) {
-      const decisions = await retryIdempotentDatabaseOperation(() => decideReads(actor, resources));
+      const decisions = await retryIdempotentDatabaseOperation(() =>
+        decideReads(actor, resources, { requireExistingIssues: true }),
+      );
       for (let index = 0; index < resources.length; index++) {
         const resource = resources[index];
         if (resource.type === "issue" && resource.issueId) {

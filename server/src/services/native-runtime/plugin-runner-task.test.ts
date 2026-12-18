@@ -1776,4 +1776,27 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       timerDelays.capture = null;
     }
   });
+
+  it("reports preparation cancellation when release races a failing prepare RPC", async () => {
+    let rejectPrepare!: (error: Error) => void;
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "prepare") {
+        return new Promise((_resolve, reject) => { rejectPrepare = reject; });
+      }
+      return { kind: "accepted", taskId: "task" };
+    });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      task,
+      projectIds: [],
+      harness: "codex",
+      projectAuthCheckVersion: 1,
+    });
+    const preparing = prepare(owner);
+    await vi.waitFor(() => expect(task).toHaveBeenCalledWith(expect.objectContaining({ kind: "prepare" }), expect.anything()));
+    const registration = await owner.registration({} as never, "run");
+    await registration.release();
+    rejectPrepare(new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"));
+    await expect(preparing).rejects.toThrow("Plugin Runner preparation cancelled");
+  });
 });

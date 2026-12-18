@@ -1,3 +1,5 @@
+import type { QueryViewKind } from "../../components/QueryView";
+
 export function resolveInitialInstructionEntryFile(
   adapterConfig: Record<string, unknown> | null | undefined,
 ): string {
@@ -23,7 +25,11 @@ export function isAgentDetailReadinessGateEnabled(input: {
 }): boolean {
   if (!input.routeAgentRef) return false;
   if (input.agentViewKind === "error" || input.isRedirectingToDefaultTab) return true;
-  return input.activeView === "overview" || input.activeView === "instructions";
+  return (
+    input.activeView === "overview"
+    || input.activeView === "instructions"
+    || input.activeView === "skills"
+  );
 }
 
 export function resolveAgentDetailPageContentReady(input: {
@@ -76,4 +82,17 @@ export function resolvePromptsTabPageContentReady(input: {
   if (!input.selectedFileExists || input.isDirectMediaFile) return true;
   if (input.hasFileError) return true;
   return input.hasSelectedFileDetail || !input.fileLoading;
+}
+
+export function resolveSkillsTabPageContentReady(input: {
+  hasCompanyId: boolean;
+  snapshotViewKind: QueryViewKind;
+  companySkillsViewKind: QueryViewKind;
+}): boolean {
+  if (!input.hasCompanyId) return true;
+  const snapshotSettled =
+    input.snapshotViewKind !== "loading" && input.snapshotViewKind !== "reconnecting";
+  const companySkillsSettled =
+    input.companySkillsViewKind !== "loading" && input.companySkillsViewKind !== "reconnecting";
+  return snapshotSettled && companySkillsSettled;
 }

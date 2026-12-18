@@ -2,7 +2,7 @@ import { canActorReadIssuePrivacy } from "./authorization.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
-import { assertAgentConnectionInstallAccess, connectionManagementService } from "./connection-management.js";
+import { assertAgentConnectionInstallAccess, connectionManagementService, createCapabilityProbeScope } from "./connection-management.js";
 import { CHAT_HUMAN_CREDENTIAL_FIELDS, chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { emailChannelService } from "./email-channels.js";
@@ -111,6 +111,9 @@ export function savedChatSetupPath(prefix: string, endpoint: { id: string; provi
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DiscoveryGrant = Pick<typeof connectionGrants.$inferSelect, "kind" | "status" | "subjectUserId" | "subjectAgentId">;
 type DiscoveryCatalogEntry = Pick<typeof toolCatalogEntries.$inferSelect, "toolName" | "description" | "lastSeenAt">;
+type PendingManagement = Map<ConnectionSearchResultItem, () => Promise<ConnectionSearchResultItem["methods"]>>;
+/** Returned search results whose management capability is resolved at once. */
+const SEARCH_MANAGEMENT_CONCURRENCY = 4;
 
 function grantMatchesAudience(grant: DiscoveryGrant, userId: string, agentId: string) {
   return grant.kind === "organization" || (grant.kind === "user" && grant.subjectUserId === userId)
@@ -344,8 +347,10 @@ export function connectionIntentService(db: Db) {
     return { agent, binding, adapterConfig: { ...agent.adapterConfig, ...pin.selection.runtimeConfig }, requiresAdoption: false };
   }
 
-  async function managedAgent(companyId: string, agentId: string, serviceSlug: string, options: { fallback?: AiConnectionBinding; sourceRunId?: string | null; agentSetup?: true; agentSetupOperationId?: string } = {}, client = db) {
-    const [agent] = await client.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+  async function managedAgent(companyId: string, agentId: string, serviceSlug: string, options: { fallback?: AiConnectionBinding; sourceRunId?: string | null; agentSetup?: true; agentSetupOperationId?: string;
+    /** This agent's row as one discovery already read it. */
+    agentRow?: () => Promise<typeof agents.$inferSelect | undefined> } = {}, client = db) {
+    const [agent] = options.agentRow ? [await options.agentRow()] : await client.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     if (!agent) return null;
     if (options.agentSetup) {
       if (options.agentSetupOperationId && options.agentSetupOperationId !== agent.lifecycleOperation?.id) return null;
@@ -387,13 +392,15 @@ export function connectionIntentService(db: Db) {
     sourceRunId?: string | null;
     agentSetup?: true;
     agentSetupOperationId?: string;
+    /** Discovery reads the agent row once for all of its AI services. */
+    agentRow?: () => Promise<typeof agents.$inferSelect | undefined>;
     inventory?: Awaited<ReturnType<typeof connectionInventory>>;
     discovery?: {
       matching: readonly ToolConnection[];
       grantsByConnection: ReadonlyMap<string, DiscoveryGrant[]>;
     };
   }) {
-    const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId }) : null;
+    const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId, agentRow: input.agentRow }) : null;
     if (managed) {
       try {
         const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
@@ -595,6 +602,33 @@ export function connectionIntentService(db: Db) {
   }
 
   async function search(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean } = {}): Promise<ConnectionsSearchResult> {
+    const pendingManagement: PendingManagement = new Map();
+    const result = await searchResults(claims, query, options, pendingManagement);
+    // Attach management only to returned results, a few at a time. The
+    // resolvers are keyed by the result objects searchResults returns; a
+    // failure stops the other workers before they take another result.
+    const pending = result.results.flatMap(item => {
+      const resolve = pendingManagement.get(item);
+      return resolve ? [{ item, resolve }] : [];
+    });
+    let next = 0;
+    let failed = false;
+    await Promise.all(Array.from({ length: Math.min(SEARCH_MANAGEMENT_CONCURRENCY, pending.length) }, async () => {
+      while (!failed && next < pending.length) {
+        const entry = pending[next++]!;
+        try {
+          entry.item.methods = await entry.resolve();
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
+    }));
+    return result;
+  }
+
+  async function searchResults(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean },
+    pendingManagement: PendingManagement): Promise<ConnectionsSearchResult> {
     const { run, agent, issue } = await loadRunContext(claims);
     const settings = await instanceSettingsService(db).getExperimental();
     const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, run.companyId));
@@ -633,6 +667,40 @@ export function connectionIntentService(db: Db) {
     const { grantsByConnection, catalogsByConnection: authorizedCatalogs } = await loadDiscoveryIndex(
       run.companyId, userId, agent.id, [...serviceConnections.values()].flatMap(({ matching }) => matching.map(connection => connection.id)),
     );
+    // Deferred management enrichment for catalog and configured results, and
+    // per-search memos so identical authorization questions are asked once.
+    const capabilities = new Map<string, Promise<Awaited<ReturnType<ReturnType<typeof connectionManagementService>["capability"]>>>>();
+    const management = connectionManagementService(db);
+    // One actor and probe scope for every probe: the actor's own agent, run
+    // identity and task reads are shared by this search's descriptions.
+    const managementActor = { type: "agent" as const, companyId: run.companyId,
+      agentId: agent.id, runId: run.id, onBehalfOfUserId: run.responsibleUserId };
+    const probeScope = createCapabilityProbeScope(managementActor);
+    function managementCapability(purpose: "chat" | "ai" | "tool", provider: string, ready: ToolConnection | null) {
+      const selfServiceUserId = ready?.createdByUserId ?? (purpose === "ai" ? run.responsibleUserId : null);
+      const key = JSON.stringify([purpose, provider, ready?.id ?? null, selfServiceUserId ?? null]);
+      let capability = capabilities.get(key);
+      if (!capability) {
+        capability = management.capability(managementActor, "connections:configure", { type: "connection_management",
+          companyId: run.companyId, purpose, provider, connectionId: ready?.id, operation: "configure", selfServiceUserId }, { probeScope });
+        capabilities.set(key, capability);
+      }
+      return capability;
+    }
+    const toolAccessSummaries = new Map<string, Promise<{ allowedCount: number; askFirstCount: number }>>();
+    function connectionToolAccess(connectionId: string) {
+      let summary = toolAccessSummaries.get(connectionId);
+      if (!summary) {
+        summary = import("./tool-gateway.js").then(({ createToolGatewayService }) => createToolGatewayService(db).summarizeConnectionAccessForAgent({
+          companyId: run.companyId, connectionId, agentId: agent.id, heartbeatRunId: run.id, issueId: issue?.id,
+        }));
+        toolAccessSummaries.set(connectionId, summary);
+      }
+      return summary;
+    }
+    let agentRowRead: Promise<typeof agents.$inferSelect | undefined> | undefined;
+    const discoveryAgentRow = () => agentRowRead ??= db.select().from(agents)
+      .where(and(eq(agents.companyId, run.companyId), eq(agents.id, agent.id))).then(rows => rows[0]);
     let effectiveAssignments: ReturnType<typeof access.getEffectiveToolAssignmentsForAgent> | undefined;
     const denials = new Map<string, Promise<boolean>>();
     function deniedForService(service: string) {
@@ -685,26 +753,13 @@ export function connectionIntentService(db: Db) {
       if (definition && !matching.length && yieldsToAggregators(definition)) yieldingServices.add(service);
       const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
         responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined,
-        discovery: { matching, grantsByConnection } });
+        discovery: { matching, grantsByConnection }, agentRow: discoveryAgentRow });
       const denied = !aiOnly && !ready && matching.length > 0 && await deniedForService(service);
-      const methods = await Promise.all(app.methods.map(async method => {
-        const declaredPurpose = availableMethods.find(candidate => candidate.key === method.key)?.purpose;
-        const purpose = declaredPurpose === "channel" ? "chat" : declaredPurpose === "ai" ? "ai" : "tool";
-        const capability = await connectionManagementService(db).capability({ type: "agent", companyId: run.companyId,
-          agentId: agent.id, runId: run.id, onBehalfOfUserId: run.responsibleUserId }, "connections:configure", {
-          type: "connection_management", companyId: run.companyId, purpose, provider: service, connectionId: ready?.id,
-          operation: "configure", selfServiceUserId: ready?.createdByUserId ?? (purpose === "ai" ? run.responsibleUserId : null),
-        });
-        const toolAccess = ready && purpose === "tool" ? await (await import("./tool-gateway.js")).createToolGatewayService(db).summarizeConnectionAccessForAgent({
-          companyId: run.companyId, connectionId: ready.id, agentId: agent.id, heartbeatRunId: run.id,
-          issueId: issue?.id,
-        }) : null;
-        return { ...method, management: { ...capability, canUse: toolAccess ? toolAccess.allowedCount > 0 : Boolean(ready),
-          requiresApproval: Boolean(toolAccess?.askFirstCount), requiresHumanAuthentication: method.auth !== "none" && !ready,
-          nextApiOperation: purpose === "chat" ? "POST /api/companies/{companyId}/chat-endpoints"
-            : purpose === "ai" ? "POST /api/companies/{companyId}/ai-connections" : "POST /api/companies/{companyId}/tools/apps/connect" } };
-      }));
-      candidates.push({ score, nameScore, item: {
+      // Management capability and tool-access summaries cost several
+      // authorization reads per method. Only returned results need them, so
+      // they are attached after ranking (see withManagement).
+      const methods: ConnectionSearchResultItem["methods"] = app.methods.map(method => ({ ...method }));
+      const item: ConnectionSearchResultItem = {
         service, name: app.name, description: app.description ?? null, logoUrl: app.branding.logoUrl ?? null,
         methods, source: app.source,
         state: ready ? "ready" : (denied && !isRemoteMcpConnectorId(service)) || !app.available || !app.methods.length ? "unavailable"
@@ -714,7 +769,19 @@ export function connectionIntentService(db: Db) {
           : matching.some((connection) => isToolConnectionAttentionHealth(connection.healthStatus)) ? "Connection needs attention"
           : matching.length ? "Review identity and access for this agent" : "Connect this service to continue",
         connectionId: ready?.id ?? null,
-      }});
+      };
+      const managedService = service;
+      pendingManagement.set(item, () => Promise.all(app.methods.map(async method => {
+        const declaredPurpose = availableMethods.find(candidate => candidate.key === method.key)?.purpose;
+        const purpose = declaredPurpose === "channel" ? "chat" : declaredPurpose === "ai" ? "ai" : "tool";
+        const capability = await managementCapability(purpose, managedService, ready);
+        const toolAccess = ready && purpose === "tool" ? await connectionToolAccess(ready.id) : null;
+        return { ...method, management: { ...capability, canUse: toolAccess ? toolAccess.allowedCount > 0 : Boolean(ready),
+          requiresApproval: Boolean(toolAccess?.askFirstCount), requiresHumanAuthentication: method.auth !== "none" && !ready,
+          nextApiOperation: purpose === "chat" ? "POST /api/companies/{companyId}/chat-endpoints"
+            : purpose === "ai" ? "POST /api/companies/{companyId}/ai-connections" : "POST /api/companies/{companyId}/tools/apps/connect" } };
+      })));
+      candidates.push({ score, nameScore, item });
     }
     if (!settings.enableChatConnectors) for (const app of APP_STORE_DEFINITIONS) {
       if (!isConnectorFeatureEnabled(app, settings) || discoveryMethods(app).length || findAggregatorService(app.slug) || findAggregatorService(app.name)
@@ -1005,7 +1072,7 @@ export function connectionIntentService(db: Db) {
     let upstreamService: { slug: string; name: string; selectionInteractionId?: string } | undefined;
     if (options.targetService) {
       if (route || options.purpose || !isRemoteMcpConnectorId(serviceSlug)) throw unprocessable("An explicit target app requires a direct external-provider request");
-      const found = await search(claims, `${options.targetService} through ${serviceSlug}`);
+      const found = await searchResults(claims, `${options.targetService} through ${serviceSlug}`, {}, new Map());
       const selected = found.results.find(item => item.aggregator?.provider === serviceSlug && (item.service === serviceSlug || Boolean(found.selectionInteractionId && !found.providerQuestion)));
       if (!selected?.aggregator) throw forbidden("The requested provider cannot connect this app without verified support and a recorded user choice or explicit user request");
       // Reuse the saved-answer validation below; a pending question also carries
@@ -1015,7 +1082,7 @@ export function connectionIntentService(db: Db) {
     }
     if (route) {
       if (options.purpose) throw unprocessable("Aggregator routes are tool connections only");
-      const found = await search(claims, route.targetService);
+      const found = await searchResults(claims, route.targetService, {}, new Map());
       const selected = found.results.find(item => item.service === serviceSlug);
       if (!selected?.aggregator || !options.selectionInteractionId || found.selectionInteractionId !== options.selectionInteractionId) {
         throw forbidden("Choose an external provider using the returned provider question before requesting this connection");

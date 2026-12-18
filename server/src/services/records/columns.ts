@@ -85,9 +85,11 @@ export async function enrichColumnRows(
   preloaded?: {
     targetDbById?: ReadonlyMap<string, { path: string; name: string }>;
     columnKeyById?: ReadonlyMap<string, string>;
+    scheduleQuery?: <T>(task: () => Promise<T>) => Promise<T>;
   },
 ): Promise<RecordColumn[]> {
   if (rows.length === 0) return [];
+  const scheduleQuery = preloaded?.scheduleQuery ?? (<T>(task: () => Promise<T>) => task());
 
   const targetDbById = new Map<string, { path: string; name: string }>(preloaded?.targetDbById);
   const missingTargetDbIds = [
@@ -113,30 +115,34 @@ export async function enrichColumnRows(
   if (missingTargetDbIds.length > 0 || missingPairedIds.length > 0) {
     const [targetDbs, pairedCols] = await Promise.all([
       missingTargetDbIds.length > 0
-        ? tx
-            .select({
-              id: recordDatabases.id,
-              path: recordDatabases.path,
-              name: recordDatabases.name,
-            })
-            .from(recordDatabases)
-            .where(
-              and(
-                eq(recordDatabases.companyId, companyId),
-                inArray(recordDatabases.id, missingTargetDbIds),
+        ? scheduleQuery(() =>
+            tx
+              .select({
+                id: recordDatabases.id,
+                path: recordDatabases.path,
+                name: recordDatabases.name,
+              })
+              .from(recordDatabases)
+              .where(
+                and(
+                  eq(recordDatabases.companyId, companyId),
+                  inArray(recordDatabases.id, missingTargetDbIds),
+                ),
               ),
-            )
+          )
         : Promise.resolve([]),
       missingPairedIds.length > 0
-        ? tx
-            .select({ id: recordColumns.id, key: recordColumns.key })
-            .from(recordColumns)
-            .where(
-              and(
-                eq(recordColumns.companyId, companyId),
-                inArray(recordColumns.id, missingPairedIds),
+        ? scheduleQuery(() =>
+            tx
+              .select({ id: recordColumns.id, key: recordColumns.key })
+              .from(recordColumns)
+              .where(
+                and(
+                  eq(recordColumns.companyId, companyId),
+                  inArray(recordColumns.id, missingPairedIds),
+                ),
               ),
-            )
+          )
         : Promise.resolve([]),
     ]);
     for (const dbRow of targetDbs) {

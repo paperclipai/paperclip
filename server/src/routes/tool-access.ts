@@ -77,7 +77,7 @@ import {
   updateToolProfileEntrySchema,
   updateToolProfileWithEntriesSchema,
 } from "@paperclipai/shared";
-import { filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
+import { authorizeAndLoadConnectionRead, filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import {
   describeConnectionCapabilitiesRead,
   listAuthorizedConnectionInstalls,
@@ -3470,27 +3470,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.json({ trustRules: await filterConnectionManagementPolicies(db, req, await policySvc.listTrustRules(companyId)) });
   });
 
-  router.get(
-    "/companies/:companyId/tools/policies",
-    (req, _res, next) => {
-      const rawAgentId = req.query.agentId;
-      if (rawAgentId !== undefined) {
-        if (typeof rawAgentId !== "string" || rawAgentId !== rawAgentId.trim() || !isUuidLike(rawAgentId)) {
-          throw badRequest("Invalid agentId");
-        }
-      }
-      next();
-    },
-    managementGuard("connections:profiles", "GET /companies/:companyId/tools/policies", { personal: true }),
-    async (req, res) => {
-      assertBoardOrAgent(req);
-      const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
-      const agentId = typeof req.query.agentId === "string" ? req.query.agentId.toLowerCase() : undefined;
-      const visible = await filterConnectionManagementPolicies(db, req, await policySvc.listPolicies(companyId));
-      res.json({ policies: agentId ? filterPoliciesForAgent(visible, agentId) : visible });
-    },
-  );
+  const listPoliciesGuard = managementGuard("connections:profiles", "GET /companies/:companyId/tools/policies", { personal: true });
+  router.get("/companies/:companyId/tools/policies", async (req, res) => {
+    const rawAgentId = req.query.agentId;
+    if (rawAgentId !== undefined && (typeof rawAgentId !== "string" || rawAgentId !== rawAgentId.trim() || !isUuidLike(rawAgentId))) {
+      throw badRequest("Invalid agentId");
+    }
+    const companyId = req.params.companyId as string;
+    const policies = await authorizeAndLoadConnectionRead(listPoliciesGuard, req, res, companyId, () => policySvc.listPolicies(companyId));
+    assertBoardOrAgent(req);
+    const agentId = typeof rawAgentId === "string" ? rawAgentId.toLowerCase() : undefined;
+    const visible = await filterConnectionManagementPolicies(db, req, policies);
+    res.json({ policies: agentId ? filterPoliciesForAgent(visible, agentId) : visible });
+  });
 
   // Rules UI sentence slots map exactly onto policy selectors:
   // capability -> riskLevel, app -> applicationId, actions -> toolNames.

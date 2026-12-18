@@ -25,7 +25,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import {
   COMPANY_SEARCH_BRANCH_FETCH_LIMIT,
   companySearchBranchFetchLimit,
@@ -1229,9 +1229,8 @@ describeEmbeddedPostgres("companySearchService", () => {
       },
     ]);
 
-    const captured = await captureClientQueries(db, () =>
-      svc.search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "all", limit: 1 })),
-    );
+    const { queries: clientQueries, result: txCaptured } = await captureClientQueries(db, () => captureTransactionQueries(db, (txDb) => companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "all", limit: 1 }))));
+    const captured = { result: txCaptured.result, queries: [...clientQueries, ...txCaptured.queries] };
 
     expect(captured.result.countsByType.issue).toBe(2);
     expect(captured.result.countsByType.artifact).toBe(3);
