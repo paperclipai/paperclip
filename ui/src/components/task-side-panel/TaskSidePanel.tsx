@@ -96,6 +96,7 @@ import { useLocation, useNavigate } from "@/lib/router";
 import {
   carryTaskPanelStateTo,
   readCarriedTaskPanelState,
+  retireCarriedTaskPanelState,
   readTaskSidePanelState,
   taskPanelBrowserTab,
   taskPanelPluginTab,
@@ -431,7 +432,9 @@ function TaskSidePanelForScope({
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
   useEffect(() => {
-    if (carriedRef.current) persist(initialState);
+    if (!carriedRef.current) return;
+    persist(initialState);
+    retireCarriedTaskPanelState(issue);
   }, []);
   const needsFullDocumentsFallback =
     issue.documentSummaries === undefined &&

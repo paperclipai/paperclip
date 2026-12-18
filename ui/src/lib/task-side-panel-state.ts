@@ -369,6 +369,11 @@ export function readCarriedTaskPanelState(task: { id: string; identifier?: strin
   return { tabs, activeTabId };
 }
 
+export function retireCarriedTaskPanelState(task: { id: string; identifier?: string | null }): void {
+  const carried = carriedTaskPanelState;
+  if (carried && (carried.taskRef === task.id || carried.taskRef === task.identifier)) carriedTaskPanelState = null;
+}
+
 export function resetCarriedTaskPanelStateForTests(): void {
   carriedTaskPanelState = null;
 }

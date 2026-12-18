@@ -11,7 +11,9 @@ import { StatusIcon } from "@/components/StatusIcon";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { useTaskPanelPeople, type TaskPanelPerson } from "@/hooks/useTaskPanelPeople";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { useOptionalCompany } from "@/context/CompanyContext";
+import { workContentClassForCompany } from "@/lib/analytics/privacy";
+import { taskPanelVisibleStatus } from "@/lib/task-panel-browse";
 import { createIssueDetailPath, withIssueDetailHeaderSeed } from "@/lib/issueDetailBreadcrumb";
 import { getIssueDetailQueryOptions, ISSUE_DETAIL_STALE_TIME_MS } from "@/lib/issueDetailCache";
 import { queryKeys } from "@/lib/queryKeys";
@@ -110,6 +112,7 @@ export function TaskPanelReader({ taskRef }: { taskRef: string }) {
       issuesApi.listComments(issue!.id, { order: "desc", limit: TASK_PANEL_READER_UPDATE_LIMIT }, { signal }),
     enabled: Boolean(issue),
   });
+  const selectedCompanyId = useOptionalCompany()?.selectedCompanyId;
   const issueView = useQueryView(issueQuery);
   const commentsView = useQueryView(commentsQuery);
   const { person, assigneeName } = useTaskPanelPeople(issue?.companyId ?? "");
@@ -135,7 +138,7 @@ export function TaskPanelReader({ taskRef }: { taskRef: string }) {
   const capped = (comments?.length ?? 0) >= TASK_PANEL_READER_UPDATE_LIMIT;
   const parent = issue.parentId ? issue.ancestors?.[0] ?? null : null;
   const detailState = withIssueDetailHeaderSeed(null, issue);
-  const status = issue.displayStatus ?? issue.status;
+  const status = taskPanelVisibleStatus(issue);
 
   return (
     <div className="flex min-h-full flex-col">
@@ -154,7 +157,7 @@ export function TaskPanelReader({ taskRef }: { taskRef: string }) {
             to={createIssueDetailPath(pathId)}
             state={detailState}
             disableIssueQuicklook
-            className={cn("rounded-sm text-inherit no-underline outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring", ANALYTICS_WORK_CONTENT_CLASS)}
+            className={cn("rounded-sm text-inherit no-underline outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring", workContentClassForCompany(issue.companyId, selectedCompanyId))}
           >
             {issue.title}
           </Link>

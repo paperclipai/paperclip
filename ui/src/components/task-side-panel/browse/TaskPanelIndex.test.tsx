@@ -11,6 +11,18 @@ import { resetTaskPanelBrowseForTests } from "@/lib/task-panel-browse";
 import { TaskPanelIndex } from "./TaskPanelIndex";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const indexWork = vi.hoisted(() => ({ tasksIndexed: 0, limit: Number.POSITIVE_INFINITY }));
+vi.mock("@/lib/task-panel-browse", async (importActual) => {
+  const actual = await importActual<typeof import("@/lib/task-panel-browse")>();
+  return {
+    ...actual,
+    buildPanelTaskSearchIndex: ((tasks, assigneeName) => {
+      indexWork.tasksIndexed += tasks.length;
+      if (indexWork.tasksIndexed > indexWork.limit) throw new Error(`Indexed ${indexWork.tasksIndexed} tasks; the limit is ${indexWork.limit}`);
+      return actual.buildPanelTaskSearchIndex(tasks, assigneeName);
+    }) as typeof actual.buildPanelTaskSearchIndex,
+  };
+});
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children, disableIssueQuicklook: _quicklook, issuePrefetch: _prefetch, state: _state, ...props }: ComponentProps<"a"> & {
     to: string; children?: ReactNode; disableIssueQuicklook?: boolean; issuePrefetch?: unknown; state?: unknown;
@@ -39,6 +51,7 @@ const allTasks = [
 ];
 
 let root: Root, container: HTMLDivElement, client: QueryClient;
+let listedTasks: Issue[] = allTasks;
 const peek: TaskPanelPeek = { open: vi.fn(), isOpen: (ref) => ref === "ACM-4", currentTaskRefs: [parent.id, "ACM-1"] };
 
 async function render() {
@@ -69,11 +82,14 @@ async function type(value: string) {
 
 beforeEach(() => {
   resetTaskPanelBrowseForTests();
+  listedTasks = allTasks;
+  indexWork.tasksIndexed = 0;
+  indexWork.limit = Number.POSITIVE_INFINITY;
   vi.mocked(peek.open).mockClear();
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div"); document.body.append(container); root = createRoot(container);
   vi.spyOn(api, "get").mockImplementation(async (path: string) => {
-    if (path.includes("/issues?")) return allTasks;
+    if (path.includes("/issues?")) return listedTasks;
     if (path.includes("/user-directory")) return { users: [] };
     if (path.includes("/agents")) return [{ id: "ada", name: "Ada" }];
     return [];
@@ -168,4 +184,42 @@ it("keeps a status chip in place through hover and press, so the filter toggles"
   expect(hovered.isConnected).toBe(true);
   await act(async () => hovered.click());
   expect(find().getAttribute("aria-pressed")).toBe("true");
+});
+
+it("shows the status a person sees, not the stored one", async () => {
+  listedTasks = [
+    task("acm-20", { title: "Watch the deploy", status: "in_progress", displayStatus: "monitoring" }),
+    task("acm-21", { title: "Write the notes", status: "in_progress", displayStatus: "in_progress" }),
+  ];
+  await render();
+  await act(async () => button((element) => element.textContent?.startsWith("All tasks") === true).click());
+  expect(button((element) => element.getAttribute("aria-label") === "Monitoring, 1 task")).toBeTruthy();
+  await act(async () => button((element) => element.getAttribute("aria-label") === "In Progress, 1 task").click());
+  expect(rowTitles("Tasks updated last hour")).toEqual(["In Progress: Write the notes"]);
+});
+
+it("indexes a full list only when its data arrives, however often the filter changes", async () => {
+  const statuses = ["todo", "in_progress", "in_review", "blocked", "backlog", "done", "cancelled"] as const;
+  listedTasks = Array.from({ length: 200 }, (_, position) => task(`acm-${1000 + position}`, {
+    title: `Task number ${position} ${position % 2 === 0 ? "even" : "odd"}`,
+    status: statuses[position % statuses.length],
+    assigneeAgentId: position % 3 === 0 ? "ada" : null,
+    updatedAt: new Date(now - position * 3_600_000),
+  }));
+  indexWork.limit = listedTasks.length * 3;
+  await render();
+  const indexedOnLoad = indexWork.tasksIndexed;
+  expect(indexedOnLoad).toBeGreaterThanOrEqual(listedTasks.length);
+  indexWork.limit = indexedOnLoad;
+  await act(async () => button((element) => element.textContent?.startsWith("All tasks") === true).click());
+  expect(button((element) => element.textContent?.startsWith("All tasks") === true).textContent).toBe("All tasks(200+)");
+  expect(container.querySelectorAll('[data-slot="task-browse-row"]').length).toBe(200 + subtasks.length);
+  for (const query of ["t", "ta", "task number 1", "even ada", "even"]) await type(query);
+  await act(async () => button((element) => element.getAttribute("aria-label")?.startsWith("Done, ") === true).click());
+  await act(async () => button((element) => element.getAttribute("aria-label")?.startsWith("Blocked, ") === true).click());
+  const shownRows = container.querySelectorAll('section[aria-label="All tasks"] [data-slot="task-browse-row"]').length;
+  expect(shownRows).toBe(listedTasks.filter((item, position) => position % 2 === 0 && (item.status === "done" || item.status === "blocked")).length);
+  await act(async () => button((element) => element.textContent === "Clear").click());
+  expect(container.querySelectorAll('section[aria-label="All tasks"] [data-slot="task-browse-row"]').length).toBe(200);
+  expect(indexWork.tasksIndexed).toBe(indexedOnLoad);
 });

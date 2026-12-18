@@ -13,12 +13,13 @@ import { useTaskPanelPeople } from "@/hooks/useTaskPanelPeople";
 import { issueStatusOrder } from "@/lib/issue-filters";
 import { Link } from "@/lib/router";
 import {
-  countTasksByStatus,
+  buildPanelTaskSearchIndex,
   groupTasksByRecency,
   readTaskPanelBrowseState,
-  searchPanelTasks,
+  searchPanelTaskIndex,
   summarizeOpenSubtasks,
   taskPanelMeterState,
+  taskPanelVisibleStatus,
   TASK_PANEL_STATUS_ORDER,
   writeTaskPanelBrowseState,
   type TaskPanelBrowseState,
@@ -66,9 +67,9 @@ function Subtasks({
           {ordered.map((item) => (
             <span
               key={item.id}
-              data-state={taskPanelMeterState(item.status)}
+              data-state={taskPanelMeterState(taskPanelVisibleStatus(item))}
               className="task-browse-meter-segment h-1.5 flex-1 rounded-full"
-              style={{ "--task-browse-segment-color": `var(--status-task-icon-${item.status}, var(--muted-foreground))` } as CSSProperties}
+              style={{ "--task-browse-segment-color": `var(--status-task-icon-${taskPanelVisibleStatus(item)}, var(--muted-foreground))` } as CSSProperties}
             />
           ))}
         </div>
@@ -164,17 +165,26 @@ function AllTasks({
   const tasksView = useQueryView(tasksQuery);
   const tasks = tasksQuery.data;
   const total = tasks ? `${tasks.length}${tasks.length >= TASK_PANEL_ALL_TASKS_LIMIT ? "+" : ""}` : null;
-  const searched = useMemo(
-    () => searchPanelTasks(tasks ?? [], state.query, assigneeName),
-    [tasks, state.query, assigneeName],
-  );
+  const index = useMemo(() => buildPanelTaskSearchIndex(tasks ?? [], assigneeName), [tasks, assigneeName]);
+  const present = useMemo(() => {
+    const statuses = new Set(index.map((entry) => entry.status));
+    return TASK_PANEL_STATUS_ORDER.filter((status) => statuses.has(status));
+  }, [index]);
+  const searched = useMemo(() => searchPanelTaskIndex(index, state.query), [index, state.query]);
+  const counts = useMemo(() => {
+    const byStatus = new Map<string, number>();
+    for (const entry of searched) byStatus.set(entry.status, (byStatus.get(entry.status) ?? 0) + 1);
+    return byStatus;
+  }, [searched]);
+  const shown = useMemo(() => {
+    const selected = new Set(state.statuses);
+    return (selected.size > 0 ? searched.filter((entry) => selected.has(entry.status)) : searched).map((entry) => entry.task);
+  }, [searched, state.statuses]);
+  const groups = useMemo(() => groupTasksByRecency(shown), [shown]);
   const toggleOpen = () => onStateChange({ ...state, allOpen: !state.allOpen });
 
   if (!state.allOpen) return <AllTasksHeader open={false} count={total} onToggle={toggleOpen} />;
 
-  const counts = countTasksByStatus(searched);
-  const present = TASK_PANEL_STATUS_ORDER.filter((status) => tasks?.some((task) => task.status === status));
-  const shown = state.statuses.length > 0 ? searched.filter((task) => state.statuses.includes(task.status)) : searched;
   const dirty = state.query.trim().length > 0 || state.statuses.length > 0;
   const clear = () => onStateChange({ ...state, query: "", statuses: [] });
   const toggleStatus = (status: string) =>
@@ -230,7 +240,7 @@ function AllTasks({
           <p role="status" className="pt-4 text-sm text-muted-foreground">Loading tasks…</p>
         )
       ) : shown.length > 0 ? (
-        groupTasksByRecency(shown).map((group) => (
+        groups.map((group) => (
           <section key={group.label} className="flex flex-col gap-1 pt-3 first-of-type:pt-2">
             <h3 className="text-xs font-medium text-muted-foreground">{group.label}</h3>
             <TaskBrowseRows

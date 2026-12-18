@@ -6,6 +6,7 @@ import {
   carryTaskPanelStateTo,
   readCarriedTaskPanelState,
   resetCarriedTaskPanelStateForTests,
+  retireCarriedTaskPanelState,
   taskPanelAttachmentTab,
   taskPanelBrowserTab,
   readTaskSidePanelState,
@@ -78,6 +79,11 @@ describe("task side-panel persistence", () => {
     expect(readCarriedTaskPanelState({ id: "uuid-12", identifier: "PAP-12" })).toMatchObject({
       tabs: [{ id: "subtasks" }, { id: "task:PAP-13" }], activeTabId: "subtasks",
     });
+    retireCarriedTaskPanelState({ id: "uuid-9", identifier: "PAP-9" });
+    expect(readCarriedTaskPanelState({ id: "uuid-12", identifier: "PAP-12" })).not.toBeNull();
+    retireCarriedTaskPanelState({ id: "uuid-12", identifier: "PAP-12" });
+    expect(readCarriedTaskPanelState({ id: "uuid-12", identifier: "PAP-12" })).toBeNull();
+    carryTaskPanelStateTo("PAP-12", { tabs: [taskPanelSubtasksTab()], activeTabId: "subtasks" }, { id: "task-a" });
     vi.setSystemTime(new Date("2026-12-18T12:00:11Z"));
     expect(readCarriedTaskPanelState({ id: "uuid-12", identifier: "PAP-12" })).toBeNull();
     vi.useRealTimers();

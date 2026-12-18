@@ -3,7 +3,10 @@ import {
   groupTasksByRecency,
   readTaskPanelBrowseState,
   resetTaskPanelBrowseForTests,
-  searchPanelTasks,
+  buildPanelTaskSearchIndex,
+  countTasksByStatus,
+  searchPanelTaskIndex,
+  taskPanelVisibleStatus,
   summarizeOpenSubtasks,
   taskPanelMeterState,
   taskPanelRecency,
@@ -78,11 +81,28 @@ describe("task panel browse", () => {
       task({ id: "b", title: "Billing copy", status: "todo", assigneeAgentId: "grace" }),
     ];
     const name = (item: TaskPanelBrowseTask) => (item.assigneeAgentId === "ada" ? "Ada" : "Grace");
-    expect(searchPanelTasks(tasks, "billing", name).map((item) => item.id)).toEqual(["a", "b"]);
-    expect(searchPanelTasks(tasks, "billing ada", name).map((item) => item.id)).toEqual(["a"]);
-    expect(searchPanelTasks(tasks, "in review", name).map((item) => item.id)).toEqual(["a"]);
-    expect(searchPanelTasks(tasks, "B", name).map((item) => item.id)).toEqual(["a", "b"]);
-    expect(searchPanelTasks(tasks, "  ", name)).toHaveLength(2);
+    const index = buildPanelTaskSearchIndex(tasks, name);
+    const ids = (query: string) => searchPanelTaskIndex(index, query).map((entry) => entry.task.id);
+    expect(ids("billing")).toEqual(["a", "b"]);
+    expect(ids("billing ada")).toEqual(["a"]);
+    expect(ids("in review")).toEqual(["a"]);
+    expect(ids("B")).toEqual(["a", "b"]);
+    expect(searchPanelTaskIndex(index, "  ")).toBe(index);
+  });
+
+  it("counts, summarizes and searches by the status a person sees", () => {
+    const watching = task({ id: "a", status: "in_progress", displayStatus: "monitoring" });
+    const working = task({ id: "b", status: "in_progress", displayStatus: "in_progress" });
+    const saved = task({ id: "c", status: "done", displayStatus: "in_progress" });
+    expect(taskPanelVisibleStatus(watching)).toBe("monitoring");
+    expect(taskPanelVisibleStatus(working)).toBe("in_progress");
+    expect(taskPanelVisibleStatus(saved)).toBe("done");
+    expect([...countTasksByStatus([watching, working, saved])]).toEqual([["monitoring", 1], ["in_progress", 1], ["done", 1]]);
+    expect(summarizeOpenSubtasks([watching, working, saved])).toBe("1 in progress, 1 monitoring");
+    const index = buildPanelTaskSearchIndex([watching, working, saved], () => "Ada");
+    expect(index.map((entry) => entry.status)).toEqual(["monitoring", "in_progress", "done"]);
+    expect(searchPanelTaskIndex(index, "monitoring").map((entry) => entry.task.id)).toEqual(["a"]);
+    expect(searchPanelTaskIndex(index, "in progress").map((entry) => entry.task.id)).toEqual(["b"]);
   });
 
   it("keeps the All tasks state per company for the session", () => {

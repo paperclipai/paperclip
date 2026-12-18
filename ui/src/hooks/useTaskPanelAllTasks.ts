@@ -12,9 +12,9 @@ export function useTaskPanelAllTasks(companyId: string, enabled = true) {
   return useQuery({
     queryKey: taskPanelAllTasksQueryKey(companyId),
     queryFn: ({ signal }) =>
-      issuesApi.listCompact(
+      issuesApi.list(
         companyId,
-        { projection: "index", sortField: "updated", sortDir: "desc", limit: TASK_PANEL_ALL_TASKS_LIMIT },
+        { sortField: "updated", sortDir: "desc", limit: TASK_PANEL_ALL_TASKS_LIMIT },
         { signal },
       ),
     enabled: Boolean(companyId) && enabled,

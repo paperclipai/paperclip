@@ -8,6 +8,7 @@ import { api } from "@/api/client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { resetTaskPanelBrowseForTests } from "@/lib/task-panel-browse";
 import {
   carryTaskPanelStateTo,
@@ -31,6 +32,11 @@ vi.mock("@/lib/router", () => ({
   }) => <a href={to} {...props}>{children}</a>,
 }));
 vi.mock("@/plugins/slots", () => ({ PluginSlotMount: () => null }));
+const selectedCompany = vi.hoisted(() => ({ current: null as { selectedCompanyId: string } | null }));
+vi.mock("@/context/CompanyContext", async (importActual) => ({
+  ...(await importActual<typeof import("@/context/CompanyContext")>()),
+  useOptionalCompany: () => selectedCompany.current,
+}));
 vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useTaskBrowsers", () => ({ useTaskBrowsers: () => ({ data: [] }) }));
@@ -82,6 +88,7 @@ beforeEach(() => {
   window.localStorage.clear();
   resetTaskPanelBrowseForTests();
   resetCarriedTaskPanelStateForTests();
+  selectedCompany.current = null;
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   Element.prototype.scrollTo = () => undefined;
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -160,6 +167,33 @@ it("arrives with the tabs that were open, in place of the ones saved for the tas
   expect(readTaskSidePanelState("account", "company", "task", false)?.state).toMatchObject({
     tabs: [{ id: "subtasks" }, { id: "task:TASK-2" }], activeTabId: "subtasks",
   });
+  expect(readCarriedTaskPanelState(issue)).toBeNull();
+});
+
+it("uses a hand-off once, so later tab changes on that task are not replaced", async () => {
+  seed();
+  carryTaskPanelStateTo("TASK-1", { tabs: [taskPanelSubtasksTab(), taskPanelTaskTab("TASK-2", "Other task")], activeTabId: "subtasks" }, { id: "source" });
+  await render();
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Close TASK-2: Other task"], button[aria-label="Close TASK-2"]')!.click());
+  expect(tabs()).toEqual(["Tasks*"]);
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await render();
+  expect(tabs()).toEqual(["Tasks*"]);
+});
+
+it("marks another company's task title as masked for session replay", async () => {
+  seed();
+  selectedCompany.current = { selectedCompanyId: "company" };
+  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 } });
+  expect(container.querySelector("h2 a")?.className).toContain(ANALYTICS_WORK_CONTENT_CLASS);
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  client.clear();
+  selectedCompany.current = { selectedCompanyId: "another-company" };
+  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 2 } });
+  expect(container.querySelector("h2 a")?.className).toContain(ANALYTICS_MASK_CLASS);
+  expect(container.querySelector("h2 a")?.className).not.toContain(ANALYTICS_WORK_CONTENT_CLASS);
 });
 
 it("keeps today's tabs when the Tasks tab does not browse and nothing was carried", async () => {
