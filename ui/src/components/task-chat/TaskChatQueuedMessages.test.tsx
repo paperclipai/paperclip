@@ -578,4 +578,126 @@ describe("TaskChatQueuedMessages inline error lifecycle", () => {
 
     expect(container.querySelector('[data-testid="task-chat-queued-messages"]')).toBeNull();
   });
+
+  async function triggerKeyboardReorderDown(firstCommentId: string) {
+    const rows = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-testid^="task-chat-queued-message-"]'),
+    );
+    rows.forEach((row, index) => {
+      const top = index * 44;
+      row.getBoundingClientRect = () =>
+        ({
+          x: 0,
+          y: top,
+          top,
+          left: 0,
+          right: 400,
+          bottom: top + 44,
+          width: 400,
+          height: 44,
+          toJSON: () => ({}),
+        }) as DOMRect;
+    });
+    const handle = container.querySelector<HTMLButtonElement>(
+      `[data-testid="task-chat-queued-message-${firstCommentId}"] button[aria-label^="Reorder queued message"]`,
+    );
+    expect(handle).not.toBeNull();
+    await act(async () => {
+      handle!.focus();
+      handle!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }),
+      );
+    });
+    await act(async () => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", bubbles: true, cancelable: true }),
+      );
+    });
+    await act(async () => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }),
+      );
+    });
+  }
+
+  it("restores latestQueue entries when a reorder fails after the queue changes in flight", async () => {
+    const first = makeEntry({ id: "q-1", body: "First message", authorUserId: "user-me" }, { canEdit: true });
+    const second = makeEntry({ id: "q-2", body: "Second message", authorUserId: "user-me" }, { canEdit: true });
+    const third = makeEntry({ id: "q-3", body: "Third message", authorUserId: "user-me" }, { canEdit: true });
+    let rejectReorder!: (error: unknown) => void;
+    const onReorder = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectReorder = reject;
+        }),
+    );
+
+    await act(async () => {
+      renderQueue(makeQueue([first, second], { revision: "rev-1" }), { onReorder });
+    });
+
+    await triggerKeyboardReorderDown("q-1");
+    expect(onReorder).toHaveBeenCalledWith(["q-2", "q-1"], "rev-1");
+
+    await act(async () => {
+      renderQueue(makeQueue([second, third], { revision: "rev-2" }), { onReorder });
+    });
+
+    await act(async () => {
+      rejectReorder(
+        Object.assign(new Error("Conflict"), {
+          body: { details: { code: "queued_comment_revision_conflict" } },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-1"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-2"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-3"]')).not.toBeNull();
+    expect(container.textContent).toContain(
+      "The queue changed in another session. Its latest order has been restored.",
+    );
+
+    await act(async () => {
+      renderQueue(makeQueue([], { queueId: null, targetRunId: null, revision: "rev-3" }), { onReorder });
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-messages"]')).toBeNull();
+  });
+
+  it("suppresses the reorder error and keeps newer entries when all reordered entries leave in flight", async () => {
+    const first = makeEntry({ id: "q-1", body: "First message", authorUserId: "user-me" }, { canEdit: true });
+    const second = makeEntry({ id: "q-2", body: "Second message", authorUserId: "user-me" }, { canEdit: true });
+    const third = makeEntry({ id: "q-3", body: "Third message", authorUserId: "user-me" }, { canEdit: true });
+    let rejectReorder!: (error: unknown) => void;
+    const onReorder = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectReorder = reject;
+        }),
+    );
+
+    await act(async () => {
+      renderQueue(makeQueue([first, second], { revision: "rev-1" }), { onReorder });
+    });
+
+    await triggerKeyboardReorderDown("q-1");
+    expect(onReorder).toHaveBeenCalledWith(["q-2", "q-1"], "rev-1");
+
+    await act(async () => {
+      renderQueue(makeQueue([third], { revision: "rev-2" }), { onReorder });
+    });
+
+    await act(async () => {
+      rejectReorder(new Error("Connection lost"));
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-1"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-2"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-3"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Couldn’t reorder");
+    expect(container.textContent).not.toContain("The queue changed in another session");
+  });
 });
