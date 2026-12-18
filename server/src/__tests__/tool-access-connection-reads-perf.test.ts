@@ -423,4 +423,41 @@ describe("tool-connections read endpoints deduplication and auth parity", () => 
     expect(outsiderRes.status).toBe(404);
     expect(outsiderMock.queriedTables).not.toContain(connectionGrants);
   });
+
+  it("GET /grants bounds peak in-flight DB queries to at most 4 including inner grant member and delegation reads", async () => {
+    const row = makeConnectionRow();
+    const grantsFixture = [makeGrantRow()];
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const tracked = <T,>(load: () => T): Promise<T> => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      return new Promise<T>((resolve) => {
+        setTimeout(() => {
+          inFlight -= 1;
+          resolve(load());
+        }, 5);
+      });
+    };
+
+    const tableRows = new Map<unknown, () => Promise<unknown[]> | unknown[]>([
+      [toolConnections, () => tracked(() => [row])],
+      [connectionGrants, () => tracked(() => grantsFixture)],
+      [connectionGrantMembers, () => tracked(() => [])],
+      [connectionGrantDelegations, () => tracked(() => [])],
+      [agents, () => tracked(() => [{ id: "33333333-3333-4333-8333-333333333333" }])],
+      [companyMemberships, () => tracked(() => [{ userId: "user-admin", name: "Admin User", email: "admin@example.com" }])],
+      [authUsers, () => tracked(() => [])],
+      [toolConnectionInstalls, () => tracked(() => [])],
+    ]);
+
+    const { db, queriedTables } = makeMockDb(tableRows);
+    const res = await request(mountApp(db, adminActor)).get(`/api/tool-connections/${row.id}/grants`);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(queriedTables).toContain(connectionGrantMembers);
+    expect(queriedTables).toContain(connectionGrantDelegations);
+    expect(peakInFlight).toBeLessThanOrEqual(4);
+    expect(peakInFlight).toBeGreaterThanOrEqual(2);
+  });
 });

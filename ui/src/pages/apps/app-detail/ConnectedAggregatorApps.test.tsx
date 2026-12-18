@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolConnection } from "@paperclipai/shared";
 import type { AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
@@ -100,6 +100,7 @@ describe("ConnectedAggregatorApps shared query cache", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await act(async () => {
       root.unmount();
     });
@@ -147,6 +148,39 @@ describe("ConnectedAggregatorApps shared query cache", () => {
     });
 
     await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not refetch on window focus even after cached data becomes stale", async () => {
+    let nowMs = Date.parse("2026-04-10T12:00:00.000Z");
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConnectedAggregatorApps connection={connection} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+
+    nowMs += 61_000;
+
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
       await Promise.resolve();
     });
 

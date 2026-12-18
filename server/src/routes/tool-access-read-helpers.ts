@@ -183,7 +183,12 @@ export async function loadConnectionGrantsPayload<
   fallbackConnection: TConnection | null;
   membership: ToolMembershipRoleSummary;
   getConnectionRow: (connectionId: string, companyId: string) => Promise<TConnection>;
-  listConnectionGrants: (connectionId: string, companyId: string, existing: { id: string; companyId: string }) => Promise<TListed>;
+  listConnectionGrants: (
+    connectionId: string,
+    companyId: string,
+    existing: { id: string; companyId: string },
+    options: { schedule: ConcurrencyScheduler },
+  ) => Promise<TListed>;
   listConnectionAudienceMembers: (companyId: string) => Promise<TMember[]>;
   isToolConnectionManagerQuiet: (req: Request, companyId: string) => Promise<boolean>;
   describeConnectionCapabilities: (
@@ -207,7 +212,7 @@ export async function loadConnectionGrantsPayload<
     fallbackConnection
       ? Promise.resolve(fallbackConnection)
       : limit(() => params.getConnectionRow(connectionId, companyId)),
-    limit(() => params.listConnectionGrants(connectionId, companyId, { id: connectionId, companyId })),
+    params.listConnectionGrants(connectionId, companyId, { id: connectionId, companyId }, { schedule: limit }),
     params.describeConnectionCapabilities(
       req,
       { id: connectionId, companyId, createdByUserId },

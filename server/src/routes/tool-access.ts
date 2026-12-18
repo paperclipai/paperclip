@@ -2437,7 +2437,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       fallbackConnection,
       membership: toolMembershipRole(req, companyId),
       getConnectionRow: (id, cid) => svc.getConnectionRow(id, cid),
-      listConnectionGrants: (id, cid, existing) => svc.listConnectionGrants(id, cid, existing),
+      listConnectionGrants: (id, cid, existing, readOptions) => svc.listConnectionGrants(id, cid, existing, readOptions),
       listConnectionAudienceMembers: (cid) => svc.listConnectionAudienceMembers(cid),
       isToolConnectionManagerQuiet,
       describeConnectionCapabilities,
