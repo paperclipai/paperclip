@@ -27,6 +27,7 @@ import {
   type RecordLinkedIssueSummary,
   type RecordPermissionAction,
 } from "@paperclipai/shared";
+import { createConcurrencyLimiter } from "../attention-summary-enrichment.js";
 import { enrichColumnRows } from "./columns.js";
 import {
   evaluateEffectivePermissions,
@@ -44,26 +45,6 @@ import {
 } from "./records-hydrate.js";
 
 const MAX_DB_HYDRATION_CONCURRENCY = 4;
-
-function createBoundedRunner(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
-  let active = 0;
-  const queue: Array<() => void> = [];
-  return async <T>(task: () => Promise<T>): Promise<T> => {
-    if (active >= limit) {
-      await new Promise<void>((resolve) => {
-        queue.push(resolve);
-      });
-    }
-    active += 1;
-    try {
-      return await task();
-    } finally {
-      active -= 1;
-      const next = queue.shift();
-      if (next) next();
-    }
-  };
-}
 
 /**
  * Batch-hydrates up to 50 company records and their databases in a single
@@ -231,7 +212,7 @@ export async function batchHydrateRecords(
     ),
   );
 
-  const runBounded = createBoundedRunner(MAX_DB_HYDRATION_CONCURRENCY);
+  const runBounded = createConcurrencyLimiter(MAX_DB_HYDRATION_CONCURRENCY);
   const preloadedTargetDbById = new Map<string, { path: string; name: string }>();
   for (const [dbId, dbRow] of dbRowById.entries()) {
     preloadedTargetDbById.set(dbId, { path: dbRow.path, name: dbRow.name });

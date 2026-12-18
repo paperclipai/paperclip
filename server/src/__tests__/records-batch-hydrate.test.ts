@@ -13,7 +13,9 @@ import {
   records,
   type Db,
 } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
 import { batchHydrateRecords } from "../services/records/records-batch-hydrate.js";
+import { hydrateCompanyRecordDetailInTx } from "../services/records/records-hydrate.js";
 import type { RecordServiceActor } from "../services/records/common.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -295,9 +297,29 @@ describeEmbeddedPostgres("batchHydrateRecords multi-database query collapse", ()
     await db
       .update(recordColumns)
       .set({ pairedColumnId: externalPairedCol!.id })
-      .where(
-        (await import("drizzle-orm")).eq(recordColumns.id, relColIds[0]!),
-      );
+      .where(eq(recordColumns.id, relColIds[0]!));
+
+    const [docAsset] = await db
+      .insert(assets)
+      .values({
+        companyId,
+        provider: "local_disk",
+        objectKey: `companies/${companyId}/assets/records/inline-doc.pdf`,
+        contentType: "application/pdf",
+        byteSize: 256,
+        sha256: `sha-doc-${randomUUID()}`,
+        originalFilename: "inline-doc.pdf",
+      })
+      .returning();
+
+    await db.insert(recordAttachments).values({
+      companyId,
+      databaseId: dbIds[0]!,
+      recordId: recIds[0]!,
+      columnId: null,
+      assetId: docAsset!.id,
+      position: 0,
+    });
 
     let inFlight = 0;
     let maxInFlight = 0;
@@ -356,5 +378,46 @@ describeEmbeddedPostgres("batchHydrateRecords multi-database query collapse", ()
     const rel0 = db0.columns.find((col) => col.id === relColIds[0])!;
     expect(rel0.relationTargetDatabasePath).toBe("private-vault");
     expect(rel0.pairedColumnKey).toBe("backlinks_from_db0");
+
+    const ownerParityBatch = await batchHydrateRecords(
+      db,
+      companyId,
+      {
+        recordIds: [recIds[0]!, privateTargetRecordId],
+        databaseIds: [],
+        includeArchived: false,
+      },
+      ownerActor,
+    );
+    const batchRec0 = ownerParityBatch.records.find((record) => record.id === recIds[0]!)!;
+    const batchPrivateRec = ownerParityBatch.records.find(
+      (record) => record.id === privateTargetRecordId,
+    )!;
+    expect(batchPrivateRec.relationsByColumnId?.[externalPairedCol!.id]).toEqual([
+      expect.objectContaining({
+        id: recIds[0]!,
+        title: "Record 0",
+        databaseId: dbIds[0]!,
+      }),
+    ]);
+    expect(batchRec0.attachments).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ assetId: assetIds[0]!, columnId: fileColIds[0]! }),
+        expect.objectContaining({ assetId: docAsset!.id, columnId: null, filename: "inline-doc.pdf" }),
+      ]),
+    );
+
+    const [rec0Row] = await db.select().from(records).where(eq(records.id, recIds[0]!));
+    const [db0Row] = await db.select().from(recordDatabases).where(eq(recordDatabases.id, dbIds[0]!));
+    const singleRec0 = await hydrateCompanyRecordDetailInTx({
+      tx: db,
+      companyId,
+      recordRow: rec0Row!,
+      database: db0Row!,
+      actor: ownerActor,
+    });
+    expect(batchRec0.relationsByColumnId).toEqual(singleRec0.relationsByColumnId);
+    expect(batchRec0.attachmentsByColumnId).toEqual(singleRec0.attachmentsByColumnId);
+    expect(batchRec0.attachments).toEqual(singleRec0.attachments);
   });
 });

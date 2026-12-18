@@ -11,10 +11,11 @@ import {
   type RecordDatabasePermissionRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
-import type {
-  RecordHydratedAttachment,
-  RecordHydratedRelationItem,
-  RecordPermissionAction,
+import {
+  classifyRecordAttachmentMediaKind,
+  type RecordHydratedAttachment,
+  type RecordHydratedRelationItem,
+  type RecordPermissionAction,
 } from "@paperclipai/shared";
 import {
   evaluateEffectivePermissions,
@@ -22,22 +23,52 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
-import { mapHydratedRecordAttachment } from "./records-attachments.js";
 
 type AssetSelectRow = typeof assets.$inferSelect;
 type RunBounded = <T>(task: () => Promise<T>) => Promise<T>;
+const runImmediate: RunBounded = (task) => task();
+
+export function mapHydratedRecordAttachment(params: {
+  id: string;
+  asset: Pick<
+    AssetSelectRow,
+    "id" | "originalFilename" | "contentType" | "byteSize" | "createdAt"
+  >;
+  columnId: string | null;
+  createdAt?: Date;
+}): RecordHydratedAttachment {
+  const { id, asset, columnId } = params;
+  return {
+    id,
+    assetId: asset.id,
+    columnId,
+    filename: asset.originalFilename || asset.id,
+    contentType: asset.contentType,
+    byteSize: asset.byteSize,
+    mediaKind: classifyRecordAttachmentMediaKind(asset.contentType),
+    contentPath: `/api/assets/${asset.id}/content`,
+    createdAt: (params.createdAt ?? asset.createdAt).toISOString(),
+  };
+}
 
 export async function loadBatchHydratedRelations(params: {
   tx: DbOrTx;
   companyId: string;
   recordRows: readonly Pick<CompanyRecordRow, "id" | "databaseId">[];
   rawColsByDbId: ReadonlyMap<string, readonly RecordColumnRow[]>;
-  effectivePermsByDbId: ReadonlyMap<string, Record<RecordPermissionAction, boolean>>;
+  effectivePermsByDbId?: ReadonlyMap<string, Record<RecordPermissionAction, boolean>>;
   actor?: RecordServiceActor;
-  runBounded: RunBounded;
+  runBounded?: RunBounded;
 }): Promise<Map<string, Record<string, RecordHydratedRelationItem[]>>> {
-  const { tx, companyId, recordRows, rawColsByDbId, effectivePermsByDbId, actor, runBounded } =
-    params;
+  const {
+    tx,
+    companyId,
+    recordRows,
+    rawColsByDbId,
+    effectivePermsByDbId = new Map(),
+    actor,
+    runBounded = runImmediate,
+  } = params;
   const result = new Map<string, Record<string, RecordHydratedRelationItem[]>>();
   const recordDbIdByRecordId = new Map<string, string>();
   const relationColsByDbId = new Map<string, RecordColumnRow[]>();
@@ -275,12 +306,12 @@ export async function loadBatchHydratedAttachments(params: {
   companyId: string;
   recordRows: readonly Pick<CompanyRecordRow, "id" | "databaseId" | "values">[];
   rawColsByDbId: ReadonlyMap<string, readonly RecordColumnRow[]>;
-  runBounded: RunBounded;
+  runBounded?: RunBounded;
 }): Promise<{
   attachmentsByRecordId: Map<string, Record<string, RecordHydratedAttachment[]>>;
   allAttachmentsByRecordId: Map<string, RecordHydratedAttachment[]>;
 }> {
-  const { tx, companyId, recordRows, rawColsByDbId, runBounded } = params;
+  const { tx, companyId, recordRows, rawColsByDbId, runBounded = runImmediate } = params;
   const attachmentsByRecordId = new Map<string, Record<string, RecordHydratedAttachment[]>>();
   const allAttachmentsByRecordId = new Map<string, RecordHydratedAttachment[]>();
 
