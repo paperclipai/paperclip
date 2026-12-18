@@ -107,6 +107,7 @@ import { workspaceRootsFor } from "../../tool-file-changes.js";
 import { AcpxTurnControlLedger, parseAcpxTurnControl, type AcpxTurnControlMode } from "./turn-controls.js";
 import { claudeRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged, type ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
 import { acpxUsageEstimateNotice, persistedAcpxTurnUsage, persistedCursorUsageNotice } from "./usage-accounting.js";
+import { acpxProviderFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 
 const MAX_BUFFERED_EVENTS = 512;
 const TERMINAL_EVENT_RESERVE = 3;
@@ -531,6 +532,7 @@ export class CodexAcpxDriver implements HarnessDriver {
         host,
         agent: this.#options.agent ?? "codex",
         input,
+        environment: this.#options.environment,
         ...(this.#options.harnessStateDirectory === undefined
           ? {}
           : { harnessStateDirectory: this.#options.harnessStateDirectory }),
@@ -778,6 +780,7 @@ class CodexAcpxSession implements HarnessSession {
   readonly #host: CodexAcpxHost;
   readonly #agent: QualifiedAcpxAgent;
   readonly #input: OpenHarnessSessionInput;
+  readonly #environment: NodeJS.ProcessEnv;
   readonly #harnessStateDirectory: string | undefined;
   readonly #dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
   readonly #completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
@@ -849,6 +852,7 @@ class CodexAcpxSession implements HarnessSession {
     host: CodexAcpxHost;
     agent: QualifiedAcpxAgent;
     input: OpenHarnessSessionInput;
+    environment?: NodeJS.ProcessEnv;
     harnessStateDirectory?: string;
     dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
     completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
@@ -871,6 +875,7 @@ class CodexAcpxSession implements HarnessSession {
       ? createGrokSubagentLineageTracker<AcpRuntimeEvent>(grokActivity.toolExecutionId ?? ((id) => id))
       : null;
     this.#input = structuredClone(input.input);
+    this.#environment = { ...input.environment };
     this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
@@ -992,6 +997,7 @@ class CodexAcpxSession implements HarnessSession {
     });
     this.#copilotToolEvidence = toolEvidence && "captureSemanticReceipt" in toolEvidence ? toolEvidence as CopilotToolEvidence : undefined;
     let turn: AcpxRuntimeTurn;
+    const terminalSessionFailure: { value?: AcpxTerminalSessionFailure } = {};
     const usageBefore = await readUsageStatus(this.#host);
     try {
       this.#assertOpen();
@@ -1002,6 +1008,7 @@ class CodexAcpxSession implements HarnessSession {
         onExtensionRequest: extensions.onExtensionRequest,
         onExtensionNotification: extensions.onExtensionNotification,
         onPlanProposal: (proposal) => this.#recordPlanProposal(turnId, proposal),
+        onTerminalSessionFailure: (failure) => { terminalSessionFailure.value = failure; },
         onPermissionRequest: (request, context) =>
           this.#handlePermission(turnId, request, context, toolEvidence),
         onElicitation: (request, context) =>
@@ -1016,7 +1023,7 @@ class CodexAcpxSession implements HarnessSession {
       );
       throw error;
     }
-    const pump = this.#pumpTurn(turnId, turn, extensions.drain, usageBefore, activity, toolEvidence);
+    const pump = this.#pumpTurn(turnId, turn, extensions.drain, usageBefore, activity, toolEvidence, terminalSessionFailure);
     this.#activePump = pump;
     void pump
       .finally(() => {
@@ -1550,7 +1557,8 @@ class CodexAcpxSession implements HarnessSession {
       .catch(() => undefined);
   }
 
-  async #pumpTurn(turnId: string, turn: AcpxRuntimeTurn, drainExtensions: () => Promise<void>, usageBefore: unknown, activity: AcpxActivityAdapter, toolEvidence?: AcpxToolEvidence): Promise<void> {
+  async #pumpTurn(turnId: string, turn: AcpxRuntimeTurn, drainExtensions: () => Promise<void>, usageBefore: unknown, activity: AcpxActivityAdapter,
+    toolEvidence?: AcpxToolEvidence, terminalSessionFailure: { value?: AcpxTerminalSessionFailure } = {}): Promise<void> {
     try {
       let index = 0;
       const normalizeToolEvent =
@@ -1668,6 +1676,9 @@ class CodexAcpxSession implements HarnessSession {
           },
         );
       } else {
+        const providerFailure = terminalSessionFailure.value
+          ? acpxProviderFailure(result.error, this.#agent, "turn", this.#environment, true, terminalSessionFailure.value)
+          : null;
         const reaffirmedSemanticResult =
           this.#pendingSemanticTransfer?.turnId === turnId
             ? this.#pendingSemanticTransfer.fingerprint
@@ -1700,6 +1711,7 @@ class CodexAcpxSession implements HarnessSession {
             error: {
               code: result.error.code ?? null,
               message: safeMessage(result.error.message),
+              ...(providerFailure ? { providerFailure } : {}),
             },
           },
         );

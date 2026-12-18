@@ -100,6 +100,16 @@ describe("native provider limit cooldown", () => {
       .toMatchObject({ resetReported: false, category: "rate_limit" });
   });
 
+  it("keeps the default cooldown for a spend limit without a reset", async () => {
+    const agentId = await limitedAgent(new Date(Date.now() + HOUR_MS));
+    await db.update(heartbeatRuns).set({ resultJson: { providerFailure: {
+      schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
+      category: "quota_exhausted", message: "You've hit your org's monthly spend limit", retryability: "requires_action",
+    } } }).where(eq(heartbeatRuns.agentId, agentId));
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now: new Date() }))
+      .toMatchObject({ resetReported: false, category: "quota_exhausted" });
+  });
+
   it("never plans a startup retry for a billing refusal even when the caller allows retries", async () => {
     const agentId = await limitedAgent(new Date(Date.now() + HOUR_MS));
     const plan = await planNativeStartupRetry({ db, binding: { companyId, agentId, runId: randomUUID() },

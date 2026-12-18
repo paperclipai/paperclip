@@ -486,6 +486,28 @@ describe("Codex ACPX harness driver", () => {
     await session.close({ reason: "banners classified" });
   });
 
+  it("retains a typed Claude spend limit on the failed turn", async () => {
+    const secret = "fixture-monthly-secret";
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5",
+      environment: { CUSTOM_PROVIDER_SECRET: secret } }, { runtimeEvents: [] });
+    const session = await fixture.driver.openSession({ runId: "run-claude-spend-limit", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Continue" } });
+    fixture.host.startTurn.mock.calls[0]![0].onTerminalSessionFailure?.({
+      category: "limit",
+      title: `You've hit your org's monthly spend limit · your weekly limit resets 8pm (America/New_York) ${secret}`,
+    });
+    fixture.finishTurn({ status: "failed", error: { code: "RUNTIME", message: "ACP agent reported a terminal limit failure." } });
+    const events = await collectUntil(session.events(), "turn.failed");
+    expect(events.at(-1)?.payload.error).toMatchObject({ providerFailure: {
+      provider: "anthropic",
+      phase: "turn",
+      category: "quota_exhausted",
+      message: expect.stringContaining("You've hit your org's monthly spend limit · your weekly limit resets 8pm (America/New_York)"),
+    } });
+    expect(JSON.stringify(events.at(-1)?.payload.error)).not.toContain(secret);
+    await session.close({ reason: "spend limit retained" });
+  });
+
   it("emits completed progress agentMessage at mid-turn text-to-tool boundaries", async () => {
     const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
       runtimeEvents: [
