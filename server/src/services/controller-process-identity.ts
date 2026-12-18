@@ -133,11 +133,13 @@ export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env
   const options: DatabaseClientOptions = { applicationName: `paperclip:${bootId}`, ...fromEnv };
 
   // When an explicit container-wide DB connection ceiling is set (without
-  // per-process overrides), partition this process's share strictly across
-  // primary pool + worst-case nested dedicated lock connections (2 * dedicatedMax)
+  // per-process overrides), partition this process's nominal share across
+  // primary pool + nested dedicated lock connections (2 * dedicatedMax)
   // + all fixed private pools (liveness, leases, checkpoint, file storage)
-  // + owned listener connections so aggregate open PostgreSQL sessions never
-  // exceed PAPERCLIP_CONTAINER_DB_POOL_MAX.
+  // + owned listener connections. Explicit deadlock-avoidance bypasses in
+  // `withDedicatedDbConnection` (`admitWithoutWaiting`, nested admission inside
+  // an open transaction, or wait-timeout fallback) can still transiently exceed
+  // this nominal budget rather than deadlocking the process.
   const hasContainerCap = Boolean(env.PAPERCLIP_CONTAINER_DB_POOL_MAX?.trim());
   const hasProcessOverride = Boolean(env.PAPERCLIP_PROCESS_DB_POOL_MAX?.trim());
   const hasDedicatedOverride = Boolean(env.DATABASE_DEDICATED_CONNECTION_MAX?.trim());

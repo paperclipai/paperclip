@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -207,6 +207,8 @@ describeEmbeddedPostgres("issueService.update run-lock deadlock", () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const userId = `user-${randomUUID()}`;
+    const projectId = randomUUID();
+    const projectWorkspaceId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
       name: "Tight Pool Co",
@@ -231,10 +233,26 @@ describeEmbeddedPostgres("issueService.update run-lock deadlock", () => {
       status: "active",
       membershipRole: "member",
     });
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Tight Pool Project",
+      status: "in_progress",
+    });
+    await db.insert(projectWorkspaces).values({
+      id: projectWorkspaceId,
+      companyId,
+      projectId,
+      name: "Primary Workspace",
+      sourceType: "local_path",
+      cwd: "/tmp/tight-pool-workspace",
+      isPrimary: true,
+    });
 
     // Pool of 2 connections with 6 concurrent outer transactions: any helper
     // inside create() or update() that queries the root `tightDb` instead of
-    // threading `tx` immediately exhausts the 2-connection pool and deadlocks.
+    // threading `tx` (including workspace validation) exhausts the 2-connection
+    // pool and self-deadlocks.
     const tightDb = createDb(temporary.connectionString, { maxConnections: 2 });
     const svc = issueService(tightDb);
     try {
@@ -247,6 +265,8 @@ describeEmbeddedPostgres("issueService.update run-lock deadlock", () => {
                 title: `Concurrent issue ${index}`,
                 status: "backlog",
                 priority: "medium",
+                projectId,
+                projectWorkspaceId,
                 assigneeAgentId: index % 2 === 0 ? agentId : null,
                 assigneeUserId: index % 2 === 1 ? userId : null,
               },
@@ -264,6 +284,7 @@ describeEmbeddedPostgres("issueService.update run-lock deadlock", () => {
               issue.id,
               {
                 title: `Updated issue ${index}`,
+                projectWorkspaceId,
                 assigneeAgentId: index % 2 === 1 ? agentId : null,
                 assigneeUserId: index % 2 === 0 ? userId : null,
               },
