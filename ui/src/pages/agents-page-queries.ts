@@ -4,6 +4,8 @@ import { agentsApi } from "../api/agents";
 import { builtInAgentsApi } from "../api/builtInAgents";
 import { environmentsApi } from "../api/environments";
 import { instanceSettingsApi } from "../api/instanceSettings";
+import { isQueryViewSettled, type QueryViewKind } from "../components/QueryView";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useCompanyLiveRunsQuery } from "../hooks/useCompanyLiveRunsQuery";
 import { companyAgentsQuery } from "../lib/company-agents-query";
 import { LIVE_EVENT_FREE_STALE_TIME_MS } from "../lib/live-reconcile";
@@ -73,13 +75,14 @@ export function useAgentsPageQueries(
     enabled: !!selectedCompanyId,
   });
 
-  const { data: orgTree } = useQuery({
+  const orgTreeQuery = useQuery({
     queryKey: queryKeys.org(selectedCompanyId!),
     queryFn: () => agentsApi.org(selectedCompanyId!),
     enabled: !!selectedCompanyId && effectiveView === "org",
     staleTime: AGENTS_PAGE_METADATA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
+  const orgTree = orgTreeQuery.data;
 
   const { data: environments } = useQuery({
     queryKey: queryKeys.environments.list(selectedCompanyId!),
@@ -100,8 +103,29 @@ export function useAgentsPageQueries(
   const { data: runs } = useCompanyLiveRunsQuery(selectedCompanyId);
 
   return {
-    agentsQuery, builtInAgentsEnabled, builtInAgents, environmentsEnabled, environments,
+    agentsQuery, orgTreeQuery, builtInAgentsEnabled, builtInAgents, environmentsEnabled, environments,
     environmentCapabilities, orgTree, runs, instanceDefaultEnvironmentStatus,
     instanceDefaultEnvironmentId: resolvedInstanceSettings?.defaultEnvironmentId ?? null,
   };
+}
+
+export function useAgentsPageReadiness({
+  selectedCompanyId,
+  requestedTab,
+  effectiveView,
+  agentsView,
+  orgTreeView,
+}: {
+  selectedCompanyId: string | null;
+  requestedTab: string;
+  effectiveView: "list" | "org";
+  agentsView: { kind: QueryViewKind };
+  orgTreeView: { kind: QueryViewKind };
+}) {
+  const orgReady = effectiveView !== "org" || agentsView.kind === "error" || isQueryViewSettled(orgTreeView.kind);
+  usePageContentReady(
+    !selectedCompanyId || (isQueryViewSettled(agentsView.kind) && orgReady),
+    null,
+    { enabled: Boolean(selectedCompanyId) && requestedTab === "all" },
+  );
 }
