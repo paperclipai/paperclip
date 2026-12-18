@@ -105,7 +105,6 @@ export interface UseTakeoverScrollScrubOptions {
   active: boolean;
   mobile: boolean;
   reducedMotion: boolean;
-  resizeOnScroll?: boolean;
   manualCollapsed: boolean;
   takeoverKey: string | null;
   takeoverRef: RefObject<HTMLElement | null>;
@@ -137,7 +136,6 @@ export function useTakeoverScrollScrub({
   active,
   mobile,
   reducedMotion,
-  resizeOnScroll = true,
   manualCollapsed,
   takeoverKey,
   takeoverRef,
@@ -282,13 +280,10 @@ export function useTakeoverScrollScrub({
 
     threadRef.current = thread;
     dockRef.current = dock;
-    if (resizeOnScroll) {
-      scrollerRef.current = scroller;
-      spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
-    }
+    scrollerRef.current = scroller;
+    spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
 
     const measureResting = () => {
-      if (!resizeOnScroll) return updateLiveDockHeight();
       if (optsRef.current.manualCollapsed || progressRef.current > 0.01) return;
       const bodyEl = bodyRef.current;
       if (bodyEl) {
@@ -427,15 +422,14 @@ export function useTakeoverScrollScrub({
           });
     resizeObserver?.observe(dock);
 
-    if (resizeOnScroll) {
-      scroller.addEventListener("scroll", onScroll, { passive: true });
-      syncFromScroll(0);
-    }
+    scroller.addEventListener("scroll", onScroll, { passive: true });
     takeoverEl.addEventListener("wheel", onWheel, { passive: false });
     takeoverEl.addEventListener("touchstart", onTouchStart, { passive: true });
     takeoverEl.addEventListener("touchmove", onTouchMove, { passive: false });
     takeoverEl.addEventListener("touchend", onTouchEnd, { passive: true });
     takeoverEl.addEventListener("touchcancel", onTouchEnd, { passive: true });
+
+    syncFromScroll(0);
 
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
@@ -453,7 +447,7 @@ export function useTakeoverScrollScrub({
       dockRef.current = null;
       scrollerRef.current = null;
     };
-  }, [active, resizeOnScroll, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
+  }, [active, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
 
   const expandFromScrub = useCallback(() => {
     pinnedExpandedRef.current = true;

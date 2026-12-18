@@ -101,8 +101,6 @@ Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
 
-With UI Refresh enabled, keep pending questions anchored above the composer while the conversation scrolls independently. Only the collapse and expand controls should toggle the card between its full form and compact header.
-
 Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral and the focus outline blue.
 
 ## Shapes
