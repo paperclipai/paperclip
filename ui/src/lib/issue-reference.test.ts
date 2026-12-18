@@ -103,6 +103,16 @@ describe("issue-reference", () => {
     expect(parseIssueReferenceFromHref("http://localhost:3100/api/issues/:id")).toBeNull();
   });
 
+  it.each(["{id}", "{issueId}", "<issue-identifier>", "%7Bid%7D", "%3CissueId%3E"])(
+    "ignores the route placeholder %s in paths and issue scheme references",
+    (placeholder) => {
+      const path = `/api/issues/${placeholder}/stalled-review-decision`;
+      expect(parseIssuePathIdFromPath(path)).toBeNull();
+      expect(parseIssueReferenceFromHref(path)).toBeNull();
+      expect(parseIssueReferenceFromHref(`issue://${placeholder}`)).toBeNull();
+    },
+  );
+
   describe("known-prefix gating", () => {
     it("links a bare identifier whose prefix is known", () => {
       expect(parseIssueReferenceFromHref("PAP-1271", new Set(["PAP"]))).toEqual({
@@ -152,6 +162,38 @@ describe("issue-reference", () => {
   });
 
   describe("remarkLinkIssueReferences", () => {
+    it.each([
+      "PATCH /api/issues/{id}",
+      "POST /api/issues/{id}/stalled-review-decision",
+      "/api/issues/%7Bid%7D",
+    ])("preserves the inline-code API template %s", (value) => {
+      const tree: TreeNode = {
+        type: "root",
+        children: [{ type: "paragraph", children: [{ type: "inlineCode", value }] }],
+      };
+      remarkLinkIssueReferences()(tree);
+      expect(paragraphChildren(tree)).toEqual([{ type: "inlineCode", value }]);
+    });
+
+    it("keeps real identifiers and UUID paths linkable in inline code", () => {
+      const uuid = "12345678-1234-4234-8234-123456789abc";
+      const tree: TreeNode = {
+        type: "root",
+        children: [{
+          type: "paragraph",
+          children: [
+            { type: "inlineCode", value: "PAP-1" },
+            { type: "inlineCode", value: `/issues/${uuid}` },
+          ],
+        }],
+      };
+      remarkLinkIssueReferences()(tree);
+      expect(paragraphChildren(tree)).toEqual([
+        { type: "link", url: "/issues/PAP-1", children: [{ type: "inlineCode", value: "PAP-1" }] },
+        { type: "link", url: `/issues/${uuid}`, children: [{ type: "inlineCode", value: `/issues/${uuid}` }] },
+      ]);
+    });
+
     it("links only known-prefix tokens and leaves foreign keys as text", () => {
       const tree = paragraph("See PAP-1 and JIRA-2 today.");
       remarkLinkIssueReferences({ knownPrefixes: ["PAP"] })(tree);

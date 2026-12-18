@@ -102,6 +102,18 @@ function renderMarkdown(
 }
 
 describe("MarkdownBody", () => {
+  it.each([
+    "PATCH /api/issues/{id}",
+    "POST /api/issues/{id}/stalled-review-decision",
+    "/api/issues/%7Bid%7D",
+  ])("keeps the API template %s as inline code without an issue badge", (route) => {
+    const html = renderMarkdown(`Blocker: \`${route}\` failed.`, [], { linkIssueReferences: true });
+    expect(html).toContain("<code");
+    expect(html).toContain(`${route}</code>`);
+    expect(html).not.toContain('data-mention-kind="issue"');
+    expect(html).not.toContain('href=');
+  });
+
   it("renders a company link written as //PREFIX/... as that company path", () => {
     mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "RUN" }] });
     const html = renderMarkdown("[Failed run](//RUN/agents/agent-1/runs/run-1)");
