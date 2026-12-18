@@ -4,6 +4,7 @@
  *
  * Usage:
  *   node scripts/eval-decision-views.mjs                # Lint all 12 archetypes + negative-control baseline
+ *   node scripts/eval-decision-views.mjs --gym run-01   # Lint all blind agent JSON runs in gym-runs/<run-id>/
  *   node scripts/eval-decision-views.mjs --json         # Emit JSON scorecard
  *   node scripts/eval-decision-views.mjs --live --scenario launch-copy-review
  *                                                       # Generate a fresh view via API using the design guide & lint it
@@ -33,8 +34,39 @@ const ALL_DECISION_VIEW_ARCHETYPES = [
 const args = process.argv.slice(2);
 const asJson = args.includes("--json");
 const liveMode = args.includes("--live");
+const gymIdx = args.indexOf("--gym");
+const gymRunId = gymIdx >= 0 ? args[gymIdx + 1] : null;
 const scenarioIdx = args.indexOf("--scenario");
 const scenarioSlug = scenarioIdx >= 0 ? args[scenarioIdx + 1] : "launch-copy-review";
+
+if (gymRunId) {
+  const gymDir = path.join(labDir, "gym-runs", gymRunId);
+  if (!fs.existsSync(gymDir)) {
+    console.error(`Error: gym run directory not found: ${gymDir}`);
+    process.exit(1);
+  }
+  const files = fs
+    .readdirSync(gymDir)
+    .filter((f) => f.endsWith(".json"))
+    .sort();
+  const gymResults = files.map((file) => {
+    const raw = JSON.parse(fs.readFileSync(path.join(gymDir, file), "utf8"));
+    const payload = raw.payload ?? raw;
+    return {
+      file,
+      id: raw.id || file.replace(/\.json$/, ""),
+      domain: raw.domain || "",
+      label: `${raw.id || file} · ${raw.domain ? `${raw.domain} — ` : ""}${raw.scenarioTitle || payload.title || file}`,
+      result: lintDecisionView({ html: payload.html || "", data: payload.data ?? null }),
+    };
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ gymRunId, results: gymResults }, null, 2));
+  } else {
+    console.log(formatLintScorecard(gymResults));
+  }
+  process.exit(gymResults.every((r) => r.result.pass) ? 0 : 1);
+}
 
 if (liveMode) {
   const target =
