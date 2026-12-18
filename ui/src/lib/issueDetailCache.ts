@@ -303,8 +303,16 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
         try {
           const detail = await awaitWithSignal(inFlightDetail.promise, signal);
           if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
-          seedIssueDetailProjections(queryClient, detail, issueRef, inFlightDetail.startedAt);
-          return detail;
+          const latestCoreState = queryClient.getQueryState<Issue>(key);
+          const latestCoreHasLiveSnapshot =
+            latestCoreState?.data !== undefined && !isRestoredSavedRead(queryClient, key);
+          const detailStillCurrent =
+            (!latestCoreState?.isInvalidated || inFlightDetail.startedAt > (latestCoreState?.dataUpdatedAt ?? 0)) &&
+            (!latestCoreHasLiveSnapshot || inFlightDetail.startedAt >= latestCoreState.dataUpdatedAt);
+          if (detailStillCurrent) {
+            seedIssueDetailProjections(queryClient, detail, issueRef, inFlightDetail.startedAt);
+            return detail;
+          }
         } catch (error) {
           if (signal.aborted || !isAbortError(error) || !isQueryOwnerCurrent(queryClient, owner)) throw error;
         }
