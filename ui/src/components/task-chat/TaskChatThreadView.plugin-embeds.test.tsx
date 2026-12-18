@@ -138,6 +138,123 @@ describe("resolvePluginEmbedRunByItemId", () => {
     expect(merged).toHaveLength(1);
     expect((merged[0] as TaskChatTurnItem).sourceRunId).toBe("run-2");
   });
+
+  it("resolves ownership in a single linear pass across a long mixed conversation", () => {
+    const items: TaskChatItem[] = [];
+    const totalRuns = 150;
+    const activeTailRunId = `run-${totalRuns - 1}`;
+
+    for (let i = 0; i < totalRuns; i += 1) {
+      const runId = `run-${i}`;
+      items.push({
+        id: `human-${i}`,
+        kind: "message",
+        author: "human",
+        authorName: "Alex",
+        text: `Prompt ${i}`,
+      });
+      items.push({
+        id: `ack-${i}`,
+        kind: "message",
+        author: "agent",
+        authorName: "Coder",
+        origin: "fast_response",
+        text: "Checking now.",
+        sourceRunId: runId,
+      });
+      items.push(
+        makeTurn({
+          id: `${runId}:turn:0`,
+          sourceRunId: runId,
+        }),
+      );
+      if (i % 3 === 0) {
+        // Standalone multi-segment settled turn with no durable reply bubble.
+        items.push(
+          makeTurn({
+            id: `${runId}:turn:1`,
+            sourceRunId: runId,
+            continuedAfterSteering: true,
+          }),
+        );
+      } else if (i % 3 === 1) {
+        // Settled run with both an earlier update and a final durable reply bubble.
+        items.push({
+          id: `msg-${i}-early`,
+          kind: "message",
+          author: "agent",
+          authorName: "Coder",
+          text: `Progress ${i}`,
+          sourceRunId: runId,
+        });
+        items.push({
+          id: `msg-${i}-final`,
+          kind: "message",
+          author: "agent",
+          authorName: "Coder",
+          text: `Final reply ${i}`,
+          sourceRunId: runId,
+        });
+      } else {
+        // Cross-task relay does not steal ownership from the standalone turn.
+        items.push({
+          id: `relay-${i}`,
+          kind: "message",
+          author: "agent",
+          authorName: "Coder",
+          text: `Relay ${i}`,
+          sourceRunId: runId,
+          chatMessage: {
+            sourceTaskId: `other-${i}`,
+            sourceTaskIdentifier: `ENG-${i}`,
+            sourceRunId: runId,
+            contentHash: `hash-${i}`,
+          },
+        });
+      }
+    }
+
+    expect(items.length).toBeGreaterThanOrEqual(600);
+
+    let elementReads = 0;
+    let propertyReads = 0;
+    const trackedItems = items.map((item) =>
+      new Proxy(item, {
+        get(target, prop, receiver) {
+          propertyReads += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    );
+    const trackedList = new Proxy(trackedItems, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          elementReads += 1;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const owners = resolvePluginEmbedRunByItemId(trackedList, activeTailRunId);
+
+    // Every settled run except activeTailRunId has exactly one owner.
+    expect(owners.size).toBe(totalRuns - 1);
+    expect([...owners.values()]).not.toContain(activeTailRunId);
+    // Standalone steered turn owns the run via its final segment.
+    expect(owners.get("run-0:turn:1")).toBe("run-0");
+    expect(owners.has("run-0:turn:0")).toBe(false);
+    // Durable reply bubble wins over earlier progress bubble and turn segment.
+    expect(owners.get("msg-1-final")).toBe("run-1");
+    expect(owners.has("msg-1-early")).toBe(false);
+    expect(owners.has("run-1:turn:0")).toBe(false);
+    // Cross-task relay leaves ownership on the standalone turn.
+    expect(owners.get("run-2:turn:0")).toBe("run-2");
+    expect(owners.has("relay-2")).toBe(false);
+
+    // Deterministic single-pass work limits (guards against quadratic regressions).
+    expect(elementReads).toBe(items.length);
+    expect(propertyReads).toBeLessThanOrEqual(items.length * 7);
+  });
 });
 
 describe("TaskChatThreadView plugin embeds on standalone settled turns", () => {
