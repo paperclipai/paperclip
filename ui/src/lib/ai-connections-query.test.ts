@@ -23,6 +23,7 @@ import {
   aiConnectionsQueryOptions,
 } from "./ai-connections-query";
 import { queryKeys } from "./queryKeys";
+import { invalidatePluginLifecycleQueries } from "@/pages/PluginManager";
 
 describe("aiConnectionsQueryOptions", () => {
   let container: HTMLDivElement;
@@ -317,5 +318,58 @@ describe("aiConnectionsQueryOptions", () => {
     await vi.waitFor(() => expect(latestIds).toEqual(["conn-fresh"]));
     releaseBackground?.({ currentUserId: "user-1", canManageConnections: true, connections: [] });
     await backgroundRefresh?.catch(() => undefined);
+  });
+
+  it("invalidates warm ai-connections caches across companies when plugin lifecycle state changes", async () => {
+    const seen: Record<string, string[] | undefined> = {};
+    function MultiCompanyConsumer() {
+      const companyOne = useQuery(aiConnectionsQueryOptions("company-1"));
+      const agentScoped = useQuery(aiConnectionsQueryOptions("company-1", { agentId: "agent-1" }));
+      const companyTwo = useQuery(aiConnectionsQueryOptions("company-2"));
+      seen.companyOne = companyOne.data?.pluginProviders?.map((p) => p.slug);
+      seen.agentScoped = agentScoped.data?.pluginProviders?.map((p) => p.slug);
+      seen.companyTwo = companyTwo.data?.pluginProviders?.map((p) => p.slug);
+      return null;
+    }
+
+    mocks.list.mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [],
+    });
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          React.createElement(MultiCompanyConsumer),
+        ),
+      );
+    });
+    await vi.waitFor(() => {
+      expect(seen.companyOne).toEqual([]);
+      expect(seen.agentScoped).toEqual([]);
+      expect(seen.companyTwo).toEqual([]);
+    });
+    expect(mocks.list).toHaveBeenCalledTimes(3);
+
+    mocks.list.mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [{ slug: "ai-provider-demo", pluginKey: "demo", name: "Demo", available: true }],
+    });
+
+    await act(async () => {
+      invalidatePluginLifecycleQueries(queryClient);
+    });
+    await vi.waitFor(() => {
+      expect(seen.companyOne).toEqual(["ai-provider-demo"]);
+      expect(seen.agentScoped).toEqual(["ai-provider-demo"]);
+      expect(seen.companyTwo).toEqual(["ai-provider-demo"]);
+    });
+    expect(mocks.list).toHaveBeenCalledTimes(6);
   });
 });

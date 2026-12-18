@@ -874,6 +874,7 @@ export const queryKeys = {
       ["coordination", "frontier", companyId, scopeKey] as const,
   },
   aiConnections: {
+    prefix: ["ai-connections"] as const,
     all: (companyId: string | null | undefined) => ["ai-connections", companyId] as const,
     forAgent: (companyId: string | null | undefined, agentId: string) =>
       ["ai-connections", companyId, agentId] as const,
