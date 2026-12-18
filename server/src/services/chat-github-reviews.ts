@@ -425,9 +425,13 @@ export function githubChatReviewService(
             "Paperclip processes that request"
           : "no newer automatic review is queued for it, so this review is no longer needed. Stop this review and finish " +
             "the task as done";
+    const completionEvidence = closed || (!wakeId && !newer)
+      ? " In paperclip_finish, cite the reviewed pull request and this response in evidence. " +
+        "Leave artifacts empty. Do not register the reviewed pull request as a work product."
+      : "";
     return conflict(
       `${target}${next}: do not call review tools again, do not post the review as an ordinary comment, ` +
-        "and do not block the task or ask anyone to request a review.",
+        `and do not block the task or ask anyone to request a review.${completionEvidence}`,
       {
         reasonCode: "github_review_superseded",
         retryable: false,
