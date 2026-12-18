@@ -11,6 +11,7 @@ import {
   fetchRecentIssueActivity,
   recentIssueActivityQueryKey,
 } from "@/lib/issue-chat-history-queries";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { queryKeys } from "@/lib/queryKeys";
 
 export const ISSUE_ACTIVITY_STALE_TIME_MS = 30_000;
@@ -134,11 +135,12 @@ export function getIssueThreadActivityQueryOptions(
       placeholderData?: ActivityEvent[];
     };
   }
+  const extraAliases = canonicalRef && canonicalRef !== issueRef ? [canonicalRef] : undefined;
   return {
     queryKey: recentIssueActivityQueryKey(issueRef) as readonly unknown[],
     queryFn: ({ signal }: { signal?: AbortSignal }) =>
-      fetchRecentIssueActivity(queryClient, issueRef, { signal }),
-    staleTime: undefined as number | undefined,
+      fetchRecentIssueActivity(queryClient, issueRef, { signal, extraAliases }),
+    staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS as number | undefined,
     initialData: undefined as ActivityEvent[] | undefined,
     initialDataUpdatedAt: undefined as number | undefined,
     placeholderData: undefined as ActivityEvent[] | undefined,

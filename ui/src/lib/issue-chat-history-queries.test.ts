@@ -9,6 +9,8 @@ import {
   recentIssueActivityQueryKey,
   recentIssueRunWindowQueryKey,
 } from "./issue-chat-history-queries";
+import { getIssueThreadActivityQueryOptions } from "./issue-detail-activity-query";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "./issueChatBootstrapCache";
 import { resetIssueChatBootstrapsForTest } from "./issue-chat-bootstrap";
 import { queryKeys } from "./queryKeys";
 
@@ -344,5 +346,55 @@ describe("issue-chat-history-queries", () => {
     const recovered = await joinedRead;
     expect(recovered.runs.map((run) => run.runId)).toEqual(["run-9"]);
     expect(activityApi.recentRunsForIssue).toHaveBeenCalledTimes(2);
+  });
+
+  it("sets ISSUE_CHAT_BOOTSTRAP_FRESH_MS staleTime on collapsed thread activity queries", () => {
+    const options = getIssueThreadActivityQueryOptions(queryClient, "TSK-701", false, "issue-701");
+    expect(options.queryKey).toEqual(recentIssueActivityQueryKey("TSK-701"));
+    expect(options.staleTime).toBe(ISSUE_CHAT_BOOTSTRAP_FRESH_MS);
+  });
+
+  it("coalesces concurrent recent-activity reads across aliases and preserves true alias updatedAt", async () => {
+    const issueId = "issue-activity-dedupe-1";
+    const identifier = "TSK-702";
+    queryClient.setQueryData([...queryKeys.issues.detail(issueId), "core"], {
+      id: issueId,
+      identifier,
+    });
+    const events = [{ id: "evt-10" }] as never;
+    let resolveRecent!: (value: never) => void;
+    vi.mocked(activityApi.recentForIssue).mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveRecent = resolve;
+      }),
+    );
+
+    const first = queryClient.fetchQuery({
+      queryKey: recentIssueActivityQueryKey(issueId),
+      queryFn: () => fetchRecentIssueActivity(queryClient, issueId),
+    });
+    const second = queryClient.fetchQuery({
+      queryKey: recentIssueActivityQueryKey(identifier),
+      queryFn: () => fetchRecentIssueActivity(queryClient, identifier),
+    });
+
+    resolveRecent(events);
+    const [firstEvents, secondEvents] = await Promise.all([first, second]);
+    expect(activityApi.recentForIssue).toHaveBeenCalledTimes(1);
+    expect(firstEvents).toEqual(events);
+    expect(secondEvents).toEqual(events);
+
+    const pastUpdatedAt = Date.now() - 5_000;
+    const aliasIssueId = "issue-activity-fresh-2";
+    const aliasIdentifier = "TSK-703";
+    queryClient.setQueryData(recentIssueActivityQueryKey(aliasIssueId), events, { updatedAt: pastUpdatedAt });
+    const reused = await queryClient.fetchQuery({
+      queryKey: recentIssueActivityQueryKey(aliasIdentifier),
+      queryFn: () => fetchRecentIssueActivity(queryClient, aliasIdentifier, { extraAliases: [aliasIssueId] }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(reused).toEqual(events);
+    expect(activityApi.recentForIssue).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryState(recentIssueActivityQueryKey(aliasIdentifier))?.dataUpdatedAt).toBe(pastUpdatedAt);
   });
 });
