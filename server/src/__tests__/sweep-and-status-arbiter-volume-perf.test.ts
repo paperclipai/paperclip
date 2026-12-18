@@ -74,12 +74,42 @@ function createTestCoordinator() {
 const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
-type TableStats = {
-  seqScan: number;
-  seqTupRead: number;
-  idxScan: number;
-  idxTupFetch: number;
+type ExplainPlanNode = {
+  "Node Type"?: string;
+  "Index Name"?: string;
+  "Relation Name"?: string;
+  "Actual Rows"?: number;
+  "Actual Loops"?: number;
+  "Rows Removed by Filter"?: number;
+  "Rows Removed by Index Recheck"?: number;
+  Plans?: ExplainPlanNode[];
 };
+
+function collectRelationMetrics(root: ExplainPlanNode, relationName: string) {
+  let rowsExamined = 0;
+  let seqScans = 0;
+  const indexes = new Set<string>();
+  const collectChildIndexes = (node: ExplainPlanNode) => {
+    if (node["Index Name"]) indexes.add(node["Index Name"]);
+    node.Plans?.forEach(collectChildIndexes);
+  };
+  const visit = (node: ExplainPlanNode) => {
+    if (node["Relation Name"] === relationName) {
+      const loops = node["Actual Loops"] ?? 1;
+      rowsExamined += loops * (
+        (node["Actual Rows"] ?? 0)
+        + (node["Rows Removed by Filter"] ?? 0)
+        + (node["Rows Removed by Index Recheck"] ?? 0)
+      );
+      if (node["Node Type"] === "Seq Scan") seqScans += 1;
+      if (node["Index Name"]) indexes.add(node["Index Name"]);
+      if (node["Node Type"] === "Bitmap Heap Scan") node.Plans?.forEach(collectChildIndexes);
+    }
+    node.Plans?.forEach(visit);
+  };
+  visit(root);
+  return { rowsExamined, seqScans, indexes: [...indexes] };
+}
 
 describeEmbeddedPostgres("sweep and status arbiter query volume regressions", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -87,38 +117,13 @@ describeEmbeddedPostgres("sweep and status arbiter query volume regressions", ()
   let capture = false;
   const capturedQueries: Array<{ query: string; parameters: unknown[] }> = [];
 
-  async function readTableStats(tableName: string): Promise<TableStats> {
-    await db.execute(sql`select pg_stat_clear_snapshot()`);
-    const rows = await db.execute<{
-      seq_scan: string;
-      seq_tup_read: string;
-      idx_scan: string;
-      idx_tup_fetch: string;
-    }>(sql`
-      select
-        coalesce(seq_scan, 0)::text as seq_scan,
-        coalesce(seq_tup_read, 0)::text as seq_tup_read,
-        coalesce(idx_scan, 0)::text as idx_scan,
-        coalesce(idx_tup_fetch, 0)::text as idx_tup_fetch
-      from pg_stat_user_tables
-      where relname = ${tableName}
-    `);
-    const row = Array.isArray(rows) ? rows[0] : (rows as { rows?: Array<Record<string, string>> }).rows?.[0];
-    return {
-      seqScan: Number(row?.seq_scan ?? 0),
-      seqTupRead: Number(row?.seq_tup_read ?? 0),
-      idxScan: Number(row?.idx_scan ?? 0),
-      idxTupFetch: Number(row?.idx_tup_fetch ?? 0),
-    };
-  }
-
-  function diffStats(before: TableStats, after: TableStats): TableStats {
-    return {
-      seqScan: after.seqScan - before.seqScan,
-      seqTupRead: after.seqTupRead - before.seqTupRead,
-      idxScan: after.idxScan - before.idxScan,
-      idxTupFetch: after.idxTupFetch - before.idxTupFetch,
-    };
+  async function explainCaptured(entry: { query: string; parameters: unknown[] }): Promise<ExplainPlanNode> {
+    const result = await db.$client.unsafe(
+      `explain (analyze, format json) ${entry.query}`,
+      entry.parameters as never[],
+    );
+    const plan = (result[0] as { "QUERY PLAN": Array<{ Plan: ExplainPlanNode }> })["QUERY PLAN"][0]!.Plan;
+    return plan;
   }
 
   beforeAll(async () => {
@@ -444,23 +449,28 @@ describeEmbeddedPostgres("sweep and status arbiter query volume regressions", ()
       },
     });
 
-    const statsBefore = await readTableStats("issue_recovery_actions");
     capturedQueries.length = 0;
     capture = true;
     const result = await recovery.reconcileActiveRecoveryActions({ companyId });
     capture = false;
-    const statsDelta = diffStats(statsBefore, await readTableStats("issue_recovery_actions"));
 
     // Correctness: waiter of stalled blocked issue was woken!
     expect(result.blockerStallWakes).toBe(1);
     expect(woken).toHaveLength(1);
     expect(woken[0]?.issueId).toBe(waiterIssueId);
 
-    // Performance: previously scanned all 201 rows 6+ times (>1,200 rows read).
-    // Now we combine pending wake scans and split readStalls into indexed active + blocked-issue lookups.
+    // Performance: previously ran 8 queries on `issue_recovery_actions` scanning all 201 rows 6+ times (>1,200 rows read).
+    // Now we combine pending wake scans, skip duplicate setup_failed scans, and split readStalls into indexed active + blocked-issue lookups.
     const recoveryActionQueries = capturedQueries.filter((q) => /"issue_recovery_actions"/i.test(q.query));
     expect(recoveryActionQueries.length).toBeLessThanOrEqual(5);
-    expect(statsDelta.seqTupRead + statsDelta.idxTupFetch).toBeLessThan(450);
+    let totalRecoveryRowsExamined = 0;
+    for (const q of recoveryActionQueries) {
+      const plan = await explainCaptured(q);
+      totalRecoveryRowsExamined += collectRelationMetrics(plan, "issue_recovery_actions").rowsExamined;
+    }
+    // Only the single coalesced pending-wake scan touches the 201 historical resolved rows;
+    // the active/escalated and blocked-issue stall queries stay indexed (<250 rows total vs >1,200 before).
+    expect(totalRecoveryRowsExamined).toBeLessThan(250);
   });
 
   it("batches assigned-work-sweep loadFacts across a batch and uses the active partial index for agent_wakeup_requests", async () => {
@@ -514,12 +524,17 @@ describeEmbeddedPostgres("sweep and status arbiter query volume regressions", ()
       },
     });
 
-    // 1. Verify listSuspects uses the active partial index on agent_wakeup_requests (does not fetch 150 completed rows).
-    const wakeBefore = await readTableStats("agent_wakeup_requests");
+    // 1. Verify listSuspects uses the active partial index on agent_wakeup_requests (0 historical completed rows examined).
+    capturedQueries.length = 0;
+    capture = true;
     const suspects = await sweep.listSuspects({ companyId }, null, 50);
-    const wakeDelta = diffStats(wakeBefore, await readTableStats("agent_wakeup_requests"));
+    capture = false;
     expect(suspects).toHaveLength(15);
-    expect(wakeDelta.seqTupRead + wakeDelta.idxTupFetch).toBeLessThanOrEqual(15);
+    expect(capturedQueries).toHaveLength(1);
+    const listSuspectsPlan = await explainCaptured(capturedQueries[0]!);
+    const wakeMetrics = collectRelationMetrics(listSuspectsPlan, "agent_wakeup_requests");
+    expect(wakeMetrics.rowsExamined).toBe(0);
+    expect(wakeMetrics.seqScans).toBe(0);
 
     // 2. Verify registerIssueRecoveryWork batches loadFacts across the 15 suspects in a single pass.
     // Give each issue a paused session goal so listSuspects lets them through and evaluateAssignedWork returns 'ok'

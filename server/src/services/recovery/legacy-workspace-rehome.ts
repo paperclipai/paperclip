@@ -131,8 +131,13 @@ export async function deliverPendingRecoveryWakesForKinds(
   if (activeKinds.length === 0) return null;
   const retryAts: number[] = [];
   for (const kind of activeKinds) {
-    const next = await deliverPendingRecoveryWakes(db, wake, scope, kind);
-    if (typeof next === "number") retryAts.push(next);
+    try {
+      const next = await deliverPendingRecoveryWakes(db, wake, scope, kind);
+      if (typeof next === "number") retryAts.push(next);
+    } catch (error) {
+      logger.warn({ err: error, wakeKey: kind.key, companyId: scope.companyId }, "Pending recovery wake delivery failed; scheduling retry");
+      retryAts.push(Date.now() + RECOVERY_QUEUE_TURN_MS);
+    }
   }
   return retryAts.length > 0 ? Math.min(...retryAts) : null;
 }

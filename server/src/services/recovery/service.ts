@@ -3838,7 +3838,7 @@ export function recoveryService(
           [REHOME_RECOVERY_WAKE, RELEASED_WRITER_RECOVERY_WAKE],
         ).catch(error => {
           logger.warn({ err: error }, "Pending recovery wake delivery deferred to the next sweep");
-          return null;
+          return Date.now() + 60_000;
         })
       : null;
     const rows = await db
