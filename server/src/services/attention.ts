@@ -171,7 +171,7 @@ import {
   type AttentionChangeBasis,
   type DismissalState,
   type IssueAudienceContext,
-} from "./attention-interaction-items.js";
+} from "./attention-item-model.js";
 import { loadTaskQuestions } from "./attention-task-questions.js";
 import {
   ATTENTION_READ_CONCURRENCY,

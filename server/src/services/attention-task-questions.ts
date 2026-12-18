@@ -18,7 +18,7 @@ import {
   timestamp,
   type DismissalState,
   type IssueAudienceContext,
-} from "./attention-interaction-items.js";
+} from "./attention-item-model.js";
 import {
   EMPTY_DISMISSAL_MAP,
   applyAttentionPresentationBundle,
