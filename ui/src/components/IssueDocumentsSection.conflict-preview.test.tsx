@@ -217,8 +217,12 @@ it("projects one document editor without replacing its draft", async () => {
     });
     expect(surfaces.beginPanelEdit(later)).toBe(false);
     expect(surfaces.beginPanelEdit(report)).toBe(true);
+    const newDocumentButton = () => Array.from(container.querySelectorAll("button"))
+      .find((entry) => entry.textContent?.includes("New document"));
+    expect(newDocumentButton()).toBeDefined();
     await render("report");
     expect(container.querySelector("#document-follow-up")).toBeNull();
+    expect(newDocumentButton()).toBeUndefined();
     expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe("Local report draft");
     expect(api.upsertDocument).not.toHaveBeenCalled();
     const nextIssue = { ...issue, id: "issue-2" };
