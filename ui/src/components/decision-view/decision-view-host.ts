@@ -15,7 +15,9 @@ import {
   type McpAppDisplayMode,
 } from "../mcp-app/mcp-app-host";
 
-export { mcpAppNavigationGuardSupported };
+import { DECISION_VIEW_KIT_CSS } from "./decision-view-kit";
+
+export { DECISION_VIEW_KIT_CSS, mcpAppNavigationGuardSupported };
 
 export const DECISION_VIEW_DRAFT_NOTIFICATION = "paperclip/decision-draft";
 
@@ -160,11 +162,9 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, "\\u2029");
 }
 
-const DECISION_VIEW_BASE_CSS = `
-*,*::before,*::after{box-sizing:border-box}
-html,body{margin:0;padding:0;background:transparent;color:var(--color-text-primary,inherit);font-family:var(--font-sans,inherit);font-size:var(--font-size-body,inherit);line-height:var(--line-height-body,inherit);-webkit-font-smoothing:antialiased}
-button,input,textarea,select{font:inherit;color:inherit}
-`;
+// Re-exported from ./decision-view-kit.ts so every iframe gets Paperclip's live
+// light/dark tokens and `.pv-*` low-chrome primitives before agent HTML runs.
+const DECISION_VIEW_BASE_CSS = DECISION_VIEW_KIT_CSS;
 
 /**
  * Pre-injected guest bridge script (`window.paperclip`) that runs immediately after
@@ -295,7 +295,7 @@ function reportSize(){
   var body=document.body;
   var doc=document.documentElement;
   if(!body||!doc)return;
-  var h=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight,doc.scrollHeight));
+  var h=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight))+2;
   if(h>0&&h!==lastHeight){
     lastHeight=h;
     parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{height:h}},"*");

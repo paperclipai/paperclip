@@ -296,7 +296,7 @@ export function DecisionViewCard({
           <span data-testid="decision-view-resolved-summary">{resolvedSummary}</span>
         </div>
         {resolvedExpanded && !unsupported ? (
-          <div className="border-t border-border p-3">
+          <div className="border-t border-border px-3.5 py-3">
             {fullscreen ? (
               <div className="flex items-center justify-between gap-2 py-2 text-xs text-muted-foreground">
                 <span>Inspecting read-only review in full screen</span>
@@ -424,7 +424,7 @@ export function DecisionViewCard({
           </Button>
         </div>
       ) : (
-        <div className="p-3">{renderFrame("inline")}</div>
+        <div className="px-3.5 py-3">{renderFrame("inline")}</div>
       )}
 
       {effectiveError ? (

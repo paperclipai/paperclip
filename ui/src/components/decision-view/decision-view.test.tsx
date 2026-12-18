@@ -6,6 +6,7 @@ import type { RequestDecisionViewInteraction } from "@paperclipai/shared";
 import {
   createDecisionViewHost,
   DECISION_VIEW_DRAFT_NOTIFICATION,
+  DECISION_VIEW_KIT_CSS,
   decisionViewCsp,
   decisionViewDocument,
   parseDecisionViewDraft,
@@ -71,6 +72,38 @@ describe("decision-view-host security & protocol invariants", () => {
     expect(doc).not.toContain("</script><script>alert(1)");
     expect(doc).toContain("\\u003c/script\\u003e");
     expect(doc.indexOf("ui/open-link")).toBeLessThan(doc.indexOf("<p>Agent UI</p>"));
+  });
+
+  it("pre-injects the Paperclip .pv-* CSS micro-kit and live theme tokens before agent HTML", () => {
+    const doc = decisionViewDocument('<div class="pv-root">Clean</div>', {
+      data: {},
+      media: {},
+      readOnly: false,
+      initialDraft: null,
+      resolvedValue: null,
+      theme: "light",
+      displayMode: "inline",
+      styleVariables: {
+        "--color-background-primary": "#ffffff",
+        "--color-text-primary": "#18181b",
+        "--color-success": "#16a34a",
+        "--color-warning": "#cc7a00",
+        "--color-destructive": "#dc2626",
+        "--font-mono": '"Paper Mono", monospace',
+      },
+    });
+
+    expect(doc).toContain("<style>" + DECISION_VIEW_KIT_CSS + "</style>");
+    expect(doc).toContain(".pv-root");
+    expect(doc).toContain(".pv-tabs");
+    expect(doc).toContain(".pv-seg");
+    expect(doc).toContain(".pv-prose");
+    expect(doc).toContain(".pv-slider");
+    expect(doc).toContain(".pv-diff");
+    expect(doc).toContain(".pv-mono");
+    expect(doc).toContain('"--color-success":"#16a34a"');
+    expect(doc).toContain('"theme":"light"');
+    expect(doc.indexOf(".pv-root")).toBeLessThan(doc.indexOf('<div class="pv-root">Clean</div>'));
   });
 
   it("completes handshake, forwards valid drafts, and blocks drafts when readOnly", () => {
