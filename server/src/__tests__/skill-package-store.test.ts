@@ -4,6 +4,7 @@ import * as packageCache from "../services/skill-package-cache.js";
 import * as recovery from "../services/skill-package-recovery.js";
 import type { GitHubRead } from "../services/github-skill-source.js";
 import { randomUUID } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -791,9 +792,14 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     });
     const cancellation = new AbortController();
     const cancelled = f.store.versionFiles(f.skills[0]!.version, true, cancellation.signal).catch(error => error);
-    const peer = f.store.versionFiles(f.skills[1]!.version);
+    await downloadStarted;
+    // The manifest is now cached. Wait for the peer's subscription to the
+    // blocked archive fill before cancelling the owner. A lone owner waits
+    // for cleanup, which cannot finish until this test releases the download.
+    const observer = new AbortController();
+    const peer = f.store.versionFiles(f.skills[1]!.version, true, observer.signal);
     try {
-      await downloadStarted;
+      await vi.waitFor(() => expect(getEventListeners(observer.signal, "abort")).not.toHaveLength(0));
       cancellation.abort(new Error("Caller cancelled during cold fill"));
       expect((await cancelled).message).toBe("Caller cancelled during cold fill");
       releaseDownload();
