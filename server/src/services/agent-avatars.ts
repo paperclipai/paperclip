@@ -35,12 +35,18 @@ export interface AgentAvatarResult {
   etag: string;
 }
 
+export interface AgentAvatarPrewarmTarget {
+  size: AgentAvatarSize;
+  view: AgentAvatarView;
+}
+
 export interface AgentAvatarServiceOptions {
   maxCacheBytes?: number;
   prewarmWorker?: boolean;
   prewarmCommonRest?: boolean;
   prewarmSizes?: readonly AgentAvatarSize[];
   prewarmPortraitSizes?: readonly AgentAvatarSize[];
+  prewarmConcurrency?: number;
   maxResizeConcurrency?: number;
   maxResizeQueue?: number;
   downscale?: (sourceBytes: Buffer, targetPixelSize: number) => Promise<Buffer>;
@@ -56,6 +62,19 @@ export const DEFAULT_AGENT_AVATAR_RESIZE_MAX_QUEUE = 64;
  */
 export const DEFAULT_AGENT_AVATAR_PREWARM_SIZES: readonly AgentAvatarSize[] = [24, 32, 16, 20, 48] as const;
 export const DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES: readonly AgentAvatarSize[] = [48, 128] as const;
+export const DEFAULT_AGENT_AVATAR_PREWARM_TARGETS: readonly AgentAvatarPrewarmTarget[] = [
+  { size: 24, view: "front" },
+  { size: 32, view: "front" },
+  { size: 128, view: "portrait" },
+  { size: 48, view: "portrait" },
+  { size: 48, view: "front" },
+  { size: 16, view: "front" },
+  { size: 20, view: "front" },
+] as const;
+
+export function defaultPrewarmConcurrency(poolConcurrency = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY): number {
+  return Math.max(1, Math.min(2, Math.floor(poolConcurrency) - 1));
+}
 const PREWARM_CACHE_BUDGET_RATIO = 0.25;
 const MAX_AGENT_AVATAR_OBJECT_BYTES = 8 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -164,6 +183,13 @@ export function createAgentAvatarService(
     options?.prewarmWorker
     ?? (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test");
   const pool = render ? undefined : createAgentAvatarPool({ prewarmOnCreate: shouldPrewarm });
+  const poolPrewarmCap = Math.max(1, DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY - 1);
+  const prewarmConcurrency = options?.prewarmConcurrency !== undefined
+    ? Math.max(
+        1,
+        pool ? Math.min(Math.floor(options.prewarmConcurrency), poolPrewarmCap) : Math.floor(options.prewarmConcurrency),
+      )
+    : (pool ? defaultPrewarmConcurrency(DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY) : 1);
   const maxCacheBytes = Math.max(0, options?.maxCacheBytes ?? DEFAULT_AGENT_AVATAR_CACHE_BYTES);
   const maxResizeConcurrency = Math.max(1, options?.maxResizeConcurrency ?? DEFAULT_AGENT_AVATAR_RESIZE_CONCURRENCY);
   const maxResizeQueue = Math.max(0, options?.maxResizeQueue ?? DEFAULT_AGENT_AVATAR_RESIZE_MAX_QUEUE);
@@ -394,36 +420,54 @@ export function createAgentAvatarService(
 
     const prewarmBudgetBytes = Math.floor(maxCacheBytes * PREWARM_CACHE_BUDGET_RATIO);
     if (prewarmBudgetBytes <= 0) return Promise.resolve(0);
-    const sizes = options?.prewarmSizes ?? DEFAULT_AGENT_AVATAR_PREWARM_SIZES;
-    const portraitSizes =
-      options?.prewarmPortraitSizes
-      ?? (options?.prewarmSizes !== undefined ? [] : DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES);
-    const targets: Array<{ size: AgentAvatarSize; view: AgentAvatarView }> = [
-      ...sizes.map((size) => ({ size, view: "front" as const })),
-      ...portraitSizes.map((size) => ({ size, view: "portrait" as const })),
-    ];
+    const targets: readonly AgentAvatarPrewarmTarget[] =
+      options?.prewarmSizes === undefined && options?.prewarmPortraitSizes === undefined
+        ? DEFAULT_AGENT_AVATAR_PREWARM_TARGETS
+        : [
+            ...(options?.prewarmSizes ?? DEFAULT_AGENT_AVATAR_PREWARM_SIZES).map((size) => ({
+              size,
+              view: "front" as const,
+            })),
+            ...(
+              options?.prewarmPortraitSizes
+              ?? (options?.prewarmSizes !== undefined ? [] : DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES)
+            ).map((size) => ({
+              size,
+              view: "portrait" as const,
+            })),
+          ];
     const palettes: ReadonlyArray<AgentPaletteId | "muted-dream"> = [...AGENT_PALETTE_IDS, "muted-dream"];
+    const workItems: AgentAvatarRequest[] = [];
+    for (const { size, view } of targets) {
+      for (const palette of palettes) {
+        workItems.push({
+          appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette),
+          muted: palette === "muted-dream",
+          size,
+          scale: 2,
+          pose: "rest",
+          view,
+          background: "transparent",
+        });
+      }
+    }
 
     const run = trackIdleWork(
       (async (): Promise<number> => {
+        let nextIndex = 0;
         let warmed = 0;
         let completedAll = true;
         let budgetExceeded = false;
-        for (const { size, view } of targets) {
-          for (const palette of palettes) {
+        const workerCount = Math.min(prewarmConcurrency, workItems.length);
+
+        const runWorker = async (): Promise<void> => {
+          while (true) {
             if (closed || budgetExceeded || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
               completedAll = false;
-              break;
+              return;
             }
-            const req: AgentAvatarRequest = {
-              appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette),
-              muted: palette === "muted-dream",
-              size,
-              scale: 2,
-              pose: "rest",
-              view,
-              background: "transparent",
-            };
+            if (nextIndex >= workItems.length) return;
+            const req = workItems[nextIndex++]!;
             const key = avatarCacheKey(req);
             if (memoryCache.has(key) || pending.has(key)) continue;
 
@@ -456,20 +500,17 @@ export function createAgentAvatarService(
               } else {
                 budgetExceeded = true;
                 completedAll = false;
+                return;
               }
             } catch {
               completedAll = false;
-              if (closed) break;
+              if (closed) return;
             }
-            if (budgetExceeded) break;
-            // Yield between renders so foreground HTTP requests take priority.
             await new Promise<void>((resolve) => setImmediate(resolve));
           }
-          if (closed || budgetExceeded || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
-            completedAll = false;
-            break;
-          }
-        }
+        };
+
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
         if (completedAll && !closed) prewarmCompleted = true;
         return warmed;
       })(),
