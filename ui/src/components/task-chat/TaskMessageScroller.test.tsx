@@ -24,6 +24,7 @@ describe("task transcript focus", () => {
     window.getSelection()?.removeAllRanges();
     act(() => root.unmount());
     container.remove();
+    window.history.replaceState(null, "", "/");
     vi.restoreAllMocks();
   });
 
@@ -152,6 +153,31 @@ describe("task transcript focus", () => {
     render("agent", undefined, { pathname, ready: true });
     expect(document.activeElement).toBe(scroller);
     expect(scroller.getAttribute("aria-label")).toBe("Conversation messages");
+    expect(scroller.dataset.silentTaskFocus).toBe("true");
+  });
+
+  it.each(["task link", "task list shortcut", "agent link"])("shows the outline only after a deliberate Enter on a %s", kind => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
+    const source = kind === "agent link" ? "/PAP/chats" : "/PAP/issues";
+    const pathname = kind === "agent link" ? "/PAP/chats/avery" : "/PAP/issues/PAP-7";
+    window.history.replaceState(null, "", source);
+    render(false, undefined, { pathname: source, ready: true });
+    const link = document.createElement("a");
+    link.href = pathname;
+    container.append(link);
+    const target = kind === "task list shortcut" ? document.body : link;
+    if (target === link) link.focus();
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    window.history.replaceState(null, "", pathname);
+    const scroller = render(kind === "agent link" ? "agent" : true, undefined, { pathname, ready: true });
+    expect(document.activeElement).toBe(scroller);
+    expect(scroller.dataset.keyboardEntryFocus).toBe("true");
+    expect(scroller.dataset.silentTaskFocus).toBeUndefined();
+    scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(scroller.dataset.keyboardEntryFocus).toBe("true");
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 80 }));
+    expect(document.activeElement).toBe(scroller);
+    expect(scroller.dataset.keyboardEntryFocus).toBeUndefined();
     expect(scroller.dataset.silentTaskFocus).toBe("true");
   });
 

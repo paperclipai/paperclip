@@ -1,4 +1,5 @@
-import { createContext, useContext, useLayoutEffect, useMemo, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
+import { isKeyboardShortcutTextInputTarget } from "@/lib/keyboardShortcuts";
 
 function transcriptPath(pathname: string) {
   return /^\/[^/]+\/(?:issues|chats)\/[^/]+\/?$/i.test(pathname) ? pathname.replace(/\/$/, "") : null;
@@ -6,6 +7,7 @@ function transcriptPath(pathname: string) {
 
 function createTranscriptEntry(path: string) {
   let active = false;
+  let keyboardOpened = false;
   let settled = false;
   let candidate: HTMLDivElement | undefined;
   let stopWatching: (() => void) | undefined;
@@ -25,13 +27,15 @@ function createTranscriptEntry(path: string) {
     if ((previous && previous !== doc.body && previous !== doc.documentElement && previous !== doc.getElementById("main-content") && !activeLink)
       || doc.querySelector(':modal, [aria-modal="true"][data-state="open"]')) return;
 
-    element.dataset.silentTaskFocus = "true";
+    const focusMarker = keyboardOpened ? "keyboardEntryFocus" : "silentTaskFocus";
+    element.dataset[focusMarker] = "true";
     element.focus({ preventScroll: true });
-    if (doc.activeElement !== element) delete element.dataset.silentTaskFocus;
+    if (doc.activeElement !== element) delete element.dataset[focusMarker];
   };
   return {
-    activate() {
+    activate(showKeyboardFocus: boolean) {
       active = true;
+      keyboardOpened = showKeyboardFocus;
       focusIfReady();
       if (!settled) {
         const controller = new AbortController();
@@ -70,7 +74,38 @@ const TranscriptEntryFocus = createContext<ReturnType<typeof createTranscriptEnt
 export function TranscriptEntryFocusProvider({ pathname, children }: { pathname: string; children: ReactNode }) {
   const path = transcriptPath(pathname);
   const entry = useMemo(() => path ? createTranscriptEntry(path) : null, [path]);
-  useLayoutEffect(() => entry?.activate(), [entry]);
+  const keyboardOpen = useRef<{ source: string; destination: string | null; timestamp: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const clear = () => { keyboardOpen.current = null; };
+    const captureEnter = (event: KeyboardEvent) => {
+      clear();
+      if (event.key !== "Enter" || event.repeat || event.isComposing || event.altKey || event.ctrlKey
+        || event.metaKey || event.shiftKey || isKeyboardShortcutTextInputTarget(event.target)) return;
+      const source = window.location.pathname;
+      const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+      const destination = link?.origin === window.location.origin && (!link.target || link.target === "_self")
+        ? transcriptPath(link.pathname) : null;
+      if (destination || (!link && /^\/[^/]+\/issues\/?$/i.test(source))) {
+        keyboardOpen.current = { source, destination, timestamp: performance.now() };
+      }
+    };
+    const controller = new AbortController();
+    const options = { capture: true, signal: controller.signal };
+    window.addEventListener("keydown", captureEnter, options);
+    window.addEventListener("pointerdown", clear, options);
+    window.addEventListener("wheel", clear, { ...options, passive: true });
+    window.addEventListener("pagehide", clear, options);
+    return () => controller.abort();
+  }, []);
+
+  useLayoutEffect(() => {
+    const intent = keyboardOpen.current;
+    keyboardOpen.current = null;
+    const showKeyboardFocus = !!(path && intent && intent.source !== pathname
+      && (!intent.destination || intent.destination === path) && performance.now() - intent.timestamp < 2_000);
+    return entry?.activate(showKeyboardFocus);
+  }, [entry, path, pathname]);
   return <TranscriptEntryFocus.Provider value={entry}>{children}</TranscriptEntryFocus.Provider>;
 }
 

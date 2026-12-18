@@ -355,7 +355,10 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       <div
         ref={ref}
         onScroll={handleScroll}
-        onBlur={keyboardTranscript ? event => { delete event.currentTarget.dataset.silentTaskFocus; } : undefined}
+        onBlur={keyboardTranscript ? event => {
+          delete event.currentTarget.dataset.silentTaskFocus;
+          delete event.currentTarget.dataset.keyboardEntryFocus;
+        } : undefined}
         onPointerDown={() => { pendingHashTarget.current = null; }}
         tabIndex={keyboardTranscript || scrollingHistory ? 0 : undefined}
         role={keyboardTranscript || scrollingHistory ? "region" : undefined}
@@ -369,6 +372,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
           if (control && control !== currentTarget) return;
           const selection = currentTarget.ownerDocument.getSelection();
           if (selection && !selection.isCollapsed) return;
+          delete currentTarget.dataset.keyboardEntryFocus;
           currentTarget.dataset.silentTaskFocus = "true";
           if (currentTarget.ownerDocument.activeElement !== currentTarget) {
             currentTarget.focus({ preventScroll: true });
@@ -392,7 +396,10 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         onTouchEnd={() => { touchStartY.current = null; }}
         onWheel={event => {
           const el = event.currentTarget;
-          if (keyboardTranscript && el.ownerDocument.activeElement === el) el.dataset.silentTaskFocus = "true";
+          if (keyboardTranscript && el.ownerDocument.activeElement === el) {
+            delete el.dataset.keyboardEntryFocus;
+            el.dataset.silentTaskFocus = "true";
+          }
           pendingHashTarget.current = null;
           upwardIntent.current = event.deltaY < 0;
           if (event.deltaY < 0 && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
@@ -405,7 +412,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         // placing the scrollbar against the properties-panel boundary.
         className={cn(
           "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto",
-          keyboardTranscript && "data-[silent-task-focus=true]:outline-none [:focus-visible:not([data-silent-task-focus])]:outline-2 [:focus-visible:not([data-silent-task-focus])]:-outline-offset-2 [:focus-visible:not([data-silent-task-focus])]:outline-ring",
+          keyboardTranscript && "data-[silent-task-focus=true]:outline-none [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:outline-2 [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:-outline-offset-2 [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:outline-ring",
           streamlined
             ? "-right-4 overflow-x-hidden pr-4 md:-right-6 md:pr-6"
             : "right-0",
