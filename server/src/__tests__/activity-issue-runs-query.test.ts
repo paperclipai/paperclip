@@ -11,23 +11,23 @@ const RUN_ID_1 = "30000000-0000-4000-8000-000000000001";
 const RUN_ID_2 = "30000000-0000-4000-8000-000000000002";
 
 describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
-  it("pushes selectedRunIds into the al_runs activity_log subquery for single-issue reads", () => {
+  it("anchors directly on heartbeat_runs PK with EXISTS activity_log fallback for single-issue selectedRunIds reads", () => {
     const query = dialect.sqlToQuery(
       buildMatchedRunsForIssuesSubquery({
         companyId: COMPANY_ID,
         validIssueIds: [ISSUE_ID_A],
-        selectedRunIds: [RUN_ID_1, RUN_ID_2],
+        selectedRunIds: [RUN_ID_1, RUN_ID_2, RUN_ID_1],
       }),
     );
 
-    const alRunsMatch = query.sql.match(/select distinct al\.run_id[\s\S]*?\) al_runs/i);
-    expect(alRunsMatch).not.toBeNull();
-    expect(alRunsMatch![0]).toMatch(/al\.run_id\s*=\s*any\(\$\d+::uuid\[\]\)/i);
+    expect(query.sql).not.toMatch(/\bunion\b/i);
+    expect(query.sql).not.toMatch(/select distinct al\.run_id/i);
     expect(query.sql).toMatch(/hr2\.id\s*=\s*any\(\$\d+::uuid\[\]\)/i);
+    expect(query.sql).toMatch(/exists\s*\(\s*select 1\s+from "activity_log" al[\s\S]*?al\.run_id\s*=\s*hr2\.id/i);
     expect(query.params).toContainEqual([RUN_ID_1, RUN_ID_2]);
   });
 
-  it("pushes selectedRunIds into the al_runs activity_log subquery for multi-issue reads", () => {
+  it("anchors directly on heartbeat_runs PK with EXISTS activity_log fallback for multi-issue selectedRunIds reads", () => {
     const query = dialect.sqlToQuery(
       buildMatchedRunsForIssuesSubquery({
         companyId: COMPANY_ID,
@@ -36,9 +36,9 @@ describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
       }),
     );
 
-    const alRunsMatch = query.sql.match(/select distinct al\.run_id[\s\S]*?\) al_runs/i);
-    expect(alRunsMatch).not.toBeNull();
-    expect(alRunsMatch![0]).toMatch(/al\.run_id\s*=\s*any\(\$\d+::uuid\[\]\)/i);
+    expect(query.sql).not.toMatch(/\bunion\b/i);
+    expect(query.sql).toMatch(/hr2\.id\s*=\s*any\(\$\d+::uuid\[\]\)/i);
+    expect(query.sql).toMatch(/exists\s*\(\s*select 1\s+from "activity_log" al[\s\S]*?al\.run_id\s*=\s*hr2\.id/i);
     expect(query.params).toContainEqual([RUN_ID_1]);
   });
 

@@ -142,7 +142,6 @@ function buildMatchedRunsUnionSql(input: {
   limitPerIssue?: number;
   limitClause: SQL;
   selectedFilter: SQL;
-  activitySelectedFilter: SQL;
   hasSelectedRunIds: boolean;
 }) {
   const {
@@ -153,10 +152,48 @@ function buildMatchedRunsUnionSql(input: {
     limitPerIssue,
     limitClause,
     selectedFilter,
-    activitySelectedFilter,
     hasSelectedRunIds,
   } = input;
-  if (limitPerIssue !== undefined && !hasSelectedRunIds) {
+  if (hasSelectedRunIds) {
+    return sql`
+      select hr2.id as run_id
+      from ${heartbeatRuns} hr2
+      inner join ${agents} ag2
+        on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+      where hr2.company_id = ${companyId}::uuid${selectedFilter}
+        and (
+          (
+            hr2.issue_id = ${issueIdUuidExpr}
+            and (
+              not (${isConversationExpr})
+              or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
+            )
+          )
+          or (
+            hr2.issue_id is distinct from ${issueIdUuidExpr}
+            and (
+              not (${isConversationExpr})
+              or coalesce(
+                hr2.native_issue_id::text,
+                hr2.issue_id::text,
+                hr2.context_snapshot ->> 'issueId',
+                hr2.context_snapshot ->> 'taskId'
+              ) = ${issueIdTextExpr}
+            )
+            and exists (
+              select 1
+              from ${activityLog} al
+              where al.company_id = ${companyId}::uuid
+                and al.run_id = hr2.id
+                and al.entity_type = 'issue'
+                and al.entity_id = ${issueIdTextExpr}
+            )
+          )
+        )
+      order by hr2.created_at desc, hr2.id desc${limitClause}
+    `;
+  }
+  if (limitPerIssue !== undefined) {
     const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
     const activityScanLimitLiteral = sqlPositiveIntLiteral(Math.max(limitPerIssue * 32, 100));
     return sql`
@@ -255,7 +292,7 @@ function buildMatchedRunsUnionSql(input: {
         inner join ${agents} ag2
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
         where hr2.company_id = ${companyId}::uuid
-          and hr2.issue_id = ${issueIdUuidExpr}${selectedFilter}
+          and hr2.issue_id = ${issueIdUuidExpr}
           and (
             not (${isConversationExpr})
             or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
@@ -271,13 +308,13 @@ function buildMatchedRunsUnionSql(input: {
           where al.company_id = ${companyId}::uuid
             and al.entity_type = 'issue'
             and al.entity_id = ${issueIdTextExpr}
-            and al.run_id is not null${activitySelectedFilter}
+            and al.run_id is not null
         ) al_runs
         inner join ${heartbeatRuns} hr2
           on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
         inner join ${agents} ag2
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
-        where hr2.issue_id is distinct from ${issueIdUuidExpr}${selectedFilter}
+        where hr2.issue_id is distinct from ${issueIdUuidExpr}
           and (
             not (${isConversationExpr})
             or coalesce(
@@ -301,19 +338,16 @@ export function buildMatchedRunsForIssuesSubquery(input: {
   conversationIssueIds?: ReadonlySet<string>;
   selectedRunIds?: readonly string[];
 }) {
-  const { companyId, validIssueIds, conversationIssueIds, selectedRunIds } = input;
-  const hasSelectedRunIds = Boolean(selectedRunIds && selectedRunIds.length > 0);
+  const { companyId, validIssueIds, conversationIssueIds } = input;
+  const uniqueSelectedRunIds = input.selectedRunIds ? [...new Set(input.selectedRunIds)] : undefined;
+  const hasSelectedRunIds = Boolean(uniqueSelectedRunIds && uniqueSelectedRunIds.length > 0);
   const limitClause =
     input.limitPerIssue !== undefined
       ? sql` limit ${sqlPositiveIntLiteral(input.limitPerIssue)}`
       : sql``;
   const selectedFilter =
     hasSelectedRunIds
-      ? sql` and hr2.id = any(${sql.param([...selectedRunIds!])}::uuid[])`
-      : sql``;
-  const activitySelectedFilter =
-    hasSelectedRunIds
-      ? sql` and al.run_id = any(${sql.param([...selectedRunIds!])}::uuid[])`
+      ? sql` and hr2.id = any(${sql.param(uniqueSelectedRunIds!)}::uuid[])`
       : sql``;
 
   if (validIssueIds.length === 1) {
@@ -339,7 +373,6 @@ export function buildMatchedRunsForIssuesSubquery(input: {
         limitPerIssue: input.limitPerIssue,
         limitClause,
         selectedFilter,
-        activitySelectedFilter,
         hasSelectedRunIds,
       })}) single_runs
     ) as matched_runs`;
@@ -376,7 +409,6 @@ export function buildMatchedRunsForIssuesSubquery(input: {
       limitPerIssue: input.limitPerIssue,
       limitClause,
       selectedFilter,
-      activitySelectedFilter,
       hasSelectedRunIds,
     })}) top_runs
   ) as matched_runs`;

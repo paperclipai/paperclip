@@ -52,7 +52,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const NO_COMPANY = "__none__";
 const SUBSCRIPTION_REFRESH_COOLDOWN_MS = 5 * 60_000;
-const SUBSCRIPTION_STALE_WINDOW_MS = 6 * 60 * 60 * 1000;
 const SUBSCRIPTION_RECHECK_DELAY_MS = 1_500;
 const subscriptionRefreshCooldownByCompany = new Map<string, number>();
 
@@ -327,10 +326,10 @@ export function Costs({
     };
   }, []);
   const discoverSubscriptions = useMutation({
-    mutationFn: ({ id, manual }: { id: string; manual?: boolean; hasStaleAccount?: boolean }) =>
+    mutationFn: ({ id, manual }: { id: string; manual?: boolean }) =>
       subscriptionsApi.refresh(id, manual ? { manual: true } : undefined),
-    onSuccess: (data, { id, manual, hasStaleAccount }) => {
-      if (data?.status === "skipped" || (!manual && !hasStaleAccount)) return;
+    onSuccess: (data, { id, manual }) => {
+      if (data?.status === "skipped" || !manual) return;
       if (subscriptionRecheckTimerRef.current != null) {
         clearTimeout(subscriptionRecheckTimerRef.current);
       }
@@ -346,11 +345,7 @@ export function Costs({
     const lastAttemptAt = subscriptionRefreshCooldownByCompany.get(selectedCompanyId);
     if (lastAttemptAt !== undefined && now - lastAttemptAt < SUBSCRIPTION_REFRESH_COOLDOWN_MS) return;
     subscriptionRefreshCooldownByCompany.set(selectedCompanyId, now);
-    const hasStaleAccount = subscriptions.accounts.some(
-      (account) =>
-        !account.lastCheckedAt || now - Date.parse(account.lastCheckedAt) >= SUBSCRIPTION_STALE_WINDOW_MS,
-    );
-    discoverSubscriptions.mutate({ id: selectedCompanyId, hasStaleAccount });
+    discoverSubscriptions.mutate({ id: selectedCompanyId });
   }, [selectedCompanyId, showSummaryChrome, subscriptions, discoverSubscriptions.mutate]);
 
   const { data: budgetData, isLoading: budgetLoading, error: budgetError } = useQuery({
