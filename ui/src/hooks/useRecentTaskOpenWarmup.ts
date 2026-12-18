@@ -15,7 +15,6 @@ const TASK_FOCUSED_WARMUP_ROUTE_ROOTS = new Set([
   "tasks",
   "inbox",
   "chats",
-  "dashboard",
 ]);
 
 /**
