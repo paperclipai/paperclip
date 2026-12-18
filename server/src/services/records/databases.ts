@@ -173,7 +173,10 @@ export function assembleRecordDatabaseDetail(params: {
 export async function buildDatabaseDetailInTx(
   tx: DbOrTx,
   databaseRow: RecordDatabaseRow,
-  opts?: { includeArchivedColumns?: boolean },
+  opts?: {
+    includeArchivedColumns?: boolean;
+    requireReadPermission?: boolean;
+  },
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
   const companyId = databaseRow.companyId;
@@ -212,13 +215,21 @@ export async function buildDatabaseDetailInTx(
     loadDatabasePermissionRows(tx, companyId, databaseRow.id),
   ]);
 
+  const effectivePermissions = opts?.requireReadPermission
+    ? await assertDatabasePermission(tx, databaseRow, actor, "read", permRows)
+    : evaluateEffectivePermissions(actor, databaseRow, permRows);
+
   const activeColRows = allColumnRows.filter((c) => c.archivedAt === null);
   const archivedColRows = allColumnRows.filter((c) => c.archivedAt !== null);
 
-  const enrichedActive = await enrichColumnRows(tx, companyId, activeColRows);
-  const enrichedArchived = opts?.includeArchivedColumns
-    ? await enrichColumnRows(tx, companyId, archivedColRows)
-    : undefined;
+  const [enrichedActive, enrichedArchived] = await Promise.all([
+    enrichColumnRows(tx, companyId, activeColRows),
+    opts?.includeArchivedColumns
+      ? archivedColRows.length > 0
+        ? enrichColumnRows(tx, companyId, archivedColRows)
+        : Promise.resolve([])
+      : Promise.resolve(undefined),
+  ]);
 
   return assembleRecordDatabaseDetail({
     databaseRow,
@@ -228,7 +239,7 @@ export async function buildDatabaseDetailInTx(
     viewRows,
     recordCount: countRows[0]?.cnt ?? 0,
     permRows,
-    effectivePermissions: evaluateEffectivePermissions(actor, databaseRow, permRows),
+    effectivePermissions,
   });
 }
 
@@ -240,11 +251,13 @@ export async function getDatabase(
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
   const databaseRow = await resolveDatabaseOrThrow(db, companyId, dbRef);
-  await assertDatabasePermission(db, databaseRow, actor, "read");
   return buildDatabaseDetailInTx(
     db,
     databaseRow,
-    { includeArchivedColumns: query?.includeArchivedColumns ?? false },
+    {
+      includeArchivedColumns: query?.includeArchivedColumns ?? false,
+      requireReadPermission: true,
+    },
     actor,
   );
 }
