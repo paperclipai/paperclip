@@ -73,6 +73,17 @@ export async function captureTransactionQueries<T>(
   return { result: await fn(wrappedDb), queries };
 }
 
+export function flattenRawPlan(
+  node: Record<string, unknown>,
+  out: Record<string, unknown>[] = [],
+): Record<string, unknown>[] {
+  out.push(node);
+  if (Array.isArray(node.Plans)) {
+    for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
+  }
+  return out;
+}
+
 export function flattenPlan(node: Record<string, unknown>, out: GenericPlanNode[] = []): GenericPlanNode[] {
   out.push({
     type: String(node["Node Type"] ?? ""),
