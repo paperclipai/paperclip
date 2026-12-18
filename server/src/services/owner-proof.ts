@@ -3,6 +3,7 @@ import {
   currentControllerBootId,
   currentControllerDeployment,
   currentControllerProcessStamp,
+  currentLegacyProcessSpaces,
   currentProcessSpaceHash,
   observedProcessStartedAt,
   processExists,
@@ -150,6 +151,7 @@ export type ProcessProbe = {
   bootId: string;
   host: string;
   processSpace: string;
+  legacyProcessSpaces?: readonly string[];
   pidExists(pid: number): boolean;
   processGroupExists(processGroupId: number): boolean;
   readStartedAt(pid: number): Promise<Date | null>;
@@ -194,6 +196,7 @@ export function currentProcessProbe(): ProcessProbe {
     bootId: currentControllerBootId(),
     host: hostname(),
     processSpace: currentProcessSpaceHash(),
+    legacyProcessSpaces: currentLegacyProcessSpaces(),
     pidExists: processExists,
     processGroupExists,
     controllerInstance: async function (this: ProcessProbe, bootId, touchedAt) {
@@ -319,8 +322,12 @@ async function proveLocalProcessGone(stamp: LocalOwnerStamp, probe: ProcessProbe
   // PID was recorded here, so a board operator decides.
   const legacy = !stamp.processSpace && stamp.processSpaceUnrecorded === true;
   if (legacy && (stamp.requireRecordedProcessSpace || ephemeralServerEnabled())) return { verdict: "unprovable", reason: "process_space_unrecorded" };
+  const renamed = Boolean(stamp.processSpace) && stamp.processSpace !== probe.processSpace
+    && (!stamp.host || stamp.host === probe.host)
+    && !stamp.requireRecordedProcessSpace && !ephemeralServerEnabled()
+    && (probe.legacyProcessSpaces ?? []).includes(stamp.processSpace!);
   if (!validPid(stamp.pid) || (!stamp.processSpace && !legacy)) return { verdict: "unprovable", reason: "missing_identity" };
-  if (legacy) {
+  if (legacy || renamed) {
     const proof = await proveLocalOwnerGone({ ...stamp, processSpace: probe.processSpace, host: null,
       processSpaceUnrecorded: false }, probe);
     return proof.verdict === "gone" ? { ...proof, legacyHostFallback: true } : proof;

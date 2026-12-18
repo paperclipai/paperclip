@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
-import { hostname } from "node:os";
+import { hostname, uptime } from "node:os";
 import { databaseClientOptionsFromEnv, type DatabaseClientOptions } from "@paperclipai/db";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/native-workspace-platform-proof.js";
@@ -85,6 +85,28 @@ function processSpaceHash(): string {
 }
 
 const hostHash = processSpaceHash();
+
+const LEGACY_MAC_BOOT_BUCKET_MS = 600_000;
+
+export function legacyMacProcessSpaceNames(bootTimeMs: number, host: string): string[] {
+  if (!host || !Number.isFinite(bootTimeMs)) return [];
+  const bucket = Math.round(bootTimeMs / LEGACY_MAC_BOOT_BUCKET_MS);
+  return [bucket - 1, bucket, bucket + 1].map(value =>
+    createHash("sha256").update([host, String(value)].join("\0")).digest("hex").slice(0, 32));
+}
+
+const legacyProcessSpaces: readonly string[] = (() => {
+  if (process.platform !== "darwin" || hostHash === UNKNOWN_PROCESS_SPACE) return [];
+  try {
+    return legacyMacProcessSpaceNames(Date.now() - uptime() * 1000, hostname());
+  } catch {
+    return [];
+  }
+})();
+
+export function currentLegacyProcessSpaces(): readonly string[] {
+  return legacyProcessSpaces;
+}
 
 /** OS-observed start time of any PID (epoch ms), or null when it cannot be read. */
 export async function observedProcessStartedAt(pid: number): Promise<number | null> {
