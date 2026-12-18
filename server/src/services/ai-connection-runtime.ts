@@ -258,7 +258,6 @@ export async function prepareManagedAiRuntime(
     allowUninstalledPersonal?: boolean;
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
-    enforcePluginUserEligibility?: boolean;
     pluginWorkerManager?: PluginWorkerManager;
     config: Record<string, unknown>;
   },
@@ -399,9 +398,7 @@ export async function prepareManagedAiRuntime(
               protocol: routing.protocol,
               isProbe: Boolean(input.allowUninstalledPersonal || input.allowUninstalledShared),
             },
-            input.enforcePluginUserEligibility
-              ? { enforceUserEligibility: true, userId: input.responsibleUserId }
-              : undefined,
+            { enforceUserEligibility: true, userId: input.responsibleUserId },
           );
         })()
       : undefined;

@@ -1261,22 +1261,24 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     await expect(svc.assertUserEligibleForPlugin(pluginKey, null)).rejects.toMatchObject({ status: 403 });
     await expect(svc.assertUserEligibleForPlugin(pluginKey, allowedUserId)).resolves.toBeUndefined();
 
-    // User-verified probe fails closed for external user and succeeds for verified employee
+    // Runtime credential preparation enforces verified email eligibility unconditionally before worker mint
     prepareHandler.mockClear();
-    await expect(
-      prepareManagedAiRuntime(db, {
-        companyId: gatedCompanyId,
-        agentId: gatedAgentId,
-        responsibleUserId: externalUserId,
-        adapterType: "opencode_local",
-        binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
-        enforcePluginUserEligibility: true,
-        pluginWorkerManager: workerManager,
-        config: { model: "default" },
-      }),
-    ).rejects.toMatchObject({ status: 403 });
+    for (const deniedRuntimeUser of [externalUserId, unverifiedUserId, spoofedUserId]) {
+      await expect(
+        prepareManagedAiRuntime(db, {
+          companyId: gatedCompanyId,
+          agentId: gatedAgentId,
+          responsibleUserId: deniedRuntimeUser,
+          adapterType: "opencode_local",
+          binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
+          pluginWorkerManager: workerManager,
+          config: { model: "default" },
+        }),
+      ).rejects.toMatchObject({ status: 403 });
+    }
     expect(prepareHandler).not.toHaveBeenCalled();
 
+    // Verified employee run succeeds
     prepareHandler.mockResolvedValueOnce({
       baseUrl: "https://gateway.example.test/v1",
       apiKey: "staff-probe-key",
@@ -1289,7 +1291,6 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       responsibleUserId: allowedUserId,
       adapterType: "opencode_local",
       binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
-      enforcePluginUserEligibility: true,
       pluginWorkerManager: workerManager,
       config: { model: "default" },
     });
