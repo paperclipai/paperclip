@@ -259,6 +259,32 @@ describe("MarkdownBody", () => {
     expect(html).not.toContain("%20");
   });
 
+  it("renders a Windows drive-letter file path as a copyable path", () => {
+    const html = renderMarkdown("[Report](C:\\Users\\example\\report.md)");
+
+    expect(html).not.toContain("<a ");
+    expect(html).toContain("<code>C:\\Users\\example\\report.md</code>");
+  });
+
+  it("renders a UNC share file path as a copyable path", () => {
+    const html = renderMarkdown("[Report](\\\\\\\\server\\\\share\\\\report.md)");
+
+    expect(html).not.toContain("<a ");
+    expect(html).toContain("<code>\\\\server\\share\\report.md</code>");
+  });
+
+  it("keeps a company issue route whose prefix is also a local folder name", () => {
+    mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "USR" }] });
+
+    expect(renderMarkdown("[Issue](/usr/issues/USR-1)")).toContain('href="/USR/issues/USR-1"');
+
+    mockUseOptionalCompany.mockReturnValue(null);
+
+    const html = renderMarkdown("[Issue](/usr/issues/USR-1)");
+    expect(html).toContain('href="/USR/issues/USR-1"');
+    expect(html).not.toContain("<code>");
+  });
+
   it("uses the current company agent appearance for an old saved mention", () => {
     mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "PAP" }], selectedCompanyId: "company-1" });
     const client = new QueryClient();

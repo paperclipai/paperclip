@@ -12,6 +12,8 @@ describe("isLocalAbsoluteFilePath", () => {
     expect(isLocalAbsoluteFilePath("C:\\Users\\example\\report.md")).toBe(true);
     expect(isLocalAbsoluteFilePath("C:/Users/example/report.md")).toBe(true);
     expect(isLocalAbsoluteFilePath("\\\\server\\share\\report.md")).toBe(true);
+    expect(isLocalAbsoluteFilePath("C:%5CUsers%5Cexample%5Creport.md")).toBe(true);
+    expect(isLocalAbsoluteFilePath("%5C%5Cserver%5Cshare%5Creport.md")).toBe(true);
   });
 
   it("leaves app routes and URLs alone", () => {
