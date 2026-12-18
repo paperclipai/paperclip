@@ -10,9 +10,6 @@ const BARE_ISSUE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
 const ISSUE_SCHEME_RE = /^issue:\/\/:?([^?#\s]+)([?#].*)?$/i;
 const ISSUE_REFERENCE_TOKEN_RE = /issue:\/\/:?[^\s<>()]+|https?:\/\/[^\s<>()]+|\/(?:[^\s<>()/]+\/)*issues\/[A-Z][A-Z0-9]*-\d+(?=$|[\s<>)\],.;!?:])|\b[A-Z][A-Z0-9]*-\d+\b/gi;
 
-// Markdown and agent-written text can contain paths with stray `%` (shell
-// parameter expansion, literal percentages). An undecodable segment is not an
-// issue reference, so callers get null instead of a thrown URIError.
 function safeDecodeURIComponent(value: string): string | null {
   try {
     return decodeURIComponent(value);
