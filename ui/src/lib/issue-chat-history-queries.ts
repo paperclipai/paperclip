@@ -194,12 +194,13 @@ export async function fetchRecentIssueRunWindow(
         try {
           sharedRecent = await awaitWithSignal(existing, options.signal);
         } catch (error) {
-          if (options.signal?.aborted || !isAbortError(error)) throw error;
+          if (options.signal?.aborted || !isAbortError(error) || !isQueryOwnerCurrent(queryClient, owner)) throw error;
         }
         break;
       }
     }
   }
+  if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
   let recent: RunForIssue[];
   if (sharedRecent !== undefined) {
     recent = sharedRecent;
@@ -242,6 +243,7 @@ export async function fetchRecentIssueRunWindow(
           : activityApi.runsByIdsForIssue(issueRef, reconciledIds))
       : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
     reconciledFullHistory = true;
+    if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
     previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));

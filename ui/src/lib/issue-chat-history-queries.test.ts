@@ -280,4 +280,69 @@ describe("issue-chat-history-queries", () => {
     expect(aliasEvents).toEqual(events);
     expect(activityApi.recentForIssue).toHaveBeenCalledTimes(1);
   });
+
+  it("rejects recent-run reconciliation when the session owner changes while runsByIdsForIssue is pending", async () => {
+    const issueId = "issue-reconcile-owner-1";
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-a" } });
+    queryClient.setQueryData(
+      recentIssueRunWindowQueryKey(issueId),
+      { runs: [makeRun("run-1", "running")], hasEarlierRuns: false },
+      { updatedAt: 1 },
+    );
+    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([makeRun("run-3", "succeeded")]);
+    let markReconcileStarted!: () => void;
+    const reconcileStarted = new Promise<void>((resolve) => {
+      markReconcileStarted = resolve;
+    });
+    let resolveReconcile!: (value: RunForIssue[]) => void;
+    vi.mocked(activityApi.runsByIdsForIssue).mockImplementationOnce(
+      () => {
+        markReconcileStarted();
+        return new Promise((resolve) => {
+          resolveReconcile = resolve;
+        });
+      },
+    );
+
+    const pending = fetchRecentIssueRunWindow(queryClient, issueId, { conversationMode: true });
+    await reconcileStarted;
+
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-b" } });
+    resolveReconcile([makeRun("run-3", "succeeded"), makeRun("run-1", "succeeded")]);
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("recovers on peer abort when joining an in-flight recent-runs read", async () => {
+    const issueId = "issue-peer-abort-runs-1";
+    const identifier = "TSK-607";
+    queryClient.setQueryData([...queryKeys.issues.detail(issueId), "core"], {
+      id: issueId,
+      identifier,
+    });
+    const abortError = new DOMException("Aborted", "AbortError");
+    let rejectFirst!: (reason: unknown) => void;
+    vi.mocked(activityApi.recentRunsForIssue)
+      .mockImplementationOnce(
+        () => new Promise((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+      )
+      .mockResolvedValueOnce([makeRun("run-9", "succeeded")]);
+
+    const firstController = new AbortController();
+    const firstRead = fetchRecentIssueRunWindow(queryClient, issueId, {
+      conversationMode: true,
+      signal: firstController.signal,
+    });
+    const joinedRead = fetchRecentIssueRunWindow(queryClient, identifier, { conversationMode: true });
+
+    firstController.abort();
+    rejectFirst(abortError);
+
+    await expect(firstRead).rejects.toMatchObject({ name: "AbortError" });
+    const recovered = await joinedRead;
+    expect(recovered.runs.map((run) => run.runId)).toEqual(["run-9"]);
+    expect(activityApi.recentRunsForIssue).toHaveBeenCalledTimes(2);
+  });
 });

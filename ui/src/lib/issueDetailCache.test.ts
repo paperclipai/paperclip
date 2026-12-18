@@ -781,5 +781,35 @@ describe("task navigation prefetch", () => {
         client.clear();
       }
     });
+
+    it("rejects joined detail and core reads without fallback fetches when the session owner changes mid-flight", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = createIssue({ id: "issue-owner-join-1", identifier: "TSK-605" });
+      client.setQueryData(queryKeys.auth.session, { user: { id: "user-a" } });
+      let resolveDetail!: (value: Issue) => void;
+      vi.mocked(issuesApi.get).mockImplementationOnce(
+        () => new Promise((resolve) => {
+          resolveDetail = resolve;
+        }),
+      );
+
+      try {
+        const firstDetail = fetchIssueDetail(client, issue.id);
+        const joinedDetail = fetchIssueDetail(client, issue.id);
+        const joinedCore = client.fetchQuery(getIssueCoreQueryOptions(client, issue.id));
+
+        client.setQueryData(queryKeys.auth.session, { user: { id: "user-b" } });
+        resolveDetail(issue);
+
+        await expect(firstDetail).rejects.toMatchObject({ name: "AbortError" });
+        await expect(joinedDetail).rejects.toMatchObject({ name: "AbortError" });
+        await expect(joinedCore).rejects.toMatchObject({ name: "AbortError" });
+        expect(issuesApi.get).toHaveBeenCalledTimes(1);
+        expect(issuesApi.getCore).not.toHaveBeenCalled();
+      } finally {
+        client.clear();
+      }
+    });
   });
 });

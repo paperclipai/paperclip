@@ -306,9 +306,10 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
           seedIssueDetailProjections(queryClient, detail, issueRef, inFlightDetail.startedAt);
           return detail;
         } catch (error) {
-          if (signal.aborted || !isAbortError(error)) throw error;
+          if (signal.aborted || !isAbortError(error) || !isQueryOwnerCurrent(queryClient, owner)) throw error;
         }
       }
+      if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
       if (!coreState?.isInvalidated && !coreHasLiveSnapshot) {
         const freshAliasCore = findFreshAliasQueryData<Issue>(
           queryClient,
@@ -318,6 +319,7 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
           requestedAt,
         );
         if (freshAliasCore) {
+          if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
           seedIssueDetailProjections(queryClient, freshAliasCore, issueRef, requestedAt);
           return freshAliasCore;
         }
@@ -350,9 +352,10 @@ export async function fetchIssueDetail(
       if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
       return resolved;
     } catch (error) {
-      if (options?.signal?.aborted || !isAbortError(error)) throw error;
+      if (options?.signal?.aborted || !isAbortError(error) || !isQueryOwnerCurrent(queryClient, owner)) throw error;
     }
   }
+  if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
   const requestedAt = Date.now();
   const scope = queryOwnerScopeKey(queryClient);
   const inFlightMap = getInFlightIssueDetailMap(queryClient);
