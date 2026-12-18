@@ -161,6 +161,24 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     api.setDraft({value:{cap:state.cap,total:t,streams:state.streams},summary:summary,valid:!over});
   }
 
+  function updateMeter(){
+    var t=total();
+    var over=t>state.cap;
+    var denom=Math.max(state.cap,t);
+    var totalEl=app.querySelector("[data-budget-total]");
+    if(totalEl){
+      totalEl.style.color=over?"var(--pv-danger)":"var(--pv-fg)";
+      totalEl.innerHTML=fmt(t)+' <span class="pv-muted" style="font-weight:400">/ '+fmt(state.cap)+'</span>';
+    }
+    state.streams.forEach(function(st){
+      var seg=app.querySelector('[data-budget-seg="'+st.id+'"]');
+      if(seg){
+        seg.style.width=((st.amount/denom)*100)+"%";
+        seg.style.background=over?"var(--pv-danger)":st.color;
+      }
+    });
+  }
+
   function render(){
     app.innerHTML="";
     var t=total();
@@ -174,12 +192,13 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     top.className="pv-between";
     top.innerHTML=
       '<span class="pv-label">Monthly allocation</span>'+
-      '<span class="pv-mono" style="font-weight:600;color:'+(over?"var(--pv-danger)":"var(--pv-fg)")+'">'+fmt(t)+' <span class="pv-muted" style="font-weight:400">/ '+fmt(state.cap)+'</span></span>';
+      '<span class="pv-mono" data-budget-total style="font-weight:600;color:'+(over?"var(--pv-danger)":"var(--pv-fg)")+'">'+fmt(t)+' <span class="pv-muted" style="font-weight:400">/ '+fmt(state.cap)+'</span></span>';
     var bar=document.createElement("div");
     bar.className="pv-stacked-bar";
     state.streams.forEach(function(st){
       var seg=document.createElement("div");
       seg.className="pv-stacked-seg";
+      seg.setAttribute("data-budget-seg",st.id);
       seg.style.width=((st.amount/denom)*100)+"%";
       seg.style.background=over?"var(--pv-danger)":st.color;
       bar.appendChild(seg);
@@ -198,6 +217,12 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
       name.style.gap="8px";
       name.innerHTML='<span class="pv-dot" style="background:'+st.color+'"></span><span style="font-weight:500">'+st.name+'</span>';
 
+      var amt=document.createElement("span");
+      amt.className="pv-mono";
+      amt.style.textAlign="right";
+      amt.style.fontWeight="500";
+      amt.textContent=fmt(st.amount);
+
       var sl=document.createElement("input");
       sl.type="range";
       sl.className="pv-slider";
@@ -210,15 +235,11 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
       sl.style.setProperty("--pv-slider-color",st.color);
       sl.oninput=function(){
         st.amount=Number(sl.value);
+        sl.style.setProperty("--pv-pct",Math.round((st.amount/30000)*100)+"%");
+        amt.textContent=fmt(st.amount);
+        updateMeter();
         emit();
-        render();
       };
-
-      var amt=document.createElement("span");
-      amt.className="pv-mono";
-      amt.style.textAlign="right";
-      amt.style.fontWeight="500";
-      amt.textContent=fmt(st.amount);
 
       var lock=document.createElement("button");
       lock.type="button";

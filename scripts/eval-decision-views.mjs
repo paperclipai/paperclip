@@ -103,6 +103,11 @@ if (liveMode) {
         messages: [{ role: "user", content: prompt }],
       }),
     });
+    if (!res.ok) {
+      const errText = await res.text();
+      console.error(`OpenAI API error (${res.status}): ${errText}`);
+      process.exit(1);
+    }
     const json = await res.json();
     html = json.choices?.[0]?.message?.content || "";
   } else {
@@ -119,8 +124,17 @@ if (liveMode) {
         messages: [{ role: "user", content: prompt }],
       }),
     });
+    if (!res.ok) {
+      const errText = await res.text();
+      console.error(`Anthropic API error (${res.status}): ${errText}`);
+      process.exit(1);
+    }
     const json = await res.json();
     html = json.content?.[0]?.text || "";
+  }
+  if (!html.trim()) {
+    console.error("Provider returned an empty response body; cannot grade decision view.");
+    process.exit(1);
   }
   html = html.replace(/^```html\s*/i, "").replace(/```\s*$/, "").trim();
   const result = lintDecisionView({ html, data: target.data });

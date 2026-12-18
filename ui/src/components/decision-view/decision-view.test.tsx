@@ -103,7 +103,83 @@ describe("decision-view-host security & protocol invariants", () => {
     expect(doc).toContain(".pv-mono");
     expect(doc).toContain('"--color-success":"#16a34a"');
     expect(doc).toContain('"theme":"light"');
+    expect(doc).toContain("@media(pointer:coarse)");
+    // Unconditional overflow-x:hidden must not be on html,body so wide legacy tables remain scrollable
+    expect(doc).not.toMatch(/html,body\{[^}]*overflow-x:\s*hidden/);
     expect(doc.indexOf(".pv-root")).toBeLessThan(doc.indexOf('<div class="pv-root">Clean</div>'));
+  });
+
+  it("disconnects MutationObserver during autoGrowProse so idle views with textareas do not loop", () => {
+    const doc = decisionViewDocument('<div class="pv-root"><textarea class="pv-prose"></textarea></div>', {
+      data: {},
+      media: {},
+      readOnly: false,
+      initialDraft: null,
+      resolvedValue: null,
+      theme: "dark",
+      displayMode: "inline",
+      styleVariables: {},
+    });
+
+    // Extract the bridge script and verify it disconnects + drains MutationObserver around style writes
+    expect(doc).toContain("if(mo)mo.disconnect()");
+    expect(doc).toContain("mo.takeRecords()");
+
+    // Execute the extracted bridge against a mock DOM with a textarea.pv-prose and confirm rAF settles
+    const scriptMatches = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    const bridgeCode = scriptMatches[1]?.[1] ?? "";
+    expect(bridgeCode).toContain("autoGrowProse");
+
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    const origMo = window.MutationObserver;
+    let observeCalls = 0;
+    let disconnectCalls = 0;
+    let moCallback: MutationCallback | null = null;
+    class FakeMO {
+      constructor(cb: MutationCallback) {
+        moCallback = cb;
+      }
+      observe() {
+        observeCalls += 1;
+      }
+      disconnect() {
+        disconnectCalls += 1;
+      }
+      takeRecords() {
+        return [];
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.className = "pv-prose";
+    document.body.appendChild(ta);
+
+    try {
+      window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      }) as typeof window.requestAnimationFrame;
+      window.MutationObserver = FakeMO as unknown as typeof MutationObserver;
+
+      const origProp = Object.getOwnPropertyDescriptor(window, "paperclip");
+      const sandboxFn = new Function(bridgeCode.replace('Object.defineProperty(window,"paperclip"', 'Object.defineProperty({},"paperclip"'));
+      sandboxFn();
+      window.dispatchEvent(new Event("DOMContentLoaded"));
+
+      // Run queued animation frame — should disconnect MO, resize textarea once, re-observe, and NOT queue another frame
+      expect(rafQueue.length).toBe(1);
+      const cb = rafQueue.shift()!;
+      cb(16);
+      expect(disconnectCalls).toBe(1);
+      expect(observeCalls).toBe(2);
+      expect(rafQueue.length).toBe(0);
+      expect(moCallback).toBeTypeOf("function");
+      if (origProp) Object.defineProperty(window, "paperclip", origProp);
+    } finally {
+      ta.remove();
+      window.requestAnimationFrame = origRaf;
+      window.MutationObserver = origMo;
+    }
   });
 
   it("completes handshake, forwards valid drafts, and blocks drafts when readOnly", () => {

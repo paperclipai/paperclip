@@ -184,14 +184,14 @@ export function DecisionViewCard({
         {draft?.summary ? (
           <p
             data-testid="decision-view-summary"
-            className="text-[12.5px] font-medium text-foreground/90 leading-snug"
+            className="text-xs font-medium text-foreground/90 leading-snug"
           >
             {draft.summary}
           </p>
         ) : (
           <p
             data-testid="decision-view-summary-placeholder"
-            className="text-[12.5px] text-muted-foreground"
+            className="text-xs text-muted-foreground"
           >
             Make your selections or edits above to preview your decision.
           </p>
@@ -372,11 +372,11 @@ export function DecisionViewCard({
     >
       <div className="flex items-start justify-between gap-3 border-b border-border/60 px-5 pt-4 pb-3.5">
         <div className="min-w-0 space-y-0.5">
-          <h3 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-foreground">
+          <h3 className="truncate text-sm font-semibold tracking-tight text-foreground">
             {title}
           </h3>
           {showPromptSubtitle ? (
-            <p className="text-[12.5px] leading-relaxed text-muted-foreground">{prompt}</p>
+            <p className="text-xs leading-relaxed text-muted-foreground">{prompt}</p>
           ) : null}
         </div>
         {!unsupported ? (
@@ -452,7 +452,7 @@ export function DecisionViewCard({
           >
             <div className="flex min-w-0 items-center justify-between gap-3 border-b border-border/60 px-5 py-3.5">
               <div className="min-w-0 space-y-0.5">
-                <DialogTitle className="truncate text-[15px] font-semibold tracking-[-0.015em]">
+                <DialogTitle className="truncate text-sm font-semibold tracking-tight">
                   {title}
                 </DialogTitle>
                 <DialogDescription className="truncate text-xs">

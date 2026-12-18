@@ -7,60 +7,35 @@
  */
 export const DECISION_VIEW_KIT_CSS = `
 :root{
-  --pv-bg:var(--color-background-primary,#ffffff);
-  --pv-card:var(--color-card,var(--color-background-primary,#ffffff));
-  --pv-surface:var(--color-background-secondary,#f5f5f4);
-  --pv-elevated:#ffffff;
-  --pv-hover:var(--color-surface-hover,#eeeeec);
-  --pv-selected:var(--color-selected,#eaeae5);
-  --pv-fg:var(--color-text-primary,#18181b);
-  --pv-muted:var(--color-text-secondary,#6e6e77);
+  --pv-bg:var(--color-background-primary);
+  --pv-card:var(--color-card,var(--color-background-primary));
+  --pv-surface:var(--color-background-secondary);
+  --pv-elevated:var(--color-elevated,var(--pv-card));
+  --pv-hover:var(--color-surface-hover,var(--color-background-secondary));
+  --pv-selected:var(--color-selected,var(--color-background-secondary));
+  --pv-fg:var(--color-text-primary);
+  --pv-muted:var(--color-text-secondary);
   --pv-subtle:color-mix(in srgb,var(--pv-muted) 72%,transparent);
-  --pv-border:var(--color-border-primary,rgba(0,0,0,0.09));
-  --pv-border-strong:color-mix(in srgb,var(--pv-fg) 18%,transparent);
-  --pv-accent:var(--color-accent,#18181b);
-  --pv-accent-fg:var(--color-accent-foreground,#fafafa);
-  --pv-interactive:var(--color-interactive,#2563eb);
-  --pv-ok:var(--color-success,#16a34a);
-  --pv-warn:var(--color-warning,#c27803);
-  --pv-danger:var(--color-destructive,#dc2626);
-  --pv-violet:#7c3aed;
-  --pv-diff-add-fg:var(--color-diff-add-fg,#15803d);
-  --pv-diff-add-bg:var(--color-diff-add-bg,rgba(22,163,74,0.10));
-  --pv-diff-del-fg:var(--color-diff-remove-fg,#b91c1c);
-  --pv-diff-del-bg:var(--color-diff-remove-bg,rgba(220,38,38,0.09));
-  --pv-shadow-xs:0 1px 2px rgba(0,0,0,0.07),0 0 0 1px rgba(0,0,0,0.04);
+  --pv-border:var(--color-border-primary);
+  --pv-border-strong:var(--color-border-strong,color-mix(in srgb,var(--pv-fg) 20%,transparent));
+  --pv-accent:var(--color-accent);
+  --pv-accent-fg:var(--color-accent-foreground);
+  --pv-interactive:var(--color-interactive,var(--color-accent));
+  --pv-ok:var(--color-success,var(--color-accent));
+  --pv-warn:var(--color-warning,var(--color-accent));
+  --pv-danger:var(--color-destructive);
+  --pv-violet:var(--color-review,var(--pv-interactive));
+  --pv-diff-add-fg:var(--color-diff-add-fg,var(--pv-ok));
+  --pv-diff-add-bg:var(--color-diff-add-bg,color-mix(in srgb,var(--pv-ok) 11%,transparent));
+  --pv-diff-del-fg:var(--color-diff-remove-fg,var(--pv-danger));
+  --pv-diff-del-bg:var(--color-diff-remove-bg,color-mix(in srgb,var(--pv-danger) 11%,transparent));
+  --pv-shadow-xs:var(--shadow-segment,0 1px 2px color-mix(in srgb,var(--pv-fg) 10%,transparent));
   --pv-mono:var(--font-mono,ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace);
-  --pv-radius:var(--border-radius-md,8px);
+  --pv-radius:var(--border-radius-md,0.5rem);
   --pv-ease:150ms cubic-bezier(0.2,0,0,1);
 }
-:root[data-theme="dark"]{
-  --pv-bg:var(--color-background-primary,#141414);
-  --pv-card:var(--color-card,#1b1b1b);
-  --pv-surface:var(--color-background-secondary,#242424);
-  --pv-elevated:#2c2c2e;
-  --pv-hover:var(--color-surface-hover,#2a2a2c);
-  --pv-selected:var(--color-selected,#323235);
-  --pv-fg:var(--color-text-primary,#f4f4f5);
-  --pv-muted:var(--color-text-secondary,#9b9ba3);
-  --pv-subtle:color-mix(in srgb,var(--pv-muted) 68%,transparent);
-  --pv-border:var(--color-border-primary,rgba(255,255,255,0.09));
-  --pv-border-strong:color-mix(in srgb,var(--pv-fg) 22%,transparent);
-  --pv-accent:var(--color-accent,#ededed);
-  --pv-accent-fg:var(--color-accent-foreground,#18181b);
-  --pv-interactive:var(--color-interactive,#60a5fa);
-  --pv-ok:var(--color-success,#4ade80);
-  --pv-warn:var(--color-warning,#f5b942);
-  --pv-danger:var(--color-destructive,#f87171);
-  --pv-violet:#a78bfa;
-  --pv-diff-add-fg:var(--color-diff-add-fg,#6ee7a8);
-  --pv-diff-add-bg:var(--color-diff-add-bg,rgba(74,222,128,0.10));
-  --pv-diff-del-fg:var(--color-diff-remove-fg,#fca5a5);
-  --pv-diff-del-bg:var(--color-diff-remove-bg,rgba(248,113,113,0.11));
-  --pv-shadow-xs:0 1px 2px rgba(0,0,0,0.45),0 0 0 1px rgba(255,255,255,0.07);
-}
 *,*::before,*::after{box-sizing:border-box}
-html,body{margin:0;padding:0;width:100%;max-width:100%;overflow-x:hidden;background:transparent;color:var(--pv-fg);font-family:var(--font-sans,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:13px;line-height:1.52;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+html,body{margin:0;padding:0;width:100%;max-width:100%;background:transparent;color:var(--pv-fg);font-family:var(--font-sans,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:var(--font-size-body,0.8125rem);line-height:var(--line-height-body,1.52);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 body{padding:16px 20px}
 :root[data-display-mode="inline"]:not([data-overflow="true"]),:root[data-display-mode="inline"]:not([data-overflow="true"]) body{overflow-y:hidden}
 button,input,textarea,select{font:inherit;color:inherit}
@@ -69,7 +44,7 @@ button,input,textarea,select{font:inherit;color:inherit}
 ::-webkit-scrollbar-track{background:transparent}
 ::-webkit-scrollbar-thumb{background:var(--pv-border);border-radius:999px}
 
-.pv-root{display:flex;flex-direction:column;gap:14px;width:100%;max-width:100%;min-width:0}
+.pv-root{display:flex;flex-direction:column;gap:14px;width:100%;max-width:100%;min-width:0;overflow-x:clip}
 .pv-stack{display:flex;flex-direction:column;gap:8px;min-width:0;max-width:100%}
 .pv-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .pv-between{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-width:0}
@@ -208,4 +183,5 @@ button,input,textarea,select{font:inherit;color:inherit}
 .pv-diff-ln{text-align:right;color:var(--pv-subtle);user-select:none;font-size:11px}
 .pv-diff-add{background:var(--pv-diff-add-bg);color:var(--pv-diff-add-fg)}
 .pv-diff-del{background:var(--pv-diff-del-bg);color:var(--pv-diff-del-fg)}
+@media(pointer:coarse){.pv-prose,.pv-input,input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),textarea,select{font-size:16px}}
 `.trim();
