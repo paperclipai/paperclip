@@ -802,6 +802,7 @@ export function ExecutionWorkspaceDetail() {
     queryFn: () => projectsApi.get(workspace!.projectId!, workspace!.companyId),
     enabled: Boolean(workspace?.projectId),
   });
+  const projectView = useQueryView(projectQuery);
   const project = projectQuery.data ?? null;
 
   const sourceIssueQuery = useQuery({
@@ -983,9 +984,9 @@ export function ExecutionWorkspaceDetail() {
 
   const activePluginTab = workspacePluginTabItems.find((item) => item.value === activeTab) ?? null;
   const workspaceReady = isQueryViewSettled(workspaceView.kind) && (workspaceView.kind === "error" || Boolean(workspace && form && initialState));
-  const activeTabReady = activeTab === "issues" ? isQueryViewSettled(linkedIssuesView.kind) : activeTab === "runtime_logs" ? isQueryViewSettled(opsView.kind) : activeTab === "configuration" ? workspaceVisibilityLoaded : isExecutionWorkspacePluginTab(activeTab) ? !workspacePluginDetailSlotsLoading : true;
+  const activeTabReady = activeTab === "issues" ? isQueryViewSettled(linkedIssuesView.kind) : activeTab === "runtime_logs" ? isQueryViewSettled(opsView.kind) : activeTab === "services" ? (!workspace?.projectId || isQueryViewSettled(projectView.kind)) : activeTab === "configuration" ? workspaceVisibilityLoaded : isExecutionWorkspacePluginTab(activeTab) ? !workspacePluginDetailSlotsLoading : true;
   const redirectingWorkspaceTab = Boolean(workspaceId && (activeTab === null || (activeTab === "configuration" && workspaceVisibilityLoaded && !workspaceIsolationControlsVisible)));
-  usePageContentReady(workspaceView.kind === "error" ? true : workspaceReady && activeTabReady, null, { enabled: Boolean(workspaceId) && !redirectingWorkspaceTab && !(workspaceReady && Boolean(activePluginTab)) });
+  usePageContentReady(workspaceView.kind === "error" ? true : workspaceReady && activeTabReady, null, { enabled: Boolean(workspaceId) && !redirectingWorkspaceTab });
 
   if (workspaceQuery.isLoading || workspaceView.kind === "reconnecting") {
     return <p className="text-sm text-muted-foreground">Loading workspace…</p>;

@@ -107,8 +107,8 @@ export function AddExistingWorkPicker({
     enabled: open && kind === "skill",
   });
   const tasks = useQuery({
-    queryKey: [...queryKeys.issues.search(companyId, taskQuery, undefined, TASK_SEARCH_LIMIT), "compact"],
-    queryFn: ({ signal }) => issuesApi.listCompact(companyId, { q: taskQuery || undefined, limit: TASK_SEARCH_LIMIT }, { signal }),
+    queryKey: [...queryKeys.issues.search(companyId, taskQuery, undefined, TASK_SEARCH_LIMIT), "index"],
+    queryFn: ({ signal }) => issuesApi.listCompact(companyId, { q: taskQuery || undefined, limit: TASK_SEARCH_LIMIT, projection: "index" }, { signal }),
     enabled: open && kind === "task",
     staleTime: 30_000,
   });

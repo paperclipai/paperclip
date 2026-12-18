@@ -1,5 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
@@ -535,11 +536,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     enabled: !!effectiveCompanyId && newIssueOpen,
   });
   const { data: mentionIssues } = useQuery({
-    queryKey: [...queryKeys.issues.mentionPool(effectiveCompanyId!), "index"],
-    queryFn: ({ signal }) =>
-      issuesApi.listCompact(effectiveCompanyId!, { projection: "index", limit: 100, sortField: "updated", sortDir: "desc" }, { signal }),
+    ...mentionPoolIndexQuery(effectiveCompanyId),
     enabled: Boolean(effectiveCompanyId) && newIssueOpen,
-    staleTime: 60_000,
   });
   const { data: session, isFetched: sessionFetched } = useQuery({
     queryKey: queryKeys.auth.session,

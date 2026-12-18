@@ -119,7 +119,7 @@ describe("AddExistingWorkPicker task search cache", () => {
     expect(state.listCompactIssues).toHaveBeenCalledTimes(1);
     expect(state.listCompactIssues).toHaveBeenCalledWith(
       "company-1",
-      { q: undefined, limit: 20 },
+      { q: undefined, limit: 20, projection: "index" },
       { signal: expect.any(AbortSignal) },
     );
 

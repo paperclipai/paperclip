@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
   listAgents: vi.fn(),
   listLiveRuns: vi.fn(),
   listRoutines: vi.fn(),
+  pluginSlots: [] as Array<{ pluginKey: string; id: string; displayName: string; order?: number }>,
   pluginSlotsLoading: false,
   usePageContentReady: vi.fn(),
 }));
@@ -114,7 +115,7 @@ vi.mock("../hooks/usePageContentReady", () => ({
 vi.mock("@/plugins/slots", () => ({
   PluginSlotMount: () => null,
   PluginSlotOutlet: () => null,
-  usePluginSlots: () => ({ slots: [], isLoading: state.pluginSlotsLoading, errorMessage: null }),
+  usePluginSlots: () => ({ slots: state.pluginSlots, isLoading: state.pluginSlotsLoading, errorMessage: null }),
 }));
 
 vi.mock("../components/SummarySlotCard", () => ({
@@ -189,6 +190,7 @@ describe("ExecutionWorkspaceDetail linkedIssues cache and readiness", () => {
     state.listAgents.mockReset();
     state.listLiveRuns.mockReset();
     state.listRoutines.mockReset();
+    state.pluginSlots = [];
     state.pluginSlotsLoading = false;
     state.usePageContentReady.mockReset();
     state.listWorkspaceOperations.mockResolvedValue([]);
@@ -337,9 +339,10 @@ describe("ExecutionWorkspaceDetail linkedIssues cache and readiness", () => {
     });
   });
 
-  it("holds usePageContentReady on plugin tab while plugin slots are loading", async () => {
+  it("holds usePageContentReady on plugin tab while plugin slots are loading even with a matching contribution", async () => {
     state.getWorkspace.mockResolvedValue(workspaceFixture);
     state.listIssues.mockResolvedValue([]);
+    state.pluginSlots = [{ pluginKey: "demo", id: "panel", displayName: "Demo Panel" }];
     state.pluginSlotsLoading = true;
 
     await act(async () => {
@@ -355,8 +358,48 @@ describe("ExecutionWorkspaceDetail linkedIssues cache and readiness", () => {
     });
 
     await vi.waitFor(() => {
-      expect(container.textContent).toContain("Loading workspace plugin");
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+    });
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[2]).toEqual({ enabled: true });
+  });
+
+  it("holds usePageContentReady on services tab until projectQuery settles", async () => {
+    state.getWorkspace.mockResolvedValue(workspaceFixture);
+    state.listIssues.mockResolvedValue([]);
+    const projectRequest = deferred<Record<string, unknown>>();
+    state.getProject.mockReturnValue(projectRequest.promise);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/execution-workspaces/ws-1/services"]}>
+            <Routes>
+              <Route path="/execution-workspaces/:workspaceId/:tab" element={<ExecutionWorkspaceDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(state.getProject).toHaveBeenCalledTimes(1);
     });
     expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+
+    await act(async () => {
+      projectRequest.resolve({
+        id: "proj-1",
+        companyId: "company-1",
+        name: "Core",
+        urlKey: "core",
+        workspaces: [],
+        executionWorkspacePolicy: null,
+      });
+      await projectRequest.promise;
+    });
+
+    await vi.waitFor(() => {
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+    });
   });
 });

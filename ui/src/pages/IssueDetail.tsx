@@ -2,6 +2,7 @@ import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
@@ -3974,21 +3975,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // the page's own reads have finished.
   const mentionPoolReady = usePageSettled();
   const { data: mentionIssues = EMPTY_COMPACT_ISSUES } = useQuery({
-    queryKey: resolvedCompanyId
-      ? ([...queryKeys.issues.mentionPool(resolvedCompanyId), "index"] as const)
-      : ["issues", "mention-pool", "pending", "index"],
-    queryFn: () =>
-      issuesApi.listCompact(
-        resolvedCompanyId!,
-        {
-          projection: "index",
-          limit: 100,
-          sortField: "updated",
-          sortDir: "desc",
-        },
-      ),
+    ...mentionPoolIndexQuery(resolvedCompanyId),
     enabled: !!resolvedCompanyId && mentionPoolReady,
-    staleTime: 60_000,
     placeholderData: keepPreviousDataForSameQueryTail<CompactIssue[]>(
       resolvedCompanyId ?? "pending",
     ),
