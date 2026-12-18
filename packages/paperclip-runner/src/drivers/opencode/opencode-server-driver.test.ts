@@ -5154,7 +5154,7 @@ describe("OpenCodeServerDriver", () => {
 
       // Turn 2 (after attachRun): parent resumes the SAME child session under a new task part,
       // and child usage + tool arrive BEFORE prt_task_t2 carries metadata.sessionId.
-      session.attachRun({ runId: "child-resume-run-2" });
+      session.attachRun!({ runId: "child-resume-run-2" });
       const turn2EventsPromise = collectTurnEvents(session.events());
       const turn2 = await session.startTurn({ message: { role: "user", text: "second turn" } });
       send({ type: "message.updated", properties: { info: { id: "msg_parent_t2", role: "assistant", sessionID: parentSessionId } } });
