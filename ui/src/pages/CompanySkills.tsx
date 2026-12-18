@@ -4344,13 +4344,11 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     setSelectedSkillIds([]);
   }, [streamlinedUiEnabled]);
 
-  const getSkillPageSignal = useScopedRequestSignal(selectedCompanyId ?? "");
   const skillsQuery = useQuery({
     queryKey: [...queryKeys.companySkills.list(selectedCompanyId ?? ""), "list"],
     queryFn: () =>
       api.get<CompanySkillListItem[]>(
         `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=list`,
-        { signal: getSkillPageSignal("list") },
       ),
     enabled: Boolean(selectedCompanyId),
     staleTime: 60_000,
