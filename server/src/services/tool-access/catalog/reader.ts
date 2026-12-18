@@ -12,6 +12,16 @@ import { logger } from "../../../middleware/logger.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "../../task-admission.js";
 import { isConnectionAwaitingFirstSignIn } from "../connections/first-sign-in.js";
 import type { RefreshConnectionCatalog } from "./contracts.js";
+
+export function readConnectionCatalogRows(db: Db, connectionId: string) {
+  return db
+    .select()
+    .from(toolCatalogEntries)
+    .where(eq(toolCatalogEntries.connectionId, connectionId))
+    .orderBy(desc(toolCatalogEntries.updatedAt))
+    .then((rows) => rows);
+}
+
 export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: number }, now: () => Date, getConnectionRow: (idOrUid: string, companyId?: string) => Promise<typeof toolConnections.$inferSelect>, refreshCatalog: RefreshConnectionCatalog, toCatalogEntryForConnection: (row: typeof toolCatalogEntries.$inferSelect, connection: typeof toolConnections.$inferSelect) => ToolCatalogEntry) {
   const catalogRefreshFlights = new Map<string, Promise<unknown>>();
   const catalogCacheTtlMs = Math.max(
@@ -40,11 +50,7 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
         && existingConnection
         && existingConnection.id === connection.id
           ? listOptions.prefetchedRows
-          : await db
-              .select()
-              .from(toolCatalogEntries)
-              .where(eq(toolCatalogEntries.connectionId, connection.id))
-              .orderBy(desc(toolCatalogEntries.updatedAt));
+          : await readConnectionCatalogRows(db, connection.id);
       // Native provider catalogs change with the deployed code. Upgrade saved
       // connections too; an earlier catalog must not survive merely because
       // REST discovery has no remote MCP cache timer.
@@ -105,11 +111,7 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
         } else {
           try {
             await triggerRefresh();
-            rows = await db
-              .select()
-              .from(toolCatalogEntries)
-              .where(eq(toolCatalogEntries.connectionId, connection.id))
-              .orderBy(desc(toolCatalogEntries.updatedAt));
+            rows = await readConnectionCatalogRows(db, connection.id);
           } catch (error) {
             // A stale catalog remains useful when the remote server is temporarily
             // unavailable. Empty caches still fail so callers never mistake “no
