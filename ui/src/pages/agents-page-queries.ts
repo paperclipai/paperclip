@@ -8,6 +8,7 @@ import { isQueryViewSettled, type QueryViewKind } from "../components/QueryView"
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useCompanyLiveRunsQuery } from "../hooks/useCompanyLiveRunsQuery";
 import { companyAgentsQuery } from "../lib/company-agents-query";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { LIVE_EVENT_FREE_STALE_TIME_MS } from "../lib/live-reconcile";
 import { queryKeys } from "../lib/queryKeys";
 
@@ -85,11 +86,8 @@ export function useAgentsPageQueries(
   const orgTree = orgTreeQuery.data;
 
   const { data: environments } = useQuery({
-    queryKey: queryKeys.environments.list(selectedCompanyId!),
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
+    ...companyEnvironmentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && environmentsEnabled,
-    staleTime: AGENTS_PAGE_METADATA_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
   });
 
   const { data: environmentCapabilities } = useQuery({

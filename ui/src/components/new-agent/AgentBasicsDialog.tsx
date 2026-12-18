@@ -27,6 +27,7 @@ import {
   resolveManagedSandboxEnvironmentId,
 } from "@/lib/adapter-test-environment";
 import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { resolveForcedKubernetesEnvironment } from "@/lib/forced-kubernetes-environment";
 import { isNewAgentAdapterAllowed } from "@/lib/new-agent-adapters";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
@@ -228,8 +229,7 @@ export function AgentBasicsDialog({
 
   // Step 3 (Connect) queries — only active when connecting a core provider.
   const envs = useQuery({
-    queryKey: queryKeys.environments.list(companyId ?? "none"),
-    queryFn: () => environmentsApi.list(companyId!),
+    ...companyEnvironmentsQuery(companyId ?? "none"),
     enabled: connectStepActive,
   });
   const caps = useQuery({

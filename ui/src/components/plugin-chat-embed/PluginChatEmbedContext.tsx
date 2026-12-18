@@ -11,7 +11,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue, IssuePluginChatEmbed } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
-import { environmentsApi } from "@/api/environments";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { pluginChatEmbedsApi } from "@/api/pluginChatEmbeds";
@@ -401,11 +401,8 @@ export function PluginChatEmbedProvider({
       : null;
 
   const environmentsQuery = useQuery({
-    queryKey: queryKeys.environments.list(companyId ?? "pending"),
-    queryFn: () => environmentsApi.list(companyId!),
+    ...companyEnvironmentsQuery(companyId ?? "pending"),
     enabled: Boolean(slotsReady && companyId && uniqueAgentIds.length > 0),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const environmentsData =
     queryViewKind(environmentsQuery) !== "error" ? environmentsQuery.data : undefined;
