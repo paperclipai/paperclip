@@ -4107,6 +4107,9 @@ function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions):
   return resolvePinnedOpenCodeCommand();
 }
 
+export const RUNNER_AUTHORIZED_TOOL_LIMIT = 256;
+export const RUNNER_AUTHORIZED_TOOL_BYTES = 768 * 1024;
+
 function authorizedToolSet(
   tools: readonly Readonly<Record<string, unknown>>[],
 ): Record<string, unknown> {
@@ -4152,10 +4155,10 @@ export function runnerCodexDynamicToolsFit(
   const supplied = [...tools, ...codexSemanticToolSpecs()];
   // Keep these bounds aligned with runner-core/provider_bridge.rs. Project
   // large optional catalogs before run.prepare; never raise the protocol caps.
-  if (supplied.length > 256) return false;
+  if (supplied.length > RUNNER_AUTHORIZED_TOOL_LIMIT) return false;
   try {
     const catalog = authorizedToolSet(supplied);
-    return Buffer.byteLength(JSON.stringify(catalog), "utf8") <= 768 * 1024 && runAttachToolCatalogFits(catalog, reservedRunAttachBytes);
+    return Buffer.byteLength(JSON.stringify(catalog), "utf8") <= RUNNER_AUTHORIZED_TOOL_BYTES && runAttachToolCatalogFits(catalog, reservedRunAttachBytes);
   } catch {
     return false;
   }
