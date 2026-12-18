@@ -816,21 +816,21 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
 
     // Start review liveness as soon as the review pre-lane and shared liveness
     // facts complete, in parallel with blocker graph traversal and issue hydration.
-    const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
+    const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then((pre) => {
       if (pre.suspectReviewRows.length === 0) return new Map<string, { state: string }>();
-      const externalWaitSuspectIds = pre.suspectReviewRows
-        .filter((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)
-        .map((row) => row.id);
-      const prefetchedExternalWaitsPromise = !sharedLivenessSettled && externalWaitSuspectIds.length > 0
-        ? listExternalReviewWaits(readDb, companyId, externalWaitSuspectIds, { traceSubPhase: timing.traceReviewLiveness })
-        : null;
-      void prefetchedExternalWaitsPromise?.catch(() => undefined);
-      const [shared, prefetchedExternalWaits] = await Promise.all([
-        sharedLivenessFactsPromise,
-        prefetchedExternalWaitsPromise ?? Promise.resolve(null),
-      ]);
-      return timing.time("lane_review_liveness", (setAttrs) => {
+      return timing.time("lane_review_liveness", async (setAttrs) => {
         setAttrs({ "attention.read.review_liveness.input_count": pre.suspectReviewRows.length });
+        const externalWaitSuspectIds = pre.suspectReviewRows
+          .filter((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)
+          .map((row) => row.id);
+        const prefetchedExternalWaitsPromise = !sharedLivenessSettled && externalWaitSuspectIds.length > 0
+          ? listExternalReviewWaits(readDb, companyId, externalWaitSuspectIds, { traceSubPhase: timing.traceReviewLiveness })
+          : null;
+        void prefetchedExternalWaitsPromise?.catch(() => undefined);
+        const [shared, prefetchedExternalWaits] = await Promise.all([
+          sharedLivenessFactsPromise,
+          prefetchedExternalWaitsPromise ?? Promise.resolve(null),
+        ]);
         return issueService(readDb).listReviewAttention(companyId, pre.suspectReviewRows, readDb, {
           traceSubPhase: timing.traceReviewLiveness,
           ...(prefetchedExternalWaits !== null

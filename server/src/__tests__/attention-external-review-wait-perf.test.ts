@@ -199,56 +199,67 @@ describe("attention external review waits overlap", () => {
       status: "waiting",
       createdAt: new Date("2026-12-01T00:00:00Z"),
     };
+    let fakeNow = 1_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+    const waitsGate = deferred<Array<typeof waitRow>>();
     mocks.loadSharedAttentionLivenessFacts.mockReturnValue(sharedGate.promise);
-    mocks.listExternalReviewWaits.mockResolvedValue([waitRow]);
+    mocks.listExternalReviewWaits.mockReturnValue(waitsGate.promise);
 
+    const timing = createAttentionReadTiming();
     const readDb = createReviewReadDb([suspectReviewWithDecision], [activeWorkerAgent]);
-    const runPromise = loadAttentionSourceLanes({
-      readDb,
-      companyId: suspectReviewWithDecision.companyId,
-      readCondition: sql`true`,
-      dismissals: new Map(),
-      timing: createAttentionReadTiming(),
-      summaryOnly: true,
-      countsOnly: true,
-      includeQueues: false,
-      includeApprovals: true,
-      includeAllSources: true,
-      includeJoins: true,
-      openDecisionLimit: 50,
-    });
+    try {
+      const runPromise = loadAttentionSourceLanes({
+        readDb,
+        companyId: suspectReviewWithDecision.companyId,
+        readCondition: sql`true`,
+        dismissals: new Map(),
+        timing,
+        summaryOnly: true,
+        countsOnly: true,
+        includeQueues: false,
+        includeApprovals: true,
+        includeAllSources: true,
+        includeJoins: true,
+        openDecisionLimit: 50,
+      });
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(mocks.loadSharedAttentionLivenessFacts).toHaveBeenCalledWith(
-      readDb,
-      suspectReviewWithDecision.companyId,
-      { loadActiveChatEndpoints: false, loadReviewFacts: true },
-    );
-    expect(mocks.listExternalReviewWaits).toHaveBeenCalledTimes(1);
-    expect(mocks.listExternalReviewWaits).toHaveBeenCalledWith(
-      readDb,
-      suspectReviewWithDecision.companyId,
-      [suspectReviewWithDecision.id],
-      expect.objectContaining({ traceSubPhase: expect.any(Function) }),
-    );
+      expect(mocks.loadSharedAttentionLivenessFacts).toHaveBeenCalledWith(
+        readDb,
+        suspectReviewWithDecision.companyId,
+        { loadActiveChatEndpoints: false, loadReviewFacts: true },
+      );
+      expect(mocks.listExternalReviewWaits).toHaveBeenCalledTimes(1);
+      expect(mocks.listExternalReviewWaits).toHaveBeenCalledWith(
+        readDb,
+        suspectReviewWithDecision.companyId,
+        [suspectReviewWithDecision.id],
+        expect.objectContaining({ traceSubPhase: expect.any(Function) }),
+      );
 
-    sharedGate.resolve({
-      activeRuns: [],
-      activeWakes: [],
-      livenessEscalationIssues: [],
-      strandedRecoveryIssues: [],
-      undeliveredToolDeliveries: [],
-      runLinkedToolWakes: [],
-      deliveredToolContinuationCandidates: [],
-      activeChatEndpoints: undefined,
-    });
-    await runPromise;
+      fakeNow += 42.5;
+      waitsGate.resolve([waitRow]);
+      sharedGate.resolve({
+        activeRuns: [],
+        activeWakes: [],
+        livenessEscalationIssues: [],
+        strandedRecoveryIssues: [],
+        undeliveredToolDeliveries: [],
+        runLinkedToolWakes: [],
+        deliveredToolContinuationCandidates: [],
+        activeChatEndpoints: undefined,
+      });
+      await runPromise;
 
-    const callOptions = mocks.listReviewAttention.mock.calls[0]?.[3];
-    expect(typeof callOptions?.readExternalReviewWaits).toBe("function");
-    expect(await callOptions.readExternalReviewWaits([suspectReviewWithDecision.id])).toEqual([waitRow]);
-    expect(await callOptions.readExternalReviewWaits(["00000000-0000-4000-8000-000000000999"])).toEqual([]);
+      expect(timing.header()).toContain("attention_lane_review_liveness;dur=42.5");
+      const callOptions = mocks.listReviewAttention.mock.calls[0]?.[3];
+      expect(typeof callOptions?.readExternalReviewWaits).toBe("function");
+      expect(await callOptions.readExternalReviewWaits([suspectReviewWithDecision.id])).toEqual([waitRow]);
+      expect(await callOptions.readExternalReviewWaits(["00000000-0000-4000-8000-000000000999"])).toEqual([]);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("reuses settled shared activeChatEndpoints without calling listExternalReviewWaits when shared facts settle before reviews", async () => {
