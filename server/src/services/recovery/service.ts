@@ -20,6 +20,7 @@ import { boundRunIssueId } from "../run-task-binding.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
+import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "../plugin-runner-task-cleanup-pending-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
@@ -684,6 +685,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   REUSABLE_SANDBOX_RESUME_FAILED_CODE,
   REMOTE_WORKSPACE_RESTORE_FAILED_CODE,
   PLUGIN_WORKER_UNAVAILABLE_CODE,
+  PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE,
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,

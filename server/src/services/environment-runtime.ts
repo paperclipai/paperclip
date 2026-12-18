@@ -27,6 +27,10 @@ import {
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import {
+  isRetryablePluginTaskCleanupReason,
+  PluginRunnerTaskCleanupPendingError,
+} from "./plugin-runner-task-cleanup-pending-error.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
@@ -3985,6 +3989,18 @@ function createPluginEnvironmentDriver(
       }).where(and(scope, inArray(environmentLeases.status, ["active", "retained"]),
         eq(environmentLeases.providerLeaseId, input.lease.providerLeaseId!))),
       { companyId: input.lease.companyId, runId: input.lease.heartbeatRunId ?? undefined });
+      const diagnostic = (error as { cleanupDiagnostic?: Record<string, unknown> } | null)?.cleanupDiagnostic;
+      const diagnosticReason = typeof diagnostic?.reason === "string" ? diagnostic.reason : null;
+      if (
+        !(error instanceof PluginRunnerTaskCleanupPendingError) &&
+        input.lease.metadata?.runnerTaskLease === true &&
+        (!diagnosticReason || isRetryablePluginTaskCleanupReason(diagnosticReason))
+      ) {
+        throw new PluginRunnerTaskCleanupPendingError({
+          message: error instanceof Error ? error.message : String(error),
+          cleanupDiagnostic: diagnostic ?? { reason: "release_cleanup_failed" },
+        });
+      }
       throw error;
     }
     return await environmentsSvc.releaseLease(input.lease.id, input.status, {
@@ -4010,6 +4026,8 @@ function createPluginEnvironmentDriver(
         Boolean(input.agentId) &&
         Boolean(input.heartbeatRunId);
       const mayHoldRetainedTask = mayWarmResume || Boolean(input.newRunHarness && input.issueId && input.agentId);
+      const mayHavePriorIssueTask = mayHoldRetainedTask ||
+        Boolean(input.adapterType === "paperclip_runner" && input.issueId && input.agentId && input.purpose !== "login");
       const { plugin, driver, rawActive, rawCandidates } = await measureRunPhase("environment.acquire.config", async () => {
         const [driverResult, activeResult, candidatesResult] = await Promise.allSettled([
           resolvePluginDriver(parsed.config),
@@ -4019,10 +4037,10 @@ function createPluginEnvironmentDriver(
                 eq(environmentLeases.heartbeatRunId, input.heartbeatRunId!), eq(environmentLeases.status, "active"),
               )).limit(2)
             : Promise.resolve([]),
-          mayHoldRetainedTask
+          mayHavePriorIssueTask
             ? db.select().from(environmentLeases).where(and(
                 eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
-                eq(environmentLeases.status, "retained"), eq(environmentLeases.issueId, input.issueId!),
+                inArray(environmentLeases.status, ["retained", "pending_cleanup"]), eq(environmentLeases.issueId, input.issueId!),
                 sql`${environmentLeases.executionWorkspaceId} IS NOT DISTINCT FROM ${input.executionWorkspaceId ?? null}::uuid`,
                 sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId!}`,
                 sql`${environmentLeases.metadata}->>'driverKey' = ${parsed.config.driverKey}`,
@@ -4054,7 +4072,28 @@ function createPluginEnvironmentDriver(
       const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
       const checkActiveReplay = driver.sessionHandoffVersion === 1 && mayCheckActiveReplay;
       const active = checkActiveReplay ? rawActive : [];
-      const candidates = warm || perTurnHarness ? rawCandidates.filter((lease) => lease.metadata?.pluginId === plugin.id) : [];
+      const pendingCleanup = rawCandidates.filter(
+        (lease) => lease.status === "pending_cleanup" && lease.metadata?.pluginId === plugin.id,
+      );
+      if (pendingCleanup.length > 0) {
+        // Never allocate a replacement plugin Runner task while a prior lease
+        // for the same task scope is still in pending_cleanup.
+        const diagnostic = (pendingCleanup[0]!.metadata?.runnerTaskCleanupDiagnostic ?? {
+          reason: pendingCleanup[0]!.failureReason ?? "pending_cleanup",
+        }) as Record<string, unknown>;
+        const reason = typeof diagnostic.reason === "string" ? diagnostic.reason : "pending_cleanup";
+        const message = "Plugin Runner termination is unconfirmed; the saved lease requires cleanup";
+        if (isRetryablePluginTaskCleanupReason(reason)) {
+          throw new PluginRunnerTaskCleanupPendingError({
+            message,
+            cleanupDiagnostic: diagnostic,
+          });
+        }
+        throw Object.assign(new Error(message), { cleanupDiagnostic: diagnostic });
+      }
+      const candidates = warm || perTurnHarness
+        ? rawCandidates.filter((lease) => lease.status === "retained" && lease.metadata?.pluginId === plugin.id)
+        : [];
       if (checkActiveReplay && active.length > 0) {
         const lease = active[0]!;
         if (active.length !== 1 || !lease.providerLeaseId || lease.releasedAt || lease.cleanupStatus ||

@@ -1484,5 +1484,120 @@ describePostgres("assigned-work invariant sweep", () => {
       expect(escalated.escalated).toBe(1);
     }, 60_000);
   });
+
+  describe("assignedWorkSweep leaves succeeded legacy runs to bounded legacy continuation (#26126)", () => {
+    it("does not enqueue unbounded issue_continuation_needed wakes for in_progress or todo issues after a succeeded legacy run by the same assignee", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 20 * 60_000);
+      const inProgressIssueId = await f.issue({
+        status: "in_progress",
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: staleAt,
+      });
+      await f.run(inProgressIssueId, {
+        runtimeMode: "legacy",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        createdAt: staleAt,
+        startedAt: staleAt,
+        finishedAt: staleAt,
+        updatedAt: staleAt,
+        contextSnapshot: { issueId: inProgressIssueId, taskId: inProgressIssueId },
+      });
+
+      const todoIssueId = await f.issue({
+        status: "todo",
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: staleAt,
+      });
+      await f.run(todoIssueId, {
+        runtimeMode: "legacy",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        createdAt: staleAt,
+        startedAt: staleAt,
+        finishedAt: staleAt,
+        updatedAt: staleAt,
+        contextSnapshot: { issueId: todoIssueId, taskId: todoIssueId },
+      });
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+
+      const inProgressCheck = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId: inProgressIssueId,
+      });
+      expect(inProgressCheck).toMatchObject({
+        outcome: "left_to_hold_owner",
+        retryAt: null,
+        verdict: { kind: "violation", reason: "no_pending_path" },
+      });
+
+      const todoCheck = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId: todoIssueId,
+      });
+      expect(todoCheck).toMatchObject({
+        outcome: "left_to_hold_owner",
+        retryAt: null,
+        verdict: { kind: "violation", reason: "no_pending_path" },
+      });
+      expect(queue.calls).toHaveLength(0);
+    }, 60_000);
+
+    it("still repairs an in_progress issue after a succeeded legacy run when reassigned to a different agent", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 20 * 60_000);
+      const [newAgent] = await db.insert(agents).values({
+        companyId: f.companyId,
+        name: "New Assignee",
+        role: "engineer",
+        status: "idle",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      }).returning();
+
+      const issueId = await f.issue({
+        status: "in_progress",
+        assigneeAgentId: newAgent!.id,
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: staleAt,
+      });
+      // Latest succeeded run belongs to the previous assignee (f.agentId).
+      await f.run(issueId, {
+        agentId: f.agentId,
+        runtimeMode: "legacy",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        createdAt: staleAt,
+        startedAt: staleAt,
+        finishedAt: staleAt,
+        updatedAt: staleAt,
+        contextSnapshot: { issueId, taskId: issueId },
+      });
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+      const check = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId,
+      });
+      expect(check).toMatchObject({
+        outcome: "repaired",
+        verdict: { kind: "violation", reason: "no_pending_path" },
+      });
+      expect(queue.calls).toEqual([
+        { agentId: newAgent!.id, issueId, source: "issue.assigned_work_invariant" },
+      ]);
+    }, 60_000);
+  });
 });
 

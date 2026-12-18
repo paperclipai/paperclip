@@ -191,6 +191,24 @@ function leftToWorkspaceWriterHold(status: string, facts: AssignedWorkFacts, ver
     && (verdict.reason === "retry_offered" || verdict.reason === "no_pending_path");
 }
 
+/** Succeeded runs by the current assignee on open tasks are owned by their
+ * bounded continuation paths (`reconcileStrandedAssignedIssues` for native
+ * `in_progress`, `reconcileLegacyContinuation` for legacy `in_progress`/`todo`)
+ * so the invariant sweep never races their backoff, bypasses their attempt
+ * limits, or re-wakes agents every 15 minutes indefinitely. */
+function leftToSucceededContinuationOwner(
+  status: string,
+  facts: AssignedWorkFacts,
+  verdict: AssignedWorkVerdict,
+): boolean {
+  if (verdict.kind !== "violation" || verdict.reason !== "no_pending_path") return false;
+  const latest = facts.latestRun;
+  if (!latest || latest.status !== "succeeded") return false;
+  if (latest.agentId && facts.issue.assigneeAgentId && latest.agentId !== facts.issue.assigneeAgentId) return false;
+  if (latest.runtimeMode === "native") return status === "in_progress";
+  return status === "in_progress" || status === "todo";
+}
+
 type SweepAgentRow = Pick<typeof agents.$inferSelect,
   "id" | "companyId" | "name" | "reportsTo" | "status" | "updatedAt" | "adapterType" | "adapterConfig"
   | "runtimeConfig" | "defaultEnvironmentId" | "lifecycleState" | "lifecycleHolds"
@@ -574,7 +592,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         },
         activeRuns: ownedRuns,
         latestRun: latest ? {
-          id: latest.id, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
+          id: latest.id, agentId: latest.agentId, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
           settlingUntil: latest.runtimeMode === "legacy" && latest.controllerBootId && leaseUntil
             && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil : null,
           operatorStopped: latest.agentId === issue.assigneeAgentId && (
@@ -824,11 +842,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A stalled native run is ended by native recovery, not here: the sweep
     // builds no second ender. It stays a counted violation in the report.
     if (leftToWorkspaceWriterHold(issue.status, facts, verdict)) return { verdict, outcome: "left_to_hold_owner", retryAt: null };
-    // A succeeded native run on an in_progress task is owned by the stranded
-    // sweep's idle-window and bounded-attempt continuation path, so the
-    // invariant sweep does not race its backoff or bypass its attempt limit.
-    if (issue.status === "in_progress" && facts.latestRun?.status === "succeeded"
-      && facts.latestRun.runtimeMode === "native" && verdict.reason === "no_pending_path") {
+    if (leftToSucceededContinuationOwner(issue.status, facts, verdict)) {
       return { verdict, outcome: "left_to_hold_owner", retryAt: null };
     }
     if (verdict.reason === "native_run_stalled") return { verdict, outcome: "left_to_native_recovery", retryAt: null };
@@ -1148,7 +1162,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       let stalledFence: Claimed["stalledFence"] = null;
       if (verdict.kind !== "violation" || verdict.stale || verdict.reason === "run_owner_gone" || verdict.reason === "native_run_stalled"
         || (current.status === "blocked" && fresh.activeRecoveryAction && !fresh.activeRecoveryAction.continuedBySweep)
-        || leftToWorkspaceWriterHold(current.status, fresh, verdict)) return { kind: "changed" as const };
+        || leftToWorkspaceWriterHold(current.status, fresh, verdict)
+        || leftToSucceededContinuationOwner(current.status, fresh, verdict)) return { kind: "changed" as const };
       if (verdict.reason === "queued_run_stalled") {
         const stall = fresh.activeRuns.find(run => run.id === verdict.runId)?.queuedStall;
         const fence = fences.find(row => row.id === verdict.runId);
