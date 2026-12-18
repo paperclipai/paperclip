@@ -128,7 +128,10 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 
 ## Assignment protocol
 
-Events contain mailbox references. Dot drains the inbox after its saved cursor,
+Events contain mailbox references. A successful webhook only records delivery.
+If an assignment still awaits acceptance 45 seconds after delivery, Paperclip
+sends one reminder with a fresh mailbox cursor for the same assignment.
+Dot drains the inbox after its saved cursor,
 reads the assignment, and explicitly accepts it before executing tools. A
 webhook `2xx` does not mean Dot accepted or started the task. Duplicate or
 out-of-order events must not create another assignment.

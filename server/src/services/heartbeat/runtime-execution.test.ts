@@ -35,7 +35,7 @@ import { buildNativeExecutionInput } from "../native-runtime/native-execution-in
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
-import { revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
+import { buildPaperclipRuntimeMcpServers, revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
 import { executeHeartbeatRuntime, type HeartbeatRuntimeExecutionInput } from "./runtime-execution.js";
 import { liveNativeFinalizationReserved } from "../native-runtime/live-native-finalization.js";
 import { onNativeWorkspaceFinalizationRelease } from "../native-workspace-finalization-notifications.js";
@@ -857,6 +857,26 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expect(input.effects.onNativeSessionResumeScheduled).toHaveBeenCalledOnce();
     expect(input.effects.onProviderResourceDisposition).not.toHaveBeenCalledWith("stop_and_retain");
     expect(await finalizations()).toHaveLength(0);
+  });
+
+  it("starts Dot gateway preparation before usage startup finishes and waits for both before dispatch", async () => {
+    const { input } = await fixture(true, "openai_dot");
+    let accountingReadyWhenGatewayStarted: boolean | undefined;
+    let releaseGateway = () => {};
+    vi.mocked(buildPaperclipRuntimeMcpServers).mockImplementationOnce(() => {
+      accountingReadyWhenGatewayStarted = vi.mocked(input.effects.onUsageCaptureReady).mock.calls.length > 0;
+      return new Promise(resolve => { releaseGateway = () => resolve([]); });
+    });
+    const execution = executeHeartbeatRuntime(db, input);
+    try {
+      await vi.waitFor(() => expect(input.effects.onUsageCaptureReady).toHaveBeenCalledOnce());
+      expect(accountingReadyWhenGatewayStarted).toBe(false);
+      expect(executePaperclipNativeSession).not.toHaveBeenCalled();
+    } finally {
+      releaseGateway();
+      await execution;
+    }
+    expect(executePaperclipNativeSession).toHaveBeenCalledOnce();
   });
 
   it("records native restoration inside the workspace finalization operation", async () => {
