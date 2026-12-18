@@ -712,7 +712,7 @@ export function decisionPrioritizationService(
         )
         .limit(1);
       if (row) {
-        const payload = (row.payload ?? {}) as Record<string, unknown>;
+        const payload = (row.payload ?? {}) as unknown as Record<string, unknown>;
         const target =
           payload.target && typeof payload.target === "object" && !Array.isArray(payload.target)
             ? (payload.target as Record<string, unknown>)
@@ -745,7 +745,7 @@ export function decisionPrioritizationService(
         .where(and(eq(approvals.companyId, companyId), eq(approvals.id, sourceId)))
         .limit(1);
       if (row) {
-        const payload = (row.payload ?? {}) as Record<string, unknown>;
+        const payload = (row.payload ?? {}) as unknown as Record<string, unknown>;
         title =
           (typeof payload.title === "string" && payload.title) ||
           (typeof payload.name === "string" && payload.name) ||
