@@ -473,4 +473,69 @@ describe("activity profile query boundaries", () => {
         params: ["company-A", "agent-A"] },
     ]);
   });
+
+  it("attributes fast-response comment toasts to the comment's agent with origin metadata", async () => {
+    const base = database();
+    const select = base.select;
+    base.select = (fields = {}) => {
+      const query = select(fields);
+      if (fields.body && fields.origin) {
+        query.limit = async () => [{
+          body: "On it, checking the logs now.",
+          authorAgentId: "agent-A",
+          origin: "fast_response",
+        }];
+      }
+      return query;
+    };
+    const result = await activityToastIdentity(base as never, "company-A", {
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: "task-A",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      details: { commentId: "comment-fr", origin: "fast_response" },
+    });
+    expect(result).toMatchObject({
+      actorType: "agent",
+      actorId: "agent-A",
+      actorName: "Coder",
+      actorAppearance: { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" },
+      notificationDetails: {
+        commentId: "comment-fr",
+        bodySnippet: "On it, checking the logs now.",
+        origin: "fast_response",
+      },
+    });
+  });
+
+  it("keeps system attribution when a fast-response comment has no agent author and ignores spoofed details.origin", async () => {
+    const base = database();
+    const select = base.select;
+    base.select = (fields = {}) => {
+      const query = select(fields);
+      if (fields.body && fields.origin) {
+        query.limit = async () => [{
+          body: "Concierge acknowledgement.",
+          authorAgentId: null,
+          origin: "comment",
+        }];
+      }
+      return query;
+    };
+    const result = await activityToastIdentity(base as never, "company-A", {
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: "task-A",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      details: { commentId: "comment-1", origin: "fast_response" },
+    });
+    expect(result).toMatchObject({
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+    });
+    expect(result).not.toHaveProperty("actorName");
+    expect((result as { notificationDetails?: Record<string, unknown> }).notificationDetails).not.toHaveProperty("origin");
+  });
 });
