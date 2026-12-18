@@ -7229,6 +7229,47 @@ export function createToolGatewayService(
     }
   }
 
+  async function listNamedGatewayToolsWithActions(input: {
+    gatewayId?: string | null;
+    gatewayPublicId?: string | null;
+    bearerToken: string;
+    callerHeaders?: Record<string, string | string[] | undefined>;
+    signal?: AbortSignal;
+    /** Exact gateway operation names from a pinned assigned-tool search. */
+    candidateToolNames?: readonly string[];
+  }): Promise<{ tools: ToolGatewayDescriptor[]; allowedActions: ToolMcpGatewayTokenAction[] | null }> {
+    input.signal?.throwIfAborted();
+    const session = await measureRunPhase("connectors.discovery.auth", async () => {
+      const resolved = await namedGatewaySessionFromBearer({
+        gatewayId: input.gatewayId ?? null,
+        gatewayPublicId: input.gatewayPublicId ?? null,
+        bearerToken: input.bearerToken,
+        protocolMethod: "tools/list",
+        callerHeaders: input.callerHeaders,
+      });
+      await assertGatewayTokenAction(resolved, "tools/list");
+      return resolved;
+    });
+    const candidateToolNames = input.candidateToolNames && new Set(input.candidateToolNames);
+    const tools = candidateToolNames?.size === 0 ? [] : await listToolsForContext(session, input.signal, candidateToolNames);
+    await measureRunPhase("connectors.discovery.audit", () => writeAudit({
+      session,
+      companyId: session.companyId,
+      agentId: session.agentId,
+      runId: session.runId,
+      issueId: session.issueId,
+      action: "tool_gateway.discovery",
+      details: {
+        decision: "allow",
+        reasonCode: "named_gateway_discovery_filtered",
+        ...(candidateToolNames && { candidateToolCount: candidateToolNames.size }),
+        visibleToolCount: tools.length,
+        visibleToolsHash: createHash("sha256").update(JSON.stringify(tools.map((tool) => tool.name).sort())).digest("hex"),
+      },
+    }));
+    return { tools, allowedActions: session.gatewayTokenAllowedActions ?? null };
+  }
+
   async function namedGatewayContextProtocol(input: {
     gatewayId?: string | null;
     gatewayPublicId?: string | null;
@@ -12612,36 +12653,23 @@ export function createToolGatewayService(
       /** Exact gateway operation names from a pinned assigned-tool search. */
       candidateToolNames?: readonly string[];
     }): Promise<ToolGatewayDescriptor[]> {
-      input.signal?.throwIfAborted();
-      const session = await measureRunPhase("connectors.discovery.auth", async () => {
-        const resolved = await namedGatewaySessionFromBearer({
-          gatewayId: input.gatewayId ?? null,
-          gatewayPublicId: input.gatewayPublicId ?? null,
-          bearerToken: input.bearerToken,
-          protocolMethod: "tools/list",
-          callerHeaders: input.callerHeaders,
-        });
-        await assertGatewayTokenAction(resolved, "tools/list");
-        return resolved;
-      });
-      const candidateToolNames = input.candidateToolNames && new Set(input.candidateToolNames);
-      const tools = candidateToolNames?.size === 0 ? [] : await listToolsForContext(session, input.signal, candidateToolNames);
-      await measureRunPhase("connectors.discovery.audit", () => writeAudit({
-        session,
-        companyId: session.companyId,
-        agentId: session.agentId,
-        runId: session.runId,
-        issueId: session.issueId,
-        action: "tool_gateway.discovery",
-        details: {
-          decision: "allow",
-          reasonCode: "named_gateway_discovery_filtered",
-          ...(candidateToolNames && { candidateToolCount: candidateToolNames.size }),
-          visibleToolCount: tools.length,
-          visibleToolsHash: createHash("sha256").update(JSON.stringify(tools.map((tool) => tool.name).sort())).digest("hex"),
-        },
-      }));
-      return tools;
+      return (await listNamedGatewayToolsWithActions(input)).tools;
+    },
+
+    /**
+     * Same listing, plus the MCP actions the bearer token allows, so the
+     * protocol route only advertises context tools the token may call.
+     */
+    listNamedGatewayToolsWithActions(input: {
+      gatewayId?: string | null;
+      gatewayPublicId?: string | null;
+      bearerToken: string;
+      callerHeaders?: Record<string, string | string[] | undefined>;
+      signal?: AbortSignal;
+      /** Exact gateway operation names from a pinned assigned-tool search. */
+      candidateToolNames?: readonly string[];
+    }) {
+      return listNamedGatewayToolsWithActions(input);
     },
 
     async executeContextForNamedGateway(input: {

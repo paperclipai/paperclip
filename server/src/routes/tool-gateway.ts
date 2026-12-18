@@ -133,7 +133,7 @@ async function handleMcpGatewayProtocol(
       return;
     }
     if (body.method === "tools/list") {
-      const tools = await cancellableRequest(req, res, (signal) => toolGateway.listToolsForNamedGateway({
+      const { tools, allowedActions } = await cancellableRequest(req, res, (signal) => toolGateway.listNamedGatewayToolsWithActions({
         ...locator,
         bearerToken: token,
         callerHeaders: headers,
@@ -150,26 +150,7 @@ async function handleMcpGatewayProtocol(
             description: tool.description,
             inputSchema: tool.parametersSchema ?? { type: "object", properties: {} },
             })),
-            {
-              name: "paperclip_list_resources",
-              description: "List resources from fully assigned MCP connections.",
-              inputSchema: { type: "object", properties: {}, additionalProperties: false },
-            },
-            {
-              name: "paperclip_read_resource",
-              description: "Read a resource URI returned by paperclip_list_resources.",
-              inputSchema: { type: "object", required: ["uri"], properties: { uri: { type: "string" } }, additionalProperties: false },
-            },
-            {
-              name: "paperclip_list_prompts",
-              description: "List prompts from fully assigned MCP connections.",
-              inputSchema: { type: "object", properties: {}, additionalProperties: false },
-            },
-            {
-              name: "paperclip_get_prompt",
-              description: "Get a prompt returned by paperclip_list_prompts.",
-              inputSchema: { type: "object", required: ["name"], properties: { name: { type: "string" }, arguments: { type: "object" } }, additionalProperties: false },
-            },
+            ...namedGatewayContextToolDefinitions(allowedActions),
           ],
         },
       });
@@ -266,6 +247,44 @@ async function handleMcpGatewayProtocol(
     }
     sendGatewayError(res, err);
   }
+}
+
+const NAMED_GATEWAY_CONTEXT_TOOLS = [
+  {
+    action: "resources/list",
+    name: "paperclip_list_resources",
+    description: "List resources from fully assigned MCP connections.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    action: "resources/read",
+    name: "paperclip_read_resource",
+    description: "Read a resource URI returned by paperclip_list_resources.",
+    inputSchema: { type: "object", required: ["uri"], properties: { uri: { type: "string" } }, additionalProperties: false },
+  },
+  {
+    action: "prompts/list",
+    name: "paperclip_list_prompts",
+    description: "List prompts from fully assigned MCP connections.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    action: "prompts/get",
+    name: "paperclip_get_prompt",
+    description: "Get a prompt returned by paperclip_list_prompts.",
+    inputSchema: { type: "object", required: ["name"], properties: { name: { type: "string" }, arguments: { type: "object" } }, additionalProperties: false },
+  },
+] as const;
+
+/**
+ * The resource and prompt bridge tools that a gateway token may call. A token
+ * scoped to tools only must not be offered tools that always fail with
+ * gateway_token_action_denied; the token check itself still runs on every call.
+ */
+export function namedGatewayContextToolDefinitions(allowedActions: readonly string[] | null | undefined) {
+  return NAMED_GATEWAY_CONTEXT_TOOLS
+    .filter((tool) => !allowedActions || allowedActions.includes(tool.action))
+    .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
 }
 
 export function mcpGatewayProtocolRoutes(toolGateway: ToolGatewayService) {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
 import { projectExecution } from "./execution-projection.js";
 import { startTaskDrain, stopTaskDrain } from "./task-admission.js";
 import { resetStartupRecoveryStateForTests, setStartupRecoveryPhase } from "../startup-recovery-state.js";
@@ -287,6 +288,30 @@ describe("execution truth projection", () => {
         undefined,
       ).phase,
     ).toBe("working");
+  });
+  it("hands a detached legacy run that cannot prove its process stopped to the board", () => {
+    // After a server restart the controller loses the in-memory process handle.
+    // When the child is in another process space recovery refuses to release it
+    // (correctly) and marks the run process_detached. Without an owner the run
+    // used to show "Confirming execution" forever, so nobody stopped it.
+    const detached = run({
+      runtimeMode: "legacy",
+      processPid: spawnSync("true").pid!,
+      errorCode: "process_detached",
+    });
+    expect(projectExecution(detached, undefined, [], undefined, now)).toMatchObject({
+      phase: "recovery_needed",
+      label: "Recovery needed",
+      recoveryOwner: "board",
+      cause: "process_detached",
+      canStop: true,
+    });
+    expect(projectExecution(detached, undefined, [], undefined, now).permittedActions).toContain("inspect_recovery");
+    expect(projectExecution(detached, undefined, [], undefined, now).nextAction).toMatch(/Stop the run/);
+    // A detached child that is still provably running keeps working.
+    expect(projectExecution(run({ ...detached, processPid: process.pid }), undefined, [], undefined, now).phase).toBe("working");
+    // A live controller lease is still execution evidence.
+    expect(project(detached, coordinator()).phase).toBe("working");
   });
   it("distinguishes provider work, finalization and timed retry", () => {
     expect(

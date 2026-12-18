@@ -692,9 +692,20 @@ export function projectExecution(
       projection.nextAction = "The assignment is offered. Waiting for the external agent to accept it.";
       return set("waiting_for_provider", `Waiting for ${waitingForProvider === "muse" ? "Muse" : "Dot"}`);
     }
-    return leaseConfirmed || processConfirmed
-      ? set("working", "Working")
-      : set("reconnecting", "Confirming execution");
+    if (leaseConfirmed || processConfirmed) return set("working", "Working");
+    // Recovery marks a legacy run process_detached when it lost the process
+    // handle and cannot prove the child stopped (for example after a restart
+    // into another process space). It deliberately never releases such a run
+    // itself, and no retry or timeout follows, so only an operator Stop ends
+    // it. Hand it to the board instead of "Confirming execution" forever.
+    if (run.runtimeMode === "legacy" && run.errorCode === "process_detached") {
+      projection.recoveryOwner = "board";
+      projection.nextAction =
+        "Paperclip lost this run's process and cannot prove it stopped. Stop the run to release its workspace; saved work and the log are kept.";
+      projection.permittedActions.push("inspect_recovery");
+      return set("recovery_needed", "Recovery needed");
+    }
+    return set("reconnecting", "Confirming execution");
   }
   if (run.status === "queued" && !run.startedAt && setupAgent
     && isAgentAwaitingSetup(setupAgent)) {
