@@ -22,6 +22,7 @@ import {
   attentionReceiptService,
   type AttentionHandledSourceKind,
 } from "../services/attention-receipts.js";
+import { parseMentionSourceId } from "../services/decision-queues.js";
 import { decisionHistoryService } from "../services/decision-history.js";
 import { decisionPrioritizationService } from "../services/decision-prioritization.js";
 import { decisionService, type DecisionServiceOptions } from "../services/decisions.js";
@@ -73,7 +74,13 @@ export function attentionRoutes(
       throw badRequest(`sourceKind must be one of ${ATTENTION_SOURCE_KINDS.join(", ")}`);
     }
     const sourceId = req.params.sourceId as string;
-    if (!z.string().uuid().safeParse(sourceId).success) throw badRequest("sourceId must be a UUID");
+    const sourceIdValid = sourceKind === "mention"
+      ? (() => {
+          const parsed = parseMentionSourceId(sourceId);
+          return parsed !== null && z.string().uuid().safeParse(parsed.commentId).success;
+        })()
+      : z.string().uuid().safeParse(sourceId).success;
+    if (!sourceIdValid) throw badRequest("sourceId must be a UUID");
     return { companyId, userId, sourceKind: sourceKind as AttentionSourceKind, sourceId };
   }
 
