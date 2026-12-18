@@ -12,7 +12,7 @@ const WORK_PRODUCTS_STALE_TIME_MS = 30_000;
 /** Saved rows stay authoritative while GitHub enriches matching PR versions. */
 export function useIssueWorkProducts(
   issueId: string | null | undefined,
-  options?: { enableProviderRefresh?: boolean },
+  options?: { enableProviderRefresh?: boolean; refetchInterval?: number | false },
 ) {
   const queryClient = useQueryClient();
   const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
@@ -29,6 +29,7 @@ export function useIssueWorkProducts(
       ),
     enabled: Boolean(canonicalIssueId),
     staleTime: WORK_PRODUCTS_STALE_TIME_MS,
+    refetchInterval: options?.refetchInterval,
     placeholderData: keepPreviousDataForSameQueryTail<IssueWorkProduct[]>(canonicalIssueId ?? "__none__"),
   });
   const pullRequests = useMemo(

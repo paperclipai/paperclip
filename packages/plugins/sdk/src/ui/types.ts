@@ -271,6 +271,15 @@ export interface PluginDetailTabProps {
   };
 }
 
+export interface PluginTaskSideViewProps extends PluginDetailTabProps {
+  viewKey: string;
+}
+
+export interface PluginTaskDetailViewProps extends PluginDetailTabProps {
+  openTaskConversation?: (target: { issueId: string; interactionId?: string; commentId?: string }) => boolean;
+  openTaskPluginView?: (target: { slotId: string; viewKey: string }) => boolean;
+}
+
 /** A single installed contribution replaces the organization menu. The host
  * reserves the trigger while loading and uses its built-in menu when absent,
  * ambiguous, or on render failure.

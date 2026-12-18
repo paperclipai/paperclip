@@ -326,6 +326,17 @@ Replaces the auto-generated JSON Schema settings form with a custom React compon
 
 A card or section rendered on the main dashboard. Use this for at-a-glance metrics, status indicators, or summary views that surface plugin data alongside core Paperclip information. Receives `PluginWidgetProps` with `context.companyId` set to the active company. Requires the `ui.dashboardWidget.register` capability.
 
+#### `taskDetailView`
+
+In the task conversation, React slots receive an optional
+`openTaskConversation({ issueId, interactionId?, commentId? })` callback. It
+opens or focuses a task conversation in the host side panel and keeps the
+current task in the main view. The identifier can be a task ID or its task
+number. The optional reference locates a native card or comment in the panel.
+The callback returns whether the host handled the request. Keep a real link as
+a fallback for host versions that do not supply the callback. The host loads
+the task with the current user's normal task access.
+
 #### `detailTab`
 
 An additional tab on a project, issue, agent, goal, or run detail page. Rendered when the user navigates to that entity's detail view. Receives `PluginDetailTabProps` with `context.companyId` set to the active company and `context.entityId` / `context.entityType` guaranteed to be non-null, so you can immediately scope data fetches to the relevant entity. Specify which entity types the tab applies to via the `entityTypes` array in the manifest slot declaration. Requires the `ui.detailTab.register` capability.
@@ -417,6 +428,12 @@ belongs in Core.
 #### `taskDetailView`
 
 A specialized slot rendered in the context of a task or issue detail view. Similar to `detailTab` but designed for inline content within the task detail layout rather than a separate tab. Receives `context.companyId`, `context.entityId`, and `context.entityType` like `detailTab`. Requires the `ui.detailTab.register` capability.
+
+A React card can call `openTaskPluginView?.({ slotId, viewKey })` from a user action. The target must be an issue `detailTab` declared by the same installed plugin. Paperclip opens or focuses the view in the task side panel or mobile drawer and keeps the current task in the main pane. The action returns whether the host accepted the request.
+
+The view receives the current issue context and the opaque string `viewKey`. For a React view, use the `viewKey` prop. For a web component, read the `viewKey` element property. Paperclip sets the property after the element mounts. Use `PluginTaskDetailViewProps` for the React card and `PluginTaskSideViewProps` for a React side view.
+
+The mobile drawer retains open plugin tabs while you stay on the task. A page reload clears these tabs. View keys are limited to 256 characters and carry no authorization.
 
 #### `projectSidebarItem`
 

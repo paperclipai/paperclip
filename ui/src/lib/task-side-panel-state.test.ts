@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   readTaskSidePanelState,
+  taskPanelAttachmentTab,
   taskPanelDocumentTab,
   taskPanelPluginTab,
   taskPanelFilesTab,
@@ -25,6 +26,18 @@ describe("task side-panel persistence", () => {
       state: { tabs: [remote, local], activeTabId: remote.id }, launcherOpen: false, userInteracted: true, autoPlanHandled: true, updatedAt: 1,
     });
     expect(readTaskSidePanelState("user-1", "company-1", "task-a", true)?.state.tabs[0]?.payload).toEqual({ kind: "issue-document", documentKey: "plan", revisionId: "v1", documentIssueId: "task-b" });
+  });
+  it("keeps the owning task of an attachment opened from a related task conversation", () => {
+    const related = taskPanelAttachmentTab("file-1", "notes.txt", "task-b");
+    const local = taskPanelAttachmentTab("file-2", "own.txt");
+    writeTaskSidePanelState("user-1", "company-1", "task-a", {
+      state: { tabs: [related, local], activeTabId: related.id }, launcherOpen: false, userInteracted: true, autoPlanHandled: true, updatedAt: 1,
+    });
+    const tabs = readTaskSidePanelState("user-1", "company-1", "task-a", true)?.state.tabs;
+    expect(tabs?.map(tab => tab.payload)).toEqual([
+      { kind: "attachment", attachmentId: "file-1", attachmentIssueId: "task-b" },
+      { kind: "attachment", attachmentId: "file-2" },
+    ]);
   });
   it("round-trips a plugin panel identity", () => {
     const entityId = "33333333-3333-4333-8333-333333333333";
