@@ -110,6 +110,11 @@ present. The server omits `managedConnection` in any of these cases:
    satisfies this check.
 5. The caller fails the `connections:read` connection-management policy check
    for that `connectionId`.
+6. The AI provider plugin's catalog declares `allowedUserEmailDomains` and the
+   caller does not have a verified user email matching one of the allowed
+   domains. In that case `available` is `false`, `models` is `[]`,
+   `managedConnection` is omitted, and `POST /api/companies/{companyId}/ai-connections`
+   or binding an agent to that provider returns `403`.
 
 ### Errors
 

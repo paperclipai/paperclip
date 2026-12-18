@@ -1,5 +1,6 @@
 import { and, eq, ne, or } from "drizzle-orm";
 import {
+  authUsers,
   companies,
   connectionGrantMembers,
   connectionGrants,
@@ -10,12 +11,14 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  AI_PROVIDER_RESTRICTED_REASON,
   aiConnectionMetadataSchema,
   aiProviderPluginAppDefinition,
   aiProviderPluginDescriptorSchema,
   aiProviderPluginSlug,
   aiProviderRoutingSchema,
   aiProviderRuntimeResultSchema,
+  isEmailAllowedForDomains,
   managedAiHarnessLabel,
   type AiProviderCatalogResult,
   type AiProviderPluginDescriptor,
@@ -24,7 +27,7 @@ import {
   type AiProviderRevokeRequest,
   type AiProviderRuntimeRequest,
 } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { forbidden, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -120,6 +123,24 @@ export function aiProviderPluginService(
       throw unprocessable("This AI provider plugin worker is currently unavailable. Retry in a moment.");
     }
     return { plugin, descriptor };
+  }
+
+  async function isUserEligibleForCatalog(
+    userId: string | null | undefined,
+    catalogState: AiProviderCatalogResult,
+  ): Promise<boolean> {
+    const allowedDomains = catalogState.allowedUserEmailDomains;
+    if (!allowedDomains || allowedDomains.length === 0) return true;
+    if (!userId) return false;
+    const [user] = await db
+      .select({
+        email: authUsers.email,
+        emailVerified: authUsers.emailVerified,
+      })
+      .from(authUsers)
+      .where(eq(authUsers.id, userId))
+      .limit(1);
+    return Boolean(user && user.emailVerified && isEmailAllowedForDomains(user.email, allowedDomains));
   }
 
   async function canUserAccessOrganizationGrant(
@@ -573,6 +594,7 @@ export function aiProviderPluginService(
       if (!workerManager.isRunning(plugin.id)) continue;
       try {
         const catalogState = await fetchCatalog(plugin.id);
+        if (catalogState.allowedUserEmailDomains?.length) continue;
         await ensureManagedConnection(companyId, plugin.pluginKey, descriptor, catalogState);
       } catch (error) {
         logger.warn(
@@ -593,6 +615,7 @@ export function aiProviderPluginService(
     if (!workerManager.isRunning(plugin.id)) return;
     const catalogState = await fetchCatalog(plugin.id, { forceRefresh: true });
     if (!catalogState.available || catalogState.models.length === 0) return;
+    if (catalogState.allowedUserEmailDomains?.length) return;
     const activeCompanies = await db
       .select({ id: companies.id })
       .from(companies)
@@ -681,6 +704,14 @@ export function aiProviderPluginService(
           };
         }
         const catalogState = await fetchCatalog(plugin.id);
+        if (catalogState.available && !(await isUserEligibleForCatalog(options?.userId, catalogState))) {
+          return {
+            ...base,
+            available: false,
+            reason: AI_PROVIDER_RESTRICTED_REASON,
+            models: [],
+          };
+        }
         let managedConnection: AiProviderPluginManagedConnection | null = null;
         if (options?.companyId && descriptor.managedHarness && catalogState.available && catalogState.models.length > 0) {
           try {
@@ -722,7 +753,7 @@ export function aiProviderPluginService(
     return results;
   }
 
-  async function catalog() {
+  async function catalog(userId?: string | null) {
     const installed = await db.select().from(plugins).where(ne(plugins.status, "uninstalled"));
     const matching = installed
       .map((plugin) => ({ plugin, descriptor: parseManifestDescriptor(plugin.manifestJson) }))
@@ -746,6 +777,12 @@ export function aiProviderPluginService(
           });
         }
         const state = await fetchCatalog(plugin.id);
+        if (state.available && !(await isUserEligibleForCatalog(userId, state))) {
+          return aiProviderPluginAppDefinition(plugin.pluginKey, descriptor, {
+            available: false,
+            reason: AI_PROVIDER_RESTRICTED_REASON,
+          });
+        }
         return aiProviderPluginAppDefinition(plugin.pluginKey, descriptor, {
           available: state.available,
           ...(state.reason ? { reason: state.reason } : {}),
@@ -754,16 +791,30 @@ export function aiProviderPluginService(
     );
   }
 
-  async function resolveProviderForCreate(pluginKey: string) {
+  async function resolveProviderForCreate(pluginKey: string, userId?: string | null) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
     const state = await fetchCatalog(plugin.id, { forceRefresh: true });
     if (!state.available) {
       throw unprocessable(state.reason || `${descriptor.name} is not currently available.`);
     }
+    if (!(await isUserEligibleForCatalog(userId, state))) {
+      throw forbidden(AI_PROVIDER_RESTRICTED_REASON);
+    }
     if (state.models.length === 0) {
       throw unprocessable(`${descriptor.name} has no available models configured.`);
     }
     return { plugin, descriptor, catalog: state };
+  }
+
+  async function assertUserEligibleForPlugin(pluginKey: string, userId?: string | null): Promise<void> {
+    const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
+    const state = await fetchCatalog(plugin.id);
+    if (!state.available) {
+      throw unprocessable(state.reason || `${descriptor.name} is not currently available.`);
+    }
+    if (!(await isUserEligibleForCatalog(userId, state))) {
+      throw forbidden(AI_PROVIDER_RESTRICTED_REASON);
+    }
   }
 
   async function revoke(pluginKey: string, request: AiProviderRevokeRequest): Promise<void> {
@@ -785,11 +836,18 @@ export function aiProviderPluginService(
     }
   }
 
-  async function prepareRuntime(pluginKey: string, request: AiProviderRuntimeRequest) {
+  async function prepareRuntime(
+    pluginKey: string,
+    request: AiProviderRuntimeRequest,
+    runtimeOptions?: { enforceUserEligibility?: boolean; userId?: string | null },
+  ) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
     const currentCatalog = await fetchCatalog(plugin.id, { forceRefresh: true });
     if (!currentCatalog.available) {
       throw unprocessable(currentCatalog.reason || `${descriptor.name} is not currently available.`);
+    }
+    if (runtimeOptions?.enforceUserEligibility && !(await isUserEligibleForCatalog(runtimeOptions.userId, currentCatalog))) {
+      throw forbidden(AI_PROVIDER_RESTRICTED_REASON);
     }
     let abandoned = false;
     const workerRequest: AiProviderRuntimeRequest =
@@ -988,6 +1046,7 @@ export function aiProviderPluginService(
     hiddenPluginKeys,
     hiddenPluginSlugs,
     resolveProviderForCreate,
+    assertUserEligibleForPlugin,
     prepareRuntime,
     revoke,
     revokeForConnection,

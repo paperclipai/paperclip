@@ -258,6 +258,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledPersonal?: boolean;
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
+    enforcePluginUserEligibility?: boolean;
     pluginWorkerManager?: PluginWorkerManager;
     config: Record<string, unknown>;
   },
@@ -387,15 +388,21 @@ export async function prepareManagedAiRuntime(
             throw unprocessable("This plugin AI connection is missing its provider configuration.");
           }
           const { aiProviderPluginService } = await import("./ai-provider-plugin.js");
-          return aiProviderPluginService(db, input.pluginWorkerManager).prepareRuntime(routing.pluginKey, {
-            companyId: input.companyId,
-            connectionId: selection.connection.id,
-            grantId: selection.grant.id,
-            agentId: input.agentId,
-            ...(typeof input.config.model === "string" && input.config.model.trim() ? { model: input.config.model.trim() } : {}),
-            protocol: routing.protocol,
-            isProbe: Boolean(input.allowUninstalledPersonal || input.allowUninstalledShared),
-          });
+          return aiProviderPluginService(db, input.pluginWorkerManager).prepareRuntime(
+            routing.pluginKey,
+            {
+              companyId: input.companyId,
+              connectionId: selection.connection.id,
+              grantId: selection.grant.id,
+              agentId: input.agentId,
+              ...(typeof input.config.model === "string" && input.config.model.trim() ? { model: input.config.model.trim() } : {}),
+              protocol: routing.protocol,
+              isProbe: Boolean(input.allowUninstalledPersonal || input.allowUninstalledShared),
+            },
+            input.enforcePluginUserEligibility
+              ? { enforceUserEligibility: true, userId: input.responsibleUserId }
+              : undefined,
+          );
         })()
       : undefined;
     releasePluginAi = preparedPluginAi?.release;

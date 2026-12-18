@@ -54,6 +54,7 @@ import {
 } from "@paperclipai/shared";
 import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
 import { antigravityConnectionRefusal } from "../services/native-runtime/antigravity-connection-policy.js";
@@ -3429,6 +3430,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
           const selection = await aiConnectionService(db).select({ companyId, agentId, userId, adapterType, binding: member.binding,
             model: runtime.config.model, runnerProvider: runtime.config.provider, acpxAgent: runtime.config.acpxAgent,
             allowUninstalledPersonal: newAgent, allowUninstalledShared });
+          const memberAiMeta = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai);
+          if (memberAiMeta.success && memberAiMeta.data.routing?.kind === "plugin" && memberAiMeta.data.routing.pluginKey) {
+            await aiProviderPluginService(db, options.pluginWorkerManager).assertUserEligibleForPlugin(memberAiMeta.data.routing.pluginKey, userId);
+          }
           memberConnectionIds.add(selection.connection.id);
         } catch (error) {
           if (!(error instanceof HttpError && [403, 422].includes(error.status))) throw error;
@@ -3451,6 +3456,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw error;
     });
     if (!selection) return undefined;
+    const selectedAiMeta = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai);
+    if (selectedAiMeta.success && selectedAiMeta.data.routing?.kind === "plugin" && selectedAiMeta.data.routing.pluginKey) {
+      await aiProviderPluginService(db, options.pluginWorkerManager).assertUserEligibleForPlugin(selectedAiMeta.data.routing.pluginKey, userId);
+    }
     if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {
       // Refuse a connection its environment cannot run here, not as a failed run.
       const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId, adapterType);
@@ -3803,7 +3812,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           }
         }
         effectiveAdapterConfig = await permittedWorkingFolderConfig(effectiveAdapterConfig, { companyId, agentId: savedAgentId });
-        const result = aiBinding ? await withManagedAiProbe(db, { companyId, agentId: req.body.agentId ?? "", responsibleUserId: responsibleUserForAiRequest(req), adapterType: type, binding: aiBinding, config: effectiveAdapterConfig, allowUninstalledPersonal: !savedAgentId || testingSetup, allowUninstalledShared: (!savedAgentId || testingSetup) && await canInstallSharedAiConnectionForNewAgent(db, req, companyId, aiBinding), pluginWorkerManager: options.pluginWorkerManager }, async managed => {
+        const result = aiBinding ? await withManagedAiProbe(db, { companyId, agentId: req.body.agentId ?? "", responsibleUserId: responsibleUserForAiRequest(req), adapterType: type, binding: aiBinding, config: effectiveAdapterConfig, allowUninstalledPersonal: !savedAgentId || testingSetup, allowUninstalledShared: (!savedAgentId || testingSetup) && await canInstallSharedAiConnectionForNewAgent(db, req, companyId, aiBinding), enforcePluginUserEligibility: true, pluginWorkerManager: options.pluginWorkerManager }, async managed => {
           const managedAiCredentialHome = type === "paperclip_runner" && (asRecord(managed.config)?.provider === "codex"
             || (asRecord(managed.config)?.provider === "acpx" && asRecord(managed.config)?.acpxAgent === "antigravity")) && managed.home
             ? path.join(managed.home, "provider") : undefined;

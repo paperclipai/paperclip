@@ -16,6 +16,7 @@ import {
   agents,
 } from "@paperclipai/db";
 import {
+  AI_PROVIDER_RESTRICTED_REASON,
   createAiConnectionSchema,
   updateAiConnectionSettingsSchema,
   aiConnectionLoginIntentSchema,
@@ -287,7 +288,17 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       }),
       canManageAiConnections(db, req, companyId),
     ]);
-    const connections = accounts.map(account => ({
+    const restrictedPluginKeys = new Set(
+      listedPluginProviders
+        .filter((provider) => !provider.available && provider.reason === AI_PROVIDER_RESTRICTED_REASON)
+        .map((provider) => provider.pluginKey),
+    );
+    const visibleAccounts = restrictedPluginKeys.size === 0
+      ? accounts
+      : accounts.filter(
+          (account) => !(account.routing?.kind === "plugin" && account.routing.pluginKey && restrictedPluginKeys.has(account.routing.pluginKey)),
+        );
+    const connections = visibleAccounts.map(account => ({
       ...account,
       ...(personalDefaultCapability === undefined ? {} : {
         canSetDefault: personalDefaultCapability && account.ownership === "personal" && account.ownerUserId === currentUserId && !account.routing,
@@ -395,7 +406,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       const attemptStartedAt = new Date();
       let effectiveInput = input;
       if (input.routing?.kind === "plugin") {
-        const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!);
+        const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!, userId);
         if (input.routing.protocol !== resolved.descriptor.protocol) {
           throw unprocessable(`The ${resolved.descriptor.name} provider requires the ${resolved.descriptor.protocol} protocol.`);
         }

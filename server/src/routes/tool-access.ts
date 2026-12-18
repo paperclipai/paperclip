@@ -1147,7 +1147,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       loadPluginAppCatalog(db),
       describeConnectionCreateCapabilities(req, companyId),
       aiConnectionRouterService(db).catalog(),
-      aiProviderPlugins.catalog(),
+      aiProviderPlugins.catalog(req.actor.type === "board" ? req.actor.userId : req.actor.onBehalfOfUserId),
     ]);
     const vercelConnect = vercelConnectIntegrationStatus();
     const pluginApps = pluginCatalog.definitions.map(omitGalleryServerOnlyFields);
