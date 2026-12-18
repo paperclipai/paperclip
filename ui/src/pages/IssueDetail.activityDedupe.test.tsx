@@ -174,12 +174,17 @@ vi.mock("../context/DesignSandboxContext", () => ({
   useDesignSandbox: () => false,
 }));
 
+const uiMode = vi.hoisted(() => ({
+  streamlined: false,
+  classic: true,
+}));
+
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
-  useStreamlinedUiEnabled: () => ({ enabled: false, loaded: true }),
+  useStreamlinedUiEnabled: () => ({ enabled: uiMode.streamlined, loaded: true }),
 }));
 
 vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: true, loaded: true }),
+  useClassicTaskInterfaceEnabled: () => ({ enabled: uiMode.classic, loaded: true }),
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -247,6 +252,8 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
   let originalFetch: typeof globalThis.fetch;
 
   beforeEach(() => {
+    uiMode.streamlined = false;
+    uiMode.classic = true;
     resetIssueChatBootstrapsForTest();
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -335,6 +342,9 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
       }
       if (pathname.endsWith("/comments")) {
         return json([]);
+      }
+      if (pathname.includes("/email")) {
+        return json({ messages: [], publications: [] });
       }
       if (pathname.includes("/documents/")) {
         return json({ error: "Not found" }, 404);
@@ -464,7 +474,13 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     expect(fullActivityRequests()).toHaveLength(1);
     expect(descendantRequests()).toHaveLength(1);
     expect(siblingRequests()).toHaveLength(1);
-    expect(createdFromRequests().length).toBeLessThanOrEqual(1);
+    expect(createdFromRequests()).toHaveLength(0);
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.issues.activity(ISSUE_UUID) });
+    });
+    await flushUi(8);
+    expect(fullActivityRequests()).toHaveLength(2);
 
     const countsBeforeRemount = {
       activity: fullActivityRequests().length,
@@ -516,5 +532,67 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     expect(fullActivityRequests().length).toBeGreaterThan(countsBeforeRemount.activity);
     expect(descendantRequests().length).toBeGreaterThan(countsBeforeRemount.descendants);
     expect(siblingRequests().length).toBeGreaterThan(countsBeforeRemount.siblings);
+  });
+
+  it("caches created-from issue list across remounts and refreshes on WS invalidation", async () => {
+    uiMode.streamlined = true;
+    uiMode.classic = false;
+
+    const renderDetail = () => (
+      <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+        <Routes>
+          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+        </Routes>
+      </Providers>
+    );
+
+    await act(async () => {
+      root.render(renderDetail());
+    });
+    await flushUi(12);
+
+    const createdFromRequests = () =>
+      requests.filter((r) => r.includes(`createdFromIssueId=${ISSUE_UUID}`));
+
+    expect(createdFromRequests()).toHaveLength(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(renderDetail());
+    });
+    await flushUi(10);
+
+    expect(createdFromRequests()).toHaveLength(1);
+
+    await act(async () => {
+      handleLiveEvent(
+        client,
+        COMPANY_ID,
+        `/ACME/issues/${ISSUE_KEY}`,
+        {
+          id: 2,
+          companyId: COMPANY_ID,
+          type: "activity.logged",
+          createdAt: "2026-08-01T10:07:00.000Z",
+          payload: {
+            actorType: "user",
+            actorId: "user-2",
+            action: "issue.updated",
+            entityType: "issue",
+            entityId: ISSUE_UUID,
+            details: { identifier: ISSUE_KEY },
+          },
+        },
+        () => null,
+        { cooldownHits: new Map(), suppressUntil: 0, observedRunOutcomes: new Set() },
+        { userId: "user-1", agentId: null },
+      );
+    });
+    await flushUi(8);
+
+    expect(createdFromRequests()).toHaveLength(2);
   });
 });

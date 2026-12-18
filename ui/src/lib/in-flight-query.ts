@@ -83,6 +83,40 @@ export function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): P
   });
 }
 
+export function findFreshAliasQueryEntry<T>(
+  queryClient: QueryClient,
+  issueRef: string,
+  keyForRef: (ref: string) => readonly unknown[],
+  staleTimeMs: number,
+  now: number,
+  options?: {
+    extraAliases?: readonly (string | null | undefined)[];
+    getOriginUpdatedAt?: (data: T, dataUpdatedAt: number) => number;
+  },
+): { data: T; updatedAt: number } | undefined {
+  const targetKey = refKey(issueRef);
+  for (const alias of collectKnownBootstrapAliases(queryClient, issueRef, options?.extraAliases ?? [])) {
+    if (refKey(alias) === targetKey) continue;
+    const aliasKey = keyForRef(alias);
+    const state = queryClient.getQueryState<T>(aliasKey);
+    if (
+      state === undefined ||
+      state.data === undefined ||
+      state.isInvalidated ||
+      isRestoredSavedRead(queryClient, aliasKey)
+    ) {
+      continue;
+    }
+    const updatedAt = options?.getOriginUpdatedAt
+      ? options.getOriginUpdatedAt(state.data, state.dataUpdatedAt)
+      : state.dataUpdatedAt;
+    if (now - updatedAt < staleTimeMs) {
+      return { data: state.data, updatedAt };
+    }
+  }
+  return undefined;
+}
+
 export function findFreshAliasQueryData<T>(
   queryClient: QueryClient,
   issueRef: string,
@@ -90,20 +124,53 @@ export function findFreshAliasQueryData<T>(
   staleTimeMs: number,
   now: number,
 ): T | undefined {
-  const targetKey = refKey(issueRef);
-  for (const alias of collectKnownBootstrapAliases(queryClient, issueRef, [])) {
-    if (refKey(alias) === targetKey) continue;
-    const aliasKey = keyForRef(alias);
-    const state = queryClient.getQueryState<T>(aliasKey);
-    if (
-      state !== undefined &&
-      state.data !== undefined &&
-      !state.isInvalidated &&
-      !isRestoredSavedRead(queryClient, aliasKey) &&
-      now - state.dataUpdatedAt < staleTimeMs
-    ) {
-      return state.data;
+  return findFreshAliasQueryEntry<T>(queryClient, issueRef, keyForRef, staleTimeMs, now)?.data;
+}
+
+export async function fetchWithAliasInFlightDedupe<T>(
+  queryClient: QueryClient,
+  inFlightMap: Map<string, Promise<T>>,
+  issueRef: string,
+  loader: () => Promise<T>,
+  options?: {
+    signal?: AbortSignal;
+    extraAliases?: readonly (string | null | undefined)[];
+    skipJoin?: boolean;
+  },
+): Promise<T> {
+  const owner = captureQuerySessionOwner(queryClient);
+  const scope = queryOwnerScopeKey(queryClient);
+  const aliases = collectKnownBootstrapAliases(queryClient, issueRef, options?.extraAliases ?? []);
+  const aliasKeys = [...new Set(aliases.map((alias) => `${scope}:${refKey(alias)}`))];
+
+  if (!options?.skipJoin) {
+    for (const aliasKey of aliasKeys) {
+      const existing = inFlightMap.get(aliasKey);
+      if (existing) {
+        try {
+          const shared = await awaitWithSignal(existing, options?.signal);
+          if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
+          return shared;
+        } catch (error) {
+          if (options?.signal?.aborted || !isAbortError(error) || !isQueryOwnerCurrent(queryClient, owner)) {
+            throw error;
+          }
+        }
+        break;
+      }
     }
   }
-  return undefined;
+
+  if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
+  const rawRequest = loader().finally(() => {
+    for (const aliasKey of aliasKeys) {
+      if (inFlightMap.get(aliasKey) === rawRequest) inFlightMap.delete(aliasKey);
+    }
+  });
+  for (const aliasKey of aliasKeys) {
+    inFlightMap.set(aliasKey, rawRequest);
+  }
+  const result = await rawRequest;
+  if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
+  return result;
 }

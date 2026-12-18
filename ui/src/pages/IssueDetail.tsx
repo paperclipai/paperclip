@@ -3040,10 +3040,9 @@ function IssueDetailActivityTab({
   externalReferences,
 }: IssueDetailActivityTabProps) {
   const queryClient = useQueryClient();
-  const activityQueryRef = queryIssueId ?? issueId;
   const { data: activity, isLoading: activityLoading } = useQuery({
-    ...getIssueActivityQueryOptions(queryClient, activityQueryRef),
-    placeholderData: keepPreviousDataForSameQueryTail<ActivityEvent[]>(activityQueryRef),
+    ...getIssueActivityQueryOptions(queryClient, issueId, queryIssueId),
+    placeholderData: keepPreviousDataForSameQueryTail<ActivityEvent[]>(issueId),
   });
   const { data: linkedRuns, isLoading: linkedRunsLoading } = useQuery({
     queryKey: queryKeys.issues.runs(issueId),
