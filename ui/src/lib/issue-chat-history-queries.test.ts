@@ -213,4 +213,45 @@ describe("issue-chat-history-queries", () => {
     expect(activityApi.recentRunsForIssue).toHaveBeenCalledTimes(1);
     expect(activityApi.runsByIdsForIssue).not.toHaveBeenCalled();
   });
+
+  it("coalesces concurrent raw recent-run reads across aliases while preserving each caller's watched-run reconciliation", async () => {
+    const issueId = "issue-overlap-1";
+    const identifier = "TSK-505";
+    queryClient.setQueryData([...queryKeys.issues.detail(issueId), "core"], {
+      id: issueId,
+      identifier,
+    });
+    const watchedRunning = makeRun("run-1", "running");
+    const newerRun = makeRun("run-4", "succeeded");
+    const olderRecent = makeRun("run-3", "succeeded");
+    queryClient.setQueryData(
+      recentIssueRunWindowQueryKey(identifier),
+      { runs: [watchedRunning], hasEarlierRuns: false },
+      { updatedAt: 1 },
+    );
+
+    let resolveRecent!: (value: RunForIssue[]) => void;
+    vi.mocked(activityApi.recentRunsForIssue).mockImplementation(
+      () => new Promise((resolve) => {
+        resolveRecent = resolve;
+      }),
+    );
+    vi.mocked(activityApi.runsByIdsForIssue).mockResolvedValueOnce([
+      newerRun,
+      olderRecent,
+      makeRun("run-1", "succeeded"),
+    ]);
+
+    const coldUuidPromise = fetchRecentIssueRunWindow(queryClient, issueId, { conversationMode: true });
+    const identRefreshPromise = fetchRecentIssueRunWindow(queryClient, identifier, { conversationMode: true });
+
+    resolveRecent([newerRun, olderRecent]);
+    const [coldWindow, refreshedWindow] = await Promise.all([coldUuidPromise, identRefreshPromise]);
+
+    expect(activityApi.recentRunsForIssue).toHaveBeenCalledTimes(1);
+    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith(identifier, ["run-1", "run-4", "run-3"]);
+    expect(coldWindow.runs.map((run) => run.runId)).toEqual(["run-4"]);
+    expect(refreshedWindow.runs.map((run) => run.runId)).toEqual(["run-1", "run-4"]);
+    expect(refreshedWindow.runs.find((run) => run.runId === "run-1")?.status).toBe("succeeded");
+  });
 });

@@ -1,9 +1,10 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { issuesApi } from "@/api/issues";
 import { activityApi } from "@/api/activity";
 import { heartbeatsApi } from "@/api/heartbeats";
+import { getIssueRecentCommentsQueryOptions } from "./issue-comment-window-query";
 import {
   issueCommentInputFactsQueryKey,
   recentIssueActivityQueryKey,
@@ -467,16 +468,29 @@ describe("task navigation prefetch", () => {
         expect(coreQuery?.state.fetchStatus).toBe("fetching");
         expect(commentsQuery?.state.fetchStatus).toBe("fetching");
 
-        const coreUnsub = client.getQueryCache().subscribe(() => undefined);
-        coreUnsub();
+        const coreObserver = new QueryObserver(client, getIssueCoreQueryOptions(client, issue.identifier!));
+        const commentsObserver = new QueryObserver(client, getIssueRecentCommentsQueryOptions(client, issue.identifier!));
+        const unsubscribeCore = coreObserver.subscribe(() => undefined);
+        const unsubscribeComments = commentsObserver.subscribe(() => undefined);
+        unsubscribeCore();
+        unsubscribeComments();
 
         expect(coreSignal?.aborted).toBe(false);
         expect(commentsSignal?.aborted).toBe(false);
 
+        const destinationCore = client.fetchQuery(getIssueCoreQueryOptions(client, issue.identifier!));
+        const destinationComments = client.fetchQuery(getIssueRecentCommentsQueryOptions(client, issue.identifier!));
+
         resolveCore(issue);
         resolveComments(recent);
-        await prefetchPromise;
+        const [resolvedCore, resolvedComments] = await Promise.all([
+          destinationCore,
+          destinationComments,
+          prefetchPromise,
+        ]);
 
+        expect(resolvedCore).toEqual(issue);
+        expect(resolvedComments).toEqual(recent);
         expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
         expect(issuesApi.recentComments).toHaveBeenCalledTimes(1);
         expect(client.getQueryData([...queryKeys.issues.detail(issue.id), "core"])).toEqual(issue);
@@ -488,6 +502,48 @@ describe("task navigation prefetch", () => {
         });
         expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
         expect(issuesApi.recentComments).toHaveBeenCalledTimes(1);
+      } finally {
+        client.clear();
+      }
+    });
+
+    it("preserves an existing expanded recent-comments window when another alias holds a fresher smaller window", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = createIssue({ id: "issue-expanded-1", identifier: "TSK-55" });
+      const comment = (id: string, createdAt: string) => ({ id, issueId: issue.id, body: id, createdAt });
+      const expandedWindow = {
+        comments: [
+          comment("c-1", "2026-04-01T10:00:00.000Z"),
+          comment("c-2", "2026-04-01T10:01:00.000Z"),
+          comment("c-3", "2026-04-01T10:02:00.000Z"),
+        ],
+        oldestCommentId: "c-1",
+        latestCommentId: "c-3",
+        hasMore: true,
+      };
+      const smallerWindow = {
+        comments: [comment("c-3", "2026-04-01T10:02:00.000Z")],
+        oldestCommentId: "c-3",
+        latestCommentId: "c-3",
+        hasMore: true,
+      };
+      const identRecentKey = [...queryKeys.issues.comments(issue.identifier!), "recent"] as const;
+      const idRecentKey = [...queryKeys.issues.comments(issue.id), "recent"] as const;
+      client.setQueryData(identRecentKey, expandedWindow, { updatedAt: 1 });
+      client.setQueryData(idRecentKey, smallerWindow, { updatedAt: Date.now() });
+      vi.mocked(issuesApi.getCore).mockResolvedValue(issue);
+      vi.mocked(issuesApi.recentComments).mockResolvedValue(smallerWindow as never);
+
+      try {
+        await prefetchIssueDetailForNavigation(client, issue.identifier!, {
+          issue: { ...issue, listProjection: "rows" } as Issue,
+          history: false,
+        });
+
+        expect(issuesApi.recentComments).toHaveBeenCalledTimes(1);
+        const updated = client.getQueryData<typeof expandedWindow>(identRecentKey);
+        expect(updated?.comments.map((item) => item.id)).toEqual(["c-1", "c-2", "c-3"]);
       } finally {
         client.clear();
       }

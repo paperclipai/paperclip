@@ -16,13 +16,13 @@ import { queryKeys } from "@/lib/queryKeys";
 
 const MAX_OMITTED_RECENT_RUNS = 4;
 
-const inFlightRecentRunWindows = new WeakMap<QueryClient, Map<string, Promise<RecentIssueRunWindow>>>();
+const inFlightRecentRuns = new WeakMap<QueryClient, Map<string, Promise<RunForIssue[]>>>();
 
-function getInFlightRecentRunWindowMap(queryClient: QueryClient) {
-  let map = inFlightRecentRunWindows.get(queryClient);
+function getInFlightRecentRunsMap(queryClient: QueryClient) {
+  let map = inFlightRecentRuns.get(queryClient);
   if (!map) {
     map = new Map();
-    inFlightRecentRunWindows.set(queryClient, map);
+    inFlightRecentRuns.set(queryClient, map);
   }
   return map;
 }
@@ -237,13 +237,15 @@ export async function fetchRecentIssueRunWindow(
   }
   const aliases = collectKnownBootstrapAliases(queryClient, issueRef, []);
   const aliasKeys = [...new Set(aliases.map(refKey))];
-  const inFlightMap = getInFlightRecentRunWindowMap(queryClient);
+  const inFlightMap = getInFlightRecentRunsMap(queryClient);
+  const requestOptions = options.signal ? { signal: options.signal } : undefined;
+  let sharedRecent: RunForIssue[] | undefined;
   if (!state?.isInvalidated) {
     for (const aliasKey of aliasKeys) {
       const existing = inFlightMap.get(aliasKey);
       if (existing) {
         try {
-          return await awaitWithSignal(existing, options.signal);
+          sharedRecent = await awaitWithSignal(existing, options.signal);
         } catch (error) {
           if (options.signal?.aborted || !isAbortError(error)) throw error;
         }
@@ -251,55 +253,58 @@ export async function fetchRecentIssueRunWindow(
       }
     }
   }
-  const requestOptions = options.signal ? { signal: options.signal } : undefined;
-  const request = (async () => {
-    let recent = previousWindow
-      ? await (requestOptions ? activityApi.recentRunsForIssue(issueRef, requestOptions) : activityApi.recentRunsForIssue(issueRef))
-      : await readFromIssueChatBootstrap(
-          queryClient,
-          key,
-          issueRef,
-          (item) => item.recentRuns,
-          (readOptions) =>
-            requestOptions && readOptions
-              ? activityApi.recentRunsForIssue(issueRef, readOptions)
-              : activityApi.recentRunsForIssue(issueRef),
-          requestOptions,
-        );
-    let previous = previousWindow?.runs ?? [];
-    let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
-    const previousKnown = [...previous, ...previousOmitted];
-    let reconciledFullHistory = false;
-    if (previousKnown.some((run) =>
-      (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
-    )) {
-      const reconciledIds = [...new Set([...previousKnown.map(run => run.runId), ...recent.map(run => run.runId)])];
-      recent = options.conversationMode
-        ? await (requestOptions
-            ? activityApi.runsByIdsForIssue(issueRef, reconciledIds, requestOptions)
-            : activityApi.runsByIdsForIssue(issueRef, reconciledIds))
-        : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
-      reconciledFullHistory = true;
-      const existingRunIds = new Set(recent.map((run) => run.runId));
-      previous = previous.filter((run) => existingRunIds.has(run.runId));
-      previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));
-    }
-    return buildRecentIssueRunWindow(
-      recent,
-      previous,
-      reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true,
-      reconciledFullHistory ? null : previousWindow?.earlierRun,
-      previousOmitted,
-    );
-  })().finally(() => {
+  let recent: RunForIssue[];
+  if (sharedRecent !== undefined) {
+    recent = sharedRecent;
+  } else {
+    const rawRequest = (async () =>
+      previousWindow
+        ? await (requestOptions ? activityApi.recentRunsForIssue(issueRef, requestOptions) : activityApi.recentRunsForIssue(issueRef))
+        : await readFromIssueChatBootstrap(
+            queryClient,
+            key,
+            issueRef,
+            (item) => item.recentRuns,
+            (readOptions) =>
+              requestOptions && readOptions
+                ? activityApi.recentRunsForIssue(issueRef, readOptions)
+                : activityApi.recentRunsForIssue(issueRef),
+            requestOptions,
+          ))().finally(() => {
+      for (const aliasKey of aliasKeys) {
+        if (inFlightMap.get(aliasKey) === rawRequest) inFlightMap.delete(aliasKey);
+      }
+    });
     for (const aliasKey of aliasKeys) {
-      if (inFlightMap.get(aliasKey) === request) inFlightMap.delete(aliasKey);
+      inFlightMap.set(aliasKey, rawRequest);
     }
-  });
-  for (const aliasKey of aliasKeys) {
-    inFlightMap.set(aliasKey, request);
+    recent = await rawRequest;
   }
-  return request;
+  let previous = previousWindow?.runs ?? [];
+  let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
+  const previousKnown = [...previous, ...previousOmitted];
+  let reconciledFullHistory = false;
+  if (previousKnown.some((run) =>
+    (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
+  )) {
+    const reconciledIds = [...new Set([...previousKnown.map(run => run.runId), ...recent.map(run => run.runId)])];
+    recent = options.conversationMode
+      ? await (requestOptions
+          ? activityApi.runsByIdsForIssue(issueRef, reconciledIds, requestOptions)
+          : activityApi.runsByIdsForIssue(issueRef, reconciledIds))
+      : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
+    reconciledFullHistory = true;
+    const existingRunIds = new Set(recent.map((run) => run.runId));
+    previous = previous.filter((run) => existingRunIds.has(run.runId));
+    previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));
+  }
+  return buildRecentIssueRunWindow(
+    recent,
+    previous,
+    reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true,
+    reconciledFullHistory ? null : previousWindow?.earlierRun,
+    previousOmitted,
+  );
 }
 
 /**

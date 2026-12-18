@@ -519,7 +519,11 @@ export function prefetchIssueDetailForNavigation(
   const now = Date.now();
   const aliases = collectIssueRefs(issueRef, options?.issue);
   const targetCoreKey = [...queryKeys.issues.detail(issueRef), "core"] as const;
-  if (!isFreshCachedQuery(queryClient, targetCoreKey, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS, now)) {
+  const targetCoreState = queryClient.getQueryState<Issue>(targetCoreKey);
+  if (
+    !targetCoreState?.isInvalidated &&
+    (targetCoreState?.data === undefined || isRestoredSavedRead(queryClient, targetCoreKey))
+  ) {
     for (const alias of aliases) {
       if (refKey(alias) === refKey(issueRef)) continue;
       const aliasCoreKey = [...queryKeys.issues.detail(alias), "core"] as const;
@@ -533,7 +537,11 @@ export function prefetchIssueDetailForNavigation(
     }
   }
   const targetRecentKey = [...queryKeys.issues.comments(issueRef), "recent"] as const;
-  if (!isFreshCachedQuery(queryClient, targetRecentKey, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS, now)) {
+  const targetRecentState = queryClient.getQueryState(targetRecentKey);
+  if (
+    !targetRecentState?.isInvalidated &&
+    (targetRecentState?.data === undefined || isRestoredSavedRead(queryClient, targetRecentKey))
+  ) {
     for (const alias of aliases) {
       if (refKey(alias) === refKey(issueRef)) continue;
       const aliasRecentKey = [...queryKeys.issues.comments(alias), "recent"] as const;
@@ -563,7 +571,11 @@ export function prefetchIssueDetailForNavigation(
           for (const alias of getIssueDetailCacheRefs(options.issue)) {
             if (refKey(alias) === refKey(issueRef)) continue;
             const aliasKey = [...queryKeys.issues.comments(alias), "recent"] as const;
-            if (queryClient.getQueryData(aliasKey) === undefined || isRestoredSavedRead(queryClient, aliasKey)) {
+            const aliasState = queryClient.getQueryState(aliasKey);
+            if (
+              !aliasState?.isInvalidated &&
+              (aliasState?.data === undefined || isRestoredSavedRead(queryClient, aliasKey))
+            ) {
               queryClient.setQueryData(aliasKey, result, { updatedAt: requestedAt });
             }
           }
