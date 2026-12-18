@@ -15,6 +15,7 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { recordUnsavedFilesBeforeStart } from "../../../services/native-runtime/unsaved-workspace-files.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
@@ -1348,6 +1349,7 @@ export function createPostgresRunDispatchAdapter(
         } };
       }
     }
+    await recordUnsavedFilesBeforeStart(tx, { companyId: run.companyId, issueId, startingRunId: run.id }, now);
     // A native run's own scheduled resume is not a hold against that run: the
     // same-run attempt is how its saved state (e.g. a governed wait) settles.
     const [recovery, facts] = await Promise.all([

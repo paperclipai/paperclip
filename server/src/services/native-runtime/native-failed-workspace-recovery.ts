@@ -40,7 +40,7 @@ async function cancelledWorkspaceSource(db: Db, run: Pick<typeof heartbeatRuns.$
   return null;
 }
 
-function workspaceRecoveryReference(profile: Record<string, unknown> | null | undefined) {
+export function workspaceRecoveryReference(profile: Record<string, unknown> | null | undefined) {
   const remote = remoteWorkspaceRunReferenceSchema.safeParse(profile?.remoteWorkspace);
   return readNativeWorkspaceSyncReference(profile?.nativeWorkspaceSync) ?? (remote.success ? remote.data : null);
 }
@@ -158,7 +158,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
         workspaceId: currentReference.workspaceId, runId: run.id })) return;
     // A stopped reusable sandbox is retained only with its exact stop receipt
     // while the workspace is still bound to this writer. Otherwise record nothing.
-    if (!exhaustedAcceptedCopyback && source.status !== "active" && reusableLeasePolicies.includes(source.leasePolicy) && (!hasConfirmedSandboxStopAndRetain(source)
+    if (!exhaustedAcceptedCopyback && source.status !== "active" && reusableLeasePolicies.includes(source.leasePolicy) && (source.status !== "pending_cleanup" && !hasConfirmedSandboxStopAndRetain(source)
       || !await preparedRemoteWorkspaceSource(tx as unknown as Db, source))) return;
     // Ownership settlement still applies to workspace-less external sessions.
     // Their Runner descriptor is not evidence that user files need exporting.
@@ -195,6 +195,17 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     });
     return retained;
   });
+}
+
+export async function preserveNativeFailedWorkspaceWithRetry(...args: Parameters<typeof preserveNativeFailedWorkspace>) {
+  for (const pause of [250, 1_000]) {
+    try { return await preserveNativeFailedWorkspace(...args); }
+    catch (error) {
+      if (error instanceof NativeWorkspaceFinalizationBusyError) throw error;
+      await new Promise(resolve => setTimeout(resolve, pause));
+    }
+  }
+  return preserveNativeFailedWorkspace(...args);
 }
 
 export async function preserveOrphanedNativeWorkspace(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,

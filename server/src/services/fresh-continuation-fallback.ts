@@ -27,6 +27,8 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { recordUnsavedWorkspaceFiles } from "./native-runtime/unsaved-workspace-files.js";
+import { RETRY_WAITS_FOR_FILES_KEY } from "./workspace-restore-recovery-state.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
@@ -117,7 +119,7 @@ export type FreshContinuationResult =
   | { kind: "already_continued"; recoveryActionId: string }
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
-  | { kind: "person_owned"; reason: string }
+  | { kind: "person_owned"; reason: string; retryAt?: Date }
   | { kind: "backoff"; retryAt: Date }
   | { kind: "exact_recovery_pending"; reason: string; retryAt: Date; progressAt?: number; savedWorkSignature?: string }
   | { kind: "not_applicable"; reason: string };
@@ -503,6 +505,21 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
 
+  const unsaved = await recordUnsavedWorkspaceFiles(tx, run, issue.id, now);
+  if (unsaved.kind === "recorded") {
+    const saving: FreshContinuationResult = { kind: "exact_recovery_pending", reason: "saved_work_recovery_running",
+      retryAt: new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS) };
+    await recordFreshContinuationCheck(tx, { companyId, actionId: unsaved.recoveryActionId }, saving, now);
+    return saving;
+  }
+  if (unsaved.kind !== "none") {
+    const held: FreshContinuationResult = unsaved.kind === "waiting"
+      ? { kind: "exact_recovery_pending", reason: "saving_latest_files", retryAt: unsaved.retryAt }
+      : { kind: "person_owned", reason: "latest_files_not_saved", retryAt: unsaved.retryAt };
+    await recordFreshContinuationCheck(tx, { companyId, actionId: unsaved.recoveryActionId }, held, now);
+    return held;
+  }
+
   // Exact recovery that is still under way keeps its chance, for a bounded
   // number of checks; each owner below also bounds itself.
   const recheck = new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS);
@@ -608,8 +625,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Only a workspace binding mismatch forces a fresh isolated workspace; other
   // non-retryable operator/provider errors (e.g. credential_unavailable,
   // unsupported_operation) preserve the usable task workspace.
+  const waitedFilesRestored = holds.some(hold => hold.evidence[RETRY_WAITS_FOR_FILES_KEY] === true
+    && readSystemRecovery(hold.evidence)?.state === "complete");
   const isolation: FreshContinuationIsolation = fenced || remoteSource ? "remote_epoch"
-    : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
+    : writer === "ended" && !pastBound() && (!refused || waitedFilesRestored) && !workspaceBindingInvalidated
       ? "writer_ended"
       : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
@@ -792,7 +811,8 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   result: FreshContinuationResult, now = new Date()) {
   if (result.kind === "continued" || result.kind === "already_continued") return;
   const nextCheckAt = result.kind === "backoff" || result.kind === "exact_recovery_pending" ? result.retryAt.getTime()
-    : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS : null;
+    : result.kind === "person_owned" && result.retryAt ? result.retryAt.getTime()
+      : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS : null;
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
   const prior = object(row?.evidence[FRESH_CONTINUATION_CHECK_KEY]);

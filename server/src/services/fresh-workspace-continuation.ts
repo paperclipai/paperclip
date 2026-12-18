@@ -6,6 +6,7 @@ import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatR
 import { verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 import { persistActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
+import { RETRY_WAITS_FOR_FILES_KEY } from "./workspace-restore-recovery-state.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { z } from "zod";
@@ -201,6 +202,7 @@ export async function canSelectFreshWorkspace(input: {
   const requestId = input.taskRetryRequestId ?? input.queuedRequestId;
   if (!requestId || !system || system.sourceRunId !== input.sourceRunId || system.freshAttemptRunId) return null;
   if (system.providerCooldownAt !== null && system.providerCooldownAt > Date.now()) return null;
+  if (input.evidence[RETRY_WAITS_FOR_FILES_KEY] === true && !["complete", "exhausted"].includes(system.state)) return null;
   const [wake] = await input.db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, requestId),
     eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),

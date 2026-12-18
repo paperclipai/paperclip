@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { adoptSystemRecovery } from "./system-recovery.js";
 import { terminalWorkspaceRunStates, workspaceExportCauses } from "./workspace-recovery-source.js";
@@ -46,7 +46,9 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
       sql`(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
         or ${inArray(issueRecoveryActions.cause, [...workspaceExportCauses,
-          "legacy_execution_requires_reconciliation", "native_continuation_requires_reconciliation"])})`)).limit(1);
+          "legacy_execution_requires_reconciliation", "native_continuation_requires_reconciliation"])})`))
+      .orderBy(desc(sql`coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') = 'paperclip.workspace-restore-recovery.v1'`),
+        asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).limit(1);
     const [active] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
