@@ -222,6 +222,17 @@ describe("isClaudeTransientUpstreamError", () => {
     );
   });
 
+  it("classifies the 5-hour quota inside the ACP bridge failure envelope", () => {
+    const now = new Date("2026-12-12T22:00:00.000Z");
+    const errorMessage =
+      "ACP agent reported a terminal limit failure.\nYou've hit your 5-hour limit · resets 6:40pm (America/New_York)";
+
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+    expect(extractClaudeRetryNotBefore({ errorMessage }, now)?.toISOString()).toBe(
+      "2026-12-12T23:40:00.000Z",
+    );
+  });
+
   it("classifies Anthropic API rate_limit_error and overloaded_error as transient", () => {
     expect(
       isClaudeTransientUpstreamError({
