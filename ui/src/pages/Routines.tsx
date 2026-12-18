@@ -257,12 +257,15 @@ export function Routines() {
     queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list"],
     queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const searchRoutinesQuery = useQuery({
     queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list", "search", debouncedQuery],
     queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: debouncedQuery }),
     enabled: !!selectedCompanyId && debouncedQuery.length > 0,
-    staleTime: 15_000,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const searchRoutinesView = useQueryView(searchRoutinesQuery);
   const { data: routines, isLoading } = routinesQuery;
@@ -300,6 +303,7 @@ export function Routines() {
     queryFn: ({ signal }) => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }, { signal }),
     enabled: !!selectedCompanyId && !streamlinedUiEnabled && activeTab === "runs",
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const { data: routineExecutionIssues, isLoading: recentRunsLoading } = recentRunsQuery;
   const recentRunsView = useQueryView(recentRunsQuery);
@@ -334,6 +338,8 @@ export function Routines() {
     queryKey: liveRunsQueryKey,
     queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
     enabled: sharedLiveRuns.enabled,
+    staleTime: 15_000,
+    refetchOnWindowFocus: false,
     refetchInterval: sharedLiveRuns.refetchInterval,
   });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
