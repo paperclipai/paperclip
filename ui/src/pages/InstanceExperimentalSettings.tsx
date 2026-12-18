@@ -14,6 +14,7 @@ import { experimentalSettingKey } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -143,8 +144,14 @@ export function InstanceExperimentalSettings() {
   const experimentalQuery = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
+    staleTime: 30_000,
   });
   const experimentalView = useQueryView(experimentalQuery);
+  const isWaitingForExperimental =
+    experimentalQuery.isLoading ||
+    experimentalView.kind === "loading" ||
+    experimentalView.kind === "reconnecting";
+  usePageContentReady(!isWaitingForExperimental);
 
   const toggleMutation = useMutation<
     InstanceExperimentalSettingsWithManaged,
@@ -186,7 +193,7 @@ export function InstanceExperimentalSettings() {
     },
   });
 
-  if (experimentalQuery.isLoading || experimentalView.kind === "reconnecting") {
+  if (isWaitingForExperimental) {
     return (
       <div className="max-w-6xl space-y-6">
         <UiRefreshSetting key="ui-refresh" />

@@ -6,6 +6,7 @@ import { authApi } from "@/api/auth";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { assetsApi } from "@/api/assets";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -37,8 +38,14 @@ export function ProfileSettings() {
   const sessionQuery = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
+    staleTime: 30_000,
   });
   const sessionView = useQueryView(sessionQuery);
+  const isWaitingForSession =
+    sessionQuery.isLoading ||
+    sessionView.kind === "loading" ||
+    sessionView.kind === "reconnecting";
+  usePageContentReady(!isWaitingForSession);
   const name = nameDraft ?? sessionQuery.data?.user.name ?? "";
   const image = imageDraft ?? sessionQuery.data?.user.image ?? "";
 
@@ -129,7 +136,7 @@ export function ProfileSettings() {
     },
   });
 
-  if (sessionQuery.isLoading || sessionView.kind === "reconnecting") {
+  if (isWaitingForSession) {
     return <div className="text-sm text-muted-foreground">Loading profile...</div>;
   }
 

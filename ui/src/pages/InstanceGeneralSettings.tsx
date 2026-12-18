@@ -19,6 +19,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -40,12 +41,23 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const generalQuery = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
+    staleTime: 30_000,
   });
   const generalView = useQueryView(generalQuery);
   const healthQuery = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
+    staleTime: 30_000,
   });
+  const healthView = useQueryView(healthQuery);
+  const isWaitingForSettings =
+    generalQuery.isLoading ||
+    generalView.kind === "loading" ||
+    generalView.kind === "reconnecting" ||
+    healthQuery.isLoading ||
+    healthView.kind === "loading" ||
+    healthView.kind === "reconnecting";
+  usePageContentReady(!isWaitingForSettings, null, { enabled: !embedded });
 
   const updateGeneralMutation = useMutation({
     mutationFn: instanceSettingsApi.updateGeneral,
@@ -63,7 +75,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     },
   });
 
-  if (generalQuery.isLoading || generalView.kind === "reconnecting" || healthQuery.isLoading) {
+  if (isWaitingForSettings) {
     return <div className="text-sm text-muted-foreground">Loading general settings...</div>;
   }
 

@@ -14,6 +14,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
 import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
@@ -46,7 +47,8 @@ export function CompanySettings() {
     companies,
     selectedCompany,
     selectedCompanyId,
-    setSelectedCompanyId
+    setSelectedCompanyId,
+    loading: companiesLoading = false,
   } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
@@ -169,6 +171,14 @@ export function CompanySettings() {
   }
 
   const membersView = useQueryView(membersQuery);
+  const pageReady =
+    !companiesLoading &&
+    (!selectedCompanyId ||
+      !selectedCompany ||
+      (!membersQuery.isLoading &&
+        membersView.kind !== "loading" &&
+        membersView.kind !== "reconnecting"));
+  usePageContentReady(pageReady);
   const memberOptions = (membersQuery.data?.members ?? [])
     .filter((member) => member.user?.id)
     .map((member) => (
