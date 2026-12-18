@@ -919,15 +919,33 @@ fs.mkdirSync = function (p, ...rest) {
     expect((diskFullError as Error).message).toContain("no space left on device");
   });
 
-  it("skips redundant install -d -m 0700 on codex-home after clearRemoteCodexSkills already validated it", async () => {
+  it("skips redundant install -d -m 0700 on codex-home after clearRemoteCodexSkills already validated it and tightens loose permissions to 0700", async () => {
     const f = await filesystemFixture();
     f.input.runner.allowConcurrentSyncOperations = true;
+    const remoteCodexHome = f.input.persistenceDirectories[0]!.targetPath!;
+    mkdirSync(remoteCodexHome, { recursive: true, mode: 0o755 });
+    chmodSync(remoteCodexHome, 0o755);
     const executeSpy = vi.spyOn(f.input.runner, "execute");
     await stageRemoteLaunchAssets(f.input);
     const installDirCalls = executeSpy.mock.calls.filter(
       ([req]) => req.command === "sh" && req.args?.some(arg => arg.includes("install -d -m 0700")),
     );
     expect(installDirCalls).toHaveLength(0);
+    expect(lstatSync(remoteCodexHome).mode & 0o777).toBe(0o700);
+  });
+
+  it("keeps recovery staging strictly sequential (config.toml before auth.json) even when allowConcurrentSyncOperations is true", async () => {
+    const f = await filesystemFixture();
+    f.input.scope = "recovery";
+    f.input.runner.allowConcurrentSyncOperations = true;
+    const configFailure = new Error("config_stage_failed");
+    const stagedFiles: string[] = [];
+    f.input.stageFile = vi.fn(async (asset) => {
+      stagedFiles.push(asset.targetPath);
+      if (asset.targetPath.endsWith("/config.toml")) throw configFailure;
+    });
+    await expect(stageRemoteLaunchAssets(f.input)).rejects.toBe(configFailure);
+    expect(stagedFiles).toEqual([join(f.input.persistenceDirectories[0]!.targetPath!, "config.toml")]);
   });
 
   it("stages auth.json and config.toml concurrently when allowConcurrentSyncOperations is true", async () => {

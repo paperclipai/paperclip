@@ -235,44 +235,50 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               () => input.prepareRemote!(requiredMode),
             );
           } else if (overlapListenWs) {
-            const [checkpointResult, artifactResult, ingressResult] = await Promise.allSettled([
-              registerCheckpoint(),
-              measureNativeRunnerSpan(
+            const prepareAndAcquireIngress = async (): Promise<PaperclipRunnerTransport> => {
+              await measureNativeRunnerSpan(
                 effectiveTrace,
                 "runner.artifact.prepare",
                 () => input.prepareRemote!(requiredMode),
-              ),
-              measureNativeRunnerSpan(
-                effectiveTrace,
-                "runner.ingress.acquire",
-                () =>
-                  resolvePaperclipRunnerTransport({
-                    target: input.target,
-                    runId: effectiveRunId,
-                    localConnectUrl: "ws://127.0.0.1/unused",
-                    runnerPublicUrl: input.runnerPublicUrl,
-                    runnerCaBundlePath: input.runnerCaBundlePath,
-                    runnerIngressAuthorized: true,
-                    acquireSshRunnerIngress: input.acquireSshRunnerIngress ?? acquireSshRunnerIngress,
-                  }),
-              ),
-            ]);
-            if (checkpointResult.status === "rejected" || artifactResult.status === "rejected") {
-              if (
-                ingressResult.status === "fulfilled" &&
-                (ingressResult.value.mode === "provider_ingress" || ingressResult.value.mode === "ssh_tunnel")
-              ) {
-                await ingressResult.value.ingress.close().catch(() => undefined);
+              );
+              try {
+                return await measureNativeRunnerSpan(
+                  effectiveTrace,
+                  "runner.ingress.acquire",
+                  () =>
+                    resolvePaperclipRunnerTransport({
+                      target: input.target,
+                      runId: effectiveRunId,
+                      localConnectUrl: "ws://127.0.0.1/unused",
+                      runnerPublicUrl: input.runnerPublicUrl,
+                      runnerCaBundlePath: input.runnerCaBundlePath,
+                      runnerIngressAuthorized: true,
+                      acquireSshRunnerIngress: input.acquireSshRunnerIngress ?? acquireSshRunnerIngress,
+                    }),
+                );
+              } catch (error) {
+                const failure = readEnvironmentRunnerIngressFailure(error);
+                if (failure) throw new NativeRunnerIngressAcquisitionError(failure);
+                throw error;
               }
-              if (checkpointResult.status === "rejected") throw checkpointResult.reason;
-              if (artifactResult.status === "rejected") throw artifactResult.reason;
+            };
+            const [checkpointResult, transportResult] = await Promise.allSettled([
+              registerCheckpoint(),
+              prepareAndAcquireIngress(),
+            ]);
+            if (checkpointResult.status === "rejected") {
+              if (
+                transportResult.status === "fulfilled" &&
+                (transportResult.value.mode === "provider_ingress" || transportResult.value.mode === "ssh_tunnel")
+              ) {
+                await transportResult.value.ingress.close().catch(() => undefined);
+              }
+              throw checkpointResult.reason;
             }
-            if (ingressResult.status === "rejected") {
-              const failure = readEnvironmentRunnerIngressFailure(ingressResult.reason);
-              if (failure) throw new NativeRunnerIngressAcquisitionError(failure);
-              throw ingressResult.reason;
+            if (transportResult.status === "rejected") {
+              throw transportResult.reason;
             }
-            transport = ingressResult.value;
+            transport = transportResult.value;
           } else {
             await measureNativeRunnerSpan(
               effectiveTrace,

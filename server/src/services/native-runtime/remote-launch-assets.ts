@@ -311,6 +311,7 @@ for (const segment of relative.split(path.sep)) {
   const stat = fs.lstatSync(current);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error("unsafe_codex_home");
 }
+fs.chmodSync(current, 0o700);
 for (const name of ["auth.json", "config.toml"]) {
   const file = fs.lstatSync(path.join(current, name), { throwIfNoEntry: false });
   if (file && (!file.isFile() || file.isSymbolicLink() || file.nlink > 1)) throw Error("unsafe_codex_launch_file");
@@ -554,7 +555,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
           filesToStage.push({ sourcePath, targetPath: posix.join(directory.targetPath, name), mode: 0o600 });
         }
       }
-      if (allowConcurrent && filesToStage.length > 1) {
+      if (allowConcurrent && input.scope !== "recovery" && filesToStage.length > 1) {
         const outcomes = await Promise.allSettled(filesToStage.map(asset => input.stageFile(asset)));
         for (const outcome of outcomes) {
           if (outcome.status === "rejected") throw outcome.reason;
