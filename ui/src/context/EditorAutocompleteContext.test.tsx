@@ -13,7 +13,16 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../api/client", () => ({ api: { get: mocks.apiGet } }));
-vi.mock("../api/companySkills", () => ({ companySkillsApi: { list: mocks.listSkills } }));
+vi.mock("../api/companySkills", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/companySkills")>();
+  return {
+    ...actual,
+    companySkillsApi: {
+      ...actual.companySkillsApi,
+      list: mocks.listSkills,
+    },
+  };
+});
 vi.mock("../api/routines", () => ({
   routinesApi: {
     list: mocks.listRoutines,

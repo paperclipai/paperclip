@@ -14,13 +14,18 @@ const api = vi.hoisted(() => ({
   installCatalog: vi.fn(),
 }));
 vi.mock("@/api/mcpSkills", () => ({ mcpSkillsApi: { list: api.published } }));
-vi.mock("@/api/companySkills", () => ({
-  companySkillsApi: {
-    catalogList: api.catalog,
-    list: api.installedFull,
-    installCatalog: api.installCatalog,
-  },
-}));
+vi.mock("@/api/companySkills", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/api/companySkills")>();
+  return {
+    ...actual,
+    companySkillsApi: {
+      ...actual.companySkillsApi,
+      catalogList: api.catalog,
+      list: api.installedFull,
+      installCatalog: api.installCatalog,
+    },
+  };
+});
 vi.mock("@/api/client", () => ({
   api: {
     get: api.installedAutocomplete,

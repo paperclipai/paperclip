@@ -8,6 +8,11 @@ import { Issues } from "./Issues";
 const issuesListCompactMock = vi.hoisted(() => vi.fn());
 const agentsListMock = vi.hoisted(() => vi.fn());
 const liveRunsMock = vi.hoisted(() => vi.fn());
+const pageContentReadyMock = vi.hoisted(() => vi.fn());
+const navState = vi.hoisted(() => ({
+  selectedCompanyId: "company-1" as string | null,
+  search: "",
+}));
 
 vi.mock("../api/issues", () => ({
   issuesApi: {
@@ -31,7 +36,7 @@ vi.mock("@/lib/company-projects-query", () => ({
   }),
 }));
 vi.mock("../context/CompanyContext", () => ({
-  useCompany: () => ({ selectedCompanyId: "company-1" }),
+  useCompany: () => ({ selectedCompanyId: navState.selectedCompanyId }),
 }));
 vi.mock("../context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
@@ -61,7 +66,7 @@ vi.mock("../hooks/useUpdateIssueMutation", () => ({
   useUpdateIssueMutation: () => ({ mutate: vi.fn() }),
 }));
 vi.mock("../hooks/usePageContentReady", () => ({
-  usePageContentReady: () => {},
+  usePageContentReady: (ready: boolean) => pageContentReadyMock(ready),
 }));
 vi.mock("../hooks/useInboxBadge", () => ({
   useInboxBadge: () => ({ inbox: 0 }),
@@ -71,14 +76,16 @@ vi.mock("@/hooks/useSharedPolling", () => ({
   usePublishSharedQueryData: () => {},
 }));
 vi.mock("../components/IssuesList", () => ({
-  IssuesList: ({ issues }: { issues: Array<{ id: string }> }) => (
-    <div data-testid="issues-list">{issues.length}</div>
+  IssuesList: ({ issues, isLoading }: { issues: Array<{ id: string; title: string }>; isLoading?: boolean }) => (
+    <div data-testid="issues-list" data-loading={String(Boolean(isLoading))}>
+      {issues.map((issue) => issue.title).join(",")}
+    </div>
   ),
 }));
 vi.mock("@/lib/router", () => ({
-  useLocation: () => ({ pathname: "/issues", search: "", hash: "" }),
+  useLocation: () => ({ pathname: "/issues", search: navState.search, hash: "" }),
   useNavigate: () => vi.fn(),
-  useSearchParams: () => [new URLSearchParams(), vi.fn()],
+  useSearchParams: () => [new URLSearchParams(navState.search), vi.fn()],
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -89,6 +96,9 @@ describe("Issues page index query cache reuse", () => {
   let queryClient: QueryClient;
 
   beforeEach(() => {
+    navState.selectedCompanyId = "company-1";
+    navState.search = "";
+    pageContentReadyMock.mockReset();
     issuesListCompactMock.mockReset();
     issuesListCompactMock.mockResolvedValue([
       { id: "issue-1", companyId: "company-1", title: "Task 1", status: "in_progress", updatedAt: "2026-10-26T10:00:00Z" },
@@ -132,5 +142,161 @@ describe("Issues page index query cache reuse", () => {
     });
 
     expect(issuesListCompactMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps same-company rows with an updating indicator during uncached filter switches and reuses cached filters", async () => {
+    let resolveFiltered!: (rows: Array<Record<string, unknown>>) => void;
+    const filteredPromise = new Promise<Array<Record<string, unknown>>>((resolve) => {
+      resolveFiltered = resolve;
+    });
+
+    issuesListCompactMock.mockImplementation((_companyId: string, params: { originKind?: string }) => {
+      if (params.originKind === "routine_execution") return filteredPromise;
+      return Promise.resolve([
+        { id: "issue-1", companyId: "company-1", title: "All Task", status: "in_progress", updatedAt: "2026-10-26T10:00:00Z" },
+      ]);
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("All Task");
+      expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+
+    navState.search = "?originKind=routine_execution";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("All Task");
+      expect(container.querySelector('[data-testid="issues-list"]')?.getAttribute("data-loading")).toBe("false");
+      expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="issues-filter-updating"]')).not.toBeNull();
+      expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+
+    await act(async () => {
+      resolveFiltered([
+        { id: "issue-2", companyId: "company-1", title: "Routine Task", status: "todo", updatedAt: "2026-10-26T11:00:00Z" },
+      ]);
+      await filteredPromise;
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("Routine Task");
+      expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+      expect(container.querySelector('[data-testid="issues-filter-updating"]')).toBeNull();
+    });
+
+    navState.search = "";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("All Task");
+    });
+    expect(issuesListCompactMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears placeholder rows immediately when switching companies", async () => {
+    let resolveCompany2!: (rows: Array<Record<string, unknown>>) => void;
+    const company2Promise = new Promise<Array<Record<string, unknown>>>((resolve) => {
+      resolveCompany2 = resolve;
+    });
+
+    issuesListCompactMock.mockImplementation((companyId: string) => {
+      if (companyId === "company-2") return company2Promise;
+      return Promise.resolve([
+        { id: "issue-1", companyId: "company-1", title: "Company One Task", status: "todo", updatedAt: "2026-10-26T10:00:00Z" },
+      ]);
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("Company One Task");
+    });
+
+    navState.selectedCompanyId = "company-2";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("");
+      expect(container.querySelector('[data-testid="issues-list"]')?.getAttribute("data-loading")).toBe("true");
+      expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(false);
+    });
+
+    await act(async () => {
+      resolveCompany2([
+        { id: "issue-9", companyId: "company-2", title: "Company Two Task", status: "todo", updatedAt: "2026-10-26T12:00:00Z" },
+      ]);
+      await company2Promise;
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("Company Two Task");
+      expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+  });
+
+  it("renders error state and signals ready when a filter transition fails", async () => {
+    issuesListCompactMock.mockImplementation((_companyId: string, params: { originKind?: string }) => {
+      if (params.originKind === "routine_execution") return Promise.reject(new Error("filter failed"));
+      return Promise.resolve([
+        { id: "issue-1", companyId: "company-1", title: "All Task", status: "todo", updatedAt: "2026-10-26T10:00:00Z" },
+      ]);
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("All Task");
+    });
+
+    navState.search = "?originKind=routine_execution";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
+      expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
+    });
   });
 });

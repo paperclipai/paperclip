@@ -1,10 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
-import { api } from "../api/client";
+import { companySkillsAutocompleteQueryOptions } from "../api/companySkills";
 import { routinesApi } from "../api/routines";
 import { useCompany } from "./CompanyContext";
-import { queryKeys } from "../lib/queryKeys";
 
 export interface SkillCommandOption {
   id: string;
@@ -52,14 +51,6 @@ const EditorAutocompleteContext = createContext<EditorAutocompleteContextValue>(
   requestSlashCommands: () => {},
 });
 
-interface SkillAutocompleteItem {
-  id: string;
-  key: string;
-  name: string;
-  slug: string;
-  description: string | null;
-}
-
 const AUTOCOMPLETE_STALE_TIME_MS = 5 * 60_000;
 
 /**
@@ -100,16 +91,8 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
     }
   }, [queryClient, selectedCompanyId]);
   const { data: companySkills = [] } = useQuery({
-    queryKey: selectedCompanyId
-      ? [...queryKeys.companySkills.list(selectedCompanyId), "autocomplete"]
-      : ["company-skills", "__none__", "autocomplete"],
-    queryFn: () =>
-      api.get<SkillAutocompleteItem[]>(
-        `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=autocomplete`,
-      ),
+    ...companySkillsAutocompleteQueryOptions(selectedCompanyId),
     enabled: requested && Boolean(selectedCompanyId),
-    staleTime: AUTOCOMPLETE_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
   });
   const { data: routines = [] } = useQuery({
     queryKey: selectedCompanyId
