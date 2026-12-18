@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { act, useState, type ReactNode } from "react";
+import { MemoryRouter, useLocation, useSearchParams } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,16 +13,22 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 const fixture = vi.hoisted(() => ({
   selectedCompanyId: "company",
   items: [] as AttentionItem[],
+  itemsByView: null as null | Record<string, AttentionItem[]>,
+  holdListViews: new Set<string>(),
   primaryClicks: [] as string[],
   navigate: vi.fn(),
   breadcrumbs: vi.fn(),
   openPanel: vi.fn(),
   closePanel: vi.fn(),
   setPanelVisible: vi.fn(),
+  pushToast: vi.fn(),
   closeCalls: [] as Array<{ sourceKind: string; sourceId: string; mode: string }>,
   restoreCalls: [] as string[],
   closeHandler: null as null | ((sourceId: string) => Promise<{ until: null }>),
   restoreHandler: null as null | ((key: string) => Promise<object>),
+  primaryActionHandler: null as null | ((interactionId: string) => Promise<void>),
+  reducedMotion: true,
+  motionProps: [] as Array<{ initial: unknown; exit: unknown }>,
 }));
 
 vi.mock("@/api/inboxDismissals", () => ({
@@ -38,6 +44,10 @@ vi.mock("@/api/inboxDismissals", () => ({
   },
 }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: fixture.selectedCompanyId }) }));
+vi.mock("@/context/ToastContext", () => ({
+  useOptionalToastActions: () => ({ pushToast: fixture.pushToast }),
+  useToastActions: () => ({ pushToast: fixture.pushToast }),
+}));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: fixture.breadcrumbs }) }));
 vi.mock("@/context/PanelContext", () => ({
   usePanel: () => ({
@@ -84,22 +94,32 @@ vi.mock("@/api/attention", () => ({
       fixture.items = fixture.items.filter((item) => item.id !== sourceId);
       return { until: null };
     }),
-    list: async () => ({
-      items: [...fixture.items],
-      viewCounts: { mine: fixture.items.length, unassigned: 0, company: 0, archived: 0, all: fixture.items.length },
-      receipts: [],
-    }),
+    list: async (_companyId: string, options?: { view?: string }) => {
+      if (options?.view && fixture.holdListViews.has(options.view)) {
+        return new Promise<never>(() => {});
+      }
+      const items = options?.view && fixture.itemsByView && options.view in fixture.itemsByView
+        ? [...fixture.itemsByView[options.view]!]
+        : [...fixture.items];
+      return {
+        items,
+        viewCounts: { mine: fixture.items.length, unassigned: 0, company: 0, archived: 0, all: fixture.items.length },
+        receipts: [],
+      };
+    },
     history: async () => ({ items: [], nextCursor: null }),
     runHistory: async () => ({ items: [], nextCursor: null }),
   },
 }));
 vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }: { children: ReactNode }) => children,
   LayoutGroup: ({ children }: { children: ReactNode }) => children,
-  useReducedMotion: () => true,
+  useReducedMotion: () => fixture.reducedMotion,
   motion: {
-    div: ({ children, id, tabIndex }: { children: ReactNode; id?: string; tabIndex?: number }) => (
-      <div id={id} tabIndex={tabIndex}>{children}</div>
-    ),
+    div: ({ children, id, tabIndex, initial, exit }: { children: ReactNode; id?: string; tabIndex?: number; initial?: unknown; exit?: unknown }) => {
+      fixture.motionProps.push({ initial, exit });
+      return <div id={id} tabIndex={tabIndex}>{children}</div>;
+    },
   },
 }));
 vi.mock("@/components/PropertiesPanel", () => ({ PROPERTIES_PANE_HEADER_SLOT_ID: "test-sidebar" }));
@@ -109,38 +129,71 @@ vi.mock("@/components/AttentionInteractionResolver", () => ({
     interactionId,
     footerSlot,
     artifactRow,
+    onResolving,
+    onResolveFailed,
+    onResolved,
   }: {
     interactionId: string;
     footerSlot?: ReactNode;
     artifactRow?: ReactNode;
-  }) => (
-    <div>
-      {artifactRow}
-      <textarea data-testid={`note-${interactionId}`} aria-label={`Note for ${interactionId}`} />
-      <div data-decision-footer>
-        {footerSlot}
-        <div data-decision-actions>
-          <button type="button" data-slot="button" data-variant="outline">
-            Reject
-          </button>
-          <button
-            type="button"
-            data-slot="button"
-            data-variant="default"
-            onClick={() => fixture.primaryClicks.push(interactionId)}
-          >
-            Approve {interactionId}
-          </button>
+    onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+    onResolveFailed?: (error?: unknown) => void;
+    onResolved?: (resolved?: { status: string }) => void;
+  }) => {
+    const [draftNote, setDraftNote] = useState("");
+    const [selectedChoice, setSelectedChoice] = useState<string | null>(null);
+    return (
+      <div>
+        {artifactRow}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={selectedChoice === "option-a"}
+          data-testid={`choice-${interactionId}`}
+          onClick={() => setSelectedChoice("option-a")}
+        >
+          Option A
+        </button>
+        <textarea
+          data-testid={`note-${interactionId}`}
+          aria-label={`Note for ${interactionId}`}
+          value={draftNote}
+          onChange={(event) => setDraftNote(event.target.value)}
+        />
+        <div data-decision-footer>
+          {footerSlot}
+          <div data-decision-actions>
+            <button type="button" data-slot="button" data-variant="outline">
+              Reject
+            </button>
+            <button
+              type="button"
+              data-slot="button"
+              data-variant="default"
+              onClick={() => {
+                fixture.primaryClicks.push(interactionId);
+                if (fixture.primaryActionHandler) {
+                  onResolving?.({ label: "Approved", outcome: "accepted" });
+                  void fixture.primaryActionHandler(interactionId).then(
+                    () => onResolved?.({ status: "accepted" }),
+                    (err) => onResolveFailed?.(err),
+                  );
+                }
+              }}
+            >
+              Approve {interactionId}
+            </button>
+          </div>
         </div>
       </div>
-    </div>
-  ),
+    );
+  },
 }));
 
 function makeCard(
   id: string,
   minutesAgo: number,
-  extra: { withArtifact?: boolean; audienceUserId?: string } = {},
+  extra: { withArtifact?: boolean; audienceUserId?: string; stale?: boolean } = {},
 ): AttentionItem {
   return {
     id,
@@ -148,7 +201,8 @@ function makeCard(
     changeFingerprint: `fp:${id}`,
     sourceKind: "issue_thread_interaction",
     inlineResolvable: true,
-    closeModes: ["archive", "snooze"],
+    closeModes: extra.stale ? ["archive", "snooze", "withdraw"] : ["archive", "snooze"],
+    ...(extra.stale ? { stale: { ageDays: 14, reason: "inactive" }, required: false } : {}),
     subject: {
       id,
       kind: "interaction",
@@ -214,24 +268,35 @@ let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient | null = null;
 let currentPath = "/PAP/decisions";
+let setRouterSearchParams: ReturnType<typeof useSearchParams>[1] | null = null;
 
 function LocationProbe() {
   currentPath = useLocation().pathname;
+  setRouterSearchParams = useSearchParams()[1];
   return null;
 }
 
 beforeEach(() => {
   fixture.selectedCompanyId = "company";
   fixture.items = [makeCard("1", 1, { withArtifact: true }), makeCard("2", 2), makeCard("3", 3)];
+  fixture.itemsByView = null;
+  fixture.holdListViews.clear();
   fixture.primaryClicks = [];
   fixture.closeCalls = [];
   fixture.restoreCalls = [];
   fixture.closeHandler = null;
   fixture.restoreHandler = null;
+  fixture.primaryActionHandler = null;
+  fixture.reducedMotion = true;
+  fixture.motionProps = [];
+  document.documentElement.style.removeProperty("--decision-card-motion-travel");
+  document.documentElement.style.removeProperty("--decision-card-motion-enter-scale");
+  document.documentElement.style.removeProperty("--decision-card-motion-exit-scale");
   currentPath = "/PAP/decisions";
   fixture.navigate.mockReset();
   fixture.openPanel.mockReset();
   fixture.closePanel.mockReset();
+  fixture.pushToast.mockReset();
   localStorage.clear();
   Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
   container = document.createElement("div");
@@ -253,11 +318,11 @@ async function flush() {
   });
 }
 
-async function rerenderPage() {
+async function rerenderPage(initialEntry = "/PAP/decisions") {
   await act(async () => {
     root.render(
       <QueryClientProvider client={client!}>
-        <MemoryRouter initialEntries={["/PAP/decisions"]}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <CoordinatorNeedsYou />
           <LocationProbe />
         </MemoryRouter>
@@ -268,9 +333,9 @@ async function rerenderPage() {
   await flush();
 }
 
-async function renderPage() {
+async function renderPage(initialEntry = "/PAP/decisions") {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await rerenderPage();
+  await rerenderPage(initialEntry);
 }
 
 function selectedCardId(): string | null {
@@ -428,19 +493,20 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
     dispatchKey("j");
     expect(selectedCardId()).toBe("1");
 
-    // Start archive; while still in flight, pressing u must NOT call restore
+    // Start archive (hides immediately); pressing u while close is in flight
+    // optimistically brings the card back without racing the close request.
     dispatchKey("y");
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
     dispatchKey("u");
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+    expect(selectedCardId()).toBe("1");
     await flush();
     expect(fixture.closeCalls).toHaveLength(1);
     expect(fixture.restoreCalls).toEqual([]);
 
-    // Once archive succeeds, u becomes available; a failed restore preserves undo for retry
+    // Once archive settles, the queued restore runs; a failed restore preserves undo for retry.
     resolveClose();
     await flush();
-    await flush();
-
-    dispatchKey("u");
     await flush();
     expect(fixture.restoreCalls).toEqual(["key:1"]);
 
@@ -571,5 +637,455 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
     expect(text).toContain("Expand or collapse decision");
     expect(text).not.toContain("Undo last archive");
     expect(text).not.toContain("Open card actions menu");
+  });
+
+  it("optimistically hides cards and advances selection immediately on y before the roundtrip finishes, and rolls back on failure", async () => {
+    let resolveFirst!: () => void;
+    let rejectSecond!: (error: Error) => void;
+    fixture.closeHandler = (sourceId: string) =>
+      new Promise<{ until: null }>((resolve, reject) => {
+        if (sourceId === "1") {
+          resolveFirst = () => {
+            fixture.items = fixture.items.filter((item) => item.id !== sourceId);
+            resolve({ until: null });
+          };
+        } else {
+          rejectSecond = reject;
+        }
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Press y on card 1 — must hide immediately and advance to card 2 BEFORE close resolves.
+    dispatchKey("y");
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(selectedCardId()).toBe("2");
+
+    // Rapid-fire second y on card 2 while card 1's request is still in flight.
+    dispatchKey("y");
+    expect(container.querySelector('[data-attention-card="2"]')).toBeNull();
+    expect(selectedCardId()).toBe("3");
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "1", mode: "archive" },
+      { sourceKind: "issue_thread_interaction", sourceId: "2", mode: "archive" },
+    ]);
+
+    // Card 2 fails on server -> rolls back into view; card 1 succeeds -> stays hidden.
+    await act(async () => {
+      resolveFirst();
+      rejectSecond(new Error("server unavailable"));
+    });
+    await flush();
+    await flush();
+
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(container.querySelector('[data-attention-card="2"]')).not.toBeNull();
+  });
+
+  it("optimistically restores an archived card immediately on u even after refetch removed it, before restore resolves", async () => {
+    let resolveRestore!: () => void;
+    fixture.restoreHandler = () =>
+      new Promise<object>((resolve) => {
+        resolveRestore = () => {
+          fixture.items = [makeCard("1", 1, { withArtifact: true }), ...fixture.items];
+          resolve({});
+        };
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Archive card 1 and let close + feed refetch remove it from server items.
+    dispatchKey("y");
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(selectedCardId()).toBe("2");
+
+    // Press u — card 1 must reappear immediately and become selected BEFORE restore resolves.
+    dispatchKey("u");
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+    expect(selectedCardId()).toBe("1");
+    expect(fixture.restoreCalls).toEqual(["key:1"]);
+
+    await act(async () => {
+      resolveRestore();
+    });
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+  });
+
+  it("optimistically advances selection on Cmd+Enter primary action before mutation settles, and rolls back on failure", async () => {
+    let rejectPrimary!: (error: Error) => void;
+    fixture.primaryActionHandler = () =>
+      new Promise<void>((_resolve, reject) => {
+        rejectPrimary = reject;
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Cmd+Enter immediately starts optimistic resolve and advances selection to card 2.
+    dispatchKey("Enter", { metaKey: true });
+    expect(fixture.primaryClicks).toEqual(["1"]);
+    expect(selectedCardId()).toBe("2");
+
+    // When the mutation rejects, card 1 rolls back into the list.
+    await act(async () => {
+      rejectPrimary(new Error("conflict"));
+    });
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+  });
+
+  it("preserves per-card request order and hidden state when archive, restore, and second archive overlap", async () => {
+    const order: string[] = [];
+    let resolveRestore!: () => void;
+    let resolveSecondClose!: () => void;
+    let closeCalls = 0;
+
+    fixture.closeHandler = (sourceId: string) => {
+      closeCalls += 1;
+      const callNum = closeCalls;
+      order.push(`close:${callNum}:start`);
+      if (callNum === 1) {
+        fixture.items = fixture.items.filter((item) => item.id !== sourceId);
+        order.push("close:1:end");
+        return Promise.resolve({ until: null });
+      }
+      return new Promise<{ until: null }>((resolve) => {
+        resolveSecondClose = () => {
+          fixture.items = fixture.items.filter((item) => item.id !== sourceId);
+          order.push("close:2:end");
+          resolve({ until: null });
+        };
+      });
+    };
+    fixture.restoreHandler = () => {
+      order.push("restore:1:start");
+      return new Promise<object>((resolve) => {
+        resolveRestore = () => {
+          fixture.items = [makeCard("1", 1, { withArtifact: true }), ...fixture.items];
+          order.push("restore:1:end");
+          resolve({});
+        };
+      });
+    };
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // 1. Archive card 1 and let archive1 finish.
+    dispatchKey("y");
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+
+    // 2. Press u to restore card 1 — card 1 returns optimistically while restore is still in flight.
+    dispatchKey("u");
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+    expect(selectedCardId()).toBe("1");
+    expect(order).toEqual(["close:1:start", "close:1:end", "restore:1:start"]);
+
+    // 3. Press y again while restore1 is still running — card 1 must hide immediately and queue behind restore1.
+    dispatchKey("y");
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(selectedCardId()).toBe("2");
+    await flush();
+    expect(order).toEqual(["close:1:start", "close:1:end", "restore:1:start"]);
+
+    // 4. Restore1 finishes — must NOT resurrect card 1; only now does close2 start.
+    await act(async () => {
+      resolveRestore();
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(order).toEqual([
+      "close:1:start",
+      "close:1:end",
+      "restore:1:start",
+      "restore:1:end",
+      "close:2:start",
+    ]);
+
+    // 5. Close2 finishes — card 1 stays hidden and server saw strict close -> restore -> close.
+    await act(async () => {
+      resolveSecondClose();
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(order).toEqual([
+      "close:1:start",
+      "close:1:end",
+      "restore:1:start",
+      "restore:1:end",
+      "close:2:start",
+      "close:2:end",
+    ]);
+  });
+
+  it("preserves draft selections and typed answers when an optimistic submission fails", async () => {
+    let rejectPrimary!: (error: Error) => void;
+    fixture.primaryActionHandler = () =>
+      new Promise<void>((_resolve, reject) => {
+        rejectPrimary = reject;
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Select a choice and type an answer into card 1's resolver before submitting.
+    const choiceBtn = container.querySelector<HTMLButtonElement>('[data-testid="choice-1"]')!;
+    const noteEl = container.querySelector<HTMLTextAreaElement>('[data-testid="note-1"]')!;
+    act(() => {
+      choiceBtn.click();
+    });
+    act(() => {
+      const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      valueSetter?.call(noteEl, "Keep this draft answer");
+      noteEl.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(choiceBtn.getAttribute("aria-checked")).toBe("true");
+    expect(noteEl.value).toBe("Keep this draft answer");
+
+    // Submit optimistically — optimistic receipt takes over and selection advances to card 2.
+    dispatchKey("Enter", { metaKey: true });
+    expect(selectedCardId()).toBe("2");
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+
+    // Submission fails — card 1 rolls back with both selection and typed draft intact.
+    await act(async () => {
+      rejectPrimary(new Error("server rejected"));
+    });
+    await flush();
+    const restoredCard = container.querySelector<HTMLElement>('[data-attention-card="1"]');
+    expect(restoredCard).not.toBeNull();
+    expect(restoredCard!.querySelector<HTMLButtonElement>('[data-testid="choice-1"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(restoredCard!.querySelector<HTMLTextAreaElement>('[data-testid="note-1"]')?.value).toBe("Keep this draft answer");
+  });
+
+  it("reads decision card enter and exit motion values from shared CSS motion tokens", async () => {
+    fixture.reducedMotion = false;
+    document.documentElement.style.setProperty("--decision-card-motion-travel", "-14");
+    document.documentElement.style.setProperty("--decision-card-motion-enter-scale", "0.94");
+    document.documentElement.style.setProperty("--decision-card-motion-exit-scale", "0.91");
+
+    await renderPage();
+
+    expect(fixture.motionProps).toContainEqual({
+      initial: { opacity: 0, y: -14, scale: 0.94 },
+      exit: { opacity: 0, y: -14, scale: 0.91 },
+    });
+  });
+
+  it("does not leak a failed archive rollback card into another folder after switching views", async () => {
+    fixture.itemsByView = {
+      mine: [makeCard("1", 1), makeCard("2", 2)],
+      waiting: [],
+    };
+    let rejectArchive!: (error: Error) => void;
+    fixture.closeHandler = () =>
+      new Promise<{ until: null }>((_resolve, reject) => {
+        rejectArchive = reject;
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Start archiving card 1 in Needs attention.
+    dispatchKey("y");
+    await flush();
+    expect(fixture.closeCalls).toHaveLength(1);
+
+    // Switch to the Waiting folder before the archive request settles.
+    const waitingLink = container.querySelector<HTMLAnchorElement>('a[href*="folder=waiting"]')!;
+    expect(waitingLink).not.toBeNull();
+    act(() => {
+      waitingLink.click();
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+
+    // Hold any subsequent Waiting feed refetch so rollback cannot be masked by a fast refetch.
+    fixture.holdListViews.add("waiting");
+
+    // When the archive from Needs attention fails, card 1 must NOT appear in Waiting.
+    await act(async () => {
+      rejectArchive(new Error("network error"));
+    });
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+  });
+
+  it("preserves keyboard u retry when a restore started from the archive toast Undo button fails", async () => {
+    let failFirstRestore = true;
+    fixture.restoreHandler = async () => {
+      if (failFirstRestore) {
+        failFirstRestore = false;
+        throw new Error("temporary restore error");
+      }
+      fixture.items = [makeCard("1", 1, { withArtifact: true }), ...fixture.items];
+      return {};
+    };
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Archive card 1 with y and let close settle.
+    dispatchKey("y");
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+
+    // Trigger Undo from the archive toast action button rather than the keyboard handler.
+    const archiveToast = fixture.pushToast.mock.calls
+      .map(([arg]) => arg as { id?: string; action?: { label?: string; onClick?: () => void } })
+      .find((toast) => toast.id === "attention-close-1" && toast.action?.label === "Undo");
+    expect(archiveToast?.action?.onClick).toBeTypeOf("function");
+
+    await act(async () => {
+      archiveToast!.action!.onClick!();
+    });
+    await flush();
+    await flush();
+
+    // The toast Undo failed and rolled the card back to hidden.
+    expect(fixture.restoreCalls).toEqual(["key:1"]);
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+
+    // Pressing u must still retry restoring card 1 and bring it back.
+    dispatchKey("u");
+    await flush();
+    await flush();
+    expect(fixture.restoreCalls).toEqual(["key:1", "key:1"]);
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+  });
+
+  it("does not leak a failed later bulk-withdraw card into another folder after switching views", async () => {
+    fixture.itemsByView = {
+      mine: [makeCard("1", 1, { stale: true }), makeCard("2", 2, { stale: true })],
+      waiting: [],
+    };
+    let resolveFirst!: () => void;
+    let rejectSecond!: (error: Error) => void;
+    fixture.closeHandler = (sourceId: string) =>
+      new Promise<{ until: null }>((resolve, reject) => {
+        if (sourceId === "1") {
+          resolveFirst = () => resolve({ until: null });
+        } else {
+          rejectSecond = reject;
+        }
+      });
+
+    await renderPage();
+
+    // Start "Withdraw all stale" for cards 1 and 2 from Needs attention.
+    const openDialogButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Withdraw all stale"),
+    );
+    expect(openDialogButton).toBeDefined();
+    await act(async () => {
+      openDialogButton!.click();
+    });
+    await flush();
+
+    const confirmButton = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Withdraw 2 requests"),
+    );
+    expect(confirmButton).toBeDefined();
+    await act(async () => {
+      confirmButton!.click();
+    });
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "1", mode: "withdraw" },
+    ]);
+
+    // Switch to Waiting while card 1's withdraw request is still in flight.
+    const waitingLink = container.querySelector<HTMLAnchorElement>('a[href*="folder=waiting"]')!;
+    expect(waitingLink).not.toBeNull();
+    act(() => {
+      waitingLink.click();
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="2"]')).toBeNull();
+
+    // Hold any subsequent Waiting feed refetch so rollback cannot be masked by a fast refetch.
+    fixture.holdListViews.add("waiting");
+
+    // Card 1 succeeds, starting card 2; then card 2 fails. Card 2 must NOT appear in Waiting.
+    await act(async () => {
+      resolveFirst();
+    });
+    await flush();
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "1", mode: "withdraw" },
+      { sourceKind: "issue_thread_interaction", sourceId: "2", mode: "withdraw" },
+    ]);
+
+    await act(async () => {
+      rejectSecond(new Error("network error"));
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector("[data-attention-stale-group]")).toBeNull();
+    expect(container.querySelector('[data-attention-card="2"]')).toBeNull();
+  });
+
+  it("clears the keyboard archive undo stack when switching people in Everyone view", async () => {
+    fixture.itemsByView = {
+      all: [
+        makeCard("alice-1", 1, { audienceUserId: "alice" }),
+        makeCard("bob-1", 2, { audienceUserId: "bob" }),
+      ],
+    };
+    fixture.closeHandler = async (sourceId: string) => {
+      fixture.itemsByView!.all = fixture.itemsByView!.all!.filter((entry) => entry.id !== sourceId);
+      return { until: null };
+    };
+
+    await renderPage("/PAP/decisions?view=all&for=alice");
+    expect(container.querySelector('[data-attention-card="alice-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-attention-card="bob-1"]')).toBeNull();
+
+    // Select and archive Alice's card.
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("alice-1");
+    dispatchKey("y");
+    await flush();
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "alice-1", mode: "archive" },
+    ]);
+    expect(container.querySelector('[data-attention-card="alice-1"]')).toBeNull();
+
+    // Switch the Everyone assignee filter from Alice to Bob (same view=all, different forUserId).
+    await act(async () => {
+      setRouterSearchParams!(new URLSearchParams("view=all&for=bob"), { replace: true });
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="bob-1"]')).not.toBeNull();
+
+    // Pressing u in Bob's scope must NOT restore Alice's archived card.
+    dispatchKey("u");
+    await flush();
+    await flush();
+    expect(fixture.restoreCalls).toEqual([]);
+    expect(container.querySelector('[data-attention-card="alice-1"]')).toBeNull();
   });
 });
