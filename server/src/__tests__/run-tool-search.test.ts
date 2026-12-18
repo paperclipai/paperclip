@@ -1,7 +1,7 @@
 import { runAppCatalog } from "../services/native-runtime/run-app-catalog.js";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   connectionGrants, createDb, issueThreadInteractions, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles,
 } from "@paperclipai/db";
@@ -190,6 +190,29 @@ const secret = "run-search-test";
     expect(audit).toMatchObject({
       toolName: target!.name, connectionId: f.connection.id, catalogEntryId: f.entries[0]!.id, status: "succeeded",
     });
+  });
+
+  it("renews one scoped credential for concurrent callers without invalidating references", async () => {
+    const f = await fixture();
+    const catalog = runAppCatalog(db, f.gateway, f.auth);
+    const revoke = vi.spyOn(f.gateway, "revokeSession");
+    const first = await catalog.authenticate();
+    const [tool] = await f.gateway.resolveRunTools({ ...first, catalogEntryIds: [f.entries[1]!.id] });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.advanceTimersByTime(61 * 60_000);
+      const [next, other] = await Promise.all([catalog.authenticate(), catalog.authenticate()]);
+      expect(next).toEqual(other);
+      expect(next.sessionToken).not.toBe(first.sessionToken);
+      expect(revoke).toHaveBeenCalledTimes(1);
+      await revoke.mock.results[0]!.value;
+      expect(await f.gateway.readRunToolSchema({ ...next, ref: tool!.ref, schemaOffset: 0 })).toMatchObject({ name: tool!.name });
+      await expect(f.gateway.searchRunTools({ ...first, query: "" })).rejects.toMatchObject({ reasonCode: "session_revoked" });
+    } finally {
+      vi.useRealTimers();
+      catalog.close();
+      revoke.mockRestore();
+    }
   });
 
   it("resolves ranked explicit candidates in batches and skips candidates excluded by policy", async () => {

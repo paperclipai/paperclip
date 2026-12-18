@@ -14,17 +14,35 @@ export type RunCatalogBudget = Pick<Selection, "toolCatalog" | "reservedRunAttac
 export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunToolBinding) {
   const { companyId, agentId, issueId, runId } = binding;
   const scope = { companyId, agentId, issueId, runId };
-  let session: ReturnType<typeof gateway.createSession> | undefined;
+  type Session = ReturnType<typeof gateway.createSession>;
+  let session: Session | undefined;
+  let renewAt = 0;
   let closed = false;
+
+  function retire(previous: Session) {
+    void previous.then(({ id }) => gateway.revokeSession({
+      companyId, sessionId: id, agentScope: { agentId, runId },
+    })).catch(() => logger.warn({ runId }, "Unable to retire the app tool session before expiry"));
+  }
 
   async function authenticate() {
     if (closed) throw new Error("run_tool_session_closed");
-    const current = session ??= gateway.createSession({ ...scope, ttlMs: 60 * 60_000 });
-    const { token } = await current.catch(error => {
+    if (session && Date.now() >= renewAt) {
+      retire(session);
+      session = undefined;
+    }
+    // Share one in-flight credential across simultaneous searches and calls.
+    if (!session) {
+      renewAt = Infinity;
+      session = gateway.createSession({ ...scope, ttlMs: 60 * 60_000 });
+    }
+    const current = session;
+    const { token, expiresAt } = await current.catch(error => {
       if (session === current) session = undefined;
       throw error;
     });
     if (closed) throw new Error("run_tool_session_closed");
+    renewAt = expiresAt.getTime() - 30_000;
     return { ...scope, sessionToken: token };
   }
 
@@ -33,10 +51,7 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
     close() {
       if (closed) return;
       closed = true;
-      // The normal run cleanup also expires credentials after a server crash.
-      void session?.then(({ id }) => gateway.revokeSession({
-        companyId, sessionId: id, agentScope: { agentId, runId },
-      })).catch(() => logger.warn({ runId }, "Unable to close the app tool session before expiry"));
+      if (session) retire(session);
     },
     async select(budget: RunCatalogBudget, reserved: Selection["reserved"]) {
       const byDefinition = new Map<object, Action>();
@@ -45,11 +60,10 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
         async *authorizedCandidates(limit) {
           const candidates = await readDirectToolCandidates(db, { companyId, agentId, limit });
           if (!candidates.length) return;
-          const auth = await authenticate();
           for (let i = 0; i < candidates.length; i += 20) {
             const batch = candidates.slice(i, i + 20);
             const resolved = await gateway.resolveRunTools({
-              ...auth, catalogEntryIds: batch.map(c => c.catalogEntryId),
+              ...await authenticate(), catalogEntryIds: batch.map(c => c.catalogEntryId),
             });
             const entries = new Map(resolved.map(action => [action.catalogEntryId, action]));
             for (const candidate of batch) {
