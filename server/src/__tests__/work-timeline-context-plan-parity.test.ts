@@ -1,0 +1,344 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agentWakeupRequests,
+  agents,
+  approvals,
+  authUsers,
+  companies,
+  companyMemberships,
+  createDb,
+  documents,
+  documentRevisions,
+  heartbeatRuns,
+  issueApprovals,
+  issueComments,
+  issuePlanDecompositions,
+  issueThreadInteractions,
+  issues,
+  projects,
+} from "@paperclipai/db";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+import { workTimelineService } from "../services/work-timeline.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activity_log, and scalar usage projection", () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-work-timeline-ctx-");
+    db = createDb(tempDb.connectionString);
+  }, 20_000);
+
+  afterEach(async () => {
+    await db.delete(activityLog);
+    await db.delete(issueComments);
+    await db.delete(issueApprovals);
+    await db.delete(approvals);
+    await db.delete(heartbeatRuns);
+    await db.delete(issuePlanDecompositions);
+    await db.delete(issueThreadInteractions);
+    await db.delete(issues);
+    await db.delete(projects);
+    await db.delete(documentRevisions);
+    await db.delete(documents);
+    await db.delete(agentWakeupRequests);
+    await db.delete(agents);
+    await db.delete(companyMemberships);
+    await db.delete(authUsers);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  it("splits approvals/interactions OR predicates, merges in-window activity_log into one scan, and projects scalar usage without refetching prefetched run columns", async () => {
+    const companyId = randomUUID();
+    const userId = "user-context-owner";
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const contextRunId = randomUUID();
+    const bothWindowApprovalId = randomUUID();
+    const decidedOnlyApprovalId = randomUUID();
+    const twinApprovalAId = randomUUID();
+    const twinApprovalBId = randomUUID();
+    const bothWindowInteractionId = randomUUID();
+    const resolvedOnlyInteractionId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Context Plan Co",
+      issuePrefix: uniqueIssuePrefix("CTX"),
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Context Owner",
+      email: "context-owner@example.com",
+      emailVerified: true,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "operator",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Context Coder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Context issue",
+      status: "in_progress",
+      priority: "medium",
+      createdByUserId: userId,
+      assigneeAgentId: agentId,
+      createdAt: new Date("2026-02-01T00:00:00Z"),
+      updatedAt: new Date("2026-03-04T09:00:00Z"),
+    });
+    await db.insert(heartbeatRuns).values({
+      id: contextRunId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId,
+      status: "succeeded",
+      invocationSource: "issue_assigned",
+      startedAt: new Date("2026-03-04T10:00:00Z"),
+      finishedAt: new Date("2026-03-04T10:15:00Z"),
+      createdAt: new Date("2026-03-04T10:00:00Z"),
+      updatedAt: new Date("2026-03-04T10:15:00Z"),
+      usageJson: {
+        inputTokens: 400,
+        cachedInputTokens: 50,
+        outputTokens: 100,
+        modelUsage: { payload: "x".repeat(2048) },
+      },
+      contextSnapshot: {},
+    });
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        agentId,
+        runId: contextRunId,
+        details: { changes: { assigneeAgentId: { from: null, to: agentId } } },
+        createdAt: new Date("2026-03-04T10:05:00Z"),
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.read_marked",
+        entityType: "issue",
+        entityId: issueId,
+        agentId,
+        runId: contextRunId,
+        details: {},
+        createdAt: new Date("2026-03-04T10:06:00Z"),
+      },
+    ]);
+    await db.insert(approvals).values([
+      {
+        id: bothWindowApprovalId,
+        companyId,
+        type: "hire_agent",
+        status: "approved",
+        requestedByAgentId: agentId,
+        decidedByUserId: userId,
+        payload: {},
+        createdAt: new Date("2026-03-04T11:00:00Z"),
+        decidedAt: new Date("2026-03-04T11:10:00Z"),
+        updatedAt: new Date("2026-03-04T11:10:00Z"),
+      },
+      {
+        id: decidedOnlyApprovalId,
+        companyId,
+        type: "hire_agent",
+        status: "approved",
+        requestedByAgentId: agentId,
+        decidedByUserId: userId,
+        payload: {},
+        createdAt: new Date("2026-02-01T11:00:00Z"),
+        decidedAt: new Date("2026-03-04T11:20:00Z"),
+        updatedAt: new Date("2026-03-04T11:20:00Z"),
+      },
+      {
+        id: twinApprovalAId,
+        companyId,
+        type: "hire_agent",
+        status: "pending",
+        requestedByAgentId: agentId,
+        payload: {},
+        createdAt: new Date("2026-03-04T11:30:00Z"),
+        decidedAt: null,
+        updatedAt: new Date("2026-03-04T11:30:00Z"),
+      },
+      {
+        id: twinApprovalBId,
+        companyId,
+        type: "hire_agent",
+        status: "pending",
+        requestedByAgentId: agentId,
+        payload: {},
+        createdAt: new Date("2026-03-04T11:30:00Z"),
+        decidedAt: null,
+        updatedAt: new Date("2026-03-04T11:30:00Z"),
+      },
+    ]);
+    await db.insert(issueApprovals).values([
+      { companyId, issueId, approvalId: bothWindowApprovalId, createdAt: new Date("2026-03-04T11:00:00Z") },
+      { companyId, issueId, approvalId: decidedOnlyApprovalId, createdAt: new Date("2026-02-01T11:00:00Z") },
+      { companyId, issueId, approvalId: twinApprovalAId, createdAt: new Date("2026-03-04T11:30:00Z") },
+      { companyId, issueId, approvalId: twinApprovalBId, createdAt: new Date("2026-03-04T11:30:00Z") },
+    ]);
+    await db.insert(issueThreadInteractions).values([
+      {
+        id: bothWindowInteractionId,
+        companyId,
+        issueId,
+        kind: "request_confirmation",
+        status: "resolved",
+        createdByAgentId: agentId,
+        resolvedByUserId: userId,
+        payload: { prompt: "Both?" } as any,
+        createdAt: new Date("2026-03-04T12:00:00Z"),
+        resolvedAt: new Date("2026-03-04T12:10:00Z"),
+        updatedAt: new Date("2026-03-04T12:10:00Z"),
+      },
+      {
+        id: resolvedOnlyInteractionId,
+        companyId,
+        issueId,
+        kind: "request_confirmation",
+        status: "resolved",
+        createdByAgentId: agentId,
+        resolvedByUserId: userId,
+        payload: { prompt: "Resolved only?" } as any,
+        createdAt: new Date("2026-02-01T12:00:00Z"),
+        resolvedAt: new Date("2026-03-04T12:20:00Z"),
+        updatedAt: new Date("2026-03-04T12:20:00Z"),
+      },
+    ]);
+
+    const queries: Array<{ query: string; parameters: unknown[] }> = [];
+    const previousDebug = db.$client.options.debug;
+    db.$client.options.debug = (_connection, query, parameters) => queries.push({ query, parameters });
+    let result;
+    try {
+      result = await workTimelineService(db).getTimeline({
+        companyId,
+        from: new Date("2026-03-04T00:00:00Z"),
+        to: new Date("2026-03-05T00:00:00Z"),
+      });
+    } finally {
+      db.$client.options.debug = previousDebug;
+    }
+
+    expect(result.spans.map((span) => ({ runId: span.runId, usage: span.usage }))).toEqual([
+      {
+        runId: contextRunId,
+        usage: { inputTokens: 400, cachedInputTokens: 50, outputTokens: 100, totalTokens: 550 },
+      },
+    ]);
+    const approvedAts = result.events.filter((event) => event.kind === "approved").map((event) => event.at);
+    expect(approvedAts).toEqual([
+      "2026-03-04T11:10:00.000Z",
+      "2026-03-04T11:20:00.000Z",
+      "2026-03-04T11:30:00.000Z",
+      "2026-03-04T11:30:00.000Z",
+      "2026-03-04T12:10:00.000Z",
+      "2026-03-04T12:20:00.000Z",
+    ]);
+    expect(result.events).toEqual(
+      expect.arrayContaining([expect.objectContaining({ kind: "assigned", issueId })]),
+    );
+
+    for (const entry of queries) {
+      expect(entry.query).not.toMatch(/"approvals"\."created_at"[\s\S]*\bor\b[\s\S]*"approvals"\."decided_at"/i);
+      expect(entry.query).not.toMatch(
+        /"issue_thread_interactions"\."created_at"[\s\S]*\bor\b[\s\S]*"issue_thread_interactions"\."resolved_at"/i,
+      );
+    }
+
+    const scopedApprovalsQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"issue_approvals"')
+        && !/\blimit\s+5000\b/i.test(entry.query),
+    );
+    expect(scopedApprovalsQuery).toBeDefined();
+    expect(scopedApprovalsQuery!.query).toMatch(/\bunion\b/i);
+
+    const scopedInteractionsQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"issue_thread_interactions"')
+        && !/\blimit\s+5000\b/i.test(entry.query),
+    );
+    expect(scopedInteractionsQuery).toBeDefined();
+    expect(scopedInteractionsQuery!.query).toMatch(/\bunion\b/i);
+
+    const scopedActivityQueries = queries.filter(
+      (entry) =>
+        entry.query.includes('"activity_log"')
+        && !/\blimit\s+5000\b/i.test(entry.query)
+        && !/"activity_log"\."run_id"\s*=\s*any\(/i.test(entry.query),
+    );
+    expect(scopedActivityQueries).toHaveLength(1);
+
+    const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
+    const explainActivity = await db.$client.unsafe(
+      `explain (analyze, format json) ${scopedActivityQueries[0]!.query}`,
+      scopedActivityQueries[0]!.parameters as any[],
+    );
+    const activityScanNodes = collectNodes(explainActivity[0]!["QUERY PLAN"][0].Plan).filter(
+      (node) => node["Relation Name"] === "activity_log",
+    );
+    expect(activityScanNodes).toHaveLength(1);
+
+    for (const unionQuery of [scopedApprovalsQuery!, scopedInteractionsQuery!]) {
+      const explained = await db.$client.unsafe(
+        `explain (analyze, format json) ${unionQuery.query}`,
+        unionQuery.parameters as any[],
+      );
+      const nodes = collectNodes(explained[0]!["QUERY PLAN"][0].Plan);
+      for (const node of nodes) {
+        const filter = String(node["Filter"] ?? "");
+        expect(filter).not.toMatch(/created_at[\s\S]*\bor\b[\s\S]*(decided_at|resolved_at)/i);
+      }
+    }
+
+    const pkUsageQueries = queries.filter(
+      (entry) =>
+        entry.query.includes('"heartbeat_runs"')
+        && /"heartbeat_runs"\."id"\s*=\s*any\(/i.test(entry.query),
+    );
+    expect(pkUsageQueries).toHaveLength(1);
+    expect(pkUsageQueries[0]!.query).not.toContain('"retry_of_run_id"');
+    expect(pkUsageQueries[0]!.query).not.toMatch(/select[\s\S]*,\s*"usage_json"\s*(,|from)/i);
+  });
+});

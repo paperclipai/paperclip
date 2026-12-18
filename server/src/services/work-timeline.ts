@@ -1,12 +1,11 @@
 import { withAgentAppearance } from "@paperclipai/shared";
-import { and, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lte, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
   agents,
   approvals,
   authUsers,
-  heartbeatRuns,
   issueApprovals,
   issueComments,
   issues,
@@ -20,12 +19,16 @@ import {
   loadDistinctRunCandidateIssueIds,
   loadOverlappingRunSummaries,
   loadOverlappingRuns,
+  loadRunsByIds,
+  loadRunUsageByIds,
+  loadScopedActivityFacts,
+  loadScopedApprovals,
+  loadScopedInteractions,
   loadStraddlingRunIds,
-  ownershipActivityActionCondition,
-  runOverlapsWindow,
-  timelineOwnershipProjection,
   type OverlappingRunRow,
+  type OverlappingRunSummary,
   type OverlappingRunSummaryResult,
+  type RunUsageScalars,
 } from "./work-timeline-sql.js";
 
 // DTO types are shared with the UI via @paperclipai/shared so both sides consume
@@ -168,26 +171,15 @@ function readNumber(value: unknown) {
   return null;
 }
 
-function readUsageToken(source: Record<string, unknown>, ...keys: string[]) {
-  for (const key of keys) {
-    const value = readNumber(source[key]);
-    if (value != null) return Math.max(0, Math.floor(value));
-  }
-  return 0;
+function readNonNegativeInt(value: string | null) {
+  const parsed = readNumber(value);
+  return parsed != null ? Math.max(0, Math.floor(parsed)) : 0;
 }
 
-function normalizeRunUsage(usageJson: unknown): RunUsage | null {
-  if (!usageJson || typeof usageJson !== "object" || Array.isArray(usageJson)) return null;
-  const source = usageJson as Record<string, unknown>;
-  const inputTokens = readUsageToken(source, "inputTokens", "input_tokens", "rawInputTokens", "raw_input_tokens");
-  const cachedInputTokens = readUsageToken(
-    source,
-    "cachedInputTokens",
-    "cached_input_tokens",
-    "cacheReadInputTokens",
-    "cache_read_input_tokens",
-  );
-  const outputTokens = readUsageToken(source, "outputTokens", "output_tokens", "rawOutputTokens", "raw_output_tokens");
+function normalizeRunUsageScalars(usage: RunUsageScalars): RunUsage | null {
+  const inputTokens = readNonNegativeInt(usage.usageInputTokens);
+  const cachedInputTokens = readNonNegativeInt(usage.usageCachedInputTokens);
+  const outputTokens = readNonNegativeInt(usage.usageOutputTokens);
   const totalTokens = inputTokens + cachedInputTokens + outputTokens;
   return totalTokens > 0 ? { inputTokens, cachedInputTokens, outputTokens, totalTokens } : null;
 }
@@ -415,7 +407,6 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
       };
     }
 
-    const ownership = timelineOwnershipProjection();
     const actorIds = new Set<string>();
     const events: WorkTimelineEvent[] = [];
     const edges: WorkTimelineEdge[] = [];
@@ -430,22 +421,6 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
         at: issue.createdAt.toISOString(),
       });
     }
-
-    const queryInWindowPairs = () =>
-      db
-        .select({ runId: activityLog.runId, issueId: activityLog.entityId })
-        .from(activityLog)
-        .where(
-          and(
-            eq(activityLog.companyId, input.companyId),
-            eq(activityLog.entityType, "issue"),
-            isNotNull(activityLog.runId),
-            inArray(activityLog.entityId, readableIssueIds),
-            gte(activityLog.createdAt, from),
-            lte(activityLog.createdAt, to),
-          ),
-        )
-        .groupBy(activityLog.runId, activityLog.entityId);
 
     const queryStraddlingPairs = (straddlingRunIds: string[]) =>
       straddlingRunIds.length > 0
@@ -462,29 +437,6 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
           )
           .groupBy(activityLog.runId, activityLog.entityId)
         : Promise.resolve([]);
-
-    const queryRunsByIds = (runIds: string[]) =>
-      db
-        .select({
-          runId: heartbeatRuns.id,
-          agentId: heartbeatRuns.agentId,
-          status: heartbeatRuns.status,
-          startedAt: heartbeatRuns.startedAt,
-          finishedAt: heartbeatRuns.finishedAt,
-          createdAt: heartbeatRuns.createdAt,
-          retryOfRunId: heartbeatRuns.retryOfRunId,
-          continuationAttempt: heartbeatRuns.continuationAttempt,
-          invocationSource: heartbeatRuns.invocationSource,
-          usageJson: heartbeatRuns.usageJson,
-        })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, input.companyId),
-            sql`${heartbeatRuns.id} = any(${sql.param(runIds)}::uuid[])`,
-            runOverlapsWindow(from, to),
-          ),
-        );
 
     const queryComments = () =>
       db
@@ -505,88 +457,14 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
           ),
         );
 
-    const queryApprovals = () =>
-      db
-        .select({
-          issueId: issueApprovals.issueId,
-          decidedByUserId: approvals.decidedByUserId,
-          decidedAt: approvals.decidedAt,
-          requestedByAgentId: approvals.requestedByAgentId,
-          requestedByUserId: approvals.requestedByUserId,
-          createdAt: approvals.createdAt,
-        })
-        .from(issueApprovals)
-        .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-        .where(
-          and(
-            eq(issueApprovals.companyId, input.companyId),
-            eq(approvals.companyId, input.companyId),
-            inArray(issueApprovals.issueId, readableIssueIds),
-            or(
-              and(gte(approvals.createdAt, from), lte(approvals.createdAt, to)),
-              and(gte(approvals.decidedAt, from), lte(approvals.decidedAt, to)),
-            ),
-          ),
-        );
-
-    const queryInteractions = () =>
-      db
-        .select({
-          issueId: issueThreadInteractions.issueId,
-          resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
-          resolvedByUserId: issueThreadInteractions.resolvedByUserId,
-          resolvedAt: issueThreadInteractions.resolvedAt,
-          createdByAgentId: issueThreadInteractions.createdByAgentId,
-          createdByUserId: issueThreadInteractions.createdByUserId,
-          createdAt: issueThreadInteractions.createdAt,
-        })
-        .from(issueThreadInteractions)
-        .where(
-          and(
-            eq(issueThreadInteractions.companyId, input.companyId),
-            inArray(issueThreadInteractions.issueId, readableIssueIds),
-            or(
-              and(gte(issueThreadInteractions.createdAt, from), lte(issueThreadInteractions.createdAt, to)),
-              and(gte(issueThreadInteractions.resolvedAt, from), lte(issueThreadInteractions.resolvedAt, to)),
-            ),
-          ),
-        );
-
-    const queryOwnershipLogs = () =>
-      db
-        .select({
-          issueId: activityLog.entityId,
-          actorType: activityLog.actorType,
-          actorId: activityLog.actorId,
-          action: activityLog.action,
-          creationRecorded: ownership.creationRecorded,
-          creationParentId: ownership.creationParentId,
-          creationAgentId: ownership.creationAgentId,
-          creationUserId: ownership.creationUserId,
-          assignmentCleared: ownership.cleared,
-          assignmentRecorded: ownership.recorded,
-          assignmentAgentId: ownership.agentId,
-          assignmentUserId: ownership.userId,
-          createdAt: activityLog.createdAt,
-        })
-        .from(activityLog)
-        .where(
-          and(
-            eq(activityLog.companyId, input.companyId),
-            eq(activityLog.entityType, "issue"),
-            inArray(activityLog.entityId, readableIssueIds),
-            gte(activityLog.createdAt, from),
-            lte(activityLog.createdAt, to),
-            ownershipActivityActionCondition(),
-          ),
-        );
-
     const useCompletePrefetch = prefetchedRuns !== null && !prefetchedRuns.truncated;
+    const prefetchedRunById = new Map<string, OverlappingRunSummary>();
     const contextIssueByRunId = new Map<string, string>();
     const prefetchedStraddlingRunIds: string[] = [];
     if (prefetchedRuns !== null && !prefetchedRuns.truncated) {
       const readableIssueIdSet = new Set(readableIssueIds);
       for (const run of prefetchedRuns.rows) {
+        prefetchedRunById.set(run.runId, run);
         if (run.issueId !== null && readableIssueIdSet.has(run.issueId)) {
           contextIssueByRunId.set(run.runId, run.issueId);
         }
@@ -595,49 +473,112 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
         }
       }
     }
+    const contextRunIds = maybeUuidList(contextIssueByRunId.keys());
 
     const [
       scopedContextRuns,
-      inWindowPairs,
+      prefetchedContextUsageRows,
+      activityFacts,
       prefetchedStraddlingPairs,
       loadedStraddlingRuns,
       commentRows,
       approvalRows,
       interactionRows,
-      logRows,
     ] = await runBounded([
       () => (useCompletePrefetch ? Promise.resolve([] as OverlappingRunRow[]) : loadOverlappingRuns(db, input.companyId, from, to, readableIssueIds)),
-      queryInWindowPairs,
+      () => (useCompletePrefetch && contextRunIds.length > 0 ? loadRunUsageByIds(db, input.companyId, contextRunIds) : Promise.resolve([])),
+      () => loadScopedActivityFacts(db, input.companyId, readableIssueIds, from, to),
       () => (useCompletePrefetch ? queryStraddlingPairs(maybeUuidList(prefetchedStraddlingRunIds)) : Promise.resolve([])),
       () => (useCompletePrefetch ? Promise.resolve([]) : loadStraddlingRunIds(db, input.companyId, from, to)),
       queryComments,
-      queryApprovals,
-      queryInteractions,
-      queryOwnershipLogs,
+      () => loadScopedApprovals(db, input.companyId, readableIssueIds, from, to),
+      () => loadScopedInteractions(db, input.companyId, readableIssueIds, from, to),
     ] as const);
 
+    const { inWindowPairs, ownershipLogs: logRows } = activityFacts;
     const straddlingPairs = useCompletePrefetch
       ? prefetchedStraddlingPairs
       : await queryStraddlingPairs(maybeUuidList(loadedStraddlingRuns.map((row) => row.runId)));
 
     const pairs = [...inWindowPairs, ...straddlingPairs];
-    const selectedRunIds = maybeUuidList([
-      ...(useCompletePrefetch ? contextIssueByRunId.keys() : []),
-      ...pairs.map((pair) => pair.runId ?? ""),
-    ]);
-    const loadedRuns = selectedRunIds.length > 0 ? await queryRunsByIds(selectedRunIds) : [];
-    const runById = new Map(loadedRuns.map((run) => [run.runId, run]));
+    const usageByRunId = new Map<string, RunUsageScalars>(
+      prefetchedContextUsageRows.map((row) => [row.runId, row]),
+    );
+    const emptyUsage: RunUsageScalars = {
+      usageInputTokens: null,
+      usageCachedInputTokens: null,
+      usageOutputTokens: null,
+    };
 
     const contextRunRows: OverlappingRunRow[] = useCompletePrefetch
       ? Array.from(contextIssueByRunId.entries()).flatMap(([runId, issueId]) => {
-        const run = runById.get(runId);
-        return run ? [{ ...run, issueId }] : [];
+        const run = prefetchedRunById.get(runId);
+        if (!run) return [];
+        const usage = usageByRunId.get(runId) ?? emptyUsage;
+        return [{
+          runId: run.runId,
+          agentId: run.agentId,
+          issueId,
+          status: run.status,
+          startedAt: run.startedAt,
+          finishedAt: run.finishedAt,
+          createdAt: run.createdAt,
+          retryOfRunId: run.retryOfRunId,
+          continuationAttempt: run.continuationAttempt,
+          invocationSource: run.invocationSource,
+          ...usage,
+        }];
       })
       : scopedContextRuns;
 
-    const activityRunRows = pairs.flatMap((pair) => {
+    const alreadyLoadedRunIds = new Set(contextRunRows.map((row) => row.runId));
+    const missingActivityRunIds = maybeUuidList(
+      pairs.map((pair) => pair.runId ?? "").filter((id) => id.length > 0 && !alreadyLoadedRunIds.has(id)),
+    );
+
+    const extraRunById = new Map<string, Omit<OverlappingRunRow, "issueId">>();
+    if (missingActivityRunIds.length > 0) {
+      if (useCompletePrefetch) {
+        const prefetchedMissingIds = missingActivityRunIds.filter((id) => prefetchedRunById.has(id));
+        const unprefetchedMissingIds = missingActivityRunIds.filter((id) => !prefetchedRunById.has(id));
+        const [prefetchedMissingUsage, unprefetchedRuns] = await Promise.all([
+          prefetchedMissingIds.length > 0 ? loadRunUsageByIds(db, input.companyId, prefetchedMissingIds) : [],
+          unprefetchedMissingIds.length > 0 ? loadRunsByIds(db, input.companyId, from, to, unprefetchedMissingIds) : [],
+        ]);
+        for (const row of prefetchedMissingUsage) {
+          usageByRunId.set(row.runId, row);
+        }
+        for (const runId of prefetchedMissingIds) {
+          const run = prefetchedRunById.get(runId);
+          if (!run) continue;
+          const usage = usageByRunId.get(runId) ?? emptyUsage;
+          extraRunById.set(runId, {
+            runId: run.runId,
+            agentId: run.agentId,
+            status: run.status,
+            startedAt: run.startedAt,
+            finishedAt: run.finishedAt,
+            createdAt: run.createdAt,
+            retryOfRunId: run.retryOfRunId,
+            continuationAttempt: run.continuationAttempt,
+            invocationSource: run.invocationSource,
+            ...usage,
+          });
+        }
+        for (const run of unprefetchedRuns) {
+          extraRunById.set(run.runId, run);
+        }
+      } else {
+        const loadedActivityRuns = await loadRunsByIds(db, input.companyId, from, to, missingActivityRunIds);
+        for (const run of loadedActivityRuns) {
+          extraRunById.set(run.runId, run);
+        }
+      }
+    }
+
+    const activityRunRows: OverlappingRunRow[] = pairs.flatMap((pair) => {
       if (!pair.runId) return [];
-      const run = runById.get(pair.runId);
+      const run = extraRunById.get(pair.runId);
       return run ? [{ ...run, issueId: pair.issueId }] : [];
     });
 
@@ -659,7 +600,7 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
         retryOfRunId: row.retryOfRunId ?? null,
         continuationAttempt: row.continuationAttempt,
         invocationSource: row.invocationSource ?? null,
-        usage: normalizeRunUsage(row.usageJson),
+        usage: normalizeRunUsageScalars(row),
       });
     }
 
