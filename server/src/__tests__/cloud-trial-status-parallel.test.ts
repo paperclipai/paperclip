@@ -31,9 +31,12 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
         from: (table: unknown) => {
           if (table === instanceSettings) {
             started.push("instanceSettings");
+            const result = Object.assign(experimentalGate.promise, {
+              limit: () => experimentalGate.promise,
+            });
             return {
               limit: () => experimentalGate.promise,
-              where: () => ({ limit: () => experimentalGate.promise }),
+              where: () => result,
             };
           }
           if (table === agents) {
@@ -235,15 +238,20 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
       select: () => ({
         from: (table: unknown) => {
           if (table === instanceSettings) {
+            const rowsPromise = Promise.resolve([
+              {
+                id: "00000000-0000-0000-0000-000000000001",
+                singletonKey: "default",
+                general: {},
+                experimental: { enableCloudTrialInference: false },
+              },
+            ]);
+            const result = Object.assign(rowsPromise, {
+              limit: () => rowsPromise,
+            });
             return {
-              limit: async () => [
-                {
-                  id: "00000000-0000-0000-0000-000000000001",
-                  singletonKey: "default",
-                  general: {},
-                  experimental: { enableCloudTrialInference: false },
-                },
-              ],
+              limit: () => rowsPromise,
+              where: () => result,
             };
           }
           if (table === agents) {
