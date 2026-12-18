@@ -386,6 +386,83 @@ describe("GET /api/companies/:companyId/tools/policies performance and authz", (
     expect(res.body.policies).toEqual([]);
   });
 
+  it("skips profile capability reads when root or an earlier selector already denies the policy", async () => {
+    const deniedConnectionId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc9";
+    const allowedConnectionId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc8";
+    const skippedProfileId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
+    const checkedProfileId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2";
+    const deniedRow = makePolicyRow("11111111-1111-4111-8111-111111111121", 100, {
+      connectionId: deniedConnectionId,
+      profileId: skippedProfileId,
+    });
+    const allowedRow = makePolicyRow("11111111-1111-4111-8111-111111111122", 200, {
+      connectionId: allowedConnectionId,
+      profileId: checkedProfileId,
+    });
+
+    mockAuthorize.mockImplementation(async (actor, action, resource) => ({
+      actor,
+      responsibleUserId: "user-1",
+      resource,
+      workContext: { runId: null, issueId: null, projectId: null },
+      decision: { allowed: true, reason: "allowed" },
+      audit: { authorization: { action, operation: resource.operation, reason: "allowed" } },
+      reauthorize: async () => undefined,
+    }));
+
+    const seenProfileIds: string[] = [];
+    mockCapability.mockImplementation(async (_actor, _action, resource: { connectionId?: string; profileId?: string }) => {
+      if (resource.profileId) seenProfileIds.push(resource.profileId);
+      const allowed = resource.connectionId !== deniedConnectionId;
+      return {
+        allowed,
+        reason: allowed ? "allowed" : "denied",
+        operation: "GET /companies/:companyId/tools/policies",
+      };
+    });
+
+    const { db } = makeMockDb(
+      new Map<unknown, () => Promise<unknown[]> | unknown[]>([
+        [toolPolicies, () => [deniedRow, allowedRow]],
+      ]),
+    );
+
+    const dbWithMemberships = {
+      ...db,
+      select: () => ({
+        from: (table: unknown) => {
+          if (table !== toolPolicies) {
+            const rows = [
+              { principalType: "agent", principalId: "agent-1" },
+              { principalType: "user", principalId: "user-1" },
+            ];
+            const builder: Record<string, unknown> = {
+              where: () => builder,
+              then: (onFulfilled?: (v: unknown[]) => unknown, onRejected?: (e: unknown) => unknown) =>
+                Promise.resolve(rows).then(onFulfilled, onRejected),
+            };
+            return builder;
+          }
+          return (db.select as () => { from: (t: unknown) => unknown })().from(table);
+        },
+      }),
+    } as unknown as Db;
+
+    const app = createApp(dbWithMemberships, {
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      onBehalfOfUserId: "user-1",
+      onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "operator", status: "active" }],
+      source: "agent_key",
+    });
+
+    const res = await request(app).get("/api/companies/company-1/tools/policies");
+    expect(res.status).toBe(200);
+    expect((res.body.policies as Array<{ id: string }>).map((row) => row.id)).toEqual([allowedRow.id]);
+    expect(seenProfileIds).toEqual([checkedProfileId]);
+  });
+
   it("throws 403 from filterConnectionManagementPolicies when an agent has no context even if rows is empty", async () => {
     const { db } = makeMockDb(new Map());
     const fakeReq = {

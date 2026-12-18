@@ -517,82 +517,117 @@ export async function filterConnectionManagementPolicies<T extends { selectors: 
   const context = connectionRequestContext(req);
   if (!context) throw forbidden("Connection management authority is required");
   if (rows.length === 0) return rows;
-  const ids = (selectors: Record<string, unknown>, key: string) =>
-    [selectors[key], ...(Array.isArray(selectors[`${key}s`]) ? selectors[`${key}s`] as unknown[] : [])]
-      .filter((id): id is string => typeof id === "string");
-  const allApplicationIds = new Set<string>();
-  const allCatalogEntryIds = new Set<string>();
-  for (const row of rows) {
-    for (const applicationId of ids(row.selectors, "applicationId")) allApplicationIds.add(applicationId);
-    for (const catalogEntryId of ids(row.selectors, "catalogEntryId")) allCatalogEntryIds.add(catalogEntryId);
-  }
-  const [applicationRows, catalogRows] = await Promise.all([
-    allApplicationIds.size > 0
-      ? db.select({ applicationId: toolConnections.applicationId, connectionId: toolConnections.id })
-          .from(toolConnections)
-          .where(and(inArray(toolConnections.applicationId, [...allApplicationIds]), eq(toolConnections.companyId, context.resource.companyId)))
-      : Promise.resolve([]),
-    allCatalogEntryIds.size > 0
-      ? db.select({ id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId })
-          .from(toolCatalogEntries)
-          .where(and(inArray(toolCatalogEntries.id, [...allCatalogEntryIds]), eq(toolCatalogEntries.companyId, context.resource.companyId)))
-      : Promise.resolve([]),
-  ]);
-  const connectionsByAppId = new Map<string, { connectionId: string }[]>();
-  for (const row of applicationRows) {
-    if (!row.applicationId) continue;
-    const key = row.applicationId.toLowerCase();
-    const list = connectionsByAppId.get(key) ?? [];
-    list.push({ connectionId: row.connectionId });
-    connectionsByAppId.set(key, list);
-  }
-  const connectionsByCatalogId = new Map<string, { connectionId: string }[]>();
-  for (const row of catalogRows) {
-    const key = row.id.toLowerCase();
-    const list = connectionsByCatalogId.get(key) ?? [];
-    list.push({ connectionId: row.connectionId });
-    connectionsByCatalogId.set(key, list);
-  }
-  const uniqueResources = new Map<string, Partial<ConnectionManagementResource>>();
-  const rowKeys = rows.map((row) => {
-    const resources: Partial<ConnectionManagementResource>[] = [{}];
-    for (const key of ["connectionId", "profileId", "gatewayId", "projectId", "issueId", "routineId"] as const) {
-      for (const id of ids(row.selectors, key)) resources.push({ [key]: id });
-    }
-    for (const id of ids(row.selectors, "agentId")) resources.push({ targetAgentId: id });
-    for (const applicationId of ids(row.selectors, "applicationId")) {
-      const linked = connectionsByAppId.get(applicationId.toLowerCase());
-      if (linked) resources.push(...linked);
-    }
-    for (const catalogEntryId of ids(row.selectors, "catalogEntryId")) {
-      const linked = connectionsByCatalogId.get(catalogEntryId.toLowerCase());
-      if (linked) resources.push(...linked);
-    }
-    const keys = new Set<string>();
-    for (const resource of resources) {
-      const key = JSON.stringify(Object.entries(resource).sort(([a], [b]) => a.localeCompare(b)));
-      keys.add(key);
-      if (!uniqueResources.has(key)) uniqueResources.set(key, resource);
-    }
-    return [...keys];
-  });
   const service = connectionManagementService(db);
-  const limitCapability = createConcurrencyLimiter(POLICY_CAPABILITY_CONCURRENCY);
-  const allowedEntries = await withFreshAuthorizationReads(() =>
-    Promise.all(
-      [...uniqueResources.entries()].map(([key, resource]) =>
-        limitCapability(async () => [
-          key,
-          (await service.capability(
-            req.actor,
-            "connections:profiles",
-            { ...context.resource, ...resource },
-            { mutation: false, readContext: context },
-          )).allowed,
-        ] as const),
-      ),
-    ),
-  );
-  const allowedByKey = new Map(allowedEntries);
-  return rows.filter((_, index) => rowKeys[index]!.every((key) => allowedByKey.get(key) === true));
+  return withFreshAuthorizationReads(async () => {
+    const rootAllowed = (await service.capability(
+      req.actor,
+      "connections:profiles",
+      { ...context.resource },
+      { mutation: false, readContext: context },
+    )).allowed;
+    if (!rootAllowed) return [];
+    const ids = (selectors: Record<string, unknown>, key: string) =>
+      [selectors[key], ...(Array.isArray(selectors[`${key}s`]) ? selectors[`${key}s`] as unknown[] : [])]
+        .filter((id): id is string => typeof id === "string");
+    const allApplicationIds = new Set<string>();
+    const allCatalogEntryIds = new Set<string>();
+    for (const row of rows) {
+      for (const applicationId of ids(row.selectors, "applicationId")) allApplicationIds.add(applicationId);
+      for (const catalogEntryId of ids(row.selectors, "catalogEntryId")) allCatalogEntryIds.add(catalogEntryId);
+    }
+    const [applicationRows, catalogRows] = await Promise.all([
+      allApplicationIds.size > 0
+        ? db.select({ applicationId: toolConnections.applicationId, connectionId: toolConnections.id })
+            .from(toolConnections)
+            .where(and(inArray(toolConnections.applicationId, [...allApplicationIds]), eq(toolConnections.companyId, context.resource.companyId)))
+        : Promise.resolve([]),
+      allCatalogEntryIds.size > 0
+        ? db.select({ id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId })
+            .from(toolCatalogEntries)
+            .where(and(inArray(toolCatalogEntries.id, [...allCatalogEntryIds]), eq(toolCatalogEntries.companyId, context.resource.companyId)))
+        : Promise.resolve([]),
+    ]);
+    const connectionsByAppId = new Map<string, { connectionId: string }[]>();
+    for (const row of applicationRows) {
+      if (!row.applicationId) continue;
+      const key = row.applicationId.toLowerCase();
+      const list = connectionsByAppId.get(key) ?? [];
+      list.push({ connectionId: row.connectionId });
+      connectionsByAppId.set(key, list);
+    }
+    const connectionsByCatalogId = new Map<string, { connectionId: string }[]>();
+    for (const row of catalogRows) {
+      const key = row.id.toLowerCase();
+      const list = connectionsByCatalogId.get(key) ?? [];
+      list.push({ connectionId: row.connectionId });
+      connectionsByCatalogId.set(key, list);
+    }
+    const lightResources = new Map<string, Partial<ConnectionManagementResource>>();
+    const profileResources = new Map<string, Partial<ConnectionManagementResource>>();
+    const rowChecks = rows.map((row) => {
+      const lightKeys = new Set<string>();
+      const profileKeys = new Set<string>();
+      const addLight = (resource: Partial<ConnectionManagementResource>) => {
+        const key = JSON.stringify(Object.entries(resource).sort(([a], [b]) => a.localeCompare(b)));
+        lightKeys.add(key);
+        if (!lightResources.has(key)) lightResources.set(key, resource);
+      };
+      for (const key of ["connectionId", "gatewayId", "projectId", "issueId", "routineId"] as const) {
+        for (const id of ids(row.selectors, key)) addLight({ [key]: id });
+      }
+      for (const id of ids(row.selectors, "agentId")) addLight({ targetAgentId: id });
+      for (const applicationId of ids(row.selectors, "applicationId")) {
+        const linked = connectionsByAppId.get(applicationId.toLowerCase());
+        if (linked) for (const resource of linked) addLight(resource);
+      }
+      for (const catalogEntryId of ids(row.selectors, "catalogEntryId")) {
+        const linked = connectionsByCatalogId.get(catalogEntryId.toLowerCase());
+        if (linked) for (const resource of linked) addLight(resource);
+      }
+      for (const profileId of ids(row.selectors, "profileId")) {
+        const resource: Partial<ConnectionManagementResource> = { profileId };
+        const key = JSON.stringify([["profileId", profileId]]);
+        profileKeys.add(key);
+        if (!profileResources.has(key)) profileResources.set(key, resource);
+      }
+      return { lightKeys: [...lightKeys], profileKeys: [...profileKeys] };
+    });
+    const limitCapability = createConcurrencyLimiter(POLICY_CAPABILITY_CONCURRENCY);
+    const evaluateResources = async (entries: ReadonlyArray<readonly [string, Partial<ConnectionManagementResource>]>) => {
+      const resolved = await Promise.all(
+        entries.map(([key, resource]) =>
+          limitCapability(async () => [
+            key,
+            (await service.capability(
+              req.actor,
+              "connections:profiles",
+              { ...context.resource, ...resource },
+              { mutation: false, readContext: context },
+            )).allowed,
+          ] as const),
+        ),
+      );
+      return new Map(resolved);
+    };
+    const lightAllowed = lightResources.size > 0
+      ? await evaluateResources([...lightResources.entries()])
+      : new Map<string, boolean>();
+    const survivingIndexes: number[] = [];
+    const neededProfiles = new Map<string, Partial<ConnectionManagementResource>>();
+    for (let index = 0; index < rowChecks.length; index += 1) {
+      const check = rowChecks[index]!;
+      if (!check.lightKeys.every((key) => lightAllowed.get(key) === true)) continue;
+      survivingIndexes.push(index);
+      for (const key of check.profileKeys) {
+        const resource = profileResources.get(key);
+        if (resource && !neededProfiles.has(key)) neededProfiles.set(key, resource);
+      }
+    }
+    const profileAllowed = neededProfiles.size > 0
+      ? await evaluateResources([...neededProfiles.entries()])
+      : new Map<string, boolean>();
+    return survivingIndexes
+      .filter((index) => rowChecks[index]!.profileKeys.every((key) => profileAllowed.get(key) === true))
+      .map((index) => rows[index]!);
+  });
 }
