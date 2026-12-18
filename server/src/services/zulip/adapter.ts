@@ -78,8 +78,9 @@ export function parseZulipThreadId(threadId: string): ZulipThread {
 }
 
 export function zulipHashEncode(value: string): string {
-  // Zulip's web hash URLs escape percent-encoded bytes using dots (`.20` instead of `%20`).
-  return encodeURIComponent(value).replace(/%/g, ".");
+  // Zulip web hash URLs decode every `.` as `%`, so literal periods must
+  // be escaped to `.2E` before replacing `%` with `.`.
+  return encodeURIComponent(value).replace(/\./g, "%2E").replace(/%/g, ".");
 }
 
 export function zulipConversationUrl(
@@ -229,7 +230,11 @@ export class ZulipChatAdapter implements Adapter<ZulipThread, ZulipRawMessage> {
   }
 
   isDM(threadId: string): boolean {
-    return this.decodeThreadId(threadId).kind === "direct";
+    const parsed = this.decodeThreadId(threadId);
+    // Zulip uses "private" messages for both 1:1 and multi-user group DMs.
+    // Treat only single-recipient threads as 1:1 DMs so group DMs enforce
+    // requireAtMention on new threads and honor allowGroupChats.
+    return parsed.kind === "direct" && parsed.userIds.length === 1;
   }
 
   parseMessage(raw: ZulipRawMessage): Message<ZulipRawMessage> {
@@ -375,19 +380,28 @@ export class ZulipChatAdapter implements Adapter<ZulipThread, ZulipRawMessage> {
     if (!Number.isSafeInteger(numericId) || numericId <= 0) {
       throw new Error("Invalid Zulip message ID for edit");
     }
-    const content = postableText(message).trim() || "(empty)";
-    await this.client.editMessage(numericId, content);
+    const chunks = splitZulipText(postableText(message));
+    const [firstChunk, ...overflowChunks] = chunks;
+    const editedContent = firstChunk ?? "(empty)";
+    await this.client.editMessage(numericId, editedContent);
+    let lastId = messageId;
+    let lastContent = editedContent;
+    for (const chunk of overflowChunks) {
+      const sent = await this.client.sendMessage(target, chunk);
+      lastId = sent.id;
+      lastContent = chunk;
+    }
     return {
-      id: messageId,
+      id: lastId,
       threadId,
       raw: {
-        id: numericId,
+        id: Number(lastId) || numericId,
         type: target.kind === "stream" ? "stream" : "private",
         sender_id: Number(this.botUserId) || 0,
         sender_email: this.client.botEmail,
         sender_full_name: this.botFullName,
         timestamp: Math.floor(Date.now() / 1_000),
-        content,
+        content: lastContent,
         ...(target.kind === "stream"
           ? {
               stream_id: target.streamId,

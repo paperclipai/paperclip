@@ -36,7 +36,7 @@ function providerResourceType(
   if (provider === "github") return "repository";
   if (provider === "imessage-photon") return "group_chat";
   if (provider === "discord") return "channel";
-  if (provider === "microsoft-teams")
+  if (provider === "microsoft-teams" || provider === "zulip")
     return surfaceKind === "linear_group" ? "group_chat" : "channel";
   // Telegram topics are task/thread boundaries inside one group resource. The
   // operator grants access to the chat once rather than having to rediscover
@@ -133,6 +133,9 @@ function chatSurfaceKind(
       ? "native_thread"
       : "linear_group";
   }
+  if (provider === "zulip" && thread.id.startsWith("zulip:dm:")) {
+    return "linear_group";
+  }
   return "native_thread";
 }
 
@@ -148,7 +151,7 @@ function nonDirectDestinationAllowed(
 ): boolean {
   if (!resource || resource.availability !== "available") return false;
   if (
-    endpoint.provider === "microsoft-teams" &&
+    (endpoint.provider === "microsoft-teams" || endpoint.provider === "zulip") &&
     resource.type === "group_chat"
   ) {
     return endpoint.allowGroupChats;

@@ -224,7 +224,7 @@ export function isIndividuallyToggleableResource(
   resourceType: string,
 ): boolean {
   return !(
-    provider === "microsoft-teams" &&
+    (provider === "microsoft-teams" || provider === "zulip") &&
     (resourceType === "direct_message" || resourceType === "group_chat")
   );
 }
@@ -696,10 +696,14 @@ function Settings({
               }
             />
           )}
-          {endpoint.provider === "microsoft-teams" && (
+          {(endpoint.provider === "microsoft-teams" || endpoint.provider === "zulip") && (
             <SettingToggle
               label="Allow group chats"
-              detail="The bot may participate in group chats where it is installed."
+              detail={
+                endpoint.provider === "zulip"
+                  ? "The bot may participate in multi-user group direct messages when @mentioned."
+                  : "The bot may participate in group chats where it is installed."
+              }
               checked={endpoint.allowGroupChats ?? false}
               pending={updateEndpoint.isPending}
               onChange={(allowGroupChats) =>

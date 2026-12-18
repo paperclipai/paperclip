@@ -117,6 +117,17 @@ describe("Zulip thread identities and URLs", () => {
     );
   });
 
+  it("escapes literal periods in topic hash URLs", () => {
+    const id = encodeZulipThreadId({
+      kind: "stream",
+      streamId: 17,
+      topic: "v1.2.release",
+    });
+    expect(zulipConversationUrl("https://zulip.example.com", id, "901")).toBe(
+      "https://zulip.example.com/#narrow/channel/17/topic/v1.2E2.2Erelease/near/901",
+    );
+  });
+
   it("sorts DM participant IDs canonically and builds DM URLs", () => {
     const id = encodeZulipThreadId({ kind: "direct", userIds: [42, 7, 42] });
     expect(id).toBe("zulip:dm:7,42");
@@ -550,5 +561,46 @@ describe("ZulipChatAdapter and ZulipReceiver", () => {
     expect(badQueuePolls).toBe(2);
     expect(backoffSpy).toHaveBeenCalledTimes(1);
     expect(processed).toEqual([701]);
+  });
+
+  it("treats only single-recipient direct threads as 1:1 DMs and chunks long editMessage payloads", async () => {
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, method: init?.method, body: init?.body ? String(init.body) : undefined });
+      if (init?.method === "PATCH") {
+        return jsonResponse({ result: "success" });
+      }
+      return jsonResponse({ result: "success", id: 999 });
+    });
+
+    const client = new ZulipClient({
+      siteUrl: "https://zulip.local",
+      botEmail: "bot@zulip.local",
+      apiKey: "secret",
+      fetchImpl: fetchMock as typeof fetch,
+    });
+    const adapter = new ZulipChatAdapter({
+      userName: "bot@zulip.local",
+      botUserId: "9",
+      botFullName: "Lead Bot",
+      client,
+    });
+
+    expect(adapter.isDM("zulip:dm:42")).toBe(true);
+    expect(adapter.isDM("zulip:dm:42,43")).toBe(false);
+    expect(adapter.isDM("zulip:stream:5:b3Bz")).toBe(false);
+
+    const longBody = `${"A".repeat(6_000)}\n\n${"B".repeat(6_000)}`;
+    const editRes = await adapter.editMessage("zulip:stream:5:b3Bz", "123", {
+      markdown: longBody,
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.method).toBe("PATCH");
+    expect(calls[0]?.url).toContain("/api/v1/messages/123");
+    expect(calls[1]?.method).toBe("POST");
+    expect(calls[1]?.url).toContain("/api/v1/messages");
+    expect(editRes.id).toBe("999");
   });
 });

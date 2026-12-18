@@ -176,14 +176,24 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
       ) {
         destinationAccepting = await admitPhotonDestination({ endpoint, currentEndpoint, thread }, tx);
       }
+      if (
+        endpointAccepting &&
+        endpoint.provider === "zulip" &&
+        !thread.isDM &&
+        thread.id.startsWith("zulip:dm:")
+      ) {
+        await ensureResource(endpoint, thread, false, tx);
+        destinationAccepting = currentEndpoint.allowGroupChats;
+      }
       const slackMentionedBot =
         endpoint.provider === "slack"
           ? slackMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
-      // Zulip DMs are private to the sender, and subscribed stream topics represent
-      // discrete threads the bot already joined after an explicit @mention.
-      // Exempt DMs and subscribed topic replies from repeating @mention while
-      // still gating new stream topics against accidental wakes and bot loops.
+      // Zulip 1:1 DMs are private to the sender, and subscribed stream topics
+      // represent discrete threads the bot already joined after an explicit
+      // @mention. Exempt 1:1 DMs and subscribed topic replies from repeating
+      // @mention while gating new stream topics and multi-user group DMs
+      // against accidental wakes and bot loops.
       const mentionRequired =
         (endpoint.provider === "slack" &&
           !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) ||
@@ -239,7 +249,8 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         (!thread.isDM &&
           (endpoint.provider === "microsoft-teams" ||
             endpoint.provider === "telegram" ||
-            endpoint.provider === "imessage-photon") &&
+            endpoint.provider === "imessage-photon" ||
+            (endpoint.provider === "zulip" && thread.id.startsWith("zulip:dm:"))) &&
           (!accepting || provisionalTeamsSetupReply));
       const ignoredAt = accepting ? null : new Date();
       const inactiveReason = !endpointAccepting

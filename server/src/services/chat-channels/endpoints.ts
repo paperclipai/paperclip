@@ -379,7 +379,7 @@ function providerSetupState(
         // enables that surface, even when this process is running against a
         // database created before the column default was hardened.
         requireAtMention: input.provider === "slack" || input.provider === "zulip",
-        allowGroupChats: !["microsoft-teams", "speko"].includes(input.provider),
+        allowGroupChats: !["microsoft-teams", "speko", "zulip"].includes(input.provider),
         allowUnlinkedPeople: !["slack", "imessage-photon", "speko", "zulip"].includes(input.provider),
         capabilities: CAPABILITIES[input.provider],
         setup: {
