@@ -184,4 +184,39 @@ describe("invokeWorkspaceProvider poll pacing", () => {
     // After the 1200ms transport error, backoff must still wait ~1000ms before retrying (>= 2200ms gap).
     expect(callStarts[2]! - callStarts[1]!).toBeGreaterThanOrEqual(2_200);
   });
+
+  it("preserves the 1000ms first-poll gap after a timed-out submit followed by a fast pending submit", async () => {
+    vi.useFakeTimers();
+    const callStarts: number[] = [];
+    const deadline = new Date(Date.now() + 60_000).toISOString();
+    let callIndex = 0;
+
+    const fakeWorkers = {
+      getWorker: () => ({ supportedMethods: ["workspaceOperation", "workspacePrepare"] }),
+      call: async (_pluginId: string, _method: string, params: { phase: string }) => {
+        callStarts.push(Date.now());
+        const idx = callIndex++;
+        if (idx === 0) {
+          expect(params.phase).toBe("submit");
+          await new Promise((resolve) => setTimeout(resolve, 15_000));
+          throw rpcTimeout();
+        }
+        if (idx === 1) {
+          expect(params.phase).toBe("submit");
+          return { kind: "pending", deadline };
+        }
+        expect(params.phase).toBe("poll");
+        return prepared;
+      },
+    } as never;
+
+    const pending = invokeWorkspaceProvider(fakeWorkers, request);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+
+    expect(result).toMatchObject({ kind: "prepared" });
+    expect(callStarts).toHaveLength(3);
+    // The first poll must wait a full 1000ms after the fast second submit, not 100ms.
+    expect(callStarts[2]! - callStarts[1]!).toBeGreaterThanOrEqual(1_000);
+  });
 });

@@ -184,9 +184,11 @@ export async function invokeWorkspaceProvider(workers: WorkspaceWorkers, params:
 
 async function submitWorkspacePrepare(workers: Pick<WorkspaceWorkers, "call">, params: ProviderRequest, rpcTimeout: number) {
   for (let attempt = 1; ; attempt++) {
+    const startedAt = performance.now();
     const submit = { ...params, phase: "submit" as const, deadline: new Date(Date.now() + rpcTimeout).toISOString() };
     try {
-      return parseWorkspacePrepareResult(submit, await workers.call(params.pluginId, "workspacePrepare", submit, rpcTimeout));
+      const receipt = parseWorkspacePrepareResult(submit, await workers.call(params.pluginId, "workspacePrepare", submit, rpcTimeout));
+      return { receipt, startedAt };
     } catch (error) {
       if (attempt >= prepareSubmitAttempts || workspaceProviderCallFailure(error).kind !== "timeout") throw error;
     }
@@ -195,8 +197,8 @@ async function submitWorkspacePrepare(workers: Pick<WorkspaceWorkers, "call">, p
 
 async function prepareWorkspaceWithPolling(workers: Pick<WorkspaceWorkers, "call">, params: ProviderRequest) {
   const rpcTimeout = 15_000;
-  let lastAttemptStartedAt = performance.now();
-  const receipt = await submitWorkspacePrepare(workers, params, rpcTimeout);
+  const { receipt, startedAt: submitStartedAt } = await submitWorkspacePrepare(workers, params, rpcTimeout);
+  let lastAttemptStartedAt = submitStartedAt;
   if (receipt.kind === "unsupported") return null;
   if (receipt.kind === "prepared") return receipt;
   const offeredMs = Date.parse(receipt.deadline) - Date.now();

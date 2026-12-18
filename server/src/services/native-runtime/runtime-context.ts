@@ -88,6 +88,13 @@ function createConcurrencyLimiter(limit: number) {
 
 const withAssetIoSlot = createConcurrencyLimiter(MAX_ASSET_IO_CONCURRENCY);
 
+async function awaitAllSettledOrThrow(promises: readonly Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(promises);
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+  }
+}
+
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const safeRelativePath = (value: string, label: string) => {
   const normalized = value.replaceAll("\\", "/");
@@ -205,7 +212,7 @@ async function collectDirectoryFilesWithSnapshot(
 
 async function makeDirectoriesReadOnly(directory: string): Promise<void> {
   const entries = await withAssetIoSlot(() => fs.readdir(directory, { withFileTypes: true }));
-  await Promise.all(
+  await awaitAllSettledOrThrow(
     entries
       .filter((entry) => entry.isDirectory())
       .map((entry) => makeDirectoriesReadOnly(path.join(directory, entry.name))),
@@ -310,10 +317,10 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
             const dir = path.dirname(path.join(stagingRoot, file.path));
             if (dir !== stagingRoot) parentDirs.add(dir);
           }
-          await Promise.all([...parentDirs].map((dir) =>
+          await awaitAllSettledOrThrow([...parentDirs].map((dir) =>
             withAssetIoSlot(() => fs.mkdir(dir, { recursive: true, mode: 0o700 })),
           ));
-          await Promise.all(files.map((file) =>
+          await awaitAllSettledOrThrow(files.map((file) =>
             withAssetIoSlot(async () => {
               const target = path.join(stagingRoot, file.path);
               await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
@@ -323,7 +330,7 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
         } else {
           await files.populate(stagingRoot);
           if (legacyModes) {
-            await Promise.all(manifestFiles.map((file) =>
+            await awaitAllSettledOrThrow(manifestFiles.map((file) =>
               withAssetIoSlot(() => fs.chmod(path.join(stagingRoot, file.path), file.mode)),
             ));
           }
