@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/macos-runner-runtime.yml
+      - .github/scripts/resolve-stale-lockfile.mjs
       - .github/workflows/docker.yml
       - .github/workflows/docker-merge-group.yml
       - Dockerfile
@@ -44,17 +45,7 @@ jobs:
           node-version: 24.21.0
           package-manager-cache: false
       - name: Resolve stale lockfile before hashing runtime inputs
-        run: |
-          set -euo pipefail
-          if ! pnpm install --frozen-lockfile --lockfile-only --offline --ignore-scripts; then
-            pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
-            changed="$(git status --porcelain)"
-            if [ -n "$changed" ] && printf '%s\n' "$changed" | grep -Fvq ' pnpm-lock.yaml'; then
-              echo "Unexpected files changed during lockfile resolution:"
-              echo "$changed"
-              exit 1
-            fi
-          fi
+        run: node .github/scripts/resolve-stale-lockfile.mjs
       - name: Find an identical runtime from a successful master image build
         id: cached
         env:
