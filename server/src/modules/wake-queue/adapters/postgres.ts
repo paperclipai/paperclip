@@ -225,10 +225,11 @@ function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): 
     // completed run already received them, nothing is left to start, and a
     // reviewed chat run with no message cannot be attested.
     (queuedReason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON && payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION);
+  const executionStageFollowUp = hasExecutionStageFollowUpWakeContext(deferredContextSeed, row.agentId);
   const preservesIndependentContinuation =
     hasInteractionContinuationWakeContext(deferredContextSeed) ||
     deferredContextSeed.resumeIntent === true ||
-    hasExecutionStageFollowUpWakeContext(deferredContextSeed, row.agentId) ||
+    executionStageFollowUp ||
     !queuedWakeIsCommentOnly;
 
   return {
@@ -243,6 +244,7 @@ function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): 
     payload,
     queuedCommentIds,
     preservesIndependentContinuation,
+    executionStageFollowUp,
     deferredContextSeed,
     deferredCommentIds,
     wakeReason,

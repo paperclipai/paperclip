@@ -68,6 +68,7 @@ function wakeCandidate(overrides: Partial<DeferredWakeCandidate> = {}): Deferred
     payload: {},
     queuedCommentIds: [],
     preservesIndependentContinuation: false,
+    executionStageFollowUp: false,
     deferredContextSeed: {},
     deferredCommentIds: [],
     wakeReason: "issue_commented",
@@ -317,6 +318,7 @@ describe("releaseIssueExecution", () => {
       queuedCommentIds,
       deferredCommentIds: queuedCommentIds,
       preservesIndependentContinuation: true,
+      executionStageFollowUp: true,
       deferredContextSeed: {
         issueId: ISSUE.id,
         wakeReason: "issue_commented",
@@ -347,6 +349,56 @@ describe("releaseIssueExecution", () => {
       deferredAgent: expect.objectContaining({ id: AGENT.id }),
     }));
     expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+  });
+
+  it("delivers a queued execution-stage follow-up question without reopening an approved task", async () => {
+    const queuedCommentIds = ["question-comment"];
+    const completedState = {
+      status: "pending",
+      currentStageId: "approval-stage",
+      currentStageIndex: 1,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", userId: "human-approver" },
+      completedStageIds: [],
+      lastDecisionId: "decision-1",
+      lastDecisionOutcome: "approved",
+    };
+    const candidate = wakeCandidate({
+      agentId: AGENT.id,
+      queuedCommentIds,
+      deferredCommentIds: queuedCommentIds,
+      preservesIndependentContinuation: true,
+      executionStageFollowUp: true,
+      deferredContextSeed: {
+        issueId: ISSUE.id,
+        wakeReason: "issue_commented",
+        wakeCommentIds: queuedCommentIds,
+        executionStageFollowUpAgentId: AGENT.id,
+      },
+    });
+    const queue = [candidate];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: queuedCommentIds, containedSelfAuthoredComment: false })),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(
+        createFakeHost(),
+        transaction,
+        { ...ISSUE, status: "done", assigneeAgentId: null, assigneeUserId: "human-approver", executionState: completedState },
+        { ...RUN, agentId: "return-agent", status: "succeeded" },
+      ),
+      recovery: createFakeRecovery(),
+    });
+
+    const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+
+    expect(result.outcome.kind).toBe("promoted");
+    expect(transaction.reopenIssue).not.toHaveBeenCalled();
+    expect(transaction.finalizePromotedWake).toHaveBeenCalledWith(expect.objectContaining({
+      wakeId: candidate.id,
+      issue: expect.objectContaining({ status: "done", executionState: completedState }),
+    }));
   });
 
   it("does not promote an unmarked non-assignee comment wake while a human remains assigned", async () => {

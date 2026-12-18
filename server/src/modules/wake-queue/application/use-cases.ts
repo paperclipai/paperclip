@@ -370,7 +370,12 @@ async function promoteDeferredWake(
   let shouldReopen = false;
   const freshDeferredCommentIds = workingCandidate.deferredCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
   const freshQueuedCommentIds = workingCandidate.queuedCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
+  // An execution-stage follow-up wake is permission to answer a question,
+  // not permission to reopen work. When the pending stage was approved or the
+  // task was cancelled while the question waited in the queue, the answer
+  // still runs, but it must not reopen the terminal task or clear its state.
   if (
+    !workingCandidate.executionStageFollowUp &&
     !workingCandidate.authorizedFailedChatRetry &&
     freshDeferredCommentIds.length > 0 &&
     (currentIssue.status === "done" || currentIssue.status === "cancelled")
@@ -413,6 +418,7 @@ async function promoteDeferredWake(
   let reopenForAnswer = false;
   if (
     !shouldReopen &&
+    !workingCandidate.executionStageFollowUp &&
     currentIssue.status === "done" &&
     workingCandidate.requestedByActorType === "user" &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
