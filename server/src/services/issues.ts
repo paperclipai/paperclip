@@ -10898,6 +10898,11 @@ export function issueService(db: Db) {
 
       const idempotencyKey = data.idempotencyKey?.trim();
       if (idempotencyKey) {
+        // Match the company create path: keys past the retention window no
+        // longer replay, so an expired key falls through and creates new work.
+        const idempotencyKeyRetentionCutoff = new Date(
+          Date.now() - ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_MS,
+        );
         const existingChild = await childDb
           .select({ issue: issues })
           .from(issueCreateIdempotencyKeys)
@@ -10906,6 +10911,7 @@ export function issueService(db: Db) {
             and(
               eq(issueCreateIdempotencyKeys.companyId, parent.companyId),
               eq(issueCreateIdempotencyKeys.idempotencyKey, idempotencyKey),
+              gte(issueCreateIdempotencyKeys.createdAt, idempotencyKeyRetentionCutoff),
             ),
           )
           .limit(1)
