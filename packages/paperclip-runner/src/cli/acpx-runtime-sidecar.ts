@@ -483,6 +483,10 @@ async function dispatch(
     const currentTurnId = boundedIdentity(request.params.turnId, "turnId");
     const activeAgent = openParams!.agent;
     turnId = currentTurnId;
+    // Drop aborted tool records from previous turns so the map cannot grow
+    // unboundedly across turns. Entries for the current turn are added only
+    // after this point, when a tool call is aborted.
+    abortedTools.clear();
     turnStartedInProcess = true;
     disarmProviderTurn();
     toolUseAdmission?.beginTurn(currentTurnId);
@@ -651,10 +655,12 @@ async function dispatch(
     const expectedTurnId = boundedIdentity(request.params.turnId, "turnId");
     const pending = tools.get(callId);
     if (!pending) {
-      if (
-        turnId === expectedTurnId &&
-        abortedTools.get(callId) === expectedTurnId
-      ) {
+      // A tool call aborted during an earlier turn leaves an abortedTools
+      // record. A late tool.resolve for it must be absorbed (resolved: true)
+      // so the Runner does not fail closed on a retired provider tool call,
+      // even once that turn has ended. The turn.start gate keeps the map
+      // bounded by clearing previous turns' entries.
+      if (abortedTools.get(callId) === expectedTurnId) {
         abortedTools.delete(callId);
         return { resolved: true };
       }
@@ -1480,9 +1486,10 @@ function rejectTurnWaiters(terminalTurnId: string, message: string): void {
     pending.cleanup();
     pending.reject(new Error(message));
   }
-  for (const [callId, abortedTurnId] of abortedTools) {
-    if (abortedTurnId === terminalTurnId) abortedTools.delete(callId);
-  }
+  // Aborted tool records are intentionally kept: a late tool.resolve for an
+  // aborted call is absorbed by the tool.resolve handler instead of being
+  // rejected as a retired provider tool call. Previous turns' records are
+  // cleared at the next turn.start.
   for (const [requestId, pending] of inputs) {
     if (pending.turnId !== terminalTurnId || !inputs.delete(requestId))
       continue;

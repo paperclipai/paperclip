@@ -1254,12 +1254,75 @@ describe("qualified ACPX runtime sidecar", () => {
       await sidecar.next((frame) => frame.eventType === "runtime.turn_terminal" && (frame.payload as Record<string, unknown>).status === "completed");
 
       expect(await request(9, "tool.resolve", { turnId: "active-turn", callId: "aborted-before-end", result: { skills: [] } }))
-        .toMatchObject({ ok: false, error: { code: "ACPX_TOOL_CALL_STALE" } });
+        .toMatchObject({ ok: true, result: { resolved: true } });
 
       const outcomes = readFileSync(join(root, "outcomes"), "utf8");
       expect(outcomes).toContain("timed-out:ACPX tool call was cancelled");
       expect(outcomes).toContain("timed-out-dup:ACPX tool call is duplicated");
       expect(outcomes).toContain('follow-up:{"docs":2}');
+    } finally { await sidecar.close(); rmSync(root, { recursive: true, force: true }); }
+  }, 15000);
+
+  it("absorbs a late tool.resolve for an aborted tool whose turn has ended instead of rejecting it as retired", async () => {
+    const root = mkdtempSync(join(tmpdir(), "acpx-late-resolve-ended-turn-"));
+    const loader = join(root, "loader.mjs"), fixture = join(root, "host.mjs");
+    const base = new URL("../test-support/acpx-blocked-output-host.mjs", import.meta.url).href;
+    writeFileSync(fixture, `import { AcpxRuntimeHost as Base } from ${JSON.stringify(base)};
+      import { appendFileSync } from "node:fs";
+      import { join } from "node:path";
+      export class AcpxRuntimeHost extends Base {
+        static async open(options) { const host = await Base.open(options); Object.setPrototypeOf(host, this.prototype); return host; }
+        startTurn({ requestId }) {
+          let finishTurn;
+          const result = new Promise((resolve) => { finishTurn = resolve; });
+          // A call aborted while the turn is active leaves an abortedTools record.
+          const lateController = new AbortController();
+          this.options.semanticTools.handler({ callId: "late-call", tool: "search_skills", arguments: {}, signal: lateController.signal })
+            .catch((error) => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT, "outcomes"), "late-call:" + error.message + "\\n"));
+          lateController.abort();
+          // A second call ends the turn once its result is delivered.
+          const endController = new AbortController();
+          this.options.semanticTools.handler({ callId: "end-call", tool: "list_documents", arguments: {}, signal: endController.signal })
+            .then((value) => {
+              appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT, "outcomes"), "end-call:" + JSON.stringify(value) + "\\n");
+              finishTurn({ status: "completed", stopReason: "end_turn" });
+            });
+          return { requestId, promptStarted: Promise.resolve(), result, events: (async function*() {})() };
+        }
+      }`);
+    writeFileSync(loader, `import { registerHooks } from "node:module"; import { pathToFileURL } from "node:url";
+      registerHooks({resolve(specifier,context,next){
+        if(context.parentURL?.includes("/acpx-runtime-sidecar.") && specifier.endsWith("/runtime-host.js"))
+          return {url:pathToFileURL(${JSON.stringify(fixture)}).href,shortCircuit:true};
+        return next(specifier,context);
+      }});`);
+    const sidecar = new SidecarProcess({ loader, environment: { PAPERCLIP_TEST_OUTPUT_ROOT: root } });
+    children.add(sidecar);
+    const request = async (id: number, command: string, params: Record<string, unknown>) => {
+      sidecar.write({ protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION, id, command, params });
+      return await sidecar.next((frame) => frame.id === id);
+    };
+    try {
+      sidecar.write(initializeRequest(1, "codex"));
+      expect(await sidecar.next((frame) => frame.id === 1)).toMatchObject({ ok: true });
+      expect(await request(2, "session.open", {
+        agent: "codex", model: "gpt-5.6-sol", runtimeDirectory: root, workingDirectory: root,
+        normalizedSessionId: "late-resolve-session", permissionMode: "deny-all", systemInstructions: "Test late resolve after turn end.", tools: [],
+      })).toMatchObject({ ok: true });
+      expect(await request(3, "run.attach", { runId: "late-resolve-run", catalogRevision: 1, tools: [] })).toMatchObject({ ok: true });
+      expect(await request(4, "turn.start", { turnId: "turn-1", message: "Run tools." })).toMatchObject({ ok: true });
+      await sidecar.next((frame) => frame.eventType === "runtime.tool_called" && (frame.payload as Record<string, unknown>).callId === "end-call");
+      expect(await request(5, "tool.resolve", { turnId: "turn-1", callId: "end-call", result: { docs: 1 } }))
+        .toMatchObject({ ok: true, result: { resolved: true } });
+      await sidecar.next((frame) => frame.eventType === "runtime.turn_terminal" && (frame.payload as Record<string, unknown>).status === "completed");
+      // The sidecar no longer tracks "late-call" (its turn ended). Its late
+      // tool.resolve must be absorbed so the Runner does not fail closed on a
+      // retired provider tool call.
+      expect(await request(6, "tool.resolve", { turnId: "turn-1", callId: "late-call", result: { skills: [] } }))
+        .toMatchObject({ ok: true, result: { resolved: true } });
+      const outcomes = readFileSync(join(root, "outcomes"), "utf8");
+      expect(outcomes).toContain("late-call:ACPX tool call was cancelled");
+      expect(outcomes).toContain("end-call:{\"docs\":1}");
     } finally { await sidecar.close(); rmSync(root, { recursive: true, force: true }); }
   }, 15000);
 
