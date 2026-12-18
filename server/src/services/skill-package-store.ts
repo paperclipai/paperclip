@@ -814,7 +814,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const touchedAtMs = existingUpload.claimedAt ? Date.parse(existingUpload.claimedAt) : Number.NaN;
     const touchedAt = Number.isFinite(touchedAtMs) ? new Date(touchedAtMs) : null;
     const leaseState = await proveControllerInstance(db, owner.bootId, touchedAt);
-    return leaseState === "stopped" || leaseState === "fenced" || leaseState === "expired";
+    return leaseState === "stopped" || leaseState === "fenced";
   }
   async function prepare(companyId: string, files: CompanySkillVersionFileInventoryEntry[], migrateLegacy = false, cancellation?: AbortSignal, restore?: SkillPackageRestoreRecipe): Promise<string> {
     cancellation?.throwIfAborted();
@@ -870,7 +870,10 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         const reclaimGuard = ownerDead && existing.upload?.token
           ? sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now() or ${snapshots.upload}->>'token' = ${existing.upload.token})`
           : sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now())`;
-        const [claimed] = await db.update(snapshots).set({ upload }).where(and(scope(companyId, existing.id),
+        const [claimed] = await db.update(snapshots).set({
+          upload,
+          maintenanceAt: sql`coalesce(${snapshots.maintenanceAt}, now() + interval '24 hours')`,
+        }).where(and(scope(companyId, existing.id),
           sql`${snapshots.storage} is null`,
           reclaimGuard)).returning(descriptorColumns);
         if (claimed) { currentControllerProcessStamp(); existing = claimed; break; }

@@ -4,7 +4,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { agents, companies, companySkillRepositorySnapshots, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
+  CONTROLLER_LEASE_FENCE_GRACE_MS, CONTROLLER_LEASE_RENEW_MS, CONTROLLER_LEASE_SELF_FENCE_MS, CONTROLLER_LEASE_TTL_MS,
+  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, effectiveControllerLeaseFenceGraceMs,
+  effectiveControllerLeaseRenewMs, effectiveControllerLeaseSelfFenceMs, effectiveControllerLeaseTtlMs,
+  proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
   resetControllerInstanceLeaseForTests, stopControllerInstanceLease, tickControllerInstanceLease,
 } from "../services/controller-instance-lease.js";
 import { currentControllerBootId, currentControllerProcessStamp, currentProcessSpaceHash } from "../services/controller-process-identity.js";
@@ -674,5 +677,23 @@ suite("controller instance lease: a replaced container's records are provable", 
       expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("expired");
       expect(capturedNextRunAt?.()).toBeNull();
     } finally { vi.useRealTimers(); }
+  });
+
+  it("derives and clamps lease timing overrides together so renew and self-fence never outrun TTL", () => {
+    expect(effectiveControllerLeaseTtlMs()).toBe(CONTROLLER_LEASE_TTL_MS);
+    expect(effectiveControllerLeaseRenewMs()).toBe(CONTROLLER_LEASE_RENEW_MS);
+    expect(effectiveControllerLeaseFenceGraceMs()).toBe(CONTROLLER_LEASE_FENCE_GRACE_MS);
+    expect(effectiveControllerLeaseSelfFenceMs()).toBe(CONTROLLER_LEASE_SELF_FENCE_MS);
+
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "4000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", "60000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", "90000");
+    expect(effectiveControllerLeaseTtlMs()).toBe(4_000);
+    expect(effectiveControllerLeaseRenewMs()).toBeLessThanOrEqual(2_000);
+    expect(effectiveControllerLeaseFenceGraceMs()).toBe(Math.floor(4_000 / 3));
+    expect(effectiveControllerLeaseSelfFenceMs()).toBeLessThanOrEqual(4_000);
+    expect(effectiveControllerLeaseSelfFenceMs()).toBeLessThan(
+      effectiveControllerLeaseTtlMs() + effectiveControllerLeaseFenceGraceMs(),
+    );
   });
 });

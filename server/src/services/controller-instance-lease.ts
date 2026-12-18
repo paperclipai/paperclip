@@ -34,15 +34,22 @@ export function effectiveControllerLeaseTtlMs(): number {
 }
 
 export function effectiveControllerLeaseRenewMs(): number {
-  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", CONTROLLER_LEASE_RENEW_MS, 250);
-}
-
-export function effectiveControllerLeaseSelfFenceMs(): number {
-  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", CONTROLLER_LEASE_SELF_FENCE_MS, 500);
+  const ttlMs = effectiveControllerLeaseTtlMs();
+  const maxSafeRenewMs = Math.max(250, Math.floor(ttlMs / 2));
+  const defaultRenewMs = Math.min(CONTROLLER_LEASE_RENEW_MS, Math.max(250, Math.floor(ttlMs / 3)));
+  return Math.min(readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", defaultRenewMs, 250), maxSafeRenewMs);
 }
 
 export function effectiveControllerLeaseFenceGraceMs(): number {
-  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_FENCE_GRACE_MS", CONTROLLER_LEASE_FENCE_GRACE_MS, 250);
+  const ttlMs = effectiveControllerLeaseTtlMs();
+  const defaultFenceGraceMs = Math.min(CONTROLLER_LEASE_FENCE_GRACE_MS, Math.max(250, Math.floor(ttlMs / 3)));
+  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_FENCE_GRACE_MS", defaultFenceGraceMs, 250);
+}
+
+export function effectiveControllerLeaseSelfFenceMs(): number {
+  const ttlMs = effectiveControllerLeaseTtlMs();
+  const defaultSelfFenceMs = Math.min(CONTROLLER_LEASE_SELF_FENCE_MS, Math.max(500, Math.floor((ttlMs * 2) / 3)));
+  return Math.min(readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", defaultSelfFenceMs, 500), ttlMs);
 }
 
 /** A stamp counts as held work for a full lease, so a slow ownership write commits before the lease can lapse. */
@@ -51,8 +58,10 @@ const effectiveStampCommitGraceMs = () => effectiveControllerLeaseTtlMs();
 const effectiveSettleRecheckMinMs = () => Math.min(5_000, effectiveControllerLeaseRenewMs());
 /** A renewal that has not answered within this bound counts as failed. */
 const RENEW_TIMEOUT_MS = 10_000;
+const effectiveRenewTimeoutMs = () => Math.min(RENEW_TIMEOUT_MS, Math.max(500, Math.floor(effectiveControllerLeaseTtlMs() / 2)));
 /** Server-side cancel for a renewal statement, below the client timeout. */
 export const RENEW_STATEMENT_TIMEOUT_MS = 8_000;
+const effectiveRenewStatementTimeoutMs = () => Math.min(RENEW_STATEMENT_TIMEOUT_MS, Math.max(250, effectiveRenewTimeoutMs() - 250));
 const effectiveRetryMs = () => Math.min(5_000, effectiveControllerLeaseRenewMs());
 
 export type ControllerInstanceState = "live" | "grace" | "expired" | "fenced" | "stopped";
@@ -120,7 +129,8 @@ function holdsStampedWorkSql(bootId: string) {
     or exists (select 1 from native_run_finalizations where controller_boot_id = ${bootId}
       and phase not in ('committed', 'terminal_failure', 'applied'))
     or exists (select 1 from heartbeat_runs where status = 'running' and controller_boot_id::text = ${bootId})
-    or exists (select 1 from company_skill_repository_snapshots where storage is null
+    or exists (select 1 from company_skill_repository_snapshots where maintenance_at is not null
+      and storage is null
       and upload->'ownerStamp'->>'bootId' = ${bootId}
       and (upload->>'expiresAt')::timestamptz > now()))`;
 }
@@ -174,7 +184,7 @@ function renewInDatabase(
       returning epoch, ${holds} as holds, ${records} as records`) as unknown as Promise<Array<{ epoch: string | number; holds: boolean; records: boolean }>>;
     let rows: Awaited<ReturnType<typeof renew>>;
     try {
-      rows = await renew(controllerInstanceLeaseDb(db, { statementTimeoutMs: RENEW_STATEMENT_TIMEOUT_MS }));
+      rows = await renew(controllerInstanceLeaseDb(db, { statementTimeoutMs: effectiveRenewStatementTimeoutMs() }));
     } catch (error) {
       // A connection pooler may refuse the startup parameter: renew without it.
       if (!/unsupported startup parameter/i.test(error instanceof Error ? error.message : String(error))) throw error;
@@ -269,7 +279,7 @@ export async function tickControllerInstanceLease(): Promise<void> {
   const stampedRecently = Date.now() - current.lastStampWallAt < effectiveStampCommitGraceMs()
     || (current.unobservedStampSince !== null && Date.now() - current.unobservedStampSince < effectiveUnobservedStampCapMs());
   let result: RenewResult | "failed";
-  try { result = await withTimeout(current.renew(stampedRecently), RENEW_TIMEOUT_MS); } catch (error) {
+  try { result = await withTimeout(current.renew(stampedRecently), effectiveRenewTimeoutMs()); } catch (error) {
     logger.warn({ err: error }, "controller instance lease renewal failed");
     result = "failed";
   }
@@ -357,7 +367,7 @@ async function ownEpoch(): Promise<number | null> {
   const current = state;
   if (!current || current.stopped) return null;
   if (current.epoch === null) {
-    const result = await withTimeout(current.renew(false), RENEW_TIMEOUT_MS).catch(() => null);
+    const result = await withTimeout(current.renew(false), effectiveRenewTimeoutMs()).catch(() => null);
     if (result === "fenced") return null;
   }
   return current.epoch;
