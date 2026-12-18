@@ -196,6 +196,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const [tool] = await f.gatewayTools(f.agentA.id);
     const ids = [tool!.catalogEntryId!];
     const [direct] = await f.resolve(ids);
+    const search = () => f.gateway.searchRunTools({ ...f.binding, query: "" });
     const call = () => f.gateway.executeTool({
       sessionToken: f.binding.sessionToken, tool: tool!.name, parameters: {}, idempotencyKey: randomUUID(),
       runTarget: { ...f.binding, ref: direct!.ref },
@@ -203,13 +204,16 @@ const support = await getEmbeddedPostgresTestSupport();
     const before = executeCalls();
     await db.update(issues).set({ workMode: "skill_test" }).where(eq(issues.id, f.binding.issueId));
     expect(await f.resolve(ids)).toEqual([]);
+    expect((await search()).tools).toEqual([]);
     await expect(call()).rejects.toThrow();
     await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, f.binding.issueId));
     await db.update(toolConnections).set({ credentialPolicy: "per_user" }).where(eq(toolConnections.id, connectionId));
     await db.insert(connectionGrants).values({ companyId: f.company.id, connectionId, kind: "user", subjectUserId: "board-user", status: "active" });
     expect(await f.resolve(ids)).toHaveLength(1);
+    expect((await search()).tools.map(t => t.name)).toEqual([tool!.name]);
     await db.update(heartbeatRuns).set({ responsibleUserId: "another-user" }).where(eq(heartbeatRuns.id, f.binding.runId));
     expect(await f.resolve(ids)).toEqual([]);
+    expect((await search()).tools).toEqual([]);
     await expect(call()).rejects.toThrow();
     expect(executeCalls()).toBe(before);
   });

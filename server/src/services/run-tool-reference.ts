@@ -3,6 +3,7 @@ import { canonicalToolArguments, hashToolValue } from "./tool-content-guards.js"
 import type { ToolGatewayDescriptor, ToolGatewaySession } from "./tool-gateway.js";
 
 type DiscoveryPurpose = "operation" | "cursor";
+export const maxCursorLength = 32 * 1024;
 
 export function discoveryCodec(secret: string, session: ToolGatewaySession, purpose: DiscoveryPurpose) {
   const key = Buffer.from(hkdfSync("sha256", secret, Buffer.alloc(0), "paperclip:run-tools:v1:" + purpose, 32));
@@ -19,7 +20,7 @@ export function discoveryCodec(secret: string, session: ToolGatewaySession, purp
       return "v1." + Buffer.concat([iv, body, cipher.final(), cipher.getAuthTag()]).toString("base64url");
     },
     open(token: string): unknown {
-      if (typeof token !== "string" || token.length > 4096 || !token.startsWith("v1.")) return null;
+      if (typeof token !== "string" || token.length > (purpose === "cursor" ? maxCursorLength : 4096) || !token.startsWith("v1.")) return null;
       const data = Buffer.from(token.slice(3), "base64url");
       if (data.length < 29 || data.toString("base64url") !== token.slice(3)) return null;
       try {
