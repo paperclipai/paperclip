@@ -11,14 +11,9 @@ export const AGGREGATOR_SYNCING_POLL_BACKOFF_MS = [2_500, 5_000, 10_000] as cons
 const aggregatorSyncRetry = retryTransientOnly(0);
 const syncingBaselineUpdateCount = new WeakMap<object, number>();
 
-function isDocumentVisible(): boolean {
-  return typeof document === "undefined" || document.visibilityState === "visible";
-}
-
 export function aggregatorAccountsRefetchInterval(
   query: { state: { data?: AggregatorAppsResponse; dataUpdateCount?: number } },
-): number | false {
-  if (!isDocumentVisible()) return false;
+): number {
   if (query.state.data?.sync?.status !== "syncing") {
     syncingBaselineUpdateCount.delete(query);
     return AGGREGATOR_ACCOUNTS_POLL_MS;
@@ -34,10 +29,6 @@ export function aggregatorAccountsRefetchInterval(
     AGGREGATOR_SYNCING_POLL_BACKOFF_MS.length - 1,
   );
   return AGGREGATOR_SYNCING_POLL_BACKOFF_MS[step]!;
-}
-
-export function aggregatorWarmSyncRefetchInterval(): number | false {
-  return isDocumentVisible() ? AGGREGATOR_WARM_SYNC_INTERVAL_MS : false;
 }
 
 export function aggregatorLastCompletedAtMs(
@@ -135,7 +126,7 @@ export function aggregatorAppsSyncQueryOptions(
       : undefined,
     initialDataUpdatedAt: freshCompletedAtMs,
     staleTime: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
-    refetchInterval: aggregatorWarmSyncRefetchInterval,
+    refetchInterval: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
     refetchIntervalInBackground: false as const,
     refetchOnWindowFocus: false as const,
     retry: aggregatorSyncRetry,
