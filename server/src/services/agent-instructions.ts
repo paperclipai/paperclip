@@ -315,7 +315,7 @@ const KNOWN_BINARY_EXTENSIONS = new Set([
   ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
 ]);
 
-const BINARY_CLASSIFICATION_CACHE_MAX_ENTRIES = 4096;
+const BINARY_CLASSIFICATION_CACHE_MAX_ENTRIES = 131_072;
 const binaryByContentHash = new Map<string, boolean>();
 
 function isBinaryBuffer(bytes: Buffer | null): boolean {

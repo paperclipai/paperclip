@@ -391,10 +391,11 @@ describe("agent instructions durable read performance caches and coalescing", ()
     expect(g3Snapshot?.revision.createdAt).toBe(revertedToV1.revision.createdAt);
     expect(afterRevertQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
 
-    const { result: delayedG1Dates } = await captureQueries(() =>
+    const { result: delayedG1Dates, queries: delayedG1Queries } = await captureQueries(() =>
       instructions.getFileDates(agentRow!, entryFile, g1Snapshot!.revision.contentHash, g1Generation),
     );
-    expect(delayedG1Dates).toEqual(g1Dates);
+    expect(delayedG1Dates.updatedAt).toBe(revertedToV1.revision.createdAt);
+    expect(delayedG1Queries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
 
     const { result: g3Dates, queries: revertedDatesQueries } = await captureQueries(() =>
       instructions.getFileDates(agentRow!, entryFile, g3Snapshot!.revision.contentHash, g3Generation),

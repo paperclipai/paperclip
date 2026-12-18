@@ -31,6 +31,22 @@ export type DurableGenerationCache<V> = {
   invalidateAgent(companyId: string, agentId: string): void;
 };
 
+const registeredDurableCaches = new Set<WeakRef<Map<string, unknown>>>();
+
+function invalidateDurableGenerationCaches(companyId: string, agentId: string): void {
+  const prefix = `${companyId}\0${agentId}\0`;
+  for (const ref of registeredDurableCaches) {
+    const map = ref.deref();
+    if (!map) {
+      registeredDurableCaches.delete(ref);
+      continue;
+    }
+    for (const key of map.keys()) {
+      if (key.startsWith(prefix)) map.delete(key);
+    }
+  }
+}
+
 export function createDurableGenerationCache<V>(options?: { maxEntries?: number }): (db: Db) => DurableGenerationCache<V> {
   const maxEntries = options?.maxEntries ?? 512;
   const caches = new WeakMap<Db, Map<string, { value: V; expiresAt: number }>>();
@@ -41,6 +57,7 @@ export function createDurableGenerationCache<V>(options?: { maxEntries?: number 
     if (!cache) {
       cache = new Map();
       caches.set(db, cache);
+      registeredDurableCaches.add(new WeakRef(cache));
     }
     return {
       get(companyId, agentId, generation, relativePath, contentHash) {
@@ -688,4 +705,5 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id, generation, entries })
     .onConflictDoUpdate({ target: [agentFileRoots.companyId, agentFileRoots.agentId], set: { generation, entries, updatedAt: new Date() } });
   await mark(root, generation);
+  invalidateDurableGenerationCaches(owner.companyId, owner.id);
 }
