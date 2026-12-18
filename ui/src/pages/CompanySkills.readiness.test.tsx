@@ -410,7 +410,8 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
     await flush();
   });
 
-  it("waits for /files?path=SKILL.md on disk-backed local_path skill detail", async () => {
+  it("waits for /files?path=SKILL.md on disk-backed local_path skill detail without aborting under StrictMode", async () => {
+    const fileSignals: AbortSignal[] = [];
     let resolveFile!: (response: Response) => void;
     let resolveOther!: (response: Response) => void;
     const filePromise = new Promise<Response>((resolve) => {
@@ -428,29 +429,36 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
       markdown: "# Stale markdown",
     };
 
-    vi.stubGlobal("fetch", async (input: string) => {
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
       const url = new URL(input, "http://localhost");
       if (url.pathname === `/api/companies/${COMPANY_ID}/skills/local-example`) return jsonResponse(localSkill);
-      if (url.pathname === `/api/companies/${COMPANY_ID}/skills/skill-local/files`) return filePromise;
+      if (url.pathname === `/api/companies/${COMPANY_ID}/skills/skill-local/files`) {
+        if (init?.signal) fileSignals.push(init.signal);
+        return filePromise;
+      }
       return otherPromise;
     });
 
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     act(() => {
       root.render(
-        <QueryClientProvider client={client}>
-          <MemoryRouter initialEntries={["/skills/local-example"]}>
-            <TooltipProvider>
-              <Routes>
-                <Route path="/skills/*" element={<CompanySkills />} />
-              </Routes>
-            </TooltipProvider>
-          </MemoryRouter>
-        </QueryClientProvider>,
+        <StrictMode>
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={["/skills/local-example"]}>
+              <TooltipProvider>
+                <Routes>
+                  <Route path="/skills/*" element={<CompanySkills />} />
+                </Routes>
+              </TooltipProvider>
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
       );
     });
 
     await flush();
+    expect(fileSignals).toHaveLength(1);
+    expect(fileSignals[0]?.aborted).toBe(false);
     expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
 
     await act(async () => {
@@ -466,6 +474,7 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
       }));
     });
     await flush();
+    expect(fileSignals).toHaveLength(1);
     expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: true });
 
     await act(async () => {

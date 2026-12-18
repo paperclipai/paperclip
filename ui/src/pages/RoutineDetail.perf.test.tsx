@@ -18,6 +18,8 @@ const ROUTINE_ID = "routine-1";
 const mocks = vi.hoisted(() => ({
   getRoutine: vi.fn(),
   listRoutines: vi.fn(),
+  listRuns: vi.fn(),
+  activity: vi.fn(),
   listFolders: vi.fn(),
   listIssues: vi.fn(),
   listAgents: vi.fn(),
@@ -37,6 +39,8 @@ vi.mock("@/api/routines", async (importOriginal) => {
       ...actual.routinesApi,
       get: mocks.getRoutine,
       list: mocks.listRoutines,
+      listRuns: mocks.listRuns,
+      activity: mocks.activity,
     },
   };
 });
@@ -256,6 +260,8 @@ describe("RoutineDetail and AgentCommentary performance", () => {
     root = createRoot(container);
     mocks.getRoutine.mockResolvedValue(sampleRoutine);
     mocks.listRoutines.mockResolvedValue([]);
+    mocks.listRuns.mockResolvedValue([]);
+    mocks.activity.mockResolvedValue([]);
     mocks.listFolders.mockResolvedValue({ folders: [], unfiledCount: 0, totalCount: 0 });
     mocks.listIssues.mockResolvedValue([]);
     mocks.pageContentReadyCalls.length = 0;
@@ -417,14 +423,54 @@ describe("RoutineDetail and AgentCommentary performance", () => {
   });
 
   it("defers page readiness to subpage tabs once routine loads on /history and /activity", async () => {
+    let resolveRoutine!: (value: RoutineDetailType) => void;
+    mocks.getRoutine.mockReturnValueOnce(
+      new Promise<RoutineDetailType>((resolve) => {
+        resolveRoutine = resolve;
+      }),
+    );
+
     renderRoutineAt(`/routines/${ROUTINE_ID}/history`);
     await flushMicrotasks();
-    expect(mocks.pageContentReadyCalls.at(-1)?.enabled).toBe(false);
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
+
+    await act(async () => {
+      resolveRoutine(sampleRoutine);
+    });
+    await flushMicrotasks();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: false });
 
     mocks.pageContentReadyCalls.length = 0;
     renderRoutineAt(`/routines/${ROUTINE_ID}/activity`);
     await flushMicrotasks();
-    expect(mocks.pageContentReadyCalls.at(-1)?.enabled).toBe(false);
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: false });
+
+    const { RoutineAuditActivity: RealRoutineAuditActivity } = await vi.importActual<typeof import("@/pages/audit/RoutineAuditActivity")>(
+      "@/pages/audit/RoutineAuditActivity",
+    );
+    let resolveActivity!: (value: unknown[]) => void;
+    mocks.activity.mockReturnValueOnce(
+      new Promise<unknown[]>((resolve) => {
+        resolveActivity = resolve;
+      }),
+    );
+    mocks.pageContentReadyCalls.length = 0;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <RealRoutineAuditActivity companyId={COMPANY_ID} routineId={ROUTINE_ID} />
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
+
+    await act(async () => {
+      resolveActivity([]);
+    });
+    await flushMicrotasks();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: true });
   });
 
   it("does not fetch secrets on the routine audit activity view", async () => {

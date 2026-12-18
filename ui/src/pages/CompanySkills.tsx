@@ -4435,9 +4435,12 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     && (Boolean(syntheticSkillMarkdownFile) || detailQuery.isLoading || !matchingDetail);
 
   const fileQueryEnabled = Boolean(selectedCompanyId && selectedSkillId && selectedPath && !skipFileQueryForSkillMd);
+  const getSkillFileSignal = useScopedRequestSignal(
+    selectedCompanyId && selectedSkillId ? `${selectedCompanyId}\0${selectedSkillId}\0${selectedPath}` : "",
+  );
   const fileQuery = useQuery({
     queryKey: queryKeys.companySkills.file(selectedCompanyId ?? "", selectedSkillId ?? "", selectedPath),
-    queryFn: ({ signal }) => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath, { signal }),
+    queryFn: () => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath, { signal: getSkillFileSignal("file") }),
     enabled: fileQueryEnabled,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -4445,9 +4448,12 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const fileView = useQueryView(fileQuery);
 
   const shouldLoadVersions = detailTab === "versions" || detailTab === "agents" || attachVersionsRequested;
+  const getSkillVersionsSignal = useScopedRequestSignal(
+    selectedCompanyId && selectedSkillId ? `${selectedCompanyId}\0${selectedSkillId}` : "",
+  );
   const versionsQuery = useQuery({
     queryKey: queryKeys.companySkills.versions(selectedCompanyId ?? "", selectedSkillId ?? ""),
-    queryFn: ({ signal }) => companySkillsApi.versions(selectedCompanyId!, selectedSkillId!, { signal }),
+    queryFn: () => companySkillsApi.versions(selectedCompanyId!, selectedSkillId!, { signal: getSkillVersionsSignal("versions") }),
     enabled: Boolean(selectedCompanyId && selectedSkillId && shouldLoadVersions),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
