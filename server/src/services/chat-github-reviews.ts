@@ -1572,7 +1572,6 @@ export function githubChatReviewService(
             if (!savedSummaryIndexes.success || !savedUnanchoredIndexes.success)
               throw conflict("Review finding locations are unavailable");
             const unanchoredFindingIndexes = new Set(savedUnanchoredIndexes.data);
-            // Live policy may narrow the set whose combined summary was validated at submission.
             const summaryFindings = [...new Set(savedSummaryIndexes.data)]
               .filter(index => unanchoredFindingIndexes.has(index))
               .map(index => assessment.findings[index])
