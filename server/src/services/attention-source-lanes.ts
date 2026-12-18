@@ -625,14 +625,15 @@ async function loadReviewAndInteractionPreLane(
     }
     return companyAgentsPromise;
   };
-  let companyPendingOrRevisionApprovalsPromise: ReturnType<typeof loadCompanyPendingOrRevisionApprovals> | null = null;
-  const ensurePendingApprovals = (issueIds?: readonly string[]) => {
-    if (!companyPendingOrRevisionApprovalsPromise) {
-      companyPendingOrRevisionApprovalsPromise = loadCompanyPendingOrRevisionApprovals(readDb, companyId, issueIds);
-      void companyPendingOrRevisionApprovalsPromise.catch(() => undefined);
-    }
-    return companyPendingOrRevisionApprovalsPromise;
-  };
+  const companyPendingOrRevisionApprovalsPromise = includeAllSources
+    ? fastBlockedRootsPromise.then(async (blocked) => {
+        if (blocked.length > 0) return loadCompanyPendingOrRevisionApprovals(readDb, companyId);
+        const reviews = await reviewsPromise;
+        if (reviews.length === 0) return [];
+        return loadCompanyPendingOrRevisionApprovals(readDb, companyId, reviews.map((row) => row.id));
+      })
+    : Promise.resolve([] as Array<{ issueId: string; approvalId: string; status: string; createdAt: Date }>);
+  void companyPendingOrRevisionApprovalsPromise.catch(() => undefined);
   const interactionNeedsAgents = (rows: Awaited<ReturnType<typeof loadInteractionLane>>["feedInteractionRows"]) =>
     rows.some((row) => row.addresseeAgentId !== null
       || (!summaryOnly && canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"));
@@ -641,11 +642,8 @@ async function loadReviewAndInteractionPreLane(
     if (interactionNeedsAgents(feedInteractionRows)) ensureCompanyAgents();
   }, () => undefined);
   if (includeAllSources) {
-    void fastBlockedRootsPromise.then((rows) => { if (rows.length > 0) { ensureCompanyAgents(); ensurePendingApprovals(); } }, () => undefined);
+    void fastBlockedRootsPromise.then((rows) => { if (rows.length > 0) ensureCompanyAgents(); }, () => undefined);
     void reviewsPromise.then((rows) => { if (rows.length > 0) ensureCompanyAgents(); }, () => undefined);
-    void Promise.all([fastBlockedRootsPromise, reviewsPromise]).then(([blocked, reviews]) => {
-      if (blocked.length === 0 && reviews.length > 0) ensurePendingApprovals(reviews.map((row) => row.id));
-    }, () => undefined);
   }
   const newestSettledConfirmationAtPromise = interactionsPromise.then(({ feedInteractionRows }) => {
     const ids = feedInteractionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId);
@@ -680,9 +678,7 @@ async function loadReviewAndInteractionPreLane(
     const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
       needsCompanyAgents ? ensureCompanyAgents() : Promise.resolve([]),
       newestSettledConfirmationAtPromise,
-      hasReviewsOrBlockedRoots
-        ? ensurePendingApprovals(fastBlockedRoots.length === 0 ? reviewIssueIds : undefined)
-        : Promise.resolve([] as Array<{ issueId: string; approvalId: string; status: string; createdAt: Date }>),
+      companyPendingOrRevisionApprovalsPromise,
       holdRunsPromise,
     ]);
 

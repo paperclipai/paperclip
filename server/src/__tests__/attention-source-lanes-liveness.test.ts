@@ -811,4 +811,112 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(agentsQueryStarted).toBe(false);
     expect(approvalsQueryStarted).toBe(false);
   });
+
+  it("keeps company-wide approval scope when reviews resolve before blocked roots", async () => {
+    const blockedGate = deferred<Array<Record<string, unknown>>>();
+    mocks.loadBlockedAttentionRootsFast.mockReturnValue(blockedGate.promise);
+
+    const reviewRow = {
+      id: "00000000-0000-4000-8000-000000000101",
+      companyId: "company-1",
+      identifier: "DEMO-21",
+      title: "Review first",
+      status: "in_review",
+      priority: "medium",
+      reviewPolicy: null,
+      assigneeAgentId: null,
+      assigneeUserId: "user-1",
+      createdByAgentId: null,
+      lastStatusDecisionId: null,
+      executionState: null,
+      executionPolicy: null,
+      monitorNextCheckAt: null,
+      monitorAttemptCount: 0,
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const blockedApprovalRow = {
+      issueId: "00000000-0000-4000-8000-000000000202",
+      approvalId: "00000000-0000-4000-8000-000000000303",
+      status: "pending",
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    let approvalsStartedBeforeBlocked = false;
+    let approvalCalls = 0;
+
+    const readDb = {
+      select: (fields?: Record<string, unknown>) => {
+        let rows: unknown[] = [];
+        if (fields && "reviewPolicy" in fields) {
+          rows = [reviewRow];
+        } else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
+          approvalCalls += 1;
+          approvalsStartedBeforeBlocked = true;
+          rows = [blockedApprovalRow];
+        }
+        const promise = Promise.resolve(rows);
+        const builder: Record<string, unknown> = {
+          from: () => builder,
+          innerJoin: () => builder,
+          leftJoin: () => builder,
+          where: () => builder,
+          orderBy: () => builder,
+          limit: () => builder,
+          then: promise.then.bind(promise),
+          catch: promise.catch.bind(promise),
+          finally: promise.finally.bind(promise),
+        };
+        return builder;
+      },
+      selectDistinct: () => createFakeReadDb().selectDistinct(),
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    const runPromise = loadAttentionSourceLanes({
+      readDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(approvalsStartedBeforeBlocked).toBe(false);
+
+    blockedGate.resolve([
+      {
+        id: "00000000-0000-4000-8000-000000000202",
+        companyId: "company-1",
+        identifier: "DEMO-22",
+        title: "Blocked after review",
+        status: "blocked",
+        priority: "medium",
+        parentId: null,
+        reviewPolicy: null,
+        assigneeAgentId: null,
+        assigneeUserId: null,
+        createdByAgentId: null,
+        createdAt: new Date("2026-12-01T00:00:00Z"),
+        updatedAt: new Date("2026-12-01T00:00:00Z"),
+      },
+    ]);
+    const result = await runPromise;
+
+    expect(approvalCalls).toBe(1);
+    expect(result.pre.pendingOrRevisionApprovalFacts).toEqual([
+      {
+        id: blockedApprovalRow.approvalId,
+        companyId: "company-1",
+        issueId: blockedApprovalRow.issueId,
+        status: "pending",
+        createdAt: blockedApprovalRow.createdAt,
+      },
+    ]);
+  });
 });
