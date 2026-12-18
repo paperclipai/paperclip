@@ -5,6 +5,7 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { prefetchIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { collectKnownBootstrapAliases, refKey } from "@/lib/issue-alias-cache";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
@@ -14,6 +15,83 @@ import { queryKeys } from "@/lib/queryKeys";
 // both build them here, so a prefetch fills exactly the keys the page reads.
 
 const MAX_OMITTED_RECENT_RUNS = 4;
+
+const inFlightRecentRunWindows = new WeakMap<QueryClient, Map<string, Promise<RecentIssueRunWindow>>>();
+
+function getInFlightRecentRunWindowMap(queryClient: QueryClient) {
+  let map = inFlightRecentRunWindows.get(queryClient);
+  if (!map) {
+    map = new Map();
+    inFlightRecentRunWindows.set(queryClient, map);
+  }
+  return map;
+}
+
+function isAbortError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "name" in error && (error as { name?: unknown }).name === "AbortError";
+}
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError(signal.reason));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(createAbortError(signal.reason));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function findFreshAliasData<T>(
+  queryClient: QueryClient,
+  issueRef: string,
+  keyForRef: (ref: string) => readonly unknown[],
+  now: number,
+): T | undefined {
+  const targetKey = refKey(issueRef);
+  for (const alias of collectKnownBootstrapAliases(queryClient, issueRef, [])) {
+    if (refKey(alias) === targetKey) continue;
+    const aliasKey = keyForRef(alias);
+    const state = queryClient.getQueryState<T>(aliasKey);
+    if (
+      state !== undefined &&
+      state.data !== undefined &&
+      !state.isInvalidated &&
+      !isRestoredSavedRead(queryClient, aliasKey) &&
+      now - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS
+    ) {
+      return state.data;
+    }
+  }
+  return undefined;
+}
 
 export interface RecentIssueRunWindow {
   runs: RunForIssue[];
@@ -111,10 +189,18 @@ export async function fetchRecentIssueActivity(
   options?: { signal?: AbortSignal },
 ) {
   const key = recentIssueActivityQueryKey(issueRef);
-  // Restored (saved) events are replaced by the first read, never merged.
-  const cached = isRestoredSavedRead(queryClient, key) ? undefined : queryClient.getQueryData<ActivityEvent[]>(key);
+  const state = queryClient.getQueryState<ActivityEvent[]>(key);
+  const cached = isRestoredSavedRead(queryClient, key) ? undefined : state?.data;
+  if (!cached && !state?.isInvalidated) {
+    const freshAlias = findFreshAliasData<ActivityEvent[]>(
+      queryClient,
+      issueRef,
+      recentIssueActivityQueryKey,
+      Date.now(),
+    );
+    if (freshAlias) return freshAlias;
+  }
   const requestOptions = options?.signal ? { signal: options.signal } : undefined;
-  // A cold open may already have this in a loading bootstrap; a refresh asks the server.
   const recent = cached
     ? await (requestOptions ? activityApi.recentForIssue(issueRef, requestOptions) : activityApi.recentForIssue(issueRef))
     : await readFromIssueChatBootstrap(
@@ -132,57 +218,88 @@ export async function fetchRecentIssueActivity(
   return [...new Map([...previous, ...recent].map((event) => [event.id, event])).values()];
 }
 
-/** The latest run, plus every run observed while the task is open. */
 export async function fetchRecentIssueRunWindow(
   queryClient: QueryClient,
   issueRef: string,
   options: { conversationMode?: boolean; signal?: AbortSignal } = {},
 ): Promise<RecentIssueRunWindow> {
   const key = recentIssueRunWindowQueryKey(issueRef);
-  // A restored (saved) window is replaced by the first read, never merged.
-  const previousWindow = isRestoredSavedRead(queryClient, key) ? undefined : queryClient.getQueryData<RecentIssueRunWindow>(key);
-  const requestOptions = options.signal ? { signal: options.signal } : undefined;
-  let recent = previousWindow
-    ? await (requestOptions ? activityApi.recentRunsForIssue(issueRef, requestOptions) : activityApi.recentRunsForIssue(issueRef))
-    : await readFromIssueChatBootstrap(
-        queryClient,
-        key,
-        issueRef,
-        (item) => item.recentRuns,
-        (readOptions) =>
-          requestOptions && readOptions
-            ? activityApi.recentRunsForIssue(issueRef, readOptions)
-            : activityApi.recentRunsForIssue(issueRef),
-        requestOptions,
-      );
-  let previous = previousWindow?.runs ?? [];
-  let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
-  const previousKnown = [...previous, ...previousOmitted];
-  let reconciledFullHistory = false;
-  if (previousKnown.some((run) =>
-    (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
-  )) {
-    // After a reconnect, several turns may have completed beyond the small
-    // window. Reconcile watched runs (including bounded omitted recent runs)
-    // once against authoritative summaries.
-    const reconciledIds = [...new Set([...previousKnown.map(run => run.runId), ...recent.map(run => run.runId)])];
-    recent = options.conversationMode
-      ? await (requestOptions
-          ? activityApi.runsByIdsForIssue(issueRef, reconciledIds, requestOptions)
-          : activityApi.runsByIdsForIssue(issueRef, reconciledIds))
-      : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
-    reconciledFullHistory = true;
-    const existingRunIds = new Set(recent.map((run) => run.runId));
-    previous = previous.filter((run) => existingRunIds.has(run.runId));
-    previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));
+  const state = queryClient.getQueryState<RecentIssueRunWindow>(key);
+  const previousWindow = isRestoredSavedRead(queryClient, key) ? undefined : state?.data;
+  if (!previousWindow && !state?.isInvalidated) {
+    const freshAlias = findFreshAliasData<RecentIssueRunWindow>(
+      queryClient,
+      issueRef,
+      recentIssueRunWindowQueryKey,
+      Date.now(),
+    );
+    if (freshAlias) return freshAlias;
   }
-  return buildRecentIssueRunWindow(
-    recent,
-    previous,
-    reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true,
-    reconciledFullHistory ? null : previousWindow?.earlierRun,
-    previousOmitted,
-  );
+  const aliases = collectKnownBootstrapAliases(queryClient, issueRef, []);
+  const aliasKeys = [...new Set(aliases.map(refKey))];
+  const inFlightMap = getInFlightRecentRunWindowMap(queryClient);
+  if (!state?.isInvalidated) {
+    for (const aliasKey of aliasKeys) {
+      const existing = inFlightMap.get(aliasKey);
+      if (existing) {
+        try {
+          return await awaitWithSignal(existing, options.signal);
+        } catch (error) {
+          if (options.signal?.aborted || !isAbortError(error)) throw error;
+        }
+        break;
+      }
+    }
+  }
+  const requestOptions = options.signal ? { signal: options.signal } : undefined;
+  const request = (async () => {
+    let recent = previousWindow
+      ? await (requestOptions ? activityApi.recentRunsForIssue(issueRef, requestOptions) : activityApi.recentRunsForIssue(issueRef))
+      : await readFromIssueChatBootstrap(
+          queryClient,
+          key,
+          issueRef,
+          (item) => item.recentRuns,
+          (readOptions) =>
+            requestOptions && readOptions
+              ? activityApi.recentRunsForIssue(issueRef, readOptions)
+              : activityApi.recentRunsForIssue(issueRef),
+          requestOptions,
+        );
+    let previous = previousWindow?.runs ?? [];
+    let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
+    const previousKnown = [...previous, ...previousOmitted];
+    let reconciledFullHistory = false;
+    if (previousKnown.some((run) =>
+      (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
+    )) {
+      const reconciledIds = [...new Set([...previousKnown.map(run => run.runId), ...recent.map(run => run.runId)])];
+      recent = options.conversationMode
+        ? await (requestOptions
+            ? activityApi.runsByIdsForIssue(issueRef, reconciledIds, requestOptions)
+            : activityApi.runsByIdsForIssue(issueRef, reconciledIds))
+        : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
+      reconciledFullHistory = true;
+      const existingRunIds = new Set(recent.map((run) => run.runId));
+      previous = previous.filter((run) => existingRunIds.has(run.runId));
+      previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));
+    }
+    return buildRecentIssueRunWindow(
+      recent,
+      previous,
+      reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true,
+      reconciledFullHistory ? null : previousWindow?.earlierRun,
+      previousOmitted,
+    );
+  })().finally(() => {
+    for (const aliasKey of aliasKeys) {
+      if (inFlightMap.get(aliasKey) === request) inFlightMap.delete(aliasKey);
+    }
+  });
+  for (const aliasKey of aliasKeys) {
+    inFlightMap.set(aliasKey, request);
+  }
+  return request;
 }
 
 /**

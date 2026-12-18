@@ -9,6 +9,7 @@ import {
   prefetchIssueCommentInputFacts,
 } from "./issue-chat-history-queries";
 import { readFromIssueChatBootstrap, startIssueChatBootstrap } from "./issue-chat-bootstrap";
+import { collectKnownBootstrapAliases, refKey } from "./issue-alias-cache";
 import { isRestoredSavedRead } from "./persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import { getNextIssueCommentPageParam, ISSUE_COMMENT_PAGE_SIZE } from "@/lib/optimistic-issue-comments";
@@ -22,6 +23,143 @@ export const ISSUE_DETAIL_STALE_TIME_MS = 60_000;
  * later revisit still revalidates in the background.
  */
 export const ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS = 30_000;
+
+const inFlightIssueDetails = new WeakMap<QueryClient, Map<string, Promise<Issue>>>();
+const fetchedIssueDetailAt = new WeakMap<QueryClient, Map<string, number>>();
+
+function getInFlightIssueDetailMap(queryClient: QueryClient) {
+  let map = inFlightIssueDetails.get(queryClient);
+  if (!map) {
+    map = new Map();
+    inFlightIssueDetails.set(queryClient, map);
+  }
+  return map;
+}
+
+function getFetchedIssueDetailAtMap(queryClient: QueryClient) {
+  let map = fetchedIssueDetailAt.get(queryClient);
+  if (!map) {
+    map = new Map();
+    fetchedIssueDetailAt.set(queryClient, map);
+  }
+  return map;
+}
+
+function createDetachedSignal(): AbortSignal {
+  return new AbortController().signal;
+}
+
+function isAbortError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "name" in error && (error as { name?: unknown }).name === "AbortError";
+}
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError(signal.reason));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(createAbortError(signal.reason));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function isFreshCachedQuery(
+  queryClient: QueryClient,
+  key: readonly unknown[],
+  staleTimeMs: number,
+  now: number,
+): boolean {
+  const state = queryClient.getQueryState(key);
+  return (
+    state !== undefined &&
+    state.data !== undefined &&
+    !state.isInvalidated &&
+    !isRestoredSavedRead(queryClient, key) &&
+    now - state.dataUpdatedAt < staleTimeMs
+  );
+}
+
+function findInFlightIssueDetail(queryClient: QueryClient, issueRef: string): Promise<Issue> | undefined {
+  const map = inFlightIssueDetails.get(queryClient);
+  if (!map || map.size === 0) return undefined;
+  const aliases = collectKnownBootstrapAliases(queryClient, issueRef, []);
+  for (const alias of aliases) {
+    const existing = map.get(refKey(alias));
+    if (existing) return existing;
+  }
+  return undefined;
+}
+
+function findFreshFetchedIssueDetail(
+  queryClient: QueryClient,
+  issueRef: string,
+  coreKey: readonly unknown[],
+  now: number,
+): Issue | undefined {
+  const fetchedAtMap = fetchedIssueDetailAt.get(queryClient);
+  if (!fetchedAtMap || fetchedAtMap.size === 0) return undefined;
+  const coreState = queryClient.getQueryState<Issue>(coreKey);
+  const coreNeedsNewer = Boolean(coreState?.isInvalidated);
+  const aliases = collectKnownBootstrapAliases(queryClient, issueRef, []);
+  for (const alias of aliases) {
+    const fetchedAt = fetchedAtMap.get(refKey(alias));
+    if (fetchedAt === undefined || now - fetchedAt >= ISSUE_DETAIL_STALE_TIME_MS) continue;
+    const detailKey = queryKeys.issues.detail(alias);
+    const detailState = queryClient.getQueryState<Issue>(detailKey);
+    if (
+      !detailState ||
+      !isCompleteIssueSnapshot(detailState.data) ||
+      detailState.isInvalidated ||
+      isRestoredSavedRead(queryClient, detailKey) ||
+      now - detailState.dataUpdatedAt >= ISSUE_DETAIL_STALE_TIME_MS
+    ) {
+      continue;
+    }
+    if (coreNeedsNewer && detailState.dataUpdatedAt <= (coreState?.dataUpdatedAt ?? 0)) continue;
+    return detailState.data;
+  }
+  return undefined;
+}
+
+function findFreshCoreAlias(queryClient: QueryClient, issueRef: string, now: number): Issue | undefined {
+  const targetRefKey = refKey(issueRef);
+  for (const alias of collectKnownBootstrapAliases(queryClient, issueRef, [])) {
+    if (refKey(alias) === targetRefKey) continue;
+    const aliasCoreKey = [...queryKeys.issues.detail(alias), "core"] as const;
+    if (isFreshCachedQuery(queryClient, aliasCoreKey, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS, now)) {
+      return queryClient.getQueryData<Issue>(aliasCoreKey);
+    }
+  }
+  return undefined;
+}
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -138,9 +276,16 @@ export function seedIssueDetailProjections(
   const setOptions = { updatedAt: effectiveRequestedAt };
   // Canonical navigation must not discard metadata just fetched through a UUID.
   // Only the response's own refs are aliases; an arbitrary requested ref is not.
+  const canSeedCore = (key: readonly unknown[]) => {
+    const state = queryClient.getQueryState(key);
+    if (!state || state.data === undefined || isRestoredSavedRead(queryClient, key)) return true;
+    if (state.isInvalidated || state.fetchStatus === "fetching") return false;
+    if (requestedAt !== undefined) return state.dataUpdatedAt < requestedAt;
+    return false;
+  };
   for (const ref of getIssueDetailCacheRefs(issue)) {
     const key = [...queryKeys.issues.detail(ref), "core"];
-    if (queryClient.getQueryData(key) === undefined || isRestoredSavedRead(queryClient, key)) {
+    if (canSeedCore(key)) {
       queryClient.setQueryData(key, issue, setOptions);
     }
   }
@@ -183,6 +328,29 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const requestedAt = Date.now();
       const key = [...queryKeys.issues.detail(issueRef), "core"];
+      const freshDetail = findFreshFetchedIssueDetail(queryClient, issueRef, key, requestedAt);
+      if (freshDetail) {
+        seedIssueDetailProjections(queryClient, freshDetail, issueRef, requestedAt);
+        return freshDetail;
+      }
+      const inFlightDetail = findInFlightIssueDetail(queryClient, issueRef);
+      if (inFlightDetail) {
+        try {
+          const detail = await awaitWithSignal(inFlightDetail, signal);
+          seedIssueDetailProjections(queryClient, detail, issueRef, requestedAt);
+          return detail;
+        } catch (error) {
+          if (signal.aborted) throw error;
+        }
+      }
+      const coreState = queryClient.getQueryState<Issue>(key);
+      if (!coreState?.isInvalidated && (coreState?.data === undefined || isRestoredSavedRead(queryClient, key))) {
+        const freshAliasCore = findFreshCoreAlias(queryClient, issueRef, requestedAt);
+        if (freshAliasCore) {
+          seedIssueDetailProjections(queryClient, freshAliasCore, issueRef, requestedAt);
+          return freshAliasCore;
+        }
+      }
       const read = () => issuesApi.getCore(issueRef, { signal });
       const issue = await readFromIssueChatBootstrap(
         queryClient,
@@ -202,10 +370,34 @@ export async function fetchIssueDetail(
   issueRef: string,
   options?: { signal?: AbortSignal },
 ): Promise<Issue> {
+  const existing = findInFlightIssueDetail(queryClient, issueRef);
+  if (existing) {
+    try {
+      return await awaitWithSignal(existing, options?.signal);
+    } catch (error) {
+      if (options?.signal?.aborted || !isAbortError(error)) throw error;
+    }
+  }
   const requestedAt = Date.now();
-  const issue = options ? await issuesApi.get(issueRef, options) : await issuesApi.get(issueRef);
-  seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
-  return seedIssueDetailCache(queryClient, issue, { issueRef });
+  const inFlightMap = getInFlightIssueDetailMap(queryClient);
+  const trackingKeys = [...new Set(collectKnownBootstrapAliases(queryClient, issueRef, []).map(refKey))];
+  const request = (async () => {
+    const issue = options ? await issuesApi.get(issueRef, options) : await issuesApi.get(issueRef);
+    const fetchedAtMap = getFetchedIssueDetailAtMap(queryClient);
+    for (const ref of collectIssueRefs(issueRef, issue)) {
+      fetchedAtMap.set(refKey(ref), requestedAt);
+    }
+    seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
+    return seedIssueDetailCache(queryClient, issue, { issueRef });
+  })().finally(() => {
+    for (const key of trackingKeys) {
+      if (inFlightMap.get(key) === request) inFlightMap.delete(key);
+    }
+  });
+  for (const key of trackingKeys) {
+    inFlightMap.set(key, request);
+  }
+  return request;
 }
 
 export function getIssueDetailQueryOptions(
@@ -324,16 +516,62 @@ export function prefetchIssueDetailForNavigation(
       ])
     : null;
   const history = !!options?.history && !coldChat;
+  const now = Date.now();
+  const aliases = collectIssueRefs(issueRef, options?.issue);
+  const targetCoreKey = [...queryKeys.issues.detail(issueRef), "core"] as const;
+  if (!isFreshCachedQuery(queryClient, targetCoreKey, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS, now)) {
+    for (const alias of aliases) {
+      if (refKey(alias) === refKey(issueRef)) continue;
+      const aliasCoreKey = [...queryKeys.issues.detail(alias), "core"] as const;
+      if (isFreshCachedQuery(queryClient, aliasCoreKey, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS, now)) {
+        const aliasState = queryClient.getQueryState<Issue>(aliasCoreKey);
+        if (aliasState?.data !== undefined) {
+          queryClient.setQueryData(targetCoreKey, aliasState.data, { updatedAt: aliasState.dataUpdatedAt });
+          break;
+        }
+      }
+    }
+  }
+  const targetRecentKey = [...queryKeys.issues.comments(issueRef), "recent"] as const;
+  if (!isFreshCachedQuery(queryClient, targetRecentKey, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS, now)) {
+    for (const alias of aliases) {
+      if (refKey(alias) === refKey(issueRef)) continue;
+      const aliasRecentKey = [...queryKeys.issues.comments(alias), "recent"] as const;
+      if (isFreshCachedQuery(queryClient, aliasRecentKey, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS, now)) {
+        const aliasState = queryClient.getQueryState(aliasRecentKey);
+        if (aliasState?.data !== undefined) {
+          queryClient.setQueryData(targetRecentKey, aliasState.data, { updatedAt: aliasState.dataUpdatedAt });
+          break;
+        }
+      }
+    }
+  }
+  const coreOptions = getIssueCoreQueryOptions(queryClient, issueRef);
+  const recentCommentsOptions = getIssueRecentCommentsQueryOptions(queryClient, issueRef);
   return Promise.all([
     queryClient.prefetchQuery({
-      ...getIssueCoreQueryOptions(queryClient, issueRef),
+      queryKey: coreOptions.queryKey,
+      queryFn: () => coreOptions.queryFn({ signal: createDetachedSignal() }),
       staleTime: ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS,
     }),
     queryClient.prefetchQuery({
-      ...getIssueRecentCommentsQueryOptions(queryClient, issueRef),
+      queryKey: recentCommentsOptions.queryKey,
+      queryFn: async () => {
+        const requestedAt = Date.now();
+        const result = await recentCommentsOptions.queryFn({ signal: createDetachedSignal() });
+        if (options?.issue) {
+          for (const alias of getIssueDetailCacheRefs(options.issue)) {
+            if (refKey(alias) === refKey(issueRef)) continue;
+            const aliasKey = [...queryKeys.issues.comments(alias), "recent"] as const;
+            if (queryClient.getQueryData(aliasKey) === undefined || isRestoredSavedRead(queryClient, aliasKey)) {
+              queryClient.setQueryData(aliasKey, result, { updatedAt: requestedAt });
+            }
+          }
+        }
+        return result;
+      },
       staleTime: ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS,
     }).then(() => history
-      // The chat also waits for the input facts of the comments it shows.
       ? prefetchIssueCommentInputFacts(queryClient, issueRef, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS)
       : undefined),
     ...(bootstrap ? [bootstrap] : []),

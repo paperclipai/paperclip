@@ -8,7 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { attentionApi } from "@/api/attention";
 import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
@@ -199,7 +199,7 @@ export function CoordinatorNeedsYou() {
   usePageContentReady(!selectedCompanyId || (historyOpen ? historyReady : !feedWaiting));
   const claim = useClaimAttentionItem(selectedCompanyId);
   const receiptActions = useDismissAttentionReceipt(selectedCompanyId);
-  const directory = useQuery({ queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!), queryFn: () => accessApi.listUserDirectory(selectedCompanyId!), enabled: !!selectedCompanyId });
+  const directory = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
   const userLabelMap = useMemo(() => buildCompanyUserLabelMap(directory.data?.users), [directory.data?.users]);
   // A closed card leaves the list at once; a withdrawn one comes back as a
   // receipt in Recent Decisions after the history refetch. In the Archived

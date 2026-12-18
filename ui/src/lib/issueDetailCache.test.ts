@@ -12,6 +12,7 @@ import {
 import {
   fetchIssueDetail,
   getCachedIssueDetail,
+  getIssueCoreQueryOptions,
   isColdIssueChat,
   prefetchIssueDetail,
   prefetchIssueDetailForNavigation,
@@ -420,9 +421,151 @@ describe("task navigation prefetch", () => {
         expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(false);
         expect(isColdIssueChat(client, [issue.identifier, issue.id])).toBe(false);
 
-        // Invalidating a warm key refreshes only that key rather than re-triggering chat-bootstrap.
         void client.invalidateQueries({ queryKey: recentIssueActivityQueryKey(issue.id), refetchType: "none" });
         expect(isColdIssueChat(client, [issue.id, issue.identifier])).toBe(false);
+      } finally {
+        client.clear();
+      }
+    });
+  });
+
+  describe("hover prefetch continuity and core/detail deduplication", () => {
+    it("does not abort in-flight hover prefetches on observer churn and mirrors recent comments across identifier and UUID", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = createIssue({ id: "issue-hover-1", identifier: "TSK-42" });
+      const recent = { comments: [], latestCommentId: null, oldestCommentId: null, hasMore: false };
+      let coreSignal: AbortSignal | undefined;
+      let commentsSignal: AbortSignal | undefined;
+      let resolveCore!: (value: Issue) => void;
+      let resolveComments!: (value: typeof recent) => void;
+
+      vi.mocked(issuesApi.getCore).mockImplementation((_ref, options) => {
+        coreSignal = options?.signal;
+        return new Promise((resolve) => {
+          resolveCore = resolve;
+        });
+      });
+      vi.mocked(issuesApi.recentComments).mockImplementation((_ref, options) => {
+        commentsSignal = options?.signal;
+        return new Promise((resolve) => {
+          resolveComments = resolve;
+        });
+      });
+
+      try {
+        const prefetchPromise = prefetchIssueDetailForNavigation(client, issue.identifier!, {
+          issue: { ...issue, listProjection: "rows" } as Issue,
+          history: false,
+        });
+        await Promise.resolve();
+
+        const coreKey = [...queryKeys.issues.detail(issue.identifier!), "core"] as const;
+        const commentsKey = [...queryKeys.issues.comments(issue.identifier!), "recent"] as const;
+        const coreQuery = client.getQueryCache().find({ queryKey: coreKey });
+        const commentsQuery = client.getQueryCache().find({ queryKey: commentsKey });
+        expect(coreQuery?.state.fetchStatus).toBe("fetching");
+        expect(commentsQuery?.state.fetchStatus).toBe("fetching");
+
+        const coreUnsub = client.getQueryCache().subscribe(() => undefined);
+        coreUnsub();
+
+        expect(coreSignal?.aborted).toBe(false);
+        expect(commentsSignal?.aborted).toBe(false);
+
+        resolveCore(issue);
+        resolveComments(recent);
+        await prefetchPromise;
+
+        expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
+        expect(issuesApi.recentComments).toHaveBeenCalledTimes(1);
+        expect(client.getQueryData([...queryKeys.issues.detail(issue.id), "core"])).toEqual(issue);
+        expect(client.getQueryData([...queryKeys.issues.comments(issue.id), "recent"])).toEqual(recent);
+
+        await prefetchIssueDetailForNavigation(client, issue.id, {
+          issue: { ...issue, listProjection: "rows" } as Issue,
+          history: false,
+        });
+        expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
+        expect(issuesApi.recentComments).toHaveBeenCalledTimes(1);
+      } finally {
+        client.clear();
+      }
+    });
+
+    it("reuses fresh fetched full detail for core reads across UUID and identifier without calling getCore", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = createIssue({
+        id: "issue-detail-dedupe-1",
+        identifier: "TSK-101",
+        description: "Full detail description",
+      });
+      vi.mocked(issuesApi.get).mockResolvedValue(issue);
+
+      try {
+        await fetchIssueDetail(client, issue.id);
+        expect(issuesApi.get).toHaveBeenCalledTimes(1);
+
+        const coreByUuid = await client.fetchQuery(getIssueCoreQueryOptions(client, issue.id));
+        const coreByIdentifier = await client.fetchQuery(getIssueCoreQueryOptions(client, issue.identifier!));
+
+        expect(coreByUuid).toEqual(issue);
+        expect(coreByIdentifier).toEqual(issue);
+        expect(issuesApi.getCore).not.toHaveBeenCalled();
+      } finally {
+        client.clear();
+      }
+    });
+
+    it("joins an in-flight full detail fetch from getIssueCoreQueryOptions without firing a concurrent getCore", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = createIssue({
+        id: "issue-inflight-1",
+        identifier: "TSK-202",
+        description: "In-flight detail",
+      });
+      let resolveDetail!: (value: Issue) => void;
+      vi.mocked(issuesApi.get).mockImplementation(
+        () => new Promise((resolve) => {
+          resolveDetail = resolve;
+        }),
+      );
+
+      try {
+        const detailPromise = fetchIssueDetail(client, issue.id);
+        const corePromise = client.fetchQuery(getIssueCoreQueryOptions(client, issue.id));
+
+        resolveDetail(issue);
+        const [detailResult, coreResult] = await Promise.all([detailPromise, corePromise]);
+
+        expect(detailResult).toEqual(issue);
+        expect(coreResult).toEqual(issue);
+        expect(issuesApi.get).toHaveBeenCalledTimes(1);
+        expect(issuesApi.getCore).not.toHaveBeenCalled();
+      } finally {
+        client.clear();
+      }
+    });
+
+    it("refreshes stale core entries when fetchIssueDetail completes", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const stale = createIssue({ id: "issue-stale-1", identifier: "TSK-303", title: "Old title" });
+      const fresh = createIssue({ id: "issue-stale-1", identifier: "TSK-303", title: "Fresh title" });
+      const idCoreKey = [...queryKeys.issues.detail(stale.id), "core"] as const;
+      const identCoreKey = [...queryKeys.issues.detail(stale.identifier!), "core"] as const;
+      client.setQueryData(idCoreKey, stale, { updatedAt: 1 });
+      client.setQueryData(identCoreKey, stale, { updatedAt: 1 });
+      vi.mocked(issuesApi.get).mockResolvedValue(fresh);
+
+      try {
+        await fetchIssueDetail(client, stale.id);
+
+        expect(client.getQueryData(idCoreKey)).toEqual(fresh);
+        expect(client.getQueryData(identCoreKey)).toEqual(fresh);
+        expect(client.getQueryState(idCoreKey)?.dataUpdatedAt).toBeGreaterThan(1);
       } finally {
         client.clear();
       }
