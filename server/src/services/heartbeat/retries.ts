@@ -2024,7 +2024,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
   ) {
-    if (await hasCaseHandoffForRun(run)) return null;
     if (isResolvedInteractionContinuationWakeContext(run.contextSnapshot))
       return null;
     if (!isSpawnLikeAdapterOrSetupFailure(run)) return null;
