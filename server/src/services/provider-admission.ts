@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -70,6 +70,19 @@ export function providerAdmissionService(db: Db) {
   ) {
     const selector = lane.selectorJson;
     return selector?.adapterType === agent.adapterType;
+  }
+
+  function resolveLaneForAgent(
+    lanes: Array<typeof providerAdmissionLanes.$inferSelect>,
+    agent: Pick<typeof agents.$inferSelect, "adapterType"> & {
+      bindingLaneId: string | null;
+    },
+  ) {
+    if (agent.bindingLaneId) {
+      return lanes.find((lane) => lane.id === agent.bindingLaneId) ?? null;
+    }
+    const matches = lanes.filter((lane) => matchesSelector(lane, agent));
+    return matches.length === 1 ? matches[0] : null;
   }
 
   async function reconcileReleasedReservations(
@@ -499,29 +512,14 @@ export function providerAdmissionService(db: Db) {
     options: { includeUnscheduled?: boolean } = {},
   ) {
     const includeUnscheduled = options.includeUnscheduled ?? true;
-    const dueLanes = await db
-      .select()
-      .from(providerAdmissionLanes)
-      .where(
-        and(
-          eq(providerAdmissionLanes.enabled, true),
-          includeUnscheduled
-            ? or(
-                isNull(providerAdmissionLanes.nextAdmissibleAt),
-                lte(providerAdmissionLanes.nextAdmissibleAt, now),
-              )
-            : and(
-                isNotNull(providerAdmissionLanes.nextAdmissibleAt),
-                lte(providerAdmissionLanes.nextAdmissibleAt, now),
-              ),
-        ),
-      );
-    if (dueLanes.length === 0) return [];
+    // Resolve against every lane before checking actionability. Disabled lanes
+    // still make an unbound selector ambiguous, matching admitRun.
+    const lanes = await db.select().from(providerAdmissionLanes);
+    if (lanes.length === 0) return [];
     const queuedAgents = await db
       .selectDistinct({
         agentId: agents.id,
         adapterType: agents.adapterType,
-        adapterConfig: agents.adapterConfig,
         bindingLaneId: providerAdmissionBindings.laneId,
       })
       .from(heartbeatRuns)
@@ -532,28 +530,18 @@ export function providerAdmissionService(db: Db) {
       )
       .where(and(eq(heartbeatRuns.status, "queued"), ne(agents.status, "paused")));
     return queuedAgents
-      .filter((agent) =>
-        dueLanes.some(
-          (lane) =>
-            agent.bindingLaneId
-              ? lane.id === agent.bindingLaneId
-              : matchesSelector(lane, agent),
-        ),
-      )
+      .filter((agent) => {
+        const lane = resolveLaneForAgent(lanes, agent);
+        if (!lane?.enabled) return false;
+        return includeUnscheduled
+          ? !lane.nextAdmissibleAt || lane.nextAdmissibleAt <= now
+          : Boolean(lane.nextAdmissibleAt && lane.nextAdmissibleAt <= now);
+      })
       .map((agent) => ({ agentId: agent.agentId }));
   }
 
   async function nextQueuedAdmissionAt(): Promise<number | null> {
-    const lanes = await db
-      .select()
-      .from(providerAdmissionLanes)
-      .where(
-        and(
-          eq(providerAdmissionLanes.enabled, true),
-          isNotNull(providerAdmissionLanes.nextAdmissibleAt),
-        ),
-      )
-      .orderBy(asc(providerAdmissionLanes.nextAdmissibleAt));
+    const lanes = await db.select().from(providerAdmissionLanes);
     if (lanes.length === 0) return null;
     const queuedAgents = await db
       .selectDistinct({
@@ -573,18 +561,14 @@ export function providerAdmissionService(db: Db) {
         eq(providerAdmissionBindings.agentId, agents.id),
       )
       .where(and(eq(heartbeatRuns.status, "queued"), ne(agents.status, "paused")));
-    for (const lane of lanes) {
-      if (
-        queuedAgents.some(
-          (agent) =>
-            Number(agent.runningCount) < Number(agent.maxConcurrentRuns) &&
-            (agent.bindingLaneId
-              ? lane.id === agent.bindingLaneId
-              : matchesSelector(lane, agent)),
-        )
-      ) return lane.nextAdmissibleAt!.getTime();
-    }
-    return null;
+    const deadlines = queuedAgents.flatMap((agent) => {
+      if (Number(agent.runningCount) >= Number(agent.maxConcurrentRuns)) return [];
+      const lane = resolveLaneForAgent(lanes, agent);
+      return lane?.enabled && lane.nextAdmissibleAt
+        ? [lane.nextAdmissibleAt.getTime()]
+        : [];
+    });
+    return deadlines.length > 0 ? Math.min(...deadlines) : null;
   }
 
   return {

@@ -105,9 +105,11 @@ const support = await getEmbeddedPostgresTestSupport();
       reservationBasisPoints?: number;
       windowId?: string;
       selector?: boolean;
+      adapterType?: string;
     }) {
       const companyId = randomUUID();
       const agentId = randomUUID();
+      const adapterType = input?.adapterType ?? "codex_local";
       const now = new Date();
       await db.insert(companies).values({
         id: companyId,
@@ -119,7 +121,7 @@ const support = await getEmbeddedPostgresTestSupport();
         companyId,
         name: "Agent",
         role: "general",
-        adapterType: "codex_local",
+        adapterType,
         status: "idle",
         adapterConfig: {
           env: {
@@ -133,7 +135,7 @@ const support = await getEmbeddedPostgresTestSupport();
           laneKey: `codex-a-${agentId}`,
           selectorJson: input?.selector
             ? {
-                adapterType: "codex_local",
+                adapterType,
               }
             : null,
           reserveBasisPoints: input?.reserveBasisPoints ?? 1_000,
@@ -535,6 +537,68 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await providerAdmissionService(db).admitRun(claudeRun, now)).toEqual({
         outcome: "unscoped",
       });
+    });
+
+    /** covers: AC-3 (spec: SOL-23440 design-note §2/§5) */
+    it("AC-3: suppresses ambiguous selector timers until lane settings resolve them", async () => {
+      await db.update(providerAdmissionLanes).set({ enabled: false });
+      const adapterType = `selector-ambiguity-${randomUUID()}`;
+      const { companyId, agentId, lane: firstLane, now } = await seedLane({
+        selector: true,
+        adapterType,
+      });
+      const elapsedDeadline = new Date(now.getTime() - 1_000);
+      await db
+        .update(providerAdmissionLanes)
+        .set({ nextAdmissibleAt: elapsedDeadline })
+        .where(eq(providerAdmissionLanes.id, firstLane.id));
+      const [secondLane] = await db
+        .insert(providerAdmissionLanes)
+        .values({
+          laneKey: `overlapping-${agentId}`,
+          selectorJson: { adapterType },
+          enabled: false,
+          windowId: "weekly:overlapping",
+          providerUsedBasisPoints: 8_800,
+          observedAt: now,
+          resetAt: new Date(now.getTime() + 86_400_000),
+          nextAdmissibleAt: elapsedDeadline,
+        })
+        .returning();
+      await createRun(companyId, agentId);
+
+      const service = providerAdmissionService(db);
+      expect(
+        await service.listDueAgentIds(now, { includeUnscheduled: false }),
+      ).toEqual([]);
+      expect(await service.nextQueuedAdmissionAt()).toBeNull();
+
+      await db
+        .update(providerAdmissionLanes)
+        .set({ selectorJson: { adapterType: "different-provider" } })
+        .where(eq(providerAdmissionLanes.id, secondLane.id));
+      expect(
+        await service.listDueAgentIds(now, { includeUnscheduled: false }),
+      ).toEqual([{ agentId }]);
+      expect(await service.nextQueuedAdmissionAt()).toBe(elapsedDeadline.getTime());
+
+      const boundDeadline = new Date(now.getTime() + 3_600_000);
+      await db
+        .update(providerAdmissionLanes)
+        .set({
+          selectorJson: { adapterType },
+          enabled: true,
+          nextAdmissibleAt: boundDeadline,
+        })
+        .where(eq(providerAdmissionLanes.id, secondLane.id));
+      await db.insert(providerAdmissionBindings).values({
+        agentId,
+        laneId: secondLane.id,
+      });
+      expect(
+        await service.listDueAgentIds(now, { includeUnscheduled: false }),
+      ).toEqual([]);
+      expect(await service.nextQueuedAdmissionAt()).toBe(boundDeadline.getTime());
     });
 
     /** covers: AC-7 (spec: SOL-23440 design-note §1/§5) */
