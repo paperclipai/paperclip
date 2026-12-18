@@ -15,7 +15,7 @@ const DesignSandboxTasks = lazy(() =>
   import("./DesignSandboxTasks").then((module) => ({ default: module.DesignSandboxTasks })),
 );
 import { issuesApi } from "../api/issues";
-import { companyAgentsListQueryOptions } from "@/lib/company-agents-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { heartbeatsApi } from "../api/heartbeats";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -277,7 +277,7 @@ function OrganizationIssues({
   }, []);
 
   const { data: agents } = useQuery({
-    ...companyAgentsListQueryOptions(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
 

@@ -22,7 +22,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useToastActions } from "../context/ToastContext";
 import { agentsApi } from "../api/agents";
-import { companyAgentsListQueryOptions } from "@/lib/company-agents-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { builtInAgentsApi, type BuiltInAgentStatus } from "../api/builtInAgents";
 import { BuiltInLifecycleChip } from "./BuiltInAgentBadges";
 import {
@@ -297,7 +297,7 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
   const location = useLocation();
 
   const { data: agents } = useQuery({
-    ...companyAgentsListQueryOptions(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: experimentalSettings } = useQuery({

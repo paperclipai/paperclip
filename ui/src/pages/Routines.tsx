@@ -3,7 +3,7 @@ import { routineFilterKeys } from "../lib/routine-list-view";
 import { buildRoutineFilterOptions, selectRoutineRows } from "../lib/routine-list-data";
 import { RoutineTable, RoutineTableGroup } from "../components/RoutineTable";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { companyAgentsListQueryOptions } from "@/lib/company-agents-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { startTransition, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -279,7 +279,7 @@ export function Routines() {
   const { data: routineFolders, isLoading: foldersLoading } = foldersQuery;
   const foldersView = useQueryView(foldersQuery);
   const { data: agents } = useQuery({
-    ...companyAgentsListQueryOptions(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: projects } = useQuery({

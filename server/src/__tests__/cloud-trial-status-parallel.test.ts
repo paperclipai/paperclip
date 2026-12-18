@@ -219,4 +219,81 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
     expect(keyStore.getHeldIssues(companyId)).toEqual([]);
     expect(heldIssuesQueryCount).toBe(0);
   });
+
+  it("still reconciles and clears stale in-memory holds when trial inference is disabled but trial agents remain", async () => {
+    const companyId = "00000000-0000-0000-0000-000000000013";
+    const agentId = "00000000-0000-0000-0000-000000000023";
+    const keyStore = createCloudTrialKeyStore({ env: {} });
+    keyStore.holdIssue(companyId, {
+      id: "issue-stale-1",
+      identifier: "OPS-3",
+      title: "Stale held work",
+      assigneeAgentId: agentId,
+    });
+
+    const fakeDb = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === instanceSettings) {
+            return {
+              limit: async () => [
+                {
+                  id: "00000000-0000-0000-0000-000000000001",
+                  singletonKey: "default",
+                  general: {},
+                  experimental: { enableCloudTrialInference: false },
+                },
+              ],
+            };
+          }
+          if (table === agents) {
+            return {
+              where: async () => [
+                {
+                  id: agentId,
+                  companyId,
+                  name: "Starter Agent",
+                  role: "general",
+                  title: null,
+                  runtimeConfig: { cloudTrialInference: true },
+                  createdByUserId: null,
+                  lifecycleState: "active",
+                  pauseReason: null,
+                },
+              ],
+            };
+          }
+          if (table === heartbeatRuns) {
+            return {
+              where: () => ({
+                orderBy: () => ({
+                  limit: async () => [],
+                }),
+              }),
+            };
+          }
+          if (table === toolConnections) {
+            return {
+              where: () => ({
+                limit: async () => [{ id: "conn-active-1" }],
+              }),
+            };
+          }
+          return {
+            where: async () => [],
+            limit: async () => [],
+          };
+        },
+      }),
+    } as never;
+
+    const status = await getCompanyCloudTrialStatus(fakeDb, companyId, keyStore, {
+      refreshUsage: false,
+    });
+
+    expect(status.enabled).toBe(false);
+    expect(status.heldIssueIds).toEqual([]);
+    expect(keyStore.getHeldIssues(companyId)).toEqual([]);
+    expect(keyStore.getGateReason(companyId)).toBeNull();
+  });
 });

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { companyAgentsListQueryOptions } from "@/lib/company-agents-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { useQueryView } from "@/components/QueryView";
 import { authApi } from "@/api/auth";
 import { useCompany } from "@/context/CompanyContext";
@@ -35,7 +35,7 @@ export function SidebarAgentChats() {
 // A scope change unmounts the picker, including its open state and search.
 function CompanyAgentChats({ companyId, userId }: { companyId: string | null; userId?: string }) {
   const agentsQuery = useQuery({
-    ...companyAgentsListQueryOptions(companyId!),
+    ...companyAgentsQuery(companyId!),
     enabled: !!companyId,
   });
   // The picker keeps the last roster through an outage; it only reports a real failure.

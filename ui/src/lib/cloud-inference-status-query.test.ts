@@ -7,7 +7,7 @@ import {
 } from "./cloud-inference-status-query";
 import {
   COMPANY_AGENTS_STALE_TIME_MS,
-  companyAgentsListQueryOptions,
+  companyAgentsQuery,
 } from "./company-agents-query";
 
 const mocks = vi.hoisted(() => ({
@@ -27,7 +27,7 @@ vi.mock("@/api/agents", () => ({
   },
 }));
 
-describe("cloudInferenceStatusQueryOptions and companyAgentsListQueryOptions", () => {
+describe("cloudInferenceStatusQueryOptions and companyAgentsQuery", () => {
   beforeEach(() => {
     mocks.getStatus.mockReset();
     mocks.listAgents.mockReset();
@@ -62,7 +62,7 @@ describe("cloudInferenceStatusQueryOptions and companyAgentsListQueryOptions", (
   it("uses canonical agents.list key with 60s staleTime, disabled window focus refetch, and immediate invalidation", async () => {
     mocks.listAgents.mockResolvedValue([{ id: "agent-1", name: "Ada" }]);
     const client = new QueryClient();
-    const opts = companyAgentsListQueryOptions("company-1");
+    const opts = companyAgentsQuery("company-1");
 
     expect(opts.queryKey).toEqual(queryKeys.agents.list("company-1"));
     expect(opts.staleTime).toBe(COMPANY_AGENTS_STALE_TIME_MS);

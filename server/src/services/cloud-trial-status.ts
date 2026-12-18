@@ -780,9 +780,12 @@ export async function getCompanyCloudTrialStatus(
   })();
 
   const heldIssuesPromise =
-    enabled && trialAgentIds.length > 0
+    trialAgentIds.length > 0
       ? (async () => {
           const allHeldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
+          if (!enabled) {
+            return { allHeldIssues, heldIssues: [] as CloudTrialHeldIssueSummary[] };
+          }
           const heldIssues = await filterReadableHeldIssues(db, companyId, allHeldIssues, options.actor);
           return { allHeldIssues, heldIssues };
         })()

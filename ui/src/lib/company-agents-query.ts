@@ -19,5 +19,3 @@ export function companyAgentsQuery(companyId: string) {
     refetchOnWindowFocus: false,
   });
 }
-
-export const companyAgentsListQueryOptions = companyAgentsQuery;

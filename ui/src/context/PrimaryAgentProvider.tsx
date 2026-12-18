@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
-import { companyAgentsListQueryOptions } from "@/lib/company-agents-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { primaryAgentApi } from "@/api/primaryAgent";
 import { describeError } from "@/api/errors";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
@@ -22,7 +22,7 @@ export function PrimaryAgentProvider({ children }: { children: ReactNode }) {
   type Choice = { companyId: string; userId: string; agentId: string };
   const keyFor = (choice: Choice) => queryKeys.primaryAgent.mine(choice.companyId, choice.userId);
   const isCurrentScope = (choice: Choice) => choice.companyId === scope.current.companyId && choice.userId === scope.current.userId;
-  const roster = useQuery({ ...companyAgentsListQueryOptions(companyId!), enabled: !!companyId });
+  const roster = useQuery({ ...companyAgentsQuery(companyId!), enabled: !!companyId });
   const mutation = useAccountBoundMutation({
     mutationFn: (choice: Choice) => primaryAgentApi.set(choice.companyId, { primaryAgentId: choice.agentId }),
     onMutate: async choice => {
