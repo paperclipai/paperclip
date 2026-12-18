@@ -20,7 +20,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlan, explainGenericPlanTree, flattenPlan } from "./helpers/query-plan.js";
 import { companyArtifactsService } from "../services/company-artifacts.js";
 import { companySearchService } from "../services/company-search.js";
 
@@ -589,8 +589,8 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
     const searchSvc = companySearchService(db);
 
     // 1. Capture companyArtifactsService.list with q="quantumflux" and inspect SQL + EXPLAIN plans.
-    const listCapture = await captureClientQueries(db, () =>
-      artifactsSvc.list(companyId, { q: "quantumflux", limit: 3 }),
+    const listCapture = await captureTransactionQueries(db, (txDb) =>
+      companyArtifactsService(txDb).list(companyId, { q: "quantumflux", limit: 3 }),
     );
     expect(listCapture.result.artifacts).toHaveLength(3);
     expect(listCapture.result.nextCursor).not.toBeNull();
@@ -649,6 +649,7 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
       (q) => /select\s+count\(\*\)::int/i.test(q.query) && /from\s+"issue_documents"/i.test(q.query),
     );
     expect(countDocQuery).toBeDefined();
+    expect(listCapture.queries.some((q) => /SET LOCAL random_page_cost\s*=\s*2\.0/i.test(q.query))).toBe(true);
 
     // Check EXPLAIN plans under default cost settings (random_page_cost=4.0, with
     // enable_seqscan = off to assert GIN index eligibility on the 1,200-row fixture)
@@ -696,8 +697,8 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
 
     // 2. Global search scope=all saturated (limit=1) must return exact artifact count=9
     // WITHOUT running a serial second-pass SELECT count(*)::int over artifacts!
-    const searchCapture = await captureClientQueries(db, () =>
-      searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 1 })),
+    const searchCapture = await captureTransactionQueries(db, (txDb) =>
+      companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 1 })),
     );
     expect(searchCapture.result.countsByType.artifact).toBe(9);
 
@@ -707,5 +708,37 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
         /\bfrom\s+"?(issue_documents|issue_work_products|issue_attachments)"?/i.test(q.query),
     );
     expect(separateArtifactCountQueries).toHaveLength(0);
+
+    const flatDocCapture = await captureClientQueries(db, () =>
+      artifactsSvc.list(companyId, { groupBy: "none", kind: "document", limit: 10 }),
+    );
+    const flatDocQuery = flatDocCapture.queries.find(
+      (q) => /from\s+"issue_documents"/i.test(q.query) && /\blimit\s+11\b/i.test(q.query),
+    );
+    expect(flatDocQuery).toBeDefined();
+
+    const groupedCapture = await captureTransactionQueries(db, (txDb) =>
+      companyArtifactsService(txDb).list(companyId, { groupBy: "task", limit: 30 }),
+    );
+    expect(groupedCapture.result.groups?.length).toBe(30);
+    expect(groupedCapture.queries.some((q) => /SET LOCAL random_page_cost\s*=\s*2\.0/i.test(q.query))).toBe(true);
+    const topUpDocGroupQuery = groupedCapture.queries.find(
+      (q) => /from\s+"issue_documents"/i.test(q.query) && /\blimit\s+1000\b/i.test(q.query),
+    );
+    expect(topUpDocGroupQuery).toBeDefined();
+    const naturalPlanDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      await naturalPlanDb.$client.unsafe("SET random_page_cost = 2.0");
+      const flatTree = await explainGenericPlanTree(naturalPlanDb, flatDocQuery!);
+      const flatNodes = flattenPlan(flatTree);
+      expect(flatNodes.some((n) => n.index === "documents_company_updated_idx")).toBe(true);
+      expect(flatNodes.some((n) => n.type === "Sort")).toBe(false);
+      const topUpTree = await explainGenericPlanTree(naturalPlanDb, topUpDocGroupQuery!);
+      const topUpNodes = flattenPlan(topUpTree);
+      expect(topUpNodes.some((n) => n.index === "issue_documents_company_issue_updated_idx")).toBe(true);
+    } finally {
+      await naturalPlanDb.$client.unsafe("RESET random_page_cost").catch(() => {});
+      await naturalPlanDb.$client.end({ timeout: 1 });
+    }
   });
 });
