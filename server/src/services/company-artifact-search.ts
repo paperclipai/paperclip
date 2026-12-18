@@ -46,6 +46,7 @@ export function documentArtifactSearchCondition(companyId: string, pattern: stri
     SELECT "doc_body_match"."id"
     FROM ${documents} AS "doc_body_match"
     WHERE "doc_body_match"."company_id" = ${companyId}
+      AND ("doc_body_match"."title" IS NULL OR "doc_body_match"."title" NOT ILIKE ${pattern})
       AND "doc_body_match"."latest_body" ILIKE ${pattern}
     UNION ALL
     ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}
