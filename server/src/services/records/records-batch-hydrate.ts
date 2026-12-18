@@ -34,14 +34,36 @@ import {
   type RecordServiceActor,
 } from "./common.js";
 import { assembleRecordDatabaseDetail } from "./databases.js";
-import { loadHydratedAttachmentsForRecordsInTx } from "./records-attachments.js";
+import {
+  loadBatchHydratedAttachments,
+  loadBatchHydratedRelations,
+} from "./records-batch-hydrate-loaders.js";
 import {
   assembleCompanyRecordDetail,
   buildVisibleLinkedIssueJoinCondition,
-  loadHydratedRelationsForRecords,
 } from "./records-hydrate.js";
 
 const MAX_DB_HYDRATION_CONCURRENCY = 4;
+
+function createBoundedRunner(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= limit) {
+      await new Promise<void>((resolve) => {
+        queue.push(resolve);
+      });
+    }
+    active += 1;
+    try {
+      return await task();
+    } finally {
+      active -= 1;
+      const next = queue.shift();
+      if (next) next();
+    }
+  };
+}
 
 /**
  * Batch-hydrates up to 50 company records and their databases in a single
@@ -209,7 +231,13 @@ export async function batchHydrateRecords(
     ),
   );
 
-  const [allActiveColRows, allViewRows, countRows, docRows, issueRows] = await Promise.all([
+  const runBounded = createBoundedRunner(MAX_DB_HYDRATION_CONCURRENCY);
+  const preloadedTargetDbById = new Map<string, { path: string; name: string }>();
+  for (const [dbId, dbRow] of dbRowById.entries()) {
+    preloadedTargetDbById.set(dbId, { path: dbRow.path, name: dbRow.name });
+  }
+
+  const allActiveColRowsPromise = runBounded(() =>
     db
       .select()
       .from(recordColumns)
@@ -221,51 +249,80 @@ export async function batchHydrateRecords(
         ),
       )
       .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt)),
+  );
+
+  const rawColsByDbIdPromise = allActiveColRowsPromise.then((allActiveColRows) => {
+    const rawColsByDbId = new Map<string, RecordColumnRow[]>();
+    for (const col of allActiveColRows) {
+      const list = rawColsByDbId.get(col.databaseId) ?? [];
+      list.push(col);
+      rawColsByDbId.set(col.databaseId, list);
+    }
+    return { allActiveColRows, rawColsByDbId };
+  });
+
+  const [
+    { rawColsByDbId },
+    allViewRows,
+    countRows,
+    docRows,
+    issueRows,
+    enrichedAllCols,
+    relationsByRecordId,
+    attachmentsResult,
+  ] = await Promise.all([
+    rawColsByDbIdPromise,
     returnedDbIds.length > 0
-      ? db
-          .select()
-          .from(recordViews)
-          .where(
-            and(
-              eq(recordViews.companyId, companyId),
-              inArray(recordViews.databaseId, returnedDbIds),
-            ),
-          )
-          .orderBy(asc(recordViews.position), asc(recordViews.createdAt))
+      ? runBounded(() =>
+          db
+            .select()
+            .from(recordViews)
+            .where(
+              and(
+                eq(recordViews.companyId, companyId),
+                inArray(recordViews.databaseId, returnedDbIds),
+              ),
+            )
+            .orderBy(asc(recordViews.position), asc(recordViews.createdAt)),
+        )
       : Promise.resolve([]),
     returnedDbIds.length > 0
-      ? db
-          .select({
-            databaseId: records.databaseId,
-            cnt: sql<number>`count(*)::int`,
-          })
-          .from(records)
-          .where(
-            and(
-              eq(records.companyId, companyId),
-              inArray(records.databaseId, returnedDbIds),
-              isNull(records.archivedAt),
-            ),
-          )
-          .groupBy(records.databaseId)
+      ? runBounded(() =>
+          db
+            .select({
+              databaseId: records.databaseId,
+              cnt: sql<number>`count(*)::int`,
+            })
+            .from(records)
+            .where(
+              and(
+                eq(records.companyId, companyId),
+                inArray(records.databaseId, returnedDbIds),
+                isNull(records.archivedAt),
+              ),
+            )
+            .groupBy(records.databaseId),
+        )
       : Promise.resolve([]),
     documentIds.length > 0
-      ? db
-          .select({
-            id: documents.id,
-            format: documents.format,
-            latestBody: documents.latestBody,
-            latestRevisionId: documents.latestRevisionId,
-            latestRevisionNumber: documents.latestRevisionNumber,
-            updatedAt: documents.updatedAt,
-            updatedByUserId: documents.updatedByUserId,
-            updatedByAgentId: documents.updatedByAgentId,
-          })
-          .from(documents)
-          .where(and(eq(documents.companyId, companyId), inArray(documents.id, documentIds)))
+      ? runBounded(() =>
+          db
+            .select({
+              id: documents.id,
+              format: documents.format,
+              latestBody: documents.latestBody,
+              latestRevisionId: documents.latestRevisionId,
+              latestRevisionNumber: documents.latestRevisionNumber,
+              updatedAt: documents.updatedAt,
+              updatedByUserId: documents.updatedByUserId,
+              updatedByAgentId: documents.updatedByAgentId,
+            })
+            .from(documents)
+            .where(and(eq(documents.companyId, companyId), inArray(documents.id, documentIds))),
+        )
       : Promise.resolve([]),
     readableRecordIds.length > 0
-      ? (async () => {
+      ? runBounded(async () => {
           const visibleIssueJoin = await buildVisibleLinkedIssueJoinCondition(db, companyId, actor);
           return db
             .select({
@@ -291,18 +348,37 @@ export async function batchHydrateRecords(
               ),
             )
             .orderBy(asc(recordIssueLinks.createdAt));
-        })()
+        })
       : Promise.resolve([]),
+    rawColsByDbIdPromise.then(({ allActiveColRows }) =>
+      runBounded(() =>
+        enrichColumnRows(db, companyId, allActiveColRows, {
+          targetDbById: preloadedTargetDbById,
+        }),
+      ),
+    ),
+    rawColsByDbIdPromise.then(({ rawColsByDbId: colsByDbId }) =>
+      loadBatchHydratedRelations({
+        tx: db,
+        companyId,
+        recordRows: readableRecordRows,
+        rawColsByDbId: colsByDbId,
+        effectivePermsByDbId,
+        actor,
+        runBounded,
+      }),
+    ),
+    rawColsByDbIdPromise.then(({ rawColsByDbId: colsByDbId }) =>
+      loadBatchHydratedAttachments({
+        tx: db,
+        companyId,
+        recordRows: readableRecordRows,
+        rawColsByDbId: colsByDbId,
+        runBounded,
+      }),
+    ),
   ]);
 
-  const rawColsByDbId = new Map<string, RecordColumnRow[]>();
-  for (const col of allActiveColRows) {
-    const list = rawColsByDbId.get(col.databaseId) ?? [];
-    list.push(col);
-    rawColsByDbId.set(col.databaseId, list);
-  }
-
-  const enrichedAllCols = await enrichColumnRows(db, companyId, allActiveColRows);
   const enrichedColsByDbId = new Map<string, RecordColumn[]>();
   for (const col of enrichedAllCols) {
     const list = enrichedColsByDbId.get(col.databaseId) ?? [];
@@ -346,71 +422,26 @@ export async function batchHydrateRecords(
     linkedIssuesByRecordId.set(row.recordId, list);
   }
 
-  // Group readable records by databaseId so relations & attachments hydrate in
-  // batched queries per database, bounded to MAX_DB_HYDRATION_CONCURRENCY.
-  const recordsByDbId = new Map<string, CompanyRecordRow[]>();
-  for (const row of readableRecordRows) {
-    const list = recordsByDbId.get(row.databaseId) ?? [];
-    list.push(row);
-    recordsByDbId.set(row.databaseId, list);
-  }
-
-  const hydratedRecordById = new Map<string, CompanyRecordDetail>();
-  const dbGroups = Array.from(recordsByDbId.entries());
-  let nextGroupIndex = 0;
-  const workerCount = Math.min(MAX_DB_HYDRATION_CONCURRENCY, dbGroups.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextGroupIndex < dbGroups.length) {
-        const [dbId, dbRecords] = dbGroups[nextGroupIndex++]!;
-        const databaseRow = dbRowById.get(dbId)!;
-        const activeColumns = rawColsByDbId.get(dbId) ?? [];
-        const effectivePermissions = effectivePermsByDbId.get(dbId)!;
-        const [relationsByRecordId, attachmentsResult] = await Promise.all([
-          loadHydratedRelationsForRecords({
-            tx: db,
-            companyId,
-            recordIds: dbRecords.map((r) => r.id),
-            activeColumns,
-            actor,
-          }),
-          loadHydratedAttachmentsForRecordsInTx({
-            tx: db,
-            companyId,
-            recordRows: dbRecords,
-            activeColumns,
-          }),
-        ]);
-
-        for (const recordRow of dbRecords) {
-          const documentSummary = recordRow.documentId
-            ? (docSummaryById.get(recordRow.documentId) ?? null)
-            : null;
-          const linkedIssues = linkedIssuesByRecordId.get(recordRow.id) ?? [];
-          hydratedRecordById.set(
-            recordRow.id,
-            assembleCompanyRecordDetail({
-              row: recordRow,
-              database: databaseRow,
-              activeColumns,
-              relationsByColumnId: relationsByRecordId.get(recordRow.id) ?? {},
-              attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(recordRow.id) ?? {},
-              attachments: attachmentsResult.allAttachmentsByRecordId.get(recordRow.id) ?? [],
-              documentSummary,
-              linkedIssues,
-              effectivePermissions,
-            }),
-          );
-        }
-      }
-    }),
-  );
-
-  const hydratedRecords: CompanyRecordDetail[] = [];
-  for (const recordRow of readableRecordRows) {
-    const detail = hydratedRecordById.get(recordRow.id);
-    if (detail) hydratedRecords.push(detail);
-  }
+  const hydratedRecords: CompanyRecordDetail[] = readableRecordRows.map((recordRow) => {
+    const databaseRow = dbRowById.get(recordRow.databaseId)!;
+    const activeColumns = rawColsByDbId.get(recordRow.databaseId) ?? [];
+    const effectivePermissions = effectivePermsByDbId.get(recordRow.databaseId)!;
+    const documentSummary = recordRow.documentId
+      ? (docSummaryById.get(recordRow.documentId) ?? null)
+      : null;
+    const linkedIssues = linkedIssuesByRecordId.get(recordRow.id) ?? [];
+    return assembleCompanyRecordDetail({
+      row: recordRow,
+      database: databaseRow,
+      activeColumns,
+      relationsByColumnId: relationsByRecordId.get(recordRow.id) ?? {},
+      attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(recordRow.id) ?? {},
+      attachments: attachmentsResult.allAttachmentsByRecordId.get(recordRow.id) ?? [],
+      documentSummary,
+      linkedIssues,
+      effectivePermissions,
+    });
+  });
 
   const hydratedDatabases: RecordDatabaseDetail[] = returnedDbIds.map((dbId) =>
     assembleRecordDatabaseDetail({

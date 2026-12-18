@@ -184,17 +184,17 @@ import {
 import { prefetchIssueThread } from "../lib/issue-thread-queries";
 import { getIssueCoreQueryOptions, getIssueDetailQueryOptions, isColdIssueChat } from "../lib/issueDetailCache";
 import {
-  beginIssueDetailNavigation,
   recordIssueDetailReadiness,
-  ISSUE_DETAIL_CONTENT_MEASURE,
-  ISSUE_DETAIL_CONTENT_PAINT_MARK,
   ISSUE_DETAIL_HEADER_MEASURE,
   ISSUE_DETAIL_HEADER_PAINT_MARK,
   reportIssueDetailWebVitals,
   scheduleIssueDetailPaintMeasure,
-  useIssueDetailContentPaintedAt,
+  useScheduleIssueDetailContentPaint,
 } from "../lib/issue-detail-performance";
-import { usePageContentReady } from "../hooks/usePageContentReady";
+import {
+  useIssueDetailNavigationPaint,
+  useIssueDetailPageReadiness,
+} from "../hooks/useIssueDetailReadiness";
 import {
   beginLocalInboxArchive,
   boundLocalInboxArchive,
@@ -3557,20 +3557,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     Boolean(conversation || coreIssueQuery.data?.conversationAgentId),
   );
   const paginatedConversation = Boolean(conversation || coreIssueQuery.data?.conversationAgentId);
-  // The task page is loaded when its conversation content has painted: the
-  // same point as the `issue-detail:navigate→content-paint` measure. An agent
-  // chat with no saved task never records that mark, so it uses the generic rule.
-  const rawContentPaintedAt = useIssueDetailContentPaintedAt();
-  const lastRenderedIssueIdRef = useRef<string | undefined>(undefined);
-  const issueRenderStartedAtRef = useRef<number>(0);
-  if (lastRenderedIssueIdRef.current !== issueId) {
-    lastRenderedIssueIdRef.current = issueId;
-    issueRenderStartedAtRef.current = typeof performance !== "undefined" ? performance.now() : 0;
-  }
-  const contentPaintedAt =
-    rawContentPaintedAt !== null && rawContentPaintedAt >= issueRenderStartedAtRef.current
-      ? rawContentPaintedAt
-      : null;
+  const { contentPaintedAt, navigationGeneration } = useIssueDetailNavigationPaint(issueId);
   const [postPaintFallbackIssueId, setPostPaintFallbackIssueId] = useState<string | null>(null);
   const postPaintFallbackReady = Boolean(issueId && postPaintFallbackIssueId === issueId);
   useEffect(() => {
@@ -3736,15 +3723,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [linkedComment.data, windowComments],
   );
 
-  const contentNavigationStartedAt = useRef(Infinity);
-  useLayoutEffect(() => {
-    contentNavigationStartedAt.current = performance.now();
-    beginIssueDetailNavigation();
-  }, [issueId]);
-  usePageContentReady(contentPaintedAt !== null, contentPaintedAt, { enabled: Boolean(issueId) });
-  useEffect(() => {
-    if (contentPaintedAt !== null && contentPaintedAt >= contentNavigationStartedAt.current) conversation?.onReady?.();
-  }, [contentPaintedAt, conversation?.onReady]);
+  useIssueDetailPageReadiness({
+    issueId,
+    contentPaintedAt,
+    navigationGeneration,
+    fallbackReady: Boolean(accessError) || (coreIssueView.kind === "error" && !issue),
+    onReady: conversation?.onReady,
+  });
 
   useEffect(() => {
     if (!(import.meta.env.DEV || import.meta.env.MODE === "qa")) return;
@@ -3759,13 +3744,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     );
   }, [issue?.id, taskInterfaceSettingsLoaded, taskRouteReady]);
 
-  useEffect(() => {
-    if (!classicTaskInterfaceEnabled || !issue || commentsLoading) return;
-    scheduleIssueDetailPaintMeasure(
-      ISSUE_DETAIL_CONTENT_PAINT_MARK,
-      ISSUE_DETAIL_CONTENT_MEASURE,
-    );
-  }, [classicTaskInterfaceEnabled, commentsLoading, issue?.id]);
+  useScheduleIssueDetailContentPaint(Boolean(classicTaskInterfaceEnabled && issue && !commentsLoading));
   const linkedCommentPending = Boolean(
     linkedCommentId &&
     !comments.some((comment) => comment.id === linkedCommentId) &&
