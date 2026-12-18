@@ -31775,10 +31775,12 @@ it("classifies stopped sandbox container-IP 400 errors as provider_transport_fai
   expect(nativeSessionFailureSourceCode(new Error("generic unexpected failure"))).toBe("native_session_interrupted");
 });
 
-it("classifies runner_harness_state_mismatch: backup_without_reusable_lease permanently as runner_harness_state_mismatch", () => {
+it("classifies saved-identity runner_harness_state_mismatch errors permanently while preserving reusable-sandbox resumed retries", () => {
   for (const message of [
     "runner_harness_state_mismatch: backup_without_reusable_lease",
     "native_session_recovery_failed: Error: runner_harness_state_mismatch: backup_without_reusable_lease",
+    "runner_harness_state_mismatch: provider_identity_changed",
+    "runner_harness_state_mismatch: restored_provider_identity_changed",
   ]) {
     const code = nativeSessionFailureSourceCode(new Error(message));
     expect(code).toBe(NATIVE_HARNESS_STATE_MISMATCH);
@@ -31788,6 +31790,8 @@ it("classifies runner_harness_state_mismatch: backup_without_reusable_lease perm
       nextAttemptAt: null,
     });
   }
+  expect(nativeSessionFailureSourceCode(new Error("runner_harness_state_mismatch: resumed_unavailable"))).toBe("native_session_interrupted");
+  expect(nativeSessionFailureSourceCode(new Error("runner_harness_state_mismatch: resumed_not_suspended"))).toBe("native_session_interrupted");
 });
 describe("HTTP Stop during remote runner staging", () => {
   it("does not dispatch after Stop and bounded bootstrap cleanup", async () => {

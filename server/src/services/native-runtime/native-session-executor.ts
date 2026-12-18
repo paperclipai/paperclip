@@ -10948,7 +10948,13 @@ function classifyNativeSessionFailure(
   if (/^(?:runner_ingress_unavailable: runnerd exited unexpectedly with code 1: )?runner_task_admission_rejected: (session_state_unavailable|account_binding_mismatch)$/.test(message)) {
     return "runner_task_admission_rejected";
   }
-  if (/\brunner_harness_state_mismatch:\s*backup_without_reusable_lease\b/i.test(message)) {
+  // Saved-identity and backup-state mismatches cannot be resolved by retrying
+  // unchanged state, so classify them permanently as runner_harness_state_mismatch.
+  // Exclude resumed_unavailable / resumed_not_suspended so reusable-sandbox
+  // restarts retain their same-run retry (non-reusable restarts are handled by
+  // refusedInterruptedStart).
+  const harnessStateMismatch = /\brunner_harness_state_mismatch:\s*([a-z0-9_]+)\b/i.exec(message)?.[1]?.toLowerCase();
+  if (harnessStateMismatch && harnessStateMismatch !== "resumed_unavailable" && harnessStateMismatch !== "resumed_not_suspended") {
     return NATIVE_HARNESS_STATE_MISMATCH;
   }
   if (/classification=runtime_package_missing\)/.test(message))
