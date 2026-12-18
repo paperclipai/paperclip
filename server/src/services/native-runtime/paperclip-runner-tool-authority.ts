@@ -60,7 +60,7 @@ import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
-import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
+import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issuePrivacyMode, issueReadPrivacyCondition, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
 import { buildLowTrustSourceTrust, isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, LOW_TRUST_QUARANTINED_BODY, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -2544,8 +2544,17 @@ export class PaperclipRunnerToolAuthority {
     return measureToolPhase("authorize", () => this.#boundContextUntimed(options));
   }
 
+  /** The run's responsible user at the last bind; see #boundContextUntimed. */
+  #boundResponsibleUserId: string | null | undefined;
+
   async #boundContextUntimed(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean } = {}) {
     if (this.binding.museRuntime && !this.binding.externalAuthorizingUserId) throw forbidden("Muse authorizer is unavailable");
+    // The task privacy predicate depends on the run's responsible user, which
+    // this read returns. It is evaluated here for the responsible user the
+    // previous bind saw (stable for a run), and used only when it matches.
+    const privacyGuess = this.#boundResponsibleUserId ?? null;
+    const privacyGuessActor = this.#privacyActor({ responsibleUserId: privacyGuess });
+    const evaluatePrivacy = Boolean(privacyGuessActor.authorizingUserId) || issuePrivacyMode() !== "off";
     const [row] = await this.db.select({ issue: { ...getTableColumns(issues),
       description: options.omitTaskText ? sql<string | null>`null` : issues.description,
     }, actor: agents, run: {
@@ -2563,12 +2572,21 @@ export class PaperclipRunnerToolAuthority {
           ${options.includeChatWake ? sql`` : sql`- 'paperclipWake'`}
         else ${heartbeatRuns.contextSnapshot} end`,
       resultJson: heartbeatRuns.resultJson,
-    }, company: { status: companies.status, issuePrefix: companies.issuePrefix } })
+    }, company: { id: companies.id, status: companies.status, issuePrefix: companies.issuePrefix,
+      name: companies.name, pauseReason: companies.pauseReason, pausedAt: companies.pausedAt },
+    // Rows authorization reads for this decision, retained so it does not re-read them.
+    project: { id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy },
+    responsibleUser: { id: authUsers.id },
+    issueReadable: evaluatePrivacy
+      ? sql<boolean>`(${issueReadPrivacyCondition(privacyGuessActor)})`.mapWith((value) => value === true || value === "t")
+      : sql<boolean | null>`null` })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, this.binding.issueId))
       .innerJoin(agents, eq(agents.id, this.binding.agentId))
       // Left join: a missing company keeps its own refusal below.
       .leftJoin(companies, eq(companies.id, this.binding.companyId))
+      .leftJoin(projects, eq(projects.id, issues.projectId))
+      .leftJoin(authUsers, eq(authUsers.id, heartbeatRuns.responsibleUserId))
       .where(and(
         eq(heartbeatRuns.id, this.binding.runId),
         eq(heartbeatRuns.companyId, this.binding.companyId),
@@ -2590,15 +2608,26 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
-    const { company, ...context } = row;
+    const { company, project, responsibleUser, issueReadable, ...context } = row;
+    this.#boundResponsibleUserId = context.run.responsibleUserId;
     if (company?.status !== "active") throw forbidden("Company or budget authority unavailable");
     // The budget, review, and privacy checks are independent reads, so they
     // run concurrently. Their outcomes are still applied in the original
     // order, so the refusal a caller sees does not depend on timing.
     const budget = settle(budgetServiceInTransaction(this.db).getInvocationBlock(this.binding.companyId, this.binding.agentId,
-      { issueId: this.binding.issueId, runId: this.binding.runId, admittedRecovery: true }));
+      { issueId: this.binding.issueId, runId: this.binding.runId, admittedRecovery: true,
+        // This read's company and agent rows; budget policies are still read.
+        retainedScopeRows: { company: { ...company, companyId: company.id }, agent: context.actor } }));
     const review = this.binding.nativeReview ? settle(this.#assertNativeReviewAvailable(context)) : null;
-    const privacyDecision = settle(authorizationService(this.db).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
+    const responsibleUserId = context.run.responsibleUserId;
+    const privacyDecision = settle(authorizationServiceWithRetainedRows(this.db, {
+      agent: context.actor,
+      issue: typeof issueReadable === "boolean" && responsibleUserId === privacyGuess
+        ? { ...context.issue, readable: issueReadable } : context.issue,
+      ...(project?.id ? { project } : {}),
+      run: { id: context.run.id, companyId: context.run.companyId, agentId: context.run.agentId, contextSnapshot: context.run.contextSnapshot },
+      ...(responsibleUserId ? { user: { id: responsibleUserId, exists: Boolean(responsibleUser?.id) } } : {}),
+    }).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
       resource: { type: "issue", companyId: this.binding.companyId, issueId: context.issue.id } }));
     // The running run was admitted already. A temporary accounting hold
     // gates new work only; a hard stop or pause reaches this run through the
@@ -4483,6 +4512,38 @@ export class PaperclipRunnerToolAuthority {
     return null;
   }
 
+  /**
+   * The stop and work-mode state a running script polls. One read of the bound
+   * run and task: it refuses a run that is no longer running or bound, or that
+   * was asked to stop. It is not a full bind; every nested tool call binds
+   * with full authority itself before it has any effect.
+   */
+  async #scriptRunState(): Promise<{ workMode: string }> {
+    const [row] = await this.db.select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
+      resultJson: heartbeatRuns.resultJson, workMode: issues.workMode })
+      .from(heartbeatRuns)
+      .innerJoin(issues, eq(issues.id, this.binding.issueId))
+      .where(and(
+        eq(heartbeatRuns.id, this.binding.runId),
+        eq(heartbeatRuns.companyId, this.binding.companyId),
+        eq(heartbeatRuns.agentId, this.binding.agentId),
+        eq(heartbeatRuns.nativeIssueId, this.binding.issueId),
+        eq(issues.companyId, this.binding.companyId),
+        ...(this.binding.nativeReview ? [] : [
+          eq(issues.assigneeAgentId, this.binding.agentId),
+          eq(issues.executionRunId, this.binding.runId),
+        ]),
+      ))
+      .limit(1);
+    if (!row || row.runtimeMode !== "native" || row.status !== "running") {
+      throw new Error("paperclip_runner_tool_binding_not_authorized");
+    }
+    if (nativeRunHasStopRequest(row.resultJson as Record<string, unknown> | null)) {
+      throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+    }
+    return { workMode: row.workMode };
+  }
+
   async #runPaperclipScript(
     call: { tool: string; callId: string; arguments: unknown },
     options?: { forceReadOnly?: boolean },
@@ -4596,20 +4657,17 @@ export class PaperclipRunnerToolAuthority {
         tools: availableTools,
         signal: this.#scriptAbortController.signal,
         checkNotStopped: async () => {
-          const current = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
-          if (nativeRunHasStopRequest(current.run.resultJson)) {
-            throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
-          }
+          await this.#scriptRunState();
         },
         dispatchToolCall: async ({ tool: innerTool, arguments: innerArgs, stepSeq, signal }) => {
           if (signal.aborted) {
             throw forbidden("paperclip_runner_script_aborted: Script execution is terminating.");
           }
-          const current = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
-          if (nativeRunHasStopRequest(current.run.resultJson)) {
-            throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
-          }
-          const currentReadOnly = effectiveReadOnly || current.issue.workMode !== "standard";
+          // The nested execute() below binds the run with full authority
+          // (revocation, privacy, budget) before any effect; this pre-check only
+          // needs the run's stop state and the task's current work mode.
+          const current = await this.#scriptRunState();
+          const currentReadOnly = effectiveReadOnly || current.workMode !== "standard";
           if (currentReadOnly && !this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
             throw unprocessable(
               `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`,

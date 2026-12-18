@@ -497,8 +497,8 @@ describe("PaperclipRunnerToolAuthority", () => {
       const first = JSON.stringify(await authority.execute(call()));
       expect(first).toContain("/RNT/");
       const companyReads = statements.filter(text => /from "companies"/.test(text));
-      // The binding read joins the company; only budget admission reads it again.
-      expect(companyReads.filter(text => !/join "companies"/.test(text))).toHaveLength(1);
+      // The binding read joins the company, and budget admission reuses that row.
+      expect(companyReads.filter(text => !/join "companies"/.test(text))).toHaveLength(0);
       expect(statements.some(text => /select "issue_prefix" from "companies"/.test(text))).toBe(false);
 
       // A renamed prefix reaches the very next call's links.

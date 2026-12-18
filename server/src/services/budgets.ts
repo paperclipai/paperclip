@@ -363,7 +363,21 @@ type AdmissionContext = { issueId?: string | null; projectId?: string | null; ru
    * recovery owner, or a running run's own tool mutations. It reuses its
    * original reservation, so other runs' holds filling the budget never
    * refuse it. Hard stops and pauses still apply. */
-  admittedRecovery?: boolean };
+  admittedRecovery?: boolean;
+  /** Company and agent rows the caller read in this request, so admission does not re-read them. */
+  retainedScopeRows?: {
+    company?: Parameters<typeof companyScopeRecord>[0];
+    agent?: Parameters<typeof agentScopeRecord>[0] & { id: string };
+  } };
+
+function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: BudgetScopeType; scopeId: string },
+  retained: AdmissionContext["retainedScopeRows"]): Promise<ScopeRecord> | ScopeRecord {
+  if (scope.scopeType === "company" && retained?.company?.companyId === scope.scopeId) return companyScopeRecord(retained.company);
+  if (scope.scopeType === "agent" && retained?.agent?.id === scope.scopeId && retained.agent.companyId === companyId) {
+    return agentScopeRecord(retained.agent);
+  }
+  return resolveScopeRecord(db, scope.scopeType, scope.scopeId);
+}
 
 async function readAdmissionScopes(db: Db, companyId: string, agentId: string | null, context?: AdmissionContext) {
   const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
@@ -371,7 +385,7 @@ async function readAdmissionScopes(db: Db, companyId: string, agentId: string | 
     ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
   ];
   const [records, policies] = await Promise.all([
-    Promise.all(scopes.map(scope => resolveScopeRecord(db, scope.scopeType, scope.scopeId))),
+    Promise.all(scopes.map(scope => admissionScopeRecord(db, companyId, scope, context?.retainedScopeRows))),
     db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId),
       budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null))),
   ]);
