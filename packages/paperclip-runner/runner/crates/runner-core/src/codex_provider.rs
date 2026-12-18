@@ -18,22 +18,80 @@ use crate::process_supervisor::{
     is_node_interpreter, BoundedLogBuffer, ProcessExitFact, ProcessOutput, SupervisedProcess,
     VerifiedProcessArgument, VerifiedProcessLaunch,
 };
-use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, ToolResult};
+use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, PendingToolCall, ToolResult};
 use crate::provider_events::normalized_codex_terminal_event_type;
 use crate::qualified_launch::verify_launch_artifact;
 use crate::question_response::validate_question_response;
 
+pub(crate) const MAX_CODEX_LAUNCH_ARG_BYTES: usize = 65_536;
+
+pub(crate) fn validate_codex_launch_arg_bytes(args: &[String]) -> Result<(), LocalRunnerError> {
+    if args.iter().any(|argument| {
+        argument.len() > MAX_CODEX_LAUNCH_ARG_BYTES
+            || argument.chars().any(|character| character == '\0')
+    }) {
+        return Err(LocalRunnerError::invalid(
+            "Codex arguments exceed the bounded launch contract",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_codex_filesystem_grants(
+    args: &mut [String],
+    profile: &str,
+    grants: &[(&str, &str)],
+) -> bool {
+    let prefix = format!("permissions.{profile}.filesystem=");
+    let Some(index) = args.iter().rposition(|arg| arg.starts_with(&prefix)) else {
+        return false;
+    };
+    let value = &args[index][prefix.len()..];
+    let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
+        return false;
+    };
+    for &(path, mode) in grants {
+        let mut toml_value: toml_edit::Value = mode.into();
+        toml_value.decor_mut().set_prefix("");
+        toml_value.decor_mut().set_suffix("");
+        filesystem.insert(path, toml_value);
+    }
+    // Keep the serialized inline table compact (`"k"="v"`) so merging post-prepare
+    // grants never inflates a large skill-list arg with unnecessary whitespace.
+    // Note: in `toml_edit`, `clear()` resets decor to `None` (default spaces),
+    // whereas setting explicit empty strings suppresses spaces around `=` and `,`.
+    filesystem.decor_mut().set_prefix("");
+    filesystem.decor_mut().set_suffix("");
+    filesystem.set_preamble("");
+    for (mut key, value) in filesystem.iter_mut() {
+        key.leaf_decor_mut().set_prefix("");
+        key.leaf_decor_mut().set_suffix("");
+        key.dotted_decor_mut().set_prefix("");
+        key.dotted_decor_mut().set_suffix("");
+        value.decor_mut().set_prefix("");
+        value.decor_mut().set_suffix("");
+    }
+    args[index] = format!("{prefix}{filesystem}");
+    true
+}
+
 #[cfg(unix)]
-pub(crate) fn runtime_notification_codex_args(
-    args: &[String],
+pub(crate) fn merge_runtime_notification_codex_args(
+    args: &mut Vec<String>,
     profile: &str,
     paths: &[PathBuf; 4],
-) -> Vec<String> {
-    let prefix = "shell_environment_policy.include_only=";
-    let mut extra = Vec::new();
-    if let Some(keys) = args.iter().rev().find_map(|arg| arg.strip_prefix(prefix)) {
-        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(keys) else {
-            return vec![];
+) {
+    let include_only_prefix = "shell_environment_policy.include_only=";
+    if let Some(index) = args
+        .iter()
+        .rposition(|arg| arg.starts_with(include_only_prefix))
+    {
+        let raw = &args[index][include_only_prefix.len()..];
+        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(raw) else {
+            return;
         };
         for key in [
             crate::runtime_notifications::CONTEXT_ENV,
@@ -43,35 +101,43 @@ pub(crate) fn runtime_notification_codex_args(
                 keys.push(key.into());
             }
         }
-        extra.extend([
-            "-c".into(),
-            format!("{prefix}{}", serde_json::to_string(&keys).unwrap()),
-            "-c".into(),
-            "shell_environment_policy.inherit=\"all\"".into(),
-        ]);
-    }
-    for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
-        let prefix = format!("permissions.{profile}.filesystem=");
-        let Some(value) = args.iter().rev().find_map(|arg| arg.strip_prefix(&prefix)) else {
-            continue;
-        };
-        let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
-            continue;
-        };
-        let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
-            continue;
-        };
-        let Some(channel_directory) = paths[3].parent().filter(|path| path.parent().is_some())
-        else {
-            continue;
-        };
-        filesystem.insert(channel_directory.to_string_lossy().as_ref(), "write".into());
-        for path in &paths[..3] {
-            filesystem.insert(path.to_string_lossy().as_ref(), "read".into());
+        args[index] = format!(
+            "{include_only_prefix}{}",
+            serde_json::to_string(&keys).unwrap()
+        );
+        let inherit_prefix = "shell_environment_policy.inherit=";
+        if let Some(inherit_index) = args.iter().rposition(|arg| arg.starts_with(inherit_prefix)) {
+            args[inherit_index] = "shell_environment_policy.inherit=\"all\"".into();
+        } else {
+            let position = args
+                .iter()
+                .position(|arg| arg == "app-server")
+                .unwrap_or(args.len());
+            args.splice(
+                position..position,
+                [
+                    "-c".into(),
+                    "shell_environment_policy.inherit=\"all\"".into(),
+                ],
+            );
         }
-        extra.extend(["-c".into(), format!("{prefix}{filesystem}")]);
     }
-    extra
+    let Some(channel_directory) = paths[3].parent().filter(|path| path.parent().is_some()) else {
+        return;
+    };
+    let channel = channel_directory.to_string_lossy();
+    let path0 = paths[0].to_string_lossy();
+    let path1 = paths[1].to_string_lossy();
+    let path2 = paths[2].to_string_lossy();
+    let grants = [
+        (channel.as_ref(), "write"),
+        (path0.as_ref(), "read"),
+        (path1.as_ref(), "read"),
+        (path2.as_ref(), "read"),
+    ];
+    for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
+        merge_codex_filesystem_grants(args, profile, &grants);
+    }
 }
 
 pub const CODEX_APP_SERVER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -134,6 +200,7 @@ const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
+const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
 const MAX_PENDING_TOOL_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPLETED_TOOL_CALL_IDS: usize = 4_096;
 const MAX_PENDING_RUNTIME_REQUESTS: usize = 128;
@@ -159,6 +226,24 @@ fn remember_spawned_descendants(
     params: &Value,
 ) -> Result<(), &'static str> {
     let item = &params["item"];
+    if matches!(method, "item/started" | "item/updated" | "item/completed")
+        && item["type"] == "subAgentActivity"
+    {
+        if params["threadId"] != root {
+            return Err("invalid_spawn_lineage");
+        }
+        let agent_thread_id = item["agentThreadId"]
+            .as_str()
+            .ok_or("invalid_spawn_lineage")?;
+        if agent_thread_id.is_empty() || agent_thread_id.len() > 240 || agent_thread_id == root {
+            return Err("invalid_spawn_lineage");
+        }
+        if item.get("displayOnly").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        remember_descendant_thread(ids, agent_thread_id)?;
+        return Ok(());
+    }
     if method != "item/completed"
         || item["type"] != "collabAgentToolCall"
         || item["tool"] != "spawnAgent"
@@ -639,15 +724,12 @@ impl CodexProviderConfig {
                 "Codex cwd must be an existing absolute directory",
             ));
         }
-        if self.args.len() > 64
-            || self.args.iter().any(|argument| {
-                argument.len() > 4096 || argument.chars().any(|character| character == '\0')
-            })
-        {
+        if self.args.len() > 64 {
             return Err(LocalRunnerError::invalid(
                 "Codex arguments exceed the bounded launch contract",
             ));
         }
+        validate_codex_launch_arg_bytes(&self.args)?;
         if self
             .model
             .as_ref()
@@ -857,6 +939,8 @@ pub struct CodexProvider {
     pending_message_bytes: usize,
     authorized_tool_ids: BTreeSet<String>,
     pending_tool_requests: BTreeMap<String, PendingToolRequest>,
+    deferred_tool_requests: VecDeque<String>,
+    deferred_tool_wake: bool,
     completed_tool_call_ids: BTreeSet<String>,
     durable_tool_call_replays: bool,
     pending_tool_request_bytes: usize,
@@ -1193,14 +1277,15 @@ impl CodexProvider {
         #[cfg(unix)]
         if config.provider == "codex" {
             if let Some(paths) = crate::runtime_notifications::access_paths() {
-                let extra =
-                    runtime_notification_codex_args(&launch_args, &permission_profile, &paths);
-                let position = launch_args
-                    .iter()
-                    .position(|arg| arg == "app-server")
-                    .unwrap_or(launch_args.len());
-                launch_args.splice(position..position, extra);
+                merge_runtime_notification_codex_args(
+                    &mut launch_args,
+                    &permission_profile,
+                    &paths,
+                );
             }
+        }
+        if config.provider == "codex" {
+            validate_codex_launch_arg_bytes(&launch_args)?;
         }
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
@@ -1301,6 +1386,8 @@ impl CodexProvider {
             pending_message_bytes: 0,
             authorized_tool_ids,
             pending_tool_requests: BTreeMap::new(),
+            deferred_tool_requests: VecDeque::new(),
+            deferred_tool_wake: false,
             completed_tool_call_ids: BTreeSet::new(),
             durable_tool_call_replays: false,
             pending_tool_request_bytes: 0,
@@ -2854,7 +2941,10 @@ impl CodexProvider {
         }
         message.get("id").is_none()
             && normalized_codex_terminal_event_type(method, params).is_none()
-            && params.pointer("/item/type").and_then(Value::as_str) != Some("collabAgentToolCall")
+            && !matches!(
+                params.pointer("/item/type").and_then(Value::as_str),
+                Some("collabAgentToolCall" | "subAgentActivity")
+            )
             && matches!(
                 classify_notification_thread(
                     method,
@@ -3466,29 +3556,18 @@ impl CodexProvider {
             if identity == NotificationThread::Descendant {
                 let id =
                     notification_thread_id(&params).expect("classified descendant has an identity");
-                let newly_known = match remember_descendant_thread(
-                    &mut self.descendant_thread_ids,
-                    id,
-                ) {
-                    Ok(newly_known) => newly_known,
-                    Err(code) => {
-                        return Ok(Some(CodexProviderEvent::ResourceLimit {
-                            diagnostic: json!({
-                                "code": code, "recoverable": false, "classification": "resource_capacity",
-                                "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
-                                "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
-                                "expectedThreadId": self.thread_id, "receivedThreadId": id,
-                            }),
-                        }))
-                    }
-                };
-                // Retain each discovered child's effect inventory independently of
-                // the informational diagnostic budget, then bound repeated progress.
-                if !newly_known && self.notification_identity_diagnostics >= 32 {
-                    return Ok(None);
+                if let Err(code) = remember_descendant_thread(&mut self.descendant_thread_ids, id) {
+                    return Ok(Some(CodexProviderEvent::ResourceLimit {
+                        diagnostic: json!({
+                            "code": code, "recoverable": false, "classification": "resource_capacity",
+                            "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
+                            "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
+                            "expectedThreadId": self.thread_id, "receivedThreadId": id,
+                        }),
+                    }));
                 }
-                self.notification_identity_diagnostics += 1;
-                // Descendant terminals are progress only. They never settle root authority.
+                // Descendant notifications carry child tools, progress, and results only.
+                // They never settle root authority and must not consume the identity diagnostic budget.
                 return Ok(Some(CodexProviderEvent::DescendantNotification {
                     method: method.to_owned(),
                     params,
@@ -3640,6 +3719,36 @@ impl CodexProvider {
         self.deliver_tool_result_with_courtesy(result, false)
     }
 
+    pub(crate) fn defer_tool_request(&mut self, call_id: &str) -> bool {
+        if self.config.provider != "codex"
+            || self.deferred_tool_requests.len() >= MAX_DEFERRED_TOOL_REQUESTS
+        {
+            return false;
+        }
+        // Keep only the identity. The existing pending RPC owns the bounded
+        // input, and cancellation clears both before another turn can start.
+        self.deferred_tool_requests.push_back(call_id.to_owned());
+        true
+    }
+
+    pub(crate) fn take_deferred_tool_wake(&mut self) -> bool {
+        std::mem::take(&mut self.deferred_tool_wake)
+    }
+
+    pub(crate) fn next_deferred_tool_request(&self) -> Option<PendingToolCall> {
+        let call_id = self.deferred_tool_requests.front()?;
+        let request = self.pending_tool_requests.get(call_id)?;
+        Some(PendingToolCall {
+            call_id: call_id.clone(),
+            operation_id: request.operation_id.clone(),
+            input: request.input.clone(),
+        })
+    }
+
+    pub(crate) fn advance_deferred_tool_requests(&mut self) {
+        self.deferred_tool_requests.pop_front();
+    }
+
     pub(crate) fn deliver_tool_rejection(
         &mut self,
         result: &ToolResult,
@@ -3692,6 +3801,9 @@ impl CodexProvider {
                 .saturating_sub(completed.retained_bytes);
             self.completed_tool_call_ids.insert(result.call_id.clone());
         }
+        if !courtesy_rejection && !self.deferred_tool_requests.is_empty() {
+            self.deferred_tool_wake = true;
+        }
         Ok(())
     }
 
@@ -3720,9 +3832,9 @@ impl CodexProvider {
     pub(crate) fn fence_local_receipt_limit(
         &mut self,
     ) -> Result<FencedProviderOutput, LocalRunnerError> {
-        if self.config.provider != "codex" {
+        if !matches!(self.config.provider.as_str(), "codex" | "opencode") {
             return Err(LocalRunnerError::invalid(
-                "local receipt-limit fence requires Codex",
+                "local receipt-limit fence requires a local provider",
             ));
         }
         self.expected_shutdown = true;
@@ -3871,6 +3983,8 @@ impl CodexProvider {
     fn cancel_pending_requests(&mut self) -> Result<(), LocalRunnerError> {
         let pending_runtime = std::mem::take(&mut self.pending_runtime_requests);
         let pending = std::mem::take(&mut self.pending_tool_requests);
+        self.deferred_tool_requests.clear();
+        self.deferred_tool_wake = false;
         self.pending_runtime_request_bytes = 0;
         self.pending_tool_request_bytes = 0;
         let mut first_error = None;
@@ -3890,7 +4004,7 @@ impl CodexProvider {
         for request in pending.into_values() {
             if let Err(error) = self.send_courtesy_response(&json!({
                 "id": request.rpc_id,
-                "result": codex_tool_failure("Paperclip stopped the active provider turn"),
+                "result": stopped_tool_reply(&self.config.provider),
             })) {
                 first_error.get_or_insert(error);
             }
@@ -4380,6 +4494,14 @@ fn codex_tool_failure(message: &str) -> Value {
         "success": false,
         "contentItems": [{"type": "inputText", "text": message}],
     })
+}
+
+fn stopped_tool_reply(provider: &str) -> Value {
+    let mut reply = codex_tool_failure("Paperclip stopped the active provider turn");
+    if provider == "opencode" {
+        reply["outcome"] = json!("cancelled");
+    }
+    reply
 }
 
 fn parse_provider_message(line: &str) -> Result<Value, LocalRunnerError> {
@@ -4914,7 +5036,10 @@ fn codex_question_set(
             "answerMode": if canonical_options.is_empty() { "text" } else { "single_select" },
             "options": canonical_options,
         });
-        if question.get("isOther").and_then(Value::as_bool) == Some(true) {
+        if !options.is_empty()
+            && question.get("isOther").and_then(Value::as_bool) != Some(false)
+            && question.get("allowOther").and_then(Value::as_bool) != Some(false)
+        {
             canonical_question
                 .as_object_mut()
                 .expect("canonical question is an object")
@@ -5031,7 +5156,10 @@ fn codex_question_response(
         let custom = answer.get("customText");
         let values = if question.get("answerMode").and_then(Value::as_str) == Some("single_select")
         {
-            if text.is_some() || (selected.is_some() && custom.is_some()) {
+            if text.is_some()
+                || (custom.is_some()
+                    && selected.is_some_and(|ids| ids.as_array().is_none_or(|ids| !ids.is_empty())))
+            {
                 return Err(LocalRunnerError::invalid(format!(
                     "{id} must contain one selected option or one custom answer"
                 )));
@@ -5125,6 +5253,18 @@ fn newest_turn_page_proves_no_new_turn(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stopped_tool_reply_preserves_content_and_tags_only_opencode() {
+        let expected = json!({
+            "success": false,
+            "contentItems": [{ "type": "inputText", "text": "Paperclip stopped the active provider turn" }],
+        });
+        assert_eq!(super::stopped_tool_reply("codex"), expected);
+        let mut opencode = expected;
+        opencode["outcome"] = json!("cancelled");
+        assert_eq!(super::stopped_tool_reply("opencode"), opencode);
+    }
 
     #[test]
     fn read_only_codex_turns_use_native_plan_collaboration_mode() {
@@ -5284,7 +5424,7 @@ done
     #[cfg(unix)]
     fn runtime_notification_grants_file_access_without_an_environment_allowlist() {
         let profile = "paperclip-runner-workspace-read-only";
-        let args = vec![
+        let mut args = vec![
             "shell_environment_policy.inherit=\"all\"".to_string(),
             "shell_environment_policy.exclude=[\"OPENAI_API_KEY\"]".to_string(),
             format!("permissions.{profile}.filesystem={{\":root\"=\"none\"}}"),
@@ -5295,16 +5435,17 @@ done
             PathBuf::from("/tmp/prn-channel/activity.lock"),
             PathBuf::from("/tmp/prn-channel/activity.fifo"),
         ];
-        let extra = runtime_notification_codex_args(&args, profile, &paths);
-        assert!(!extra
+        merge_runtime_notification_codex_args(&mut args, profile, &paths);
+        assert!(!args
             .iter()
             .any(|arg| arg.starts_with("shell_environment_policy.include_only=")));
         let prefix = format!("permissions.{profile}.filesystem=");
-        let value = extra
+        let matching: Vec<&str> = args
             .iter()
-            .find_map(|arg| arg.strip_prefix(&prefix))
-            .unwrap();
-        let config = format!("filesystem={value}")
+            .filter_map(|arg| arg.strip_prefix(&prefix))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        let config = format!("filesystem={}", matching[0])
             .parse::<toml_edit::DocumentMut>()
             .unwrap();
         let filesystem = config["filesystem"].as_inline_table().unwrap();
@@ -5320,6 +5461,103 @@ done
                 .and_then(toml_edit::Value::as_str),
             Some("read")
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn post_prepare_codex_filesystem_args_do_not_duplicate_or_overflow_launch_budget() {
+        let profile = "paperclip-runner-workspace-only";
+        let prefix = format!("permissions.{profile}.filesystem=");
+        let mut entries = vec![
+            "\":root\"=\"none\"".to_owned(),
+            "\":minimal\"=\"read\"".to_owned(),
+            "\":tmpdir\"=\"none\"".to_owned(),
+            "\"/state/private\"=\"none\"".to_owned(),
+        ];
+        let mut index = 0usize;
+        while format!("{prefix}{{{}}}", entries.join(",")).len() < 64_500 {
+            entries.push(format!(
+                "\"/var/lib/paperclip/runtime-assets/bundles/{index:064x}\"=\"read\""
+            ));
+            index += 1;
+        }
+        let initial_fs_arg = format!("{prefix}{{{}}}", entries.join(","));
+        let initial_len = initial_fs_arg.len();
+        assert!(
+            initial_len <= MAX_CODEX_LAUNCH_ARG_BYTES,
+            "initial filesystem arg should fit launch budget: {initial_len}"
+        );
+        let mut args = vec![
+            "-c".to_owned(),
+            initial_fs_arg,
+            "app-server".to_owned(),
+            "--stdio".to_owned(),
+        ];
+        let state_dir = Path::new("/tmp/paperclip-state");
+        crate::attachment_download::merge_codex_attachment_read_args(&mut args, state_dir);
+
+        let paths = [
+            PathBuf::from("/runtime/runnerd"),
+            PathBuf::from("/state/private/runtime-notifications.json"),
+            PathBuf::from("/tmp/prn-channel/activity.lock"),
+            PathBuf::from("/tmp/prn-channel/activity.fifo"),
+        ];
+        merge_runtime_notification_codex_args(&mut args, profile, &paths);
+
+        let fs_args: Vec<&String> = args.iter().filter(|arg| arg.starts_with(&prefix)).collect();
+        assert_eq!(
+            fs_args.len(),
+            1,
+            "post-prepare Codex args must merge filesystem grants in-place instead of duplicating them"
+        );
+        assert!(
+            fs_args[0].len() <= MAX_CODEX_LAUNCH_ARG_BYTES,
+            "merged filesystem arg must stay within {MAX_CODEX_LAUNCH_ARG_BYTES} bytes, got {}",
+            fs_args[0].len()
+        );
+        assert!(
+            !fs_args[0].contains(" = ") && !fs_args[0].contains(", "),
+            "merged filesystem arg should preserve compact TOML inline-table formatting"
+        );
+        assert!(
+            fs_args[0].len() - initial_len < 300,
+            "merging 5 paths should only grow the filesystem arg by the added paths, grew by {} bytes",
+            fs_args[0].len() - initial_len
+        );
+        validate_codex_launch_arg_bytes(&args).unwrap();
+
+        let config = format!("filesystem={}", fs_args[0].strip_prefix(&prefix).unwrap())
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let filesystem = config["filesystem"].as_inline_table().unwrap();
+        for (path, mode) in [
+            (":root", "none"),
+            ("/state/private", "none"),
+            ("/tmp/paperclip-state/attachment-downloads", "read"),
+            ("/runtime/runnerd", "read"),
+            ("/state/private/runtime-notifications.json", "read"),
+            ("/tmp/prn-channel/activity.lock", "read"),
+            ("/tmp/prn-channel", "write"),
+        ] {
+            assert_eq!(
+                filesystem.get(path).and_then(toml_edit::Value::as_str),
+                Some(mode)
+            );
+        }
+
+        // When a merged filesystem arg genuinely exceeds MAX_CODEX_LAUNCH_ARG_BYTES,
+        // post-expansion validation rejects it cleanly.
+        let mut overflowing = vec![
+            "-c".to_owned(),
+            format!(
+                "{prefix}{{\":root\"=\"none\",\"/{}\"=\"read\"}}",
+                "a".repeat(MAX_CODEX_LAUNCH_ARG_BYTES - prefix.len() - 40)
+            ),
+            "app-server".to_owned(),
+        ];
+        assert!(validate_codex_launch_arg_bytes(&overflowing).is_ok());
+        merge_runtime_notification_codex_args(&mut overflowing, profile, &paths);
+        assert!(validate_codex_launch_arg_bytes(&overflowing).is_err());
     }
 
     #[test]
@@ -5343,11 +5581,10 @@ done
             PathBuf::from("/tmp/prn-channel/activity.lock"),
             PathBuf::from("/tmp/prn-channel/activity.fifo"),
         ];
-        let extra =
-            runtime_notification_codex_args(&args, "paperclip-runner-workspace-only", &paths);
+        merge_runtime_notification_codex_args(&mut args, "paperclip-runner-workspace-only", &paths);
         let keys: Vec<String> = serde_json::from_str(
-            extra[1]
-                .strip_prefix("shell_environment_policy.include_only=")
+            args.iter()
+                .find_map(|arg| arg.strip_prefix("shell_environment_policy.include_only="))
                 .unwrap(),
         )
         .unwrap();
@@ -5361,13 +5598,13 @@ done
                 crate::runtime_notifications::HELPER_ENV
             ]
         );
-        let serialized = extra.join("\n");
+        let serialized = args.join("\n");
         for profile in [
             "paperclip-runner-workspace-only",
             "paperclip-runner-workspace-read-only",
         ] {
             let prefix = format!("permissions.{profile}.filesystem=");
-            let value = extra
+            let value = args
                 .iter()
                 .find_map(|arg| arg.strip_prefix(&prefix))
                 .unwrap();
@@ -5392,6 +5629,48 @@ done
         }
         assert!(!serialized.contains("network."));
         assert!(!serialized.contains("PAPERCLIP_RUN_ID"));
+    }
+
+    #[test]
+    fn codex_launch_validation_accepts_many_skill_roots_and_still_rejects_oversized_or_nul_args() {
+        let cwd = std::env::temp_dir();
+        let make_config = |args: Vec<String>| CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "codex-app-server-v1".to_owned(),
+            command: PathBuf::from("codex"),
+            args,
+            cwd: cwd.to_string_lossy().into_owned(),
+            model: Some("gpt-5.4".to_owned()),
+            provider_session_id: None,
+            instructions: "Follow instructions.".to_owned(),
+            approval_policy: "never".to_owned(),
+            read_only: false,
+            externally_sandboxed: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+
+        let rules = (0..40)
+            .map(|i| {
+                format!(
+                    "\"/Users/example/.paperclip/instances/default/runtime-context-assets/bundles/{i:064x}\"=\"read\""
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let fs_arg = format!(
+            "permissions.paperclip-runner-workspace-only.filesystem={{\":root\"=\"none\",{rules}}}"
+        );
+        assert!(fs_arg.len() > 4096);
+        make_config(vec!["-c".to_owned(), fs_arg, "app-server".to_owned()])
+            .validate()
+            .expect("many local skill roots should stay within the bounded launch contract");
+
+        let oversized = "x".repeat(65_537);
+        assert!(make_config(vec![oversized]).validate().is_err());
+        assert!(make_config(vec!["bad\0arg".to_owned()]).validate().is_err());
+        assert!(make_config(vec!["a".to_owned(); 65]).validate().is_err());
     }
 
     #[cfg(unix)]
@@ -6568,6 +6847,22 @@ done
         )
         .unwrap();
         assert_eq!(native["answers"]["environment"]["answers"][0], "Staging");
+        let written = codex_question_response(
+            &pending,
+            &json!({
+                "schema": "paperclip.question_response.v1",
+                "answers": {"environment": {"selectedOptionIds": [], "customText": "Preview only"}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            written["answers"]["environment"]["answers"],
+            json!(["Preview only"])
+        );
+        let (_, closed, _) = codex_question_set(&json!(42), &json!({"questions":[{
+            "id": "where", "question": "Where?", "isOther": false, "options": [{"label": "Staging"}]
+        }]})).unwrap();
+        assert!(closed["questions"][0].get("customAnswer").is_none());
         assert!(codex_question_response(
             &pending,
             &json!({
@@ -7088,6 +7383,99 @@ mod notification_identity_tests {
             Err("provider_descendant_capacity_exhausted")
         );
         assert_eq!(full.len(), MAX_DESCENDANT_THREAD_IDS);
+    }
+
+    #[test]
+    fn sub_agent_activity_registers_descendant_thread_on_start_and_complete() {
+        let started = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": "gpt-5.6-sol",
+                "reasoningEffort": "high",
+                "id": "call_alpha",
+                "kind": "started",
+                "agentThreadId": "child-alpha",
+                "agentPath": "/root/read_alpha"
+            }
+        });
+        let mut ids = BTreeSet::new();
+        remember_spawned_descendants(&mut ids, "root", "item/started", &started).unwrap();
+        assert!(ids.contains("child-alpha"));
+        assert_eq!(
+            classify_notification_thread(
+                "turn/started",
+                "root",
+                &ids,
+                &json!({"threadId": "child-alpha", "turn": {"id": "child-turn"}})
+            )
+            .unwrap(),
+            NotificationThread::Descendant
+        );
+
+        let completed = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": null,
+                "reasoningEffort": null,
+                "id": "subagent-completed-1",
+                "kind": "completed",
+                "agentThreadId": "child-beta",
+                "agentPath": "/root/read_beta"
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/completed", &completed).unwrap();
+        assert!(ids.contains("child-beta"));
+
+        // Display-only delegations (e.g., OpenCode proxy) stay out of descendant thread
+        // tracking so finished sessions remain eligible for host parking.
+        let display_only = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "prt_task_1",
+                "kind": "running",
+                "agentThreadId": "prt_task_1",
+                "displayOnly": true
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/updated", &display_only).unwrap();
+        assert!(!ids.contains("prt_task_1"));
+
+        // Foreign root or invalid agentThreadId fails closed
+        let mut bad_root = started.clone();
+        bad_root["threadId"] = json!("foreign");
+        assert!(remember_spawned_descendants(
+            &mut BTreeSet::new(),
+            "root",
+            "item/started",
+            &bad_root
+        )
+        .is_err());
+
+        for bad_id in [json!(""), json!("root"), json!(42), json!(null)] {
+            let mut bad = started.clone();
+            bad["item"]["agentThreadId"] = bad_id;
+            assert!(remember_spawned_descendants(
+                &mut BTreeSet::new(),
+                "root",
+                "item/started",
+                &bad
+            )
+            .is_err());
+        }
+
+        let mut full: BTreeSet<String> = (0..MAX_DESCENDANT_THREAD_IDS)
+            .map(|n| format!("child-{n}"))
+            .collect();
+        assert_eq!(
+            remember_spawned_descendants(&mut full, "root", "item/started", &started),
+            Err("provider_descendant_capacity_exhausted")
+        );
     }
 
     #[test]

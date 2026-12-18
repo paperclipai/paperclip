@@ -145,7 +145,7 @@ export async function mirrorSlackBoardComment(
       .onConflictDoNothing()
       .returning();
     if (!publication)
-      throw new Error("Slack Board publication identity already exists");
+      throw new Error("Slack User publication identity already exists");
     const files = await db
       .select({ id: issueAttachments.id, name: assets.originalFilename })
       .from(issueAttachments)
@@ -262,6 +262,7 @@ export async function slackBoardReplyBindings(
       and(
         eq(chatActions.companyId, input.companyId),
         eq(chatActions.kind, "slack_board_message"),
+        inArray(sql<string>`${chatActions.payload}->>'commentId'`, input.commentIds),
         eq(sql<string>`${chatActions.payload}->>'userId'`, input.userId),
         eq(sql<string>`${chatActions.payload}->>'agentId'`, input.agentId),
         eq(issueComments.authorType, "user"),

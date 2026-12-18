@@ -73,6 +73,7 @@ node scripts/agent-preflight.mjs   # prepare a new or updated worktree
 pnpm dev                           # API and UI at http://localhost:3100
 ```
 
+For JavaScript-only work, use `node scripts/agent-preflight.mjs --deps-only` to skip the Rust and Runner builds.
 Leave `DATABASE_URL` unset to use the embedded database. See "Agent worktree
 preflight", "Start Dev", "Quick Health Checks", and "Database in Dev" in
 `doc/DEVELOPING.md`.
@@ -99,12 +100,15 @@ preflight", "Start Dev", "Quick Health Checks", and "Database in Dev" in
 4. **Keep behavior with its owning module.**
    Provider protocols, payload parsing, and feature-specific sequencing belong to the module that owns them. Shared code uses narrow, normalized contracts. Explain any substantive change outside the owning module. See [`rules/module-boundaries.mdc`](rules/module-boundaries.mdc).
 
-5. **Keep deployment policy out of Core.**
-   Do not hardcode Cloud allowlists, provider choices, or deployment-specific
-   defaults here. Core provides generic, documented configuration mechanisms;
-   the deployment repository supplies and owns its policy. Changing a Cloud
-   policy must not require a Core code change. See
-   [harness availability](doc/harness-availability.md) for an example contract.
+5. **Default to plugins and keep deployment policy out of Core.**
+   Do not implement hosted-only, vendor-specific, internal QA, or optional
+   deployment integrations directly in Core, and do not hardcode Cloud
+   allowlists, provider choices, or deployment-specific defaults here. Build
+   those capabilities as external or private plugins; touch Core only to add a
+   minimal, generic, documented plugin contract or configuration mechanism when
+   no existing one suffices. Changing a deployment policy must not require a
+   Core code change. See [`rules/prefer-plugins-over-core.mdc`](rules/prefer-plugins-over-core.mdc)
+   and [harness availability](doc/harness-availability.md).
 
 ## 6. Database Changes
 

@@ -102,6 +102,55 @@ describe("headless contracts", () => {
       error: "label_conflict",
       conflictingKeys: ["triage", "reviewer"],
     });
+
+    // Empty-string tag representation in unified kv_labels
+    const tagCas = applyKvLabelMutation(
+      { stage: "verified" },
+      { set: { bug: "", "needs-review": "" }, if: { bug: null } },
+    );
+    expect(tagCas).toEqual({
+      ok: true,
+      labels: { stage: "verified", bug: "", "needs-review": "" },
+    });
+    expect(matchesLabelFilter({ bug: "", stage: "verified" }, [], "bug")).toBe(true);
+  });
+
+  it("merges legacy tags into kv_labels keeping valued KV entries on collision and maps Asana swatches", async () => {
+    const {
+      extractTagLabelsFromKvLabels,
+      mergeLegacyLabelsIntoKvLabels,
+      normalizeLabelNameToKvKey,
+      resolveAsanaLabelSwatch,
+    } = await import("../unified-labels.js");
+    const { createIssueLabelSchema, updateIssueLabelSchema } = await import(
+      "../validators/issue.js"
+    );
+
+    expect(normalizeLabelNameToKvKey("Needs Review")).toBe("needs-review");
+    expect(normalizeLabelNameToKvKey("paperclip.internal")).toBe("tag-internal");
+
+    const merged = mergeLegacyLabelsIntoKvLabels(
+      { stage: "verified", env: "staging" },
+      [{ name: "Bug" }, { name: "Needs Review" }, { name: "stage" }],
+    );
+    expect(merged).toEqual({
+      bug: "",
+      "needs-review": "",
+      stage: "verified",
+      env: "staging",
+    });
+    expect(extractTagLabelsFromKvLabels(merged)).toEqual(["bug", "needs-review"]);
+
+    expect(resolveAsanaLabelSwatch("emerald")?.hex).toBe("#2aa876");
+    expect(resolveAsanaLabelSwatch("#6366f1")?.id).toBe("indigo");
+
+    const createdSwatchLabel = createIssueLabelSchema.parse({
+      labelKey: "stage",
+      labelValue: "verified",
+      color: "emerald",
+    });
+    expect(createdSwatchLabel.color).toBe("#2aa876");
+    expect(updateIssueLabelSchema.parse({ color: "coral" }).color).toBe("#e8554e");
   });
 
   it("validates built-in schemas and lightweight JSON Schema subset", () => {

@@ -48,6 +48,7 @@ import {
   DUPLEX_CHANNEL_EXIT_NOTIFICATION,
   encodeChannelBytes,
   decodeChannelBytes,
+  hostCallRefusalErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
   JsonRpcId,
@@ -2960,6 +2961,9 @@ export function createPluginWorkerHandle(
             request.id,
             errorCodeForWorkerHostError(err),
             errorMessage,
+            // Only a closed refusal reason crosses the bridge, so a plugin can
+            // classify the refusal without reading Core's message text.
+            hostCallRefusalErrorData(err),
           ),
         );
       } catch {

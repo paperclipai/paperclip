@@ -1524,7 +1524,7 @@ describe("environment routes", () => {
     const res = await request(app).get("/api/companies/company-1/environments");
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
     expect(mockEnvironmentService.list).not.toHaveBeenCalled();
   });
 
@@ -1539,9 +1539,9 @@ describe("environment routes", () => {
     const app = createApp({ type: "agent", agentId: "agent-1", companyId: "company-1", source: "agent_key", runId: "run-1" });
     const res = await request(app)[method](path).send(method === "post" && path.endsWith("/environments") ? { name: "Agent computer", driver: "local", config: {} } : {});
     expect(res.status).toBe(403);
-    expect(res.body.error).toBe("Board access required");
+    expect(res.body.error).toBe("User access required");
     expect(res.body.remediation).toContain("this denial is final");
-    expect(res.body.remediation).toContain("Execution environments are board-only throughout");
+    expect(res.body.remediation).toContain("Execution environments are user-only throughout");
     expect(res.body.remediation).toContain("[Open environment settings](/<prefix>/company/settings/instance/environments)");
     expect(mockEnvironmentService.create).not.toHaveBeenCalled();
   });
@@ -1566,7 +1566,7 @@ describe("environment routes", () => {
     const res = await request(app).get("/api/environments/env-1");
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
   });
 
   it("creates an environment and logs activity", async () => {
@@ -1699,7 +1699,7 @@ describe("environment routes", () => {
       });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toBe("Board access required");
+    expect(res.body.error).toBe("User access required");
     expect(mockEnvironmentService.create).not.toHaveBeenCalled();
   });
 
@@ -2657,7 +2657,7 @@ describe("environment routes", () => {
     });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toBe("Board access required");
+    expect(res.body.error).toBe("User access required");
     expect(mockEnvironmentService.create).not.toHaveBeenCalled();
   });
 
@@ -2737,7 +2737,7 @@ describe("environment routes", () => {
     const res = await request(app).get("/api/companies/company-1/environments");
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
     expect(mockEnvironmentService.list).not.toHaveBeenCalled();
   });
 

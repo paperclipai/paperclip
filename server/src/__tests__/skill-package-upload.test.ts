@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { companies, companySkillRepositorySnapshots as snapshots, createDb, skillPackageDeletions } from "@paperclipai/db";
+import { companies, companySkillRepositorySnapshots as snapshots, controllerInstances, createDb, skillPackageDeletions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { companySkillService } from "../services/company-skills.js";
+import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { skillPackageStore } from "../services/skill-package-store.js";
 import { skillPackageManifest } from "../services/skill-package-files.js";
 
@@ -267,5 +268,150 @@ describe.skipIf(!support.supported)("skill package upload recovery", () => {
       await holding;
       await preparing;
     }
+  });
+
+  it("reclaims an unexpired upload claim immediately when its local owner PID is dead", async () => {
+    const companyId = await company();
+    const token = randomUUID();
+    const deadBootId = randomUUID();
+    const [pending] = await db.insert(snapshots).values({
+      companyId,
+      contentHash: skillPackageManifest(files).contentHash,
+      maintenanceAt: new Date(0),
+      upload: {
+        token,
+        legacy: false,
+        provider: storage.provider,
+        archiveKey: `${companyId}/${token}/files.tar.gz`,
+        manifestKey: `${companyId}/${token}/manifest.json`,
+        expiresAt: new Date("2099-01-01T00:00:00.000Z").toISOString(),
+        claimedAt: new Date().toISOString(),
+        ownerStamp: {
+          bootId: deadBootId,
+          pid: 999_999,
+          processStartedAt: "2020-01-01T00:00:00.000Z",
+          host: os.hostname(),
+          processSpace: currentProcessSpaceHash(),
+        },
+      },
+    }).returning();
+    const id = await skillPackageStore(db, storage).prepare(companyId, files, false, AbortSignal.timeout(800));
+    expect(id).toBe(pending!.id);
+    const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, id));
+    expect(saved!.upload).toBeNull();
+    expect(saved!.storage!.archiveKey).not.toBe(pending!.upload!.archiveKey);
+    expect(saved!.maintenanceAt!.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it("reclaims an unexpired upload claim immediately when its owner controller instance is fenced", async () => {
+    const companyId = await company();
+    const token = randomUUID();
+    const fencedBootId = randomUUID();
+    await db.insert(controllerInstances).values({
+      bootId: fencedBootId,
+      processSpace: currentProcessSpaceHash(),
+      pid: process.pid,
+      leaseExpiresAt: new Date(Date.now() - 60_000),
+      fencedAt: new Date(),
+    });
+    const [pending] = await db.insert(snapshots).values({
+      companyId,
+      contentHash: skillPackageManifest(files).contentHash,
+      upload: {
+        token,
+        legacy: false,
+        provider: storage.provider,
+        archiveKey: `${companyId}/${token}/files.tar.gz`,
+        manifestKey: `${companyId}/${token}/manifest.json`,
+        expiresAt: new Date("2099-01-01T00:00:00.000Z").toISOString(),
+        claimedAt: new Date().toISOString(),
+        ownerStamp: {
+          bootId: fencedBootId,
+          pid: process.pid,
+          processStartedAt: null,
+          host: os.hostname(),
+          processSpace: currentProcessSpaceHash(),
+        },
+      },
+    }).returning();
+    const id = await skillPackageStore(db, storage).prepare(companyId, files, false, AbortSignal.timeout(800));
+    expect(id).toBe(pending!.id);
+    const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, id));
+    expect(saved!.upload).toBeNull();
+    expect(saved!.storage!.archiveKey).not.toBe(pending!.upload!.archiveKey);
+  });
+
+  it("does not reclaim an unexpired upload claim owned by a live sibling controller instance", async () => {
+    const companyId = await company();
+    const token = randomUUID();
+    const liveBootId = randomUUID();
+    await db.insert(controllerInstances).values({
+      bootId: liveBootId,
+      processSpace: currentProcessSpaceHash(),
+      pid: process.pid,
+      leaseExpiresAt: new Date(Date.now() + 60_000),
+    });
+    const [pending] = await db.insert(snapshots).values({
+      companyId,
+      contentHash: skillPackageManifest(files).contentHash,
+      upload: {
+        token,
+        legacy: false,
+        provider: storage.provider,
+        archiveKey: `${companyId}/${token}/files.tar.gz`,
+        manifestKey: `${companyId}/${token}/manifest.json`,
+        expiresAt: new Date("2099-01-01T00:00:00.000Z").toISOString(),
+        claimedAt: new Date().toISOString(),
+        ownerStamp: {
+          bootId: liveBootId,
+          pid: process.pid,
+          processStartedAt: null,
+          host: os.hostname(),
+          processSpace: currentProcessSpaceHash(),
+        },
+      },
+    }).returning();
+    await expect(
+      skillPackageStore(db, storage).prepare(companyId, files, false, AbortSignal.timeout(400)),
+    ).rejects.toThrow();
+    const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, pending!.id));
+    expect(saved!.upload?.token).toBe(token);
+  });
+
+  it("does not reclaim an unexpired upload claim when an unfenced sibling lease is merely expired", async () => {
+    const companyId = await company();
+    const token = randomUUID();
+    const expiredBootId = randomUUID();
+    await db.insert(controllerInstances).values({
+      bootId: expiredBootId,
+      processSpace: currentProcessSpaceHash(),
+      pid: process.pid,
+      leaseExpiresAt: new Date(Date.now() - 10 * 60_000),
+    });
+    const [pending] = await db.insert(snapshots).values({
+      companyId,
+      contentHash: skillPackageManifest(files).contentHash,
+      upload: {
+        token,
+        legacy: false,
+        provider: storage.provider,
+        archiveKey: `${companyId}/${token}/files.tar.gz`,
+        manifestKey: `${companyId}/${token}/manifest.json`,
+        expiresAt: new Date("2099-01-01T00:00:00.000Z").toISOString(),
+        claimedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        ownerStamp: {
+          bootId: expiredBootId,
+          pid: process.pid,
+          processStartedAt: null,
+          host: os.hostname(),
+          processSpace: currentProcessSpaceHash(),
+        },
+      },
+    }).returning();
+    await expect(
+      skillPackageStore(db, storage).prepare(companyId, files, false, AbortSignal.timeout(400)),
+    ).rejects.toThrow();
+    const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, pending!.id));
+    expect(saved!.upload?.token).toBe(token);
   });
 });

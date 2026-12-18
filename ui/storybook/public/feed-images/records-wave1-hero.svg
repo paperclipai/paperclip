@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" rx="16" fill="url(#g)"/>
+  <rect x="28" y="28" width="584" height="304" rx="12" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+  <text x="56" y="152" font-family="system-ui, -apple-system, sans-serif" font-size="30" font-weight="700" fill="#ffffff">Paperclip Records</text>
+  <text x="56" y="196" font-family="system-ui, -apple-system, sans-serif" font-size="18" fill="rgba(255,255,255,0.84)">Structured company trackers alongside agent tasks</text>
+  <rect x="56" y="238" width="204" height="36" rx="8" fill="rgba(255,255,255,0.18)"/>
+  <text x="74" y="261" font-family="ui-monospace, monospace" font-size="14" fill="#ffffff">PAPERCLIP · WAVE 1</text>
+</svg>

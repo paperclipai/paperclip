@@ -4,6 +4,7 @@ import { Loader2 } from "lucide-react";
 import { decisionEffectTargetIssueIds, type Agent, type AttentionSubject, type DecisionEffect } from "@paperclipai/shared";
 import { decisionsApi, type DecisionOutcome } from "../api/decisions";
 import { issuesApi } from "../api/issues";
+import { getIssueCoreQueryOptions } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
 import { cn } from "../lib/utils";
 import { useCompany } from "../context/CompanyContext";
@@ -195,8 +196,7 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
 
   const issueData = useQueries({
     queries: referencedIds.map((id) => ({
-      queryKey: queryKeys.issues.detail(id),
-      queryFn: () => issuesApi.get(id),
+      ...getIssueCoreQueryOptions(queryClient, id),
       staleTime: 30_000,
     })),
     combine: combineIssueData,

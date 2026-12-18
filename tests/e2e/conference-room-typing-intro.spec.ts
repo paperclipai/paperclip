@@ -196,7 +196,8 @@ async function expectWelcomeCardAboveComposer(page: Page) {
   const card = page.getByTestId("task-chat-composer-takeover");
   const composer = page.locator(".paperclip-task-chat-composer");
   await expect(page.getByTestId("task-chat-composer-dock").getByTestId("task-chat-composer-takeover")).toHaveCount(1);
-  await expect(card.getByTestId("task-chat-composer-takeover-body").getByRole("radio")).toHaveCount(3);
+  const options = card.getByTestId("task-chat-composer-takeover-body").getByRole("radio").and(card.locator(".tc-question-option"));
+  await expect(options).toHaveCount(4);
   await expect.poll(async () => {
     const [message, choices, input] = await Promise.all([greeting.boundingBox(), card.boundingBox(), composer.boundingBox()]);
     if (!message || !choices || !input) return false;
@@ -250,7 +251,16 @@ test.describe("Chat launch after onboarding wizard", () => {
     await expect(page.getByText(welcomeFixtureText, { exact: true })).toBeVisible();
     await expectWelcomeCardAboveComposer(page);
     const card = page.getByTestId("task-chat-composer-takeover");
-    await card.getByRole("radio", { name: "Tell me what Paperclip can do" }).click();
+    const capabilities = card.getByRole("radio", { name: "Tell me what Paperclip can do" });
+    await card.getByRole("radio", { name: "Interview me about my goals" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(capabilities).toBeFocused();
+    await expect(capabilities).toHaveCSS("outline-style", "solid");
+    await expect(capabilities).toHaveCSS("outline-width", "2px");
+    await expect(capabilities).toHaveCSS("outline-offset", "-2px");
+    await expect(capabilities).not.toBeChecked();
+    await page.keyboard.press("Space");
+    await expect(capabilities).toBeChecked();
     const runs = () => page.request.get(`/api/companies/${company.id}/heartbeat-runs`).then(r => r.json());
     expect(await runs()).toHaveLength(0);
     await card.getByRole("button", { name: "Continue" }).click();
@@ -284,11 +294,11 @@ test.describe("Chat launch after onboarding wizard", () => {
     await runOnboardingWizard(page, companyName, { source: /Claude/, complete: async () => {
       const code = page.getByRole("textbox", { name: "Authorization code", exact: true });
       await expect(code).toBeVisible({ timeout: 20_000 });
-      await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
       await expect(page.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
       await expect(page.getByRole("button", { name: "Connect", exact: true })).toHaveCount(0);
       const newTab = page.context().waitForEvent("page");
-      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
       const provider = await newTab;
       await provider.bringToFront();
       await page.bringToFront();
@@ -480,7 +490,8 @@ test.describe("Chat launch after onboarding wizard", () => {
     expect(frames.filter(phase => phase === "welcome").length).toBeGreaterThan(1);
     expect(frames.filter(phase => phase === "choices").length).toBeGreaterThan(1);
     await expect(page.getByText(welcomeFixtureText, { exact: true })).toHaveCount(1);
-    const labels = ["Interview me about my goals", "Tell me what Paperclip can do", "Help me accomplish a task"];
+    const labels = ["Interview me about my goals Recommended", "Tell me what Paperclip can do", "Help me accomplish a task", "Other"];
+    await expect(choices.getByText(/goals interview.*signup name and email/i)).toBeVisible();
     const options = choices.getByRole("radio");
     await expect(options).toHaveCount(labels.length);
     for (const [index, label] of labels.entries()) {
@@ -550,7 +561,7 @@ test.describe("Chat launch after onboarding wizard", () => {
       const companyName = `E2E-Welcome-Choice-${Date.now()}`;
       await runOnboardingWizard(page, companyName);
       const choices = page.getByTestId("task-chat-composer-takeover");
-      const field = choices.getByTestId("question-other-answer-composer").locator('[contenteditable="true"]');
+      const field = choices.getByTestId("question-option-answer-composer").locator('[contenteditable="true"]');
       await expect(field).toHaveCount(0);
       await choices.getByRole("radio", { name: option }).click();
       const task = "Build a website for my neighborhood book exchange.";

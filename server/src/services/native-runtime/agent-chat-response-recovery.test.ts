@@ -1066,4 +1066,118 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
         required: true, options: [{ id: "us", label: "US" }] }] } }).returning();
     expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: true })).toMatchObject({ id: question.id });
   });
+
+  async function boardCommentYieldedTurn(scenario: "in_review_prior_card" | "in_progress_wait" | "prior_approval_hold" | "own_question_card") {
+    const reply = "Yes — both the blog and docs are live in production.";
+    const f = await fixture(false, {
+      disposition: "yielded",
+      channel: "unknown",
+      reply,
+      beforeFinalize: async ({ companyId, issueId, runId, agentId }) => {
+        const wakeReqId = randomUUID();
+        const [comment] = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+        await db.update(issueComments)
+          .set({ authorType: "user", updatedAt: comment!.createdAt })
+          .where(eq(issueComments.id, comment!.id));
+        await db.insert(agentWakeupRequests).values({
+          id: wakeReqId,
+          companyId,
+          agentId,
+          source: "automation",
+          reason: "issue_commented",
+          status: "claimed",
+          requestedByActorType: "user",
+          requestedByActorId: comment!.authorUserId!,
+          runId,
+          claimedAt: new Date("2020-01-01T00:01:00Z"),
+          payload: { issueId, commentId: comment!.id },
+        });
+        await db.update(heartbeatRuns)
+          .set({ startedAt: new Date("2020-01-01T00:01:00Z"), wakeupRequestId: wakeReqId })
+          .where(eq(heartbeatRuns.id, runId));
+        if (scenario === "in_review_prior_card") {
+          const priorRunId = randomUUID();
+          await db.insert(heartbeatRuns).values({
+            id: priorRunId, companyId, agentId, nativeIssueId: issueId, status: "succeeded",
+            runtimeMode: "native", createdAt: new Date("2019-12-31T23:50:00Z"),
+            finishedAt: new Date("2019-12-31T23:55:00Z"),
+          });
+          await db.insert(issueThreadInteractions).values({
+            companyId, issueId, kind: "ask_user_questions", status: "pending",
+            sourceRunId: priorRunId, createdByAgentId: agentId,
+            createdAt: new Date("2019-12-31T23:54:00Z"),
+            payload: {
+              version: 1,
+              title: "Approve Wave 1 Distribution Go-Live",
+              supersedeOnUserComment: false,
+              questions: [{ id: "go_live", prompt: "Publish Wave 1?", selectionMode: "single", required: true, options: [{ id: "yes", label: "Yes" }] }],
+            },
+          });
+          await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+        }
+        if (scenario === "prior_approval_hold") {
+          const [approval] = await db.insert(approvals).values({
+            companyId, type: "hire_agent", status: "pending", payload: { name: "Publisher" },
+          }).returning();
+          await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval.id });
+        }
+        if (scenario === "own_question_card") {
+          await db.insert(issueThreadInteractions).values({
+            companyId, issueId, kind: "ask_user_questions", status: "pending",
+            sourceRunId: runId, createdByAgentId: agentId,
+            payload: {
+              version: 1,
+              title: "Choose an output format",
+              questions: [{ id: "format", prompt: "Which format?", selectionMode: "single", required: true, options: [{ id: "md", label: "Markdown" }] }],
+            },
+          });
+        }
+      },
+    });
+    return f;
+  }
+
+  it.each([
+    ["in_review_prior_card", "board_response_wait_superseded", "in_review"],
+    ["prior_approval_hold", "governed_response_waiting", "in_review"],
+  ] as const)(
+    "presents a yielded Board comment answer on an ordinary task when this run created no card (%s)",
+    async (scenario, expectedReasonCode, expectedStatus) => {
+      const f = await boardCommentYieldedTurn(scenario);
+      const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId));
+      expect(decision?.reasonCode).toBe(expectedReasonCode);
+
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+      expect(await comments(f.runId)).toEqual([
+        expect.objectContaining({ body: f.reply, authorAgentId: f.agentId, createdByRunId: f.runId }),
+      ]);
+      expect(await issue(f.issueId)).toMatchObject({ status: expectedStatus });
+      // Idempotent: a second pass must never duplicate the comment.
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+      expect(await comments(f.runId)).toHaveLength(1);
+    },
+  );
+
+  it("reuses the committed comment on an in_progress Board response wait without duplicating", async () => {
+    const f = await boardCommentYieldedTurn("in_progress_wait");
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId));
+    expect(decision?.reasonCode).toBe("board_response_waiting");
+    const committed = await comments(f.runId);
+    expect(committed).toHaveLength(1);
+
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    expect(await comments(f.runId)).toEqual(committed);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].resultJson).toMatchObject({
+      presentationDecision: { commentAction: "reuse", commentId: committed[0]!.id },
+    });
+  });
+
+  it("keeps a yielded Board comment run silent when this run created its own pending question card", async () => {
+    const f = await boardCommentYieldedTurn("own_question_card");
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId));
+    expect(decision?.reasonCode).toBe("governed_response_waiting");
+
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    expect(await comments(f.runId)).toEqual([]);
+  });
 });
