@@ -174,7 +174,7 @@ export type TaskQuestionAttentionDeps<TDismissal, TAudienceCtx> = {
   resolveAttentionAudience: (
     input: { issueId: string | null; addresseeUserId?: string | null },
     ctx: TAudienceCtx | null,
-    companyConfig: { defaultDecisionOwnerUserId: string | null; budgetOwnerUserId: string | null },
+    companyConfig: { defaultDecisionOwnerUserId?: string | null; budgetOwnerUserId?: string | null },
   ) => AttentionAudience;
   resolveAttentionStale: (input: {
     sourceKind: AttentionSourceKind;
@@ -190,7 +190,7 @@ export type TaskQuestionAttentionDeps<TDismissal, TAudienceCtx> = {
     since: Date | string;
     required: boolean;
     now: number;
-    companyConfig?: { defaultDecisionOwnerUserId: string | null; budgetOwnerUserId: string | null };
+    companyConfig?: { defaultDecisionOwnerUserId?: string | null; budgetOwnerUserId?: string | null };
     ctx?: TAudienceCtx | null;
   }) => AttentionAudience;
   attentionChangeFingerprint: (input: {
@@ -230,6 +230,109 @@ export type TaskQuestionAttentionDeps<TDismissal, TAudienceCtx> = {
   readMetadataRequesterUserId: Parameters<typeof applyAttentionPresentationBundle>[0]["readMetadataRequesterUserId"];
   timestamp: (value: Date | string | null | undefined) => number;
 };
+
+export function resolveAttentionItemAudienceState<TAudienceInput extends { issueId: string | null; addresseeUserId?: string | null }, TAudienceCtx extends { issueStatus?: string | null }>(params: {
+  item: AttentionItem;
+  input: TAudienceInput;
+  ctx: TAudienceCtx | null;
+  change: { since: Date | string; required?: boolean };
+  audienceConfig: { defaultDecisionOwnerUserId?: string | null; budgetOwnerUserId?: string | null };
+  userId: string | null | undefined;
+  summaryOnly: boolean;
+  now: number;
+  resolveAttentionAudience: (
+    input: TAudienceInput,
+    ctx: TAudienceCtx | null,
+    companyConfig: { defaultDecisionOwnerUserId?: string | null; budgetOwnerUserId?: string | null },
+  ) => AttentionAudience;
+  resolveAttentionStale: (input: {
+    sourceKind: AttentionSourceKind;
+    issueStatus: string | null | undefined;
+    since: Date | string;
+    createdAt: Date | string;
+    expiresAt?: Date | string | null;
+    audience: AttentionAudience;
+    now: number;
+  }) => AttentionStale | null;
+  escalateStaleAudience: (input: {
+    audience: AttentionAudience;
+    since: Date | string;
+    required: boolean;
+    now: number;
+    companyConfig?: { defaultDecisionOwnerUserId?: string | null; budgetOwnerUserId?: string | null };
+    ctx?: TAudienceCtx | null;
+  }) => AttentionAudience;
+}): boolean {
+  const {
+    item,
+    input,
+    ctx,
+    change,
+    audienceConfig,
+    userId,
+    summaryOnly,
+    now,
+    resolveAttentionAudience,
+    resolveAttentionStale,
+    escalateStaleAudience,
+  } = params;
+  const audience = resolveAttentionAudience(input, ctx, audienceConfig);
+  item.stale = summaryOnly
+    ? null
+    : resolveAttentionStale({
+        sourceKind: item.sourceKind,
+        issueStatus: ctx?.issueStatus,
+        since: change.since,
+        createdAt: item.createdAt,
+        expiresAt: item.expiresAt,
+        audience,
+        now,
+      });
+  item.required = change.required === true;
+  item.audience = escalateStaleAudience({
+    audience,
+    since: change.since,
+    required: item.required,
+    now,
+    companyConfig: audienceConfig,
+    ctx,
+  });
+  if (
+    input.addresseeUserId
+    && input.addresseeUserId !== userId
+    && item.audience.kind === "user"
+    && item.audience.userId !== userId
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function applyAttentionItemDismissalState<TDismissal>(params: {
+  item: AttentionItem;
+  content: unknown;
+  userId: string | null | undefined;
+  dismissals: ReadonlyMap<string, TDismissal>;
+  now: number;
+  attentionChangeFingerprint: (input: {
+    sourceKind: AttentionSourceKind;
+    content: unknown;
+    forViewer: boolean;
+  }) => string;
+  activeDismissalState: (
+    dismissals: ReadonlyMap<string, TDismissal>,
+    item: Pick<AttentionItem, "dismissalKey" | "activityAt" | "changeFingerprint">,
+    now: number,
+  ) => AttentionItem["dismissal"];
+}): void {
+  const { item, content, userId, dismissals, now, attentionChangeFingerprint, activeDismissalState } = params;
+  item.changeFingerprint = attentionChangeFingerprint({
+    sourceKind: item.providerLimit ? "recovery_action" : item.sourceKind,
+    content: item.providerLimit ? { needsRetry: item.providerLimit.state === "needs_retry" } : content,
+    forViewer: item.audience.kind === "user" && item.audience.userId != null && item.audience.userId === userId,
+  });
+  item.dismissal = activeDismissalState(dismissals, item, now);
+}
 
 export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issueStatus?: string | null }>(
   db: Db,
@@ -320,44 +423,29 @@ export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issue
       companyAgentMap,
     });
     const ctx = audienceContext.get(interaction.issueId) ?? null;
-    const audience = deps.resolveAttentionAudience(
-      { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId },
+    const keepForViewer = resolveAttentionItemAudienceState({
+      item,
+      input: { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId },
       ctx,
+      change: { since: interaction.createdAt, required: interaction.required },
       audienceConfig,
-    );
-    item.stale = deps.resolveAttentionStale({
-      sourceKind: item.sourceKind,
-      issueStatus: ctx?.issueStatus,
-      since: interaction.createdAt,
-      createdAt: item.createdAt,
-      expiresAt: item.expiresAt,
-      audience,
+      userId: options.userId,
+      summaryOnly: false,
       now,
+      resolveAttentionAudience: deps.resolveAttentionAudience,
+      resolveAttentionStale: deps.resolveAttentionStale,
+      escalateStaleAudience: deps.escalateStaleAudience,
     });
-    item.required = interaction.required === true;
-    item.audience = deps.escalateStaleAudience({
-      audience,
-      since: interaction.createdAt,
-      required: item.required,
-      now,
-      companyConfig: audienceConfig,
-      ctx,
-    });
-    if (
-      interaction.addresseeUserId
-      && interaction.addresseeUserId !== options.userId
-      && item.audience.kind === "user"
-      && item.audience.userId !== options.userId
-    ) {
-      continue;
-    }
-    item.changeFingerprint = deps.attentionChangeFingerprint({
-      sourceKind: item.sourceKind,
+    if (!keepForViewer) continue;
+    applyAttentionItemDismissalState({
+      item,
       content: interaction.changeContent,
-      forViewer: item.audience.kind === "user" && item.audience.userId != null
-        && item.audience.userId === options.userId,
+      userId: options.userId,
+      dismissals,
+      now,
+      attentionChangeFingerprint: deps.attentionChangeFingerprint,
+      activeDismissalState: deps.activeDismissalState,
     });
-    item.dismissal = deps.activeDismissalState(dismissals, item, now);
     if (item.dismissal?.isActive === true) continue;
 
     contextIssueIdByDedupKey.set(item.dedupKey, interaction.issueId);

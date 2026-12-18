@@ -432,4 +432,88 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
     expect(sqlText).not.toMatch(/\binsert\s+into\s+"decision_retention"\b/i);
     expect(sqlText).not.toMatch(/\binsert\s+into\s+"activity_log"\b/i);
   });
+
+  it("matches attentionService.list parity for stale escalation, not_creator policy, and mixed visible/hidden items", async () => {
+    const issueId = randomUUID();
+    const staleInteractionId = randomUUID();
+    const hiddenArchivedInteractionId = randomUUID();
+    const staleCreatedAt = new Date(FIXED_NOW_MS - 45 * 86_400_000);
+    const recentCreatedAt = new Date(FIXED_NOW_MS - 30_000);
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Mixed stale parity task",
+      identifier: "TQ-30",
+      status: "in_progress",
+      createdByUserId: otherUserId,
+      createdAt: staleCreatedAt,
+      updatedAt: recentCreatedAt,
+    });
+    await db.insert(issueThreadInteractions).values([
+      {
+        id: staleInteractionId,
+        companyId,
+        issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        continuationPolicy: "pause",
+        title: "Stale escalated question",
+        payload: questionPayload("stale-q", "Needs escalation"),
+        addresseeUserId: otherUserId,
+        createdByAgentId: creatorAgentId,
+        requestedResolverPolicy: "not_creator",
+        effectiveResolverPolicy: "not_creator",
+        effectiveResolverPolicySource: "company_cap",
+        resolverPolicyProvenance: "explicit",
+        createdAt: staleCreatedAt,
+        updatedAt: staleCreatedAt,
+      },
+      {
+        id: hiddenArchivedInteractionId,
+        companyId,
+        issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        title: "Archived sibling question",
+        payload: questionPayload("hidden-q", "Archived sibling"),
+        createdByAgentId: creatorAgentId,
+        createdAt: recentCreatedAt,
+        updatedAt: recentCreatedAt,
+      },
+    ]);
+    await db.insert(decisionRetention).values({
+      companyId,
+      sourceKind: "issue_thread_interaction",
+      sourceId: hiddenArchivedInteractionId,
+      sourceActivityAt: recentCreatedAt,
+      archivedAt: new Date(FIXED_NOW_MS - 5_000),
+    });
+
+    const svc = attentionService(db, { now: () => FIXED_NOW_MS });
+    const scopedReadCondition = sql<boolean>`${issues.id} = ${issueId}`;
+    const fastItems = await svc.taskQuestions(companyId, [issueId], {
+      actor,
+      userId: viewerUserId,
+      precomputedReadCondition: scopedReadCondition,
+    });
+    const fullFeed = await svc.list(companyId, {
+      actor,
+      userId: viewerUserId,
+      precomputedReadCondition: scopedReadCondition,
+      all: true,
+      allowUnscopedAll: true,
+    });
+    const fullQuestionItems = fullFeed.items
+      .filter((item) => item.sourceKind === "issue_thread_interaction" && item.relatedIssue?.id === issueId)
+      .map((item, idx) => ({ ...item, rank: idx + 1 }));
+
+    expect(fastItems).toHaveLength(1);
+    expect(fastItems[0]!.subject.id).toBe(staleInteractionId);
+    expect(fastItems[0]!.stale).toEqual({ reason: "aged" });
+    expect(fastItems[0]!.audience.kind).toBe("company");
+    expect(fastItems[0]!.resolverAudience?.effectiveResolverPolicy).toBe("not_creator");
+    expect(fastItems[0]!.resolverAudience?.createdByAgentName).toBe("Question Asker");
+    expect(fastItems).toEqual(fullQuestionItems);
+  });
 });

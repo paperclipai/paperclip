@@ -136,11 +136,13 @@ import {
   type InteractionLaneRow,
 } from "./attention-source-lanes.js";
 import {
+  applyAttentionItemDismissalState,
   interactionLabel,
   interactionRequestKind,
   interactionResolverAudience,
   interactionVerbs,
   loadTaskQuestions,
+  resolveAttentionItemAudienceState,
 } from "./attention-task-questions.js";
 import {
   ATTENTION_READ_CONCURRENCY,
@@ -2828,34 +2830,20 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const input = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
           const ctx = input.issueId ? audienceContext.get(input.issueId) ?? null : null;
           const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
-          const audience = resolveAttentionAudience(input, ctx, audienceConfig);
-          // Rule 10: label stale cards and move old ones to a person or Company.
-          // Nothing here withdraws a card or treats it as answered.
-          item.stale = summaryOnly
-            ? null
-            : resolveAttentionStale({
-                sourceKind: item.sourceKind,
-                issueStatus: ctx?.issueStatus,
-                since: change.since,
-                createdAt: item.createdAt,
-                expiresAt: item.expiresAt,
-                audience,
-                now,
-              });
-          item.required = change.required === true;
-          item.audience = escalateStaleAudience({
-            audience,
-            since: change.since,
-            required: item.required,
-            now,
-            companyConfig: audienceConfig,
+          const keepForViewer = resolveAttentionItemAudienceState({
+            item,
+            input,
             ctx,
+            change,
+            audienceConfig,
+            userId: options.userId,
+            summaryOnly,
+            now,
+            resolveAttentionAudience,
+            resolveAttentionStale,
+            escalateStaleAudience,
           });
-          // Explicit recipients stay private to their addressee until required
-          // work escalates. Apply this after routing so the escalation owner or
-          // Company can collect the request while task read access still applies.
-          if (input.addresseeUserId && input.addresseeUserId !== options.userId
-            && item.audience.kind === "user" && item.audience.userId !== options.userId) continue;
+          if (!keepForViewer) continue;
           resolvedItems.push(item);
         }
         // Rule 11: one card for each obligation. Members share one placement, so
@@ -2866,19 +2854,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           : earlyLegacyLimitDismissals;
         groupProviderLimits(resolvedItems, legacyLimitDismissals);
         for (const item of resolvedItems) {
-          // A count reads a fingerprint only to compare it with a dismissal.
           if (summaryOnly && !dismissals.has(item.dismissalKey)) continue;
           const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
-          item.changeFingerprint = attentionChangeFingerprint({
-            sourceKind: item.providerLimit ? "recovery_action" : item.sourceKind,
-            content: item.providerLimit ? { needsRetry: item.providerLimit.state === "needs_retry" } : change.content,
-            forViewer: item.audience.kind === "user" && item.audience.userId != null
-              && item.audience.userId === options.userId,
+          applyAttentionItemDismissalState({
+            item,
+            content: change.content,
+            userId: options.userId,
+            dismissals,
+            now,
+            attentionChangeFingerprint,
+            activeDismissalState,
           });
-          // Rule 9: a personally hidden card returns only on a fingerprint change.
-          // Hidden cards stay in the snapshot so the Archived view and its tab
-          // count can read them; the view filter below drops them elsewhere.
-          item.dismissal = activeDismissalState(dismissals, item, now);
         }
         return resolvedItems;
       });
