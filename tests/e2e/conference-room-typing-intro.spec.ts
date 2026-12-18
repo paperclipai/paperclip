@@ -255,7 +255,6 @@ test.describe("Chat launch after onboarding wizard", () => {
     await card.getByRole("radio", { name: "Interview me about my goals" }).focus();
     await page.keyboard.press("Tab");
     await expect(capabilities).toBeFocused();
-    // A ring outside the full-width row is clipped by the card's scroll region.
     await expect(capabilities).toHaveCSS("outline-style", "solid");
     await expect(capabilities).toHaveCSS("outline-width", "2px");
     await expect(capabilities).toHaveCSS("outline-offset", "-2px");
