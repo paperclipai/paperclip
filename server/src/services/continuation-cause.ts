@@ -13,6 +13,7 @@ import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
  */
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
+import { PLUGIN_TASK_OPERATION_FAILED_CODE, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "./plugin-task-error-codes.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
@@ -50,6 +51,7 @@ export const PERMANENT_FAILURE_CODES = [
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   "binding_not_allowed",
   WORKSPACE_PROVIDER_FAILED_CODE,
+  PLUGIN_TASK_OPERATION_FAILED_CODE,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
@@ -105,6 +107,7 @@ const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
+  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;
