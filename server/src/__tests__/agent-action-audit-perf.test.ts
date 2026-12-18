@@ -474,4 +474,26 @@ describe("activityRoutes audit auth overlap and error parity", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("responds 403 immediately on scope denial without waiting for a pending hasAgentAuditPermission check", async () => {
+    const companyId = randomUUID();
+    const { db } = createMockDrizzleDb(() => []);
+    const neverSettlingPermission = createDeferred<boolean>();
+
+    mockAccessService.decide.mockResolvedValueOnce({ allowed: false });
+    mockAccessService.canUser.mockImplementationOnce(() => neverSettlingPermission.promise);
+
+    const app = createApp(db, {
+      type: "board",
+      userId: "member-1",
+      companyIds: [companyId],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+
+    const res = await request(app)
+      .get(`/api/companies/${companyId}/audit/agent-actions?actorScope=all`);
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("authorization boundary");
+  });
 });

@@ -311,14 +311,13 @@ export function activityRoutes(db: Db) {
     }
 
     assertCompanyAccess(req, companyId);
-    const [scopeDecisionResult, canViewAttributionResult] = await Promise.allSettled([
-      decideCompanyScopeRead(req, companyId),
-      hasAgentAuditPermission(req, companyId),
-    ]);
-    if (scopeDecisionResult.status === "rejected") {
-      throw scopeDecisionResult.reason;
-    }
-    if (!scopeDecisionResult.value.allowed) {
+    const scopeDecisionPromise = decideCompanyScopeRead(req, companyId);
+    const attributionOutcomePromise = hasAgentAuditPermission(req, companyId).then(
+      (allowed) => ({ ok: true as const, allowed }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    const scopeDecision = await scopeDecisionPromise;
+    if (!scopeDecision.allowed) {
       res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
       return;
     }
@@ -327,10 +326,11 @@ export function activityRoutes(db: Db) {
     if (!parsedQuery.success) {
       throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
     }
-    if (canViewAttributionResult.status === "rejected") {
-      throw canViewAttributionResult.reason;
+    const attributionOutcome = await attributionOutcomePromise;
+    if (!attributionOutcome.ok) {
+      throw attributionOutcome.error;
     }
-    const canViewAttribution = canViewAttributionResult.value;
+    const canViewAttribution = attributionOutcome.allowed;
     if (!canViewAttribution && hasAttributionFilters(parsedQuery.data)) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
     }
