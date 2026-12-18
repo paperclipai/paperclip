@@ -50,9 +50,15 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { await server?.close(); });
 
-for (const mode of ["text", "single_select"] as const) {
-  test(`submits an exact typed reference through the real ${mode} QuestionForm control`, async ({ page }) => {
+for (const { mode, textValidation } of [
+  { mode: "text" },
+  { mode: "text", textValidation: { minLength: 1, maxLength: 120 } },
+  { mode: "single_select" },
+  { mode: "single_select", textValidation: { minLength: 1, maxLength: 120 } },
+] as const) {
+  test(`submits an exact typed reference through the real ${mode} QuestionForm ${textValidation ? "textarea" : "rich editor"}`, async ({ page }) => {
     const field = { id: "reference", prompt: "What reference should I include?", required: true, answerMode: mode,
+      ...(textValidation ? { textValidation } : {}),
       ...(mode === "single_select" ? { options: [{ id: "none", label: "No reference" }], customAnswer: { enabled: true, label: "Write reference" } } : {}) };
     const card = { payload: { questionSet: { schema: "paperclip.question_set.v1", questions: [field] } } };
     await page.goto(origin);
