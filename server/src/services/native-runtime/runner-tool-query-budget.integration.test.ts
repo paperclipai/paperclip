@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { companySkills, companySkillSources, documents, issueDocuments } from "@paperclipai/db";
+import { companies, companySkills, companySkillSources, documents, issueDocuments, issues } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
@@ -73,6 +73,64 @@ describe("runner tool query budget", () => {
     expect(result).toMatchObject({ agent: { id: f.agentId }, responsibleUser: { id: f.responsibleUserId } });
     expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(1);
   });
+
+  it("authorizes the bind from its own rows instead of re-reading them", async () => {
+    const { execute } = await measuredAuthority();
+    // The first bind learns the run's responsible user; later binds also
+    // evaluate task privacy inside the bind read.
+    await execute("list_documents", {});
+    const { queries } = await execute("list_documents", {});
+    for (const reread of [
+      /from "agents" where "agents"\."id" = \$1/, /from "companies" where "companies"\."id" = \$1/,
+      /from "projects" where "projects"\."id" = \$1/, /from "heartbeat_runs" where "heartbeat_runs"\."id" = \$1/,
+      /^select "id" from "user" where/, /from "issues" where \(?"issues"\."id" = \$1/,
+    ]) expect(queries.filter(query => reread.test(query)), String(reread)).toEqual([]);
+    // Bind, budget policies, and the tool's own document read.
+    expect(queries.length).toBeLessThanOrEqual(4);
+  });
+
+  it("still refuses a private task its responsible user cannot read, before and after the bind learns that user", async () => {
+    const { f, execute } = await measuredAuthority();
+    await execute("list_documents", {});
+    await server.db.update(issues).set({ visibility: "private" }).where(eq(issues.id, f.issueId));
+    await expect(execute("list_documents", {})).rejects.toThrow("paperclip_runner_task_unavailable");
+    // A fresh authority has not seen the responsible user yet.
+    const fresh = new PaperclipRunnerToolAuthority(server.db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      runId: f.runId, apiUrl: f.apiUrl, storage: f.storage, apiToolsEnabled: true });
+    await expect(fresh.execute({ tool: "list_documents", callId: randomUUID(), arguments: {} })).rejects.toThrow("paperclip_runner_task_unavailable");
+    await server.db.update(issues).set({ visibility: "open" }).where(eq(issues.id, f.issueId));
+  });
+
+  it("binds a script's nested calls once each and polls its stop state without full binds", async () => {
+    const { execute } = await measuredAuthority({ codeModeEnabled: true });
+    const { result, queries } = await execute("run_paperclip_script", { readOnly: true,
+      code: "const [a, b, c] = await Promise.all([paperclip.get_identity({}), paperclip.list_documents({}), paperclip.read_document({ key: 'notes' })]); return [!!a.agent, b.documents.length > 0, c.document.key];" });
+    expect(result).toMatchObject({ result: [true, true, "notes"] });
+    // The script's own bind plus one per nested call; the stop-state checks
+    // before each nested call read only the run's status and the task's mode.
+    const stopState = (query: string) => /^select "heartbeat_runs"\."status", "heartbeat_runs"\."runtime_mode", "heartbeat_runs"\."result_json", "issues"\."work_mode"/.test(query);
+    expect(queries.filter(query => RUN_BIND.test(query) && !stopState(query))).toHaveLength(4);
+    expect(queries.filter(stopState).length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("stops a script that makes no tool calls when its company is paused", async () => {
+    const { f, execute } = await measuredAuthority({ codeModeEnabled: true });
+    const started = Date.now();
+    let paused: Promise<unknown> = Promise.resolve();
+    const pause = setTimeout(() => {
+      // Drizzle builders run only when awaited.
+      paused = server.db.update(companies).set({ status: "paused" }).where(eq(companies.id, f.companyId)).then(() => undefined);
+    }, 300);
+    try {
+      await expect(execute("run_paperclip_script", { readOnly: true, timeoutMs: 20_000, code: "while (true) {}" }))
+        .rejects.toThrow("Company or budget authority unavailable");
+      expect(Date.now() - started).toBeLessThan(10_000);
+    } finally {
+      clearTimeout(pause);
+      await paused;
+      await server.db.update(companies).set({ status: "active" }).where(eq(companies.id, f.companyId));
+    }
+  }, 30_000);
 
   it("does not re-bind a read API call before its pre-dispatch authority check", async () => {
     const { f, execute } = await measuredAuthority();
