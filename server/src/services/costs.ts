@@ -885,7 +885,6 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
               END
             AND iss.company_id = ${companyId}
             AND iss.project_id IS NOT NULL
-          WHERE EXISTS (SELECT 1 FROM legacy_run_ids)
           GROUP BY lr.legacy_run_id
           HAVING count(distinct iss.project_id) = 1
         ),
