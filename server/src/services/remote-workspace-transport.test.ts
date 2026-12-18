@@ -13,7 +13,9 @@ import {
   captureRemoteWorkspaceArchive,
   cleanupRemoteWorkspaceArchive,
   hasRemoteRecoveryAttachment,
+  isReadOnlyCaptureTimeout,
   isRemoteWorkspaceSandboxDiskFullError,
+  isTransientReadOnlyCaptureFailure,
   prepareRemoteRepository,
   prepareRemoteWorkspaceDirectory,
   remoteWorkspaceFailureCause,
@@ -1514,6 +1516,7 @@ return result};`);
   it.each([
     ["socket hang up", "transport_closed", true],
     ["503 service unavailable", "provider_unavailable", true],
+    ["request timed out", "transport_timeout", true],
     ["synthetic transfer unavailable", "provider_error", false],
   ] as const)("keeps a full disk only when the read-only fallback did not just lose its connection (%s)", async (thrown, label, transient) => {
     await fs.writeFile(path.join(workspace, "saved.txt"), "retained work\n");
@@ -1531,6 +1534,98 @@ return result};`);
       expect(remoteWorkspaceFailureCause(failure)).toBe(fallback);
     } else expect(failure).toMatchObject({ message: REMOTE_WORKSPACE_SANDBOX_DISK_FULL, cause: { message: fallback } });
     expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained work\n");
+  });
+
+  it("treats a read-only verify command timeout as transient instead of collapsing back to disk full", async () => {
+    await fs.writeFile(path.join(workspace, "saved.txt"), "retained work\n");
+    const { remote, execute } = target();
+    const realExecute = execute.getMockImplementation()!;
+    let call = 0;
+    execute.mockImplementation(async input => {
+      call += 1;
+      if (call === 1) {
+        return { exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
+          timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+      }
+      // Call 2 is the initial read-only inspect; call 3 is the post-transfer verify inspect.
+      if (call === 3) {
+        return { exitCode: null as unknown as number, stdout: "", stderr: "",
+          timedOut: true, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+      }
+      return realExecute(input);
+    });
+    const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
+      .then(() => { throw new Error("expected the capture to fail"); }, (error: Error) => error);
+    expect(failure.message).toBe("remote_workspace_readonly_capture_failed: stage=verify reason=timed_out transport=transport_timeout");
+    expect(remoteWorkspaceFailureCause(failure)).toBe(failure.message);
+  });
+
+  it("classifies a verify transport timeout error and an AbortSignal TimeoutError as stage=verify reason=timed_out", async () => {
+    await fs.writeFile(path.join(workspace, "saved.txt"), "retained work\n");
+    {
+      const { remote, execute } = target();
+      const realExecute = execute.getMockImplementation()!;
+      let call = 0;
+      execute.mockImplementation(async input => {
+        call += 1;
+        if (call === 1) {
+          return { exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
+            timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+        }
+        // Call 3 is the post-transfer verify inspect failing with a rejected provider timeout.
+        if (call === 3) {
+          throw Object.assign(new Error("Daytona connection timed out"), { code: "ETIMEDOUT" });
+        }
+        return realExecute(input);
+      });
+      const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
+        .then(() => { throw new Error("expected the capture to fail"); }, (error: Error) => error);
+      expect(failure.message).toBe("remote_workspace_readonly_capture_failed: stage=verify reason=timed_out transport=transport_timeout code=ETIMEDOUT");
+      expect(isTransientReadOnlyCaptureFailure(failure)).toBe(true);
+      expect(isReadOnlyCaptureTimeout(failure)).toBe(true);
+      expect(remoteWorkspaceFailureCause(failure)).toBe(failure.message);
+    }
+
+    {
+      const { remote, execute } = target();
+      execute.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
+        timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() });
+      const timeoutSpy = vi.spyOn(AbortSignal, "timeout")
+        .mockReturnValueOnce(AbortSignal.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")));
+      try {
+        const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
+          .then(() => { throw new Error("expected the capture to fail"); }, (error: Error) => error);
+        expect(failure.message).toBe("remote_workspace_readonly_capture_failed: stage=verify reason=timed_out transport=transport_timeout");
+        expect(isTransientReadOnlyCaptureFailure(failure)).toBe(true);
+        expect(isReadOnlyCaptureTimeout(failure)).toBe(true);
+      } finally {
+        timeoutSpy.mockRestore();
+      }
+    }
+  });
+
+  it("scales read-only verify and archive timeouts beyond 300s for large workspaces", async () => {
+    const largeFile = path.join(workspace, "large.bin");
+    await fs.writeFile(largeFile, "");
+    await fs.truncate(largeFile, 250 * 1024 * 1024);
+    const { remote, execute } = target();
+    execute.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
+      timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() });
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    let saved: Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>> | undefined;
+    try {
+      saved = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() });
+      expect(execute).toHaveBeenCalledTimes(4);
+      const postTransferInspectTimeout = execute.mock.calls[2]?.[0]?.timeoutMs ?? 0;
+      const postArchiveInspectTimeout = execute.mock.calls[3]?.[0]?.timeoutMs ?? 0;
+      expect(postTransferInspectTimeout).toBeGreaterThan(300_000);
+      expect(postArchiveInspectTimeout).toBe(postTransferInspectTimeout);
+      const signalTimeouts = timeoutSpy.mock.calls.map(args => args[0]);
+      expect(signalTimeouts).toEqual([postTransferInspectTimeout, postTransferInspectTimeout]);
+    } finally {
+      timeoutSpy.mockRestore();
+      await saved?.cleanup();
+    }
   });
 
   it.each(["source changed", "copy changed", "extra file"])("rejects a read-only fallback when %s", async fault => {

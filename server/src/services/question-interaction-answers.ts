@@ -1,6 +1,32 @@
-import type { AskUserQuestionsAnswer, AskUserQuestionsPayload, PaperclipQuestionSetPayload } from "@paperclipai/shared";
+import type { AskUserQuestionsAnswer, AskUserQuestionsPayload, IssueThreadInteraction, PaperclipQuestionSetPayload } from "@paperclipai/shared";
 import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
+import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
+
+export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
+  if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
+  const canonical = new Map(payload.questionSet?.questions.map(question => [question.id, question]));
+  return {
+    ...payload,
+    questions: payload.questions.map(question => {
+      const source = canonical.get(question.id);
+      const allowOther = source ? source.customAnswer?.enabled !== false : question.allowOther !== false;
+      return { ...question, allowOther };
+    }),
+    ...(payload.questionSet ? { questionSet: {
+      ...payload.questionSet,
+      questions: payload.questionSet.questions.map(question =>
+        question.answerMode === "text" || question.customAnswer ? question : {
+          ...question, customAnswer: { enabled: true as const },
+        }),
+    } } : {}),
+  };
+}
+
+export function presentReviewQuestion(interaction: IssueThreadInteraction): IssueThreadInteraction {
+  if (interaction.kind !== "ask_user_questions" || interaction.status !== "pending") return interaction;
+  return { ...interaction, payload: pendingReviewQuestionPayload(interaction.payload, interaction.idempotencyKey) };
+}
 
 function prepareQuestionInteractionAnswers(
   questionSet: PaperclipQuestionSetPayload,

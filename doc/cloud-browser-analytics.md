@@ -31,7 +31,7 @@ extensions posthog-js loads at run time (recorder, web vitals).
 | `PAPERCLIP_POSTHOG_ENVIRONMENT` | — | `staging` or `production`. Added to every event as `environment`. |
 | `PAPERCLIP_POSTHOG_BROWSER_ENABLED` | off | `1` turns browser analytics on for this stack. Leave it unset to keep it off. |
 | `PAPERCLIP_POSTHOG_REPLAY_ENABLED` | on (when browser analytics is on) | `0` turns session replay off for this stack and keeps the other browser analytics. |
-| `PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED` | off | `1` allows task descriptions, document bodies and artifact contents in replays for eligible companies. Browser analytics and replay must also be on. Unset, `0` and all other values keep work content masked. |
+| `PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED` | off | `1` allows task descriptions, document bodies, artifact contents, chat messages, comments and agent replies in replays for eligible companies. Browser analytics and replay must also be on. Unset, `0` and all other values keep work content masked. |
 | `PAPERCLIP_POSTHOG_PROXY_MAX_IN_FLIGHT` | `1024` | Proxy requests in flight for the whole server. See [Proxy limits](#proxy-limits). |
 | `PAPERCLIP_POSTHOG_PROXY_MAX_IN_FLIGHT_PER_CLIENT` | `128` | Proxy requests in flight from one public client address. See [Proxy limits](#proxy-limits). |
 
@@ -198,6 +198,27 @@ This value is used only for location, never for limits.
 - API requests to our own host carry PostHog tracing headers, so server events
   link to the browser session.
 
+## Feature flags and A/B experiments
+
+Code-based PostHog feature flags and Experiments are available in the board UI
+through `useFeatureFlag` and `useFeatureFlagPayload`
+(`ui/src/lib/analytics/use-feature-flag.ts`) and imperative helpers
+(`getFeatureFlag`, `getFeatureFlagPayload`) in
+`ui/src/lib/analytics/product-analytics.ts`.
+
+- On self-hosted installs (where `posthog-js` never loads), while flags are
+  still loading, or when opted out, `useFeatureFlag` returns the caller's
+  `fallback` (`false` for boolean flags, or the default variant string such as
+  `"control"` for multivariate experiments).
+- Reads are pure during render (`send_event: false`) and emit PostHog's
+  `$feature_flag_called` exposure event in an effect once flags are loaded for
+  the current identity.
+- Because `posthog-js` loads only after the page settles on Cloud workspaces,
+  use `useFeatureFlag` for experiments that tolerate updating after first paint.
+  PostHog's no-code visual Web Experiments editor remains disabled
+  (`disable_web_experiments: true`); code-based Experiments use `/flags/`, which
+  the same-origin `/_ph` proxy already forwards.
+
 ## Onboarding events
 
 The in-workspace onboarding wizard (`ui/src/components/OnboardingWizard.tsx`)
@@ -252,10 +273,21 @@ and attribute values are always masked.
   `PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED=1` and the company holds no
   Google or Slack data. Work content is the task description (task page and the
   first bubble of the task chat), the task preview description, document bodies,
-  attachment and artifact previews (text, tables, patches, markdown) and the
-  file viewer. Task titles, artifact titles and file names were already
-  recorded as they are. Comments, chat messages, run output and every
-  connected-account surface stay customer content and always mask.
+  attachment and artifact previews (text, tables, patches, markdown), the
+  file viewer, and chat text: chat messages, comments, and the agent's
+  replies, reasoning summaries, subagent results and proposed plans in chats
+  and run transcripts. Task titles, artifact titles and file names were
+  already recorded as they are.
+  - Chat text uses `chatReplayContent` (`ui/src/lib/analytics/privacy.ts`).
+    Text from an external chat channel (`sourceChannel`, for example iMessage)
+    is customer content. Text that is not whole yet is customer content too:
+    text that is still streaming or typing (the live tail included), and text
+    cut to a length limit, because a cut can drop the label or part of a token
+    that secret redaction needs.
+  - The thread rows, the tail and the transcript around chat text stay masked,
+    so tool calls and results, command output, run prompts, interaction cards,
+    pending action previews, email cards and every connected-account surface
+    stay customer content and always mask.
   - `ReplayWorkContentVisibility`
     (`ui/src/lib/analytics/replay-work-content.tsx`) sets
     `data-replay-work-content="visible"` on `<html>` only when the company's
@@ -378,10 +410,10 @@ and attribute values are always masked.
   surfaces below, and other free-form text that agents or customers write,
   carry `ANALYTICS_MASK_CLASS` on their content element (not on the chrome
   around it):
-  - Rendered markdown (comments, chat messages; task descriptions and
-    documents are work content, above), the
-    rich editor, task and issue chat threads (messages, tool calls, tool
-    results, interaction cards), the comment timeline and the file viewer.
+  - Rendered markdown and the rich editor, except the work content above
+    (task descriptions, documents and chat text), and task and issue chat
+    threads (tool calls, tool results, interaction cards), the comment
+    timeline and the file viewer around that work content.
   - Link preview cards, task quicklook descriptions, external object pills and
     rows, and related-work titles.
   - Email message cards and email send intents.
@@ -414,7 +446,8 @@ and attribute values are always masked.
   - Approval payloads, action card input and reason, recovery card headline,
     evidence and options, run ledger retry details and interrupt handoff
     previews.
-  - Run transcripts, run failure details, run events, run stdout and stderr
+  - Run transcripts (except the agent's whole replies and reasoning), run
+    failure details, run events, run stdout and stderr
     excerpts (agent page and execution workspace operations), the run
     invocation command, notes, prompt, context and environment, Runner
     inspector frames, and every preformatted block that shows run output,

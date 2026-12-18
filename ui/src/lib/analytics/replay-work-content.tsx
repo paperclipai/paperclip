@@ -1,5 +1,6 @@
 // Decides whether session replay may show work content (task descriptions,
-// document bodies, artifact contents) for the active company.
+// document bodies, artifact contents, chat messages, comments and agent
+// replies) for the active company.
 //
 // Work content stays masked unless the company holds no Google or Slack data:
 // agents copy connected-account content into tasks and artifacts, and our
@@ -9,9 +10,18 @@
 // server filtered) keeps it masked, and a new connection or chat channel masks
 // it again until the check reruns.
 
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { connectionSourceSlug, isAppAggregator, type ToolConnection } from "@paperclipai/shared";
+import {
+  APP_DEFINITIONS,
+  APP_STORE_HIDDEN_SLUGS,
+  CONNECTABLE_APP_SLUGS,
+  aiConnectionRouterPluginKey,
+  aiConnectionRouterSlug,
+  aiProviderPluginSlug,
+  connectionSourceSlug,
+  isAppAggregator,
+} from "@paperclipai/shared";
 import { authApi } from "@/api/auth";
 import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
 import { toolsApi } from "@/api/tools";
@@ -20,30 +30,60 @@ import { extractCompanyPrefixFromPath } from "@/lib/company-routes";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation } from "@/lib/router";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "./privacy";
+import {
+  PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE,
+  PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
+  classifyConnectionWithPlugin,
+  readPluginReplayPolicy,
+  readPluginReplayPolicySnapshot,
+  readPluginReplayWorkContentEnabled,
+  readServerPluginReplayPolicySnapshot,
+  subscribePluginReplayPolicy,
+  type PluginReplayPolicy,
+  type ReplayConnectionInput,
+} from "./plugin-replay-bridge";
 import { refreshSessionReplay } from "./product-analytics";
+
+export {
+  PLUGIN_REPLAY_GATEWAY_HOSTS_ATTRIBUTE,
+  PLUGIN_REPLAY_GATEWAY_SLUGS_ATTRIBUTE,
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_ATTRIBUTE,
+  PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
+  type ReplayConnectionInput,
+};
 
 /** Google (Gmail, Drive, Calendar, Docs, ...) and Slack, by slug, name or server URL. */
 const CONNECTED_ACCOUNT_PATTERN = /google|gmail|slack/i;
 
 /**
- * Catalog apps that reach Google or Slack data through another service:
- * automation routers (Zapier, Make) and Google Search Console or Google Ads
- * readers (GSC Wizard, Windsor.ai). They count like an aggregator.
+ * Single source of truth for built-in `@paperclipai/shared` catalog aggregators
+ * and automation/search router apps (`packages/shared/src/app-definitions/*.json`)
+ * that can reach Google or Slack data through another service, keyed with their
+ * server hosts and human name tokens so slug, URL and name checks cannot drift.
  */
-const ROUTER_SOURCE_SLUGS = new Set(["zapier", "make", "gsc-wizard", "windsor-ai"]);
+const BUILTIN_GATEWAY_SOURCES = [
+  { slug: "composio", isRouterCatalogSlug: false, hosts: ["composio.dev"], nameTerm: "composio" },
+  { slug: "arcade", isRouterCatalogSlug: false, hosts: ["arcade.dev"], nameTerm: "arcade" },
+  { slug: "executor", isRouterCatalogSlug: false, hosts: ["executor.sh"], nameTerm: "executor" },
+  { slug: "zapier", isRouterCatalogSlug: true, hosts: ["zapier.com"], nameTerm: "zapier" },
+  { slug: "make", isRouterCatalogSlug: true, hosts: ["make.com"], nameTerm: "make" },
+  { slug: "activepieces", isRouterCatalogSlug: true, hosts: ["activepieces.com"], nameTerm: "activepieces" },
+  { slug: "gsc-wizard", isRouterCatalogSlug: true, hosts: ["gscwizard.com"], nameTerm: "gsc wizard" },
+  { slug: "windsor-ai", isRouterCatalogSlug: true, hosts: ["windsor.ai"], nameTerm: "windsor(?:\\.ai)?" },
+] as const;
 
-/**
- * The server hosts of the aggregators and router apps. "Connect your own MCP
- * server" saves a URL and a free name with no catalog slug, so a gateway
- * added that way is found by its host.
- */
-const GATEWAY_SOURCE_HOSTS = [
-  "composio.dev", "arcade.dev", "executor.sh",
-  "zapier.com", "make.com", "gscwizard.com", "windsor.ai",
-];
+const ROUTER_SOURCE_SLUGS = new Set<string>(
+  BUILTIN_GATEWAY_SOURCES.filter((entry) => entry.isRouterCatalogSlug).map((entry) => entry.slug),
+);
 
-/** The same services by the name a person is likely to give the connection. */
-const GATEWAY_SOURCE_NAME = /\b(?:composio|arcade|executor|zapier|make|windsor(?:\.ai)?|gsc wizard)\b/i;
+const GATEWAY_SOURCE_HOSTS: readonly string[] = BUILTIN_GATEWAY_SOURCES.flatMap((entry) => entry.hosts);
+
+const GATEWAY_SOURCE_NAME = new RegExp(
+  `\\b(?:${BUILTIN_GATEWAY_SOURCES.map((entry) => entry.nameTerm).join("|")})\\b`,
+  "i",
+);
 
 function isGatewaySourceUrl(value: string): boolean {
   let host: string;
@@ -59,33 +99,145 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+/** Non-Slack chat/email channel providers stored in `config.provider` without a catalog `sourceTemplateKey`. */
+const NON_CONNECTED_CHANNEL_PROVIDERS = new Set([
+  "telegram",
+  "discord",
+  "github",
+  "whatsapp",
+  "teams",
+  "agentmail",
+]);
+
+function isVerifiedAiRouterConnection(
+  slug: string | null,
+  connection: { config?: Record<string, unknown> | null },
+): boolean {
+  const pluginKey = aiConnectionRouterPluginKey(connection);
+  return Boolean(pluginKey && slug === aiConnectionRouterSlug(pluginKey));
+}
+
+function isVerifiedPluginAiProviderConnection(
+  slug: string | null,
+  connection: { config?: Record<string, unknown> | null },
+): boolean {
+  if (!slug || !/^ai-provider-[0-9a-f]+$/i.test(slug)) return false;
+  const ai = connection.config?.ai;
+  if (!ai || typeof ai !== "object") return false;
+  const routing = (ai as Record<string, unknown>).routing;
+  if (!routing || typeof routing !== "object" || (routing as Record<string, unknown>).kind !== "plugin") {
+    return false;
+  }
+  const pluginKey = (routing as Record<string, unknown>).pluginKey;
+  return typeof pluginKey === "string" && pluginKey.length > 0 && slug === aiProviderPluginSlug(pluginKey);
+}
+
+function compileWildcardUrlPattern(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+/**
+ * Precompiled `O(1)` lookup from catalog slug to its URL matchers, built once
+ * at module load so evaluating a company's connection list never scans
+ * `APP_DEFINITIONS` or rebuilds `RegExp` instances per connection.
+ */
+const CATALOG_URL_MATCHERS_BY_SLUG: ReadonlyMap<string, readonly RegExp[]> = (() => {
+  const index = new Map<string, readonly RegExp[]>();
+  for (const app of APP_DEFINITIONS) {
+    if (!CONNECTABLE_APP_SLUGS.has(app.slug) && !APP_STORE_HIDDEN_SLUGS.has(app.slug)) continue;
+    if (app.urlPatterns.length === 0) continue;
+    index.set(app.slug, app.urlPatterns.map(compileWildcardUrlPattern));
+  }
+  return index;
+})();
+
+let urlMatcherProbeForTests: (() => void) | null = null;
+
+export function _setReplayUrlMatcherProbeForTests(probe: (() => void) | null): void {
+  urlMatcherProbeForTests = probe;
+}
+
+function remoteEndpointMatchesCatalogSlug(slug: string, endpointUrl: string): boolean {
+  const matchers = CATALOG_URL_MATCHERS_BY_SLUG.get(slug);
+  // Fail closed when the catalog entry is missing or defines no URL patterns
+  // (e.g. runtime-auth AI entries like `github-copilot` or `bedrock`).
+  if (!matchers || matchers.length === 0) return false;
+  let normalized: string;
+  try {
+    normalized = new URL(endpointUrl.trim()).toString();
+  } catch {
+    return false;
+  }
+  return matchers.some((matcher) => {
+    urlMatcherProbeForTests?.();
+    return matcher.test(normalized);
+  });
+}
+
+function isRecognizedNonGatewayConnection(
+  slug: string | null,
+  provider: string,
+  hasRemoteMcpEndpoint: boolean,
+  endpointUrls: readonly string[],
+  connection: { config?: Record<string, unknown> | null },
+): boolean {
+  if (!hasRemoteMcpEndpoint) {
+    if (isVerifiedAiRouterConnection(slug, connection)) return true;
+    if (isVerifiedPluginAiProviderConnection(slug, connection)) return true;
+    if (!slug && NON_CONNECTED_CHANNEL_PROVIDERS.has(provider)) return true;
+  }
+  if (!slug || slug === "custom") return false;
+  if (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug)) return false;
+  const isCatalogSlug = CONNECTABLE_APP_SLUGS.has(slug) || APP_STORE_HIDDEN_SLUGS.has(slug);
+  if (!isCatalogSlug) return false;
+  if (!hasRemoteMcpEndpoint) return true;
+  if (endpointUrls.length === 0) return false;
+  return endpointUrls.every((endpointUrl) => remoteEndpointMatchesCatalogSlug(slug, endpointUrl));
+}
+
 /**
  * True when a tool connection can bring Google or Slack data into the company.
  * Any status counts (draft, disabled and archived too), because content an
- * agent copied while it was active stays in tasks and artifacts. Aggregators
- * (Composio, Arcade, Executor) and the router apps above count too: they can
- * route Google or Slack.
+ * agent copied while it was active stays in tasks and artifacts. Aggregators,
+ * router apps, plugin-classified connections, and any custom or unreviewed MCP
+ * connection without a recognized non-gateway catalog slug conservatively count
+ * too, because an arbitrary MCP endpoint can expose connected-account tools.
  */
 export function connectionCarriesConnectedAccountData(
-  connection: Pick<ToolConnection, "name" | "config" | "transportConfig"> & { metadata?: Record<string, unknown> | null },
+  connection: ReplayConnectionInput,
+  pluginPolicy: PluginReplayPolicy = readPluginReplayPolicy(),
 ): boolean {
+  if (classifyConnectionWithPlugin(connection, pluginPolicy)) return true;
   const slug = connectionSourceSlug(connection);
   if (slug && (isAppAggregator(slug) || ROUTER_SOURCE_SLUGS.has(slug))) return true;
   const transport = connection.transportConfig ?? {};
-  if (isGatewaySourceUrl(stringValue(transport.url)) || isGatewaySourceUrl(stringValue(transport.serverUrl))) return true;
+  const transportUrl = stringValue(transport.url);
+  const transportServerUrl = stringValue(transport.serverUrl);
+  if (isGatewaySourceUrl(transportUrl) || isGatewaySourceUrl(transportServerUrl)) return true;
   if (GATEWAY_SOURCE_NAME.test(connection.name)) return true;
+  const provider = stringValue(connection.config?.provider);
   const haystack = [
     slug ?? "",
     connection.name,
-    stringValue(transport.url),
-    stringValue(transport.serverUrl),
+    transportUrl,
+    transportServerUrl,
     stringValue(transport.sourceTemplateKey),
     stringValue(connection.config?.sourceTemplateKey),
     // Chat channel connections (Slack and others) store their provider here,
     // with no template key or URL, and keep a custom name.
-    stringValue(connection.config?.provider),
+    provider,
   ].join(" ");
-  return CONNECTED_ACCOUNT_PATTERN.test(haystack);
+  if (CONNECTED_ACCOUNT_PATTERN.test(haystack)) return true;
+  const endpointUrls = [transportUrl, transportServerUrl].filter(Boolean);
+  const hasRemoteMcpEndpoint = endpointUrls.length > 0 || connection.transport === "mcp_remote";
+  return !isRecognizedNonGatewayConnection(
+    slug,
+    provider,
+    hasRemoteMcpEndpoint,
+    endpointUrls,
+    connection,
+  );
 }
 
 /**
@@ -101,14 +253,17 @@ export function connectionCarriesConnectedAccountData(
  */
 export function companyAllowsReplayWorkContent(
   connectionList: {
-    connections: ReadonlyArray<Parameters<typeof connectionCarriesConnectedAccountData>[0]>;
+    connections: ReadonlyArray<ReplayConnectionInput>;
     hiddenCount?: number;
   } | undefined,
   chatEndpoints: ReadonlyArray<Pick<ChatEndpoint, "provider">> | undefined,
 ): boolean {
   if (!connectionList || !chatEndpoints) return false;
   if (connectionList.hiddenCount !== 0) return false;
-  if (connectionList.connections.some(connectionCarriesConnectedAccountData)) return false;
+  const pluginPolicy = readPluginReplayPolicy();
+  if (connectionList.connections.some((conn) => connectionCarriesConnectedAccountData(conn, pluginPolicy))) {
+    return false;
+  }
   if (chatEndpoints.some((endpoint) => endpoint.provider === "slack")) return false;
   return true;
 }
@@ -218,18 +373,25 @@ function isCurrentAnswer(query: { status: string; isStale: boolean }): boolean {
 /**
  * Sets `REPLAY_WORK_CONTENT_ATTRIBUTE` on `<html>` for the active company.
  * Renders nothing. Mount it under `CompanyProvider`. It runs its queries only
- * when session replay is on (hosted Cloud), so self-hosted installs make no
- * extra requests.
+ * when session replay is on, so installs without replay make no extra requests.
  */
 export function ReplayWorkContentVisibility() {
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { pathname } = useLocation();
+  const pluginPolicySnapshot = useSyncExternalStore(
+    subscribePluginReplayPolicy,
+    readPluginReplayPolicySnapshot,
+    readServerPluginReplayPolicySnapshot,
+  );
+  void pluginPolicySnapshot;
+  const pluginWorkContentEnabled = readPluginReplayWorkContentEnabled();
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
-  const workContentEnabled = session?.browserAnalytics?.replayEnabled === true
+  const coreWorkContentEnabled = session?.browserAnalytics?.replayEnabled === true
     && session.browserAnalytics.replayWorkContentEnabled === true;
+  const workContentEnabled = coreWorkContentEnabled || pluginWorkContentEnabled;
   const companyId = workContentEnabled ? selectedCompanyId : null;
   const connections = useQuery({
     ...SOURCE_LIST_OPTIONS,
@@ -247,11 +409,17 @@ export function ReplayWorkContentVisibility() {
   // refresh is pending, when the latest fetch failed (even with older data
   // cached) and while the page shows another company, work content stays
   // masked.
+  const connectionsReady = isCurrentAnswer(connections);
+  const chatEndpointsReady = isCurrentAnswer(chatEndpoints);
+  const companyAllowsWorkContent = useMemo(
+    () => (connectionsReady && chatEndpointsReady
+      ? companyAllowsReplayWorkContent(connections.data, chatEndpoints.data)
+      : false),
+    [connectionsReady, chatEndpointsReady, connections.data, chatEndpoints.data, pluginPolicySnapshot],
+  );
   const visible = !!companyId
     && routeShowsCompany(pathname, selectedCompany?.issuePrefix)
-    && isCurrentAnswer(connections)
-    && isCurrentAnswer(chatEndpoints)
-    && companyAllowsReplayWorkContent(connections.data, chatEndpoints.data);
+    && companyAllowsWorkContent;
 
   // The company whose work content this recording already shows.
   const snapshotCompanyId = useRef<string | null>(null);

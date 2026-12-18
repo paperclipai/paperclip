@@ -13,7 +13,6 @@ export type CapabilityOptionalCatalogGroup =
   | "discovery"
   | "delegation_dependencies"
   | "governance"
-  | "cases"
   | "workspace_runtime"
   | "routines"
   | "company_skills"

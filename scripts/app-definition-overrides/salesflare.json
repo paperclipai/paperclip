@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "slug": "salesflare",
+  "name": "Salesflare",
+  "description": "Search and manage Salesflare CRM accounts, contacts, opportunities, tasks, and sales pipelines.",
+  "categories": [
+    "commerce",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/salesflare.svg"
+  },
+  "urlPatterns": [
+    "https://app.salesflare.com/*",
+    "https://api.salesflare.com/*"
+  ],
+  "docsUrl": "https://api.salesflare.com/docs",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Salesflare",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Salesflare CRM with your Salesflare API key.",
+      "defaults": {
+        "serverUrl": "https://api.salesflare.com"
+      },
+      "guidanceMd": "In Salesflare (https://app.salesflare.com), open Settings -> API keys, create a new API key, and paste it below. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Salesflare API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Salesflare API key",
+          "secret": true,
+          "helperMd": "Create an API key in Salesflare under Settings -> API keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.salesflare.com/settings/api-keys",
+        "docs": "https://api.salesflare.com/docs"
+      }
+    }
+  ],
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "salesflare_list_accounts",
+      "salesflare_get_account",
+      "salesflare_list_contacts",
+      "salesflare_list_opportunities",
+      "salesflare_list_tasks",
+      "salesflare_list_pipelines"
+    ],
+    "write": [
+      "salesflare_create_account",
+      "salesflare_create_task"
+    ]
+  },
+  "agentInstructions": {
+    "id": "salesflare-default-v1",
+    "version": 1,
+    "text": "Use Salesflare to search existing accounts, contacts, opportunities, tasks, and pipelines before creating new records so you avoid duplicates. Include numeric IDs and exact names when summarizing CRM records, and if a Salesflare request fails, report the failure honestly without claiming success and inspect existing records before retrying writes."
+  }
+}

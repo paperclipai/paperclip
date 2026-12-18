@@ -375,6 +375,17 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       : { state: "retry_scheduled", canRetry: false, nextRetryAt: resumeAt.toISOString() }));
   });
 
+  it.each([["git_cache_restoration_failed", true], ["ECONNRESET", false]])("names saved commits that could not be restored on task detail and list reads (%s)", async (failureCause, isNamed) => {
+    const f = await seedInterruptionFixture(db, { selected: 1, history: 1, unrelated: 0, payloadBytes: 0 });
+    await db.update(heartbeatRuns).set({ errorCode: "setup_failed", error: "made-up private text", resultJson: { failureCause } }).where(eq(heartbeatRuns.companyId, f.companyId));
+    const list = await taskInterruptionPresentations(db, f.companyId, f.input);
+    for (const presentation of [list.get(f.input[0]!.id), await taskInterruptionPresentation(db, f.input[0]!)]) {
+      expect(presentation).toMatchObject({ state: "failed" });
+      expect(presentation?.workspaceFailure?.message ?? "").toBe(isNamed ? "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save." : "");
+      expect(JSON.stringify(presentation)).not.toContain("made-up private text");
+    }
+  });
+
   it("redacts workspace preparation errors on task detail and list reads", async () => {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
     try {
@@ -883,5 +894,50 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     });
     const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
     expect(held).toMatchObject({ state: "failed", canRetry: false });
+  });
+
+  it("loads bounded error text for historical and current skill/configuration limit failures through PostgreSQL", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Limit fixture", issuePrefix: `L${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Limit agent", adapterType: "paperclip_runner" });
+    const [historicalIssue, currentIssue] = await db.insert(issues).values([
+      { companyId, title: "Historical limit", status: "blocked", assigneeAgentId: agentId },
+      { companyId, title: "Current limit", status: "blocked", assigneeAgentId: agentId },
+    ]).returning();
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        nativeIssueId: historicalIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_session_interrupted",
+        error: "PRP command run.prepare failed (/Users/secret/path): AgentCore context exceeds the Harness skill-source limit",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: currentIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_run_payload_too_large",
+        error: "PRP command run.prepare failed: Codex arguments exceed the bounded launch contract",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+    ]);
+
+    const presentations = await taskInterruptionPresentations(db, companyId, [historicalIssue!, currentIssue!]);
+    const historical = presentations.get(historicalIssue!.id);
+    expect(historical).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(historical?.configurationLimitFailure?.message).toContain("AWS AgentCore");
+    expect(historical?.configurationLimitFailure?.message).not.toContain("/Users/secret/path");
+
+    const current = presentations.get(currentIssue!.id);
+    expect(current).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(current?.configurationLimitFailure?.message).toContain("Codex");
   });
 });

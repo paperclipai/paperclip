@@ -1,8 +1,9 @@
+import { ensureProjectGitAuthorization } from "./project-git-authorization-request.js";
 import { isDeepStrictEqual } from "node:util";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
 import { releaseProviderRecoveryTransfers } from "./provider-fresh-workspace.js";
-import { retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
+import { disambiguatePluginWorkspaceBranchName, replaceCollidingPluginWorkspaceReservation, retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
 import { randomUUID, createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import {
@@ -28,6 +29,7 @@ import {
   type PluginFreshWorkspace,
 } from "@paperclipai/plugin-sdk";
 import { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
+import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { withPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
@@ -83,31 +85,55 @@ export async function preparePluginWorkspace(
     branchMode?: "create" | "existing";
     branchName?: string | null;
     baseRef?: string | null;
+    /** Leave issues.executionWorkspaceId untouched for detached review runs. */
+    bindIssueWorkspace?: boolean;
     fresh?: PluginFreshWorkspace;
     expectedBindingRevision?: number;
     verifyExisting?: true;
     assertOwned?: () => void;
     acquireTaskLease?: (workspace: Pick<ExecutionWorkspace, "id" | "mode">) => Promise<{ leaseId: string; taskLease: TaskPlacement }>;
     onTaskPrepared?: (ensure: EnsureTaskWorkspace) => void;
+    mergeMetadata?: (prepared: Workspace) => Record<string, unknown>;
   },
 ) {
-  const [previous] = input.existingWorkspaceId
-    ? await db
-        .select()
-        .from(executionWorkspaces)
-        .where(
-          and(
-            eq(executionWorkspaces.id, input.existingWorkspaceId),
-            eq(executionWorkspaces.companyId, input.companyId),
-          ),
-        )
-    : [];
-  const [reservation] = input.fresh ? await db.select().from(executionWorkspaces).where(and(
-    eq(executionWorkspaces.companyId, input.companyId),
-    eq(executionWorkspaces.sourceIssueId, input.issueId!),
-    sql`${executionWorkspaces.metadata}#>>'{workspaceProviderFresh,attemptId}' = ${input.fresh.attemptId}`,
-  )).limit(1) : [];
-  const existing = input.fresh ? reservation : previous;
+  const [[previous], [reservation], [prefetchedProject]] = await Promise.all([
+    input.existingWorkspaceId
+      ? db
+          .select()
+          .from(executionWorkspaces)
+          .where(
+            and(
+              eq(executionWorkspaces.id, input.existingWorkspaceId),
+              eq(executionWorkspaces.companyId, input.companyId),
+            ),
+          )
+      : Promise.resolve([]),
+    input.fresh
+      ? db
+          .select()
+          .from(executionWorkspaces)
+          .where(
+            and(
+              eq(executionWorkspaces.companyId, input.companyId),
+              eq(executionWorkspaces.sourceIssueId, input.issueId!),
+              sql`${executionWorkspaces.metadata}#>>'{workspaceProviderFresh,attemptId}' = ${input.fresh.attemptId}`,
+            ),
+          )
+          .limit(1)
+      : Promise.resolve([]),
+    input.projectId
+      ? db
+          .select()
+          .from(projects)
+          .where(
+            and(
+              eq(projects.id, input.projectId),
+              eq(projects.companyId, input.companyId),
+            ),
+          )
+      : Promise.resolve([]),
+  ]);
+  let existing = input.fresh ? reservation : previous;
   if (input.verifyExisting && (!existing || existing.metadata?.workspaceProviderRemoved === true ||
     existing.metadata?.workspaceProviderRestoration)) return null;
   const prior = existing ?? previous;
@@ -122,17 +148,19 @@ export async function preparePluginWorkspace(
   const mode = input.fresh ? "isolated_workspace" : existing?.mode ?? input.mode,
     strategy = existing?.strategyType ?? input.strategy;
   const projectId = priorBinding?.projectId ?? input.projectId;
-  const [project] = projectId
-    ? await db
-        .select()
-        .from(projects)
-        .where(
-          and(
-            eq(projects.id, projectId),
-            eq(projects.companyId, input.companyId),
-          ),
-        )
-    : [];
+  const [project] = !projectId
+    ? []
+    : projectId === input.projectId
+      ? [prefetchedProject]
+      : await db
+          .select()
+          .from(projects)
+          .where(
+            and(
+              eq(projects.id, projectId),
+              eq(projects.companyId, input.companyId),
+            ),
+          );
   // A fresh attempt starts from the project source, so storage the provider does not own does not decide it.
   if (!input.fresh && prior && prior.providerType !== "plugin" && !priorBinding && !prior.metadata?.workspaceProviderOwner) return null;
   const owner = priorBinding?.pluginId ?? prior?.metadata?.workspaceProviderOwner ??
@@ -164,20 +192,6 @@ export async function preparePluginWorkspace(
     throw conflict(
       "An existing local workspace cannot change storage providers",
     );
-  const selectedProvider = await requireWorkspaceProviderWorker(db, workers, input.companyId, pluginId, true);
-  if (input.environment) assertProjectStorageEnvironment(selectedProvider, input.environment);
-  const declaration = selectedProvider.manifestJson.workspaceProvider!;
-  if (input.verifyExisting && declaration.workspaceVerificationVersion !== 1) return null;
-  if (input.fresh && declaration.freshWorkspaceVersion !== 1)
-    throw conflict("A fresh attempt is unavailable for this workspace storage provider. The existing workspace is retained.", { reason: "fresh_workspace_storage_unsupported" });
-  if (
-    !declaration.modes.includes(mode as "isolated_workspace") ||
-    !declaration.strategies.includes(strategy as "git_worktree")
-  ) {
-    throw conflict(
-      "The storage plugin does not support this workspace mode or strategy",
-    );
-  }
   const actor = {
     type: "agent" as const,
     source: "agent_jwt" as const,
@@ -190,27 +204,33 @@ export async function preparePluginWorkspace(
         : input.responsibleUserId,
   };
   const authorize = async (workspaceId = existing?.id) => {
-    await assertTaskWorkspaceExecutionAccess(db, actor, input.companyId, {
-      issueId: input.issueId!,
-      ...(workspaceId
-        ? { workspaceId }
-        : { projectWorkspaceId: input.projectWorkspaceId }),
-    });
-    await assertTaskWorkspaceSourceProjectAccess(
-      db,
-      actor,
-      input.companyId,
-      project.id,
-    );
-    const [run] = await db
-      .select()
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.id, input.runId),
-          eq(heartbeatRuns.companyId, input.companyId),
+    const [executionResult, projectResult, runResult] = await Promise.allSettled([
+      assertTaskWorkspaceExecutionAccess(db, actor, input.companyId, {
+        issueId: input.issueId!,
+        ...(workspaceId
+          ? { workspaceId }
+          : { projectWorkspaceId: input.projectWorkspaceId }),
+      }),
+      assertTaskWorkspaceSourceProjectAccess(
+        db,
+        actor,
+        input.companyId,
+        project.id,
+      ),
+      db
+        .select()
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.id, input.runId),
+            eq(heartbeatRuns.companyId, input.companyId),
+          ),
         ),
-      );
+    ]);
+    if (executionResult.status === "rejected") throw executionResult.reason;
+    if (projectResult.status === "rejected") throw projectResult.reason;
+    if (runResult.status === "rejected") throw runResult.reason;
+    const [run] = runResult.value;
     if (
       !run ||
       run.agentId !== input.agentId ||
@@ -219,21 +239,52 @@ export async function preparePluginWorkspace(
     )
       throw forbidden("Workspace preparation no longer has an active run");
   };
-  await authorize();
-  const [source] = await db
-    .select()
-    .from(projectWorkspaces)
-    .where(
-      and(
-        eq(
-          projectWorkspaces.id,
-          saved?.projectWorkspaceId ?? input.projectWorkspaceId,
+  const [providerResult, authorizeResult, sourceRowsResult] = await Promise.allSettled([
+    requireWorkspaceProviderWorker(db, workers, input.companyId, pluginId, true),
+    authorize(),
+    db
+      .select()
+      .from(projectWorkspaces)
+      .where(
+        and(
+          eq(
+            projectWorkspaces.id,
+            saved?.projectWorkspaceId ?? input.projectWorkspaceId,
+          ),
+          eq(projectWorkspaces.projectId, project.id),
+          eq(projectWorkspaces.companyId, input.companyId),
         ),
-        eq(projectWorkspaces.projectId, project.id),
-        eq(projectWorkspaces.companyId, input.companyId),
       ),
+  ]);
+  if (providerResult.status === "rejected") throw providerResult.reason;
+  const selectedProvider = providerResult.value;
+  if (input.environment) assertProjectStorageEnvironment(selectedProvider, input.environment);
+  if (selectedProvider.manifestJson.capabilities.includes("projects.git-credentials")) {
+    await ensureProjectGitAuthorization(db, { companyId: input.companyId, issueId: input.issueId,
+      projectId: project.id, agentId: input.agentId, runId: input.runId });
+  }
+  const declaration = selectedProvider.manifestJson.workspaceProvider!;
+  if (input.verifyExisting && declaration.workspaceVerificationVersion !== 1) return null;
+  if (input.fresh && declaration.freshWorkspaceVersion !== 1)
+    throw conflict("A fresh attempt is unavailable for this workspace storage provider. The existing workspace is retained.", { reason: "fresh_workspace_storage_unsupported" });
+  if (
+    !declaration.modes.includes(mode as "isolated_workspace") ||
+    !declaration.strategies.includes(strategy as "git_worktree")
+  ) {
+    throw conflict(
+      "The storage plugin does not support this workspace mode or strategy",
     );
+  }
+  if (authorizeResult.status === "rejected") throw authorizeResult.reason;
+  if (sourceRowsResult.status === "rejected") throw sourceRowsResult.reason;
+  const [source] = sourceRowsResult.value;
   if (!source) throw conflict("Workspace repository source is unavailable");
+  if (existing && !input.fresh && !input.verifyExisting && input.bindIssueWorkspace !== false
+    && existing.projectId === project.id && existing.projectWorkspaceId === source.id) {
+    existing = await replaceCollidingPluginWorkspaceReservation(db, existing, {
+      issueId: input.issueId, runId: input.runId, agentId: input.agentId, assertOwned: input.assertOwned,
+    });
+  }
   const sourceInput = (prior?.metadata?.workspaceProviderSource as
     | Extract<PluginWorkspaceOperation, { kind: "prepare" }>["source"]
     | undefined) ?? {
@@ -258,6 +309,7 @@ export async function preparePluginWorkspace(
     ? existing.branchName
     : (input.branchName ??
       (strategy === "git_worktree" ? `workspace-${randomUUID()}` : null));
+  const bindIssueWorkspace = input.bindIssueWorkspace !== false;
   // Reserve and bind before calling the provider. A crash must not orphan a created checkout.
   const workspace =
     existing ??
@@ -295,9 +347,29 @@ export async function preparePluginWorkspace(
           ),
         )
         .for("update");
-      if (!task || (input.fresh ? task.executionWorkspaceId !== input.fresh.previousWorkspaceId || task.workspaceBindingRevision !== input.expectedBindingRevision : Boolean(task.executionWorkspaceId)))
+      if (!task || (input.fresh
+        ? task.executionWorkspaceId !== input.fresh.previousWorkspaceId || task.workspaceBindingRevision !== input.expectedBindingRevision
+        : (bindIssueWorkspace && Boolean(task.executionWorkspaceId))))
         throw conflict("Task workspace binding changed; retry preparation");
       const id = randomUUID();
+      const branchMode = input.fresh ? "create" : input.branchMode ?? "create";
+      let resolvedBranchName = branchName;
+      if (!input.fresh && strategy === "git_worktree" && branchMode === "create" && resolvedBranchName) {
+        const [colliding] = await tx
+          .select({ id: executionWorkspaces.id })
+          .from(executionWorkspaces)
+          .where(
+            and(
+              eq(executionWorkspaces.companyId, input.companyId),
+              eq(executionWorkspaces.projectId, project.id),
+              eq(executionWorkspaces.branchName, resolvedBranchName),
+            ),
+          )
+          .limit(1);
+        if (colliding) {
+          resolvedBranchName = disambiguatePluginWorkspaceBranchName(resolvedBranchName, id);
+        }
+      }
       await notifyTerminalWorkspaceWork(tx, `workspace:${id}`);
       const [row] = await tx
         .insert(executionWorkspaces)
@@ -309,11 +381,11 @@ export async function preparePluginWorkspace(
           sourceIssueId: input.issueId,
           mode,
           strategyType: strategy,
-          name: branchName ?? source.name,
+          name: resolvedBranchName ?? source.name,
           providerType: "plugin",
           providerRef: null,
           cwd: null,
-          branchName,
+          branchName: resolvedBranchName,
           repoUrl: source.repoUrl,
           baseRef: input.baseRef ?? source.repoRef,
           status: "idle",
@@ -321,29 +393,31 @@ export async function preparePluginWorkspace(
             workspaceProviderOwner: pluginId,
             workspaceProviderReservationRunId: input.runId,
             workspaceProviderSource: sourceInput,
-            workspaceProviderBranchMode: input.fresh ? "create" : input.branchMode ?? "create",
+            workspaceProviderBranchMode: branchMode,
             ...(input.fresh ? { workspaceProviderFresh: input.fresh } : {}),
           },
         })
         .returning();
       await notifyStatusCardIssueChange(tx, task.companyId);
-      await tx
-        .update(issues)
-        .set({
-          executionWorkspaceId: id,
-          executionWorkspacePreference: "reuse_existing",
-          workspaceBindingRevision: task.workspaceBindingRevision + 1,
-          workspacePendingSelection:
-            task.workspacePendingSelection?.expectedBindingRevision ===
-            task.workspaceBindingRevision
-              ? {
-                  ...task.workspacePendingSelection,
-                  expectedBindingRevision: task.workspaceBindingRevision + 1,
-                }
-              : task.workspacePendingSelection,
-          updatedAt: new Date(),
-        })
-        .where(eq(issues.id, task.id));
+      if (bindIssueWorkspace) {
+        await tx
+          .update(issues)
+          .set({
+            executionWorkspaceId: id,
+            executionWorkspacePreference: "reuse_existing",
+            workspaceBindingRevision: task.workspaceBindingRevision + 1,
+            workspacePendingSelection:
+              task.workspacePendingSelection?.expectedBindingRevision ===
+              task.workspaceBindingRevision
+                ? {
+                    ...task.workspacePendingSelection,
+                    expectedBindingRevision: task.workspaceBindingRevision + 1,
+                  }
+                : task.workspacePendingSelection,
+            updatedAt: new Date(),
+          })
+          .where(eq(issues.id, task.id));
+      }
       return row!;
     }));
   const driverKey = input.environment?.driver === "plugin" ? input.environment.config?.driverKey : undefined;
@@ -401,6 +475,7 @@ export async function preparePluginWorkspace(
     const result = await callWorkspaceProvider(tx as unknown as Db, workers, {
       workspace,
       pluginId,
+      poolDb: db,
       runId: input.runId,
       agentId: input.agentId,
       taskLease,
@@ -437,18 +512,25 @@ export async function preparePluginWorkspace(
       return null;
     }
     (replacement?.assertOwned ?? input.assertOwned)?.();
-    await authorize();
-    const [currentProject] = await tx
-      .select()
-      .from(projects)
-      .where(eq(projects.id, project.id));
+    const [postAuthorizeResult, postProjectResult, postTaskResult] = await Promise.allSettled([
+      authorize(),
+      tx
+        .select()
+        .from(projects)
+        .where(eq(projects.id, project.id)),
+      tx
+        .select()
+        .from(issues)
+        .where(eq(issues.id, input.issueId!)),
+    ]);
+    if (postAuthorizeResult.status === "rejected") throw postAuthorizeResult.reason;
+    if (postProjectResult.status === "rejected") throw postProjectResult.reason;
+    const [currentProject] = postProjectResult.value;
     if (!currentProject || currentProject.archivedAt)
       throw conflict("Project was archived during workspace preparation");
-    const [task] = await tx
-      .select()
-      .from(issues)
-      .where(eq(issues.id, input.issueId!));
-    if (task?.executionWorkspaceId !== workspace.id)
+    if (postTaskResult.status === "rejected") throw postTaskResult.reason;
+    const [task] = postTaskResult.value;
+    if (!task || (bindIssueWorkspace && task.executionWorkspaceId !== workspace.id))
       throw conflict("Task workspace binding changed during preparation");
     if (replacementScope) {
       const [currentLease] = await tx.update(environmentLeases).set({
@@ -458,6 +540,24 @@ export async function preparePluginWorkspace(
     }
     await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
     const { workspaceProviderPreparationPlacement: _placement, ...metadata } = current.metadata ?? {};
+    const pluginMetadata: Record<string, unknown> = {
+      ...metadata,
+      workspaceProvider: result.binding,
+      workspaceProviderBaseSha: result.baseSha,
+      ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+      workspaceProviderSource: sourceInput,
+      workspaceProviderRemoved: false,
+      createdByRuntime: result.branchCreatedByRuntime,
+    };
+    const finalMetadata = input.mergeMetadata
+      ? input.mergeMetadata({
+          ...current,
+          providerRef: result.binding.workspaceRef,
+          branchName: result.branchName,
+          status: "active",
+          metadata: pluginMetadata,
+        })
+      : pluginMetadata;
     const [updated] = await tx
       .update(executionWorkspaces)
       .set({
@@ -466,15 +566,7 @@ export async function preparePluginWorkspace(
         status: "active",
         lastUsedAt: new Date(),
         updatedAt: new Date(),
-        metadata: {
-          ...metadata,
-          workspaceProvider: result.binding,
-          workspaceProviderBaseSha: result.baseSha,
-          ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
-          workspaceProviderSource: sourceInput,
-          workspaceProviderRemoved: false,
-          createdByRuntime: result.branchCreatedByRuntime,
-        },
+        metadata: finalMetadata,
       })
       .where(
         and(
@@ -688,6 +780,72 @@ const removedInspection = () => ({
   remotelyRecoverable: true,
 });
 
+function isUnsupportedWorkspaceProviderOperation(error: unknown): boolean {
+  const failure = findWorkspaceProviderFailure(error);
+  return failure?.kind === "provider" && failure.reason === "unsupported_operation";
+}
+
+function isRemovedInspection(inspection: {
+  headSha: string | null;
+  branchName: string | null;
+  hasDirtyTrackedFiles: boolean;
+  hasUntrackedFiles: boolean;
+  hasLocalOnlyData: boolean;
+}): boolean {
+  return (
+    inspection.headSha === null &&
+    inspection.branchName === null &&
+    !inspection.hasDirtyTrackedFiles &&
+    !inspection.hasUntrackedFiles &&
+    !inspection.hasLocalOnlyData
+  );
+}
+
+async function settleRemovedAfterUnsupportedRestoration(
+  db: Db,
+  workers: WorkspaceWorkers | undefined,
+  workspace: Workspace,
+  generation: number,
+): Promise<{ removed: boolean; workspace: Workspace }> {
+  const binding = readWorkspaceProviderBinding(workspace.metadata);
+  if (!binding) return { removed: false, workspace };
+  const inspection = await inspectBinding(db, workers, workspace);
+  if (!isRemovedInspection(inspection)) return { removed: false, workspace };
+  const operation = workspaceProviderOperationSchema.parse({
+    kind: "remove",
+    binding,
+    expectedHeadSha: null,
+  });
+  const operationId = createHash("sha256")
+    .update(JSON.stringify([workspace.id, generation, operation]))
+    .digest("hex");
+  const [pending] = await db.transaction(async (tx) => {
+    await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
+    return tx
+      .update(executionWorkspaces)
+      .set({
+        metadata: {
+          ...workspace.metadata,
+          workspaceProviderRemoval: { generation, operation, operationId },
+        },
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(executionWorkspaces.id, workspace.id),
+          eq(executionWorkspaces.companyId, workspace.companyId),
+          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
+          eq(executionWorkspaces.providerRef, binding.workspaceRef),
+        ),
+      )
+      .returning();
+  });
+  if (!pending)
+    throw conflict("Workspace changed before removal could be recorded");
+  const settled = await finishPendingRemoval(db, workers, pending);
+  return { removed: true, workspace: settled };
+}
+
 async function finishPendingRestoration(
   db: Db,
   workers: WorkspaceWorkers | undefined,
@@ -711,11 +869,47 @@ async function finishPendingRestoration(
     !["archived", "cleanup_failed"].includes(workspace.status)
   )
     throw conflict("Workspace restoration intent is unavailable or stale");
-  const result = await callWorkspaceProvider(db, workers, {
-    workspace,
-    operation: operation.data,
-    advanceGeneration: true,
-  });
+  let result: Awaited<ReturnType<typeof callWorkspaceProvider>>;
+  try {
+    result = await callWorkspaceProvider(db, workers, {
+      workspace,
+      operation: operation.data,
+      advanceGeneration: true,
+    });
+  } catch (error) {
+    if (!isUnsupportedWorkspaceProviderOperation(error)) throw error;
+    const [cleared] = await db.transaction(async (tx) => {
+      await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
+      return tx
+        .update(executionWorkspaces)
+        .set({
+          updatedAt: new Date(),
+          metadata: {
+            ...workspace.metadata,
+            workspaceProviderRestoration: null,
+          },
+        })
+        .where(
+          and(
+            eq(executionWorkspaces.id, workspace.id),
+            eq(executionWorkspaces.companyId, workspace.companyId),
+            eq(executionWorkspaces.status, workspace.status),
+            sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
+            sql`${executionWorkspaces.metadata}->'workspaceProviderRestoration' = ${JSON.stringify(pending)}::jsonb`,
+          ),
+        )
+        .returning();
+    });
+    if (!cleared)
+      throw conflict("Workspace changed during restoration reconciliation");
+    const settled = await settleRemovedAfterUnsupportedRestoration(
+      db,
+      workers,
+      cleared,
+      generation,
+    );
+    return settled.workspace;
+  }
   if (result.kind !== "prepared")
     throw conflict("Workspace restoration is incomplete");
   const [updated] = await db.transaction(async (tx) => {
@@ -792,8 +986,10 @@ async function finishPendingRemoval(
     return tx
       .update(executionWorkspaces)
       .set({
+        // Drop the failure detail but keep a terminal-reaper origin: reopening
+        // the task restores only workspaces whose reason says the reaper closed them.
         ...(workspace.status === "cleanup_failed"
-          ? { status: "archived", cleanupReason: null }
+          ? { status: "archived", cleanupReason: workspace.cleanupReason?.startsWith("issue_terminal") ? "issue_terminal" : null }
           : {}),
         metadata: {
           ...workspace.metadata,
@@ -946,6 +1142,9 @@ export async function restorePluginWorkspace(
   const source = workspace.metadata?.workspaceProviderSource;
   if (!binding || !source)
     throw conflict("Workspace restoration recipe is unavailable");
+  const priorRemoved = workspace.metadata?.workspaceProviderRemoved === true;
+  const generation =
+    (workspace.metadata?.lifecycleGeneration as number | undefined) ?? 0;
   const operation = workspaceProviderOperationSchema.parse({
     kind: "prepare",
     source,
@@ -957,6 +1156,10 @@ export async function restorePluginWorkspace(
     existing: binding,
     ...(workspace.metadata?.workspaceProviderFresh ? { fresh: workspace.metadata.workspaceProviderFresh as PluginFreshWorkspace } : {}),
   });
+  const pendingRestoration = {
+    generation: generation + 1,
+    operation,
+  };
   const [pending] = await db.transaction(async (tx) => {
     await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
     return tx
@@ -965,11 +1168,7 @@ export async function restorePluginWorkspace(
         metadata: {
           ...workspace.metadata,
           workspaceProviderRemoved: false,
-          workspaceProviderRestoration: {
-            generation:
-              ((workspace.metadata?.lifecycleGeneration as number) ?? 0) + 1,
-            operation,
-          },
+          workspaceProviderRestoration: pendingRestoration,
         },
         updatedAt: new Date(),
       })
@@ -977,7 +1176,7 @@ export async function restorePluginWorkspace(
         and(
           eq(executionWorkspaces.id, workspace.id),
           eq(executionWorkspaces.companyId, workspace.companyId),
-          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${workspace.metadata?.lifecycleGeneration ?? 0}`,
+          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
         ),
       )
       .returning();
@@ -985,19 +1184,60 @@ export async function restorePluginWorkspace(
   if (!pending)
     throw conflict("Workspace changed before restoration could be recorded");
   workspace = pending;
-  const result = await callWorkspaceProvider(db, workers, {
-    workspace,
-    operation,
-    advanceGeneration: true,
-  });
+  let result: Awaited<ReturnType<typeof callWorkspaceProvider>>;
+  try {
+    result = await callWorkspaceProvider(db, workers, {
+      workspace,
+      operation,
+      advanceGeneration: true,
+    });
+  } catch (error) {
+    if (!isUnsupportedWorkspaceProviderOperation(error)) throw error;
+    const [rolledBack] = await db.transaction(async (tx) => {
+      await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
+      return tx
+        .update(executionWorkspaces)
+        .set({
+          metadata: {
+            ...workspace.metadata,
+            workspaceProviderRemoved: priorRemoved,
+            workspaceProviderRestoration: null,
+          },
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(executionWorkspaces.id, workspace.id),
+            eq(executionWorkspaces.companyId, workspace.companyId),
+            sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
+            sql`${executionWorkspaces.metadata}->'workspaceProviderRestoration' = ${JSON.stringify(pendingRestoration)}::jsonb`,
+          ),
+        )
+        .returning();
+    });
+    if (!rolledBack)
+      throw conflict("Workspace changed during restoration rollback");
+    if (priorRemoved) return { kind: "detached" as const };
+    const settled = await settleRemovedAfterUnsupportedRestoration(
+      db,
+      workers,
+      rolledBack,
+      generation,
+    );
+    if (settled.removed) return { kind: "detached" as const };
+    return { kind: "deferred" as const, metadata: settled.workspace.metadata ?? {} };
+  }
   if (result.kind !== "prepared")
     throw conflict("Workspace restoration is incomplete");
   return {
-    ...workspace.metadata,
-    workspaceProvider: result.binding,
-    workspaceProviderRemoved: false,
-    workspaceProviderRestoration: null,
-    workspaceProviderBaseSha: result.baseSha,
-    ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+    kind: "restored" as const,
+    metadata: {
+      ...workspace.metadata,
+      workspaceProvider: result.binding,
+      workspaceProviderRemoved: false,
+      workspaceProviderRestoration: null,
+      workspaceProviderBaseSha: result.baseSha,
+      ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+    },
   };
 }

@@ -62,7 +62,8 @@ class SharedArtifactCapture {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const waits: Promise<unknown>[] = [this.changed.promise, stopped];
     const hedgeInMs = this.state.lastStartedAtMs + hedgeAfterMs - Date.now();
-    if (!options.afterSavedMiss && this.state.running < MAX_CONCURRENT_CAPTURES && hedgeInMs > 0) {
+    if (!options.afterSavedMiss && this.state.running < MAX_CONCURRENT_CAPTURES) {
+      if (hedgeInMs <= 0) return;
       waits.push(new Promise<void>(resolve => { timer = setTimeout(resolve, hedgeInMs); }));
     }
     try {

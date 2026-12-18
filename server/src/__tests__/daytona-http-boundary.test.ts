@@ -107,4 +107,53 @@ describe("Daytona production HTTP boundary", () => {
     expect(p.calls.filter(url => url === "/api/sandbox")).toHaveLength(phase === "identity" ? 0 : 1);
     expect(p.errors).toEqual([]);
   });
+
+  it("preserves signed storage transfer grants in live native REST responses while stripping connector credentials and untrusted bearer grants", async () => {
+    const uploadToken = "notion_file_upload_grant_0123456789abcdef";
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const expiringJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "bucket/file.bin", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+      "signed_payload_signature_value_012345",
+    ].join(".");
+    const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/bucket/file.bin?token=${expiringJwt}&download=1`;
+    const policy = Buffer.from(JSON.stringify({
+      expiration: "2026-12-05T00:00:00Z",
+      conditions: [],
+    })).toString("base64");
+    const presignedPost = {
+      url: "https://uploads-example.s3.us-east-1.amazonaws.com/",
+      fields: {
+        "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+        "X-Amz-Credential": "ASIAEXAMPLEKEYID0001/20261204/us-east-1/s3/aws4_request",
+        "X-Amz-Date": "20261204T220000Z",
+        "X-Amz-Security-Token": "IQoJb3JpZ2luEXAMPLESESSION/token+value=",
+        Policy: policy,
+        "X-Amz-Signature": "0123456789abcdef".repeat(4),
+      },
+    };
+    const p = await provider((_req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+        upload_headers: { authorization: `Bearer ${uploadToken}` },
+        presignedPost,
+        supabaseUrl,
+        leakedConnector: `Bearer ${credential}`,
+      }));
+    });
+    const result = await p.call("daytona_api_get_organization_audit_logs", {
+      path: { organizationId },
+    }) as {
+      upload_headers: { authorization: string };
+      presignedPost: typeof presignedPost;
+      supabaseUrl: string;
+      leakedConnector: string;
+    };
+    expect(result.upload_headers.authorization).not.toContain(uploadToken);
+    expect(result.presignedPost).toEqual(presignedPost);
+    expect(result.supabaseUrl).toBe(supabaseUrl);
+    expect(result.leakedConnector).not.toContain(credential);
+    expect(p.errors).toEqual([]);
+  });
 });

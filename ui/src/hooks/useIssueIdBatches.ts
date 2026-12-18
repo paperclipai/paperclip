@@ -54,7 +54,13 @@ export function seedIssueIdBatch<T>(
   return true;
 }
 
-export function useIssueIdBatches<T>(key: readonly unknown[], ids: string[], fetchBatch: (ids: string[]) => Promise<T[]>, enabled: boolean) {
+export function useIssueIdBatches<T>(
+  key: readonly unknown[],
+  ids: string[],
+  fetchBatch: (ids: string[]) => Promise<T[]>,
+  enabled: boolean,
+  options?: { staleTime?: number },
+) {
   const client = useQueryClient();
   const serializedKey = JSON.stringify(key);
   const base = useMemo(() => JSON.parse(serializedKey) as unknown[], [serializedKey]);
@@ -69,7 +75,10 @@ export function useIssueIdBatches<T>(key: readonly unknown[], ids: string[], fet
     client.setQueryData<string[][]>([...base, "batch-ids"], current => appendIssueIdBatches(current, JSON.parse(missingKey) as string[]));
   }, [client, base, missingKey, enabled]);
   const queries = useQueries({ queries: batches.map(batch => ({
-    queryKey: [...base, "batch", batch], queryFn: () => fetchBatch(batch), enabled,
+    queryKey: [...base, "batch", batch],
+    queryFn: () => fetchBatch(batch),
+    enabled,
+    ...(options?.staleTime !== undefined ? { staleTime: options.staleTime } : {}),
   })) });
   return {
     data: queries.flatMap(query => query.data ?? []),

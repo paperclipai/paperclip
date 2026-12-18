@@ -1,4 +1,8 @@
 import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT } from "../progress-reasons.js";
+import {
+  classifyOutboundChatMessageKind,
+  emitChatChannelMessageAfterCommit,
+} from "../telemetry.js";
 import { slackAnswerNeedsFreshReply, enqueueSlackProgressCompletion } from "../slack/public-progress.js";
 import { notifyChatNativeProgress } from "../../chat-native-progress-notifications.js";
 import type { ChatPublicationPreparationWait } from "./preparation.js";
@@ -53,6 +57,7 @@ import {
   chatMessageLinks,
   chatPublications,
   chatTeamsFileTransfers,
+  issueComments,
   issueThreadInteractions,
 } from "@paperclipai/db";
 import type {
@@ -1026,6 +1031,56 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                       ),
                     );
                 }
+                const isControlPublication =
+                  publication.idempotencyKey.startsWith("control:");
+                const isInboundWakeNotice = Boolean(
+                  parseInboundWakePublicationKey(publication.idempotencyKey),
+                );
+                const authoredComment =
+                  !isControlPublication && !isInboundWakeNotice && publication.commentId
+                    ? await tx
+                        .select({
+                          authorType: issueComments.authorType,
+                          authorUserId: issueComments.authorUserId,
+                        })
+                        .from(issueComments)
+                        .where(
+                          and(
+                            eq(issueComments.companyId, publication.companyId),
+                            eq(issueComments.id, publication.commentId),
+                          ),
+                        )
+                        .limit(1)
+                        .then((rows) => rows[0] ?? null)
+                    : null;
+                const outboundActorKind =
+                  isControlPublication || isInboundWakeNotice
+                    ? "system"
+                    : authoredComment?.authorType === "user"
+                      ? "linked_user"
+                      : authoredComment?.authorType === "system"
+                        ? "system"
+                        : "agent";
+                const outboundActorUserId =
+                  authoredComment?.authorType === "user"
+                    ? authoredComment.authorUserId
+                    : authorizationClaim.endpoint.sponsorUserId;
+                emitChatChannelMessageAfterCommit({
+                  endpoint: authorizationClaim.endpoint,
+                  direction: "outbound",
+                  messageKind: classifyOutboundChatMessageKind({
+                    provider: authorizationClaim.endpoint.provider,
+                    idempotencyKey: publication.idempotencyKey,
+                    payload,
+                  }),
+                  conversationId: publication.conversationId,
+                  issueId: publication.issueId,
+                  actorKind: outboundActorKind,
+                  actorUserId: outboundActorUserId,
+                  hasAttachments: Boolean(payload.attachmentIds && payload.attachmentIds.length > 0),
+                  isTest: authorizationClaim.endpoint.status === "verifying",
+                  isEdit: Boolean(replaceProviderMessageId),
+                });
                 if (authorizationActionId) {
                   const processedAuthorization = await tx
                     .update(chatActions)

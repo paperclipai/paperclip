@@ -87,6 +87,13 @@ function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput):
 }
 
 let sender: OnboardingTelemetrySender = defaultSendOnboardingTelemetry;
+let lastOccurredAtMs = 0;
+
+function nextMonotonicOccurredAt(): string {
+  const nextMs = Math.max(Date.now(), lastOccurredAtMs + 1);
+  lastOccurredAtMs = nextMs;
+  return new Date(nextMs).toISOString();
+}
 
 export function setOnboardingTelemetrySenderForTest(next: OnboardingTelemetrySender): void {
   sender = next;
@@ -94,10 +101,14 @@ export function setOnboardingTelemetrySenderForTest(next: OnboardingTelemetrySen
 
 export function resetOnboardingTelemetryForTest(): void {
   sender = defaultSendOnboardingTelemetry;
+  lastOccurredAtMs = 0;
 }
 
 function sendEvent(payload: OnboardingTelemetryEventInput): void {
-  sender(payload);
+  sender({
+    ...payload,
+    occurredAt: payload.occurredAt ?? nextMonotonicOccurredAt(),
+  });
 }
 
 function normalizeSlug(value?: string | null): string | undefined {

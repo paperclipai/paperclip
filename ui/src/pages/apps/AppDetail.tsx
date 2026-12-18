@@ -59,6 +59,7 @@ import {
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
 import { APP_TABS, appTabHref, isAppTabKey, type AppTabKey } from "./app-tabs";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 import { ConnectionProvenanceChip } from "./ConnectionProvenanceChip";
 import { IdentitiesSection } from "./app-detail/IdentitiesSection";
 import { PermissionsPanel } from "./app-detail/PermissionsPanel";
@@ -66,7 +67,7 @@ import { AgentConnectionAccess } from "./app-detail/AgentConnectionAccess";
 import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
-import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
+import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
 import { actionPermissionMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
@@ -144,7 +145,13 @@ export { connectionAddress, connectionTransportLabel };
 
 export function AppDetail(props: { renderActions?: (connection: ToolConnection) => ReactNode; renderAgentSettings?: (connection: ToolConnection) => ReactNode; renderConnectionSettings?: (connection: ToolConnection) => ReactNode; onReconnect?: (connection: ToolConnection) => void } = {}) {
   const { connectionId = "" } = useParams<{ connectionId: string }>();
-  const connection = useQuery({ queryKey: queryKeys.tools.connection(connectionId), queryFn: ({ signal }) => toolsApi.getConnection(connectionId, { signal, fresh: true }), enabled: !!connectionId });
+  const connection = useQuery({
+    queryKey: queryKeys.tools.connection(connectionId),
+    queryFn: ({ signal }) => toolsApi.getConnection(connectionId, { signal, fresh: true }),
+    enabled: !!connectionId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
   const view = useQueryView(connection);
   if (connection.isPending || view.kind === "reconnecting") return <p role="status">Loading connection…</p>;
   if (view.kind === "error" && view.errorKind === "not_found") return <AppNotFound />;
@@ -179,46 +186,64 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     queryKey: queryKeys.tools.connection(connectionId),
     queryFn: ({ signal }) => toolsApi.getConnection(connectionId, { signal, fresh: true }),
     enabled: !!connectionId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const applicationsQuery = useQuery({
     queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listApplications(selectedCompanyId!),
     enabled: !!selectedCompanyId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const installsQuery = useQuery({
     queryKey: queryKeys.tools.connectionInstalls(connectionId),
     queryFn: ({ signal }) => toolsApi.getConnectionInstalls(connectionId, { signal, fresh: true }),
     enabled: !!connectionId && activeTab === "permissions",
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const galleryQuery = useQuery({
     queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listGallery(selectedCompanyId!),
     enabled: !!selectedCompanyId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const catalogQuery = useQuery({
     queryKey: queryKeys.tools.catalog(connectionId),
     queryFn: () => toolsApi.listCatalog(connectionId),
     enabled: !!connectionId && needsCatalog,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const profilesQuery = useQuery({
     queryKey: queryKeys.tools.connectionProfileConfiguration(selectedCompanyId ?? "__none__", connectionId),
     queryFn: ({ signal }) => toolsApi.listConnectionProfileConfiguration(connectionId, { signal, fresh: true }),
     enabled: !!selectedCompanyId && !!connectionId && (activeTab === "review" || activeTab === "permissions"),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const policiesQuery = useQuery({
     queryKey: queryKeys.tools.policies(selectedCompanyId ?? "__none__"),
     queryFn: ({ signal }) => toolsApi.listPolicies(selectedCompanyId!, { signal, fresh: true }),
     enabled: !!selectedCompanyId && (activeTab === "review" || activeTab === "permissions"),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId && activeTab === "permissions",
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const userDirectoryQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId ?? "__none__"),
     queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
     enabled: !!selectedCompanyId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   // Identity grants drive reconnect authorization on every tab as well as the
   // Permissions controls. A personal reconnect belongs to one fixed user, so
@@ -228,6 +253,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     queryFn: ({ signal }) => toolsApi.listConnectionGrants(connectionId, { signal }),
     retry: retryTransientOnly(1),
     enabled: !!connectionId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const connectionView = useQueryView(connectionQuery);
   const installsView = useQueryView(installsQuery);
@@ -314,7 +341,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     ? connectionDisplayNameForOwner(connection, baseAppName, owner)
     : "App";
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
-  const pluginHref = logoEntry ? `/apps/plugin/${encodeURIComponent(appDefinitionSlug(logoEntry))}` : null;
+  const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
 
   useEffect(() => {
@@ -378,7 +405,14 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     () => installStateFrom(installsQuery.data?.installs ?? connection?.installs),
     [connection?.installs, installsQuery.data?.installs],
   );
-  const savedAccess = useMemo(() => accessFrom(connection?.connectionPurpose === "ai" ? undefined : profile, install), [connection?.connectionPurpose, profile, install]);
+  const savedAccess = useMemo(
+    () => accessFrom(
+      connection?.connectionPurpose === "ai" ? undefined : profile,
+      install,
+      { requiresInstall: connectionRequiresInstall(connection, install) },
+    ),
+    [connection, profile, install],
+  );
   const enabledIds = permissionDraft?.enabled ?? savedEnabledIds;
   const askFirstIds = permissionDraft?.askFirst ?? savedAskFirstIds;
   const access = permissionDraft?.access ?? savedAccess;
@@ -1008,7 +1042,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
           else setRenaming(false);
         }}
       />
-      <ConnectionTabs connectionId={connectionId} active={activeTab} />
+      <ConnectionTabs connectionId={connectionId} reviewConnectionId={connection.id} active={activeTab} />
       </div>
       <div className={cn("flex flex-col gap-8", ANALYTICS_MASK_CLASS)}>
 
@@ -1392,13 +1426,23 @@ export function ConnectionBackLink({ label, href }: { label: string; href: strin
 }
 
 /** Permissions and Review for one connection, with how many requests and new actions are waiting. */
-function ConnectionTabs({ connectionId, active }: { connectionId: string; active: AppTabKey }) {
+function ConnectionTabs({
+  connectionId,
+  reviewConnectionId,
+  active,
+}: {
+  connectionId: string;
+  reviewConnectionId: string;
+  active: AppTabKey;
+}) {
   const { selectedCompanyId } = useCompany();
   const counts = useQuery({
-    queryKey: queryKeys.apps.connectionReviewCounts(selectedCompanyId ?? "__none__", connectionId),
-    queryFn: () => toolsApi.getConnectionReviewCounts(connectionId),
-    enabled: !!selectedCompanyId && !!connectionId,
+    queryKey: queryKeys.apps.connectionReviewCounts(selectedCompanyId ?? "__none__", reviewConnectionId),
+    queryFn: () => toolsApi.getConnectionReviewCounts(reviewConnectionId),
+    enabled: !!selectedCompanyId && !!reviewConnectionId,
     refetchInterval: 30_000,
+    staleTime: 15_000,
+    refetchOnWindowFocus: false,
   });
   const waiting = (counts.data?.pendingActionRequestCount ?? 0) + ((counts.data?.quarantinedCatalogEntryCount ?? 0) > 0 ? 1 : 0);
   return (

@@ -29,6 +29,7 @@ import type { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-runtime/native-safe-replacement.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { RemoteWorkspaceRestoreError } from "./remote-workspace-transport.js";
+import { configureWorkspaceSnapshotArchiveCacheForTests } from "./remote-workspace-snapshot-storage.js";
 import { readRemoteRunnerState } from "./native-runtime/native-session-executor.js";
 import { notFound } from "../errors.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -1082,14 +1083,17 @@ require('node:module').syncBuiltinESMExports();`);
       await db.update(executionWorkspaces).set({ metadata: { ...current.metadata, remoteWorkspace: { ...authority, location: null } } })
         .where(eq(executionWorkspaces.id, reserved.id));
       const files = workspaceFileResourceService(db, undefined, { remoteFiles: createRemoteWorkspaceFiles(db, { loadSavedWorkspace }) });
+      const remainingExtractionScratch = async () =>
+        (await fs.readdir(savedTemp)).filter(entry => !entry.startsWith("pc-workspace-snapshot-cache-"));
       expect(await files.readContent(ids.issue, { workspace: "execution", path: "locked/report.txt" }))
         .toMatchObject({ content: { data: "saved read-only result\n" }, resource: { source: { kind: "saved" } } });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       expect(await files.list(ids.issue, { workspace: "execution", mode: "all" })).toMatchObject({ state: "available" });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       await expect(files.readContent(ids.issue, { workspace: "execution", path: "missing.txt" })).rejects.toMatchObject({ status: 404 });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
     } finally {
+      await configureWorkspaceSnapshotArchiveCacheForTests(storage, { clear: true });
       if (extraction) {
         await fs.chmod(path.join(extraction.root, "locked"), 0o700).catch(() => undefined);
         await fs.rm(path.dirname(extraction.root), { recursive: true, force: true });
@@ -1352,6 +1356,103 @@ require('node:module').syncBuiltinESMExports();`);
     const operations = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, ids.run),
       eq(workspaceOperations.phase, "remote_workspace_snapshot")));
     expect(operations.at(-1)).toMatchObject({ status: "succeeded" });
+  }, 60_000);
+
+  it("proactively retires a reusable sandbox after final save when read-only fallback or low free space occurs, and keeps it reusable on checkpoint or failed saves", async () => {
+    // 1. Final save via read-only fallback retires the reusable lease with sandbox_disk_full.
+    const reservedFallback = await reserve({ kind: "empty" }), remoteFallback = await target("reusable-fallback");
+    const reusableMeta = { reusableSandboxLease: { companyId: ids.company, environmentId: ids.environment } };
+    await db.update(environmentLeases)
+      .set({ leasePolicy: "reuse_by_environment", metadata: reusableMeta })
+      .where(eq(environmentLeases.id, ids.lease));
+    const reusableLease = await lease();
+    const preparedFallback = await prepareRemoteWorkspace({ db, storage, workspace: reservedFallback, runId: ids.run, lease: reusableLease, target: remoteFallback });
+    await fs.writeFile(path.join(preparedFallback.remoteRoot, "saved.txt"), "fallback saved work\n");
+
+    const executeFallback = remoteFallback.runner!.execute.bind(remoteFallback.runner);
+    vi.spyOn(remoteFallback.runner!, "execute").mockImplementation(input => {
+      if (input.args?.some(arg => arg.endsWith("/archive.cjs"))) {
+        return Promise.resolve({ exitCode: 1, stdout: "", stderr: "remote_workspace_sandbox_disk_full: the sandbox disk is full; free space in the sandbox before saving the workspace",
+          timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() });
+      }
+      return executeFallback(input);
+    });
+    const syncOutFallback = remoteFallback.runner!.syncOut!;
+    remoteFallback.runner!.syncOut = async (operations, options) => {
+      if (!operations.some(operation => operation.files.some(file => file.kind === "directory"))) return syncOutFallback(operations, options);
+      for (const operation of operations) for (const mapping of operation.files) {
+        await fs.cp(mapping.sourcePath, mapping.targetPath, { recursive: true, verbatimSymlinks: true,
+          filter: source => !(mapping.exclude ?? []).some(excluded => {
+            const relative = path.relative(mapping.sourcePath, source).split(path.sep).join("/");
+            return relative === excluded || relative.startsWith(`${excluded}/`);
+          }) });
+      }
+      return { operations: [] };
+    };
+
+    // Non-final checkpoint save must NOT retire the reusable lease.
+    await saveRemoteWorkspace({ db, storage, workspace: preparedFallback.workspace, runId: ids.run,
+      lease: reusableLease, target: remoteFallback, boundary: "checkpoint", assertOwned: async () => undefined });
+    const [afterCheckpoint] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, ids.lease));
+    expect(afterCheckpoint!.metadata).toHaveProperty("reusableSandboxLease");
+    expect(afterCheckpoint!.metadata).not.toHaveProperty("reusableSandboxLeaseSuperseded");
+
+    // Final save via read-only fallback DOES retire the reusable lease.
+    await saveRemoteWorkspace({ db, storage, workspace: await workspace(reservedFallback.id), runId: ids.run,
+      lease: reusableLease, target: remoteFallback, boundary: "final", assertOwned: async () => undefined });
+    const [afterFallbackFinal] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, ids.lease));
+    expect(afterFallbackFinal!.metadata).not.toHaveProperty("reusableSandboxLease");
+    expect(afterFallbackFinal!.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+      reason: "sandbox_disk_full",
+      supersededByRunId: ids.run,
+    });
+
+    // 2. Final save with low reported free space (< 2 GiB) retires the reusable lease with sandbox_low_space,
+    //    while a failed save leaves the lease untouched.
+    const lowRun = randomUUID(), lowLeaseId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: lowRun, companyId: ids.company, agentId: ids.agent, nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+    const [lowLeaseRow] = await db.insert(environmentLeases).values({
+      id: lowLeaseId, companyId: ids.company, environmentId: ids.environment, heartbeatRunId: lowRun,
+      issueId: ids.issue, provider: "daytona", providerLeaseId: `allocation-${lowLeaseId}`,
+      leasePolicy: "reuse_by_environment", status: "active", metadata: reusableMeta,
+    }).returning();
+    const lowLease = lowLeaseRow as EnvironmentLease;
+    const reservedLow = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: lowRun,
+      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null, source: { kind: "empty" } });
+    const remoteLow = await target("reusable-low-space");
+    const preparedLow = await prepareRemoteWorkspace({ db, storage, workspace: reservedLow, runId: lowRun, lease: lowLease, target: remoteLow });
+    await fs.writeFile(path.join(preparedLow.remoteRoot, "notes.txt"), "low space work\n");
+
+    const executeLow = remoteLow.runner!.execute.bind(remoteLow.runner);
+    let failCaptureOnce = true;
+    vi.spyOn(remoteLow.runner!, "execute").mockImplementation(async input => {
+      if (input.args?.some(arg => arg.endsWith("/archive.cjs")) && input.args?.[1]?.includes("readPair")) {
+        if (failCaptureOnce) {
+          failCaptureOnce = false;
+          return { exitCode: 1, stdout: "", stderr: "remote_workspace_capture_failed: stage=archive exit=1",
+            timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+        }
+        const real = await executeLow(input);
+        const parsed = JSON.parse(real.stdout) as Record<string, unknown>;
+        return { ...real, stdout: JSON.stringify({ ...parsed, availableBytes: 512 * 1024 * 1024 }) };
+      }
+      return executeLow(input);
+    });
+
+    await expect(saveRemoteWorkspace({ db, storage, workspace: preparedLow.workspace, runId: lowRun,
+      lease: lowLease, target: remoteLow, boundary: "final", assertOwned: async () => undefined })).rejects.toThrow();
+    const [afterFailedSave] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lowLeaseId));
+    expect(afterFailedSave!.metadata).toHaveProperty("reusableSandboxLease");
+    expect(afterFailedSave!.metadata).not.toHaveProperty("reusableSandboxLeaseSuperseded");
+
+    await saveRemoteWorkspace({ db, storage, workspace: await workspace(reservedLow.id), runId: lowRun,
+      lease: lowLease, target: remoteLow, boundary: "final", assertOwned: async () => undefined });
+    const [afterLowFinal] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lowLeaseId));
+    expect(afterLowFinal!.metadata).not.toHaveProperty("reusableSandboxLease");
+    expect(afterLowFinal!.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+      reason: "sandbox_low_space",
+      supersededByRunId: lowRun,
+    });
   }, 60_000);
 
   it("rejects a transfer that changed the archive's bytes without storing it, and saves on retry", async () => {

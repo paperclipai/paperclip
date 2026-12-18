@@ -29,6 +29,7 @@ import { heartbeatService } from "../services/heartbeat.ts";
 import { runningProcesses } from "../adapters/index.ts";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { issueService } from "../services/issues.js";
 import { routineService } from "../services/routines.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
@@ -484,6 +485,45 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       expect(mockAdapterExecute).toHaveBeenCalledTimes(runs.length);
     },
   );
+
+  it("runs an assignment wake under the user who assigned an unassigned task to an agent", async () => {
+    const { companyId, agentId } = await seedCompany();
+    const creatorUserId = `creator-${randomUUID()}`;
+    const assignerUserId = `assigner-${randomUUID()}`;
+    await db.insert(authUsers).values([creatorUserId, assignerUserId].map(id => ({
+      id, name: "Fixture user", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date(),
+    })));
+    await db.insert(companyMemberships).values([creatorUserId, assignerUserId].map(principalId => ({
+      companyId, principalType: "user" as const, principalId, status: "active", membershipRole: "member",
+    })));
+
+    const issuesSvc = issueService(db);
+    const created = await issuesSvc.create(companyId, {
+      title: "Filed unassigned by teammate",
+      status: "todo",
+      createdByUserId: creatorUserId,
+    });
+    expect(created.responsibleUserId).toBe(creatorUserId);
+
+    const assigned = await issuesSvc.update(created.id, {
+      assigneeAgentId: agentId,
+      actorUserId: assignerUserId,
+    });
+    expect(assigned?.responsibleUserId).toBe(assignerUserId);
+
+    const run = await heartbeat.wakeup(agentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId: created.id, mutation: "update" },
+      requestedByActorType: "user",
+      requestedByActorId: assignerUserId,
+      contextSnapshot: { issueId: created.id, source: "issue.update" },
+    });
+    expect(run).not.toBeNull();
+    const completed = await waitForRun(db, run!.id);
+    expect(completed).toMatchObject({ status: "succeeded", responsibleUserId: assignerUserId });
+  });
 
   it("uses the triggering user for manual UI/API runs", async () => {
     const { agentId } = await seedCompany();
