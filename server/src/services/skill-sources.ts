@@ -1,3 +1,4 @@
+import { repositorySkillWrapper } from "./skill-repository-package.js";
 import { skillPackageManifest } from "./skill-package-files.js";
 import { skillPackageStorageEnabled, skillPackageStore } from "./skill-package-store.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from './delivery-work-notifications.js';
@@ -19,7 +20,7 @@ import { skillAccessService } from './skill-access.js';
 import { skillSnapshotHash } from './skill-snapshot.js';
 import { retryDeadlockVictim } from './transient-lock-contention.js';
 
-type PreparedPackages = Map<string, { id: string; restore: SkillPackageRestoreRecipe }>;
+type PreparedPackages = Map<string, { id: string; restore: SkillPackageRestoreRecipe; wrapper?: string }>;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type SourceRow = typeof sources.$inferSelect;
 export type SkillSourceContext = {
@@ -72,7 +73,10 @@ export function skillSourceService(db: Db) {
     if (scan.packageMode === 'repository') {
       if (scan.repositoryPackage?.error || !scan.repositoryFiles?.length) throw unprocessable(scan.repositoryPackage?.error ?? 'Repository package has no files.');
       const saved = await prepare(scan.repositoryFiles, null);
-      for (const candidate of candidates) prepared.set(candidate.path, saved);
+      const originals = new Map(scan.repositoryFiles.map(file => [file.path, file]));
+      for (const { path } of candidates) {
+        prepared.set(path, { ...saved, wrapper: repositorySkillWrapper(path, originals.get(path)) });
+      }
     } else {
       for (const candidate of candidates) prepared.set(candidate.path, await prepare(candidate.files, candidate.path));
     }
@@ -208,7 +212,7 @@ export function skillSourceService(db: Db) {
             packageSnapshotId: prepared.get(candidate.path)?.id,
             packageFileMap: repositorySnapshotId && prepared.has(candidate.path) ? candidate.files.map(file => ({ path: file.path, kind: file.kind,
               sourcePath: file.path === 'SKILL.md' ? candidate.path : path.posix.join(path.posix.dirname(candidate.path), file.path) })) : null,
-            ...(repositorySnapshotId ? { repositorySnapshotId, repositorySkillPath: candidate.path } : {}),
+            ...(repositorySnapshotId ? { repositorySnapshotId, repositorySkillPath: candidate.path, repositoryWrapper: prepared.get(candidate.path)?.wrapper } : {}),
           });
           installed.currentVersionId = version.id;
           (current ? updated : imported).push(installed);

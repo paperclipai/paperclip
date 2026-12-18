@@ -1,3 +1,4 @@
+import { skillPackageRuntime } from "../services/skill-package-runtime.js";
 import { skillPackageWork } from "../services/skill-package-work.js";
 import * as packageCache from "../services/skill-package-cache.js";
 import * as recovery from "../services/skill-package-recovery.js";
@@ -85,13 +86,13 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     await db.insert(companies).values({ id, name: "Package test", issuePrefix: `P${id.slice(0, 6)}` });
     return id;
   }
-  async function fixture(recoverable = false) {
+  async function fixture(recoverable = false, contents = files) {
     const companyId = await company();
     vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
     const store = skillPackageStore(db, storage);
     const recipe = recoverable ? { version: 1 as const, sourceId: randomUUID(), repositoryId: "123", repositoryUrl: "https://github.com/acme/skills",
-      commitSha: "a".repeat(40), skillPath: null, manifest: skillPackageManifest(files) } : undefined;
-    const id = await store.prepare(companyId, files, false, undefined, recipe);
+      commitSha: "a".repeat(40), skillPath: null, manifest: skillPackageManifest(contents) } : undefined;
+    const id = await store.prepare(companyId, contents, false, undefined, recipe);
     const skills: { skill: CompanySkill; version: typeof companySkillVersions.$inferSelect }[] = [];
     for (const name of ["one", "two"]) {
       const [skill] = await db.insert(companySkills).values({ companyId, key: `company/${companyId}/${name}`, slug: name,
@@ -295,6 +296,77 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const [saved] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, version!.id));
     expect(saved!.migrationAt).toBeNull();
     expect(await skillPackageStore(db, storage).versionFiles(saved!)).toEqual(projected);
+  });
+
+  it("backfills distinct entrypoints from one pinned archive without changing the installed files", async () => {
+    const contents = [...files, { path: "skills/one/agents/openai.yaml", kind: "other" as const,
+      content: "interface: {}\n", executable: true }];
+    const { companyId, id, skills, store } = await fixture(false, contents);
+    const runtime = skillPackageRuntime(db);
+    const maintenance = skillPackageMaintenance(db, storage);
+    const existing = await Promise.all(skills.map(({ version }) => runtime.prepare(version)));
+    expect((await maintenance.migrateVersions({ companyId, apply: true })).migrated).toBe(2);
+    expect((await maintenance.migrateVersions({ companyId, apply: true })).inspected).toBe(0);
+    for (const [index, { version }] of skills.entries()) {
+      const current = (await store.version(companyId, version.companySkillId, version.id))!;
+      expect(current).toMatchObject({ ...version, repositoryWrapper: expect.stringContaining(version.repositorySkillPath!) });
+      const prepared = await runtime.prepare(current);
+      expect(prepared.files).toEqual(existing[index]!.files);
+      const directory = await fs.mkdtemp(path.join(home, "installed-"));
+      await prepared.populate(directory);
+      expect(await verifySkillPackageDirectory(directory, existing[index]!.files)).toBe(true);
+      expect(current.packageSnapshotId).toBe(id);
+      const expected = repositorySkillProjection(contents, version.repositorySkillPath!);
+      expect(await verifySkillPackageDirectory(directory, skillPackageManifest(expected).files)).toBe(true);
+    }
+    // The shared archive can be installed in a fresh home without ever
+    // materializing its original tree in the package cache.
+    process.env.PAPERCLIP_HOME = await fs.mkdtemp(path.join(home, "cold-"));
+    try {
+      const versions = await Promise.all(skills.map(({ version }) => store.version(companyId, version.companySkillId, version.id)));
+      const reads = vi.spyOn(storage, "getObject");
+      const installs = await withSkillPackageReadScope(db, () => Promise.all(versions.map(async saved => {
+        const install = await runtime.prepare(saved!);
+        const root = await fs.mkdtemp(path.join(home, "runtime-"));
+        await install.populate(root);
+        expect(await verifySkillPackageDirectory(root, install.files)).toBe(true);
+        return fs.readFile(path.join(root, "SKILL.md"), "utf8");
+      })));
+      expect(installs[0]).not.toEqual(installs[1]);
+      expect(reads.mock.calls.filter(([, key]) => key.endsWith("files.tar.gz"))).toHaveLength(1);
+      await expect(fs.stat(skillPackagePaths(companyId, id).directory)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { process.env.PAPERCLIP_HOME = home; }
+  });
+
+  it("does not clear a missing version as migrated or substitute the current head", async () => {
+    const { companyId, skills } = await fixture();
+    const [lost] = await db.insert(companySkillVersions).values({
+      companyId, companySkillId: skills[0]!.version.companySkillId, revisionNumber: 2, fileInventory: [],
+    }).returning();
+    await expect(skillPackageMaintenance(db, storage).migrateVersions({ id: lost!.id, apply: true, clearLegacy: true }))
+      .rejects.toThrow(/missing.*content/i);
+    expect(await skillPackageStore(db, storage).version(companyId, lost!.companySkillId, lost!.id)).toMatchObject({
+      migrationAt: lost!.migrationAt, packageSnapshotId: null,
+    });
+  });
+
+  it("retries interrupted release conversion without replacing the pinned inventory", async () => {
+    const { companyId, skills, store } = await fixture();
+    const files = [{ path: "SKILL.md", kind: "skill" as const, content: "# Historical release" }];
+    const [version] = await db.insert(companySkillVersions).values({
+      companyId, companySkillId: skills[0]!.version.companySkillId, fileInventory: files,
+      revisionNumber: 3, label: "Pinned label", releaseId: "old", migrationAt: null,
+    }).returning();
+    const migration = skillPackageMaintenance(db, storage);
+    const request = { id: version!.id, apply: true, clearLegacy: true };
+    vi.spyOn(storage, "putFile").mockRejectedValueOnce(new Error("interrupted"));
+    await expect(migration.migrateVersions(request)).rejects.toThrow("interrupted");
+    expect(await store.versionFiles(version!)).toEqual(files);
+    expect((await migration.migrateVersions(request)).migrated).toBe(1);
+    expect((await migration.migrateVersions(request)).inspected).toBe(0);
+    const [saved] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, version!.id));
+    expect(saved).toMatchObject({ ...version, packageSnapshotId: expect.any(String), packageFileMap: expect.any(Array) });
+    expect(await store.versionFiles(saved!)).toEqual(files);
   });
 
   it("automatically converts legacy rows, clears verified payloads and preserves version identities", async () => {

@@ -23,6 +23,7 @@ import * as filesystemIndependence from "./native-harness-filesystem-independenc
 import { originalHarnessVolumeAnchorPath, verifyOriginalHarnessVolumeSource, type OriginalHarnessVolumeAnchor,
   type ReviewedOriginalHarnessVolumeWitness } from "./native-harness-original-volume.js";
 import { removeRuntimeAssetTree } from "./runtime-asset-retention.js";
+import { skillPackageMaintenance } from "../skill-package-maintenance.js";
 import { skillPackageStore } from "../skill-package-store.js";
 import { repositorySkillProjection } from "../skill-repository-package.js";
 import { skillFileBytes } from "../skill-snapshot.js";
@@ -61,7 +62,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
   afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await db.delete(agentTaskSessions); for (const root of roots.splice(0)) await removeRuntimeAssetTree(root); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await database?.cleanup(); });
 
-  async function fixture(kind: "unversioned" | "repository" | "package" | "deleted" | "none" | "many-web-files" = "unversioned", managedWorkspace = false) {
+  async function fixture(kind: "unversioned" | "repository" | "release" | "package" | "deleted" | "none" | "many-web-files" = "unversioned", managedWorkspace = false) {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "61".repeat(32));
     const mount = await realpath(await mkdtemp(join(tmpdir(), "native-harness-original-"))); roots.push(mount);
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -109,11 +110,16 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
         files[0]!.content = "---\nname: retained\ndescription: retained\n---\n# original immutable skill\n";
         projected = repositorySkillProjection(files, "SKILL.md");
       }
-      if (kind === "repository" || kind === "package" || kind === "deleted") {
+      if (kind === "release") {
+        const [skill] = await db.insert(companySkills).values({ companyId, key: "release", slug: "release", name: "Release", markdown: files[0]!.content }).returning();
+        const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 1,
+          releaseId: "retained", migrationAt: null, fileInventory: files }).returning();
+        versionId = version!.id;
+      } else if (kind === "repository" || kind === "package" || kind === "deleted") {
         const packageId = await skillPackageStore(db, storage).prepare(companyId, files, true);
         const [skill] = await db.insert(companySkills).values({ companyId, key: "retained", slug: "retained", name: "Retained", markdown: projected[0]!.content }).returning();
         const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 1,
-          ...(kind === "repository" ? { repositorySnapshotId: packageId, repositorySkillPath: "SKILL.md" } : { packageSnapshotId: packageId }), fileInventory: [] }).returning();
+          ...(kind === "repository" ? { repositorySnapshotId: packageId, repositorySkillPath: "SKILL.md", migrationAt: null } : { packageSnapshotId: packageId }), fileInventory: [] }).returning();
         versionId = version!.id;
       }
       const bundle = await materializeAsset(projected.map(file => ({ path: file.path, content: skillFileBytes(file), mode: file.executable ? 0o555 : 0o444 })));
@@ -1238,12 +1244,24 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     }
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(false);
   });
-  it.each(["repository", "package"] as const)("uses the exact retained %s version rather than today's head", async kind => {
+  it.each(["repository", "release", "package"] as const)("uses the exact retained %s version rather than today's head", async kind => {
     const f = await fixture(kind);
     await preserveNativeHarnessFilesystemIndependence(db, f.input);
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
+    if (kind !== "package") {
+      await db.update(companySkillVersions).set({ migrationAt: new Date() }).where(eq(companySkillVersions.companyId, f.input.companyId));
+      expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
+      const result = await skillPackageMaintenance(db, f.storage).migrateVersions({ companyId: f.input.companyId, apply: true });
+      expect(result.migrated).toBe(1);
+      await preserveNativeHarnessFilesystemIndependence(db, f.input);
+      expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
+    }
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.runnerProfileJson)
       .not.toHaveProperty("nativeRuntimeSkillPreservation");
+    if (kind === "release") {
+      await db.update(companySkillVersions).set({ packageFileMap: [] }).where(eq(companySkillVersions.companyId, f.input.companyId));
+      expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(false);
+    }
     await db.delete(companySkillVersions).where(eq(companySkillVersions.companyId, f.input.companyId));
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(false);
   });

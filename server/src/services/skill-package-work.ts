@@ -9,7 +9,7 @@ import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { validateSkillPackageManifest, skillPackageManifestBytes, packageSha256 } from "./skill-package-files.js";
-import { skillPackageMaintenance } from "./skill-package-maintenance.js";
+import { missingSkillRepresentation, skillPackageMaintenance } from "./skill-package-maintenance.js";
 import { skillPackagePaths, skillPackageStorageEnabled } from "./skill-package-store.js";
 import { ensureSkillCacheDirectory, protectedVersions, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
 
@@ -24,6 +24,8 @@ function failureDetails(error: unknown) {
   const message = own("message");
   const code = own("code") ?? own("name");
   const reasons = [
+    ["Missing version content", "missing_version_content"],
+    ["Missing repository entrypoint", "missing_repository_entrypoint"],
     ["Legacy package hash mismatch", "legacy_hash_mismatch"],
     ["Legacy version differs", "legacy_version_mismatch"],
     ["Package verification failed", "verification_failed"],
@@ -119,11 +121,7 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
         signal.throwIfAborted();
         try {
           if (table === snapshots) await maintenance.migrateSnapshots({ id: row.id, apply: true, clearLegacy: true, signal });
-          else {
-            // Bundled releases intentionally retain their small inline contract.
-            const result = await maintenance.migrateVersions({ id: row.id, apply: true, clearLegacy: true, signal });
-            if (!result.inspected) await db.update(versions).set({ migrationAt: null }).where(eq(versions.id, row.id));
-          }
+          else await maintenance.migrateVersions({ id: row.id, apply: true, clearLegacy: true, signal });
         } catch (error) {
           signal.throwIfAborted();
           await db.update(table).set({ migrationAt: new Date(Date.now() + RETRY_MS) }).where(and(eq(table.id, row.id), isNotNull(table.migrationAt)));
@@ -170,6 +168,8 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
       async run(signal) {
         const generation = requested;
         if (!recovered && skillPackageStorageEnabled()) {
+          await db.update(versions).set({ migrationAt: new Date() })
+            .where(and(isNull(versions.migrationAt), missingSkillRepresentation));
           // A package previously protected by a run/pin may now be unused.
           // Reconsider it once on restart, not on an idle polling interval.
           await db.update(snapshots).set({ maintenanceAt: new Date() }).where(and(isNull(snapshots.maintenanceAt),

@@ -173,6 +173,8 @@ export const companySkillVersions = pgTable(
     companySkillId: uuid("company_skill_id").notNull().references(() => companySkills.id, { onDelete: "cascade" }),
     repositorySnapshotId: uuid("repository_snapshot_id").references(() => companySkillRepositorySnapshots.id, { onDelete: "restrict" }),
     repositorySkillPath: text("repository_skill_path"),
+    // The portable entrypoint belongs to the version. The original tree stays shared.
+    repositoryWrapper: text("repository_wrapper"),
     packageSnapshotId: uuid("package_snapshot_id").references(() => companySkillRepositorySnapshots.id, { onDelete: "restrict" }),
     packageFileMap: jsonb("package_file_map").$type<SkillPackageFileMapping[]>(),
     migrationAt: timestamp("migration_at", { withTimezone: true }).defaultNow(),
