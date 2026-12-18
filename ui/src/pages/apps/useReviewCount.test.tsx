@@ -288,4 +288,43 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
     await flushMicrotasks();
     expect(api.listActionRequests).toHaveBeenCalledTimes(6);
   });
+
+  it("does not cancel or restart an in-flight fetch when the 20s poller ticks", async () => {
+    vi.useFakeTimers();
+    let resolveInFlight!: (value: ToolActionRequestsResponse) => void;
+    api.listActionRequests.mockImplementationOnce(
+      () =>
+        new Promise<ToolActionRequestsResponse>((resolve) => {
+          resolveInFlight = resolve;
+        }),
+    );
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewConsumers showCount={true} showQueue={false} showCard={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveInFlight(makePendingResponse());
+    });
+    await flushMicrotasks();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(2);
+  });
 });

@@ -27,7 +27,7 @@ function registerPendingActionRequestsPoller(queryClient: QueryClient, companyId
     const queryKey = queryKeys.tools.actionRequests(companyId, "pending");
     const timerId = setInterval(() => {
       if ((typeof document !== "undefined" && document.visibilityState === "hidden") || !focusManager.isFocused()) return;
-      void queryClient.refetchQueries({ queryKey, type: "active" });
+      void queryClient.refetchQueries({ queryKey, type: "active" }, { cancelRefetch: false });
     }, PENDING_TOOL_ACTION_REQUESTS_POLL_MS);
     byCompany.set(companyId, { count: 1, timerId });
   }
