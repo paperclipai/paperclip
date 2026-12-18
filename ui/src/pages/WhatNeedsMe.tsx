@@ -9,7 +9,7 @@ import type { Agent, AttentionItem, AttentionPersonalView, AttentionSubject } fr
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { accessApi } from "../api/access";
 import { attentionApi } from "../api/attention";
-import { agentsApi } from "../api/agents";
+import { companyAgentsListQueryOptions } from "@/lib/company-agents-query";
 import { decisionsApi } from "../api/decisions";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -212,8 +212,7 @@ function ClassicWhatNeedsMe() {
   usePageContentReady(!selectedCompanyId || !currentUserId || !feedWaiting);
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsListQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
 

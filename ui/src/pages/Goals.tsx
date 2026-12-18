@@ -4,6 +4,7 @@ import { goalsApi } from "../api/goals";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { queryKeys } from "../lib/queryKeys";
 import { GoalTree } from "../components/GoalTree";
 import { EmptyState } from "../components/EmptyState";
@@ -32,6 +33,12 @@ export function Goals() {
   });
   const { data: goals, isLoading } = goalsQuery;
   const goalsView = useQueryView(goalsQuery);
+  usePageContentReady(
+    !selectedCompanyId ||
+      (!isLoading && !goalsQuery.isPending && goalsView.kind !== "loading" && goalsView.kind !== "reconnecting"),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   if (!selectedCompanyId) {
     return <EmptyState placement="upper" icon={Target} message="Select an organization to view goals." />;
