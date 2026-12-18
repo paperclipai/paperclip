@@ -1,6 +1,6 @@
 import { isUuidLike, type ConnectionRequiredUserAction } from "@paperclipai/shared";
 import { assertSupportSessionMayUseConnections, isCloudSupportSession, withoutGoogleRowsForSupportSession } from "../services/cloud-support-session.js";
-import type { Request, RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { type Db, toolConnections, toolApplications, toolProfiles, toolProfileEntries, toolProfileBindings,
   toolMcpGateways, toolMcpGatewayTokens, chatEndpoints, chatConversations, connectionGrants, connectionGrantDelegations, agents, issues,
@@ -474,40 +474,171 @@ export async function filterConnectionManagementRows<T>(db: Db, req: Request, ac
   return visible;
 }
 
+const POLICY_CAPABILITY_CONCURRENCY = 4;
+
+function createConcurrencyLimiter(limit: number) {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const release = () => {
+    active -= 1;
+    queue.shift()?.();
+  };
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= limit) {
+      await new Promise<void>((resolve) => queue.push(resolve));
+    }
+    active += 1;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  };
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const current = nextIndex;
+        nextIndex += 1;
+        results[current] = await worker(items[current]!, current);
+      }
+    }),
+  );
+  return results;
+}
+
+export async function authorizeAndLoadConnectionRead<T>(
+  guard: RequestHandler,
+  req: Request,
+  res: Response,
+  companyId: string,
+  load: () => Promise<T>,
+): Promise<T> {
+  assertAuthenticated(req);
+  assertCompanyAccess(req, companyId);
+  if (req.actor.type === "agent" && !connectionRequestUserId(req)) {
+    throw forbidden("Connection management requires a responsible user");
+  }
+  const guardPromise = new Promise<void>((resolve, reject) => {
+    try {
+      const maybePromise = guard(req, res, (err?: unknown) => {
+        if (err) reject(err);
+        else resolve();
+      }) as unknown;
+      if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === "function") {
+        (maybePromise as PromiseLike<unknown>).then(undefined, reject);
+      }
+    } catch (error) {
+      reject(error);
+    }
+  });
+  const [guardResult, loadResult] = await Promise.allSettled([guardPromise, load()]);
+  if (guardResult.status === "rejected") throw guardResult.reason;
+  if (loadResult.status === "rejected") throw loadResult.reason;
+  return loadResult.value;
+}
+
 /** Policies may name several private resources; omit the entire rule if any is hidden. */
 export async function filterConnectionManagementPolicies<T extends { selectors: Record<string, unknown> }>(db: Db, req: Request, rows: T[]): Promise<T[]> {
-  if (req.actor.type !== "agent") return rows;
+  if (req.actor.type !== "agent" || rows.length === 0) return rows;
   const context = connectionRequestContext(req);
   if (!context) throw forbidden("Connection management authority is required");
-  // Rules often name the same resources. One read decision per resource keeps
-  // long rule lists within the agent API timeout.
-  const service = connectionManagementService(db);
-  const decisions = new Map<string, Promise<boolean>>();
-  const applicationConnections = new Map<string, Promise<{ connectionId: string }[]>>();
-  const catalogConnections = new Map<string, Promise<{ connectionId: string }[]>>();
-  // Query builders run again on every await; settle each load once.
-  const once = <V>(cache: Map<string, Promise<V>>, key: string, load: () => PromiseLike<V>) => {
-    if (!cache.has(key)) cache.set(key, Promise.resolve(load()));
-    return cache.get(key)!;
-  };
-  const visible: T[] = [];
+  const ids = (selectors: Record<string, unknown>, key: string) =>
+    [selectors[key], ...(Array.isArray(selectors[`${key}s`]) ? selectors[`${key}s`] as unknown[] : [])]
+      .filter((id): id is string => typeof id === "string");
+  const allApplicationIds = new Set<string>();
+  const allCatalogEntryIds = new Set<string>();
   for (const row of rows) {
+    for (const applicationId of ids(row.selectors, "applicationId")) allApplicationIds.add(applicationId);
+    for (const catalogEntryId of ids(row.selectors, "catalogEntryId")) allCatalogEntryIds.add(catalogEntryId);
+  }
+  const [applicationRows, catalogRows] = await Promise.all([
+    allApplicationIds.size > 0
+      ? db.select({ applicationId: toolConnections.applicationId, connectionId: toolConnections.id })
+          .from(toolConnections)
+          .where(and(inArray(toolConnections.applicationId, [...allApplicationIds]), eq(toolConnections.companyId, context.resource.companyId)))
+      : Promise.resolve([]),
+    allCatalogEntryIds.size > 0
+      ? db.select({ id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId })
+          .from(toolCatalogEntries)
+          .where(and(inArray(toolCatalogEntries.id, [...allCatalogEntryIds]), eq(toolCatalogEntries.companyId, context.resource.companyId)))
+      : Promise.resolve([]),
+  ]);
+  const connectionsByAppId = new Map<string, { connectionId: string }[]>();
+  for (const row of applicationRows) {
+    if (!row.applicationId) continue;
+    const key = row.applicationId.toLowerCase();
+    const list = connectionsByAppId.get(key) ?? [];
+    list.push({ connectionId: row.connectionId });
+    connectionsByAppId.set(key, list);
+  }
+  const connectionsByCatalogId = new Map<string, { connectionId: string }[]>();
+  for (const row of catalogRows) {
+    const key = row.id.toLowerCase();
+    const list = connectionsByCatalogId.get(key) ?? [];
+    list.push({ connectionId: row.connectionId });
+    connectionsByCatalogId.set(key, list);
+  }
+  const rowResources = rows.map((row) => {
     const resources: Partial<ConnectionManagementResource>[] = [{}];
-    const ids = (key: string) => [row.selectors[key], ...(Array.isArray(row.selectors[`${key}s`]) ? row.selectors[`${key}s`] as unknown[] : [])].filter((id): id is string => typeof id === "string");
-    for (const key of ["connectionId", "profileId", "gatewayId", "projectId", "issueId", "routineId"] as const) for (const id of ids(key)) resources.push({ [key]: id });
-    for (const id of ids("agentId")) resources.push({ targetAgentId: id });
-    for (const applicationId of ids("applicationId")) {
-      resources.push(...await once(applicationConnections, applicationId, () => db.select({ connectionId: toolConnections.id }).from(toolConnections).where(and(eq(toolConnections.applicationId, applicationId), eq(toolConnections.companyId, context.resource.companyId)))));
+    for (const key of ["connectionId", "profileId", "gatewayId", "projectId", "issueId", "routineId"] as const) {
+      for (const id of ids(row.selectors, key)) resources.push({ [key]: id });
     }
-    for (const id of ids("catalogEntryId")) {
-      resources.push(...await once(catalogConnections, id, () => db.select({ connectionId: toolCatalogEntries.connectionId }).from(toolCatalogEntries).where(and(eq(toolCatalogEntries.id, id), eq(toolCatalogEntries.companyId, context.resource.companyId)))));
+    for (const id of ids(row.selectors, "agentId")) resources.push({ targetAgentId: id });
+    for (const applicationId of ids(row.selectors, "applicationId")) {
+      const linked = connectionsByAppId.get(applicationId.toLowerCase());
+      if (linked) resources.push(...linked);
     }
-    let allowed = true;
+    for (const catalogEntryId of ids(row.selectors, "catalogEntryId")) {
+      const linked = connectionsByCatalogId.get(catalogEntryId.toLowerCase());
+      if (linked) resources.push(...linked);
+    }
+    const deduped = new Map<string, Partial<ConnectionManagementResource>>();
     for (const resource of resources) {
       const key = JSON.stringify(Object.entries(resource).sort(([a], [b]) => a.localeCompare(b)));
-      if (!(await once(decisions, key, async () => (await service.capability(req.actor, "connections:profiles", { ...context.resource, ...resource }, { mutation: false, readContext: context })).allowed))) { allowed = false; break; }
+      if (!deduped.has(key)) deduped.set(key, resource);
     }
-    if (allowed) visible.push(row);
+    return [...deduped.entries()];
+  });
+  const service = connectionManagementService(db);
+  const decisions = new Map<string, Promise<boolean>>();
+  if (
+    req.query.agentId === undefined &&
+    context.decision.allowed &&
+    context.audit.authorization?.action === "connections:profiles" &&
+    context.resource.readOnly === true
+  ) {
+    decisions.set("[]", Promise.resolve(true));
   }
-  return visible;
+  const limitCapability = createConcurrencyLimiter(POLICY_CAPABILITY_CONCURRENCY);
+  const checkResource = (key: string, resource: Partial<ConnectionManagementResource>) => {
+    let pending = decisions.get(key);
+    if (!pending) {
+      pending = limitCapability(async () =>
+        (await service.capability(req.actor, "connections:profiles", { ...context.resource, ...resource }, { mutation: false, readContext: context })).allowed,
+      );
+      decisions.set(key, pending);
+    }
+    return pending;
+  };
+  const allowedFlags = await withFreshAuthorizationReads(() =>
+    runWithConcurrency(rowResources, POLICY_CAPABILITY_CONCURRENCY, async (entries) => {
+      for (let index = 0; index < entries.length; index += POLICY_CAPABILITY_CONCURRENCY) {
+        const batch = entries.slice(index, index + POLICY_CAPABILITY_CONCURRENCY);
+        const batchResults = await Promise.all(batch.map(([key, resource]) => checkResource(key, resource)));
+        if (batchResults.some((allowed) => !allowed)) return false;
+      }
+      return true;
+    }),
+  );
+  return rows.filter((_, index) => allowedFlags[index]);
 }
