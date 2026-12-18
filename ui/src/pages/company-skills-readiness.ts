@@ -1,10 +1,31 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { CompanySkillDetail, CompanySkillFileDetail } from "@paperclipai/shared";
-import type { QueryViewKind } from "@/components/QueryView";
+import { isQueryViewSettled, type QueryViewKind } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
 
-export function isQueryViewSettled(kind: QueryViewKind): boolean {
-  return kind !== "loading" && kind !== "reconnecting";
+export type CompanySkillsSurface =
+  | { kind: "studio-new" }
+  | { kind: "discovery" }
+  | { kind: "skill-detail"; skillId: string }
+  | { kind: "catalog-detail"; catalogRef: string }
+  | { kind: "not-found" };
+
+export function resolveCompanySkillsSurface(input: {
+  isStudioNew: boolean;
+  isDiscovery: boolean;
+  activeView: "installed" | "catalog";
+  selectedSkillId: string | null;
+  selectedCatalogRef: string | null;
+}): CompanySkillsSurface {
+  if (input.isStudioNew) return { kind: "studio-new" };
+  if (input.isDiscovery) return { kind: "discovery" };
+  if (input.activeView === "installed" && input.selectedSkillId) {
+    return { kind: "skill-detail", skillId: input.selectedSkillId };
+  }
+  if (input.selectedCatalogRef) {
+    return { kind: "catalog-detail", catalogRef: input.selectedCatalogRef };
+  }
+  return { kind: "not-found" };
 }
 
 export function resolveSkillDetailRequestRef(
@@ -65,26 +86,36 @@ export function buildSyntheticSkillMarkdownFile(
 }
 
 export function isCompanySkillsPageContentReady(input: {
-  isStudioNew: boolean;
+  surface: CompanySkillsSurface;
   studioForkFromId: string | null;
   studioForkDetailViewKind: QueryViewKind;
-  selectedCatalogRef: string | null;
-  catalogDetailViewKind: QueryViewKind;
-  routeSkillToken: string | null;
+  detailQueryEnabled: boolean;
   detailViewKind: QueryViewKind;
+  fileQueryEnabled: boolean;
+  hasActiveFile: boolean;
+  fileViewKind: QueryViewKind;
+  catalogDetailViewKind: QueryViewKind;
+  catalogFileQueryEnabled: boolean;
+  catalogFileViewKind: QueryViewKind;
   discoveryNeedsCatalog: boolean;
   skillsViewKind: QueryViewKind;
   catalogListViewKind: QueryViewKind;
 }): boolean {
-  if (input.isStudioNew) {
-    return !input.studioForkFromId || isQueryViewSettled(input.studioForkDetailViewKind);
+  switch (input.surface.kind) {
+    case "studio-new":
+      return !input.studioForkFromId || isQueryViewSettled(input.studioForkDetailViewKind);
+    case "discovery":
+      return isQueryViewSettled(input.skillsViewKind)
+        && (!input.discoveryNeedsCatalog || isQueryViewSettled(input.catalogListViewKind));
+    case "skill-detail":
+      return isQueryViewSettled(input.detailViewKind)
+        && (!input.fileQueryEnabled || input.hasActiveFile || isQueryViewSettled(input.fileViewKind));
+    case "catalog-detail":
+      return isQueryViewSettled(input.catalogListViewKind)
+        && isQueryViewSettled(input.catalogDetailViewKind)
+        && (!input.catalogFileQueryEnabled || isQueryViewSettled(input.catalogFileViewKind));
+    case "not-found":
+      return isQueryViewSettled(input.skillsViewKind)
+        && (!input.detailQueryEnabled || isQueryViewSettled(input.detailViewKind));
   }
-  if (input.selectedCatalogRef) {
-    return isQueryViewSettled(input.catalogDetailViewKind);
-  }
-  if (input.routeSkillToken) {
-    return isQueryViewSettled(input.detailViewKind);
-  }
-  return isQueryViewSettled(input.skillsViewKind)
-    && (!input.discoveryNeedsCatalog || isQueryViewSettled(input.catalogListViewKind));
 }

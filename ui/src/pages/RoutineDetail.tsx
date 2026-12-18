@@ -11,7 +11,7 @@ import { routinesApi, type RestoreRoutineRevisionResponse } from "@/api/routines
 import { EmptyState } from "@/components/EmptyState";
 import { IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RoutineHistoryTab } from "@/components/RoutineHistoryTab";
 import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "@/components/RoutineRunVariablesDialog";
 import { RoutineEditDialog, type RoutineFormDraft } from "@/components/routine-page/RoutineEditDialog";
@@ -123,19 +123,19 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     refetchInterval: webhookDialogOpen ? 2000 : false,
   });
   const routineView = useQueryView(routineQuery);
-  usePageContentReady(
-    routineView.kind !== "loading" && routineView.kind !== "reconnecting",
-    null,
-    { enabled: Boolean(companyId && routineId) },
-  );
   const routine = routineView.data;
+  usePageContentReady(
+    isQueryViewSettled(routineView.kind),
+    null,
+    { enabled: Boolean(companyId && routineId && (view === "routine" || !routine)) },
+  );
   const routineRef = useRef(routine);
   routineRef.current = routine;
 
   const historyQuery = useInfiniteQuery({
     queryKey: routineHistoryQueryKey(companyId, routineId),
     queryFn: ({ pageParam }) =>
-      issuesApi.listCompact(
+      issuesApi.list(
         companyId,
         {
           originKind: "routine_execution",
@@ -146,7 +146,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           sortDir: "desc",
         },
         { signal: getRoutineRequestSignal(`history:${pageParam}`) },
-      ).then((rows) => rows as Issue[]),
+      ),
     initialPageParam: 0,
     getNextPageParam: (last: Issue[], pages: Issue[][]) =>
       last.length > ROUTINE_HISTORY_PAGE_SIZE ? pages.length * ROUTINE_HISTORY_PAGE_SIZE : undefined,

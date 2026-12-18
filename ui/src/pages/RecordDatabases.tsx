@@ -22,7 +22,7 @@ import {
 import { describeError } from "@/api/errors";
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordsExperimentalGate } from "@/components/records/RecordsExperimentalGate";
 import { Button } from "@/components/ui/button";
@@ -105,7 +105,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   );
   const queryView = useQueryView(databasesQuery);
   usePageContentReady(
-    !databasesQuery.isLoading && queryView.kind !== "loading" && queryView.kind !== "reconnecting",
+    isQueryViewSettled(queryView.kind),
     null,
     { enabled: Boolean(selectedCompanyId) },
   );
@@ -700,7 +700,7 @@ export function RecordPathRoute() {
   }, [databasesQuery.data, normalizedSplat]);
 
   usePageContentReady(
-    !databasesQuery.isLoading && queryView.kind !== "loading" && queryView.kind !== "reconnecting",
+    isQueryViewSettled(queryView.kind),
     null,
     {
       enabled: Boolean(

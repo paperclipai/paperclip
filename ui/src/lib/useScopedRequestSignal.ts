@@ -42,7 +42,7 @@ export function useScopedRequestSignal(requestKey: string) {
       const entryKey = `${requestKey}\0${slot}`;
       const existing = controllersRef.current.get(entryKey);
       if (existing && !existing.controller.signal.aborted) {
-        return existing.controller.signal;
+        existing.controller.abort();
       }
       const controller = new AbortController();
       controllersRef.current.set(entryKey, { key: requestKey, controller });

@@ -65,6 +65,7 @@ import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 import {
   buildSyntheticSkillMarkdownFile,
   isCompanySkillsPageContentReady,
+  resolveCompanySkillsSurface,
   resolveSkillDetailRequestRef,
 } from "./company-skills-readiness";
 import {
@@ -4433,13 +4434,15 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const skipFileQueryForSkillMd = selectedPath === "SKILL.md"
     && (Boolean(syntheticSkillMarkdownFile) || detailQuery.isLoading || !matchingDetail);
 
+  const fileQueryEnabled = Boolean(selectedCompanyId && selectedSkillId && selectedPath && !skipFileQueryForSkillMd);
   const fileQuery = useQuery({
     queryKey: queryKeys.companySkills.file(selectedCompanyId ?? "", selectedSkillId ?? "", selectedPath),
     queryFn: ({ signal }) => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath, { signal }),
-    enabled: Boolean(selectedCompanyId && selectedSkillId && selectedPath && !skipFileQueryForSkillMd),
+    enabled: fileQueryEnabled,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
+  const fileView = useQueryView(fileQuery);
 
   const shouldLoadVersions = detailTab === "versions" || detailTab === "agents" || attachVersionsRequested;
   const versionsQuery = useQuery({
@@ -4815,16 +4818,35 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     staleTime: 60_000,
   });
   const catalogDetailView = useQueryView(catalogDetailQuery);
+  const catalogFileQueryEnabled = Boolean(selectedCompanyId && selectedCatalogRef && catalogSelectedPath);
+  const catalogFileQuery = useQuery({
+    queryKey: queryKeys.companySkills.catalogFile(selectedCatalogRef ?? "", catalogSelectedPath),
+    queryFn: () => companySkillsApi.catalogFile(selectedCatalogRef!, catalogSelectedPath),
+    enabled: catalogFileQueryEnabled,
+    staleTime: 60_000,
+  });
+  const catalogFileView = useQueryView(catalogFileQuery);
   const discoveryNeedsCatalog = effectiveDiscoveryTab !== "installed";
+  const activeSurface = resolveCompanySkillsSurface({
+    isStudioNew,
+    isDiscovery,
+    activeView,
+    selectedSkillId,
+    selectedCatalogRef,
+  });
   usePageContentReady(
     isCompanySkillsPageContentReady({
-      isStudioNew,
+      surface: activeSurface,
       studioForkFromId,
       studioForkDetailViewKind: studioForkDetailView.kind,
-      selectedCatalogRef,
-      catalogDetailViewKind: catalogDetailView.kind,
-      routeSkillToken,
+      detailQueryEnabled: Boolean(selectedCompanyId && detailRequestRef),
       detailViewKind: detailView.kind,
+      fileQueryEnabled,
+      hasActiveFile: Boolean(syntheticSkillMarkdownFile ?? fileQuery.data ?? (displayedFile && (!selectedSkillId || displayedFile.skillId === selectedSkillId) && displayedFile.path === selectedPath ? displayedFile : null)),
+      fileViewKind: fileView.kind,
+      catalogDetailViewKind: catalogDetailView.kind,
+      catalogFileQueryEnabled,
+      catalogFileViewKind: catalogFileView.kind,
       discoveryNeedsCatalog,
       skillsViewKind: skillsView.kind,
       catalogListViewKind: catalogListView.kind,
@@ -4832,13 +4854,6 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     null,
     { enabled: Boolean(selectedCompanyId) },
   );
-
-  const catalogFileQuery = useQuery({
-    queryKey: queryKeys.companySkills.catalogFile(selectedCatalogRef ?? "", catalogSelectedPath),
-    queryFn: () => companySkillsApi.catalogFile(selectedCatalogRef!, catalogSelectedPath),
-    enabled: Boolean(selectedCompanyId && selectedCatalogRef && catalogSelectedPath),
-    staleTime: 60_000,
-  });
 
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
@@ -5689,7 +5704,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         onCreateFolder={createFolderInline}
       />
 
-      {isStudioNew ? (
+      {activeSurface.kind === "studio-new" ? (
         <div className="min-h-(--sz-calc-30)">
           <div className="border-b border-border px-4 py-5">
             <Link
@@ -5720,7 +5735,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             </div>
           </div>
         </div>
-      ) : isDiscovery ? (
+      ) : activeSurface.kind === "discovery" ? (
         <>
         {!streamlinedUiEnabled ? (
           <div className="px-4 pt-4">
@@ -5831,7 +5846,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           showBrowseRails={browseRailsEnabled}
         />
         </>
-      ) : activeView === "installed" && selectedSkillId ? (
+      ) : activeSurface.kind === "skill-detail" ? (
         <SkillDetailPage
           detail={activeDetail}
           folderDisplayPath={activeSkillFolderDisplayPath}
@@ -5858,18 +5873,18 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onSubmitAttach={handleAttachSubmit}
           onAttachPopoverOpen={() => setAttachVersionsRequested(true)}
           attachPending={attachAgentsMutation.isPending}
-          expandedDirs={expandedDirs[selectedSkillId] ?? new Set<string>()}
+          expandedDirs={expandedDirs[activeSurface.skillId] ?? new Set<string>()}
           onToggleDir={(path) => {
             setExpandedDirs((current) => {
-              const next = new Set(current[selectedSkillId] ?? []);
+              const next = new Set(current[activeSurface.skillId] ?? []);
               if (next.has(path)) next.delete(path);
               else next.add(path);
-              return { ...current, [selectedSkillId]: next };
+              return { ...current, [activeSurface.skillId]: next };
             });
           }}
           onSelectPath={(path) => {
             setDetailTab("files");
-            navigate(routeForSkillId(selectedSkillId, path));
+            navigate(routeForSkillId(activeSurface.skillId, path));
           }}
           updateStatus={updateStatusQuery.data}
           updateStatusLoading={updateStatusQuery.isLoading}
@@ -5892,9 +5907,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           updateSettingsPending={updateSkillSettings.isPending}
           onDelete={openDeleteDialog}
           deletePending={deleteSkill.isPending}
-          studioHref={skillStudioRoute(selectedSkillId)}
+          studioHref={skillStudioRoute(activeSurface.skillId)}
         />
-      ) : selectedCatalogRef ? (
+      ) : activeSurface.kind === "catalog-detail" ? (
         // Catalog / optional / bundled skills open as a regular full page in the
         // new store — no modal, no legacy split view (PAP-10907).
         <div className="min-h-(--sz-calc-30)">
@@ -5929,7 +5944,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
                     })
                   }
                   onSelectPath={(path) => setCatalogSelectedPath(path)}
-                  fileHref={() => `/skills?catalog=${encodeURIComponent(selectedCatalogRef)}`}
+                  fileHref={() => `/skills?catalog=${encodeURIComponent(activeSurface.catalogRef)}`}
                 />
               </aside>
               <div className="min-w-0">

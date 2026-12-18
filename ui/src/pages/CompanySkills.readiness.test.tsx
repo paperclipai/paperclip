@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CompanySkills } from "./CompanySkills";
+import { isCompanySkillsPageContentReady, resolveCompanySkillsSurface } from "./company-skills-readiness";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -320,5 +321,212 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
       resolveOther(jsonResponse([]));
     });
     await flush();
+  });
+
+  it("waits for catalogList, catalogDetail, and catalogFile on catalog detail surface", async () => {
+    let resolveCatalogList!: (response: Response) => void;
+    let resolveCatalogFile!: (response: Response) => void;
+    let resolveOther!: (response: Response) => void;
+    const catalogListPromise = new Promise<Response>((resolve) => {
+      resolveCatalogList = resolve;
+    });
+    const catalogFilePromise = new Promise<Response>((resolve) => {
+      resolveCatalogFile = resolve;
+    });
+    const otherPromise = new Promise<Response>((resolve) => {
+      resolveOther = resolve;
+    });
+
+    const catalogEntry = {
+      id: "cat-1",
+      key: "catalog/example",
+      slug: "catalog-example",
+      name: "Catalog Example",
+      description: "Catalog entry",
+      kind: "optional",
+      category: "engineering",
+      tags: ["engineering"],
+      requires: [],
+      recommendedForRoles: [],
+      compatibility: "compatible",
+      trustLevel: "markdown_only",
+      version: "1.0.0",
+      contentHash: "abcdef1234567890abcdef1234567890",
+      packageName: "@paperclipai/skills-catalog",
+      packageVersion: "1.0.0",
+      files: [{ path: "SKILL.md", kind: "skill" }],
+    };
+
+    vi.stubGlobal("fetch", async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/skills/catalog") return catalogListPromise;
+      if (url.pathname === "/api/skills/catalog/cat-1") return jsonResponse(catalogEntry);
+      if (url.pathname === "/api/skills/catalog/cat-1/files") return catalogFilePromise;
+      return otherPromise;
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/skills?catalog=cat-1"]}>
+            <TooltipProvider>
+              <Routes>
+                <Route path="/skills/*" element={<CompanySkills />} />
+              </Routes>
+            </TooltipProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await flush();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
+
+    await act(async () => {
+      resolveCatalogList(jsonResponse([catalogEntry]));
+    });
+    await flush();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
+
+    await act(async () => {
+      resolveCatalogFile(jsonResponse({
+        skillId: "cat-1",
+        versionId: null,
+        path: "SKILL.md",
+        kind: "skill",
+        content: "# Catalog body",
+        language: "markdown",
+        markdown: true,
+        editable: false,
+      }));
+    });
+    await flush();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: true });
+
+    await act(async () => {
+      resolveOther(jsonResponse([]));
+    });
+    await flush();
+  });
+
+  it("waits for /files?path=SKILL.md on disk-backed local_path skill detail", async () => {
+    let resolveFile!: (response: Response) => void;
+    let resolveOther!: (response: Response) => void;
+    const filePromise = new Promise<Response>((resolve) => {
+      resolveFile = resolve;
+    });
+    const otherPromise = new Promise<Response>((resolve) => {
+      resolveOther = resolve;
+    });
+    const localSkill = {
+      ...sampleSkill,
+      id: "skill-local",
+      slug: "local-example",
+      sourceType: "local_path",
+      currentVersionId: null,
+      markdown: "# Stale markdown",
+    };
+
+    vi.stubGlobal("fetch", async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === `/api/companies/${COMPANY_ID}/skills/local-example`) return jsonResponse(localSkill);
+      if (url.pathname === `/api/companies/${COMPANY_ID}/skills/skill-local/files`) return filePromise;
+      return otherPromise;
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/skills/local-example"]}>
+            <TooltipProvider>
+              <Routes>
+                <Route path="/skills/*" element={<CompanySkills />} />
+              </Routes>
+            </TooltipProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await flush();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
+
+    await act(async () => {
+      resolveFile(jsonResponse({
+        skillId: "skill-local",
+        versionId: null,
+        path: "SKILL.md",
+        kind: "skill",
+        content: "# Live disk markdown",
+        language: "markdown",
+        markdown: true,
+        editable: true,
+      }));
+    });
+    await flush();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: true });
+
+    await act(async () => {
+      resolveOther(jsonResponse([]));
+    });
+    await flush();
+  });
+
+  it("matches render precedence for mixed route and query params", () => {
+    const mixedCatalogPending = resolveCompanySkillsSurface({
+      isStudioNew: false,
+      isDiscovery: false,
+      activeView: "installed",
+      selectedSkillId: null,
+      selectedCatalogRef: "cat-1",
+    });
+    expect(mixedCatalogPending).toEqual({ kind: "catalog-detail", catalogRef: "cat-1" });
+    expect(
+      isCompanySkillsPageContentReady({
+        surface: mixedCatalogPending,
+        studioForkFromId: null,
+        studioForkDetailViewKind: "loading",
+        detailQueryEnabled: true,
+        detailViewKind: "ready",
+        fileQueryEnabled: false,
+        hasActiveFile: false,
+        fileViewKind: "loading",
+        catalogDetailViewKind: "ready",
+        catalogFileQueryEnabled: true,
+        catalogFileViewKind: "ready",
+        discoveryNeedsCatalog: false,
+        skillsViewKind: "ready",
+        catalogListViewKind: "loading",
+      }),
+    ).toBe(false);
+
+    const viewCatalogWithoutRef = resolveCompanySkillsSurface({
+      isStudioNew: false,
+      isDiscovery: false,
+      activeView: "catalog",
+      selectedSkillId: "skill-1",
+      selectedCatalogRef: null,
+    });
+    expect(viewCatalogWithoutRef).toEqual({ kind: "not-found" });
+    expect(
+      isCompanySkillsPageContentReady({
+        surface: viewCatalogWithoutRef,
+        studioForkFromId: null,
+        studioForkDetailViewKind: "loading",
+        detailQueryEnabled: true,
+        detailViewKind: "ready",
+        fileQueryEnabled: false,
+        hasActiveFile: false,
+        fileViewKind: "loading",
+        catalogDetailViewKind: "loading",
+        catalogFileQueryEnabled: false,
+        catalogFileViewKind: "loading",
+        discoveryNeedsCatalog: false,
+        skillsViewKind: "loading",
+        catalogListViewKind: "ready",
+      }),
+    ).toBe(false);
   });
 });

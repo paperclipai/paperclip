@@ -20,7 +20,6 @@ const mocks = vi.hoisted(() => ({
   listRoutines: vi.fn(),
   listFolders: vi.fn(),
   listIssues: vi.fn(),
-  listIssuesCompact: vi.fn(),
   listAgents: vi.fn(),
   listProjects: vi.fn(),
   listUserDirectory: vi.fn(),
@@ -60,7 +59,6 @@ vi.mock("@/api/issues", async (importOriginal) => {
     issuesApi: {
       ...actual.issuesApi,
       list: mocks.listIssues,
-      listCompact: mocks.listIssuesCompact,
     },
   };
 });
@@ -260,7 +258,6 @@ describe("RoutineDetail and AgentCommentary performance", () => {
     mocks.listRoutines.mockResolvedValue([]);
     mocks.listFolders.mockResolvedValue({ folders: [], unfiledCount: 0, totalCount: 0 });
     mocks.listIssues.mockResolvedValue([]);
-    mocks.listIssuesCompact.mockResolvedValue([]);
     mocks.pageContentReadyCalls.length = 0;
     mocks.listAgents.mockResolvedValue([]);
     mocks.listProjects.mockResolvedValue([]);
@@ -307,8 +304,7 @@ describe("RoutineDetail and AgentCommentary performance", () => {
       ROUTINE_ID,
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-    expect(mocks.listIssues).not.toHaveBeenCalled();
-    expect(mocks.listIssuesCompact).toHaveBeenCalledWith(
+    expect(mocks.listIssues).toHaveBeenCalledWith(
       COMPANY_ID,
       expect.objectContaining({ originKind: "routine_execution", originId: ROUTINE_ID }),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
@@ -346,7 +342,7 @@ describe("RoutineDetail and AgentCommentary performance", () => {
     );
   });
 
-  it("does not abort or duplicate routine detail and compact history under StrictMode, caches routine detail, and reports page readiness", async () => {
+  it("does not abort or duplicate routine detail and history under StrictMode, caches routine detail, and reports page readiness", async () => {
     const routineSignals: AbortSignal[] = [];
     const historySignals: AbortSignal[] = [];
     let resolveRoutine!: (value: RoutineDetailType) => void;
@@ -359,7 +355,7 @@ describe("RoutineDetail and AgentCommentary performance", () => {
       if (opts?.signal) routineSignals.push(opts.signal);
       return routinePromise;
     });
-    mocks.listIssuesCompact.mockImplementation((_companyId: string, _filters: unknown, opts?: { signal?: AbortSignal }) => {
+    mocks.listIssues.mockImplementation((_companyId: string, _filters: unknown, opts?: { signal?: AbortSignal }) => {
       if (opts?.signal) historySignals.push(opts.signal);
       return historyPromise;
     });
@@ -383,7 +379,7 @@ describe("RoutineDetail and AgentCommentary performance", () => {
     await flushMicrotasks();
 
     expect(mocks.getRoutine).toHaveBeenCalledTimes(1);
-    expect(mocks.listIssuesCompact).toHaveBeenCalledTimes(1);
+    expect(mocks.listIssues).toHaveBeenCalledTimes(1);
     expect(routineSignals[0]?.aborted).toBe(false);
     expect(historySignals[0]?.aborted).toBe(false);
     expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
@@ -395,7 +391,7 @@ describe("RoutineDetail and AgentCommentary performance", () => {
 
     expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: true });
     expect(mocks.getRoutine).toHaveBeenCalledTimes(1);
-    expect(mocks.listIssuesCompact).toHaveBeenCalledTimes(1);
+    expect(mocks.listIssues).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       root.unmount();
@@ -418,6 +414,17 @@ describe("RoutineDetail and AgentCommentary performance", () => {
     });
     await flushMicrotasks();
     expect(mocks.getRoutine).toHaveBeenCalledTimes(1);
+  });
+
+  it("defers page readiness to subpage tabs once routine loads on /history and /activity", async () => {
+    renderRoutineAt(`/routines/${ROUTINE_ID}/history`);
+    await flushMicrotasks();
+    expect(mocks.pageContentReadyCalls.at(-1)?.enabled).toBe(false);
+
+    mocks.pageContentReadyCalls.length = 0;
+    renderRoutineAt(`/routines/${ROUTINE_ID}/activity`);
+    await flushMicrotasks();
+    expect(mocks.pageContentReadyCalls.at(-1)?.enabled).toBe(false);
   });
 
   it("does not fetch secrets on the routine audit activity view", async () => {
