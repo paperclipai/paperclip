@@ -764,6 +764,8 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         && entry.query.includes('"heartbeat_runs"'),
     );
     expect(straddlingJoinQuery).toBeDefined();
+    expect(straddlingJoinQuery!.query).toMatch(/"heartbeat_runs"\."finished_at"\s*>/i);
+    expect(straddlingJoinQuery!.query).toMatch(/"heartbeat_runs"\."created_at"\s*</i);
 
     const separateStraddlingRunIdQueries = queries.filter(
       (entry) =>

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { union, unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -392,11 +392,25 @@ export async function loadScopedStraddlingActivityPairs(
       )
       .groupBy(activityLog.runId, activityLog.entityId);
   }
-  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
-  const finishedOutsideWindow = finishedOutsideWindowCondition(from, to);
+  const [, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const toIso = to.toISOString();
+  const rightStraddlingFinishedArm = and(
+    eq(heartbeatRuns.companyId, companyId),
+    isNotNull(heartbeatRuns.finishedAt),
+    gt(heartbeatRuns.finishedAt, to),
+    sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${toIso}::timestamptz`,
+  )!;
+  const leftStraddlingFinishedArm = and(
+    eq(heartbeatRuns.companyId, companyId),
+    isNotNull(heartbeatRuns.finishedAt),
+    gte(heartbeatRuns.finishedAt, from),
+    lte(heartbeatRuns.finishedAt, to),
+    lt(heartbeatRuns.createdAt, from),
+  )!;
 
   const straddlingRunsSelect = unionAll(
-    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, finishedOutsideWindow)),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(rightStraddlingFinishedArm),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(leftStraddlingFinishedArm),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
   );

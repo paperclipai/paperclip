@@ -772,7 +772,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     };
     // In-window activity_log lookup skips all 1,200 historical activity_log rows outside [from, to].
     expect((await measurePlan(activityPairsQuery!)).scannedRows).toBeLessThan(400);
-    const straddlingPlan = await measurePlan(straddlingActivityQuery!);
+    const straddlingPlan = await measurePlan(straddlingActivityQuery!, true);
     expect(sumScanned(straddlingPlan.nodes, ["activity_log"])).toBeLessThan(100);
     expect(straddlingPlan.scannedRows).toBeLessThan(600);
     expect(straddlingPlan.nodes).toEqual(
