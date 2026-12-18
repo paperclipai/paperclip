@@ -172,10 +172,14 @@ const PROVIDER_CATEGORY_CODES = new Set(["adapter_failed", "provider_failed"]);
 export function agentRunFailureCause(input: {
   errorCode: string | null | undefined;
   providerFailureCategory: string | null | undefined;
+  gitAuthFailure?: boolean;
 }): AgentRunFailureCause {
   const code = input.errorCode ?? null;
   if (code && (code === "execution_reconciliation_required" || requiresExecutionReconciliation(code))) {
     return "waiting_for_person";
+  }
+  if (input.gitAuthFailure && code === "workspace_validation_failed") {
+    return "missing_access";
   }
   const providerCause = input.providerFailureCategory
     ? FAILURE_CAUSE_BY_PROVIDER_CATEGORY[input.providerFailureCategory]
@@ -195,9 +199,18 @@ function providerFailureCategory(resultJson: unknown): string | null {
   return typeof providerFailure.category === "string" ? providerFailure.category : null;
 }
 
+function gitAuthConnectionFailure(resultJson: unknown): boolean {
+  const connectionFailure = parseObject(parseObject(resultJson).connectionFailure);
+  return connectionFailure.provider === "git" && connectionFailure.reason === "authentication_failed";
+}
+
 function resolveFailureCause(run: TelemetryRun): AgentRunFailureCause | undefined {
   if (!FAILURE_STATES.has(run.status)) return undefined;
-  return agentRunFailureCause({ errorCode: run.errorCode, providerFailureCategory: providerFailureCategory(run.resultJson) });
+  return agentRunFailureCause({
+    errorCode: run.errorCode,
+    providerFailureCategory: providerFailureCategory(run.resultJson),
+    gitAuthFailure: gitAuthConnectionFailure(run.resultJson),
+  });
 }
 
 function readNonEmptyString(value: unknown): string | null {

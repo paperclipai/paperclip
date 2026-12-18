@@ -801,16 +801,12 @@ export function isWorkspaceValidationFailure(
 
 /**
  * Resolve the persisted run error code for a `WorkspaceValidationFailure`.
- * Deterministic authentication, ownership, or plugin capability rejections
- * carry their own non-retryable codes instead of generic `workspace_validation_failed`.
+ * Deterministic ownership or plugin capability rejections carry their own
+ * non-retryable codes instead of generic `workspace_validation_failed`.
  */
 export function resolveWorkspaceValidationErrorCode(
   failure: WorkspaceValidationFailureLike,
 ): string {
-  const connectionFailure = readConnectionFailure(failure.resultJson.connectionFailure);
-  if (connectionFailure?.provider === "git" && connectionFailure.reason === "authentication_failed") {
-    return "github_auth_required";
-  }
   const reason = readNonEmptyString(failure.resultJson.reason);
   if (reason === "plugin_workspace_owner_mismatch") {
     return "plugin_workspace_owner_mismatch";

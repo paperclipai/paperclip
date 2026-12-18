@@ -2033,13 +2033,13 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       data: workspaceOperationErrorData(new PluginWorkspaceOperationError("runtime_connection_invalid")) });
     await f.completion.failRunSetup(f.setup(workspaceProviderCallFailure(rejection)));
     const failed = await read(f.run.id);
-    expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed",
+    expect(failed).toMatchObject({ status: "failed", errorCode: "workspace_provider_failed",
       error: "The selected runtime's saved connection is invalid; reprovision the runtime before retrying",
       resultJson: { workspaceProviderFailure: { kind: "provider", reason: "runtime_connection_invalid", retryable: false } } });
     expect(JSON.stringify(failed)).not.toContain("Invalid runtime computer connection");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
     const setupLog = logged.mock.calls.find(call => call[1] === "heartbeat execution setup failed");
-    expect(setupLog?.[0]).toMatchObject({ runId: f.run.id, errorCode: "setup_failed",
+    expect(setupLog?.[0]).toMatchObject({ runId: f.run.id, errorCode: "workspace_provider_failed",
       workspaceProviderFailure: { kind: "provider", reason: "runtime_connection_invalid", retryable: false } });
   });
 
@@ -2526,6 +2526,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
       ),
       expectedCode: "github_auth_required",
+      gitAuthFailure: false,
     },
     {
       label: "WorkspaceValidationFailure wrapping git authentication_failed",
@@ -2536,7 +2537,8 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
           workspaceValidation: { reason: "git_worktree_base_materialization_failed" },
         },
       ),
-      expectedCode: "github_auth_required",
+      expectedCode: "workspace_validation_failed",
+      gitAuthFailure: true,
     },
     {
       label: "repository visibility unavailable 422",
@@ -2545,14 +2547,19 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         { code: "github_repo_not_accessible" },
       ),
       expectedCode: "github_repo_not_accessible",
+      gitAuthFailure: false,
     },
-  ] as const)("classifies $label as non-retryable $expectedCode", async ({ makeError, expectedCode }) => {
+  ] as const)("classifies $label as non-retryable $expectedCode", async ({ makeError, expectedCode, gitAuthFailure }) => {
     const f = await fixture();
     await f.completion.failRunSetup(f.setup(makeError()));
     const failed = await read(f.run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: expectedCode });
     expect(continuesAutomatically(failed!)).toBe(false);
-    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(agentRunFailureCause({
+      errorCode: failed!.errorCode,
+      providerFailureCategory: null,
+      gitAuthFailure,
+    })).toBe("missing_access");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 

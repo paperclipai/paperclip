@@ -2011,7 +2011,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // agent-scoped stop metadata cannot be merged in.
     const setupFailureDetails =
       (outerErr instanceof ProjectAccessDeniedError
-        ? { projectAccessDenied: { projectId: outerErr.projectId } } : null) ??
+        ? {
+            projectAccessDenied: {
+              projectId: outerErr.projectId,
+              ...(outerErr.reason === "private_project" ? { reason: outerErr.reason } : {}),
+            },
+          }
+        : null) ??
       (workspaceGitScanFailure ? {
         workspaceGitScan: {
           code: workspaceGitScanFailure.code,

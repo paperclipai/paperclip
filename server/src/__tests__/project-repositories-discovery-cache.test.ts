@@ -167,13 +167,25 @@ describe("discoverPublicProjectRepository cache and coalescing", () => {
       details: { code: "github_repo_not_accessible" },
     });
 
-    // 401/403 carries github_auth_required.
+    // 401/403 without rate-limit headers carries github_auth_required.
     mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
     const check403 = await loadProjectRepositoryVisibility(db, "company-1");
     await expect(check403({ repoUrl: "https://github.com/acme/auth-required", metadata: null })).rejects.toMatchObject({
       status: 422,
       details: { code: "github_auth_required" },
     });
+
+    // GitHub 403 rate limits stay uncoded so setup can retry.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 403, headers: { "x-ratelimit-remaining": "0" } }));
+    const check403RateLimited = await loadProjectRepositoryVisibility(db, "company-1");
+    let caught403RateLimited: unknown;
+    try {
+      await check403RateLimited({ repoUrl: "https://github.com/acme/rate-limited", metadata: null });
+    } catch (error) {
+      caught403RateLimited = error;
+    }
+    expect(caught403RateLimited).toMatchObject({ status: 422 });
+    expect((caught403RateLimited as { details?: unknown }).details).toBeUndefined();
 
     // Transient 503 stays uncoded so setup can retry.
     mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));

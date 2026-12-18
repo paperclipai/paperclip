@@ -4,6 +4,7 @@ import { ghFetch } from "./github-fetch.js";
 import type { ProjectRepository, ProjectWorkspace } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { isConnectionGrantAudienceAllowed } from "./tool-gateway.js";
+import { readGitHubRepositoryCatalogFailure } from "./tool-access/github-repository-catalog-failure.js";
 
 export function canBrowseProjectRepositoryGrant(input: {
   grant: { status: string; kind: string; subjectUserId: string | null };
@@ -175,6 +176,9 @@ async function fetchPublicProjectRepository(fullName: string, key: string): Prom
   if (response.status === 404) {
     setPublicRepoDiscoveryCacheEntry(key, "unavailable");
     throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
+  }
+  if (readGitHubRepositoryCatalogFailure(response)) {
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
   }
   if (response.status === 401 || response.status === 403) {
     throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_auth_required" });

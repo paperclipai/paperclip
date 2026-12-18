@@ -81,7 +81,7 @@ async function assertProjectReadDecision(
       throw new ProjectAccessDeniedError(projectId);
     }
     if (actor.type === "agent" && decision.reason === "deny_project_private") {
-      throw new ProjectAccessDeniedError(projectId, decision.explanation);
+      throw new ProjectAccessDeniedError(projectId, decision.explanation, "private_project");
     }
     throw forbidden(decision.explanation);
   }
