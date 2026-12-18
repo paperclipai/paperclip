@@ -139,8 +139,12 @@ export function CompanyAccess() {
     refetchOnWindowFocus: false,
   });
   const membersView = useQueryView(membersQuery);
+  const invitesTabMounted =
+    activeTab === "invites" &&
+    isQueryViewSettled(membersView.kind) &&
+    membersView.kind !== "error";
   usePageContentReady(!selectedCompanyId || isQueryViewSettled(membersView.kind), null, {
-    enabled: Boolean(selectedCompanyId),
+    enabled: Boolean(selectedCompanyId) && !invitesTabMounted,
   });
 
   const agentsQuery = useQuery({

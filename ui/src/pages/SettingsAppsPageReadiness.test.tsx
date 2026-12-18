@@ -24,6 +24,7 @@ const state = vi.hoisted(() => ({
     userDirectory: vi.fn(),
     agents: vi.fn(),
     members: vi.fn(),
+    invites: vi.fn(),
     joinRequests: vi.fn(),
     decisionModel: vi.fn(),
     promptInjection: vi.fn(),
@@ -35,12 +36,23 @@ const state = vi.hoisted(() => ({
   },
   pluginSlots: vi.fn(),
   ready: vi.fn(),
+  gates: new Map<string, { ready: boolean; enabled: boolean }>(),
 }));
 
-vi.mock("@/hooks/usePageContentReady", () => ({
-  usePageContentReady: (ready: boolean, paintedAt?: number | null, options?: { enabled?: boolean }) =>
-    state.ready(ready, paintedAt, options),
-}));
+vi.mock("@/hooks/usePageContentReady", async () => {
+  const { useEffect, useId } = await import("react");
+  return {
+    usePageContentReady: (ready: boolean, paintedAt?: number | null, options?: { enabled?: boolean }) => {
+      const id = useId();
+      const enabled = options?.enabled ?? true;
+      state.ready(ready, paintedAt, options);
+      state.gates.set(id, { ready, enabled });
+      useEffect(() => () => {
+        state.gates.delete(id);
+      }, [id]);
+    },
+  };
+});
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
     selectedCompanyId: state.companyId,
@@ -100,7 +112,7 @@ vi.mock("@/api/access", () => ({
     listUserDirectory: (...args: unknown[]) => state.api.userDirectory(...args),
     listMembers: (...args: unknown[]) => state.api.members(...args),
     listJoinRequests: (...args: unknown[]) => state.api.joinRequests(...args),
-    listInvites: vi.fn(async () => []),
+    listInvites: (...args: unknown[]) => state.api.invites(...args),
   },
 }));
 vi.mock("@/api/mcpSkills", () => ({ mcpSkillsApi: { list: vi.fn(async () => []) } }));
@@ -115,7 +127,7 @@ vi.mock("@/api/decision-models", () => ({
 vi.mock("@/api/prompt-injection-prevention", () => ({
   promptInjectionPreventionApi: {
     settings: (...args: unknown[]) => state.api.promptInjection(...args),
-    models: vi.fn(),
+    models: () => pending(),
     update: vi.fn(),
     test: vi.fn(),
   },
@@ -158,6 +170,8 @@ describe("settings and apps page content readiness", () => {
     ready: state.ready.mock.calls.at(-1)?.[0] as boolean,
     options: state.ready.mock.calls.at(-1)?.[2] as { enabled?: boolean },
   });
+  const activeGates = () => [...state.gates.values()].filter((entry) => entry.enabled);
+  const allGatesReady = () => activeGates().length > 0 && activeGates().every((entry) => entry.ready);
 
   async function render(element: ReactNode, path = "/APP/page") {
     await act(async () => {
@@ -179,6 +193,7 @@ describe("settings and apps page content readiness", () => {
   beforeEach(() => {
     state.companyId = "company-1";
     state.queueKey = undefined;
+    state.gates.clear();
     for (const mock of [...Object.values(state.api), state.pluginSlots, state.ready]) mock.mockReset();
     state.pluginSlots.mockReturnValue({ slots: [], isLoading: false, errorMessage: null });
     state.api.gallery.mockReturnValue(pending());
@@ -188,6 +203,7 @@ describe("settings and apps page content readiness", () => {
     state.api.userDirectory.mockReturnValue(pending());
     state.api.agents.mockReturnValue(pending());
     state.api.members.mockReturnValue(pending());
+    state.api.invites.mockReturnValue(pending());
     state.api.joinRequests.mockReturnValue(pending());
     state.api.decisionModel.mockReturnValue(pending());
     state.api.promptInjection.mockReturnValue(pending());
@@ -248,6 +264,15 @@ describe("settings and apps page content readiness", () => {
       });
     });
 
+    it("is ready on a plugin detail page when the gallery fails while account queries stay pending", async () => {
+      state.api.gallery.mockRejectedValue(new ApiError("Gallery failed", 500, null));
+      await render(<Browse />, "/APP/apps/plugin/gallery:slack");
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("load every connector");
+        expect(gate()).toEqual({ ready: true, options: { enabled: true } });
+      });
+    });
+
     it("disables the gate without a company", async () => {
       state.companyId = null;
       await render(<Browse />, "/APP/apps");
@@ -257,9 +282,11 @@ describe("settings and apps page content readiness", () => {
   });
 
   describe("CompanyConnections", () => {
-    it("settles on the decision model section, not on slower settings queries", async () => {
+    it("settles once decision model and prompt injection settings load without waiting for models or fast responses", async () => {
       const decisionModel = deferred();
+      const promptInjection = deferred();
       state.api.decisionModel.mockReturnValue(decisionModel.promise);
+      state.api.promptInjection.mockReturnValue(promptInjection.promise);
       await render(<CompanyConnections />);
       expect(gate()).toEqual({ ready: false, options: { enabled: true } });
 
@@ -272,24 +299,59 @@ describe("settings and apps page content readiness", () => {
       );
       await vi.waitFor(() => {
         expect(container.textContent).toContain("Decision model");
-        expect(gate().ready).toBe(true);
+        expect(container.textContent).toContain("Loading prompt injection settings");
+        expect(allGatesReady()).toBe(false);
+      });
+
+      await act(async () =>
+        promptInjection.resolve({
+          canManage: true,
+          settings: { companyId: "company-1", enabled: true, connectionId: "conn-1", grantId: "grant-1", model: "test-model" },
+          choices: [],
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("Prompt Injection Prevention");
+        expect(allGatesReady()).toBe(true);
       });
     });
 
-    it("is ready when the decision model fails and renders the error", async () => {
+    it("waits for prompt injection settings when decision model returns canManage false", async () => {
+      const decisionModel = deferred();
+      const promptInjection = deferred();
+      state.api.decisionModel.mockReturnValue(decisionModel.promise);
+      state.api.promptInjection.mockReturnValue(promptInjection.promise);
+      await render(<CompanyConnections />);
+
+      await act(async () => decisionModel.resolve({ canManage: false, settings: null, choices: [] }));
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("Loading prompt injection settings");
+        expect(allGatesReady()).toBe(false);
+      });
+
+      await act(async () => promptInjection.resolve({ canManage: false, settings: null, choices: [] }));
+      await vi.waitFor(() => {
+        expect(container.textContent).not.toContain("Loading prompt injection settings");
+        expect(allGatesReady()).toBe(true);
+      });
+    });
+
+    it("is ready when both sections fail and renders their errors", async () => {
       state.api.decisionModel.mockRejectedValue(new ApiError("Unavailable", 500, null));
+      state.api.promptInjection.mockRejectedValue(new ApiError("Unavailable", 500, null));
       await render(<CompanyConnections />);
       await vi.waitFor(() => {
         expect(container.textContent).toContain("load decision settings");
-        expect(gate()).toEqual({ ready: true, options: { enabled: true } });
+        expect(container.textContent).toContain("Could not load prompt injection settings.");
+        expect(allGatesReady()).toBe(true);
       });
     });
 
-    it("disables the gate without a company", async () => {
+    it("registers no content gate without a company", async () => {
       state.companyId = null;
       await render(<CompanyConnections />);
       expect(container.textContent).toContain("No organization selected.");
-      expect(gate()).toEqual({ ready: true, options: { enabled: false } });
+      expect(state.ready).not.toHaveBeenCalled();
     });
   });
 
@@ -307,6 +369,29 @@ describe("settings and apps page content readiness", () => {
       await vi.waitFor(() => {
         expect(container.textContent).toContain("Organization Members");
         expect(gate().ready).toBe(true);
+      });
+    });
+
+    it("delegates readiness to InvitesSection on the invites tab until invites settle", async () => {
+      const members = deferred();
+      const invites = deferred();
+      state.api.members.mockReturnValue(members.promise);
+      state.api.invites.mockReturnValue(invites.promise);
+      await render(<CompanyAccess />, "/APP/company/settings/members?tab=invites");
+      expect(gate()).toEqual({ ready: false, options: { enabled: true } });
+
+      await act(async () =>
+        members.resolve({ members: [], access: { currentUserRole: "owner", canApproveJoinRequests: false } }),
+      );
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("Loading invites");
+        expect(gate()).toEqual({ ready: false, options: { enabled: true } });
+      });
+
+      await act(async () => invites.resolve({ invites: [], nextOffset: null }));
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("Invite people to request access");
+        expect(gate()).toEqual({ ready: true, options: { enabled: true } });
       });
     });
 

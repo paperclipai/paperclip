@@ -5,14 +5,11 @@ import { hidesCompanySection } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { fastResponsesApi } from "../api/fast-responses";
-import { decisionModelsApi } from "../api/decision-models";
-import { isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { DecisionModelSettingsSection } from "../components/decision-models/DecisionModelSettings";
 import { FastResponseSettingsSection } from "../components/fast-responses/FastResponseSettings";
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useFastResponsesEnabled } from "../hooks/useFastResponsesEnabled";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
-import { usePageContentReady } from "../hooks/usePageContentReady";
 import { PromptInjectionPreventionSettingsSection } from "../components/prompt-injection-prevention/PromptInjectionPreventionSettings";
 
 export function CompanyConnections() {
@@ -29,15 +26,6 @@ export function CompanyConnections() {
     queryKey: ["fast-response", selectedCompanyId],
     queryFn: () => fastResponsesApi.settings(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId) && !enabled && !fastResponsesHidden,
-  });
-  const decisionModelQuery = useQuery({
-    queryKey: ["decision-model", selectedCompanyId],
-    queryFn: () => decisionModelsApi.settings(selectedCompanyId!),
-    enabled: false,
-  });
-  const decisionModelView = useQueryView(decisionModelQuery);
-  usePageContentReady(!selectedCompanyId || isQueryViewSettled(decisionModelView.kind), null, {
-    enabled: Boolean(selectedCompanyId),
   });
   useEffect(() => {
     if (

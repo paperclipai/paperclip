@@ -4,6 +4,8 @@ import { PROMPT_INJECTION_DEFAULT_MODEL, updatePromptInjectionPreventionSchema,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention,
   type PromptInjectionTestResult, type AiManagedConnectionSummary } from "@paperclipai/shared";
 import { promptInjectionPreventionApi } from "@/api/prompt-injection-prevention";
+import { isQueryViewSettled, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ToggleField } from "@/components/agent-config-primitives";
@@ -94,6 +96,8 @@ export function PromptInjectionPreventionSettingsSection({ companyId }: { compan
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
+  const queryView = useQueryView(query);
+  usePageContentReady(isQueryViewSettled(queryView.kind), null, { enabled: Boolean(companyId) });
   const [adding, setAdding] = useState(false);
   const [newlyConnectedId, setNewlyConnectedId] = useState<string | null>(null);
   const [selectedConnection, setSelectedConnection] = useState<{ companyId: string; value: string | null } | null>(null);
