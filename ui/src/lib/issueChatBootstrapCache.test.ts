@@ -68,6 +68,7 @@ describe("seedIssueChatBootstrap", () => {
       // A cold open shows the latest run and discloses the earlier one, while retaining the omitted run without duplicating `runs`.
       expect(qc.getQueryData(recentIssueRunWindowQueryKey(ref))).toEqual({
         runs: [run("r2")],
+        recentRuns: [run("r2"), run("r1")],
         omittedRecentRuns: [run("r1")],
         hasEarlierRuns: true,
         earlierRun: { runId: "r1", status: "succeeded" },

@@ -1,3 +1,4 @@
+import { getIssueRecentCommentsQueryOptions } from "@/lib/issue-comment-window-query";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
@@ -1248,6 +1249,9 @@ type IssueDetailChatTabProps = {
   interruption?: Issue["interruption"];
   retryPreparing?: boolean;
   queryIssueId?: string;
+  replySuggestionRef?: string;
+  classicMobileSuggestions?: boolean;
+  replySuggestionsEnabled?: boolean;
   hasLiveConnection: boolean;
   browsers?: import("@paperclipai/shared").TaskBrowser[];
   onOpenBrowser?: (browserId: string) => void;
@@ -1423,6 +1427,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   interruption,
   retryPreparing,
   queryIssueId,
+  replySuggestionRef,
+  classicMobileSuggestions = false,
+  replySuggestionsEnabled = false,
   hasLiveConnection,
   browsers,
   onOpenBrowser,
@@ -1653,7 +1660,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         await issuesApi.getQueuedComments(issueId),
         issueId,
       ),
-    enabled: queuedCommentQueueEnabled,
+    enabled: queuedCommentQueueEnabled || classicMobileSuggestions,
     refetchInterval: (query) => {
       if (!queuedCommentQueueEnabled) return false;
       const hasPendingEntries =
@@ -1721,6 +1728,18 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ? CONNECTED_ACTIVE_RUN_REFETCH_MS
           : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
+  });
+  const recentRunsKey = recentIssueRunWindowQueryKey(issueQueryRef);
+  const keepRecentSuggestionReads = historyExpanded &&
+    (classicMobileSuggestions || (replySuggestionsEnabled && queuedCommentQueueEnabled));
+  useQuery({
+    queryKey: recentRunsKey,
+    queryFn: () => fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
+    enabled: keepRecentSuggestionReads,
+  });
+  useQuery({
+    ...getIssueRecentCommentsQueryOptions(queryClient, replySuggestionRef ?? ""),
+    enabled: keepRecentSuggestionReads && !!replySuggestionRef,
   });
   const observedRunIds = useMemo(() => [...new Set([
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
@@ -2835,6 +2854,23 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               ) : null
             }
             issueBrief={issueBrief}
+            classicReplySuggestionReads={classicMobileSuggestions && replySuggestionRef && runtimeSelectionKnown &&
+              !initialHistoryError && !initialHistoryPending && !initialMetadataPending && !commentsInitialLoading ? {
+              issueId, companyId, interactionIssueRef: replySuggestionRef,
+              detailKey: queryKeys.issues.detail(replySuggestionRef),
+              commentKey: [...queryKeys.issues.comments(replySuggestionRef), "recent"],
+              runsKey: recentRunsKey,
+              liveKey: queryKeys.issues.liveRuns(issueQueryRef),
+              activeKey: activeRunQueryEnabled ? queryKeys.issues.activeRun(issueQueryRef) : undefined,
+            } : undefined}
+            replySuggestionReads={replySuggestionRef && queuedCommentQueueEnabled ? {
+              issueId, companyId, interactionIssueRef: replySuggestionRef,
+              detailKey: queryKeys.issues.detail(replySuggestionRef),
+              commentKey: [...queryKeys.issues.comments(replySuggestionRef), "recent"],
+              runsKey: recentRunsKey,
+              liveKey: queryKeys.issues.liveRuns(issueQueryRef),
+              activeKey: activeRunQueryEnabled ? queryKeys.issues.activeRun(issueQueryRef) : undefined,
+            } : undefined}
             comments={commentsForThread}
             interactions={presentedInteractions}
             {...(onboardingWelcomeAnimation ? { onboardingWelcomeAnimation } : {})}
@@ -9131,6 +9167,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   interruption={issue.interruption}
                   retryPreparing={taskRetry.optimistic}
                   queryIssueId={issueId ?? issue.id}
+                  classicMobileSuggestions={isMobile && classicTaskInterfaceEnabled && instanceExperimentalSettings?.enableReplySuggestions === true}
+                  replySuggestionsEnabled={instanceExperimentalSettings?.enableReplySuggestions === true}
+                  replySuggestionRef={issueId}
                   hasLiveConnection={hasLiveConnection}
                   emailThreadEnabled={!emailChannelDisabled}
                   onOpenSkill={handleOpenSkill}

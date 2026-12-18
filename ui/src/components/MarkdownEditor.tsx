@@ -110,6 +110,7 @@ interface MarkdownEditorProps {
   mentions?: MentionOption[];
   /** Capability-aware action commands supplied by the owning composer. */
   actionCommands?: SlashCommandOption[];
+  onReplySuggestion?: (action: "fill" | "dismiss") => boolean;
   /** Called on the configured submit shortcut. */
   onSubmit?: () => void;
   /** Task composers use Enter; document editors retain Cmd/Ctrl+Enter by default. */
@@ -782,6 +783,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   formattingToolbar = false,
   mentions,
   actionCommands = [],
+  onReplySuggestion,
   onSubmit,
   submitKey = "mod-enter",
   readOnly = false,
@@ -1572,6 +1574,14 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               return;
             }
           }
+        }
+
+        if (targetInsideEditable && !mentionActive && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+            (e.key === "Tab" || e.key === "Escape") &&
+            onReplySuggestion?.(e.key === "Tab" ? "fill" : "dismiss")) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
         }
 
         // Leave an unselected slash menu's Enter with the editor.

@@ -259,6 +259,7 @@ describe("task navigation prefetch", () => {
         expect(client.getQueryData(recentIssueActivityQueryKey(ref))).toEqual([{ id: "event-1" }]);
         expect(client.getQueryData(recentIssueRunWindowQueryKey(ref))).toEqual({
           runs: [run("run-2", "failed")],
+          recentRuns: [run("run-2", "failed"), run("run-1", "succeeded")],
           omittedRecentRuns: [run("run-1", "succeeded")],
           hasEarlierRuns: true,
           earlierRun: { runId: "run-1", status: "succeeded" },
@@ -298,6 +299,7 @@ describe("task navigation prefetch", () => {
         // Same window shape the page builds: the latest run, plus evidence of earlier runs.
         expect(client.getQueryData(recentIssueRunWindowQueryKey(ref))).toEqual({
           runs: [run("run-2", "failed")],
+          recentRuns: [run("run-2", "failed"), run("run-1", "succeeded")],
           omittedRecentRuns: [run("run-1", "succeeded")],
           hasEarlierRuns: true,
           earlierRun: { runId: "run-1", status: "succeeded" },

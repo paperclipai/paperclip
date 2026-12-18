@@ -60,6 +60,7 @@ describe("issue-chat-history-queries", () => {
 
     expect(window).toEqual({
       runs: [latest],
+      recentRuns: [latest, earlier],
       omittedRecentRuns: [earlier],
       hasEarlierRuns: true,
       earlierRun: { runId: earlier.runId, status: earlier.status, resultJson: null },
