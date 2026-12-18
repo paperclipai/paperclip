@@ -1011,22 +1011,39 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       });
       // Track tool_use on the live raw stdout stream before any 4 MiB tail
       // truncation or usage-checkpoint field projection can discard it.
+      const MAX_LIVE_TOOL_USE_LINE_BYTES = 512 * 1024;
       let liveSawToolUse = false;
+      let liveStdoutLineOverflow = false;
       let sawLiveStdout = false;
       let liveStdoutRemainder = "";
       const observeLiveToolUseLine = (line: string) => {
-        if (liveSawToolUse) return;
+        if (liveSawToolUse || liveStdoutLineOverflow) return;
         const trimmed = line.trim();
         if (!trimmed.startsWith("{") || !trimmed.includes("tool_use")) return;
         if (claudeStreamHasToolUse(trimmed)) liveSawToolUse = true;
       };
       const trackedOnLog: typeof onLog = async (stream, chunk) => {
-        if (stream === "stdout" && chunk) {
+        if (stream === "stdout" && chunk && !liveSawToolUse && !liveStdoutLineOverflow) {
           sawLiveStdout = true;
           const combined = liveStdoutRemainder + chunk;
           const lines = combined.split(/\r?\n/);
           liveStdoutRemainder = lines.pop() ?? "";
-          for (const line of lines) observeLiveToolUseLine(line);
+          for (const line of lines) {
+            if (Buffer.byteLength(line, "utf8") > MAX_LIVE_TOOL_USE_LINE_BYTES) {
+              liveStdoutLineOverflow = true;
+              liveStdoutRemainder = "";
+              break;
+            }
+            observeLiveToolUseLine(line);
+            if (liveSawToolUse) {
+              liveStdoutRemainder = "";
+              break;
+            }
+          }
+          if (!liveSawToolUse && !liveStdoutLineOverflow && Buffer.byteLength(liveStdoutRemainder, "utf8") > MAX_LIVE_TOOL_USE_LINE_BYTES) {
+            liveStdoutLineOverflow = true;
+            liveStdoutRemainder = "";
+          }
         }
         await accountingLog(stream, chunk);
       };
@@ -1062,7 +1079,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           || proc.stdout.includes("... [output truncated")
         );
       const hadToolUseOrIncompleteHistory =
-        liveSawToolUse || parsedStream.sawToolUse || claudeStreamHasToolUse(proc.stdout) || stdoutHistoryIncomplete;
+        liveSawToolUse || liveStdoutLineOverflow || parsedStream.sawToolUse || claudeStreamHasToolUse(proc.stdout) || stdoutHistoryIncomplete;
       return { proc, parsedStream, parsed, hadToolUseOrIncompleteHistory };
     };
 
