@@ -872,27 +872,22 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         run_project_links AS (
           SELECT
             lr.legacy_run_id AS run_id,
-            linked.linked_project_id
+            min(iss.project_id::text)::uuid AS linked_project_id
           FROM legacy_run_ids AS lr
-          CROSS JOIN LATERAL (
-            SELECT min(i.project_id::text)::uuid AS linked_project_id
-            FROM ${activityLog} AS al
-            INNER JOIN LATERAL (
-              SELECT iss.project_id
-              FROM ${issues} AS iss
-              WHERE iss.id = CASE
-                  WHEN al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                  THEN al.entity_id::uuid
-                END
-                AND iss.company_id = ${companyId}
-                AND iss.project_id IS NOT NULL
-              LIMIT 1
-            ) AS i ON true
-            WHERE al.company_id = ${companyId}
-              AND al.entity_type = 'issue'
-              AND al.run_id = lr.legacy_run_id
-            HAVING count(distinct i.project_id) = 1
-          ) AS linked
+          INNER JOIN ${activityLog} AS al
+            ON al.company_id = ${companyId}
+            AND al.entity_type = 'issue'
+            AND al.run_id = lr.legacy_run_id
+          INNER JOIN ${issues} AS iss
+            ON iss.id = CASE
+                WHEN al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                THEN al.entity_id::uuid
+              END
+            AND iss.company_id = ${companyId}
+            AND iss.project_id IS NOT NULL
+          WHERE EXISTS (SELECT 1 FROM legacy_run_ids)
+          GROUP BY lr.legacy_run_id
+          HAVING count(distinct iss.project_id) = 1
         ),
         project_rollup AS (
           SELECT
