@@ -640,9 +640,7 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
     });
 
     let resolveCount = 0;
-    const realDateNow = Date.now.bind(Date);
-    let clockOffsetMs = 0;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realDateNow() + clockOffsetMs);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
     const svc = externalObjectService(db, {
       github: false,
       resolvers: [
@@ -651,9 +649,9 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
           objectType: "ticket",
           resolve: async () => {
             resolveCount += 1;
-            // Advance Date.now() past the 1s TTL (computed from `new Date()` at refresh start)
-            // without sleeping on the real clock.
-            clockOffsetMs = 2_000;
+            // Advance both Date.now() and new Date() past the 1s TTL (computed from `new Date()`
+            // at refresh start) without sleeping on the real clock.
+            vi.setSystemTime(Date.now() + 2_000);
             return {
               ok: true,
               snapshot: {
@@ -686,7 +684,7 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
       expect(nextWake! - Date.now()).toBeGreaterThan(2_000);
     } finally {
       await coordinator.stop();
-      nowSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 });
