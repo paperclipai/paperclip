@@ -1161,7 +1161,7 @@ describe("Daytona sandbox provider plugin", () => {
       [{ runnerLifecycleMode: "inherit", warmRunnerIdleTimeoutMs: 1_800_000 }, 1_800_000],
       [{ warmRunnerIdleTimeoutMs: 900_000, autoStopInterval: 15 }, 900_000],
       [{ runnerLifecycleMode: "warm", runnerIdleTimeoutMs: 125_000, autoStopInterval: 2 }, 125_000],
-      [{ runnerLifecycleMode: "warm" }, 300_000],
+      [{ runnerLifecycleMode: "warm" }, 1_800_000],
     ])("auto-stops a warm reusable sandbox only after the warm idle window plus a margin (%o)", async (config, warmIdleMs) => {
       expect(marginMs).toBeGreaterThan(0);
       const autoStopMs = (await acquire({ reuseLease: true, ...config })) * 60_000;

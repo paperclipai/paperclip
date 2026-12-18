@@ -51,7 +51,7 @@ describe("admitted native lifecycle policy", () => {
 });
 
 describe("default lifecycle for an agent that never chose one", () => {
-  const defaultWarm: NativeLifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+  const defaultWarm: NativeLifecyclePolicy = { mode: "warm", idleTimeoutMs: 1_800_000 };
   const unset: Input = { ...base, agentMode: undefined, agentIdleTimeoutMs: undefined, localTarget: true };
   const reusable = { reusableLease: true };
   const ephemeral = { reusableLease: false };

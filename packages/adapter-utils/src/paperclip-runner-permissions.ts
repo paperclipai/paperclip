@@ -8,7 +8,7 @@ export type AcpxPermissionMode = "approve-all" | "approve-paperclip" | "approve-
 export type PaperclipRunnerPermissionMode =
   CodexPermissionMode | OpenCodePermissionMode | AcpxPermissionMode;
 
-export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS = 300_000;
+export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS = 1_800_000;
 export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS = 86_400_000;
 export const PAPERCLIP_RUNNER_DEFAULT_MODELS = {
   codex: "gpt-6.1-sol",
