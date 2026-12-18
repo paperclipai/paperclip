@@ -94,6 +94,7 @@ import {
   type MissingRuntimeBinding,
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
 import { toolAccessService } from "../tool-access.js";
 import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
@@ -919,7 +920,33 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   };
 }): Promise<AdapterRuntimeMcpServer[]> {
   const access = toolAccessService(input.db);
-  const [effective, runIdentity, prefetchedGithubBotConnectionIds] = await Promise.all([
+  const findProfileWithGateways = (targetProfileKey: string) =>
+    input.db
+      .select({
+        profile: toolProfiles,
+        gateway: toolMcpGateways,
+      })
+      .from(toolProfiles)
+      .leftJoin(
+        toolMcpGateways,
+        and(
+          eq(toolMcpGateways.companyId, input.agent.companyId),
+          eq(toolMcpGateways.profileId, toolProfiles.id),
+          eq(toolMcpGateways.status, "active"),
+          isNull(toolMcpGateways.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(toolProfiles.companyId, input.agent.companyId),
+          eq(toolProfiles.profileKey, targetProfileKey),
+        ),
+      );
+  const expectedProfileKey =
+    typeof input.expectedAssignmentDigest === "string" && input.expectedAssignmentDigest.length > 0
+      ? `native:${input.agent.id}:${input.expectedAssignmentDigest}`
+      : null;
+  const [effective, runIdentity, prefetchedGithubBotConnectionIds, prefetchedProfileGatewayRows] = await Promise.all([
     access.getEffectiveToolAssignmentsForAgent(
       input.agent.companyId,
       input.agent.id,
@@ -951,6 +978,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
           input.runIdentity.issueId,
         )
       : Promise.resolve(null),
+    expectedProfileKey ? findProfileWithGateways(expectedProfileKey) : Promise.resolve(null),
   ]);
   const [resolvedInstalledConnections, githubBotConnectionIds, spekoConnectionIds] = await Promise.all([
     runIdentity?.activeIdentityContextId
@@ -1069,29 +1097,10 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     return [];
   }
   const profileKey = `native:${input.agent.id}:${assignmentDigest}`;
-  const findProfileWithGateways = () =>
-    input.db
-      .select({
-        profile: toolProfiles,
-        gateway: toolMcpGateways,
-      })
-      .from(toolProfiles)
-      .leftJoin(
-        toolMcpGateways,
-        and(
-          eq(toolMcpGateways.companyId, input.agent.companyId),
-          eq(toolMcpGateways.profileId, toolProfiles.id),
-          eq(toolMcpGateways.status, "active"),
-          isNull(toolMcpGateways.archivedAt),
-        ),
-      )
-      .where(
-        and(
-          eq(toolProfiles.companyId, input.agent.companyId),
-          eq(toolProfiles.profileKey, profileKey),
-        ),
-      );
-  const profileGatewayRows = await findProfileWithGateways();
+  const profileGatewayRows =
+    prefetchedProfileGatewayRows !== null && expectedProfileKey === profileKey
+      ? prefetchedProfileGatewayRows
+      : await findProfileWithGateways(profileKey);
   let profile = profileGatewayRows[0]?.profile;
   let gateway = profileGatewayRows
     .map((row) => row.gateway)
@@ -1139,23 +1148,25 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     // selector here: truncating or replacing them with connection-wide grants
     // would either lose assigned tools or authorize tools outside this snapshot.
     try {
-      profile = await access.createProfileRow(input.agent.companyId, {
-        profileKey,
-        name: `Native ${input.agent.id.slice(0, 8)} ${assignmentDigest.slice(0, 12)}`,
-        description: "Immutable Paperclip Runner MCP assignment profile.",
-        status: "active",
-        defaultAction: "deny",
-        metadata: {
-          source: "paperclip_runner",
-          agentId: input.agent.id,
-          assignmentDigest,
-        },
-        entries,
-      });
+      profile = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        access.createProfileRow(input.agent.companyId, {
+          profileKey,
+          name: `Native ${input.agent.id.slice(0, 8)} ${assignmentDigest.slice(0, 12)}`,
+          description: "Immutable Paperclip Runner MCP assignment profile.",
+          status: "active",
+          defaultAction: "deny",
+          metadata: {
+            source: "paperclip_runner",
+            agentId: input.agent.id,
+            assignmentDigest,
+          },
+          entries,
+        }),
+      );
     } catch (error) {
       if (!isUniqueViolation(error, "tool_profiles_company_key_uq") &&
           !isUniqueViolation(error, "tool_profiles_company_name_uq")) throw error;
-      const retryRows = await findProfileWithGateways();
+      const retryRows = await findProfileWithGateways(profileKey);
       profile = retryRows[0]?.profile;
       gateway = retryRows
         .map((row) => row.gateway)
@@ -1221,24 +1232,26 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   if (!gateway) {
     const slug = `native-${input.agent.id.replaceAll("-", "").slice(0, 12)}-${assignmentDigest.slice(0, 16)}`;
     try {
-      const created = await service.createNamedGateway({
-        companyId: input.agent.companyId,
-        body: {
-          name: `Native ${input.agent.name} ${assignmentDigest.slice(0, 8)}`,
-          slug,
-          description: "Run-scoped Paperclip Runner MCP gateway.",
-          profileId: profile!.id,
-          defaultProfileMode: "gateway_only",
-          agentId: input.agent.id,
-          contextScopeType: "agent",
-          contextScopeId: input.agent.id,
-          metadata: {
-            nativeRuntimeAssignmentDigest: assignmentDigest,
+      const created = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        service.createNamedGateway({
+          companyId: input.agent.companyId,
+          body: {
+            name: `Native ${input.agent.name} ${assignmentDigest.slice(0, 8)}`,
+            slug,
+            description: "Run-scoped Paperclip Runner MCP gateway.",
+            profileId: profile!.id,
+            defaultProfileMode: "gateway_only",
             agentId: input.agent.id,
+            contextScopeType: "agent",
+            contextScopeId: input.agent.id,
+            metadata: {
+              nativeRuntimeAssignmentDigest: assignmentDigest,
+              agentId: input.agent.id,
+            },
           },
-        },
-        actor: { agentId: input.agent.id },
-      });
+          actor: { agentId: input.agent.id },
+        }),
+      );
       [gateway] = await input.db
         .select()
         .from(toolMcpGateways)

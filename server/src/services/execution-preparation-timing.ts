@@ -45,7 +45,9 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "retire_warm_entry" | "warm_session_close" | "warm_instruction_collection"
   | "refresh_warm_projection" | "accounting_history" | "plugin_task_describe"
   | "instruction_copy_check" | "retire_released_controller" | "startup_context_fallback"
-  | "usage_delivery";
+  | "usage_delivery" | "instruction_rehydrate" | "review_run" | "runner_env"
+  | "plugin_task_owner" | "plugin_task_credentials" | "plugin_task_credential_handoff"
+  | "plugin_task_resume_lookup";
 
 export type ExecutionPhase =
   | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
